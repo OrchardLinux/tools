@@ -28,7 +28,10 @@ how the device is entered are the same as for
 [install](install.md#finding-the-device), with `--palera1n-version` and
 `--port-reset`:
 `--boot ROUTE`, with `--ibss`, `--palera1n` and `--checkra1n` as its short
-forms here, where a route can only mean the boot route.
+forms here, where a route can only mean the boot route. A board entered by
+kDFU is taken there from its own iOS
+([install](install.md#kdfu-from-the-devices-own-ios)), with `--no-kloader`,
+`--kloader`, `--ios-key`, `--ios-password-file` and `--ios-password`.
 That includes the guided run from recovery mode in a terminal, and the
 usual DFU steps without one.
 `--wait SECONDS` and `--log FILE` too.

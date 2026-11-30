@@ -204,6 +204,33 @@ nothing of ours enters their boot ROM, and no helper runs in their iOS.
   system cannot have its firmware made yet: their IMG3 kernel and encrypted
   disk image are not read yet (TODO.md), and the install stops there.
 
+### kDFU from the device's own iOS
+
+A board whose data enters it by kDFU (`[boot] entries = ["kdfu"]`, such as
+the iPhone 5) is taken there from its own jailbroken iOS: connect it running
+iOS, unlocked, with OpenSSH installed. The run signs in over the cable as
+root (port 22 through usbmuxd, with the system's `ssh`), copies kloader and
+the board's patched iBSS (the `ibss.raw` that `fw build` makes) to `/tmp`,
+and starts kloader. kloader schedules RTC wakes first (12 s to 7 min ahead;
+the phone stays dark after its sleep until one comes) and then starts the
+iBSS. The phone leaves iOS within seconds and shows up in kDFU 12 to 100 s
+later; the run waits up to 10 minutes, then goes on as from pwned DFU mode.
+The same holds for `launch`.
+
+- The sign-in tries a key first: `--ios-key FILE` (or `ORCHARD_IOS_KEY`),
+  Orchard's key for this computer, and ssh's own. Then iOS's root password:
+  `--ios-password-file FILE` (or `-` for the next line of stdin, after the
+  account's), `--ios-password PASSWORD`, else it is asked (`alpine` unless
+  it was changed). Without a terminal and without one the run ends with
+  exit status 5.
+- `--kloader FILE` (or `ORCHARD_KLOADER`) is the kloader copied: Orchard's
+  build of winocm's and xerub's kloader (GPL-2.0-or-later) with the wake
+  patch, made by `ios-kloader/build.sh` on macOS. No build is published yet,
+  so it is needed for now.
+- `--no-kloader` leaves it to you: the run waits for the device in kDFU.
+- When it comes back in iOS instead, or not at all, the run says why; in a
+  terminal `r` tries again with the device in iOS.
+
 ## How the device is entered
 
 A **boot route** takes the device from DFU mode to the install system. Which

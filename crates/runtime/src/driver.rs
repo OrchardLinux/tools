@@ -301,6 +301,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::InstallHelper(_)
                     | Effect::InstallHelperAgain(_)
                     | Effect::RemoveHelper(_)
+                    | Effect::EnterKdfu { .. }
             );
             if acts_on_device && !self.live {
                 self.observer.problem(&format!("not live: skipped {effect:?} (run with --live to act on the device)"));
@@ -371,6 +372,33 @@ impl<O: Observer> Driver<O> {
                 // goes on when the device gets there another way (a restart
                 // into recovery mode by hand), and the helper app says so.
                 Effect::EnterRecovery(id) => enter_recovery(self.udids.get(&id).cloned(), self.events.clone()),
+                // kDFU from the device's own iOS: kloader over SSH, on a
+                // thread of its own; the flow waits for kDFU on USB.
+                Effect::EnterKdfu { ref id, ref password } => {
+                    let (udid, board) = (self.udids.get(id).cloned(), next.state.device().map(|d| d.board.clone()));
+                    let (executor, events, password) = (self.executor.clone(), self.events.clone(), password.clone());
+                    std::thread::spawn(move || {
+                        let (Some(udid), Some(board)) = (udid, board) else {
+                            let _ = events.send(Event::KdfuFailed("the device is not known to usbmuxd".into()));
+                            return;
+                        };
+                        let lines = std::sync::Mutex::new(Vec::new());
+                        let say = |step: &str| {
+                            eprintln!("{} kdfu: {step}", crate::install::stamp());
+                            let mut lines = lines.lock().expect("lines lock");
+                            lines.push(step.to_owned());
+                            let _ = events.send(Event::StartLog(lines.clone()));
+                        };
+                        let outcome = crate::kloader::enter(&executor, &udid, &board, password, &say);
+                        eprintln!("{} kdfu: {outcome:?}", crate::install::stamp());
+                        let _ = events.send(match outcome {
+                            crate::kloader::Outcome::Launched => Event::KdfuLaunched,
+                            crate::kloader::Outcome::NeedsPassword => Event::KdfuNeedsPassword,
+                            crate::kloader::Outcome::Refused(why) => Event::KdfuRefused(why),
+                            crate::kloader::Outcome::Failed(why) => Event::KdfuFailed(why),
+                        });
+                    });
+                }
                 Effect::RemoveHelper(_) => {
                     let slot = self.checkra1n.clone();
                     std::thread::spawn(move || {

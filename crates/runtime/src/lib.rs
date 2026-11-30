@@ -15,6 +15,7 @@ pub mod driver;
 pub mod exec;
 pub mod flags;
 pub mod ibss;
+pub mod kloader;
 pub mod install;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
@@ -83,7 +84,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         // Board data older than routes.toml: palera1n, as it was.
         if !routes::present(catalog) {
             let any = vec![(Version(0, 0, 0), None)];
-            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n] });
+            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false });
         }
         let all = routes::read(catalog).ok()?;
         let version = |v: &routes::Version| Version::parse(&v.to_string());
@@ -129,7 +130,9 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 _ => None,
             })
             .collect();
-        Some(Routes { access, boot })
+        // Entered from its own jailbroken iOS (kloader), where the board says so.
+        let kdfu = board.entries.iter().any(|e| e == "kdfu");
+        Some(Routes { access, boot, kdfu })
     };
     let routes = read().unwrap_or_default();
     READ.lock().expect("routes lock").insert(board.name.clone(), routes.clone());
