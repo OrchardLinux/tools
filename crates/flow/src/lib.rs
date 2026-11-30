@@ -155,6 +155,9 @@ pub struct Access {
 pub struct Routes {
     pub access: Vec<Access>,
     pub boot: Vec<Start>,
+    /// The device enters kDFU from its own jailbroken iOS: kloader starts a
+    /// patched iBSS there (the board data's `[boot] entries` has `kdfu`).
+    pub kdfu: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,6 +494,14 @@ pub enum State {
     /// `restarting`: the installer restarts the device normally first, out
     /// of the helper's iOS, where a board can't take it.
     WaitPwned { device: Device, why: Again, failed: u32, left: bool, restarting: bool },
+    /// The device runs its own jailbroken iOS and enters kDFU from there:
+    /// the installer signs in over the cable as root, copies kloader and the
+    /// patched iBSS, and runs kloader. `left`: it has left iOS since.
+    /// `problem`: why the last try didn't get there (Retry tries again).
+    EnteringKdfu { device: Device, why: Again, left: bool, problem: Option<String> },
+    /// iOS's root password, for the sign-in over the cable ("alpine" unless
+    /// it was changed). `problem`: why the last one was not taken.
+    KdfuPassword { device: Device, why: Again, password: String, problem: Option<String> },
     // Install
     CreateAccount {
         device: Device,
@@ -679,6 +690,17 @@ pub enum Event {
     SignInRefused(String),
     CodeRefused(String),
     SignedIn,
+    // kDFU from the device's own iOS (kloader)
+    /// The user typed iOS's root password.
+    EditIosPassword(String),
+    /// No key of ours signs in as root, and no password was given.
+    KdfuNeedsPassword,
+    /// iOS didn't take the password, with why.
+    KdfuRefused(String),
+    /// kloader runs on the device: it leaves iOS within seconds.
+    KdfuLaunched,
+    /// Getting kloader going didn't work, with why.
+    KdfuFailed(String),
 }
 
 /// Work for the app to start. Names only; this crate does none of it.
@@ -737,6 +759,11 @@ pub enum Effect {
     SubmitCode(String),
     /// Take the helper app off the device again (checkra1n's sessions).
     RemoveHelper(DeviceId),
+    /// On a device running its own jailbroken iOS: copy kloader and the
+    /// patched iBSS, schedule the wakes and run kloader, so it comes back in
+    /// kDFU. `password`: iOS's root password the user typed; None: a key of
+    /// ours, else the password given earlier (the command line's).
+    EnterKdfu { id: DeviceId, password: Option<String> },
 }
 
 /// The whole state: the flow's screen state and the asset lane.
@@ -1008,6 +1035,8 @@ impl Flow {
                     | SplitDone { .. }
                     | DfuAgain { .. }
                     | WaitPwned { .. }
+                    | EnteringKdfu { .. }
+                    | KdfuPassword { .. }
                     | NotPrepared { .. }
                     | InstallFailed { .. }
                     | CreateAccount { env: None, .. }
@@ -1157,6 +1186,9 @@ pub fn timer(state: &State) -> Option<(&'static str, std::time::Duration)> {
         // A restart out of recovery mode into iOS, until the device answers.
         State::Restarting { slow: false, .. } => Some(("restart-slow", Duration::from_secs(90))),
         State::CreateAccount { env: None, slow: false, .. } => Some(("env-slow", Duration::from_secs(150))),
+        // kloader to kDFU took 12 to 100 s on the iPhone 5; the wakes it
+        // schedules end at 420 s.
+        State::EnteringKdfu { problem: None, .. } => Some(("kdfu", KDFU_WAIT)),
         _ => None,
     }
 }
@@ -1626,7 +1658,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 if let State::ChooseSplit { device, .. } = flow.state.clone() {
                     flow.renaming_snapshot = false;
                     flow.companion = false;
-                    let (state, effects) = to_dfu(device, Again::Prepare, None);
+                    let ctx = flow.ctx();
+                    let (state, effects) = to_dfu(&ctx, device, Again::Prepare, None);
                     flow.state = state;
                     out.extend(effects);
                 }
@@ -1934,6 +1967,8 @@ impl State {
             | SplitDone { device, .. }
             | DfuAgain { device, .. }
             | WaitPwned { device, .. }
+            | EnteringKdfu { device, .. }
+            | KdfuPassword { device, .. }
             | CreateAccount { device, .. }
             | ConfirmErase { device, .. }
             | NotPrepared { device }
@@ -2134,7 +2169,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::Found { device, mode, restart, .. }, E::CancelSkip) => (S::Found { device, mode, confirm_skip: false, restart }, none()),
         (S::Found { device, mode, confirm_skip: true, .. }, E::ConfirmSkip) => match mode {
             UsbMode::Dfu => install_from_dfu(device),
-            _ => to_dfu(device, Again::Install, Some(mode)),
+            _ => to_dfu(ctx, device, Again::Install, Some(mode)),
         },
 
         // ---- The restart out of recovery mode ----
@@ -2230,13 +2265,13 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // it was. The companion reads the layout again (IpadosReady) and the
         // split is chosen anew; the split screen shows why it stopped.
         (S::Splitting { device, link: Link::Up, .. }, E::SplitFinished { ok: false }) => (S::WaitingForIpados { device, slow: false }, none()),
-        (S::Splitting { device, .. }, E::SplitFinished { ok: false }) => to_dfu(device, Again::CheckSplit, ctx.at),
+        (S::Splitting { device, .. }, E::SplitFinished { ok: false }) => to_dfu(ctx, device, Again::CheckSplit, ctx.at),
         // A device only a board gets into: the board doesn't take it from
         // the helper's (jailbroken) iOS, so it is restarted normally first.
         (S::SplitDone { device, .. }, E::Continue) if device.routes.needs_pwned() => {
             (S::WaitPwned { device, why: Again::Install, failed: 0, left: false, restarting: true }, vec![Effect::RestartIpad])
         }
-        (S::SplitDone { device, .. }, E::Continue) => to_dfu(device, Again::Install, ctx.at),
+        (S::SplitDone { device, .. }, E::Continue) => to_dfu(ctx, device, Again::Install, ctx.at),
         (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened: true }, none()),
 
         // ---- A round into DFU mode ----
@@ -2286,6 +2321,41 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::WaitPwned { device, why, failed, left: true, restarting }, none())
         }
 
+        // ---- kDFU from the device's own iOS (kloader) ----
+        (S::EnteringKdfu { device: d, why, .. } | S::KdfuPassword { device: d, why, .. }, E::Attached { device, mode: UsbMode::PwnedDfu }) if same_unit(&d, &device) => {
+            reached_dfu(app, ctx, carried(&d, device), why)
+        }
+        (S::EnteringKdfu { device, why, problem, .. }, E::Detached { id }) if device.id == id => (S::EnteringKdfu { device, why, left: true, problem }, none()),
+        // Back in iOS after it had left: kloader didn't get it to kDFU.
+        (S::EnteringKdfu { device: d, why, left: true, problem: None }, E::Attached { device, mode: UsbMode::Normal }) if d.id == device.id => {
+            let problem = "It started iOS again instead of kDFU mode.".to_owned();
+            (S::EnteringKdfu { device: carried(&d, device), why, left: false, problem: Some(problem) }, none())
+        }
+        (S::EnteringKdfu { device: d, why, problem, .. }, E::Attached { device, mode: UsbMode::Normal }) if d.id == device.id => {
+            (S::EnteringKdfu { device: carried(&d, device), why, left: false, problem }, none())
+        }
+        (S::EnteringKdfu { device: d, why, problem, .. }, E::Attached { device, .. }) if d.id == device.id => {
+            (S::EnteringKdfu { device: carried(&d, device), why, left: true, problem }, none())
+        }
+        (S::EnteringKdfu { device, why, .. }, E::KdfuNeedsPassword) => (S::KdfuPassword { device, why, password: String::new(), problem: None }, none()),
+        (S::EnteringKdfu { device, why, .. }, E::KdfuRefused(problem)) => (S::KdfuPassword { device, why, password: String::new(), problem: Some(problem) }, none()),
+        (S::EnteringKdfu { device, why, left, .. }, E::KdfuFailed(problem)) => (S::EnteringKdfu { device, why, left, problem: Some(problem) }, none()),
+        (S::EnteringKdfu { device, why, left, problem: None }, E::Timeout) => {
+            let problem = "It didn't show up in kDFU mode in time.".to_owned();
+            (S::EnteringKdfu { device, why, left, problem: Some(problem) }, none())
+        }
+        // Again, from iOS: the device must be running it.
+        (S::EnteringKdfu { device, why, problem: Some(_), .. }, E::Retry) if ctx.at == Some(UsbMode::Normal) => enter_kdfu(device, why),
+        (S::EnteringKdfu { device, .. } | S::KdfuPassword { device, .. }, E::Cancel) => start_over(device, ctx.at),
+        (S::KdfuPassword { device, why, problem, .. }, E::EditIosPassword(password)) => (S::KdfuPassword { device, why, password, problem }, none()),
+        (S::KdfuPassword { device, why, password, .. }, E::Continue) if !password.is_empty() && ctx.at == Some(UsbMode::Normal) => {
+            let id = device.id.clone();
+            (S::EnteringKdfu { device, why, left: false, problem: None }, vec![Effect::EnterKdfu { id, password: Some(password) }])
+        }
+        (S::KdfuPassword { device: d, why, password, problem }, E::Attached { device, .. }) if d.id == device.id => {
+            (S::KdfuPassword { device: carried(&d, device), why, password, problem }, none())
+        }
+
         // ---- Install ----
         (S::CreateAccount { device, env, erase_approved, slow, .. }, E::EditAccount(account)) => {
             (S::CreateAccount { device, account, env, erase_approved, slow }, none())
@@ -2328,7 +2398,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 let mode = ctx.at.unwrap_or(UsbMode::Install);
                 return (S::Found { device, mode, confirm_skip: false, restart: true }, none());
             }
-            to_dfu(device, Again::Split, ctx.at)
+            to_dfu(ctx, device, Again::Split, ctx.at)
         }
         // Already in DFU when the next step would ask for it: take the step.
         (S::NotPrepared { device: d }, E::Attached { device, mode: UsbMode::Dfu }) if d.id == device.id => reached_dfu(app, ctx, carried(&d, device), Again::Split),
@@ -2376,7 +2446,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // The install system couldn't be opened or prepared: no endless wait
         // on the account form.
         (S::CreateAccount { device, .. }, E::InstallFinished { ok: false }) => (S::InstallFailed { device }, none()),
-        (S::InstallFailed { device }, E::Retry) => to_dfu(device, Again::Retry, ctx.at),
+        (S::InstallFailed { device }, E::Retry) => to_dfu(ctx, device, Again::Retry, ctx.at),
 
         // ---- Launcher ----
         // Detaches while launching change nothing: the chain drops the device
@@ -2408,9 +2478,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::CreateAccount { device, account, env: None, erase_approved, slow: true }, none())
         }
         // A start that didn't work: the round again, with its reason.
-        (S::WaitingForIpados { device, .. }, E::ChainFailed(_)) => to_dfu(device, Again::RetryPrepare, ctx.at),
-        (S::CreateAccount { device, env: None, .. }, E::ChainFailed(_)) => to_dfu(device, Again::Retry, ctx.at),
-        (S::Launching { device } | S::Starting { device, .. }, E::ChainFailed(_)) if app == App::Launcher => to_dfu(device, Again::Retry, ctx.at),
+        (S::WaitingForIpados { device, .. }, E::ChainFailed(_)) => to_dfu(ctx, device, Again::RetryPrepare, ctx.at),
+        (S::CreateAccount { device, env: None, .. }, E::ChainFailed(_)) => to_dfu(ctx, device, Again::Retry, ctx.at),
+        (S::Launching { device } | S::Starting { device, .. }, E::ChainFailed(_)) if app == App::Launcher => to_dfu(ctx, device, Again::Retry, ctx.at),
         (state @ S::Starting { .. }, E::Continue) => (state, vec![Effect::Quit]),
         // Quitting from the temporary iPadOS restarts the iPad into normal iPadOS.
         (state @ (S::WaitingForIpados { .. } | S::ChooseSplit { .. } | S::SplitDone { .. }), E::Quit) => (state, vec![Effect::RestartIpad, Effect::Quit]),
@@ -2479,6 +2549,13 @@ fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
     (flow, out)
 }
 
+/// Whether `now` is the device `before` was: the same id, or `before` was
+/// known only by its UDID (iOS didn't say its ECID) and `now` is a device
+/// of the same board, which DFU mode names by its ECID.
+fn same_unit(before: &Device, now: &Device) -> bool {
+    before.id == now.id || (before.id.0.starts_with("udid-") && !before.board.is_empty() && before.board == now.board)
+}
+
 /// One device is on USB, in `mode`.
 fn found(device: Device, mode: UsbMode) -> (State, Vec<Effect>) {
     if device.support == Support::Unsupported {
@@ -2503,11 +2580,12 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode) -> (State, Vec<Effe
         return stay(device);
     }
     let id = device.id.clone();
-    // Starting a system, or the install from pwned DFU mode.
-    if app == App::Launcher || mode == UsbMode::PwnedDfu {
+    // Starting a system, or the install from pwned DFU mode or from the
+    // device's own iOS through kDFU.
+    if app == App::Launcher || mode == UsbMode::PwnedDfu || rules::kdfu_from_ios(&ctx.options, &device, mode) {
         return match mode {
             UsbMode::Dfu | UsbMode::PwnedDfu => reached_dfu(app, ctx, device, Again::Install),
-            _ => to_dfu(device, Again::Install, Some(mode)),
+            _ => to_dfu(ctx, device, Again::Install, Some(mode)),
         };
     }
     match (mode, rules::helper(&ctx.options, &device)) {
@@ -2520,7 +2598,7 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode) -> (State, Vec<Effe
         // Out of DFU mode it can't: the user restarts it.
         (_, Some(h)) if h.is_app() => (State::Found { device, mode, confirm_skip: false, restart: true }, Vec::new()),
         (UsbMode::Dfu, Some(_)) => reached_dfu(app, ctx, device, Again::Prepare),
-        (_, Some(_)) => to_dfu(device, Again::Prepare, Some(mode)),
+        (_, Some(_)) => to_dfu(ctx, device, Again::Prepare, Some(mode)),
     }
 }
 
@@ -2542,7 +2620,11 @@ fn dfu_round(device: Device, why: Again, at: Option<UsbMode>) -> State {
 /// the user's to restart first; the round's screen says so. A device the
 /// installer can't take from DFU mode into a loader is the user's to bring
 /// into pwned DFU mode.
-fn to_dfu(device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect>) {
+fn to_dfu(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect>) {
+    // A device that enters kDFU from its own iOS goes there from iOS.
+    if why.installs() && at == Some(UsbMode::Normal) && rules::kdfu_from_ios(&ctx.options, &device, UsbMode::Normal) {
+        return enter_kdfu(device, why);
+    }
     if why.installs() && device.routes.needs_pwned() {
         // The user's board takes the device as it is, running iOS: nothing
         // is restarted. Back in iOS after a start that didn't work, that
@@ -2559,6 +2641,16 @@ fn to_dfu(device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect
     };
     (dfu_round(device, why, at), effects)
 }
+
+/// Into kDFU from the device's own iOS: kloader, with a key of ours or the
+/// password given before.
+fn enter_kdfu(device: Device, why: Again) -> (State, Vec<Effect>) {
+    let id = device.id.clone();
+    (State::EnteringKdfu { device, why, left: false, problem: None }, vec![Effect::EnterKdfu { id, password: None }])
+}
+
+/// How long the device may take from kloader's start to kDFU.
+pub const KDFU_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// DFU mode is reached: what the round was for.
 fn reached_dfu(app: App, ctx: &Ctx, device: Device, why: Again) -> (State, Vec<Effect>) {

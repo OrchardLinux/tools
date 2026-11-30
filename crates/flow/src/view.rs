@@ -93,6 +93,12 @@ pub enum ScreenKind {
     DfuAgain,
     /// The user brings the device into pwned DFU mode.
     WaitPwned,
+    /// The installer takes the device from its own iOS into kDFU (kloader).
+    EnteringKdfu,
+    /// The same, when it didn't get there: why, and Try again.
+    KdfuFailed,
+    /// iOS's root password, for the sign-in over the cable.
+    KdfuPassword,
     CreateAccount,
     ConfirmErase,
     NotPrepared,
@@ -231,6 +237,11 @@ fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView,
         // device is busy.
         S::DfuAgain { .. } => (lit(m, G::Spinner), ScreenKind::DfuAgain),
         S::WaitPwned { .. } => (DeviceView { rings: true, ..off(m) }, ScreenKind::WaitPwned),
+        S::EnteringKdfu { problem: Some(_), .. } => (error(m, G::Alert), ScreenKind::KdfuFailed),
+        // kloader leaves the screen dark until the iBSS runs.
+        S::EnteringKdfu { left: true, .. } => (DeviceView { rings: true, ..off(m) }, ScreenKind::EnteringKdfu),
+        S::EnteringKdfu { .. } => (lit(m, G::Spinner), ScreenKind::EnteringKdfu),
+        S::KdfuPassword { .. } => (lit(m, G::Check), ScreenKind::KdfuPassword),
         // Busy while the install system starts; then just on, waiting for
         // the user (the form says when it's ready).
         S::CreateAccount { env: None, .. } => (lit(m, G::Spinner), ScreenKind::CreateAccount),

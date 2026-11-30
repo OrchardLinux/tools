@@ -38,6 +38,7 @@ fn ipad6() -> Device {
                 Access { helper: Helper::Dopamine, versions: vec![(Version(15, 0, 0), Some(Version(18, 7, 1))), (Version(26, 0, 0), Some(Version(26, 0, 1)))] },
             ],
             boot: vec![Start::Palera1n, Start::Checkra1n, Start::Ibss],
+            kdfu: false,
         },
     }
 }

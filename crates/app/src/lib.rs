@@ -384,6 +384,8 @@ pub struct Installer {
     /// the code's (7.4). Each exists while its screen shows.
     pub sign_in: Option<[gpui::Entity<input::TextInput>; 2]>,
     pub sign_in_code: Option<gpui::Entity<input::TextInput>>,
+    /// iOS's root password, for kDFU from the device's own iOS (kloader).
+    pub ios_password: Option<gpui::Entity<input::TextInput>>,
     /// "Why is this necessary?" is open (7.2).
     pub why_sign_in: bool,
     /// The account user the release creates.
@@ -690,6 +692,20 @@ impl Installer {
                     self.send(Event::EditSignIn { apple_id: typed[0].clone(), password: typed[1].clone() });
                 }
             }
+            orchard_flow::State::KdfuPassword { password, .. } => {
+                self.sign_in = None;
+                self.sign_in_code = None;
+                if self.ios_password.is_none() {
+                    let input = cx.new(|cx| input::TextInput::new(cx, "alpine", true, None));
+                    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                    self.ios_password = Some(input);
+                    self.focus_sign_in = true;
+                }
+                let typed = self.ios_password.as_ref().unwrap().read(cx).text().to_string();
+                if typed != *password {
+                    self.send(Event::EditIosPassword(typed));
+                }
+            }
             orchard_flow::State::HelperCode { code, .. } => {
                 self.sign_in = None;
                 if self.sign_in_code.is_none() {
@@ -704,13 +720,17 @@ impl Installer {
             _ => {
                 self.sign_in = None;
                 self.sign_in_code = None;
+                self.ios_password = None;
                 self.why_sign_in = false;
                 self.focus_sign_in = false;
             }
         }
+        if !matches!(self.flow.state, orchard_flow::State::KdfuPassword { .. }) {
+            self.ios_password = None;
+        }
         // The first field takes focus as the form opens, as the account
         // form's does (asked again until it holds).
-        let first = self.sign_in.as_ref().map(|f| f[0].clone()).or_else(|| self.sign_in_code.clone());
+        let first = self.sign_in.as_ref().map(|f| f[0].clone()).or_else(|| self.sign_in_code.clone()).or_else(|| self.ios_password.clone());
         if let Some(first) = first.filter(|_| self.focus_sign_in && !screens::dialog_open(self)) {
             let focus = gpui::Focusable::focus_handle(first.read(cx), cx);
             if focus.is_focused(window) {
@@ -1076,7 +1096,7 @@ impl Installer {
             self.dialog_was = dialog;
             // The text fields draw themselves: redraw them so they join (or
             // leave) the Tab order with the dialog.
-            let fields = self.inputs.iter().flatten().chain(self.sign_in.iter().flatten()).chain(self.sign_in_code.iter()).cloned().collect::<Vec<_>>();
+            let fields = self.inputs.iter().flatten().chain(self.sign_in.iter().flatten()).chain(self.sign_in_code.iter()).chain(self.ios_password.iter()).cloned().collect::<Vec<_>>();
             for input in fields {
                 input.update(cx, |_, cx| cx.notify());
             }
@@ -1423,6 +1443,7 @@ pub fn run(app: Kind) {
                     inputs: None,
                     sign_in: None,
                     sign_in_code: None,
+                    ios_password: None,
                     why_sign_in: false,
                     username: username.clone(),
                     pin,

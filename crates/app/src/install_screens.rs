@@ -809,6 +809,63 @@ fn wait_pwned(device: &orchard_flow::Device, failed: u32, restarting: bool, cx: 
     column().child(head).child(panel.child(steps_natural(STEPS))).child(links)
 }
 
+/// The installer takes the device from its own jailbroken iOS into kDFU
+/// mode (kloader over SSH), then waits for it there. `problem`: why the
+/// last try didn't get there; Try again needs it running iOS.
+fn entering_kdfu(installer: &mut Installer, device: &orchard_flow::Device, left: bool, problem: Option<&str>, connected: bool, cx: &mut Context<Installer>) -> Div {
+    if let Some(problem) = problem {
+        let mut again = actions().child(gated("kdfu-again", "Try again", connected, Event::Retry, cx));
+        if !connected {
+            again = again.child(div().ml(px(16.)).text_size(px(13.)).text_color(c(AMBER)).child(orchard_flow::for_device("Start your iPad normally and unlock it, then try again.")));
+        }
+        return column()
+            .child(header("It didn't get into kDFU mode", device.name.clone(), RED))
+            .child(div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(problem.to_owned()))
+            .child(again)
+            .child(crate::details::details(installer, cx));
+    }
+    const STARTING: &[Step] = &[
+        Step { parts: &[Part::Text("Leave it connected and unlocked")], duration: None },
+        Step { parts: &[Part::Text("The screen goes dark: that is kDFU mode starting")], duration: None },
+    ];
+    const WAITING: &[Step] = &[
+        Step { parts: &[Part::Text("Leave it connected. The screen stays dark.")], duration: None },
+        Step { parts: &[Part::Text("It shows up in kDFU mode within a few minutes. This window moves on by itself.")], duration: None },
+    ];
+    let (title, subtitle, steps) = if left {
+        ("Waiting for kDFU mode", orchard_flow::for_device("Your iPad left iPadOS."), WAITING)
+    } else {
+        ("Entering kDFU mode", orchard_flow::for_device("Your iPad runs a jailbroken iPadOS: the installer signs in over the cable and starts kloader, which restarts it into kDFU mode."), STARTING)
+    };
+    column().child(header(title, subtitle, TITLE)).child(steps_natural(steps)).child(crate::details::details(installer, cx))
+}
+
+/// iOS's root password, for the sign-in over the cable that starts
+/// kloader. It goes only to the device.
+fn kdfu_password(installer: &Installer, problem: Option<&str>, ready: bool, cx: &mut Context<Installer>) -> Div {
+    let mut head = header("Enter the root password", orchard_flow::for_device("The installer signs in to your iPad over the cable as root to start kDFU mode. A jailbroken iPadOS uses alpine unless you changed it. The password goes only to your iPad."), TITLE);
+    if let Some(problem) = problem {
+        head = head.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(problem.to_owned()));
+    }
+    let mut form = div().w_full().flex().flex_col().bg(c(PANEL)).border_1().border_color(c(PANEL_LINE));
+    if let Some(field) = installer.ios_password.clone() {
+        form = form.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(div().w(px(130.)).flex_none().text_size(px(14.)).text_color(c(TEXT)).child("Root password"))
+                .child(div().flex_1().child(field.into_any_element())),
+        );
+    }
+    let buttons = actions().child(gated("kdfu-sign-in", "Continue", ready, Event::Continue, cx));
+    column().gap(px(22.)).child(head).child(form).child(buttons)
+}
+
 /// 7.6: the helper app is signed and installed.
 fn helper_installing(installer: &mut Installer, cx: &mut Context<Installer>) -> Div {
     const STEPS: &[Step] = &[
@@ -1389,6 +1446,14 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         }
         State::HelperSteps { .. } => helper_steps(installer.flow.helper() == Some(orchard_flow::Helper::Amethyst), cx).into_any_element(),
         State::WaitPwned { device, failed, restarting, .. } => wait_pwned(device, *failed, *restarting, cx).into_any_element(),
+        State::EnteringKdfu { device, left, problem, .. } => {
+            let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
+            entering_kdfu(installer, device, *left, problem.as_deref(), connected, cx).into_any_element()
+        }
+        State::KdfuPassword { problem, password, .. } => {
+            let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
+            kdfu_password(installer, problem.as_deref(), !password.is_empty() && connected, cx).into_any_element()
+        }
         State::ChooseSplit { layout, omarchy_gb, approved, .. } => {
             installer.layout = Some(layout.clone());
             let seconds = installer.seconds();
