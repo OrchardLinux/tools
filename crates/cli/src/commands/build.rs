@@ -155,6 +155,11 @@ fn attached_board(global: &Global, root: &Path) -> Option<String> {
 }
 
 impl BuildArgs {
+    /// The Pongo image explicitly selected for this build or RAM boot.
+    pub fn pongo(&self) -> Option<&Path> {
+        self.pongo.as_deref()
+    }
+
     /// The loader given to use as it is.
     pub fn loader(&self) -> Option<&Path> {
         self.loader.as_deref()

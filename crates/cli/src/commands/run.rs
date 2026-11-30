@@ -247,6 +247,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if let Some(cache) = &global.cache {
         options.cache = cache.clone();
     }
+    options.pongo = args.build.pongo().map(Path::to_owned);
     options.boot = args.boot.clone().or(args.short.route().map(str::to_owned));
     if args.busy_cpu {
         orchard_runtime::flags::set_busy_cpu();

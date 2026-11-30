@@ -42,6 +42,8 @@ fn a_project_is_the_default_and_takes_the_builds_options() {
     let given = args(&["payload", "--device", "j71b", "--no-build", "--checkra1n"]);
     assert_eq!(given.build.directory(), Path::new("payload"));
     assert!(given.no_build);
+    let given = args(&["payload", "--device", "j85", "--no-build", "--pongo", "known-good.bin"]);
+    assert_eq!(given.build.pongo(), Some(Path::new("known-good.bin")));
 }
 
 #[test]
