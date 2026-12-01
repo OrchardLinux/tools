@@ -179,7 +179,15 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, busy_cpu: bool) -> Resul
     let seconds = tool.port_reset.or_else(|| env("ORCHARD_PORT_RESET_SECONDS")?.parse::<f64>().ok().map(|s| s.clamp(0., 15.).round() as u8)).unwrap_or(10);
     Ok(Some(orchard_flow::Options {
         helper,
-        start: None,
+        // The route named with --boot (or its short forms, or ORCHARD_BOOT):
+        // the flow has to know it too, since it decides by it whether other
+        // devices on USB hold a start up (the ibss route is addressed).
+        start: orchard_runtime::flags::chosen_boot().or_else(|| env("ORCHARD_BOOT")).and_then(|b| match b.as_str() {
+            "ibss" => Some(orchard_flow::Start::Ibss),
+            "checkra1n" => Some(orchard_flow::Start::Checkra1n),
+            "palera1n" => Some(orchard_flow::Start::Palera1n),
+            _ => None,
+        }),
         palera1n: if two { Palera1n::Two } else { Palera1n::Three },
         port_reset: (seconds > 0).then_some(seconds),
         busy_cpu: busy_cpu || orchard_runtime::flags::busy_cpu(),
