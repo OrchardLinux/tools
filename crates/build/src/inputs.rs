@@ -260,6 +260,9 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
     if request.wants("m1n1") || request.wants("m1n1-armv7") {
         let m1n1 = match &request.m1n1 {
             Some(given) => given.clone(),
+            // The published plain binary is cached alone. ARMv7 releases need
+            // the companion Mach-O files from the same component recipe.
+            None if request.wants("m1n1-armv7") => components::build_m1n1(build)?,
             None => match published::m1n1(build)? {
                 Some(found) => found,
                 None => components::build_m1n1(build)?,
