@@ -156,8 +156,8 @@ pub struct KdfuFlags {
     /// Don't take a device running iOS into kDFU; wait for it in kDFU instead
     #[arg(long)]
     pub no_kloader: bool,
-    /// The kloader to copy to the device (ios-kloader/build.sh's output);
-    /// otherwise ORCHARD_KLOADER, else the published build
+    /// A kloader to copy to the device instead of Orchard's embedded build
+    /// (ios-kloader/build.sh's output)
     #[arg(long, value_name = "FILE")]
     pub kloader: Option<PathBuf>,
     /// iOS's root password (alpine unless it was changed): a file, or - for

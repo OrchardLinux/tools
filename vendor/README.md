@@ -12,8 +12,9 @@ process. Each source keeps its licence text beside it.
 | [kloader](https://github.com/axi0mX/ios-kexec-utils) (winocm, xerub; `vendor/kloader`) | `7489a645eed2672beb6a895cfd2d6de928aee93c` | GPL-2.0-or-later |
 
 kloader is not compiled by `build.rs`: it runs on the device, inside a
-jailbroken 32-bit iOS, and `ios-kloader/build.sh` builds it (macOS, Xcode,
-ldid) with Orchard's patch. See `vendor/kloader/README.md`.
+jailbroken 32-bit iOS. `ios-kloader/build.sh` builds it (macOS, Xcode, ldid)
+with Orchard's patch; the verified result is embedded in the runtime so a
+user does not need Xcode. See `vendor/kloader/README.md`.
 
 The chip IM4M manifests are Apple-signed and so neither in this repository nor
 in the binaries: an IMG4 chain downloads its chip's from

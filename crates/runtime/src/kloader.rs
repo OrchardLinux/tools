@@ -24,7 +24,9 @@
 //!
 //! kloader is Orchard's build of winocm's and xerub's source
 //! (`vendor/kloader`, GPL-2.0-or-later) with the wake patch
-//! (`ios-kloader/build.sh`).
+//! (`ios-kloader/build.sh`). The verified build is embedded in Orchard so
+//! a person only has to jailbreak iOS and install OpenSSH; `--kloader`
+//! remains an override for development.
 use crate::exec::Executor;
 use crate::usbmux;
 use orchard_boards::catalog::Catalog;
@@ -54,16 +56,11 @@ const EXITED: &str = "ORCHARD-KLOADER-EXITED";
 /// The default root password of a jailbroken iOS.
 pub const DEFAULT_PASSWORD: &str = "alpine";
 
-/// A kloader build published with a release, checked against its hash.
-pub struct Published {
-    pub url: &'static str,
-    pub bytes: u64,
-    pub sha256: &'static str,
-}
-
-/// The published build, once there is one; until then `--kloader FILE`
-/// (or ORCHARD_KLOADER) gives `ios-kloader/build.sh`'s output.
-pub const PUBLISHED: Option<Published> = None;
+/// Reproducible output of `ios-kloader/build.sh`, built from the vendored
+/// GPL source and Orchard's RTC-wake patch. This is a device executable,
+/// independent of the computer that runs Orchard.
+const EMBEDDED: &[u8] = include_bytes!("../assets/kloader-armv7-ios");
+pub const EMBEDDED_SHA256: &str = "8f838261f82efdacf88784dee23d60cd51683d7a23f4568517590389a9f16d4f";
 
 static PASSWORD: Mutex<Option<String>> = Mutex::new(None);
 static BINARY: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -125,19 +122,13 @@ pub fn is_raw_arm_image(data: &[u8]) -> bool {
     data.len() > 0x1000 && data.get(..4) == Some(&[0x0e, 0x00, 0x00, 0xea])
 }
 
-/// The kloader to copy: the one given, else ORCHARD_KLOADER, else the
-/// published build.
-fn kloader(executor: &Executor) -> Result<Vec<u8>> {
+/// The kloader to copy: the one given, else ORCHARD_KLOADER, else Orchard's
+/// embedded, signed ARMv7 build.
+fn kloader() -> Result<Vec<u8>> {
     let given = BINARY.lock().expect("kloader binary").clone().or_else(|| std::env::var_os("ORCHARD_KLOADER").map(PathBuf::from));
-    let bytes = match (given, PUBLISHED) {
-        (Some(path), _) => std::fs::read(&path).map_err(|e| Error::from(e).context(&path.display().to_string()))?,
-        (None, Some(p)) => {
-            let receipt = orchard_boards::release::Receipt { url: p.url.into(), bytes: p.bytes, sha256: p.sha256.into(), expanded_bytes: None };
-            std::fs::read(executor.download(&receipt)?)?
-        }
-        (None, None) => {
-            return Err(Error::new(Code::NotFound, "no kloader build is published yet").hint("build one with ios-kloader/build.sh (macOS) and give it with --kloader FILE"));
-        }
+    let bytes = match given {
+        Some(path) => std::fs::read(&path).map_err(|e| Error::from(e).context(&path.display().to_string()))?,
+        None => EMBEDDED.to_vec(),
     };
     if !is_armv7_macho(&bytes) {
         return Err(Error::new(Code::Format, "kloader is not a 32-bit ARM executable for iOS"));
@@ -403,7 +394,7 @@ pub fn enter(executor: &Executor, udid: &str, board: &str, password: Option<Stri
 fn run(executor: &Executor, udid: &str, board: &str, password: Option<String>, say: &dyn Fn(&str)) -> Result<Outcome> {
     say("Preparing the patched iBSS");
     let ibss = ibss(executor, board)?;
-    let kloader = kloader(executor)?;
+    let kloader = kloader()?;
 
     say("Connecting to iOS over the cable");
     if !ssh_answers(udid) {
@@ -529,9 +520,15 @@ mod tests {
 
     #[test]
     fn the_built_kloader_matches_the_built_ibss_contract() {
+        use sha2::{Digest, Sha256};
+
         // The patch's success line is what the launch waits for.
         let patch = include_str!("../../../ios-kloader/orchard-wake.patch");
         assert!(patch.contains("orchard: RTC wakes scheduled"));
         assert!(patch.contains("if (argc == 4 && !strcmp(argv[1], \"-w\"))"));
+        assert!(is_armv7_macho(EMBEDDED));
+        assert_eq!(EMBEDDED.len(), 53_312);
+        let actual: String = Sha256::digest(EMBEDDED).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(actual, EMBEDDED_SHA256);
     }
 }
