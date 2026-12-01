@@ -13,6 +13,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 - On Linux, running Orchard as root leaves the USB access rule for your
   regular account in place.
+- On iOS 12 to 14, the way into DFU mode for the split starts from iOS
+  itself instead of recovery mode, where checkra1n reset an iPhone 7
+  every time.
 
 ### Command line
 
