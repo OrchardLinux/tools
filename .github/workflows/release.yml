@@ -14,6 +14,14 @@ name: Build and release
 #   stamp its installer from it. Releasing is a pull request that changes the
 #   version and adds its changelog section.
 # - A tag v<version> pushed by hand is released the same way.
+# - The binaries are built once for their sources: the build key is a hash of
+#   everything they are compiled from (crates/, vendor/, companion/,
+#   Cargo.toml with the version, Cargo.lock, the toolchain and BUILD_RECIPE).
+#   A run whose key an earlier run of the same branch already built (main,
+#   for a tag) takes that run's binaries instead of compiling, and only tests,
+#   packages and publishes: a change to install.sh, packaging, docs or the
+#   changelog publishes in minutes. Published builds name the commit their
+#   binaries were compiled from (BUILD), which `orchard update` compares.
 # A distribution stamps the installer from a release (packaging/stamp.py).
 
 on:
@@ -41,25 +49,30 @@ env:
   # fraction of the size. The build cache's key covers every CARGO_ variable.
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
+  # Part of the build key: change it when the build jobs' commands or
+  # settings change (toolchain, targets, MACOSX_DEPLOYMENT_TARGET, flags), so
+  # that the next run compiles instead of taking older binaries.
+  BUILD_RECIPE: '1'
 
 jobs:
   plan:
     name: Decide what this run publishes
     runs-on: ubuntu-22.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read  # find an earlier run's builds
     outputs:
       version: ${{ steps.plan.outputs.version }}
       release: ${{ steps.plan.outputs.release }}
       nightly: ${{ steps.plan.outputs.nightly }}
+      key: ${{ steps.builds.outputs.key }}
+      source-run: ${{ steps.builds.outputs.source-run }}
     steps:
+      # The whole tree: the build key hashes the sources.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          sparse-checkout: |
-            Cargo.toml
-            CHANGELOG.md
-            packaging/changelog-section.sh
-          sparse-checkout-cone-mode: false
 
       # A version without its tag is a release to be: on main it is released,
       # in a pull request it is checked, so that the merge can release it.
@@ -107,6 +120,53 @@ jobs:
             echo "release=$release"
             echo "nightly=$nightly"
           } >> "$GITHUB_OUTPUT"
+
+      # The build key, and the newest earlier run that built it. Only runs of
+      # this workflow in this repository, of the same branch and not of a
+      # pull request count (a tag takes main's): binaries that are published
+      # come only from code that was on the branch publishing them. That run
+      # must have kept every build; otherwise this run compiles them all, so
+      # that every binary of a run comes from one commit.
+      - name: Find the builds of these sources
+        id: builds
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCES: ${{ hashFiles('crates/**', 'vendor/**', 'companion/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          REPO_ID: ${{ github.repository_id }}
+          WORKFLOW: ${{ github.workflow_ref }}
+        run: |
+          [[ -n "$SOURCES" ]] || { echo "The sources hashed to nothing" >&2; exit 1; }
+          key=$(printf '%s %s\n' "$BUILD_RECIPE" "$SOURCES" | sha256sum | cut -c1-32)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          branch=$GITHUB_REF_NAME
+          [[ "$GITHUB_REF" == refs/tags/* ]] && branch=main
+          # .github/workflows/release.yml, from OWNER/REPO/.github/...@ref
+          path=${WORKFLOW#"$GITHUB_REPOSITORY"/}
+          path=${path%@*}
+          runs=
+          for name in build-macos-aarch64-apple-darwin build-macos-x86_64-apple-darwin build-linux-x86_64 build-linux-aarch64; do
+            found=$(timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name-$key&per_page=100" \
+              --jq ".artifacts[] | select(.expired | not) | .workflow_run
+                    | select(.head_repository_id == $REPO_ID and .head_branch == \"$branch\") | .id" | sort -u) || found=
+            if [[ -z "$runs" ]]; then runs=$found; else runs=$(comm -12 <(echo "$runs") <(echo "$found")); fi
+            [[ -n "$runs" ]] || break
+          done
+          # A failed lookup only means compiling.
+          while read -r run; do
+            [[ -n "$run" ]] || continue
+            # The run itself, as GitHub records it, not as its artifacts say.
+            read -r run_path event head repo < <(timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" </dev/null \
+              --jq '[.path, .event, .head_branch, .head_repository.full_name] | @tsv') || continue
+            if [[ "$run_path" == "$path" && "$head" == "$branch" && "$repo" == "$GITHUB_REPOSITORY" \
+                  && ( "$event" == push || "$event" == workflow_dispatch ) ]]; then
+              echo "source-run=$run" >> "$GITHUB_OUTPUT"
+              echo "::notice::These sources were built by run $run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run; this run takes its binaries."
+              exit 0
+            fi
+          done < <(sort -rn <<< "$runs")
+          echo "::notice::No earlier run built these sources ($key); this run compiles them."
 
   test:
     name: Test on ${{ matrix.name }}
@@ -192,7 +252,9 @@ jobs:
 
   companion:
     name: Build the iPad companion
-    if: github.event_name != 'pull_request'
+    needs: plan
+    # Not when an earlier run's binaries are taken: they carry the companion.
+    if: github.event_name != 'pull_request' && needs.plan.outputs.source-run == ''
     # An Intel Mac: GitHub is short of arm64 Mac runners and drops a job that
     # gets none within 15 minutes (as gaster's and resize-apfs's builds do).
     runs-on: macos-15-intel
@@ -241,7 +303,7 @@ jobs:
   # of each binary is most of the time.
   macos:
     name: Build for macOS ${{ matrix.target }}
-    needs: companion
+    needs: [plan, companion]
     # Built for an explicit target, so the result is the same on either kind
     # of Mac; an Intel one because arm64 runners are short (see companion).
     runs-on: macos-15-intel
@@ -280,18 +342,29 @@ jobs:
           cargo build --release -p orchard-cli --target ${{ matrix.target }}
           mkdir -p out
           cp target/${{ matrix.target }}/release/{orchard-installer,orchard-launcher,orchard} out/
+          printf '%s\n' "$ORCHARD_BUILD" > out/BUILD
 
+      # Named by the build key: a later run of the same sources takes it.
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: macos-${{ matrix.target }}
+          name: build-macos-${{ matrix.target }}-${{ needs.plan.outputs.key }}
           path: out
           if-no-files-found: error
 
   macos-package:
     name: Package for macOS
-    needs: macos
+    needs: [plan, macos]
+    # This run's builds, or the earlier run's that built the same sources.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && github.event_name != 'pull_request'
+      && (needs.macos.result == 'success' || (needs.macos.result == 'skipped' && needs.plan.outputs.source-run != ''))
     runs-on: macos-15-intel
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read  # an earlier run's builds
+    env:
+      KEY: ${{ needs.plan.outputs.key }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -299,17 +372,24 @@ jobs:
 
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
-          pattern: macos-*
+          pattern: build-macos-*-${{ needs.plan.outputs.key }}
           path: built
+          run-id: ${{ needs.plan.outputs.source-run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.source-run != '' && github.token || '' }}
 
       # Where packaging/build-macos.sh looks; artifacts don't keep the mode.
+      # Both halves come from one commit, which BUILD names.
       - name: Put the builds in place
         run: |
+          mkdir -p out/generic
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             mkdir -p "target/$target/release"
-            cp "built/macos-$target"/* "target/$target/release/"
+            cp "built/build-macos-$target-$KEY"/orchard* "target/$target/release/"
             chmod +x "target/$target/release"/*
           done
+          cmp "built/build-macos-aarch64-apple-darwin-$KEY/BUILD" "built/build-macos-x86_64-apple-darwin-$KEY/BUILD"
+          cp "built/build-macos-aarch64-apple-darwin-$KEY/BUILD" out/generic/BUILD
+          echo "Built from $(cat out/generic/BUILD)"
 
       # The command line, as a person first meets it: installed by install.sh,
       # then used without a device. One file for Apple Silicon and Intel,
@@ -337,11 +417,12 @@ jobs:
             out/generic/*-macOS.zip
             out/generic/orchard-macos
             out/generic/VERSION
+            out/generic/BUILD
           if-no-files-found: error
 
   linux:
     name: Build for Linux ${{ matrix.arch }}
-    needs: companion
+    needs: [plan, companion]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -382,22 +463,73 @@ jobs:
         run: |
           cargo build --release -p orchard-installer-app
           cargo build --release -p orchard-cli
+          mkdir -p out
+          cp target/release/{orchard-installer,orchard-launcher,orchard} out/
+          printf '%s\n' "$ORCHARD_BUILD" > out/BUILD
+
+      # Named by the build key: a later run of the same sources takes it.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: build-linux-${{ matrix.arch }}-${{ needs.plan.outputs.key }}
+          path: out
+          if-no-files-found: error
+
+  linux-package:
+    name: Package for Linux ${{ matrix.arch }}
+    needs: [plan, linux]
+    # This run's builds, or the earlier run's that built the same sources.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && github.event_name != 'pull_request'
+      && (needs.linux.result == 'success' || (needs.linux.result == 'skipped' && needs.plan.outputs.source-run != ''))
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read  # an earlier run's builds
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: build-linux-${{ matrix.arch }}-${{ needs.plan.outputs.key }}
+          path: built
+          run-id: ${{ needs.plan.outputs.source-run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.source-run != '' && github.token || '' }}
+
+      # Artifacts don't keep the mode.
+      - name: Put the builds in place
+        run: |
+          chmod +x built/orchard*
           mkdir -p out/linux
           for bin in orchard-installer orchard-launcher; do
-            cp "target/release/$bin" "out/linux/$bin-${{ matrix.arch }}"
+            cp "built/$bin" "out/linux/$bin-$ARCH"
           done
-          out/linux/orchard-launcher-${{ matrix.arch }} --version
+          echo "Built from $(cat built/BUILD)"
+          "out/linux/orchard-launcher-$ARCH" --version
 
       # The command line, as a person first meets it: installed by install.sh,
       # then used without a device.
       - name: Install and try the command line
-        run: packaging/smoke-cli.sh target/release/orchard
+        run: packaging/smoke-cli.sh built/orchard
 
       # After the smoke test: packaging starts out/generic afresh.
       - name: Package
         run: |
-          packaging/package-linux.sh ${{ matrix.arch }}
-          cp target/release/orchard out/generic/orchard-linux-${{ matrix.arch }}
+          packaging/package-linux.sh "$ARCH"
+          cp built/orchard "out/generic/orchard-linux-$ARCH"
+          cp built/BUILD "out/generic/BUILD-linux-$ARCH"
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -406,11 +538,12 @@ jobs:
             out/generic/orchard-installer-linux-${{ matrix.arch }}
             out/generic/orchard-linux-${{ matrix.arch }}
             out/generic/Orchard-linux-${{ matrix.arch }}.tar.gz
+            out/generic/BUILD-linux-${{ matrix.arch }}
           if-no-files-found: error
 
   nightly:
     name: Publish the nightly
-    needs: [plan, macos-package, linux]
+    needs: [plan, macos-package, linux-package]
     # Runs whatever happened before it, so that a failed, cancelled or
     # skipped build fails it instead of leaving the nightly silently old.
     if: ${{ always() && needs.plan.outputs.nightly == 'true' }}
@@ -451,8 +584,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ github.sha }}
         run: |
+          # The commit the binaries were compiled from, the same for each.
+          for arch in x86_64 aarch64; do
+            cmp BUILD "BUILD-linux-$arch"
+          done
+          COMMIT=$(cat BUILD)
           # The install scripts: orchard's own (this nightly's builds), and
           # the distributions' template with its stamp.
           sed 's|releases/latest/download}|releases/download/nightly}|' ../source/install.sh > install.sh
@@ -463,7 +600,6 @@ jobs:
           for asset in "${assets[@]}"; do
             test -s "$asset"
           done
-          printf '%s\n' "$COMMIT" > BUILD
           sha256sum "${assets[@]}" BUILD > SHA256SUMS
           notes="orchard, the command line, built from $COMMIT. Install or update: \`curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh\`"
           # The tag moves with each build; the assets are replaced, the
@@ -482,7 +618,7 @@ jobs:
 
   release:
     name: Publish the release
-    needs: [plan, test, macos-package, linux]
+    needs: [plan, test, macos-package, linux-package]
     # Runs whatever happened before it, so that a failed, cancelled or
     # skipped job fails the release: it never publishes partial assets.
     if: ${{ always() && needs.plan.outputs.release == 'true' }}
@@ -532,8 +668,12 @@ jobs:
             echo "The build's version $(cat VERSION) isn't $VERSION" >&2
             exit 1
           fi
-          # The commit: `orchard update` compares it with its own.
-          printf '%s\n' "$GITHUB_SHA" > BUILD
+          # The commit the binaries were compiled from (this one, or an
+          # earlier one with the same sources): `orchard update` compares it
+          # with its own. The same for each build.
+          for arch in x86_64 aarch64; do
+            cmp BUILD "BUILD-linux-$arch"
+          done
           assets=(Orchard-Installer-macOS.zip Orchard-macOS.zip
                   orchard-installer-linux-{x86_64,aarch64} Orchard-linux-{x86_64,aarch64}.tar.gz
                   orchard-macos orchard-linux-{x86_64,aarch64} VERSION BUILD
