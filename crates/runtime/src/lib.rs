@@ -369,6 +369,18 @@ impl Watcher {
         orchard_usb::others(&listing, target).into_iter().cloned().collect()
     }
 
+    /// Whether a listed device is `target` itself: by its ECID where both
+    /// are known, else by the port the target was last seen at. Unlike an
+    /// empty `others`, this is not true of a device the rule merely ignores.
+    pub fn is_target(&self, device: &orchard_usb::Device, target: &DeviceId) -> bool {
+        let told = device.identity.udid.as_deref().and_then(|u| self.told.get(u)).and_then(|t| t.ecid.clone());
+        let ecid = device.identity.ecid.clone().or(told);
+        match (ecid.as_deref(), (!target.0.contains('-')).then_some(target.0.as_str())) {
+            (Some(a), Some(b)) => orchard_usb::ecid_key(a) == orchard_usb::ecid_key(b),
+            _ => self.locations.get(target).is_some_and(|at| *at == device.location),
+        }
+    }
+
     /// Identifies a listing and returns the events since the last one.
     pub fn see(&mut self, catalog: &Catalog, listing: &[orchard_usb::Device]) -> Vec<Event> {
         let mut now = Vec::new();
