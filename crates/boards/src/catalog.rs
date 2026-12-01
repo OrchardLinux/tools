@@ -145,6 +145,12 @@ pub enum Location {
     Member(String),
     /// A file in the system volume, relative to its root.
     System(String),
+    /// Hash-pinned region of a file in the IPSW system volume.
+    SystemRange {
+        path: String,
+        offset: u64,
+        bytes: u64,
+    },
     /// The decoded kernel (the Mach-O inside the IM4P), which is what a
     /// recipe's hash for it covers. `board` names another board's kernel by
     /// its device class, such as `n102ap`; `restore` another restore image,
@@ -168,6 +174,11 @@ impl std::fmt::Display for Location {
                 write!(f, "member {member} in {} {}", restore.version, restore.build)
             }
             Location::System(p) => write!(f, "system file {p}"),
+            Location::SystemRange {
+                path,
+                offset,
+                bytes,
+            } => write!(f, "system file {path}, {bytes} bytes at {offset}"),
             Location::Kernelcache { board, restore } => {
                 write!(f, "kernelcache")?;
                 if let Some(board) = board {
@@ -875,6 +886,7 @@ struct InputFile {
 struct InputLocation {
     zip: Option<String>,
     rootfs: Option<String>,
+    range: Option<[u64; 2]>,
     kernelcache: Option<KernelcacheFile>,
     restore: Option<Ipsw>,
 }
@@ -900,6 +912,7 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
     let InputLocation {
         zip,
         rootfs,
+        range,
         kernelcache,
         restore,
     } = input.ipsw;
@@ -921,12 +934,27 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
         )
         .context(format!("input {name}")));
     }
+    if range.is_some() && (rootfs.is_none() || input.sha256.is_none()) {
+        return Err(
+            Error::new(Code::Format, "a file range requires rootfs and sha256").context(&name),
+        );
+    }
     let location = match (zip, rootfs, kernelcache) {
         (Some(member), None, None) => match restore {
             Some(restore) => Location::MemberOf { member, restore },
             None => Location::Member(member),
         },
-        (None, Some(path), None) => Location::System(path),
+        (None, Some(path), None) => match range {
+            Some([offset, bytes]) if bytes > 0 && offset.checked_add(bytes).is_some() => {
+                Location::SystemRange {
+                    path,
+                    offset,
+                    bytes,
+                }
+            }
+            Some(_) => return Err(Error::new(Code::Format, "invalid file range").context(&name)),
+            None => Location::System(path),
+        },
         (None, None, Some(board)) => Location::Kernelcache { board, restore },
         _ => {
             return Err(Error::new(Code::Format, "needs exactly one location")
@@ -1187,6 +1215,39 @@ mod tests {
             let e = recipe(&refused).unwrap_err();
             assert_eq!(e.code, Code::Format);
             assert!(e.message.contains("needs its sha256 and a member or board"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn reads_a_pinned_range_of_a_system_file() {
+        let recipe = |input: &str| {
+            peripheral_recipe(&format!(
+                r#"{{"schema": 2, {IPSW}, "inputs": {{"pds": {input}}}, "outputs": []}}"#
+            ))
+        };
+        let read =
+            recipe(r#"{"ipsw": {"rootfs": "System/cache", "range": [4096, 168]}, "sha256": "ee"}"#)
+                .unwrap();
+        assert_eq!(
+            read.inputs["pds"].location,
+            Location::SystemRange {
+                path: "System/cache".into(),
+                offset: 4096,
+                bytes: 168
+            }
+        );
+        assert_eq!(
+            read.inputs["pds"].location.to_string(),
+            "system file System/cache, 168 bytes at 4096"
+        );
+        // A range is always pinned, never empty and never past the end of u64.
+        for refused in [
+            r#"{"ipsw": {"rootfs": "System/cache", "range": [0, 168]}}"#,
+            r#"{"ipsw": {"rootfs": "System/cache", "range": [0, 0]}, "sha256": "ee"}"#,
+            r#"{"ipsw": {"rootfs": "System/cache", "range": [18446744073709551615, 2]}, "sha256": "ee"}"#,
+            r#"{"ipsw": {"zip": "Firmware/x.im4p", "range": [0, 1]}, "sha256": "ee"}"#,
+        ] {
+            assert_eq!(recipe(refused).unwrap_err().code, Code::Format, "{refused}");
         }
     }
 

@@ -199,7 +199,7 @@ impl Firmware {
             Location::Member(member) | Location::MemberOf { member, .. } => {
                 self.member(member, limit)?
             }
-            Location::System(path) => {
+            Location::System(path) | Location::SystemRange { path, .. } => {
                 let class = self
                     .manifest
                     .identity_for(board.chip, board.board)?
@@ -211,7 +211,24 @@ impl Firmware {
                     volume: None,
                     path: &format!("/{path}"),
                 };
-                self.read(&at, limit)?
+                if let Location::SystemRange { offset, bytes, .. } = &input.location {
+                    if *bytes > limit {
+                        return Err(Error::new(Code::TooLarge, "file range exceeds size limit"));
+                    }
+                    // Bound the source as well as the returned bytes for remote disk images.
+                    let file = self.read(&at, 512 << 20)?;
+                    let start = usize::try_from(*offset).ok();
+                    let end = offset
+                        .checked_add(*bytes)
+                        .and_then(|n| usize::try_from(n).ok());
+                    start
+                        .zip(end)
+                        .and_then(|(a, b)| file.get(a..b))
+                        .ok_or_else(|| Error::new(Code::Format, "range outside system file"))?
+                        .to_vec()
+                } else {
+                    self.read(&at, limit)?
+                }
             }
             Location::Kernelcache { board: named, .. } => {
                 // Another board's kernel by its device class; it need not be
