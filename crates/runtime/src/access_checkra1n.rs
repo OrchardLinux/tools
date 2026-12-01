@@ -483,6 +483,26 @@ const COMPANION: &str = "/private/var/OrchardCompanion";
 /// `system` for what is installed. With `ecid`, only that device is started.
 pub fn companion(executor: &Executor, soc: &str, ecid: Option<&str>, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
     let (udid, ssh) = start(executor, soc, ecid)?;
+    put_helper(udid, ssh, helper, token, system)
+}
+
+/// The UDID of the device with this ECID when iOS on it already runs as
+/// checkra1n started it (its SSH server answers): an installer started again
+/// goes on from there, without another round through DFU mode.
+pub fn running(ecid: &str) -> Option<String> {
+    ssh_answers(Some(ecid)).ok().flatten()
+}
+
+/// Puts the companion's helper on a device checkra1n has started and starts
+/// it. A helper an earlier session left is stopped first; a split it was
+/// doing is in the engine's journal, and the new helper goes on with it.
+pub fn companion_on(udid: String, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
+    let ssh = Ssh::open(&udid)?;
+    put_helper(udid, ssh, helper, token, system)
+}
+
+/// The helper onto the device over `ssh`, and started there.
+fn put_helper(udid: String, ssh: Ssh, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
     let (program, pidfile) = (format!("{COMPANION}/orchard-companion"), format!("{COMPANION}/helper.pid"));
     ssh.must(
         &format!("if [ -f {pidfile} ]; then kill \"$(cat {pidfile})\" 2>/dev/null; fi; rm -rf {COMPANION}; umask 077; mkdir -p {COMPANION}"),
