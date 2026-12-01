@@ -738,9 +738,19 @@ impl<O: Observer> Driver<O> {
                                 // The token of the helper that runs there: the
                                 // helper app's on the route without DFU, else
                                 // the overlay's.
+                                // A helper this run put there through checkra1n's SSH has its
+                                // own token, whatever the flow makes of the helper just now
+                                // (before the device's version is known it names none, and
+                                // the overlay's token then took the place of the right one:
+                                // the helper refused every connection). With checkra1n chosen
+                                // there is no overlay, so no token until that helper runs.
+                                let ours = self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone());
+                                let chosen = flow.options.helper == Some(orchard_flow::Helper::Checkra1n);
                                 let token = |udid: &str| match flow.helper() {
+                                    _ if ours.is_some() => ours.clone(),
                                     Some(orchard_flow::Helper::Dopamine) => crate::helper_app::token(&self.executor, udid),
-                                    Some(orchard_flow::Helper::Checkra1n) => self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone()),
+                                    Some(orchard_flow::Helper::Checkra1n) => None,
+                                    _ if chosen => None,
                                     _ => self.executor.companion_token(),
                                 };
                                 if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
