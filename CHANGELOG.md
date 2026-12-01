@@ -7,6 +7,16 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- A board that enters kDFU from its own jailbroken iOS (the iPhone 5)
+  is taken there by the installer and the launcher: kloader over SSH,
+  then the ibss route, asking for iOS's root password where no key
+  signs in (`--kloader`, `--ios-key`, `--ios-password-file`,
+  `--no-kloader`).
+
 ## [0.4.5] - 2026-12-09
 
 ### Command line
