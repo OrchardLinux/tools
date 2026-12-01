@@ -14,8 +14,9 @@ the device's own boot partition and starts one.
   row; Esc or q leaves without starting. Without a terminal the default
   starts.
 - `--list` prints the systems (id, title, kernel, which is the default) and
-  starts nothing. The device stays in m1n1; to start a system, put it in DFU
-  mode again.
+  starts nothing. The device stays in m1n1.
+- `--from-proxy` uses an already connected m1n1. Run `orchard launch --from-proxy --list`, then
+  `orchard launch --from-proxy --entry ID` to start the chosen entry in the same session.
 - `--entry ID` starts exactly that entry. An unknown id ends the run with
   exit status 2.
 - **Nothing installed**: exit status 6.
