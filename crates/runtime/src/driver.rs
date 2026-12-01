@@ -11,6 +11,7 @@ use orchard_boards::catalog::Catalog;
 use orchard_cache::Result;
 use orchard_flow::{step, App, Effect, Event, Flow, UsbMode};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -173,6 +174,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         app_options: orchard_flow::Options::default(),
         login: Default::default(),
         checkra1n: Default::default(),
+        picking_up: Default::default(),
         executor,
         events: tx,
         observer,
@@ -245,6 +247,7 @@ struct Driver<O: Observer> {
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
     checkra1n: std::sync::Arc<std::sync::Mutex<Option<crate::access_checkra1n::Companion>>>,
+    picking_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
     observer: O,
 }
 
@@ -637,6 +640,40 @@ impl<O: Observer> Driver<O> {
                             if let Event::Attached { device, mode: UsbMode::Normal } = seen {
                                 if let Some(udid) = watcher.udid(&device.id) {
                                     self.udids.insert(device.id.clone(), udid);
+                                }
+                                // iOS as checkra1n started it, from a session before this
+                                // one (the installer was started again): the helper is put
+                                // there now, and the flow picks up at the split when it
+                                // answers, without another round through DFU mode, which
+                                // would restart the device under a split that may be running.
+                                let ours = self.only.as_ref().is_some_and(|only| only.ecid.is_some());
+                                if ours && flow.options.helper == Some(orchard_flow::Helper::Checkra1n) && {
+                                    let slot = self.checkra1n.lock().expect("checkra1n");
+                                    slot.is_none() && self.picking_up.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
+                                } {
+                                    let (events, jobs, slot, device) = (self.events.clone(), self.companion_jobs.clone(), self.checkra1n.clone(), device.clone());
+                                    let picking_up = self.picking_up.clone();
+                                    std::thread::spawn(move || {
+                                        let Some(udid) = crate::access_checkra1n::running(&device.id.0) else {
+                                            picking_up.store(false, SeqCst);
+                                            return;
+                                        };
+                                        let token = crate::overlay::Identity::random().token_hex();
+                                        let started = crate::overlay::Companion::embedded()
+                                            .and_then(|companion| crate::access_checkra1n::companion_on(udid, &companion.helper, &token, orchard_flow::system_name()));
+                                        match started {
+                                            Ok(session) => {
+                                                let mut slot = slot.lock().expect("checkra1n");
+                                                if slot.is_none() {
+                                                    let udid = session.udid.clone();
+                                                    *slot = Some(session);
+                                                    let _ = jobs.send(CompanionJob::Attach { udid, device, token });
+                                                }
+                                            }
+                                            Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),
+                                        }
+                                        picking_up.store(false, SeqCst);
+                                    });
                                 }
                             }
                         }
