@@ -670,10 +670,15 @@ impl<O: Observer> Driver<O> {
                             }
                         }
                         // Other Apple devices besides the one being worked on:
-                        // neither app goes on until they're gone.
+                        // neither app goes on until they're gone. An explicit
+                        // --ecid/--location isolates this run, so once that
+                        // device is known, unrelated connected devices do not
+                        // stop it.
                         {
                             let target = flow.state.device().map(|d| d.id.clone());
-                            let mut others = if target.is_none() && !unnamed.is_empty() {
+                            let mut others = if self.only.is_some() && target.is_some() {
+                                Vec::new()
+                            } else if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.
                                 listed_devices(&catalog, &watcher, &unnamed, None)
                             } else if watcher.others(&devices, target.as_ref()).is_empty() {

@@ -166,7 +166,7 @@ pub fn layout(product: &str) -> (Model, Sequence) {
 }
 
 /// The one device a run is for, named by the person: its ECID, the USB port
-/// it is at, or both. Every other device is one too many.
+/// it is at, or both. Other connected devices are outside this run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Only {
     pub ecid: Option<String>,
