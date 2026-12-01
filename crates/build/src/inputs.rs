@@ -255,6 +255,7 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
             // A given or built m1n1 has it beside it; a published one is
             // a download of its own.
             let beside = components::m1n1_armv7(&m1n1);
+            let published_armv7 = request.m1n1.is_none() && beside.is_err();
             let armv7 = match (&request.m1n1, beside) {
                 (None, Err(_)) => match published::m1n1_armv7(build)? {
                     Some(found) => found,
@@ -263,6 +264,31 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
                 (_, beside) => beside?,
             };
             shared.insert("m1n1_armv7".to_owned(), json!(absolute(&armv7)?));
+            // Each board whose boot route ends in m1n1 gets its own build
+            // where the producer has one, else the generic one.
+            let mut board_loaders = Map::new();
+            for name in selected {
+                let platform = platform::descriptor(root, name)?;
+                if platform.arch != "arm" {
+                    continue;
+                }
+                for board in boards[name].keys() {
+                    if components::takes_cascadia(root, &platform, board)? {
+                        continue;
+                    }
+                    let loader = match published_armv7 {
+                        true => match published::m1n1_armv7_for(build, board)? {
+                            Some(found) => found,
+                            None => components::m1n1_armv7_for(&components::build_m1n1(build)?, board)?,
+                        },
+                        false => components::m1n1_armv7_for(&m1n1, board)?,
+                    };
+                    board_loaders.insert(board.clone(), json!(absolute(&loader)?));
+                }
+            }
+            if !board_loaders.is_empty() {
+                shared.insert("m1n1_armv7_boards".to_owned(), Value::Object(board_loaders));
+            }
         }
     }
     if request.wants("pongo") {
