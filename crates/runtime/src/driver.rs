@@ -119,6 +119,8 @@ pub trait Observer: Send + 'static {
     fn stepped(&mut self, _flow: &Flow) {}
     /// The flow after every event.
     fn changed(&mut self, flow: &Flow);
+    /// A terminal install failure for which this front end only watches for iOS.
+    fn await_ios<'a>(&self, _state: &'a orchard_flow::State) -> Option<&'a orchard_flow::Device> { None }
     /// Each effect, before it is carried out.
     fn effect(&mut self, _effect: &Effect) {}
     /// Each USB event, before the flow sees it.
@@ -458,6 +460,9 @@ impl<O: Observer> Driver<O> {
                 _ => {}
             }
         }
+        if self.observer.await_ios(&next.state).is_some() {
+            let _ = self.jobs.send(Job::Close);
+        }
         self.observer.changed(&next);
         next
     }
@@ -502,6 +507,7 @@ impl<O: Observer> Driver<O> {
         // The devices this run holds, so that no other work touches them.
         let mut held = crate::held::Held::default();
         loop {
+            let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
             if kind != waiting.0 {
                 waiting = (kind, Instant::now(), false);
@@ -543,6 +549,15 @@ impl<O: Observer> Driver<O> {
                                     let _ = tx.send((udid, answers));
                                 });
                             }
+                        }
+                        // The CLI is ending this install. Leave the receiver alone: reopening it
+                        // cancels its reboot. Use the same USB and lockdown answers as Connect.
+                        if let Some(device) = &await_ios {
+                            if installing::back_in_ios(&watcher, &devices, &device.id) {
+                                self.feed(flow, Event::Attached { device: device.clone(), mode: UsbMode::Normal });
+                                return;
+                            }
+                            continue;
                         }
                         // A device unplugged starts again when it comes back.
                         let plugged: std::collections::BTreeSet<String> =
@@ -702,12 +717,15 @@ impl<O: Observer> Driver<O> {
                     }
                     Err(e) => {
                         self.observer.problem(&format!("usb: {e}"));
-                        flow = self.feed(flow, Event::UsbAccessDenied);
+                        if await_ios.is_none() {
+                            flow = self.feed(flow, Event::UsbAccessDenied);
+                        }
                     }
                 }
             }
             // User input and work results, as they come; USB every half second.
             match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(_) if await_ios.is_some() => {}
                 Ok(event) => flow = self.feed(flow, event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,

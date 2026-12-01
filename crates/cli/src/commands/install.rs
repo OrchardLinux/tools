@@ -727,6 +727,9 @@ fn kebab(debug: &str) -> String {
 struct Relay(mpsc::Sender<Flow>);
 
 impl Observer for Relay {
+    fn await_ios<'a>(&self, state: &'a State) -> Option<&'a orchard_flow::Device> {
+        returning_iphone(state)
+    }
     fn changed(&mut self, flow: &Flow) {
         let _ = self.0.send(flow.clone());
     }
@@ -776,6 +779,51 @@ fn finish(out: &mut Out, exit: Exit, code: &str, message: &str) -> ExitCode {
         }
     }
     ExitCode::from(exit as u8)
+}
+
+// InstallFailed comes from the install-system worker, after the install USB device appeared.
+fn returning_iphone(state: &State) -> Option<&orchard_flow::Device> {
+    match state {
+        State::InstallFailed { device } if device.board == "n42" => Some(device),
+        _ => None,
+    }
+}
+
+const PARTLY_WRITTEN: &str = "iOS and its data are untouched. The Linux partition is only partly written.";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IosReturn { Waiting, Back, StillAway }
+
+impl IosReturn {
+    fn step(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Waiting => ("waiting-for-ios", "The iPhone saves its flash state and restarts into iOS by itself (about 2 minutes). Run the install again when it is back in iOS."),
+            Self::Back => ("back-in-ios", "The iPhone is back in iOS."),
+            Self::StillAway => ("still-away", "The iPhone has not appeared in iOS."),
+        }
+    }
+
+    fn say(self, out: &mut Out) {
+        let (phase, message) = self.step();
+        out.sub(message);
+        out.event(json!({"event": "recovery", "phase": phase, "message": message}));
+    }
+}
+
+fn wait_for_ios(rx: &Receiver<Flow>, id: &orchard_flow::DeviceId, limit: Option<Duration>) -> IosReturn {
+    let start = Instant::now();
+    loop {
+        // Keep Ctrl-C responsive even for --wait 0.
+        let tick = Duration::from_millis(100);
+        let remaining = limit.map_or(tick, |d| d.saturating_sub(start.elapsed()).min(tick));
+        if remaining.is_zero() || INTERRUPTS.load(Ordering::SeqCst) > 0 {
+            return IosReturn::StillAway;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(flow) if matches!(flow.at, Some((ref at, UsbMode::Normal)) if at == id) => return IosReturn::Back,
+            Err(RecvTimeoutError::Disconnected) => return IosReturn::StillAway,
+            _ => {}
+        }
+    }
 }
 
 /// An asset that failed for good (after the runtime's own retries), if any:
@@ -1215,7 +1263,7 @@ impl Shared {
         }
         // Other Apple devices on USB: nothing goes on until they're gone, then
         // the current step is shown again.
-        if flow.refusing() {
+        if flow.refusing() && returning_iphone(&flow.state).is_none() {
             if flow.others != self.others_said {
                 self.others_said = flow.others.clone();
                 out.term.live(None);
@@ -2057,8 +2105,16 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 out.term.live(None);
                 out.term.blank();
                 out.fail(format!("{name} couldn't be installed"));
-                out.sub(orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched."));
-                out.muted(&why);
+                if let Some(phone) = returning_iphone(&flow.state) {
+                    out.sub(PARTLY_WRITTEN);
+                    out.muted(&why);
+                    IosReturn::Waiting.say(&mut out);
+                    let limit = (args.wait != 0).then(|| Duration::from_secs(args.wait));
+                    wait_for_ios(&rx, &phone.id, limit).say(&mut out);
+                } else {
+                    out.sub(orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched."));
+                    out.muted(&why);
+                }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
             }
             State::Starting { .. } => {
@@ -2598,6 +2654,31 @@ mod tests {
     fn sources_become_index_urls() {
         assert_eq!(index_for("omarchy-a"), "https://github.com/OrchardLinux/omarchy-a/releases/latest/download/index.toml");
         assert_eq!(index_for("https://x/index.toml"), "https://x/index.toml");
+    }
+
+    #[test]
+    fn failed_iphone_install_explains_the_reboot_and_retry() {
+        let (phase, message) = IosReturn::Waiting.step();
+        assert_eq!(phase, "waiting-for-ios");
+        assert_eq!(message, "The iPhone saves its flash state and restarts into iOS by itself (about 2 minutes). Run the install again when it is back in iOS.");
+        assert!(PARTLY_WRITTEN.contains("Linux partition is only partly written"));
+    }
+
+    #[test]
+    fn ios_wait_reports_the_same_phone_or_times_out() {
+        use orchard_flow::DeviceId;
+        let id = DeviceId("123".into());
+        let (tx, rx) = mpsc::channel();
+        let seen = |id: &str, mode| {
+            let mut flow = Flow::new();
+            flow.at = Some((DeviceId(id.into()), mode));
+            tx.send(flow).unwrap();
+        };
+        seen("456", UsbMode::Normal);
+        seen("123", UsbMode::Install);
+        assert_eq!(wait_for_ios(&rx, &id, Some(Duration::from_millis(10))).step().0, "still-away");
+        seen("123", UsbMode::Normal);
+        assert_eq!(wait_for_ios(&rx, &id, None).step().0, "back-in-ios");
     }
 
     #[test]
