@@ -46,6 +46,7 @@ pub struct BootFiles {
     pub kernel: Vec<u8>,
     pub initrd: Vec<u8>,
     pub tree: Vec<u8>,
+    pub install_args: &'static str,
 }
 
 /// What the add-on carries for this one device.
@@ -97,7 +98,9 @@ pub fn boot_files(layer: &[u8], devicetree: &str) -> Result<BootFiles> {
     if !missing.is_empty() {
         return Err(Error::new(Code::NotFound, format!("the platform layer lacks {}", missing.join(", "))));
     }
-    Ok(BootFiles { kernel: kernel.unwrap(), initrd: initrd.unwrap(), tree: tree.unwrap() })
+    // The N42 install has only been proven with one CPU online.
+    let install_args = if devicetree == "s5l8950x-n42.dtb" { "maxcpus=1" } else { "" };
+    Ok(BootFiles { kernel: kernel.unwrap(), initrd: initrd.unwrap(), tree: tree.unwrap(), install_args })
 }
 
 /// The add-on initramfs: the install tools under `/install`, with this
@@ -199,6 +202,10 @@ pub fn firmware_mixin(profile: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<
 /// The image Pongo starts: m1n1 with the logo, the kernel command line, the
 /// board's device tree, the kernel and the initrd with the add-on behind it.
 pub fn payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8]) -> Result<Vec<u8>> {
+    pack_payload(m1n1, logo, boot, add_on, boot.install_args)
+}
+
+fn pack_payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8], defaults: &str) -> Result<Vec<u8>> {
     let mut initramfs = boot.initrd.clone();
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(add_on);
@@ -206,10 +213,8 @@ pub fn payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8]
     // ORCHARD_EXTRA_BOOTARGS: more of the kernel's command line for the install
     // system, for debugging a device (e.g. earlycon=pram for a log that
     // outlives a watchdog reset).
-    let bootargs = match std::env::var("ORCHARD_EXTRA_BOOTARGS") {
-        Ok(extra) if !extra.trim().is_empty() => format!("{BOOT_ARGS} {}", extra.trim()),
-        _ => BOOT_ARGS.to_owned(),
-    };
+    let extra = std::env::var("ORCHARD_EXTRA_BOOTARGS").unwrap_or_default();
+    let bootargs = [BOOT_ARGS, defaults, extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let linux = Linux { kernel: &boot.kernel, dtbs: &dtbs, initramfs: Some(&initramfs), bootargs: Some(&bootargs), logo };
     pack::m1n1(m1n1, Some(&linux))
 }
@@ -278,6 +283,21 @@ mod tests {
         assert_eq!((files.kernel.as_slice(), files.initrd.as_slice(), files.tree.as_slice()), (&b"KERNEL"[..], &b"INITRD"[..], &b"TREE"[..]));
         let err = boot_files(&layer, "n71.dtb").unwrap_err().to_string();
         assert!(err.contains("n71.dtb"), "{err}");
+    }
+
+    #[test]
+    fn n42_install_command_line_defaults_to_one_cpu() {
+        let mut tree = vec![0xd0, 0x0d, 0xfe, 0xed];
+        tree.extend_from_slice(&40u32.to_be_bytes());
+        tree.resize(40, 0);
+        let layer = targz(&[
+            ("usr/lib/modules/n42/vmlinuz", b"KERNEL"),
+            ("usr/lib/modules/n42/initrd", b"RAM"),
+            ("usr/lib/modules/n42/dtb/s5l8950x-n42.dtb", &tree),
+        ]);
+        let boot = boot_files(&layer, "s5l8950x-n42.dtb").unwrap();
+        let image = payload(b"M1N1", None, &boot, b"ADDON").unwrap();
+        assert!(String::from_utf8_lossy(&image).contains(&format!("{BOOT_ARGS} maxcpus=1")));
     }
 
     #[test]
@@ -353,7 +373,7 @@ mod tests {
         let mut tree = vec![0xd0, 0x0d, 0xfe, 0xed];
         tree.extend_from_slice(&40u32.to_be_bytes());
         tree.resize(40, 0);
-        let boot = BootFiles { kernel: b"KERNEL".to_vec(), initrd: b"INI".to_vec(), tree };
+        let boot = BootFiles { kernel: b"KERNEL".to_vec(), initrd: b"INI".to_vec(), tree, install_args: "" };
         let image = payload(b"M1N1", None, &boot, b"ADDON").unwrap();
         let tag = b"m1n1_initramfs";
         let at = image.windows(tag.len()).position(|w| w == tag).expect("initramfs tag") + tag.len();
