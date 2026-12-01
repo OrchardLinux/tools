@@ -1487,6 +1487,32 @@ fn another_device_holds_the_start_until_it_is_gone() {
 }
 
 #[test]
+fn an_addressed_ibss_start_does_not_wait_for_other_devices() {
+    let phone = n42();
+    for (app, expected) in [
+        (App::Installer, "install"),
+        (App::Launcher, "entries"),
+    ] {
+        let mut flow = Flow::new();
+        flow.options.start = Some(Start::Ibss);
+        flow.state = State::DfuAgain {
+            device: phone.clone(),
+            why: Again::Install,
+            seen: None,
+            recovery: None,
+            again: false,
+        };
+        let (flow, _) = step(app, flow, Event::Others(vec![iphone(), iphone()]));
+        let (_, effects) = step(app, flow, seen(phone.clone(), UsbMode::PwnedDfu));
+        let started = effects.iter().any(|effect| match (expected, effect) {
+            ("install", Effect::BootInstallEnv(id)) | ("entries", Effect::ListEntries(id)) => id == &phone.id,
+            _ => false,
+        });
+        assert!(started, "{app:?}: {effects:?}");
+    }
+}
+
+#[test]
 fn a_held_start_is_dropped_when_the_flow_moves_on() {
     let app = App::Installer;
     let mut flow = Flow::new();
