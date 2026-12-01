@@ -773,6 +773,6 @@ mod tests {
         assert!(pick("small", None, None)
             .unwrap_err()
             .message
-            .contains("Cascadia board"));
+            .contains("ARMv7 board"));
     }
 }
