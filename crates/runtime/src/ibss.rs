@@ -263,7 +263,13 @@ fn start_arm(
     say("Preparing m1n1");
     // Orchard's published 32-bit m1n1, where the build that is current has
     // one; else the caller brings it.
-    let published = loaders::resolve(store).and_then(|record| loaders::file(store, &record, "m1n1", "m1n1-armv7.macho")).unwrap_or_default();
+    let names = arm_m1n1_files(&board.name);
+    let published = loaders::resolve(store)
+        .and_then(|record| {
+            loaders::file(store, &record, "m1n1", &names[0])
+                .or_else(|_| loaders::file(store, &record, "m1n1", &names[1]))
+        })
+        .unwrap_or_default();
     let m1n1 = image(&published)?;
     if !orchard_formats::m1n1::is_macho_arm(&m1n1) {
         return Err(Error::new(Code::NotFound, "Orchard's current build publishes no 32-bit m1n1 for this board").hint("give one with --m1n1 FILE (m1n1-armv7.macho), or update: orchard data update"));
@@ -293,6 +299,10 @@ fn start_arm(
     say("Starting m1n1");
     recovery.command("bootx", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     Ok(())
+}
+
+fn arm_m1n1_files(board: &str) -> [String; 2] {
+    [format!("m1n1-armv7-{board}.macho"), "m1n1-armv7.macho".to_owned()]
 }
 
 /// On a 32-bit board: starts the patched iBSS and sends the patched iBEC of
@@ -348,5 +358,15 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
             Err(e) if e.code == Code::Usb && Instant::now() < opening => std::thread::sleep(Duration::from_millis(200)),
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_board_specific_armv7_loader_precedes_the_generic_fallback() {
+        assert_eq!(arm_m1n1_files("n42"), ["m1n1-armv7-n42.macho", "m1n1-armv7.macho"]);
     }
 }

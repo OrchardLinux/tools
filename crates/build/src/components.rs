@@ -509,7 +509,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
     let loader = match (&given.loader, format) {
         (Some(loader), _) => absolute(loader)?,
         (None, PayloadLoader::Cascadia) => cascadia_loader(build, device)?,
-        (None, PayloadLoader::M1n1Armv7) => crate::inputs::m1n1_armv7(&build_m1n1(build)?)?,
+        (None, PayloadLoader::M1n1Armv7) => crate::inputs::m1n1_armv7_for(&build_m1n1(build)?, device)?,
         // The nightly's when it was built from these recipes.
         (None, PayloadLoader::M1n1) => match published::m1n1(build)? {
             Some(loader) => loader,

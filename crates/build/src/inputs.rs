@@ -52,6 +52,17 @@ pub(crate) fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A board-specific ARMv7 loader where the producer publishes one. Keep the
+/// generic build for every other board: early watchdog and breadcrumb MMIO
+/// addresses are not portable between the A5-A6X chips.
+pub(crate) fn m1n1_armv7_for(m1n1: &Path, board: &str) -> Result<PathBuf> {
+    let specific = m1n1.with_file_name(format!("m1n1-armv7-{board}.macho"));
+    if specific.is_file() {
+        return Ok(specific);
+    }
+    m1n1_armv7(m1n1)
+}
+
 /// The commit orchard's data is at, and whether it differs from it.
 fn revision(root: &Path) -> Value {
     if root.join(".git").exists() {
@@ -310,6 +321,19 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_armv7_board_gets_its_specific_loader_without_changing_the_generic_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let m1n1 = dir.path().join("m1n1.bin");
+        let generic = dir.path().join("m1n1-armv7.macho");
+        let n42 = dir.path().join("m1n1-armv7-n42.macho");
+        for path in [&m1n1, &generic, &n42] {
+            std::fs::write(path, path.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        assert_eq!(m1n1_armv7_for(&m1n1, "n42").unwrap(), n42);
+        assert_eq!(m1n1_armv7_for(&m1n1, "p105").unwrap(), generic);
+    }
 
     #[test]
     fn only_the_parts_asked_for_are_got() {
