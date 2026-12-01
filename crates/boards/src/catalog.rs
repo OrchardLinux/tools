@@ -27,6 +27,8 @@ pub struct Board {
     /// Kernel platform and DTB name.
     pub platform: Option<String>,
     pub dtb: Option<String>,
+    /// Preferred boot methods, in the order given by the board.
+    pub boot_methods: Vec<String>,
     /// Feature states (`working`, `untested`, `missing`, `none`), in the
     /// order of the board file.
     pub features: Vec<(String, String)>,
@@ -524,9 +526,17 @@ struct DeviceFile {
     #[serde(default)]
     kernel: KernelSection,
     #[serde(default)]
+    boot: BootSection,
+    #[serde(default)]
     support: SupportSection,
     #[serde(default)]
     features: toml::Table,
+}
+
+#[derive(Deserialize, Default)]
+struct BootSection {
+    #[serde(default)]
+    methods: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -577,6 +587,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
         status: file.support.status,
         platform: file.kernel.platform,
         dtb: file.kernel.dtb,
+        boot_methods: file.boot.methods,
         features: file
             .features
             .into_iter()
