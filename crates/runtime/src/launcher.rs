@@ -61,7 +61,12 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
 /// m1n1 up, storage up, the entries that can boot (in BLS order).
 fn list(executor: &Executor, device: &Device) -> Result<(BootManager, Vec<Entry>), String> {
     let usb = crate::chain::start_m1n1(executor, device).map_err(|e| e.to_string())?;
-    let proxy = orchard_usb::m1n1::Proxy::open(&usb).map_err(|e| e.to_string())?;
+    list_connected(&usb)
+}
+
+/// Read boot entries from a device already running m1n1.
+pub fn list_connected(usb: &orchard_usb::Device) -> Result<(BootManager, Vec<Entry>), String> {
+    let proxy = orchard_usb::m1n1::Proxy::open(usb).map_err(|e| e.to_string())?;
     let mut manager = BootManager::new(proxy).map_err(|e| e.to_string())?;
     let mut entries = bootable(&mut manager)?;
     // An installed system has been reported as "nothing to start" right
