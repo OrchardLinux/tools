@@ -730,10 +730,10 @@ pub fn root_image_percent() -> Option<u8> {
 }
 
 /// The parts of a board data archive that are board data.
-const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml", "routes.toml"];
+const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml", "routes.toml", "methods.toml"];
 /// Marks an unpacked copy as whole. Its name changes with what is kept, so
-/// a copy from before `routes.toml` was kept is unpacked again.
-pub const BOARD_DATA_COMPLETE: &str = ".complete-2";
+/// an older archive extraction is refreshed when more catalog files are supported.
+pub const BOARD_DATA_COMPLETE: &str = ".complete-3";
 
 /// Unpacks a board data archive (tar.gz) into `dir`: only board data, only
 /// plain relative paths.
