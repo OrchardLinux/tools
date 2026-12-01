@@ -1449,9 +1449,22 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
 /// start of the device while other Apple devices are on USB.
 fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
     let fetch = |assets: Vec<Asset>| assets.into_iter().map(Effect::Fetch);
+    // Starts that are addressed to the device itself don't wait for other
+    // devices to go: the ibss route (gaster's worker matches the ECID, chip
+    // and board, and everything after it goes to the device's port), and
+    // checkra1n's start of iOS, which waits by itself for the devices
+    // checkra1n could take (access_checkra1n::start_ios). palera1n and
+    // checkra1n as boot routes take the first device they find, and wait.
+    let own_start = flow.state.device().is_some_and(|d| rules::start(&flow.options, d, false) == Some(Start::Ibss));
+    let own_helper = flow.helper() == Some(Helper::Checkra1n);
     for effect in effects {
+        let addressed = match effect {
+            Effect::BootIpadosWithOverlay(_) => own_helper,
+            Effect::BootInstallEnv(_) | Effect::ListEntries(_) => own_start,
+            _ => false,
+        };
         match effect {
-            Effect::BootIpadosWithOverlay(_) | Effect::BootInstallEnv(_) | Effect::ListEntries(_) if !flow.others.is_empty() => {
+            Effect::BootIpadosWithOverlay(_) | Effect::BootInstallEnv(_) | Effect::ListEntries(_) if !flow.others.is_empty() && !addressed => {
                 if matches!(effect, Effect::BootIpadosWithOverlay(_)) {
                     out.extend(fetch(flow.assets.start(&[Asset::Overlay])));
                 }
