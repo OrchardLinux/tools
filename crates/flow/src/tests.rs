@@ -289,6 +289,7 @@ fn mini3() -> Device {
         routes: Routes {
             access: vec![Access { helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] }],
             boot: vec![Start::Checkra1n, Start::Ibss],
+            kdfu: false,
         },
         ..ipad6()
     }
