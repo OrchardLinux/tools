@@ -344,6 +344,9 @@ impl BootOnlyFlags {
 
 #[derive(clap::Args)]
 pub struct LaunchArgs {
+    /// Use the m1n1 proxy already connected on USB.
+    #[arg(long, conflicts_with_all = ["boot", "m1n1", "demo", "disk", "ibss", "autogo", "palera1n", "checkra1n"])]
+    pub from_proxy: bool,
     /// Only list the installed systems (with --disk FILE: that file's)
     #[arg(long, conflicts_with = "entry")]
     pub list: bool,
@@ -2449,6 +2452,82 @@ fn secret_pair(out: &mut Out, label: &str, again: &str, flag: &str, given: Optio
     }
 }
 
+fn choose_entry(out: &mut Out, args: &LaunchArgs, entries: &[orchard_flow::Entry], selected: usize) -> Result<usize, ExitCode> {
+    out.term.live(None);
+    out.event(json!({"event": "systems", "entries": entries.iter().map(|e| json!({"id": e.id, "title": e.title, "kernel": e.kernel, "default": e.default})).collect::<Vec<_>>()}));
+    let count = entries.len();
+    if args.list {
+        out.term.blank();
+        for e in entries {
+            out.term.line(vec![s(format!("  {:<24} ", e.id), BLUE), s(format!("{:<16} {:<10}", e.title, e.kernel), FG), s(if e.default { " default" } else { "" }, GREEN)]);
+        }
+        return Err(finish(out, Exit::Done, "done", ""));
+    }
+    if entries.is_empty() {
+        out.fail("No installed system was found");
+        return Err(finish(out, Exit::Failed, "nothing-installed", "no installed system"));
+    }
+    let index = match &args.entry {
+        Some(id) => match entries.iter().position(|e| &e.id == id) {
+            Some(i) => i,
+            None => {
+                out.fail(format!("No boot entry {id}; orchard launch --list shows them"));
+                return Err(finish(out, Exit::Usage, "usage", "unknown entry"));
+            }
+        },
+        None if count == 1 => 0,
+        // Without a terminal the default starts, as the device
+        // does by itself.
+        None if !out.term.tty => selected,
+        None => {
+            out.term.blank();
+            out.heading("Choose a system", None);
+            let rows: Vec<Vec<Span>> = entries
+                .iter()
+                .map(|e| vec![s(format!("{:<18}", e.title), FG), s(format!("{:<10}", e.kernel), MUTED), s(if e.default { "default" } else { "" }, GREEN)])
+                .collect();
+            match out.term.pick(&rows, selected, "↑ ↓ choose · Enter start · Esc leave") {
+                Some(index) => index,
+                None => {
+                    out.muted(orchard_flow::for_device("Nothing started. To start a system, put your iPad in DFU mode and run this again."));
+                    return Err(finish(out, Exit::Interrupted, "interrupted", "left the list"));
+                }
+            }
+        }
+    };
+    Ok(index)
+}
+
+fn launch_connected(global: &Global, args: &LaunchArgs, out: &mut Out) -> ExitCode {
+    let session = match super::session(global, orchard_usb::Mode::M1n1) {
+        Ok(session) => session,
+        Err(e) => {
+            out.fail(e.to_string());
+            return finish(out, Exit::NoDevice, "proxy", &e.to_string());
+        }
+    };
+    let (mut manager, entries) = match orchard_runtime::launcher::list_connected(session.device()) {
+        Ok(list) => list,
+        Err(e) => {
+            out.fail(&e);
+            return finish(out, Exit::Failed, "list", &e);
+        }
+    };
+    let default = entries.iter().position(|entry| entry.default).unwrap_or(0);
+    let index = match choose_entry(out, args, &entries, default) {
+        Ok(index) => index,
+        Err(status) => return status,
+    };
+    let entry = &entries[index];
+    if let Err(e) = manager.start(&entry.id) {
+        out.fail(e.to_string());
+        return finish(out, Exit::Failed, "boot", &e.to_string());
+    }
+    out.event(json!({"event": "done", "started": entry.title}));
+    out.ok(format!("Starting {}", entry.title));
+    finish(out, Exit::Done, "done", "")
+}
+
 pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     if let Some(file) = &args.disk {
         return super::disk_launch::launch(global, args, file.as_deref());
@@ -2457,6 +2536,9 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     if let Err(e) = args.kdfu.apply() {
         out.fail(&e);
         return finish(&mut out, Exit::Usage, "usage", &e);
+    }
+    if args.from_proxy {
+        return launch_connected(global, args, &mut out);
     }
     catch_interrupts();
     let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo) {
@@ -2548,43 +2630,9 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             }
             State::DfuAgain { device, why, .. } => shared.dfu_again(&mut out, &flow, device, *why, "", args.wait, first),
             State::ChooseSystem { entries, selected, .. } if !chosen => {
-                out.term.live(None);
-                out.event(json!({"event": "systems", "entries": entries.iter().map(|e| json!({"id": e.id, "title": e.title, "kernel": e.kernel, "default": e.default})).collect::<Vec<_>>()}));
-                let count = entries.len();
-                if args.list {
-                    out.term.blank();
-                    for e in entries {
-                        out.term.line(vec![s(format!("  {:<24} ", e.id), BLUE), s(format!("{:<16} {:<10}", e.title, e.kernel), FG), s(if e.default { " default" } else { "" }, GREEN)]);
-                    }
-                    return finish(&mut out, Exit::Done, "done", "");
-                }
-                let index = match &args.entry {
-                    Some(id) => match entries.iter().position(|e| &e.id == id) {
-                        Some(i) => i,
-                        None => {
-                            out.fail(format!("No boot entry {id}; orchard launch --list shows them"));
-                            return finish(&mut out, Exit::Usage, "usage", "unknown entry");
-                        }
-                    },
-                    None if count == 1 => 0,
-                    // Without a terminal the default starts, as the device
-                    // does by itself.
-                    None if !out.term.tty => *selected,
-                    None => {
-                        out.term.blank();
-                        out.heading("Choose a system", None);
-                        let rows: Vec<Vec<Span>> = entries
-                            .iter()
-                            .map(|e| vec![s(format!("{:<18}", e.title), FG), s(format!("{:<10}", e.kernel), MUTED), s(if e.default { "default" } else { "" }, GREEN)])
-                            .collect();
-                        match out.term.pick(&rows, *selected, "↑ ↓ choose · Enter start · Esc leave") {
-                            Some(index) => index,
-                            None => {
-                                out.muted(orchard_flow::for_device("Nothing started. To start a system, put your iPad in DFU mode and run this again."));
-                                return finish(&mut out, Exit::Interrupted, "interrupted", "left the list");
-                            }
-                        }
-                    }
+                let index = match choose_entry(&mut out, args, entries, *selected) {
+                    Ok(index) => index,
+                    Err(status) => return status,
                 };
                 chosen = true;
                 send(Event::SelectEntry(index));
