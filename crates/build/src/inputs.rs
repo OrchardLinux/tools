@@ -276,6 +276,18 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
         }
         if request.wants("m1n1-armv7") {
             shared.insert("m1n1_armv7".to_owned(), json!(absolute(&m1n1_armv7(&m1n1)?)?));
+            let mut board_loaders = Map::new();
+            for name in selected {
+                let platform = platform::descriptor(root, name)?;
+                for board in boards[name].keys() {
+                    if components::payload_loader(root, board, &platform)? == components::PayloadLoader::M1n1Armv7 {
+                        board_loaders.insert(board.clone(), json!(absolute(&m1n1_armv7_for(&m1n1, board)?)?));
+                    }
+                }
+            }
+            if !board_loaders.is_empty() {
+                shared.insert("m1n1_armv7_boards".to_owned(), Value::Object(board_loaders));
+            }
         }
     }
     if request.wants("pongo") {

@@ -422,7 +422,7 @@ pub enum PayloadLoader {
     M1n1,
 }
 
-fn payload_loader(root: &Path, board: &str, platform: &Descriptor) -> Result<PayloadLoader> {
+pub(crate) fn payload_loader(root: &Path, board: &str, platform: &Descriptor) -> Result<PayloadLoader> {
     if platform.arch != "arm" {
         return Ok(PayloadLoader::M1n1);
     }
