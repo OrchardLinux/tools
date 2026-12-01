@@ -22,3 +22,15 @@ these boards.
 
 `ios-kloader/build.sh` builds it with Orchard's one change
 (`ios-kloader/orchard-wake.patch`).
+
+The build embedded at `crates/runtime/assets/kloader-armv7-ios` is 53,312
+bytes with SHA-256
+`8f838261f82efdacf88784dee23d60cd51683d7a23f4568517590389a9f16d4f`.
+Running the build twice with Xcode 27.0 produced byte-identical files. The
+runtime validates that it is an ARMv7 Mach-O before copying it to a device;
+`--kloader` and `ORCHARD_KLOADER` remain development overrides.
+
+`ios-kloader/build.sh` refuses any input whose SHA-256 differs from the
+documented upstream source or Orchard patch. `ios-kloader/verify-embedded.sh`
+starts in a fresh temporary directory, rebuilds, byte-compares the result
+with the embedded executable and checks the pinned output hash.

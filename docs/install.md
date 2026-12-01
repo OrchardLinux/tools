@@ -223,10 +223,10 @@ The same holds for `launch`.
   account's), `--ios-password PASSWORD`, else it is asked (`alpine` unless
   it was changed). Without a terminal and without one the run ends with
   exit status 5.
-- `--kloader FILE` (or `ORCHARD_KLOADER`) is the kloader copied: Orchard's
+- Orchard carries the kloader copied to the device: Orchard's reproducible
   build of winocm's and xerub's kloader (GPL-2.0-or-later) with the wake
-  patch, made by `ios-kloader/build.sh` on macOS. No build is published yet,
-  so it is needed for now.
+  patch. `--kloader FILE` or `ORCHARD_KLOADER` overrides the embedded build
+  for development.
 - `--no-kloader` leaves it to you: the run waits for the device in kDFU.
 - When it comes back in iOS instead, or not at all, the run says why; in a
   terminal `r` tries again with the device in iOS.
