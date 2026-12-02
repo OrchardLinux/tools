@@ -164,6 +164,7 @@ fn the_made_up_header_is_the_phones_layout() {
 #[test]
 fn releasing_datas_tail_frees_the_install_windows() {
     let h = n42();
+    lwvm::allow_n42_release(true);
     let released = lwvm::n42_released(&h).expect("the restore's layout is released");
     let s = lwvm::parse(&released, &released, Some(MEDIA)).unwrap();
     let mut runs = lwvm::free_runs(&released, &s);
@@ -187,6 +188,7 @@ fn the_release_is_ioss_own_on_the_phones_table() {
         return;
     };
     let header = std::fs::read(file).unwrap();
+    lwvm::allow_n42_release(true);
     let released = lwvm::n42_released(&header[..lwvm::HEADER_BYTES]).unwrap();
     use sha2::Digest;
     let got: String = sha2::Sha256::digest(&released).iter().map(|b| format!("{b:02x}")).collect();

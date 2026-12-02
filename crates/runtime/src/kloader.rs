@@ -445,8 +445,21 @@ fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
     let state = json_field(&plan, "state").unwrap_or_default();
     eprintln!("{} resize: plan state {state}", crate::install::stamp());
     match state.as_str() {
-        "shrunk" | "released" => {
-            say("iOS's Data is already small enough");
+        "released" => {
+            say("iOS's storage is released already");
+            return Ok(());
+        }
+        "shrunk" => {
+            // Linux can't read Data (iOS encrypts it): iOS checks the shrink
+            // again, and only then may the install release Data's tail.
+            let id = json_field(&plan, "shrinkPlanID").filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| fail("the resize helper gave no shrink plan for the shrunk Data"))?;
+            let verified = ssh.sh(&format!("{RESIZE_REMOTE} verify-shrink --data-size {N42_DATA_SIZE} {id}"), None, Duration::from_secs(120))?;
+            if json_field(&verified.stdout, "matches").as_deref() != Some("true") {
+                return Err(fail(format!("iOS's shrunk Data does not check out: {}", verified.stdout.trim())));
+            }
+            orchard_formats::lwvm::allow_n42_release(true);
+            say("iOS's Data is 3 GiB already (iOS checked it)");
             return Ok(());
         }
         "original" => {}
@@ -468,6 +481,7 @@ fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
     if json_field(&verified.stdout, "matches").as_deref() != Some("true") {
         return Err(fail(format!("the shrunk Data filesystem does not check out: {}", verified.stdout.trim())));
     }
+    orchard_formats::lwvm::allow_n42_release(true);
     say("iOS's Data is 3 GiB");
     Ok(())
 }

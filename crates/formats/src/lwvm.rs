@@ -161,9 +161,22 @@ pub fn release_tail(header: &[u8], end: u64) -> Result<Vec<u8>> {
     Ok(next)
 }
 
+static N42_RELEASE_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether iOS has confirmed, in this run, that Data's filesystem is 3 GiB
+/// (resize-hfs-n42 `verify-shrink`): Linux can't read it, iOS encrypts it.
+/// Only then does an install plan iOS's release of Data's tail.
+pub fn allow_n42_release(allowed: bool) {
+    N42_RELEASE_ALLOWED.store(allowed, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The released header on an iPhone 5 whose table is still the restore's
-/// (two entries, Data ending at [`N42_DATA_ORIGINAL_END`]); None otherwise.
+/// (two entries, Data ending at [`N42_DATA_ORIGINAL_END`]) and whose shrink
+/// iOS has confirmed ([`allow_n42_release`]); None otherwise.
 pub fn n42_released(header: &[u8]) -> Option<Vec<u8>> {
+    if !N42_RELEASE_ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
     let s = parse(header, header, None).ok()?;
     let at = DESCRIPTORS + DESCRIPTOR;
     (s.partitions.len() == 2 && le64(header, at + 40) == N42_DATA_ORIGINAL_END && s.chunk_bytes == 16 << 20)
