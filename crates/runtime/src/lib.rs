@@ -174,15 +174,18 @@ pub struct Only {
 }
 
 impl Only {
+    pub(crate) fn at_requested_port(&self, usb: &orchard_usb::Device) -> bool {
+        self.location.as_deref().is_none_or(|location| usb.location == location)
+    }
+
     /// Whether a listed device is the named one; `ecid` is what is known of
     /// its ECID. A device that has not told its ECID yet is not it yet.
     pub fn is(&self, usb: &orchard_usb::Device, ecid: Option<&str>) -> bool {
-        let at = self.location.as_deref().is_none_or(|location| usb.location == location);
         let named = match self.ecid.as_deref() {
             Some(wanted) => ecid.is_some_and(|known| ecid_key(known) == ecid_key(wanted)),
             None => true,
         };
-        at && named
+        self.at_requested_port(usb) && named
     }
 }
 
@@ -491,6 +494,8 @@ mod tests {
         assert!(only(None, Some("0x1100000")).is(&device, None));
         assert!(!only(None, Some("0x1200000")).is(&device, ecid.as_deref()));
         assert!(!only(Some("ab"), Some("0x1200000")).is(&device, ecid.as_deref()));
+        let other_port = usb_at(orchard_usb::Mode::Normal, "", "0x2100000");
+        assert!(!only(None, Some("0x100000")).at_requested_port(&other_port));
         assert!(Only::default().is(&device, None));
     }
 

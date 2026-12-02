@@ -564,9 +564,12 @@ impl<O: Observer> Driver<O> {
                                 }
                             }
                         }
+                        // A fixed port is known before lockdown supplies an ECID.
+                        // Other ports are still listed for tools that require exclusive USB access.
+                        let requested_port = |d: &orchard_usb::Device| self.only.as_ref().is_none_or(|only| only.at_requested_port(d));
                         // A device plugged in running iPadOS: ask it who it is,
                         // one question at a time, at most every 5 s.
-                        for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal) {
+                        for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)) {
                             let due = |u: &str| lockdown_next.get(u).is_none_or(|t| Instant::now() >= *t);
                             if let Some(udid) = usb.identity.udid.clone().filter(|u| !watcher.knows(u) && due(u) && !asking.contains(u)) {
                                 lockdown_next.insert(udid.clone(), Instant::now() + Duration::from_secs(5));
@@ -589,7 +592,7 @@ impl<O: Observer> Driver<O> {
                         }
                         // A device unplugged starts again when it comes back.
                         let plugged: std::collections::BTreeSet<String> =
-                            devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal).filter_map(|d| d.identity.udid.clone()).collect();
+                            devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)).filter_map(|d| d.identity.udid.clone()).collect();
                         plugged_since.retain(|u, _| plugged.contains(u));
                         failed.retain(|u| plugged.contains(u));
                         for udid in &plugged {
