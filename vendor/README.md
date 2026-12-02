@@ -1,6 +1,6 @@
 # Vendored firmware tools
 
-Unmodified upstream sources. `build.rs` compiles the patchers to executables
+Upstream sources. `build.rs` compiles the patchers to executables
 and embeds them; `orchard_boards::boot_firmware::patcher` runs each in its own child
 process. Each source keeps its licence text beside it.
 
@@ -8,7 +8,7 @@ process. Each source keeps its licence text beside it.
 | --- | --- | --- |
 | [hBootPatcher](https://github.com/HoolockLinux/hBootPatcher) | `981d35bced1e73a18cd1921ed214c2e57020ac8a` | MIT |
 | [plooshfinder](https://github.com/plooshi/plooshfinder) (inside hBootPatcher) | `c151549ddc65e34222348a2bcfdc266f9aeda3d6` | LGPL-3.0 |
-| [iBoot32Patcher](https://github.com/dora2ios/iBoot32Patcher) | `77ab155cb418d67f688e2e85f3e83c77a2431660` | GPL-3.0 |
+| [iBoot32Patcher](https://github.com/dora2ios/iBoot32Patcher), with tihmstar's generic ticket-check patch from the [Merculous fork](https://github.com/Merculous/iBoot32Patcher) | `77ab155cb418d67f688e2e85f3e83c77a2431660` + `de4512d524155d7ff140f278c7e895b957ce411f`/`ea89b0c892e53951fdf76933d511e4d9350e7c58` | GPL-3.0 |
 | [kloader](https://github.com/axi0mX/ios-kexec-utils) (winocm, xerub; `vendor/kloader`) | `7489a645eed2672beb6a895cfd2d6de928aee93c` | GPL-2.0-or-later |
 
 kloader is not compiled by `build.rs`: it runs on the device, inside a

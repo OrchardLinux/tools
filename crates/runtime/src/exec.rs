@@ -284,6 +284,11 @@ impl Executor {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
+                if let Some(board) = board {
+                    if let Some(loader) = rel.m1n1_armv7_for(board) {
+                        self.download(loader)?;
+                    }
+                }
                 self.download(rel.install_tools()?).map(drop)
             }
             Asset::Firmware => {
