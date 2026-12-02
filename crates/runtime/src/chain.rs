@@ -92,6 +92,14 @@ fn given_m1n1(executor: &Executor, ibss: bool) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// A 32-bit board's Mach-O from the distribution release. There is no
+/// generic fallback here: N42's early setup is board-specific.
+fn release_m1n1_armv7(executor: &Executor, board: &str) -> Result<Option<Vec<u8>>> {
+    let release = executor.release_for(board)?;
+    let Some(receipt) = release.m1n1_armv7_for(board) else { return Ok(None) };
+    Ok(Some(std::fs::read(executor.download(receipt)?)?))
+}
+
 /// The install payload behind `m1n1`: its plain build for Pongo, its Mach-O
 /// build for a patched iBoot.
 fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<Vec<u8>> {
@@ -906,7 +914,10 @@ pub fn boot_install_env(executor: &Executor, device: &Device) -> Result<()> {
 pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, device: &Device) -> Result<()> {
     let route = executor.boot_route(&device.board)?;
     if route.name == "ibss" {
-        let given = given_m1n1(executor, true)?;
+        let given = match given_m1n1(executor, true)? {
+            Some(given) => Some(given),
+            None => release_m1n1_armv7(executor, &device.board)?,
+        };
         return crate::ibss::start(executor, session, &device.board, None, |m1n1| payload_behind(executor, device, given.as_deref().unwrap_or(m1n1)));
     }
     if route.ends.as_deref() == Some("cascadia") {
