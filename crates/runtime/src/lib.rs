@@ -576,6 +576,7 @@ mod tests {
 
     fn usb_at(mode: orchard_usb::Mode, serial: &str, location: &str) -> orchard_usb::Device {
         orchard_usb::Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),

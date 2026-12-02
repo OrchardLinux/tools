@@ -294,6 +294,12 @@ impl Worker {
     /// A session on the install system that `usb` is, checked to be `device`'s.
     fn connect(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<orchard_usb::install::Info, Fail> {
         // The disk file first: the install system looks at its disk once the session asks.
+        if usb.approval_pending {
+            return Err(Fail::Other(
+                Error::new(Code::Usb, "this Mac is holding back the device's install system until its accessory prompt is answered")
+                    .hint("click Allow on the macOS prompt for \"Orchard Install\" (or unplug and plug the cable in again to see it)"),
+            ));
+        }
         self.attach_disk(usb, &device)?;
         self.receiver_failed = Arc::default();
         let mut session = Session::open(usb)?;
@@ -682,6 +688,7 @@ mod tests {
         use orchard_usb::{Identity, Mode};
         let udid = "0123456789abcdef0123456789abcdef01234567";
         let phone = orchard_usb::Device {
+            approval_pending: false,
             mode: Mode::Normal, identity: Identity::from_udid(udid), location: "usb-1".into(), product: None, system: None,
         };
         let mut watcher = crate::Watcher::default();

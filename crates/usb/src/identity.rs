@@ -174,6 +174,21 @@ impl Identity {
         })
     }
 
+    /// The unit id of a device whose USB serial is its hardware serial
+    /// number, as m1n1 gives it: the same 12 hex digits an Orchard system on
+    /// the unit puts in its `ID:` (`sha256("orchard-" + serial)`, see
+    /// orchard's boot/session/usb-identity), so the serial itself is never
+    /// shown. None for anything that is not a plain serial number.
+    pub fn unit_of_serial_number(serial: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let serial = serial.trim();
+        if !(8..=20).contains(&serial.len()) || !serial.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let digest = Sha256::digest(format!("orchard-{serial}").as_bytes());
+        Some(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
+    }
+
     pub fn parse(serial: &str) -> Identity {
         let mut id = Identity::default();
         for field in serial.split_whitespace() {
@@ -206,6 +221,14 @@ impl Identity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m1n1s_serial_number_gives_the_units_orchard_id() {
+        // printf 'orchard-%s' C39ABCDEFG12 | sha256sum | cut -c1-12
+        assert_eq!(Identity::unit_of_serial_number("C39ABCDEFG12").as_deref(), Some("0895c8107f0a"));
+        assert_eq!(Identity::unit_of_serial_number("BOARD:n42 ID:0123456789ab"), None);
+        assert_eq!(Identity::unit_of_serial_number("P-0"), None);
+    }
+
     use super::*;
 
     #[test]

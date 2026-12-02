@@ -135,6 +135,7 @@ fn only_the_pongo_routes_take_a_pongo() {
 
 fn dfu(ecid: &str, pwned: Option<&str>) -> Device {
     Device {
+        approval_pending: false,
         mode: Mode::Dfu,
         system: None,
         location: "1-1".into(),
