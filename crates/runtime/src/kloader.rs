@@ -198,11 +198,13 @@ pub fn ssh_args(exe: &Path, udid: &str, control: &Path, identities: &[PathBuf], 
 
 /// The shell script that starts kloader on the device, detached (it ends
 /// in a system sleep), and waits until it says its wakes are set. Only
-/// `sh`, `cat`, `kill`, `sleep` and `nohup` are used.
+/// `sh`, `cat`, `kill` and `sleep` are used: a fresh iOS 8 jailbreak
+/// (EverPwnage) has no `nohup`, so a subshell ignores SIGHUP and execs
+/// kloader, which keeps the ignored signal.
 pub fn launch_script(dir: &str, wakes: &str) -> String {
     format!(
         "cd {dir} || exit 4\n\
-         nohup ./kloader -w {wakes} ./ibss.bin > kloader.log 2>&1 < /dev/null &\n\
+         (trap '' HUP; exec ./kloader -w {wakes} ./ibss.bin) > kloader.log 2>&1 < /dev/null &\n\
          pid=$!\n\
          i=0\n\
          while [ $i -lt 30 ]; do\n\
@@ -476,7 +478,7 @@ mod tests {
     #[test]
     fn the_launch_runs_kloader_detached_with_the_wakes_first() {
         let script = launch_script(REMOTE_DIR, WAKES);
-        assert!(script.contains("nohup ./kloader -w 12,20,30,45,60,90,150,240,420 ./ibss.bin > kloader.log 2>&1 < /dev/null &"), "{script}");
+        assert!(script.contains("(trap '' HUP; exec ./kloader -w 12,20,30,45,60,90,150,240,420 ./ibss.bin) > kloader.log 2>&1 < /dev/null &"), "{script}");
         assert!(script.starts_with("cd /tmp/orchard-kdfu || exit 4\n"));
         assert!(script.contains("*'RTC wakes scheduled'*"), "waits for the patch's own line");
         assert!(!script.contains("grep"), "only sh builtins and coreutils");
