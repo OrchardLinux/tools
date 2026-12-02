@@ -172,6 +172,11 @@ pub struct KdfuFlags {
     /// Orchard's key for this computer and ssh's own
     #[arg(long, value_name = "FILE")]
     pub ios_key: Option<PathBuf>,
+    /// iPhone 5: the iOS-side resize helper (resize-hfs's device/ios8-n42
+    /// build) that shrinks iOS's Data to 3 GiB before the install; with
+    /// --split it runs, else the install stops where Data takes the flash
+    #[arg(long, value_name = "FILE", env = "ORCHARD_IOS_RESIZE")]
+    pub ios_resize: Option<PathBuf>,
 }
 
 impl KdfuFlags {
@@ -186,6 +191,12 @@ impl KdfuFlags {
         }
         if let Some(path) = &self.ios_key {
             kloader::set_key(Some(path.clone()));
+        }
+        if let Some(path) = &self.ios_resize {
+            if !path.is_file() {
+                return Err(format!("--ios-resize {}: no such file", path.display()));
+            }
+            kloader::set_resize_helper(Some(path.clone()));
         }
         let password = match (&self.ios_password, &self.ios_password_file) {
             (Some(p), _) => Some(p.clone()),
@@ -1830,6 +1841,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         out.fail(&e);
         return finish(&mut out, Exit::Usage, "usage", &e);
     }
+    // --split is the consent to shrink iOS's storage, on the 32-bit boards too.
+    orchard_runtime::kloader::set_shrink_allowed(args.split.is_some());
     // The cache's lock comes with the layer and is held to the end: the
     // layer is read from the cache while the system is installed.
     let (kernel, _layer_kept) = match built {
