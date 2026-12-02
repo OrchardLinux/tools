@@ -61,8 +61,7 @@ pub fn list() -> Result<Vec<Device>, Error> {
                 product: info.product_string().map(str::to_owned),
                 identity: match (mode, info.serial_number()) {
                     (Mode::Normal, Some(serial)) => Identity::from_udid(serial),
-                    // m1n1 gives the unit's serial number; only its id is kept.
-                    (Mode::M1n1, Some(serial)) => Identity { unit: Identity::unit_of_serial_number(serial), ..Identity::default() },
+                    (Mode::M1n1, Some(serial)) => Identity::from_m1n1(serial),
                     (_, serial) => serial.map(Identity::parse).unwrap_or_default(),
                 },
                 approval_pending: false,

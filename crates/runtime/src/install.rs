@@ -339,12 +339,16 @@ impl Worker {
     /// A session on the install system that `usb` is, checked to be `device`'s.
     fn connect(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<orchard_usb::install::Info, Fail> {
         // The disk file first: the install system looks at its disk once the session asks.
-        if usb.approval_pending {
-            return Err(Fail::Other(
-                Error::new(Code::Usb, "this Mac is holding back the device's install system until its accessory prompt is answered")
-                    .hint("click Allow on the macOS prompt for \"Orchard Install\" (or unplug and plug the cable in again to see it)"),
-            ));
-        }
+        // macOS holds a device it hasn't seen before until its accessory
+        // prompt is answered: wait for the Allow, then go on with the device
+        // as it is listed once it is let through.
+        let allowed;
+        let usb = if usb.approval_pending {
+            allowed = wait_for_approval(usb)?;
+            &allowed
+        } else {
+            usb
+        };
         self.attach_disk(usb, &device)?;
         self.receiver_failed = Arc::default();
         let arm32 = self.executor.is_arm(&device.board);
@@ -697,6 +701,31 @@ fn uuid4() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// How long the installer waits for someone to click Allow on macOS's
+/// accessory prompt for the install system.
+const APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Waits until macOS lets the held device at `usb`'s location through, and
+/// returns it as it is listed then.
+fn wait_for_approval(usb: &orchard_usb::Device) -> std::result::Result<orchard_usb::Device, Fail> {
+    eprintln!("Click Allow on this Mac's prompt for \"{}\": it holds the device until then.", usb.product.as_deref().unwrap_or("Orchard Install"));
+    let start = std::time::Instant::now();
+    while start.elapsed() < APPROVAL_WAIT {
+        if let Ok(devices) = orchard_usb::list() {
+            match devices.into_iter().find(|d| d.location == usb.location) {
+                Some(d) if !d.approval_pending => return Ok(d),
+                Some(_) => {}
+                None => return Err(Fail::Other(Error::new(Code::NotFound, "the install system left USB while this Mac held it back"))),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(Fail::Other(
+        Error::new(Code::Usb, "this Mac kept holding back the device's install system: its accessory prompt was not answered")
+            .hint("click Allow on the macOS prompt for \"Orchard Install\" (unplug and plug the cable in again to see it again)"),
+    ))
 }
 
 enum Fail {
