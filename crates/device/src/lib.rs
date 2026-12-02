@@ -9,5 +9,6 @@ pub mod keys;
 pub use orchard_cache::lock;
 pub mod select;
 pub mod session;
+pub mod units;
 mod state;
 pub mod usb;

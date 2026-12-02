@@ -263,6 +263,40 @@ pub(crate) mod registry {
         }
     }
 
+    /// Devices macOS holds back until its accessory prompt is answered
+    /// (`UsbEnumerationState` 2: in the registry, but not matched to a
+    /// driver, so no program can open them). Only modes Orchard knows.
+    pub fn held_back(registry: &Value) -> Vec<crate::Device> {
+        fn walk(node: &Value, found: &mut Vec<crate::Device>) {
+            if string(node, "IOObjectClass") == Some("IOUSBHostDevice") && integer(node, "UsbEnumerationState") == Some(2) {
+                let vendor = integer(node, "idVendor").and_then(|v| u16::try_from(v).ok());
+                let product = integer(node, "idProduct").and_then(|v| u16::try_from(v).ok());
+                let serial = string(node, "USB Serial Number").or_else(|| string(node, "kUSBSerialNumberString"));
+                if let (Some(vendor), Some(product), Some(location)) = (vendor, product, integer(node, "locationID")) {
+                    if let Some((mode, system)) = crate::identity::classify_with_serial(vendor, product, serial) {
+                        found.push(crate::Device {
+                            mode,
+                            system,
+                            location: format!("0x{location:x}"),
+                            address: integer(node, "USB Address").and_then(|a| u8::try_from(a).ok()).unwrap_or(0),
+                            product: string(node, "USB Product Name").map(str::to_owned),
+                            identity: serial.map(crate::Identity::parse).unwrap_or_default(),
+                            approval_pending: true,
+                        });
+                    }
+                }
+            }
+            for child in children(node) {
+                walk(child, found);
+            }
+        }
+        let mut found = Vec::new();
+        for root in registry.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            walk(root, &mut found);
+        }
+        found
+    }
+
     /// The name of the network interface below the device at `location`
     /// (`en7`), as macOS names an Ethernet function's interface.
     pub fn network_interface(registry: &Value, location: u64) -> Option<String> {

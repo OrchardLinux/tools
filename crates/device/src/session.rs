@@ -513,6 +513,7 @@ mod tests {
 
     fn device(location: &str, mode: Mode, serial: &str) -> Device {
         Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),

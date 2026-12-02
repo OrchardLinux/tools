@@ -73,6 +73,7 @@ mod tests {
 
     fn device(mode: Mode, location: &str, ecid: Option<&str>) -> Device {
         Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),
