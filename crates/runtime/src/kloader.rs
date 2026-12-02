@@ -65,6 +65,21 @@ pub const EMBEDDED_SHA256: &str = "8f838261f82efdacf88784dee23d60cd51683d7a23f45
 static PASSWORD: Mutex<Option<String>> = Mutex::new(None);
 static BINARY: Mutex<Option<PathBuf>> = Mutex::new(None);
 static KEY: Mutex<Option<PathBuf>> = Mutex::new(None);
+static RESIZE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SHRINK_ALLOWED: Mutex<bool> = Mutex::new(false);
+
+/// The iPhone 5's iOS-side resize helper (`--ios-resize FILE`, resize-hfs's
+/// `device/ios8-n42` build): before kDFU it shrinks Data's filesystem to
+/// 3 GiB, which the install then releases from Linux.
+pub fn set_resize_helper(path: Option<PathBuf>) {
+    *RESIZE.lock().expect("resize helper") = path;
+}
+
+/// Whether the shrink may run (`orchard install --split`): it writes iOS's
+/// Data filesystem.
+pub fn set_shrink_allowed(allowed: bool) {
+    *SHRINK_ALLOWED.lock().expect("shrink allowed") = allowed;
+}
 
 /// iOS's root password (`--ios-password`, `--ios-password-file`, or what
 /// the user typed last), tried when no key signs in.
@@ -386,6 +401,77 @@ pub fn launch_result(code: Option<i32>, stdout: &str) -> Launch {
 /// Takes the device running iOS with this UDID into kDFU: copies kloader
 /// and `board`'s patched iBSS, and starts kloader. `password`: the one the
 /// user typed now; else the one given before, after the keys.
+/// Where the resize helper lives on the device.
+const RESIZE_REMOTE: &str = "/private/var/root/resize-hfs-n42";
+/// The Data filesystem size the N42 install windows were laid out for.
+const N42_DATA_SIZE: &str = "3GiB";
+
+/// A field of the helper's JSON line, as text.
+fn json_field(text: &str, key: &str) -> Option<String> {
+    let at = text.find(&format!("\"{key}\":"))? + key.len() + 3;
+    let rest = &text[at..];
+    let rest = rest.trim_start();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next().map(str::to_owned)
+    } else {
+        rest.split(|c: char| c == ',' || c == '}').next().map(|v| v.trim().to_owned())
+    }
+}
+
+/// On an iPhone 5: makes room for the install before iOS is left. iOS's
+/// Data filesystem goes down to 3 GiB through iOS itself (the helper's
+/// `shrink`, `HFSIOC_RESIZE_VOLUME`); the install system then releases the
+/// LwVM tail as iOS would. A table that is shrunk or released already is
+/// left as it is. Never retried: on anything but `verified` the install
+/// stops with the helper's journal.
+fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
+    let Some(helper) = RESIZE.lock().expect("resize helper").clone() else {
+        return Ok(());
+    };
+    let data = std::fs::read(&helper).map_err(|e| fail(format!("the resize helper {}: {e}", helper.display())))?;
+    say("Checking iOS's storage");
+    let mut tries = 0;
+    let plan = loop {
+        tries += 1;
+        ssh.must(&format!("cat > {RESIZE_REMOTE} && chmod 755 {RESIZE_REMOTE}"), "Copying the resize helper", Some(&data))?;
+        let ran = ssh.sh(&format!("{RESIZE_REMOTE} plan --data-size {N42_DATA_SIZE}"), None, Duration::from_secs(120))?;
+        match ran.code {
+            Some(0) => break ran.stdout,
+            // A fresh boot kills a newly copied binary for a while (Killed: 9).
+            Some(137) if tries < 5 => std::thread::sleep(Duration::from_secs(15)),
+            _ => return Err(fail(format!("the resize helper's plan failed: {}", ran.stderr.trim()))),
+        }
+    };
+    let state = json_field(&plan, "state").unwrap_or_default();
+    eprintln!("{} resize: plan state {state}", crate::install::stamp());
+    match state.as_str() {
+        "shrunk" | "released" => {
+            say("iOS's Data is already small enough");
+            return Ok(());
+        }
+        "original" => {}
+        other => return Err(fail(format!("iOS's storage is in a state the installer does not change ({other}): {}", plan.trim()))),
+    }
+    if !*SHRINK_ALLOWED.lock().expect("shrink allowed") {
+        return Err(fail("iOS's Data takes the whole flash; run the install again with --split to shrink it to 3 GiB first"));
+    }
+    let id = json_field(&plan, "shrinkPlanID").filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| fail("the resize helper gave no shrink plan"))?;
+    say("Shrinking iOS's Data to 3 GiB (iOS does it)");
+    let ran = ssh.sh(&format!("{RESIZE_REMOTE} shrink --data-size {N42_DATA_SIZE} {id}"), None, Duration::from_secs(3600))?;
+    eprintln!("{} resize: shrink {}", crate::install::stamp(), ran.stdout.trim().replace('\n', " | "));
+    if json_field(&ran.stdout, "state").as_deref() != Some("verified") {
+        let status = ssh.sh(&format!("{RESIZE_REMOTE} status"), None, Duration::from_secs(60)).map(|r| r.stdout).unwrap_or_default();
+        return Err(fail(format!("iOS's Data shrink did not finish as verified; nothing more is done. Its journal: {}", status.trim())));
+    }
+    let verified = ssh.sh(&format!("{RESIZE_REMOTE} verify-shrink --data-size {N42_DATA_SIZE} {id}; sync; sync"), None, Duration::from_secs(120))?;
+    if json_field(&verified.stdout, "matches").as_deref() != Some("true") {
+        return Err(fail(format!("the shrunk Data filesystem does not check out: {}", verified.stdout.trim())));
+    }
+    say("iOS's Data is 3 GiB");
+    Ok(())
+}
+
 pub fn enter(executor: &Executor, udid: &str, board: &str, password: Option<String>, say: &dyn Fn(&str)) -> Outcome {
     match run(executor, udid, board, password, say) {
         Ok(outcome) => outcome,
@@ -422,6 +508,10 @@ fn run(executor: &Executor, udid: &str, board: &str, password: Option<String>, s
         }
     };
 
+    if let Err(e) = make_room(&ssh, say) {
+        return Ok(Outcome::Failed(e.to_string()));
+    }
+
     // A fresh boot kills a newly copied binary for a while (Killed: 9):
     // copied anew and started again, for about a minute.
     let mut tries = 0;
@@ -451,6 +541,15 @@ fn run(executor: &Executor, udid: &str, board: &str, password: Option<String>, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helpers_json_fields_are_read() {
+        let plan = r#"{"schemaVersion":1,"state":"original","shrinkPlanID":"93f7cc","releaseSafe":true}"#;
+        assert_eq!(json_field(plan, "state").as_deref(), Some("original"));
+        assert_eq!(json_field(plan, "shrinkPlanID").as_deref(), Some("93f7cc"));
+        assert_eq!(json_field(plan, "releaseSafe").as_deref(), Some("true"));
+        assert_eq!(json_field(plan, "missing"), None);
+    }
 
     #[test]
     fn ssh_turns_on_the_old_algorithms_and_goes_through_usbmux() {
