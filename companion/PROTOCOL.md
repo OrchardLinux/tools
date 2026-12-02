@@ -64,6 +64,7 @@ anything else, or a wrong token, closes the connection.
 {"hello": {"token": "…", "protocol": 1}}
 {"snapshot": {}}
 {"split": {"apfs_bytes": 64000000000, "revision": "…", "replacing": ["…"]}}
+{"remove_snapshot": {"name": "…", "revision": "…"}}
 {"ping": {}}
 {"log": {}}
 ```
@@ -85,6 +86,15 @@ Answers are `{"ok": …}` or `{"error": {"message": "…"}}`.
   approved erasing on the split screen. It must name exactly all of them;
   the split removes their GPT entries in its verified GPT write, so it
   always leaves iPadOS and free space after it (resize-apfs's plan).
+- `remove_snapshot` → the new snapshot, as `snapshot` answers it. iPadOS 12-14:
+  removes the system snapshot `layout.systemSnapshot` names (iPadOS's update
+  snapshot, or checkra1n's orig-fs), whose blocks keep APFS from shrinking
+  below `minimumContainerBytes`. The user approves it on the split screen.
+  resize-apfs's engine refuses it unless `revision` is the current layout's,
+  the name is the one it reports, it is `removable` (iPadOS neither runs from
+  it nor reverts to it) and no operation runs; afterwards it asks APFS for the
+  new minimum. The answer can take two minutes: the installer waits that long,
+  and reads the layout again after a dropped connection.
 - `log` → `{"text": "…"}`: the last 64 KiB of the helper's log (see the
   table above), with seconds since the helper started.
   The installer saves it after connecting, to see where the time between

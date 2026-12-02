@@ -396,21 +396,43 @@ pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuc
 }
 
 /// 2.2c: not enough free space.
-fn no_room(layout: &Layout, cx: &mut Context<Installer>) -> Div {
+/// `removing`: the companion is removing the system snapshot;
+/// `confirming`: the user is asked whether to; `problem`: why it didn't.
+fn no_room(layout: &Layout, removing: bool, confirming: bool, problem: Option<&str>, cx: &mut Context<Installer>) -> Div {
     let free = layout.max_omarchy_gb();
-    let subtitle = orchard_flow::for_device(&format!(
-        "{} needs at least {MIN_OMARCHY_GB} GB, and iPadOS only has {free} GB free right now. Delete some apps or files on your iPad, then check again.",
-        sys()
-    ))
-    .to_owned();
-    div()
+    // A snapshot that may go and would make room: removing it is the way on.
+    let freeable = layout.snapshot_offer();
+    let reason = match freeable {
+        Some((snap, after)) => orchard_flow::snapshot_reason(layout, &snap.name, after, &sys()),
+        None => orchard_flow::no_room_hint(layout),
+    };
+    let subtitle = format!("{} {reason}", orchard_flow::for_device(&format!("{} needs at least {MIN_OMARCHY_GB} GB, and iPadOS can spare {free} GB right now.", sys())));
+    let mut col = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(22.))
         .child(header(orchard_flow::for_device("Not enough free space on your iPad"), subtitle, TITLE))
-        .child(div().w_full().flex().flex_col().gap(px(12.)).child(split_labels(layout.total_gb, 0)).child(split_bar(layout, 0., OmarchyNote::Needs, None, cx)))
-        .child(actions().child(primary("check-again", "Check again", 18., 9., Event::Retry, cx)))
+        .child(div().w_full().flex().flex_col().gap(px(12.)).child(split_labels(layout.total_gb, 0)).child(split_bar(layout, 0., OmarchyNote::Needs, None, cx)));
+    if let Some(problem) = problem {
+        let line = orchard_flow::for_device(&format!("Your iPad didn't remove the snapshot: {problem}")).to_owned();
+        col = col.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(line));
+    }
+    let buttons = match (freeable, removing, confirming) {
+        (Some(_), true, _) => actions().child(div().text_size(px(13.)).text_color(c(MUTED)).child("Removing the snapshot. This can take a few minutes.")),
+        // Removing it can't be undone: asked once more.
+        (Some(_), false, true) => {
+            col = col.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child("Remove the snapshot? This can't be undone."));
+            actions()
+                .child(secondary("keep-snapshot", "Cancel", 18., 9., Event::AskRemoveSnapshot(false), cx))
+                .child(primary("remove-snapshot", "Remove", 18., 9., Event::RemoveSnapshot, cx))
+        }
+        (Some(_), false, false) => actions()
+            .child(secondary("check-again", "Check again", 18., 9., Event::Retry, cx))
+            .child(primary("ask-remove-snapshot", "Remove the snapshot…", 18., 9., Event::AskRemoveSnapshot(true), cx)),
+        (None, _, _) => actions().child(primary("check-again", "Check again", 18., 9., Event::Retry, cx)),
+    };
+    col.child(buttons)
 }
 
 /// The split's three steps (2.4, 2.4b, 2.5): done, now, later.
@@ -1266,7 +1288,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         State::ChooseSplit { layout, omarchy_gb, approved, .. } => {
             installer.layout = Some(layout.clone());
             if layout.max_omarchy_gb() < MIN_OMARCHY_GB {
-                no_room(layout, cx).into_any_element()
+                no_room(layout, installer.flow.removing_snapshot, installer.flow.confirming_snapshot, installer.flow.split_problem.as_deref(), cx).into_any_element()
             } else {
                 // While dragging, the window's own position; else the flow's.
                 let shown = installer.drag.as_ref().map(|d| d.value).unwrap_or(*omarchy_gb as f32);

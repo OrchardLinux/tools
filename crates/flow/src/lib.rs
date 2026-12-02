@@ -167,12 +167,36 @@ pub struct Partition {
     pub gb: u32,
 }
 
+/// A system snapshot of iPadOS 12-14 (its update snapshot, or checkra1n's
+/// orig-fs): its blocks stay where they are, so APFS can't shrink below them
+/// even though iPadOS doesn't use that space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSnapshot {
+    pub name: String,
+    /// What it holds above what iPadOS uses, where that is known.
+    pub held_gb: Option<u32>,
+    /// It may be removed now (iPadOS neither runs from it nor reverts to it).
+    pub removable: bool,
+    /// iPadOS runs from it (a stock checkra1n boot): it is renamed and the
+    /// device restarted before it can go, which resize-apfs's app does.
+    pub runs_from: bool,
+    /// What iPadOS can't shrink below once it is gone, where that is known.
+    pub floor_after_gb: Option<u32>,
+}
+
 /// The storage as iPadOS (split) or the install environment (install) reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub total_gb: u32,
     pub ipados_gb: u32,
+    /// What iPadOS really uses (APFS's allocated blocks).
     pub ipados_used_gb: u32,
+    /// What iPadOS can't shrink below right now (APFS's own minimum), when
+    /// that is more than it uses: a snapshot can hold it up. 0 where only
+    /// the used space limits it.
+    pub ipados_floor_gb: u32,
+    /// The system snapshot that holds space, if there is one.
+    pub snapshot: Option<HeldSnapshot>,
     /// Everything after iPadOS; overwritten by the install.
     pub outside: Vec<Partition>,
     /// The bytes after iPadOS, where they were read off the disk; 0 where
@@ -181,9 +205,34 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// What iPadOS keeps at least: what it uses, or more where APFS can't
+    /// shrink that far.
+    pub fn ipados_kept_gb(&self) -> u32 {
+        self.ipados_used_gb.max(self.ipados_floor_gb)
+    }
     /// The most iPadOS can give up while keeping its used space.
     pub fn max_omarchy_gb(&self) -> u32 {
-        self.total_gb.saturating_sub(self.ipados_used_gb + HEADROOM_GB)
+        self.total_gb.saturating_sub(self.ipados_kept_gb() + HEADROOM_GB)
+    }
+    /// The most iPadOS could give up once its removable snapshot is gone;
+    /// None without one, or where what it frees isn't known.
+    pub fn max_omarchy_gb_without_snapshot(&self) -> Option<u32> {
+        let snapshot = self.snapshot.as_ref().filter(|s| s.removable)?;
+        let kept = self.ipados_used_gb.max(snapshot.floor_after_gb?);
+        Some(self.total_gb.saturating_sub(kept + HEADROOM_GB))
+    }
+    /// The removable system snapshot whose removal would give the system
+    /// room it lacks now (at least [`MIN_OMARCHY_GB`], more than without it),
+    /// with what iPadOS could spare then: what the apps offer to remove.
+    pub fn snapshot_offer(&self) -> Option<(&HeldSnapshot, u32)> {
+        let after = self.max_omarchy_gb_without_snapshot()?;
+        let snapshot = self.snapshot.as_ref()?;
+        (after >= MIN_OMARCHY_GB && after > self.max_omarchy_gb()).then_some((snapshot, after))
+    }
+    /// Space APFS can't give up although iPadOS doesn't use it (a snapshot
+    /// holds it), in GB.
+    pub fn held_gb(&self) -> u32 {
+        self.ipados_floor_gb.saturating_sub(self.ipados_used_gb)
     }
     pub fn outside_gb(&self) -> u32 {
         self.total_gb - self.ipados_gb
@@ -196,6 +245,42 @@ impl Layout {
             bytes => bytes >= MIN_SYSTEM_BYTES,
         }
     }
+}
+
+/// What to do when iPadOS can't spare enough (both apps): free space, unless
+/// a system snapshot (or anything else APFS keeps) holds what iPadOS doesn't
+/// use. Deleting apps doesn't help then.
+pub fn no_room_hint(layout: &Layout) -> String {
+    let held = layout.held_gb();
+    match &layout.snapshot {
+        Some(snap) if snap.runs_from && held > 0 => for_device(&format!(
+            "iPadOS uses {} GB, but it runs from its update snapshot {}, which keeps it from shrinking below {} GB. Resize APFS (orchard resize) renames that snapshot and restarts the iPad; then it can be removed.",
+            layout.ipados_used_gb, snap.name, layout.ipados_kept_gb()
+        ))
+        .to_owned(),
+        Some(snap) if held > 0 => for_device(&format!(
+            "iPadOS uses {} GB, but the system snapshot {} keeps it from shrinking below {} GB. Resize APFS (orchard resize) shows it and can remove it.",
+            layout.ipados_used_gb, snap.name, layout.ipados_kept_gb()
+        ))
+        .to_owned(),
+        // Nothing named: APFS still keeps more than iPadOS uses (a snapshot, most likely).
+        None if held > 0 => for_device(&format!(
+            "iPadOS uses {} GB, but APFS can't shrink it below {} GB right now, most likely because of a system snapshot. Resize APFS (orchard resize) shows what holds it.",
+            layout.ipados_used_gb, layout.ipados_kept_gb()
+        ))
+        .to_owned(),
+        _ => for_device("Delete some apps or files on your iPad, then try again.").to_owned(),
+    }
+}
+
+/// Why removing a removable system snapshot gives `system` room (both apps).
+pub fn snapshot_reason(layout: &Layout, name: &str, after_gb: u32, system: &str) -> String {
+    for_device(&format!(
+        "iPadOS uses {} GB, but its snapshot {name} keeps it from shrinking below {} GB. The snapshot is a copy of the system from iPadOS's last update, and iPadOS doesn't run from it now. Without it iPadOS starts from its system as it is, and can give {system} about {after_gb} GB. Your apps and data stay. Removing it can't be undone.",
+        layout.ipados_used_gb,
+        layout.ipados_kept_gb()
+    ))
+    .to_owned()
 }
 
 /// Space iPadOS keeps free on top of what it uses.
@@ -424,6 +509,14 @@ pub enum Event {
     /// The companion refused the split or it stopped, with the reason: as
     /// a failed split, and the reason shows on the split screen.
     SplitRefused(String),
+    /// The window asks whether to remove the snapshot (true) or no longer
+    /// does (false, Cancel).
+    AskRemoveSnapshot(bool),
+    /// The user approved removing the layout's removable system snapshot
+    /// (split screen); the companion's new layout follows as IpadosReady.
+    RemoveSnapshot,
+    /// The companion didn't remove it, with the reason (split screen).
+    SnapshotRefused(String),
     EnvReady { layout: Layout },
     /// Stream progress, from the receiver's `stream` events.
     InstallProgress(u8),
@@ -479,6 +572,9 @@ pub enum Event {
 pub enum Effect {
     BootIpadosWithOverlay(DeviceId),
     StartSplit { omarchy_gb: u32 },
+    /// Remove this system snapshot through the companion, then read the
+    /// storage again.
+    RemoveSnapshot { name: String },
     /// Read iPadOS's storage again ("Check again" after freeing space).
     RefreshLayout,
     BootInstallEnv(DeviceId),
@@ -535,6 +631,10 @@ pub struct Flow {
     pub companion: bool,
     /// Why the last split didn't happen, until the user changes the split.
     pub split_problem: Option<String>,
+    /// The companion is removing the system snapshot (split screen).
+    pub removing_snapshot: bool,
+    /// The window asks whether to remove it.
+    pub confirming_snapshot: bool,
     /// Why the install failed (3.9).
     pub install_problem: Option<String>,
     /// The account is asked again to continue an install found under way.
@@ -695,7 +795,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None }
+        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1007,6 +1107,32 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.split_problem = Some(reason);
             return step(app, flow, Event::SplitFinished { ok: false });
         }
+        // Only on the split screen, for a snapshot the companion said may go,
+        // and once at a time.
+        Event::AskRemoveSnapshot(ask) => {
+            if let State::ChooseSplit { layout, .. } = &flow.state {
+                flow.confirming_snapshot = ask && !flow.removing_snapshot && layout.snapshot.as_ref().is_some_and(|s| s.removable);
+            }
+            return (flow, out);
+        }
+        Event::RemoveSnapshot => {
+            if let State::ChooseSplit { layout, .. } = &flow.state {
+                if let Some(snapshot) = layout.snapshot.as_ref().filter(|s| s.removable && !flow.removing_snapshot) {
+                    out.push(Effect::RemoveSnapshot { name: snapshot.name.clone() });
+                    flow.removing_snapshot = true;
+                    flow.confirming_snapshot = false;
+                    flow.split_problem = None;
+                }
+            }
+            return (flow, out);
+        }
+        Event::SnapshotRefused(reason) => {
+            if flow.removing_snapshot {
+                flow.removing_snapshot = false;
+                flow.split_problem = Some(reason);
+            }
+            return (flow, out);
+        }
         Event::DiskExists(path) => {
             flow.disk_exists = Some(path);
             return (flow, out);
@@ -1094,6 +1220,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if matches!(event, Event::IpadosReady { .. }) {
         flow.companion = true;
+        flow.removing_snapshot = false;
     }
     // A changed split is a new attempt: the old reason no longer applies.
     if matches!(event, Event::SetOmarchySize(_) | Event::Approve(_)) && matches!(flow.state, State::ChooseSplit { .. }) {
@@ -1143,6 +1270,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if !matches!(flow.state, State::ChooseSplit { .. }) {
         flow.confirming_split = false;
+        flow.removing_snapshot = false;
+        flow.confirming_snapshot = false;
     }
     // A held boot only counts while the flow still waits for it.
     if !matches!(flow.state, State::WaitingForIpados { .. }) {
@@ -1438,7 +1567,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 S::CreateAccount {
                     device,
                     account: Account::default(),
-                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, outside: Vec::new(), outside_bytes: 0 }),
+                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }),
                     erase_approved: true,
                     slow: false,
                 },
@@ -1884,7 +2013,7 @@ fn suggested_size(layout: &Layout) -> u32 {
         return layout.outside_gb().min(max);
     }
     let half = layout.total_gb / 2;
-    let leaving = layout.total_gb.saturating_sub(layout.ipados_used_gb + SUGGESTED_BUFFER_GB);
+    let leaving = layout.total_gb.saturating_sub(layout.ipados_kept_gb() + SUGGESTED_BUFFER_GB);
     half.min(leaving).max(MIN_OMARCHY_GB).min(max)
 }
 
