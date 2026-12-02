@@ -11,6 +11,14 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- On iPadOS 12 to 14, splitting the storage tells the space iPadOS uses
+  from the space a system snapshot holds (iPadOS's update snapshot after a
+  checkra1n 0.12.4 start, or checkra1n's orig-fs). Before, such an iPad
+  could show all its storage as used and "can spare 0 GB". Where iPadOS
+  doesn't run from the snapshot, the installer explains it and offers to
+  remove it (`--remove-snapshot` without a terminal), which gives the
+  space back.
+
 - A long storage split finishes in one go: iOS no longer stops the
   phone's helper partway for using too much memory, which ended the split
   with "The previous worker returned after the helper restarted" until a
