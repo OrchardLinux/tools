@@ -50,6 +50,11 @@ pub struct InstallArgs {
     /// Don't resize and don't ask: the system goes into the existing split
     #[arg(long, conflicts_with = "split")]
     pub no_split: bool,
+    /// With --split, iPadOS 12 to 14: approve removing iPadOS's update
+    /// snapshot (or checkra1n's orig-fs) where it keeps iPadOS from giving up
+    /// space; asked when not given
+    #[arg(long, requires = "split")]
+    pub remove_snapshot: bool,
     /// Install into a disk file on this computer instead of the device's
     /// storage: FILE, else <distribution>-<board>.img in Orchard's disks
     /// folder. The device and iPadOS stay as they are
@@ -507,6 +512,38 @@ fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: us
     row
 }
 
+/// What the run does about a system snapshot whose removal gives the
+/// system room (`Layout::snapshot_offer`): `max` is what iPadOS can spare
+/// with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotStep {
+    /// --remove-snapshot approved it.
+    Remove,
+    /// Too little room without it: ask (a terminal).
+    Ask,
+    /// Too little room and nobody to ask: stop and name the option.
+    NeedsFlag,
+    /// There is room as it is: only say what removing it would add.
+    Mention,
+}
+
+fn snapshot_step(max: u32, approved: bool, tty: bool) -> SnapshotStep {
+    match (approved, max < MIN_OMARCHY_GB, tty) {
+        (true, _, _) => SnapshotStep::Remove,
+        (false, true, true) => SnapshotStep::Ask,
+        (false, true, false) => SnapshotStep::NeedsFlag,
+        (false, false, _) => SnapshotStep::Mention,
+    }
+}
+
+/// Why a removable system snapshot should go, before asking.
+fn snapshot_note(out: &mut Out, layout: &Layout, snap: &orchard_flow::HeldSnapshot, after: u32, name: &str) {
+    let held = layout.held_gb();
+    out.term.blank();
+    out.heading("A system snapshot holds space", Some(format!("{held} GB")));
+    out.sub(orchard_flow::snapshot_reason(layout, &snap.name, after, name));
+}
+
 /// T.3: the storage now and after.
 fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     out.term.blank();
@@ -514,6 +551,9 @@ fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     out.sub("Your apps and data stay where they are.");
     out.term.blank();
     let mut note = orchard_flow::for_device(&format!("iPadOS {} GB, {} GB used", layout.ipados_gb, layout.ipados_used_gb)).to_owned();
+    if layout.held_gb() > 0 {
+        note.push_str(&format!(", {} GB more held", layout.held_gb()));
+    }
     for p in &layout.outside {
         note.push_str(&format!(" · {} {} GB", p.name, p.gb));
     }
@@ -1472,6 +1512,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // --apple-password-file, read when the sign-in asks.
     let mut apple_password = args.apple_password_file.as_ref().map(read_secret);
     let mut split_done = false;
+    // The system snapshot: whether its removal was offered, the one being
+    // removed (its name) while the companion works on it, and whether the
+    // iPadOS line was said.
+    let mut snapshot_offered = false;
+    let mut removing: Option<(String, bool, u32)> = None;
+    let mut ipados_said = false;
     let mut erase_done = false;
     let mut account_sent = false;
     let mut account_continued = false;
@@ -1503,7 +1549,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             Err(RecvTimeoutError::Disconnected) => return finish(&mut out, Exit::Failed, "driver", "the installer stopped"),
         };
         let interrupts = INTERRUPTS.load(Ordering::SeqCst);
-        let busy = shared.last == "splitting" || shared.last == "installing";
+        let busy = shared.last == "splitting" || shared.last == "installing" || removing.is_some();
         if interrupts > 0 {
             if busy && interrupts == 1 {
                 if !ctrl_c_said {
@@ -1793,17 +1839,86 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
             }
             State::ChooseSplit { layout, omarchy_gb, .. } => {
+                // The companion removes the snapshot: wait for its new layout.
+                // Flows sent before the removal started don't end the wait.
+                if let Some((_, seen, _)) = removing.as_mut() {
+                    if flow.removing_snapshot {
+                        *seen = true;
+                        continue;
+                    }
+                    if !*seen {
+                        continue;
+                    }
+                }
+                if let Some((removed, _, kept_before)) = removing.take() {
+                    out.term.live(None);
+                    if let Some(why) = &flow.split_problem {
+                        out.fail(orchard_flow::for_device("The snapshot wasn't removed").to_owned());
+                        out.sub(why.clone());
+                        send(Event::Quit);
+                        std::thread::sleep(Duration::from_secs(1));
+                        return finish(&mut out, Exit::Failed, "snapshot", why);
+                    }
+                    // Gone by APFS's own minimum, whatever the snapshot list says.
+                    if layout.snapshot.as_ref().is_some_and(|s| s.name == removed) && layout.ipados_kept_gb() >= kept_before {
+                        out.fail(orchard_flow::for_device("The snapshot is still there").to_owned());
+                        out.sub(orchard_flow::for_device("Your iPad didn't confirm removing it. Restart your iPad, then try again.").to_owned());
+                        send(Event::Quit);
+                        std::thread::sleep(Duration::from_secs(1));
+                        return finish(&mut out, Exit::Failed, "snapshot", "the snapshot is still there");
+                    }
+                    out.ok(format!("Removed the snapshot {removed}"));
+                    split_done = false;
+                }
                 if !split_done {
                     split_done = true;
                     out.term.live(None);
-                    out.ok(orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"));
+                    if !ipados_said {
+                        ipados_said = true;
+                        out.ok(orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"));
+                    }
                     let max = layout.max_omarchy_gb();
-                    out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "suggested_gb": omarchy_gb, "min_gb": MIN_OMARCHY_GB, "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
+                    let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "held_gb": s.held_gb, "removable": s.removable, "runs_from": s.runs_from, "max_gb_without": layout.max_omarchy_gb_without_snapshot()}));
+                    out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "ipados_floor_gb": layout.ipados_kept_gb(), "snapshot": snapshot, "suggested_gb": omarchy_gb, "min_gb": MIN_OMARCHY_GB, "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
                     let shown = args.split.flatten().map(|g| g.min(max)).unwrap_or(*omarchy_gb);
                     split_overview(&mut out, layout, shown, &name);
+                    // A snapshot that may go and would give the system the room it lacks.
+                    if let Some((snap, after)) = layout.snapshot_offer().filter(|_| !snapshot_offered) {
+                        snapshot_offered = true;
+                        let snap = snap.clone();
+                        let choice = snapshot_step(max, args.remove_snapshot, out.term.tty);
+                        if choice != SnapshotStep::Mention {
+                            snapshot_note(&mut out, layout, &snap, after, &name);
+                        }
+                        let approved = match choice {
+                            SnapshotStep::Remove => true,
+                            SnapshotStep::Ask => out
+                                .term
+                                .ask(vec![s("  Remove the snapshot? ", FG), s("y", BLUE), s("/", MUTED), s("N", BLUE), s(": ", MUTED)], false)
+                                .is_some_and(|a| matches!(a.trim(), "y" | "Y" | "yes")),
+                            SnapshotStep::NeedsFlag => {
+                                out.event(json!({"event": "needs", "action": "input", "flag": "--remove-snapshot"}));
+                                out.fail(orchard_flow::for_device(&format!("iPadOS can spare {max} GB with the snapshot and about {after} GB without it. Run again with --remove-snapshot to remove it")).to_owned());
+                                send(Event::Quit);
+                                std::thread::sleep(Duration::from_secs(1));
+                                return finish(&mut out, Exit::NeedsInput, "needs-input", "--remove-snapshot");
+                            }
+                            SnapshotStep::Mention => {
+                                out.muted(orchard_flow::for_device(&format!("  A system snapshot holds space: without it iPadOS could spare about {after} GB (--remove-snapshot)")).to_owned());
+                                false
+                            }
+                        };
+                        if approved {
+                            out.event(json!({"event": "remove-snapshot", "name": snap.name}));
+                            out.term.live_restart(vec![s("Removing the snapshot", SUB), s("  up to a few minutes", MUTED)]);
+                            removing = Some((snap.name.clone(), false, layout.ipados_kept_gb()));
+                            send(Event::RemoveSnapshot);
+                            continue;
+                        }
+                    }
                     if max < MIN_OMARCHY_GB {
                         out.fail(orchard_flow::for_device(&format!("{name} needs at least {MIN_OMARCHY_GB} GB, and iPadOS can spare {max} GB right now")).to_owned());
-                        out.sub(orchard_flow::for_device("Delete some apps or files on your iPad, then try again."));
+                        out.sub(orchard_flow::no_room_hint(layout));
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));
                         return finish(&mut out, Exit::Failed, "no-room", "not enough free space");
@@ -2377,6 +2492,20 @@ fn not_pwned(out: &mut Out) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_snapshot_is_removed_only_when_approved_and_asked_only_when_needed() {
+        use super::{snapshot_step, SnapshotStep};
+        // No room with it: a terminal asks; without one the run stops before
+        // removing it and names the option.
+        assert_eq!(snapshot_step(0, false, true), SnapshotStep::Ask);
+        assert_eq!(snapshot_step(0, false, false), SnapshotStep::NeedsFlag);
+        assert_eq!(snapshot_step(0, true, false), SnapshotStep::Remove);
+        // Room as it is: only mentioned, unless approved.
+        assert_eq!(snapshot_step(12, false, true), SnapshotStep::Mention);
+        assert_eq!(snapshot_step(12, false, false), SnapshotStep::Mention);
+        assert_eq!(snapshot_step(12, true, true), SnapshotStep::Remove);
+    }
+
     use super::*;
 
     fn install_args(given: &[&str]) -> Option<InstallArgs> {
@@ -2489,7 +2618,7 @@ mod tests {
         use orchard_flow::assets::{Asset, AssetState};
         let device = run(Sequence::HomePower, Phase::ready()).device;
         let installing = |percent, streamed| State::Installing { device: device.clone(), percent, link: Link::Up, streamed, step: None };
-        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, outside: vec![], outside_bytes: 0 };
+        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
         let account = |env| State::CreateAccount { device: device.clone(), account: Default::default(), env, erase_approved: false, slow: false };
         let mut flow = Flow::new();
         for asset in [Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage] {
@@ -2635,7 +2764,7 @@ mod tests {
 
     #[test]
     fn the_layout_bars_fill_their_width() {
-        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, outside: vec![], outside_bytes: 0 };
+        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);

@@ -393,6 +393,19 @@ final class Server: @unchecked Sendable {
                     try reply(fd, okJSON: data)
                     // The copy shows the running split from now on.
                     publish(try? engine.snapshot())
+                case "remove_snapshot":
+                    // iPadOS 12-14: the system snapshot that keeps APFS from shrinking,
+                    // which the user approved removing. The engine checks it again (the
+                    // layout's revision, the name, that iPadOS neither runs from it nor
+                    // reverts to it) and inspects the storage afterwards.
+                    guard let name = args["name"] as? String, !name.isEmpty,
+                          let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
+                    else { throw ResizeError("Removing a snapshot needs its name and the layout's revision.") }
+                    log("removing the snapshot \(name)")
+                    let snapshot = try engine.removeSnapshot(SnapshotRequest(revision: revision, name: name))
+                    log("removed the snapshot \(name)")
+                    try reply(fd, okJSON: JSONEncoder().encode(snapshot))
+                    publish(snapshot)
                 default: throw ResizeError("Unknown request.")
                 }
             } catch {

@@ -333,6 +333,7 @@ impl<O: Observer> Driver<O> {
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
                 Effect::RefreshLayout => drop(self.companion_jobs.send(CompanionJob::Refresh)),
+                Effect::RemoveSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RemoveSnapshot { name: name.clone() })),
                 Effect::PrepareRecovery(id) => crate::recovery_mode::spawn(id, false, self.events.clone()),
                 Effect::RestartFromRecovery(id) => crate::recovery_mode::spawn(id, true, self.events.clone()),
                 Effect::BootInstallEnv(_) | Effect::BootIpadosWithOverlay(_) => {

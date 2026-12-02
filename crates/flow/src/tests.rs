@@ -65,7 +65,7 @@ fn ipad8() -> Device {
 }
 
 fn fresh() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
 }
 
 fn split_before() -> Layout {
@@ -73,6 +73,8 @@ fn split_before() -> Layout {
         total_gb: 128,
         ipados_gb: 64,
         ipados_used_gb: 41,
+        ipados_floor_gb: 0,
+        snapshot: None,
         outside: vec![
             Partition { name: "BOOT".into(), filesystem: "FAT32".into(), gb: 1 },
             Partition { name: "omarchy-a".into(), filesystem: "ext4".into(), gb: 63 },
@@ -772,7 +774,7 @@ fn create_account() -> State {
 }
 
 fn installed_layout() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
 }
 
 #[test]
@@ -1307,7 +1309,7 @@ fn an_install_system_found_at_start_continues_by_its_phase() {
 
 #[test]
 fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
-    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, outside: Vec::new(), outside_bytes: 0 };
+    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
     let (flow, e) = step(App::Installer, with_install_system(), Event::EnvReady { layout: free });
     assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }));
     // Preparing starts once the files it needs are in (they were started
@@ -1317,7 +1319,7 @@ fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
     let (flow, _) = step(App::Installer, flow, Event::Continue);
     assert!(matches!(flow.state, State::Installing { .. }));
     // Too little room: not prepared.
-    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, outside: Vec::new(), outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
     let (flow, _) = step(App::Installer, with_install_system(), Event::EnvReady { layout: small });
     assert!(matches!(flow.state, State::NotPrepared { .. }));
 }
@@ -1389,7 +1391,7 @@ fn a_split_that_erases_partitions_is_confirmed_in_a_dialog() {
 // ---- Suggested split and resume ----
 
 fn layout_of(total: u32, used: u32) -> Layout {
-    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, outside: Vec::new(), outside_bytes: 0 }
+    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
 }
 
 #[test]
@@ -1602,7 +1604,7 @@ fn a_device_other_work_holds_is_waited_for_not_unplugged() {
 
 #[test]
 fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
-    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, outside: vec![], outside_bytes: bytes };
+    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: bytes };
     // 9.5 GB reads as 10 GB and is less than an 8 GiB root and a 1 GiB boot partition.
     assert_eq!(layout(0).outside_gb(), MIN_OMARCHY_GB);
     assert!(!layout(9_500_000_000).has_room());
@@ -1610,7 +1612,7 @@ fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
     assert!(!layout(MIN_SYSTEM_BYTES - 1).has_room());
     // Where only whole GB are known, they decide.
     assert!(layout(0).has_room());
-    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, outside: vec![], outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
     assert!(!small.has_room());
 }
 
@@ -1812,4 +1814,94 @@ fn stopping_in_dfu_starts_nothing_there() {
     // Without it the launcher goes on to start what's installed.
     let (flow, _) = steps(App::Launcher, vec![dfu(ipad6()), Event::Continue]);
     assert!(matches!(flow.state, State::Launching { .. }), "{:?}", flow.state);
+}
+
+// ---- iPadOS 12-14: a system snapshot holds space ----
+
+fn snapshot_layout(removable: bool) -> Layout {
+    Layout {
+        total_gb: 32,
+        ipados_gb: 32,
+        ipados_used_gb: 13,
+        ipados_floor_gb: 32,
+        snapshot: Some(HeldSnapshot { name: "com.apple.os.update-AB".into(), held_gb: Some(18), removable, runs_from: !removable, floor_after_gb: Some(13) }),
+        outside: vec![],
+        outside_bytes: 0,
+    }
+}
+
+#[test]
+fn a_held_floor_limits_the_split_not_the_used_space() {
+    let l = snapshot_layout(true);
+    assert_eq!((l.ipados_kept_gb(), l.held_gb(), l.max_omarchy_gb()), (32, 19, 0));
+    assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17));
+    assert_eq!(snapshot_layout(false).max_omarchy_gb_without_snapshot(), None);
+    // The suggestion leaves iPadOS what it keeps, not only what it uses.
+    let roomy = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 20, ipados_floor_gb: 60, snapshot: None, outside: vec![], outside_bytes: 0 };
+    assert!(matches!(choose_split(roomy), State::ChooseSplit { omarchy_gb: 58, .. }), "128 - 60 - 10");
+    assert_eq!(kind(App::Installer, &choose_split(snapshot_layout(true))), ScreenKind::ChooseSplitNoRoom);
+}
+
+#[test]
+fn removing_a_snapshot_asks_the_companion_once_then_takes_its_layout() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: snapshot_layout(true) }]);
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert_eq!(e, vec![Effect::RemoveSnapshot { name: "com.apple.os.update-AB".into() }]);
+    assert!(flow.removing_snapshot);
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert!(e.is_empty(), "once at a time");
+    let freed = Layout { ipados_floor_gb: 13, snapshot: None, ..snapshot_layout(true) };
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: freed });
+    assert!(!flow.removing_snapshot);
+    assert!(matches!(flow.state, State::ChooseSplit { omarchy_gb: 10, .. }), "iPadOS keeps its 13 GB and 10 more; the system at least 10");
+    assert_eq!(kind(App::Installer, &flow.state), ScreenKind::ChooseSplitLittleRoom);
+}
+
+#[test]
+fn a_refused_removal_says_why_and_a_kept_snapshot_is_never_asked_for() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: snapshot_layout(true) }]);
+    let (flow, _) = step(App::Installer, flow, Event::RemoveSnapshot);
+    let (flow, e) = step(App::Installer, flow, Event::SnapshotRefused("Storage changed.".into()));
+    assert!(e.is_empty());
+    assert!(!flow.removing_snapshot);
+    assert_eq!(flow.split_problem.as_deref(), Some("Storage changed."));
+    // iPadOS runs from it: nothing to remove here.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: snapshot_layout(false) }]);
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert!(e.is_empty() && !flow.removing_snapshot);
+    // Not on another screen.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6())]);
+    assert!(step(App::Installer, flow, Event::RemoveSnapshot).1.is_empty());
+}
+
+#[test]
+fn no_room_says_what_holds_the_space() {
+    let roomless = Layout { ipados_used_gb: 25, ..layout_of(32, 25) };
+    assert!(no_room_hint(&roomless).starts_with("Delete some apps"));
+    let held = Layout { ipados_floor_gb: 31, ..layout_of(32, 13) };
+    assert!(no_room_hint(&held).contains("can't shrink it below 31 GB"), "{}", no_room_hint(&held));
+    let runs = snapshot_layout(false);
+    assert!(no_room_hint(&runs).contains("orchard resize"));
+    assert!(!no_room_hint(&runs).contains("Delete some apps"));
+    let reason = snapshot_reason(&snapshot_layout(true), "com.apple.os.update-AB", 17, "Omarchy A");
+    assert!(reason.contains("uses 13 GB") && reason.contains("below 32 GB") && reason.contains("about 17 GB") && reason.contains("can't be undone"));
+}
+
+#[test]
+fn the_window_asks_before_removing_and_only_offers_what_makes_room() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: snapshot_layout(true) }]);
+    let (flow, e) = step(App::Installer, flow, Event::AskRemoveSnapshot(true));
+    assert!(e.is_empty() && flow.confirming_snapshot);
+    let (flow, _) = step(App::Installer, flow, Event::AskRemoveSnapshot(false));
+    assert!(!flow.confirming_snapshot);
+    let (flow, _) = step(App::Installer, flow, Event::AskRemoveSnapshot(true));
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert_eq!(e.len(), 1);
+    assert!(!flow.confirming_snapshot && flow.removing_snapshot);
+    // Offered only where it gives the system its minimum.
+    assert_eq!(snapshot_layout(true).snapshot_offer().map(|(_, gb)| gb), Some(17));
+    let little = Layout { total_gb: 24, ipados_gb: 24, ..snapshot_layout(true) };
+    assert_eq!(little.max_omarchy_gb_without_snapshot(), Some(9));
+    assert!(little.snapshot_offer().is_none(), "9 GB is still too little");
+    assert!(snapshot_layout(false).snapshot_offer().is_none());
 }
