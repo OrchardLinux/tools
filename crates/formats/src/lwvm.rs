@@ -127,6 +127,50 @@ pub fn checksum(header: &[u8]) -> u32 {
     crc32fast::hash(&checked)
 }
 
+/// The iPhone 5's (N42) Data end as the 12H321 restore leaves it, and after
+/// iOS's own release of its tail for a Data filesystem shrunk to 3 GiB.
+pub const N42_DATA_ORIGINAL_END: u64 = 15_854_493_696;
+pub const N42_DATA_RELEASED_END: u64 = 5_605_498_880;
+
+/// iOS's own LwVM tail release, byte for byte (resize-hfs-n42
+/// `n42_release_header`, Shayne Legault, MIT; what AppleLwVM writes): the
+/// second entry (Data) ends at `end`, every chunk of Data past it is marked
+/// free and the CRC is computed again. Nothing else changes. The device's
+/// kernel takes the result only where Data's own filesystem fits `end`.
+pub fn release_tail(header: &[u8], end: u64) -> Result<Vec<u8>> {
+    let snapshot = parse(header, header, None)?;
+    let data = snapshot.partitions.iter().find(|p| p.number == 2).ok_or_else(|| Error("the table has no second entry to release"))?;
+    let at = DESCRIPTORS + DESCRIPTOR;
+    let (begin, old_end) = (le64(header, at + 32), le64(header, at + 40));
+    let chunk = snapshot.chunk_bytes;
+    if end <= begin || end >= old_end || (end - begin) % chunk != 0 || data.extents.is_empty() {
+        return Err(Error("the second entry cannot be released to that end"));
+    }
+    let keep = (end - begin) / chunk;
+    let mut next = header.to_vec();
+    next[at + 40..at + 48].copy_from_slice(&end.to_le_bytes());
+    for slot in 1..MAP_WORDS {
+        let w = word(&next, slot);
+        if w >> 12 == 1 && u64::from(w & 0x3ff) >= keep {
+            next[MAP + 2 * slot..MAP + 2 * slot + 2].copy_from_slice(&FREE_CHUNK.to_le_bytes());
+        }
+    }
+    let crc = checksum(&next);
+    next[0x2c..0x30].copy_from_slice(&crc.to_le_bytes());
+    parse(&next, &next, None)?;
+    Ok(next)
+}
+
+/// The released header on an iPhone 5 whose table is still the restore's
+/// (two entries, Data ending at [`N42_DATA_ORIGINAL_END`]); None otherwise.
+pub fn n42_released(header: &[u8]) -> Option<Vec<u8>> {
+    let s = parse(header, header, None).ok()?;
+    let at = DESCRIPTORS + DESCRIPTOR;
+    (s.partitions.len() == 2 && le64(header, at + 40) == N42_DATA_ORIGINAL_END && s.chunk_bytes == 16 << 20)
+        .then(|| release_tail(header, N42_DATA_RELEASED_END).ok())
+        .flatten()
+}
+
 /// Checks a header and its copy and reads the partitions. `media_bytes` is
 /// the medium's size as its provider gives it, where that is known.
 pub fn parse(primary: &[u8], backup: &[u8], media_bytes: Option<u64>) -> Result<Snapshot> {
