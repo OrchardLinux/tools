@@ -12,10 +12,21 @@
 //! manifest as the patched iBoot takes any manifest. A real restore sends
 //! the same components in the same order (idevicerestore).
 use crate::catalog::{Board, Ipsw};
+use crate::data::apfs::Container;
 use crate::data::firmware::Firmware;
 use orchard_cache::store::{Key, Store};
 use orchard_cache::{Code, Context, Error, Result};
-use orchard_formats::{im4p, img4};
+use orchard_formats::{codesign, decmpfs, img4, kernelcache, trustcache};
+use sha2::{Digest, Sha256};
+
+/// The Apple program in the update ramdisk whose place a probe takes:
+/// PurpleReverseProxy, which launchd starts only when the computer connects
+/// to the ramdisk's port 1082 over USB. Taking its place changes no file
+/// system metadata: the probe is written over its compressed data, which
+/// keeps its size, and launchd hands the probe the connection instead.
+pub const PROBE_IN_PLACE_OF: &str = "usr/libexec/PurpleReverseProxy";
+/// The port launchd listens on for it (its `ctrl` socket).
+pub const PROBE_PORT: u16 = 1082;
 
 /// The ramdisk is the largest; real ones are about 180 MiB.
 const MAX_COMPONENT: u64 = 512 << 20;
@@ -88,27 +99,93 @@ pub fn fetch(store: &Store, board: &Board, ipsw: &Ipsw) -> Result<Vec<Vec<u8>>> 
     Ok(out)
 }
 
-/// Wraps the fetched components with `im4m`: each payload as Apple ships
-/// it (the kernel stays compressed), under the type iBoot expects.
-pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8]) -> Result<RamdiskBoot> {
+/// Wraps the fetched components with `im4m`, under the types iBoot
+/// expects. Apple ships the device tree and kernel LZFSE-compressed, which
+/// the IM4P records in a field of its own that a re-wrapped image loses: so
+/// the device tree goes decompressed (as the route sends its own) and the
+/// kernel LZSS-compressed as a restore kernelcache (as the route wraps
+/// m1n1). With a `probe` (a signed arm64 Mach-O), the ramdisk carries it in
+/// place of [`PROBE_IN_PLACE_OF`] and its trust cache lists it.
+pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&[u8]>) -> Result<RamdiskBoot> {
     let [devicetree, ramdisk, trustcache, kernelcache] = fetched else {
         return Err(Error::new(
             Code::InvalidInput,
             "expected four restore components",
         ));
     };
-    let one = |(name, kind): (&str, &[u8; 4]), bytes: &[u8]| -> Result<Vec<u8>> {
-        let payload = im4p::payload(bytes).map_err(Error::from).context(name)?;
-        img4::wrap(kind, payload, im4m)
-            .map_err(Error::from)
-            .context(name)
+    let plain = |name: &str, bytes: &[u8]| -> Result<Vec<u8>> {
+        img4::decode(bytes, None, MAX_COMPONENT as usize).map_err(Error::from).context(name.to_owned())
+    };
+    let mut disk = plain(COMPONENTS[1].0, ramdisk)?;
+    let mut trusted = plain(COMPONENTS[2].0, trustcache)?;
+    if let Some(probe) = probe {
+        disk = with_probe(&disk, probe)?;
+        trusted = trustcache::with(&trusted, &[cdhash(probe)?]).map_err(Error::from).context("RestoreTrustCache")?;
+    }
+    let kernel = kernelcache::decode(kernelcache).map_err(Error::from).context("RestoreKernelCache")?;
+    let wrap = |(name, kind): (&str, &[u8; 4]), payload: &[u8]| -> Result<Vec<u8>> {
+        img4::wrap(kind, payload, im4m).map_err(Error::from).context(name)
     };
     Ok(RamdiskBoot {
-        devicetree: one(COMPONENTS[0], devicetree)?,
-        ramdisk: one(COMPONENTS[1], ramdisk)?,
-        trustcache: one(COMPONENTS[2], trustcache)?,
-        kernelcache: one(COMPONENTS[3], kernelcache)?,
+        devicetree: wrap(COMPONENTS[0], &plain(COMPONENTS[0].0, devicetree)?)?,
+        ramdisk: wrap(COMPONENTS[1], &disk)?,
+        trustcache: wrap(COMPONENTS[2], &trusted)?,
+        kernelcache: kernelcache::restore(&kernel, None, im4m).map_err(Error::from).context("RestoreKernelCache")?,
     })
+}
+
+/// The SHA-256 CDHash of a signed Mach-O, as a trust cache lists it.
+pub fn cdhash(macho: &[u8]) -> Result<[u8; 20]> {
+    let directory = codesign::code_directory(macho).map_err(Error::from).context("the probe")?;
+    Ok(Sha256::digest(directory)[..20].try_into().unwrap())
+}
+
+/// The raw ramdisk (its APFS container) with `probe` written over the
+/// compressed data of [`PROBE_IN_PLACE_OF`]: the same zlib resource fork
+/// layout, the program padded with zeros to the size its header records,
+/// in the fork's own blocks. Read back before it is returned.
+pub fn with_probe(raw: &[u8], probe: &[u8]) -> Result<Vec<u8>> {
+    let mut disk = raw.to_vec();
+    let fork = {
+        let mut container = Container::open(&mut disk).context("the ramdisk")?;
+        let mut volume = container.volume(0)?;
+        volume.fork_runs(PROBE_IN_PLACE_OF)?
+    };
+    let context = |message: &str| Error::new(Code::Format, message.to_owned()).context(PROBE_IN_PLACE_OF);
+    if fork.header.codec != decmpfs::Codec::Zlib {
+        return Err(context("is not zlib-compressed, which is the one form written here"));
+    }
+    if probe.len() as u64 > fork.header.size {
+        return Err(Error::new(
+            Code::TooLarge,
+            format!("the probe is {} bytes; the program it replaces is {}", probe.len(), fork.header.size),
+        ));
+    }
+    let read = |disk: &[u8]| -> Vec<u8> {
+        fork.runs.iter().flat_map(|&(at, len)| disk[at as usize..(at + len) as usize].to_vec()).collect()
+    };
+    let old = read(&disk);
+    let mut padded = probe.to_vec();
+    padded.resize(fork.header.size as usize, 0);
+    let mut new = decmpfs::zlib_fork(&padded, decmpfs::fork_map(&old).map_err(Error::from)?);
+    if new.len() as u64 > fork.size {
+        return Err(Error::new(
+            Code::TooLarge,
+            format!("the compressed probe takes {} bytes; the fork it goes into has {}", new.len(), fork.size),
+        ));
+    }
+    // The rest of the fork is zeroed: nothing reads past the new map.
+    new.resize(fork.size as usize, 0);
+    let mut written = 0;
+    for &(at, len) in &fork.runs {
+        disk[at as usize..(at + len) as usize].copy_from_slice(&new[written..written + len as usize]);
+        written += len as usize;
+    }
+    let back = Container::open(&mut disk)?.volume(0)?.read(PROBE_IN_PLACE_OF, fork.header.size)?;
+    if back != padded {
+        return Err(context("does not read back as the probe"));
+    }
+    Ok(disk)
 }
 
 #[cfg(test)]
@@ -125,24 +202,30 @@ mod tests {
     }
 
     #[test]
-    fn each_component_keeps_its_payload_under_the_type_iboot_expects() {
+    fn each_component_goes_under_the_type_iboot_expects() {
         let im4m = der::write(SEQUENCE, &der::write(IA5_STRING, b"IM4M"));
+        // A thin arm64 Mach-O header, compressed as Apple's kernels are.
+        let mut macho = 0xfeed_facfu32.to_le_bytes().to_vec();
+        macho.extend(0x0100_000cu32.to_le_bytes());
+        macho.resize(32, 0);
+        let kernel = orchard_formats::lzss::compress(&macho).unwrap();
         let fetched = vec![
             im4p(b"dtre", b"tree"),
             im4p(b"rdsk", b"disk"),
             im4p(b"rtsc", b"trust"),
-            im4p(b"rkrn", b"bvx2kernel"),
+            im4p(b"krnl", &kernel),
         ];
-        let boot = wrap(&fetched, &im4m).unwrap();
+        let boot = wrap(&fetched, &im4m, None).unwrap();
         for (image, kind, payload) in [
             (&boot.devicetree, b"rdtr", &b"tree"[..]),
             (&boot.ramdisk, b"rdsk", b"disk"),
             (&boot.trustcache, b"rtsc", b"trust"),
-            (&boot.kernelcache, b"rkrn", b"bvx2kernel"),
         ] {
-            let expected = img4::wrap(kind, payload, &im4m).unwrap();
-            assert_eq!(image, &expected);
+            assert_eq!(image, &img4::wrap(kind, payload, &im4m).unwrap());
         }
-        assert!(wrap(&fetched[..3], &im4m).is_err());
+        let decoded = kernelcache::decode(&im4p(b"krnl", &kernel)).unwrap();
+        assert_eq!(boot.kernelcache, kernelcache::restore(&decoded, None, &im4m).unwrap());
+        assert!(wrap(&fetched[..3], &im4m, None).is_err());
     }
 }
+

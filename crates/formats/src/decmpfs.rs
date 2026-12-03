@@ -91,6 +91,52 @@ pub fn resource(header: &Header, fork: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A zlib resource fork (decmpfs type 4) holding `data`, laid out as the
+/// classic one [`resource`] reads: the fork header, the data's length, the
+/// chunk table and the 64 KiB chunks, each zlib-compressed (or stored after
+/// 0xff where that is shorter), then `map`, the fork's resource map, which
+/// is taken over from the fork being replaced.
+pub fn zlib_fork(data: &[u8], map: &[u8]) -> Vec<u8> {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+    let chunks: Vec<Vec<u8>> = data
+        .chunks(CHUNK)
+        .map(|chunk| {
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
+            z.write_all(chunk).expect("writing to memory");
+            let packed = z.finish().expect("writing to memory");
+            match packed.len() < chunk.len() + 1 {
+                true => packed,
+                false => [&[0xff][..], chunk].concat(),
+            }
+        })
+        .collect();
+    let mut table = (chunks.len() as u32).to_le_bytes().to_vec();
+    let mut offset = 4 + 8 * chunks.len();
+    for chunk in &chunks {
+        table.extend((offset as u32).to_le_bytes());
+        table.extend((chunk.len() as u32).to_le_bytes());
+        offset += chunk.len();
+    }
+    let resource: Vec<u8> = table.into_iter().chain(chunks.into_iter().flatten()).collect();
+    let data_len = 4 + resource.len() as u32;
+    let mut fork = Vec::with_capacity(0x100 + data_len as usize + map.len());
+    for v in [0x100, 0x100 + data_len, data_len, map.len() as u32] {
+        fork.extend(v.to_be_bytes());
+    }
+    fork.resize(0x100, 0);
+    fork.extend((resource.len() as u32).to_be_bytes());
+    fork.extend(resource);
+    fork.extend(map);
+    fork
+}
+
+/// The resource map of a classic resource fork, which its header places.
+pub fn fork_map(fork: &[u8]) -> Result<&[u8]> {
+    let (at, len) = (be32(fork, 4)? as usize, be32(fork, 12)? as usize);
+    fork.get(at..at + len).ok_or(Error("resource map lies outside the fork"))
+}
+
 /// The zlib layout: a resource fork header, then a count and (offset, length)
 /// pairs relative to the start of the table.
 fn classic_table(fork: &[u8], chunks: usize) -> Result<Vec<std::ops::Range<usize>>> {
@@ -206,6 +252,15 @@ mod tests {
         let out = resource(&header(8, size as u64), &fork).unwrap();
         assert_eq!(&out[..CHUNK], &first[..]);
         assert_eq!(&out[CHUNK..], b"xyz");
+    }
+
+    #[test]
+    fn a_written_zlib_fork_reads_back() {
+        let mut data: Vec<u8> = (0..CHUNK as u32 + 5000).map(|i| (i % 251) as u8).collect();
+        data.extend(vec![0; 70_000]);
+        let fork = zlib_fork(&data, b"map!");
+        assert_eq!(resource(&header(4, data.len() as u64), &fork).unwrap(), data);
+        assert_eq!(fork_map(&fork).unwrap(), b"map!");
     }
 
     #[test]

@@ -123,7 +123,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         match (&m1n1, &apple) {
             (Some(m1n1), _) => Ok(Payload::M1n1(pack::restore(&chip, images, m1n1, &stub)?)),
             (None, Some(apple)) => {
-                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?)?;
+                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, None)?;
                 // The firmware iBoot loads on iOS goes along, as with m1n1.
                 let loaded = images.iter().filter_map(|(name, bytes)| Some((boot_firmware::loaded_name(name)?.to_owned(), bytes.clone()))).collect();
                 Ok(Payload::AppleRamdisk(boot, loaded))
