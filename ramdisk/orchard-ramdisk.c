@@ -884,6 +884,12 @@ static void serve(int fd) {
             char *argv[256];
             int argc = strings(line, "argv", argv, 255, store, sizeof store);
             char path[1024];
+            // A name found nowhere goes to toybox, once the computer put it.
+            if (argc >= 1 && argc < 255 && resolve(argv[0], path, sizeof path) && !access("/mnt10/bin/toybox", X_OK)) {
+                memmove(argv + 1, argv, argc * sizeof *argv);
+                argv[0] = "/mnt10/bin/toybox";
+                argc++;
+            }
             if (argc < 1) fail(fd, "exec takes argv, a non-empty array of strings");
             else if (resolve(argv[0], path, sizeof path)) fail(fd, "no such program here");
             else {
