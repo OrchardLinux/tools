@@ -396,6 +396,11 @@ pub struct LaunchArgs {
     /// palera1n and checkra1n, the Mach-O build for ibss
     #[arg(long, value_name = "FILE")]
     pub m1n1: Option<PathBuf>,
+    /// The release the system was installed from (a URL, an index.toml or a
+    /// distribution name, as install's SOURCE): a 32-bit board starts that
+    /// release's m1n1
+    #[arg(long, value_name = "SOURCE", conflicts_with_all = ["from_proxy", "m1n1"])]
+    pub index: Option<String>,
     /// Start the system installed into a disk file on this computer
     /// (install --disk), and serve the file until it shuts down: FILE, else
     /// the disks folder's one made with this device. The device must be in
@@ -2554,7 +2559,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         return launch_connected(global, args, &mut out);
     }
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));

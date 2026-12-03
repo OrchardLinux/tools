@@ -496,6 +496,9 @@ pub fn enter(executor: &Executor, udid: &str, board: &str, password: Option<Stri
 fn run(executor: &Executor, udid: &str, board: &str, password: Option<String>, say: &dyn Fn(&str)) -> Result<Outcome> {
     say("Preparing the patched iBSS");
     let ibss = ibss(executor, board)?;
+    // The m1n1 that follows kDFU, while the phone is still in iOS: without
+    // one that starts on the board the phone would only wait in kDFU.
+    crate::ibss::arm_m1n1_ready(executor, board)?;
     let kloader = kloader()?;
 
     say("Connecting to iOS over the cable");

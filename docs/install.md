@@ -228,6 +228,12 @@ The same holds for `launch`.
   patch. `--kloader FILE` or `ORCHARD_KLOADER` overrides the embedded build
   for development.
 - `--no-kloader` leaves it to you: the run waits for the device in kDFU.
+- Where iOS still holds the whole disk, `--split` is the consent to shrink
+  iOS's Data to 3 GiB first: over the same sign-in, `--ios-resize FILE` (or
+  `ORCHARD_IOS_RESIZE`), the `resize-hfs-n42` helper, shrinks the filesystem
+  and checks it, and only then does the install system release Data's tail.
+  A Data that is shrunk already is checked again the same way; without the
+  helper such a disk is refused.
 - When it comes back in iOS instead, or not at all, the run says why; in a
   terminal `r` tries again with the device in iOS.
 
