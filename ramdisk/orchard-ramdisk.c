@@ -258,7 +258,7 @@ static void machine(char *out, size_t max) {
 typedef struct {
     char id[37], type[37], name[80];
     int64_t first, last;
-    int index;  // GPT slot + 1: disk0s<index>
+    int index;  // GPT slot + 1: <disk>s<index>
 } part;
 
 typedef struct {
@@ -348,12 +348,56 @@ static int minimum_size(const char *bsd, int64_t *bytes) {
     return status;
 }
 
+// The whole disk with a GPT: the device's storage. In the restore ramdisk
+// that need not be disk0 (the ramdisk itself is a disk too), so the first
+// time every /dev/rdiskN is looked at and logged.
+static char disk[16] = "disk0";
+
+#ifndef ORCHARD_TEST
+static void find_disk(void) {
+    static int looked;
+    if (looked) return;
+    looked = 1;
+    int chosen = -1;
+    for (int n = 0; n < 10; n++) {
+        char path[24];
+        snprintf(path, sizeof path, "/dev/rdisk%d", n);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) { if (errno != ENOENT) say("%s: %s", path, strerror(errno)); continue; }
+        uint32_t sector = 0;
+        uint64_t blocks = 0;
+        ioctl(fd, GET_BLOCK_SIZE, &sector);
+        ioctl(fd, GET_BLOCK_COUNT, &blocks);
+        static uint8_t head[2 * 65536];
+        int gpt = 0;
+        char first[40] = "";
+        if (sector >= 512 && sector <= 65536 && !readat(fd, head, 2 * sector, 0)) {
+            gpt = !memcmp(head + sector, "EFI PART", 8);
+            for (int i = 0; i < 16; i++) snprintf(first + 2 * i, 3, "%02x", head[32 + i]);
+        }
+        close(fd);
+        say("%s: %u-byte sectors, %llu blocks, %s, bytes 32..48 %s", path, sector, (unsigned long long)blocks,
+            gpt ? "GPT" : "no GPT", first);
+        if (gpt && chosen < 0) chosen = n;
+    }
+    if (chosen >= 0) snprintf(disk, sizeof disk, "disk%d", chosen);
+    say("the storage: /dev/%s%s", disk, chosen < 0 ? " (no disk has a GPT)" : "");
+}
+#endif
+
 static int inspect(layout *l, int query_minimum) {
     memset(l, 0, sizeof *l);
     l->apfs = -1;
     l->minimum = -1;
-    int fd = open(DISK, O_RDONLY);
-    if (fd < 0) { snprintf(l->issue, sizeof l->issue, "%s: %s", DISK, strerror(errno)); return -1; }
+#ifdef ORCHARD_TEST
+    const char *path = DISK;
+#else
+    find_disk();
+    char path[24];
+    snprintf(path, sizeof path, "/dev/r%s", disk);
+#endif
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { snprintf(l->issue, sizeof l->issue, "%s: %s", path, strerror(errno)); return -1; }
 #ifdef ORCHARD_TEST
     struct stat st;
     fstat(fd, &st);
@@ -369,7 +413,7 @@ static int inspect(layout *l, int query_minimum) {
     }
     static uint8_t header[65536];
     if (readat(fd, header, l->sector, l->sector) || memcmp(header, "EFI PART", 8)) {
-        snprintf(l->issue, sizeof l->issue, "no GPT header at LBA 1");
+        snprintf(l->issue, sizeof l->issue, "no GPT header at LBA 1 of %s", path);
         close(fd);
         return -1;
     }
@@ -438,7 +482,7 @@ static int inspect(layout *l, int query_minimum) {
 #endif
     if (query_minimum) {
         char bsd[16];
-        snprintf(bsd, sizeof bsd, "disk0s%d", a->index);
+        snprintf(bsd, sizeof bsd, "%ss%d", disk, a->index);
         int64_t bytes = 0;
         int status = minimum_size(bsd, &bytes);
         if (status) say("APFS minimum size of %s: error %d (%s)", bsd, status, strerror(status));
@@ -451,7 +495,7 @@ static int inspect(layout *l, int query_minimum) {
 }
 
 static void layout_json(buf *b, const layout *l, const char *dev) {
-    putf(b, "{\"revision\":\"%s\",\"diskID\":\"%s\",\"diskName\":\"disk0\",\"deviceName\":", l->revision, l->disk_id);
+    putf(b, "{\"revision\":\"%s\",\"diskID\":\"%s\",\"diskName\":\"%s\",\"deviceName\":", l->revision, l->disk_id, disk);
     putstr(b, dev, strlen(dev));
     putf(b, ",\"sectorSize\":%u,\"totalBlocks\":%llu,\"firstUsableLBA\":%llu,\"lastUsableLBA\":%llu,\"partitions\":[",
          l->sector, (unsigned long long)l->blocks, (unsigned long long)l->first_usable, (unsigned long long)l->last_usable);
@@ -460,8 +504,8 @@ static void layout_json(buf *b, const layout *l, const char *dev) {
         int apfs = !strcmp(p->type, APFS_TYPE), linux_ = !strcmp(p->type, LINUX_TYPE);
         putf(b, "%s{\"id\":\"%s\",\"name\":", i ? "," : "", p->id);
         putstr(b, p->name, strlen(p->name));
-        putf(b, ",\"bsdName\":\"disk0s%d\",\"kind\":\"%s\",\"firstLBA\":%lld,\"lastLBA\":%lld,\"typeGUID\":\"%s\",\"contents\":\"%s\"}",
-             p->index, apfs ? "apfs" : linux_ ? "linux" : "other", (long long)p->first, (long long)p->last, p->type,
+        putf(b, ",\"bsdName\":\"%ss%d\",\"kind\":\"%s\",\"firstLBA\":%lld,\"lastLBA\":%lld,\"typeGUID\":\"%s\",\"contents\":\"%s\"}",
+             disk, p->index, apfs ? "apfs" : linux_ ? "linux" : "other", (long long)p->first, (long long)p->last, p->type,
              apfs ? "APFS" : "Not inspected");
     }
     putf(b, "],\"containerID\":\"%s\",\"backingPartitionID\":\"%s\",\"containerBytes\":%lld,\"allocatedBytes\":%lld,"
@@ -532,7 +576,7 @@ static void prepare(int part_index) {
     say("Preparing: volumes read-only, the Secure Enclave, the data volume");
     for (int s = 1; s <= 11 && nvolumes < 11; s++) {
         volume *v = &volumes[nvolumes];
-        snprintf(v->dev, sizeof v->dev, "/dev/disk0s%ds%d", part_index, s);
+        snprintf(v->dev, sizeof v->dev, "/dev/%ss%ds%d", disk, part_index, s);
         struct stat st;
         if (stat(v->dev, &st)) continue;
         snprintf(v->mnt, sizeof v->mnt, "/mnt%d", nvolumes + 1);
