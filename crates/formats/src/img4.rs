@@ -66,6 +66,27 @@ pub fn manifest(bytes: &[u8]) -> Result<()> {
 
 /// Builds an IMG4 from a four-letter `kind` (such as `ibss`), a plaintext
 /// `data` payload, and an `im4m` manifest. The manifest is checked first.
+/// Apple's IM4P `im4p` as it is, every field kept (the payload stays
+/// compressed with its compression field, which iBoot's image layer reads),
+/// under the type `kind`, in an IMG4 signed with `im4m`: as a restore takes
+/// `krnl` as `rkrn`.
+pub fn wrap_im4p(im4p_bytes: &[u8], kind: &[u8; 4], im4m: &[u8]) -> Result<Vec<u8>> {
+    manifest(im4m)?;
+    im4p::payload(im4p_bytes)?;
+    let outer = der::read(im4p_bytes)?;
+    let mut payload = Vec::new();
+    for (i, field) in der::items(outer.body)?.iter().enumerate() {
+        payload.extend(match i {
+            1 => der::write(IA5_STRING, kind),
+            _ => field.encoded.to_vec(),
+        });
+    }
+    let mut image = der::write(IA5_STRING, b"IMG4");
+    image.extend(der::write(SEQUENCE, &payload));
+    image.extend(der::write(EXPLICIT_0, im4m));
+    Ok(der::write(SEQUENCE, &image))
+}
+
 pub fn wrap(kind: &[u8; 4], data: &[u8], im4m: &[u8]) -> Result<Vec<u8>> {
     manifest(im4m)?;
     let mut payload = der::write(IA5_STRING, b"IM4P");
@@ -81,6 +102,26 @@ pub fn wrap(kind: &[u8; 4], data: &[u8], im4m: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shipped_im4p_keeps_its_fields_under_a_new_type() {
+        let im4m = der::write(SEQUENCE, &der::write(IA5_STRING, b"IM4M"));
+        let compression = der::write(SEQUENCE, &[der::write(der::INTEGER, &[1]), der::write(der::INTEGER, &[0x10, 0])].concat());
+        let fields = [
+            der::write(IA5_STRING, b"IM4P"),
+            der::write(IA5_STRING, b"krnl"),
+            der::write(IA5_STRING, b"v"),
+            der::write(OCTET_STRING, b"bvx2..."),
+            compression.clone(),
+        ];
+        let shipped = der::write(SEQUENCE, &fields.concat());
+        let image = wrap_im4p(&shipped, b"rkrn", &im4m).unwrap();
+        let renamed = der::write(SEQUENCE, &[fields[0].clone(), der::write(IA5_STRING, b"rkrn"), fields[2].clone(), fields[3].clone(), compression].concat());
+        let mut expected = der::write(IA5_STRING, b"IMG4");
+        expected.extend(renamed);
+        expected.extend(der::write(EXPLICIT_0, &im4m));
+        assert_eq!(image, der::write(SEQUENCE, &expected));
+    }
     use crate::crypto::hex;
 
     /// A minimal IM4M manifest: a sequence beginning with the string `IM4M`.

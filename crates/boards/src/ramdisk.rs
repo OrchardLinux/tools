@@ -16,7 +16,7 @@ use crate::data::apfs::Container;
 use crate::data::firmware::Firmware;
 use orchard_cache::store::{Key, Store};
 use orchard_cache::{Code, Context, Error, Result};
-use orchard_formats::{codesign, decmpfs, img4, kernelcache, trustcache};
+use orchard_formats::{codesign, decmpfs, img4, trustcache};
 use sha2::{Digest, Sha256};
 
 /// The Apple program in the update ramdisk whose place a probe takes:
@@ -101,11 +101,11 @@ pub fn fetch(store: &Store, board: &Board, ipsw: &Ipsw) -> Result<Vec<Vec<u8>>> 
 
 /// Wraps the fetched components with `im4m`, under the types iBoot
 /// expects. Apple ships the device tree and kernel LZFSE-compressed, which
-/// the IM4P records in a field of its own that a re-wrapped image loses: so
-/// the device tree goes decompressed (as the route sends its own) and the
-/// kernel LZSS-compressed as a restore kernelcache (as the route wraps
-/// m1n1). With a `probe` (a signed arm64 Mach-O), the ramdisk carries it in
-/// place of [`PROBE_IN_PLACE_OF`] and its trust cache lists it.
+/// the IM4P records in a field of its own: the device tree goes
+/// decompressed (as the route sends its own), the kernel as Apple's IM4P
+/// with that field, under the restore kernel's type. With a `probe` (a
+/// signed arm64 Mach-O), the ramdisk carries it in place of
+/// [`PROBE_IN_PLACE_OF`] and its trust cache lists it.
 pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&[u8]>) -> Result<RamdiskBoot> {
     let [devicetree, ramdisk, trustcache, kernelcache] = fetched else {
         return Err(Error::new(
@@ -122,7 +122,7 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&[u8]>) -> Result<Ra
         disk = with_probe(&disk, probe)?;
         trusted = trustcache::with(&trusted, &[cdhash(probe)?]).map_err(Error::from).context("RestoreTrustCache")?;
     }
-    let kernel = kernelcache::decode(kernelcache).map_err(Error::from).context("RestoreKernelCache")?;
+
     let wrap = |(name, kind): (&str, &[u8; 4]), payload: &[u8]| -> Result<Vec<u8>> {
         img4::wrap(kind, payload, im4m).map_err(Error::from).context(name)
     };
@@ -130,7 +130,11 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&[u8]>) -> Result<Ra
         devicetree: wrap(COMPONENTS[0], &plain(COMPONENTS[0].0, devicetree)?)?,
         ramdisk: wrap(COMPONENTS[1], &disk)?,
         trustcache: wrap(COMPONENTS[2], &trusted)?,
-        kernelcache: kernelcache::restore(&kernel, None, im4m).map_err(Error::from).context("RestoreKernelCache")?,
+        // As Apple ships it, LZFSE with its compression field, typed as a
+        // restore kernel. A complzss kernel is first copied into iBoot's
+        // heap, which a kernel this size overflows (an iBoot panic at
+        // bootx on the J71b, 2026-12-03).
+        kernelcache: img4::wrap_im4p(kernelcache, b"rkrn", im4m).map_err(Error::from).context("RestoreKernelCache")?,
     })
 }
 
@@ -223,8 +227,7 @@ mod tests {
         ] {
             assert_eq!(image, &img4::wrap(kind, payload, &im4m).unwrap());
         }
-        let decoded = kernelcache::decode(&im4p(b"krnl", &kernel)).unwrap();
-        assert_eq!(boot.kernelcache, kernelcache::restore(&decoded, None, &im4m).unwrap());
+        assert_eq!(boot.kernelcache, img4::wrap_im4p(&fetched[3], b"rkrn", &im4m).unwrap());
         assert!(wrap(&fetched[..3], &im4m, None).is_err());
     }
 }
