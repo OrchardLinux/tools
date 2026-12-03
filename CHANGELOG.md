@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- On Linux, `orchard doctor` says when fwupd or ModemManager is running,
+  with the command that stops it: either can take the device as it comes
+  back on USB during a start (fwupd its USB interface, ModemManager its
+  serial console). usbmuxd is still needed and not flagged.
+
 ## [0.3.16] - 2026-12-03
 
 ### Installer and launcher
