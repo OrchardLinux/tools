@@ -9,6 +9,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- `orchard build` makes RAM payloads for the 32-bit boards without a
+  Cascadia profile, such as the iPad 4: the kernel goes behind m1n1's 32-bit
+  build, as `orchard run` starts them.
+
 ## [0.3.16] - 2026-12-03
 
 ### Installer and launcher

@@ -363,6 +363,13 @@ pub fn build_m1n1(build: &Build) -> Result<PathBuf> {
     Ok(entry.join("m1n1.bin"))
 }
 
+/// Whether a payload for `board` is Cascadia's: its platform's payloads are
+/// and the board has a profile for that loader. The platform's other boards
+/// take m1n1's 32-bit build, as `run` starts them.
+pub fn takes_cascadia(root: &Path, described: &crate::platform::Descriptor, board: &str) -> bool {
+    described.loader == "cascadia" && cascadia_profile(root, board).is_ok()
+}
+
 /// A board's profile for Cascadia's loader.
 pub fn cascadia_profile(root: &Path, board: &str) -> Result<PathBuf> {
     let path = root.join("devices").join(board).join("cascadia.toml");
@@ -401,6 +408,15 @@ pub fn cascadia_loader(build: &Build, board: &str) -> Result<PathBuf> {
     Ok(entry.join("loader.bin"))
 }
 
+/// m1n1's 32-bit build, which the m1n1 producer writes beside `m1n1.bin`.
+pub fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
+    let path = m1n1.with_file_name("m1n1-armv7.macho");
+    if !path.is_file() {
+        return Err(Error::new(Code::NotFound, format!("missing component {}", path.display())));
+    }
+    Ok(path)
+}
+
 /// Components given on the command line; each bypasses its producer.
 #[derive(Debug, Clone, Default)]
 pub struct Given {
@@ -419,7 +435,7 @@ pub struct Components {
     pub kernel: PathBuf,
     pub busybox: PathBuf,
     pub loader: PathBuf,
-    /// None for boards Cascadia's loader starts.
+    /// None for the 32-bit boards, which Pongo does not start.
     pub pongo: Option<PathBuf>,
 }
 
@@ -431,10 +447,11 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
             "give a staged kernel (--kernel-dir) or a kernel tree (--kernel), not both",
         ));
     }
-    let cascadia = described.loader == "cascadia";
-    if given.pongo.is_some() && cascadia {
+    let cascadia = takes_cascadia(&build.root, &described, device);
+    let arm = described.arch == "arm";
+    if given.pongo.is_some() && arm {
         return Err(invalid(
-            "Cascadia payloads use recovery-autogo firmware stages",
+            "the 32-bit boards start from Apple's iBoot stages, not through Pongo",
         ));
     }
     let tree = match &given.kernel_tree {
@@ -442,7 +459,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
         None => None,
     };
     let absolute = |path: &PathBuf| path.canonicalize().context(path.display());
-    let pongo = match (&given.pongo, cascadia) {
+    let pongo = match (&given.pongo, arm) {
         (Some(pongo), _) => Some(absolute(pongo)?),
         (None, true) => None,
         (None, false) => Some(pongo(build)?),
@@ -469,6 +486,10 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
         (Some(loader), _) => absolute(loader)?,
         (None, true) => cascadia_loader(build, device)?,
         // The nightly's when it was built from these recipes.
+        (None, false) if arm => match published::m1n1_armv7(build)? {
+            Some(loader) => loader,
+            None => m1n1_armv7(&build_m1n1(build)?)?,
+        },
         (None, false) => match published::m1n1(build)? {
             Some(loader) => loader,
             None => build_m1n1(build)?,

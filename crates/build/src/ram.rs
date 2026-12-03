@@ -4,7 +4,7 @@
 //! Device startup belongs to the project's `/init`. The components come
 //! from the cache; the image itself is made by orchard's assembly producers
 //! (`initramfs.py`, `assemble.py`, `cascadia.py`), so its format is theirs.
-use crate::components::{self, cascadia_profile, Given};
+use crate::components::{self, cascadia_profile, takes_cascadia, Given};
 use crate::platform::{boards, descriptor, Descriptor};
 use crate::project::{self, Choice, Project};
 use crate::{copy_tree, explain, invalid, read_text, recipes, write_text, Build};
@@ -80,7 +80,7 @@ fn assemble_directory(
     if described.loader == "cascadia" {
         let board = chosen
             .clone()
-            .expect("a Cascadia platform needs a chosen board");
+            .expect("a 32-bit platform needs a chosen board");
         platform_boards.retain(|name, _| *name == board);
     }
     // The kernel's board layer carries one board's external modules: the
@@ -412,18 +412,17 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         parts,
         ..
     } = payload;
-    let cascadia = described.loader == "cascadia";
     let first = boards.keys().next().expect("a payload has a board");
+    let cascadia = takes_cascadia(&build.root, described, first);
+    if described.loader == "cascadia" && boards.len() != 1 {
+        return Err(invalid("a 32-bit RAM payload requires one selected board"));
+    }
     let profile = match cascadia {
-        true if boards.len() != 1 => {
-            return Err(invalid(
-                "a Cascadia RAM payload requires one selected board",
-            ))
-        }
         true => Some(cascadia_profile(&build.root, first)?),
         false => None,
     };
-    if parts.pongo.is_none() && !cascadia {
+    let arm = described.arch == "arm";
+    if parts.pongo.is_none() && !arm {
         return Err(invalid("an m1n1 RAM payload requires Pongo"));
     }
     check_busybox(&parts.busybox, &described.arch)?;
@@ -447,7 +446,7 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
             format!("the kernel bundle lacks {name}"),
         ));
     }
-    if cascadia {
+    if arm {
         check_compatible(&dtbs[0], &build.root, first)?;
     }
     let temporary = tempfile::Builder::new()
@@ -530,18 +529,19 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         ],
     )?;
     let image = work.join("linux.bin");
-    run_assembly(
-        build,
-        &Assembly {
-            bootargs: payload.bootargs,
-            loader: &parts.loader,
-            dtbs: &dtbs,
-            kernel: &kernel,
-            initramfs: &initramfs,
-            profile: profile.as_deref(),
-            output: &image,
-        },
-    )?;
+    let assembly = Assembly {
+        bootargs: payload.bootargs,
+        loader: &parts.loader,
+        dtbs: &dtbs,
+        kernel: &kernel,
+        initramfs: &initramfs,
+        profile: profile.as_deref(),
+        output: &image,
+    };
+    match arm && !cascadia {
+        true => pack_armv7(build, &assembly)?,
+        false => run_assembly(build, &assembly)?,
+    }
     if std::fs::metadata(&image).context(image.display())?.len() > LIMIT {
         return Err(Error::new(
             Code::TooLarge,
@@ -582,6 +582,9 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         receipt["boot_method"] = json!("recovery-autogo");
         receipt["assembly"]["profile"] = json!(profile);
     }
+    if arm && !cascadia {
+        receipt["loader_format"] = json!("m1n1-armv7");
+    }
     names.extend(["linux.bin.json", "initramfs.cpio.gz"]);
     for name in names {
         std::fs::rename(work.join(name), output.join(name)).context(output.join(name).display())?;
@@ -591,8 +594,8 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
     run.insert("kernel".into(), kernel.to_string_lossy().into_owned().into());
     run.insert("dtb".into(), dtbs.iter().map(|d| toml::Value::from(d.to_string_lossy().into_owned())).collect::<Vec<_>>().into());
     run.insert("initramfs".into(), "initramfs.cpio.gz".into());
-    // A Cascadia bundle takes its command line from the device tree.
-    if !payload.bootargs.is_empty() && profile.is_none() {
+    // A 32-bit board takes its command line from the device tree.
+    if !payload.bootargs.is_empty() && !arm {
         run.insert("bootargs".into(), payload.bootargs.to_owned().into());
     }
     // Cascadia's loader starts the bundle on the 32-bit boards (the autogo route).
@@ -614,6 +617,42 @@ pub struct Assembly<'a> {
     /// tree's own boot arguments.
     pub profile: Option<&'a Path>,
     pub output: &'a Path,
+}
+
+/// Packs the payload behind m1n1's 32-bit Mach-O build, whose last segment
+/// has to cover it: the packer `run` uses, which orchard has no producer for.
+fn pack_armv7(build: &Build, assembly: &Assembly) -> Result<()> {
+    let read = |path: &Path| std::fs::read(path).context(path.display());
+    let m1n1 = read(assembly.loader)?;
+    if !orchard_formats::m1n1::is_macho_arm(&m1n1) {
+        return Err(invalid(
+            "this board takes m1n1's 32-bit Mach-O build (m1n1-armv7.macho) as its loader",
+        ));
+    }
+    let dtbs = assembly.dtbs.iter().map(|path| read(path)).collect::<Result<Vec<_>>>()?;
+    let dtbs: Vec<&[u8]> = dtbs.iter().map(Vec::as_slice).collect();
+    let image = orchard_formats::m1n1::pack(
+        &m1n1,
+        &orchard_formats::m1n1::Payload {
+            logo: None,
+            // The board tree's own, which name the USB console.
+            bootargs: None,
+            dtbs: &dtbs,
+            kernel: &read(assembly.kernel)?,
+            initramfs: Some(&read(assembly.initramfs)?),
+        },
+    )
+    .map_err(|e| Error::new(Code::Format, e.to_string()))?;
+    std::fs::write(assembly.output, &image).context(assembly.output.display())?;
+    let described = json!({"schema": 1, "architecture": "arm", "loader_format": "m1n1-armv7", "bytes": image.len()});
+    let receipt = assembly.output.with_extension("bin.json");
+    write_text(&receipt, &pretty(&described))?;
+    build.explain.note(format!(
+        "{}: orchard packed the device tree, kernel and RAM disk behind {} itself",
+        assembly.output.display(),
+        assembly.loader.display()
+    ));
+    Ok(())
 }
 
 /// Has orchard's producer assemble the image: m1n1's payload format, or
@@ -757,7 +796,7 @@ fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
     let Some(value) = compatible.filter(|v| v.ends_with(&[0])) else {
         return Err(Error::new(
             Code::Format,
-            "the Cascadia device tree has no complete compatible list",
+            "the board's device tree has no complete compatible list",
         ));
     };
     let named = value[..value.len() - 1]
@@ -765,7 +804,7 @@ fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
         .any(|name| expected.iter().any(|e| e.as_bytes() == name));
     if !named {
         return Err(invalid(
-            "the Cascadia device tree's compatible differs from the selected board",
+            "the device tree's compatible differs from the selected board",
         ));
     }
     Ok(())
@@ -774,6 +813,32 @@ fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a board with a Cascadia profile gets Cascadia's payload; the
+    /// 64-bit platforms never do.
+    #[test]
+    fn a_32_bit_board_without_a_cascadia_profile_takes_m1n1() {
+        let root = tempfile::tempdir().unwrap();
+        for board in ["old", "new"] {
+            std::fs::create_dir_all(root.path().join("devices").join(board)).unwrap();
+        }
+        std::fs::write(root.path().join("devices/old/cascadia.toml"), "").unwrap();
+        let described = |loader: &str, arch: &str| Descriptor {
+            platform: "p".into(),
+            arch: arch.into(),
+            image: "zImage".into(),
+            dtbs: String::new(),
+            upstream: String::new(),
+            config: String::new(),
+            defconfig: String::new(),
+            branch: String::new(),
+            loader: loader.into(),
+        };
+        let arm = described("cascadia", "arm");
+        assert!(takes_cascadia(root.path(), &arm, "old"));
+        assert!(!takes_cascadia(root.path(), &arm, "new"));
+        assert!(!takes_cascadia(root.path(), &described("m1n1", "arm64"), "old"));
+    }
 
     /// A minimal ELF64 header with one program header of `kind`.
     fn elf64(machine: u16, kind: u32) -> Vec<u8> {
