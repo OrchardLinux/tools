@@ -12,9 +12,6 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
-- The terminal installer shows 'Reconnect the cable' while you type your
-  password, instead of waiting silently.
-
 - On Linux, a start through palera1n or checkra1n begins only once the
   computer has given your account access to the device, so the tool is no
   longer refused it in its first moment. When a tool is refused the device
