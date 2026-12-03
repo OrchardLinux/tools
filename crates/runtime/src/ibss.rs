@@ -65,7 +65,11 @@ enum Kernel<'a> {
 /// What the patched iBoot is sent after it shows up in recovery mode.
 enum Payload {
     M1n1(pack::Restore),
-    AppleRamdisk(orchard_boards::ramdisk::RamdiskBoot, Vec<(String, Vec<u8>)>),
+    /// Apple's components, the firmware iBoot loads, and the patched iBSS
+    /// again as an IMG4 of type `ibec`: on chips where Apple's iBEC is the
+    /// same image, the type is what makes it act as the iBEC, whose restore
+    /// boot arguments name the ramdisk.
+    AppleRamdisk(orchard_boards::ramdisk::RamdiskBoot, Vec<(String, Vec<u8>)>, Option<Vec<u8>>),
 }
 
 fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, kernel: Kernel<'_>) -> Result<()> {
@@ -126,7 +130,12 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
                 let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, None)?;
                 // The firmware iBoot loads on iOS goes along, as with m1n1.
                 let loaded = images.iter().filter_map(|(name, bytes)| Some((boot_firmware::loaded_name(name)?.to_owned(), bytes.clone()))).collect();
-                Ok(Payload::AppleRamdisk(boot, loaded))
+                // Where the chip loads only the iBSS, it goes again as the iBEC.
+                let ibec = match two_stage {
+                    true => None,
+                    false => Some(orchard_formats::img4::wrap(b"ibec", pack::file(images, "ibss.raw")?, pack::file(images, "im4m.der")?).map_err(Error::from)?),
+                };
+                Ok(Payload::AppleRamdisk(boot, loaded, ibec))
             }
             (None, None) => unreachable!("one of the two is prepared"),
         }
@@ -217,7 +226,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
 fn send_kernel(session: &mut Session<Host>, sent: &Payload, say: &mut dyn FnMut(&str)) -> Result<()> {
     match sent {
         Payload::M1n1(restore) => restore_kernel(session, restore, say),
-        Payload::AppleRamdisk(boot, loaded) => apple_ramdisk(session, boot, loaded, say),
+        Payload::AppleRamdisk(boot, loaded, ibec) => apple_ramdisk(session, boot, loaded, ibec.as_deref(), say),
     }
 }
 
@@ -321,8 +330,19 @@ fn restore_kernel(session: &mut Session<Host>, restore: &pack::Restore, say: &mu
 /// The patched iBoot takes Apple's restore components as in a real restore
 /// (idevicerestore's order): device tree, ramdisk, the ramdisk's trust cache,
 /// the firmware iBoot loads on iOS, then the restore kernel.
-fn apple_ramdisk(session: &mut Session<Host>, boot: &orchard_boards::ramdisk::RamdiskBoot, loaded: &[(String, Vec<u8>)], say: &mut dyn FnMut(&str)) -> Result<()> {
+fn apple_ramdisk(session: &mut Session<Host>, boot: &orchard_boards::ramdisk::RamdiskBoot, loaded: &[(String, Vec<u8>)], ibec: Option<&[u8]>, say: &mut dyn FnMut(&str)) -> Result<()> {
     let mut recovery = open_recovery(session, say)?;
+    if let Some(ibec) = ibec {
+        // As idevicerestore loads an iBEC from recovery mode: the upload,
+        // then `go`; the iBEC shows up in recovery mode again.
+        say("Sending the patched iBSS again as the iBEC");
+        recovery.send(ibec, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+        recovery.command("go", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+        drop(recovery);
+        say("Waiting for the iBEC");
+        session.wait_again(Duration::from_secs(30))?;
+        recovery = open_recovery(session, say)?;
+    }
     say("Sending Apple's device tree");
     recovery.send(&boot.devicetree, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
     acknowledged(recovery.command("devicetree", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?, "devicetree")?;

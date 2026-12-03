@@ -502,13 +502,32 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref())?;
         drop(executor);
         drop(log);
-        // Apple's restore mode shows up as an ordinary iOS device on USB.
+        // Apple's restore mode shows up on USB as iOS does; which service
+        // answers on the lockdown port tells the ramdisk from iOS booted
+        // from storage.
         let reached = match args.no_wait {
             true => "The start has gone out; not waited for",
             false => {
                 say("Waiting for Apple's restore kernel on USB");
                 session.wait_for(Mode::Normal, deadline.left()?)?;
-                "Apple's restore kernel is up on USB (restore mode)"
+                say("Asking which system answers");
+                let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
+                let mut answer = Err(Error::new(Code::NoDevice, "usbmuxd doesn't see the device"));
+                while deadline.left().is_ok() {
+                    answer = orchard_runtime::usbmux::devices(socket).and_then(|devices| match devices.iter().filter(|d| d.usb).collect::<Vec<_>>().as_slice() {
+                        [device] => orchard_runtime::lockdown::query_type(socket, &device.udid),
+                        _ => Err(Error::new(Code::Ambiguous, "usbmuxd sees no or several devices on USB")),
+                    });
+                    if answer.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                match answer?.as_str() {
+                    "com.apple.mobile.restored" => "Apple's restore ramdisk is up (restore mode)",
+                    "com.apple.mobile.lockdown" => "iOS from the device's storage came up, not the ramdisk",
+                    _ => "Something other than iOS or its restore ramdisk answers",
+                }
             }
         };
         drop(session);
