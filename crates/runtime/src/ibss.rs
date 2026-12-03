@@ -39,6 +39,36 @@ fn acknowledged(sent: Sent, command: &str) -> Result<()> {
 /// that it starts at once. What it started then shows up on USB. `keys` is
 /// a firmware key file to use instead of the cache and the device.
 pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, image: impl FnOnce(&[u8]) -> Result<Vec<u8>>) -> Result<()> {
+    start_with(executor, session, board, keys, Kernel::M1n1(Box::new(image)))
+}
+
+/// Experimental, not offered to users: the same route, with Apple's update
+/// ramdisk and restore kernel from the board's firmware in place of m1n1
+/// (orchard_boards::ramdisk). What started shows up on USB as Apple's
+/// restore mode; the ramdisk's restore daemon then waits for a computer and
+/// changes nothing on its own.
+pub fn start_ramdisk(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>) -> Result<()> {
+    start_with(executor, session, board, keys, Kernel::AppleRamdisk)
+}
+
+/// What a caller makes of the published m1n1 Mach-O.
+type Image<'a> = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>> + 'a>;
+
+/// What the patched iBoot starts.
+enum Kernel<'a> {
+    /// m1n1's Mach-O build, as the closure makes it of the published one.
+    M1n1(Image<'a>),
+    /// Apple's update ramdisk and restore kernel.
+    AppleRamdisk,
+}
+
+/// What the patched iBoot is sent after it shows up in recovery mode.
+enum Payload {
+    M1n1(pack::Restore),
+    AppleRamdisk(orchard_boards::ramdisk::RamdiskBoot, Vec<(String, Vec<u8>)>),
+}
+
+fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, kernel: Kernel<'_>) -> Result<()> {
     let mut lines: Vec<String> = Vec::new();
     let mut say = |message: &str| {
         eprintln!("{} ibss: {message}", crate::install::stamp());
@@ -50,21 +80,57 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
     let board = catalog.board(board)?;
     let chip = catalog.chip(board.chip)?;
     let store = Store::open(Some(executor.cache()))?;
+    let image = match kernel {
+        Kernel::M1n1(image) => Some(image),
+        Kernel::AppleRamdisk => None,
+    };
     if chip.image_format == "img3" {
+        let Some(image) = image else {
+            return Err(Error::new(Code::Unsupported, "Apple's ramdisk is started on the 64-bit chips only"));
+        };
         return start_arm(session, &catalog, &board, &store, keys, image, &mut say);
     }
     let two_stage = pack::two_stage(&chip);
 
-    say("Preparing m1n1");
-    let record = loaders::resolve(&store)?;
-    let m1n1 = image(&loaders::file(&store, &record, "m1n1", "m1n1-idevice.macho")?)?;
-    let stub = if two_stage { loaders::file(&store, &record, "m1n1", "monitor-stub.macho")? } else { Vec::new() };
+    let (m1n1, stub) = match image {
+        Some(image) => {
+            say("Preparing m1n1");
+            let record = loaders::resolve(&store)?;
+            let m1n1 = image(&loaders::file(&store, &record, "m1n1", "m1n1-idevice.macho")?)?;
+            let stub = if two_stage { loaders::file(&store, &record, "m1n1", "monitor-stub.macho")? } else { Vec::new() };
+            (Some(m1n1), stub)
+        }
+        None => (None, Vec::new()),
+    };
 
     say("Preparing the patched iBoot");
     let plan = boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?;
     let mut firmware = plan.prepare(&board, &store, &Boot { chain: Some("iboot"), keys, im4m: None })?;
-    firmware.check_restore(&m1n1, two_stage.then_some(&stub[..]))?;
+    if let Some(m1n1) = &m1n1 {
+        firmware.check_restore(m1n1, two_stage.then_some(&stub[..]))?;
+    }
     firmware.check_acquisition()?;
+    // Fetched before the device is touched: the ramdisk alone is about
+    // 180 MiB, from the cache after the first time.
+    let apple = match m1n1 {
+        Some(_) => None,
+        None => {
+            say("Fetching Apple's update ramdisk and restore kernel");
+            Some(orchard_boards::ramdisk::fetch(&store, &board, plan.firmware())?)
+        }
+    };
+    let sent = |images: &boot_firmware::Images| -> Result<Payload> {
+        match (&m1n1, &apple) {
+            (Some(m1n1), _) => Ok(Payload::M1n1(pack::restore(&chip, images, m1n1, &stub)?)),
+            (None, Some(apple)) => {
+                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?)?;
+                // The firmware iBoot loads on iOS goes along, as with m1n1.
+                let loaded = images.iter().filter_map(|(name, bytes)| Some((boot_firmware::loaded_name(name)?.to_owned(), bytes.clone()))).collect();
+                Ok(Payload::AppleRamdisk(boot, loaded))
+            }
+            (None, None) => unreachable!("one of the two is prepared"),
+        }
+    };
 
     if session.check()?.mode != Mode::Dfu {
         return Err(fail("the device is no longer in DFU mode"));
@@ -88,14 +154,14 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
             return Err(fail("the firmware's keys are not in the board data, and no tool of ours reads them from this chip").hint("give them with --keys FILE"));
         }
         let images = firmware.finish(&store)?;
-        let restore = pack::restore(&chip, &images, &m1n1, &stub)?;
+        let restore = sent(&images)?;
         // usbliter8 takes the iBSS as it is, without a wrapper, and starts it
         // (Project Cascadia `devices/a12/boot/boot-device.py`).
         say("Starting the patched iBSS on the entered boot ROM");
         let mut dfu = session.dfu()?;
         dfu.start_pwned(Pwned::Usbliter8, pack::file(&images, "ibss.raw")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
         drop(dfu);
-        return restore_kernel(session, &restore, &mut say);
+        return send_kernel(session, &restore, &mut say);
     }
     let worker = (!pwned || needs_keys).then(|| Host.gaster_worker(&store)).transpose()?;
     let worker = || worker.as_ref().expect("the worker is fetched when it is needed");
@@ -123,7 +189,7 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
         firmware.acquire(|bags| session.gaster(Some(bags), worker()))?;
     }
     let images = firmware.finish(&store)?;
-    let restore = pack::restore(&chip, &images, &m1n1, &stub)?;
+    let restore = sent(&images)?;
 
     fresh_dfu_after_gaster(session, &mut say)?;
 
@@ -145,7 +211,14 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
         drop(dfu);
     }
 
-    restore_kernel(session, &restore, &mut say)
+    send_kernel(session, &restore, &mut say)
+}
+
+fn send_kernel(session: &mut Session<Host>, sent: &Payload, say: &mut dyn FnMut(&str)) -> Result<()> {
+    match sent {
+        Payload::M1n1(restore) => restore_kernel(session, restore, say),
+        Payload::AppleRamdisk(boot, loaded) => apple_ramdisk(session, boot, loaded, say),
+    }
 }
 
 /// gaster leaves the boot ROM mid-transfer; the iBSS needs a fresh DFU
@@ -204,21 +277,26 @@ fn wait_marked(session: &mut Session<Host>, deadline: Instant, when: &str) -> Re
     Ok(())
 }
 
-/// The patched iBoot shows up in recovery mode and takes the device tree,
-/// the trust cache, the firmware it loads on iOS (such as SmartIO's) and m1n1
-/// as its restore kernel.
-fn restore_kernel(session: &mut Session<Host>, restore: &pack::Restore, say: &mut dyn FnMut(&str)) -> Result<()> {
+/// Waits for the patched iBoot in recovery mode and opens it.
+fn open_recovery(session: &mut Session<Host>, say: &mut dyn FnMut(&str)) -> Result<Box<dyn orchard_device::host::RecoveryMode>> {
     say("Waiting for the patched iBoot");
     session.wait_for(Mode::Recovery, Duration::from_secs(60))?;
     // Recovery mode can show up before the system lets go of the device.
     let opening = Instant::now() + session.timeout(Duration::from_secs(10))?;
-    let mut recovery = loop {
+    loop {
         match session.recovery() {
-            Ok(recovery) => break recovery,
+            Ok(recovery) => return Ok(recovery),
             Err(e) if e.code == Code::Usb && Instant::now() < opening => std::thread::sleep(Duration::from_millis(200)),
             Err(e) => return Err(e),
         }
-    };
+    }
+}
+
+/// The patched iBoot shows up in recovery mode and takes the device tree,
+/// the trust cache, the firmware it loads on iOS (such as SmartIO's) and m1n1
+/// as its restore kernel.
+fn restore_kernel(session: &mut Session<Host>, restore: &pack::Restore, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut recovery = open_recovery(session, say)?;
 
     say("Sending the device tree");
     recovery.send(&restore.devicetree, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
@@ -236,6 +314,34 @@ fn restore_kernel(session: &mut Session<Host>, restore: &pack::Restore, say: &mu
     recovery.send(&restore.kernelcache, session.timeout(Duration::from_secs(120))?).map_err(usb::error)?;
     say("Starting m1n1");
     // iBoot is gone once m1n1 runs: only what shows up on USB confirms the start.
+    recovery.command("bootx", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+    Ok(())
+}
+
+/// The patched iBoot takes Apple's restore components as in a real restore
+/// (idevicerestore's order): device tree, ramdisk, the ramdisk's trust cache,
+/// the firmware iBoot loads on iOS, then the restore kernel.
+fn apple_ramdisk(session: &mut Session<Host>, boot: &orchard_boards::ramdisk::RamdiskBoot, loaded: &[(String, Vec<u8>)], say: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut recovery = open_recovery(session, say)?;
+    say("Sending Apple's device tree");
+    recovery.send(&boot.devicetree, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+    acknowledged(recovery.command("devicetree", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?, "devicetree")?;
+    say("Sending Apple's update ramdisk");
+    recovery.send(&boot.ramdisk, session.timeout(Duration::from_secs(300))?).map_err(usb::error)?;
+    acknowledged(recovery.command("ramdisk", session.timeout(Duration::from_secs(30))?).map_err(usb::error)?, "ramdisk")?;
+    say("Sending the ramdisk's trust cache");
+    recovery.send(&boot.trustcache, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+    acknowledged(recovery.command("firmware", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?, "firmware")?;
+    for (name, image) in loaded {
+        say(&format!("Sending the {name} firmware"));
+        recovery.send(image, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+        acknowledged(recovery.command("firmware", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?, "firmware")?;
+    }
+    say("Sending Apple's restore kernel");
+    recovery.send(&boot.kernelcache, session.timeout(Duration::from_secs(120))?).map_err(usb::error)?;
+    say("Starting Apple's restore kernel");
+    // As with m1n1, iBoot is gone once the kernel runs: what shows up on
+    // USB next (Apple's restore mode) confirms the start.
     recovery.command("bootx", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     Ok(())
 }

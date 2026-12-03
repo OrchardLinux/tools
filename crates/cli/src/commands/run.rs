@@ -47,6 +47,11 @@ pub struct Args {
     /// Start m1n1 alone and leave it waiting on USB
     #[arg(long, conflicts_with_all = ["kernel_tree", "dtb", "initramfs", "bootargs", "firmware", "proxy"])]
     bare: bool,
+    /// Experimental: start Apple's update ramdisk and restore kernel from
+    /// the board's firmware by the ibss route, in place of m1n1 (with
+    /// --bare). Nothing is restored: the ramdisk's restore daemon waits
+    #[arg(long, hide = true, requires = "bare", conflicts_with = "m1n1")]
+    apple_ramdisk: bool,
     /// A Linux device tree; repeat for a kernel of several boards (m1n1
     /// takes the board's)
     #[arg(long)]
@@ -328,6 +333,9 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         return Err(invalid("this route starts Linux with Cascadia's loader: --m1n1, --proxy and --bare are for the routes that end in m1n1"));
     }
     let ibss = route.name == "ibss";
+    if args.apple_ramdisk && !ibss {
+        return Err(invalid(&format!("Apple's ramdisk is started by the ibss route, not the {} route: give --boot ibss", route.name)));
+    }
     // The 32-bit chips take a 32-bit m1n1 and a zImage.
     let arm = catalog.chip(board.chip)?.architecture == "arm";
     if let Some(m1n1) = &local_m1n1 {
@@ -481,8 +489,35 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         }
     };
 
-    say(&format!("Starting {} by the {} route", if autogo { "Linux" } else { "m1n1" }, route.name));
     let deadline = Deadline::after(Duration::from_secs(args.timeout));
+    if args.apple_ramdisk {
+        say("Starting Apple's update ramdisk by the ibss route; nothing is restored");
+        let device_started = Instant::now();
+        orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref())?;
+        drop(executor);
+        drop(log);
+        // Apple's restore mode shows up as an ordinary iOS device on USB.
+        let reached = match args.no_wait {
+            true => "The start has gone out; not waited for",
+            false => {
+                say("Waiting for Apple's restore kernel on USB");
+                session.wait_for(Mode::Normal, deadline.left()?)?;
+                "Apple's restore kernel is up on USB (restore mode)"
+            }
+        };
+        drop(session);
+        return Ok(Booted {
+            reached,
+            board: board.name,
+            location: original.location,
+            route: route.name,
+            through_proxy: false,
+            total_seconds: started.elapsed().as_secs_f64(),
+            device_seconds: device_started.elapsed().as_secs_f64(),
+        }
+        .into());
+    }
+    say(&format!("Starting {} by the {} route", if autogo { "Linux" } else { "m1n1" }, route.name));
     let device_started = Instant::now();
     if let Some(bundle) = &bundle {
         orchard_runtime::autogo::start(&executor, &mut session, &device.board, args.keys.as_deref(), bundle)?;

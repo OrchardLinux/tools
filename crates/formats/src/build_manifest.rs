@@ -75,6 +75,17 @@ impl Manifest {
             .unwrap_or(first))
     }
 
+    /// The update identity for a board by its chip and board numbers: the
+    /// one whose restore keeps the user's data, with its own ramdisk.
+    pub fn update_identity_for(&self, chip: u32, board: u32) -> Result<&Identity> {
+        self.identities
+            .iter()
+            .find(|i| (i.chip, i.board) == (chip, board) && i.behavior == "Update")
+            .ok_or(Error(
+                "firmware has no update identity for this chip and board",
+            ))
+    }
+
     /// The board names this firmware covers.
     pub fn device_classes(&self) -> Vec<&str> {
         let mut classes: Vec<_> = self
@@ -178,5 +189,13 @@ mod tests {
         assert!(m.identity("x3ap").is_err());
         assert_eq!(m.identity_for(0x8010, 4).unwrap().device_class, "x2ap");
         assert_eq!(m.identity_for(0x8010, 2).unwrap().behavior, "Erase");
+    }
+
+    #[test]
+    fn picks_the_update_when_asked() {
+        let m = Manifest::parse(&sample()).unwrap();
+        let x1 = m.update_identity_for(0x8010, 2).unwrap();
+        assert_eq!(x1.components["OS"], "update.dmg");
+        assert!(m.update_identity_for(0x8010, 4).is_err());
     }
 }

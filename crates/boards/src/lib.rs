@@ -9,6 +9,7 @@ pub mod install_env;
 pub mod install_plan;
 pub mod kernel_package;
 pub mod pack;
+pub mod ramdisk;
 pub mod peripheral;
 pub mod release;
 pub mod routes;
