@@ -89,7 +89,7 @@ fn given_m1n1(executor: &Executor, ibss: bool) -> Result<Option<Vec<u8>>> {
 
 /// A 32-bit board's Mach-O from the distribution release. There is no
 /// generic fallback here: N42's early setup is board-specific.
-fn release_m1n1_armv7(executor: &Executor, board: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn release_m1n1_armv7(executor: &Executor, board: &str) -> Result<Option<Vec<u8>>> {
     let release = executor.release_for(board)?;
     let Some(receipt) = release.m1n1_armv7_for(board) else { return Ok(None) };
     Ok(Some(std::fs::read(executor.download(receipt)?)?))

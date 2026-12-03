@@ -755,6 +755,11 @@ impl Executor {
         Ok(self)
     }
 
+    /// Whether this run reads a release (a stamp, --index or a local build).
+    pub fn has_index(&self) -> bool {
+        !self.index().is_empty()
+    }
+
     /// The current release, read once from the index.
     pub fn release(&self) -> Result<Release> {
         self.load_release(false)

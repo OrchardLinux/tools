@@ -32,7 +32,11 @@ how the device is entered are the same as for
 forms here, where a route can only mean the boot route. A board entered by
 kDFU is taken there from its own iOS
 ([install](install.md#kdfu-from-the-devices-own-ios)), with `--no-kloader`,
-`--kloader`, `--ios-key`, `--ios-password-file` and `--ios-password`.
+`--kloader`, `--ios-key`, `--ios-password-file` and `--ios-password`
+(`--ios-resize` only matters to install).
+A 32-bit board starts the m1n1 of the release its system came from: the
+installer's own, or `--index SOURCE` (as install's SOURCE). Without one,
+Orchard's published build for the board is taken.
 That includes the guided run from recovery mode in a terminal, and the
 usual DFU steps without one.
 `--wait SECONDS` and `--log FILE` too.

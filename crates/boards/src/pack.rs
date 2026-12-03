@@ -169,6 +169,7 @@ mod tests {
             page_size: 16384,
             patcher: String::new(),
             entry: String::new(),
+            m1n1: String::new(),
         }
     }
 
