@@ -5,7 +5,7 @@
 //! Each line runs a program on the device (`exec`), looked up in the
 //! ramdisk's folders and in /mnt10, the program's folder in RAM. Built in:
 //! `put LOCAL REMOTE`, `get REMOTE LOCAL`, `log`, `snapshot`, `prepare`,
-//! `exit`.
+//! `spacemap`, `resize BYTES` (writes: Apple's APFSContainerResize), `exit`.
 use crate::args::Global;
 use crate::output::Output;
 use orchard_cache::store::Store;
@@ -100,6 +100,11 @@ fn one(client: &mut Client, command: &str) -> Result<i32> {
         }
         ["snapshot"] => print_json(client.call(json!({"snapshot": {}}))?),
         ["prepare"] => print_json(client.call(json!({"prepare": {}}))?),
+        ["spacemap"] => print_json(client.call(json!({"spacemap": {}}))?),
+        ["resize", bytes] => {
+            let bytes: i64 = bytes.parse().map_err(|_| Error::new(Code::InvalidInput, "resize takes a size in bytes"))?;
+            print_json(client.call(json!({"resize": {"bytes": bytes}}))?)
+        }
         _ => {
             let answer = client.call(json!({"exec": {"argv": words, "timeout": 300}}))?;
             print!("{}", answer["output"].as_str().unwrap_or_default());

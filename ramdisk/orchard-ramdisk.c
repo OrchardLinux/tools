@@ -361,6 +361,13 @@ typedef struct {
     char issue[256];
 } layout;
 
+// The storage inspect() last read, and its newest checkpoint's space
+// manager, kept for `spacemap`.
+static char storage_path[256];
+static uint8_t space_manager[65536];
+static uint32_t space_block;
+static uint64_t container_base;
+
 // The newest complete checkpoint's capacity and allocated bytes, as
 // resize-apfs's APFSMetadata reads them. 0 on success.
 static int apfs_metadata(int fd, uint64_t base, uint64_t part_bytes, layout *l) {
@@ -419,6 +426,9 @@ static int apfs_metadata(int fd, uint64_t base, uint64_t part_bytes, layout *l) 
             le64(sm + 48) != count || le64(sm + 72) > count) continue;
         l->capacity = (int64_t)(block * count);
         l->allocated = (int64_t)((count - le64(sm + 72)) * block);
+        memcpy(space_manager, sm, block);
+        space_block = block;
+        container_base = base;
         found = 0;
         break;
     }
@@ -530,6 +540,7 @@ static int inspect(layout *l, int query_minimum) {
     char path[24];
     snprintf(path, sizeof path, "/dev/r%s", disk);
 #endif
+    strlcpy(storage_path, path, sizeof storage_path);
     int fd = open(path, O_RDONLY);
     if (fd < 0) { snprintf(l->issue, sizeof l->issue, "%s: %s", path, strerror(errno)); return -1; }
 #ifdef ORCHARD_TEST
@@ -625,6 +636,54 @@ static int inspect(layout *l, int query_minimum) {
             if (bytes >= l->allocated && bytes <= l->capacity && bytes % 4096 == 0) l->minimum = bytes;
         }
     }
+    return 0;
+}
+
+// Where the container's used blocks are, from its allocation bitmap
+// (container metadata, not encrypted): the highest used block and the used
+// blocks in each GB of the container. Needs a fresh inspect().
+static int spacemap(buf *b) {
+    const uint8_t *sm = space_manager;
+    uint32_t block = space_block;
+    if (!block) { say("spacemap: no space manager read"); return -1; }
+    uint64_t blocks_per_chunk = le32(sm + 36), chunk_count = le64(sm + 56), count = le64(sm + 48);
+    uint32_t cib_count = le32(sm + 64), cab_count = le32(sm + 68), addr_offset = le32(sm + 80);
+    if (cab_count || !cib_count || addr_offset + 8ull * cib_count > block) {
+        say("spacemap: %u CABs, %u CIBs: not read here", cab_count, cib_count);
+        return -1;
+    }
+    int fd = open(storage_path, O_RDONLY);
+    if (fd < 0) { say("spacemap: %s: %s", storage_path, strerror(errno)); return -1; }
+    uint64_t gb = (1ull << 30) / block, bands = count / gb + 1, highest = 0;
+    uint64_t *used = calloc(bands, sizeof *used);
+    static uint8_t cib[65536], bitmap[65536];
+    uint64_t chunks = 0;
+    for (uint32_t c = 0; c < cib_count; c++) {
+        uint64_t at = le64(sm + addr_offset + 8ull * c);
+        if (readat(fd, cib, block, container_base + at * block) || !apfs_valid(cib, block)) { say("spacemap: CIB %u unreadable", c); close(fd); free(used); return -1; }
+        uint32_t infos = le32(cib + 36);
+        for (uint32_t i = 0; i < infos && 40 + 32ull * (i + 1) <= block; i++, chunks++) {
+            const uint8_t *ci = cib + 40 + 32 * i;
+            uint64_t start = le64(ci + 8), bitmap_at = le64(ci + 24);
+            uint32_t n = le32(ci + 16), free_ = le32(ci + 20);
+            if (free_ >= n) continue;
+            if (!bitmap_at) { for (uint64_t k = 0; k < n; k++) used[(start + k) / gb]++; if (start + n - 1 > highest) highest = start + n - 1; continue; }
+            if (readat(fd, bitmap, block, container_base + bitmap_at * block)) { say("spacemap: bitmap at %llu unreadable", (unsigned long long)bitmap_at); close(fd); free(used); return -1; }
+            for (uint64_t k = 0; k < n; k++) {
+                if (bitmap[k / 8] >> (k % 8) & 1) {
+                    used[(start + k) / gb]++;
+                    if (start + k > highest) highest = start + k;
+                }
+            }
+        }
+    }
+    close(fd);
+    putf(b, "{\"blockSize\":%u,\"blocks\":%llu,\"chunksRead\":%llu,\"chunks\":%llu,\"blocksPerChunk\":%llu,\"highestUsedBlock\":%llu,\"highestUsedBytes\":%llu,\"usedBlocksPerGB\":[",
+         block, (unsigned long long)count, (unsigned long long)chunks, (unsigned long long)chunk_count, (unsigned long long)blocks_per_chunk,
+         (unsigned long long)highest, (unsigned long long)((highest + 1) * block));
+    for (uint64_t i = 0; i < bands; i++) putf(b, "%s%llu", i ? "," : "", (unsigned long long)used[i]);
+    puts_(b, "]}");
+    free(used);
     return 0;
 }
 
@@ -943,6 +1002,42 @@ static void serve(int fd) {
                 }
                 if (f >= 0) close(f);
                 free(bytes);
+            }
+        } else if (!strcmp(name, "spacemap")) {
+            static layout l;
+            buf map = {0};
+            if (inspect(&l, 0)) fail(fd, l.issue);
+            else if (spacemap(&map)) fail(fd, "the allocation bitmap could not be read");
+            else {
+                puts_(&b, "{\"ok\":");
+                put(&b, map.p, map.n);
+                puts_(&b, "}");
+                answer(fd, &b);
+            }
+            free(map.p);
+        } else if (!strcmp(name, "resize")) {
+            // {"resize": {"bytes": N}}: Apple's APFSContainerResize on the
+            // container's partition, then the container read again. The
+            // GPT is left as it is.
+            static layout l;
+            long long bytes = number(line, "bytes", -1);
+            if (inspect(&l, 1)) fail(fd, l.issue);
+            else if (bytes <= 0 || bytes % 4096 || bytes > l.capacity) fail(fd, "resize takes bytes: a multiple of 4096, at most the container's size");
+            else if (l.minimum > 0 && bytes < l.minimum) fail(fd, "below APFS's minimum size");
+            else {
+                char bsd[32];
+                snprintf(bsd, sizeof bsd, "%ss%d", disk, l.parts[l.apfs].index);
+                void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+                int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
+                say("APFSContainerResize(%s, %lld) from %lld", bsd, bytes, (long long)l.capacity);
+                int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
+                say("APFSContainerResize: %d (%s)", status, status ? strerror(status) : "ok");
+                if (apfs) dlclose(apfs);
+                static layout after;
+                inspect(&after, 0);
+                putf(&b, "{\"ok\":{\"status\":%d,\"before\":%lld,\"after\":%lld,\"allocated\":%lld}}", status, (long long)l.capacity,
+                     (long long)after.capacity, (long long)after.allocated);
+                answer(fd, &b);
             }
         } else if (!strcmp(name, "split")) {
             fail(fd, "Resizing from the restore ramdisk is not in this build yet; the layout and checks are.");
