@@ -10,11 +10,12 @@ use crate::{im4p, img4, lzfse, lzss, Error, Result};
 /// Decompressed kernels larger than this are refused.
 const MAX_KERNEL: usize = 256 << 20;
 
-/// The bundle ids `smartio` accepts: A10, A9, A8 and A8X, A7, A10X, A11.
+/// The bundle ids `smartio` accepts: A10, A9, A9X, A8 and A8X, A7, A10X, A11.
 /// The first is what `smartio-from-kernelcache@1` means.
 pub const SMARTIO_KEXTS: &[&str] = &[
     "com.apple.driver.AppleT8010SmartIO",
     "com.apple.driver.AppleS8000SmartIO",
+    "com.apple.driver.AppleS8001SmartIO",
     "com.apple.driver.AppleT7000SmartIO",
     "com.apple.driver.AppleS5L8960XSmartIO",
     "com.apple.driver.AppleT8011SmartIO",

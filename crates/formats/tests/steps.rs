@@ -123,5 +123,5 @@ fn smartio_of_a_kext_merged_into_the_kernel() {
     // A kext the kernel does not hold, and one the list does not know.
     assert!(kernelcache::smartio(&cache, "com.apple.driver.AppleT7000SmartIO").is_err());
     assert!(kernelcache::smartio(&cache, "com.apple.driver.Other").is_err());
-    assert_eq!(kernelcache::SMARTIO_KEXTS.len(), 6);
+    assert_eq!(kernelcache::SMARTIO_KEXTS.len(), 7);
 }
