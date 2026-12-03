@@ -83,6 +83,9 @@ static void say(const char *fmt, ...) {
     memcpy(logbuf + loglen, line, n);
     loglen += n;
     write(2, line, n);
+    // Every connection is its own process: the shared log is a file in RAM.
+    int f = open("/mnt10/orchard.log", O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (f >= 0) { write(f, line, n); close(f); }
 }
 
 // ---- JSON out ---------------------------------------------------------
@@ -834,7 +837,13 @@ static void serve(int fd) {
             answer(fd, &b);
         } else if (!strcmp(name, "log")) {
             puts_(&b, "{\"ok\":{\"text\":");
-            putstr(&b, logbuf, loglen);
+            int f = open("/mnt10/orchard.log", O_RDONLY);
+            static char shared[LOG_MAX];
+            off_t end = f < 0 ? -1 : lseek(f, 0, SEEK_END);
+            ssize_t got = f < 0 ? -1 : pread(f, shared, LOG_MAX, end > LOG_MAX ? end - LOG_MAX : 0);
+            if (f >= 0) close(f);
+            if (got > 0) putstr(&b, shared, (size_t)got);
+            else putstr(&b, logbuf, loglen);
             puts_(&b, "}}");
             answer(fd, &b);
         } else if (!strcmp(name, "snapshot")) {
@@ -949,9 +958,27 @@ static void serve(int fd) {
 int main(void) {
     clock_gettime(CLOCK_MONOTONIC, &started);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);  // children are reaped by the kernel
     read_token();
     say("orchard-ramdisk started%s", token[0] ? "" : " without a token: every connection is refused");
 #ifndef ORCHARD_TEST
+    // Apple's restore daemon gives up after a few minutes without a
+    // computer driving a restore, and then writes logs to the Update
+    // volume, sets NVRAM and reboots: stop it.
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t size = 0;
+    if (!sysctl(mib, 3, NULL, &size, NULL, 0)) {
+        struct kinfo_proc *procs = malloc(size);
+        if (procs && !sysctl(mib, 3, procs, &size, NULL, 0)) {
+            for (size_t i = 0; i < size / sizeof *procs; i++) {
+                if (!strncmp(procs[i].kp_proc.p_comm, "restored_", 9)) {
+                    int r = kill(procs[i].kp_proc.p_pid, SIGKILL);
+                    say("stopped %s (pid %d): %s", procs[i].kp_proc.p_comm, procs[i].kp_proc.p_pid, r ? strerror(errno) : "ok");
+                }
+            }
+        }
+        free(procs);
+    }
     // A folder in RAM for what the computer puts (the ramdisk is read-only).
     const char *tmpfs[] = {"/sbin/mount_tmpfs", "-s", "268435456", "/mnt10", NULL};
     say("RAM folder /mnt10: %s", run(tmpfs, 30) == 0 ? "mounted" : "failed");
@@ -986,7 +1013,13 @@ int main(void) {
             if (!FD_ISSET(fds[i], &set)) continue;
             int c = accept(fds[i], NULL, NULL);
             if (c < 0) continue;
-            serve(c);
+            // Each connection in its own process: a command stuck in the
+            // kernel (a mount of a volume without its keys) blocks only it.
+            pid_t child = fork();
+            if (child == 0) {
+                serve(c);
+                _exit(0);
+            }
             close(c);
         }
     }

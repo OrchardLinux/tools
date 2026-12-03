@@ -109,6 +109,7 @@ pub enum Command {
     #[command(hide = true)]
     RamdiskShell {
         /// One command line to run; without it, a prompt
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         line: Vec<String>,
     },
     /// Pipe stdin and stdout to a port on a device running iOS, through
