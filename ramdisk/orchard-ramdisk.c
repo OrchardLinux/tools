@@ -354,34 +354,78 @@ static int minimum_size(const char *bsd, int64_t *bytes) {
 static char disk[16] = "disk0";
 
 #ifndef ORCHARD_TEST
+// Every disk the kernel publishes (IOMedia), as the I/O registry has it.
+static void list_media(void) {
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOMedia"), &it)) { say("IOMedia: cannot list"); return; }
+    io_object_t m;
+    int n = 0;
+    while ((m = IOIteratorNext(it))) {
+        char bsd[32] = "?", content[96] = "";
+        long long size = -1;
+        int whole = -1;
+        CFTypeRef v = IORegistryEntryCreateCFProperty(m, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, bsd, sizeof bsd, kCFStringEncodingUTF8);
+        if (v) CFRelease(v);
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Content"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, content, sizeof content, kCFStringEncodingUTF8);
+        if (v) CFRelease(v);
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Size"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberLongLongType, &size);
+        if (v) CFRelease(v);
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Whole"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) whole = CFBooleanGetValue(v);
+        if (v) CFRelease(v);
+        io_name_t cls = "", parent_cls = "";
+        IOObjectGetClass(m, cls);
+        io_registry_entry_t parent = 0;
+        if (!IORegistryEntryGetParentEntry(m, kIOServicePlane, &parent)) { IOObjectGetClass(parent, parent_cls); IOObjectRelease(parent); }
+        say("IOMedia %s: %s, %lld bytes, whole %d, content \"%s\", under %s", bsd, cls, size, whole, content, parent_cls);
+        IOObjectRelease(m);
+        n++;
+    }
+    IOObjectRelease(it);
+    if (!n) say("IOMedia: none");
+}
+
 static void find_disk(void) {
     static int looked;
     if (looked) return;
     looked = 1;
     int chosen = -1;
-    for (int n = 0; n < 10; n++) {
-        char path[24];
-        snprintf(path, sizeof path, "/dev/rdisk%d", n);
-        int fd = open(path, O_RDONLY);
-        if (fd < 0) { if (errno != ENOENT) say("%s: %s", path, strerror(errno)); continue; }
-        uint32_t sector = 0;
-        uint64_t blocks = 0;
-        ioctl(fd, GET_BLOCK_SIZE, &sector);
-        ioctl(fd, GET_BLOCK_COUNT, &blocks);
-        static uint8_t head[2 * 65536];
-        int gpt = 0;
-        char first[40] = "";
-        if (sector >= 512 && sector <= 65536 && !readat(fd, head, 2 * sector, 0)) {
-            gpt = !memcmp(head + sector, "EFI PART", 8);
-            for (int i = 0; i < 16; i++) snprintf(first + 2 * i, 3, "%02x", head[32 + i]);
+    // The storage may come up after the program starts: look for up to 30 s.
+    for (int attempt = 0; attempt < 16 && chosen < 0; attempt++) {
+        if (attempt) sleep(2);
+        if (attempt == 0 || attempt == 15) list_media();
+        for (int n = 0; n < 10; n++) {
+            char path[24];
+            snprintf(path, sizeof path, "/dev/rdisk%d", n);
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) { if (errno != ENOENT) say("%s: %s", path, strerror(errno)); continue; }
+            uint32_t sector = 0;
+            uint64_t blocks = 0;
+            int e1 = ioctl(fd, GET_BLOCK_SIZE, &sector) ? errno : 0;
+            int e2 = ioctl(fd, GET_BLOCK_COUNT, &blocks) ? errno : 0;
+            static uint8_t head[2 * 65536] __attribute__((aligned(16384)));
+            int gpt = 0, e3 = 0;
+            char first[40] = "";
+            if (sector >= 512 && sector <= 65536) {
+                if (readat(fd, head, 2 * sector, 0)) e3 = errno ? errno : EIO;
+                else {
+                    gpt = !memcmp(head + sector, "EFI PART", 8);
+                    for (int i = 0; i < 16; i++) snprintf(first + 2 * i, 3, "%02x", head[32 + i]);
+                }
+            }
+            close(fd);
+            if (attempt == 0 || attempt == 15 || gpt)
+                say("%s: %u-byte sectors (%s), %llu blocks (%s), read %s, %s, bytes 32..48 %s", path, sector,
+                    e1 ? strerror(e1) : "ok", (unsigned long long)blocks, e2 ? strerror(e2) : "ok", e3 ? strerror(e3) : "ok",
+                    gpt ? "GPT" : "no GPT", first);
+            if (gpt && chosen < 0) chosen = n;
         }
-        close(fd);
-        say("%s: %u-byte sectors, %llu blocks, %s, bytes 32..48 %s", path, sector, (unsigned long long)blocks,
-            gpt ? "GPT" : "no GPT", first);
-        if (gpt && chosen < 0) chosen = n;
     }
     if (chosen >= 0) snprintf(disk, sizeof disk, "disk%d", chosen);
-    say("the storage: /dev/%s%s", disk, chosen < 0 ? " (no disk has a GPT)" : "");
+    say("the storage: /dev/%s%s", disk, chosen < 0 ? " (no disk has a GPT after 30 s)" : "");
 }
 #endif
 
