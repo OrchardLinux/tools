@@ -10,6 +10,7 @@ pub mod host;
 pub mod install;
 pub mod m1n1;
 pub mod pongo;
+pub mod ramdisk_shell;
 pub mod recovery;
 pub mod remote;
 pub mod resize;

@@ -121,7 +121,11 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
     if let Some(program) = probe {
         let file = [program.binary, b"ORCHARD-TOKEN=", program.token.as_bytes()].concat();
         disk = with_probe(&disk, &file)?;
-        trusted = trustcache::with(&trusted, &[cdhash(program.binary)?]).map_err(Error::from).context("RestoreTrustCache")?;
+        let mut hashes = vec![cdhash(program.binary)?];
+        for other in program.trusted {
+            hashes.push(cdhash(other)?);
+        }
+        trusted = trustcache::with(&trusted, &hashes).map_err(Error::from).context("RestoreTrustCache")?;
     }
 
     let wrap = |(name, kind): (&str, &[u8; 4]), payload: &[u8]| -> Result<Vec<u8>> {
@@ -146,6 +150,9 @@ pub struct Program<'a> {
     pub binary: &'a [u8],
     /// 64 hex digits.
     pub token: &'a str,
+    /// Further signed programs the trust cache lists, to be put into the
+    /// running ramdisk later (such as a shell).
+    pub trusted: &'a [Vec<u8>],
 }
 
 /// The SHA-256 CDHash of a signed Mach-O, as a trust cache lists it.
@@ -238,6 +245,7 @@ mod tests {
         assert!(wrap(&fetched[..3], &im4m, None).is_err());
     }
 }
+
 
 
 

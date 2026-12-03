@@ -214,6 +214,11 @@ impl Client {
         Err(Error::new(Code::InvalidInput, message.to_owned()))
     }
 
+    /// Any request, its `ok` value (the ramdisk program's exec, put and get).
+    pub fn call(&mut self, body: Value) -> Result<Value> {
+        self.request(body)
+    }
+
     /// The helper's log (read-only).
     pub fn log(&mut self) -> Result<String> {
         Ok(self.request(json!({"log": {}}))?["text"].as_str().unwrap_or_default().to_owned())

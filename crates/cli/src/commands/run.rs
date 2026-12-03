@@ -57,6 +57,11 @@ pub struct Args {
     /// checks once the ramdisk is up
     #[arg(long, hide = true, requires = "apple_ramdisk")]
     ramdisk_program: Option<PathBuf>,
+    /// Experimental, with --ramdisk-program: a further signed program the
+    /// ramdisk's trust cache lists, to put in later with orchard
+    /// ramdisk-shell (repeat for several)
+    #[arg(long, hide = true, requires = "ramdisk_program")]
+    trust: Vec<PathBuf>,
     /// A Linux device tree; repeat for a kernel of several boards (m1n1
     /// takes the board's)
     #[arg(long)]
@@ -224,6 +229,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let explicit = args.bare || args.apple_ramdisk || args.build.kernel_image().is_some();
     // Read before the device is touched, with this run's token.
     let ramdisk_program = args.ramdisk_program.as_deref().map(read).transpose()?;
+    let ramdisk_trusted = args.trust.iter().map(|path| read(path)).collect::<Result<Vec<_>>>()?;
     let ramdisk_token = orchard_runtime::overlay::Identity::random().token_hex();
     nothing_to_run(directory, explicit)?;
     if explicit {
@@ -504,7 +510,11 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if args.apple_ramdisk {
         say("Starting Apple's update ramdisk by the ibss route; nothing is restored");
         let device_started = Instant::now();
-        let program = ramdisk_program.as_deref().map(|binary| orchard_boards::ramdisk::Program { binary, token: &ramdisk_token });
+        let program = ramdisk_program.as_deref().map(|binary| orchard_boards::ramdisk::Program { binary, token: &ramdisk_token, trusted: &ramdisk_trusted });
+        // orchard ramdisk-shell finds this boot's token there.
+        if ramdisk_program.is_some() {
+            std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk_token)?;
+        }
         orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref(), program.as_ref())?;
         drop(executor);
         drop(log);

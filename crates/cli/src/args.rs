@@ -103,6 +103,14 @@ pub enum Command {
     /// Get Resize APFS, the app that resizes iPadOS, onto the device and
     /// running
     Resize(crate::commands::resize::Args),
+    /// Experimental: commands for the program in Apple's restore ramdisk
+    /// (orchard run --apple-ramdisk --ramdisk-program), one line given or a
+    /// prompt
+    #[command(hide = true)]
+    RamdiskShell {
+        /// One command line to run; without it, a prompt
+        line: Vec<String>,
+    },
     /// Pipe stdin and stdout to a port on a device running iOS, through
     /// usbmuxd (an ssh ProxyCommand for the checkra1n access route)
     #[command(hide = true)]
