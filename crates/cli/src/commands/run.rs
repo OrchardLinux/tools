@@ -48,9 +48,9 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["kernel_tree", "dtb", "initramfs", "bootargs", "firmware", "proxy"])]
     bare: bool,
     /// Experimental: start Apple's update ramdisk and restore kernel from
-    /// the board's firmware by the ibss route, in place of m1n1 (with
-    /// --bare). Nothing is restored: the ramdisk's restore daemon waits
-    #[arg(long, hide = true, requires = "bare", conflicts_with = "m1n1")]
+    /// the board's firmware by the ibss route, in place of m1n1. Nothing is
+    /// restored: the ramdisk's restore daemon waits
+    #[arg(long, hide = true, conflicts_with_all = ["bare", "no_build", "m1n1", "kernel_tree", "dtb", "initramfs", "bootargs", "firmware", "proxy"])]
     apple_ramdisk: bool,
     /// A Linux device tree; repeat for a kernel of several boards (m1n1
     /// takes the board's)
@@ -213,7 +213,13 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // the project, built first. The board's platform names the file of a
     // build that is taken as it is.
     let directory = args.build.directory();
-    let explicit = args.bare || args.build.kernel_image().is_some();
+    if args.apple_ramdisk && args.build.kernel_image().is_some() {
+        return Err(invalid("--apple-ramdisk starts Apple's restore kernel: it takes no kernel of your own"));
+    }
+    if args.apple_ramdisk && args.build.kernel_image().is_some() {
+        return Err(invalid("--apple-ramdisk starts Apple's restore kernel: it takes no kernel of your own"));
+    }
+    let explicit = args.bare || args.apple_ramdisk || args.build.kernel_image().is_some();
     nothing_to_run(directory, explicit)?;
     if explicit {
         wanted(args, None)?;
