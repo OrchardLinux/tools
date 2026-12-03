@@ -48,11 +48,14 @@ pub struct Options {
     /// Bring the device into DFU mode and start nothing there (`orchard dfu
     /// enter`, as palera1n -D).
     pub stop_in_dfu: bool,
+    /// A device that enters kDFU from its own jailbroken iOS is taken there
+    /// by the installer (kloader over SSH); off, the user does it.
+    pub kloader: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, kloader: true }
     }
 }
 
@@ -106,6 +109,13 @@ impl Routes {
     pub fn needs_pwned(&self) -> bool {
         !self.boot.is_empty() && !self.boot.iter().any(|s| matches!(s, Start::Palera1n | Start::Checkra1n))
     }
+}
+
+/// Whether the installer takes `device`, running iOS (`mode`), into kDFU
+/// itself: its board enters kDFU from its own jailbroken iOS, the iBSS
+/// route starts it from there, and the Options allow it.
+pub fn kdfu_from_ios(options: &Options, device: &Device, mode: UsbMode) -> bool {
+    mode == UsbMode::Normal && options.kloader && device.routes.kdfu && device.routes.boot.contains(&Start::Ibss)
 }
 
 /// Whether `helper` works on `device`, by its chip and what is known of its
@@ -191,18 +201,21 @@ pub struct FoundView {
 /// `restart`: the user was asked to restart the device normally (for a
 /// helper that needs iOS running, from a mode the installer can't leave).
 pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restart: bool) -> FoundView {
+    // A board's notice is for devices a board of the user's enters; one
+    // entered from its own iOS needs none.
     let needs_pwned = device.routes.needs_pwned();
+    let board = needs_pwned && !device.routes.kdfu;
     let exact = matches!(device.os, OsVersion::Exact(_));
     let waiting = |next| FoundView {
         next,
         version_question: false,
-        board_notice: needs_pwned && mode != UsbMode::PwnedDfu && next == Next::RestartNormally,
+        board_notice: board && mode != UsbMode::PwnedDfu && next == Next::RestartNormally,
         can_continue: false,
         can_skip: false,
         can_make_room: false,
         options: None,
     };
-    let acting = |next, kind| FoundView { next, can_continue: true, options: Some(kind), board_notice: needs_pwned && mode != UsbMode::PwnedDfu, ..waiting(next) };
+    let acting = |next, kind| FoundView { next, can_continue: true, options: Some(kind), board_notice: board && mode != UsbMode::PwnedDfu, ..waiting(next) };
     if restart {
         return waiting(Next::RestartNormally);
     }
@@ -214,6 +227,9 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         UsbMode::PwnedDfu if app == App::Launcher => acting(Next::StartSystem, OptionsFor::Start),
         UsbMode::PwnedDfu => FoundView { can_make_room: true, ..acting(Next::Install, OptionsFor::Start) },
         _ if app == App::Launcher => acting(Next::StartSystem, OptionsFor::Start),
+        // Its own iOS takes it into kDFU, and the install follows; making
+        // room first is for a helper that works on it.
+        UsbMode::Normal if kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => acting(Next::Install, OptionsFor::Start),
         mode => {
             let Some(helper) = helper(options, device) else { return waiting(Next::VersionUnsupported) };
             let next = match (mode, helper) {

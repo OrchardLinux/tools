@@ -27,6 +27,8 @@ pub struct Board {
     /// Kernel platform and DTB name.
     pub platform: Option<String>,
     pub dtb: Option<String>,
+    /// Preferred boot methods, in the order given by the board.
+    pub boot_methods: Vec<String>,
     /// Feature states (`working`, `untested`, `missing`, `none`), in the
     /// order of the board file.
     pub features: Vec<(String, String)>,
@@ -65,6 +67,12 @@ pub struct Chip {
     /// board the device is plugged into, which leaves its mark in DFU mode.
     #[serde(default)]
     pub entry: String,
+    /// Which 32-bit m1n1 starts on the chip: `board` where only the board's
+    /// own build does (the A6 sets its watchdog up before the ADT is read,
+    /// at addresses the generic build doesn't know); else the generic one
+    /// stands in where a board has none.
+    #[serde(default)]
+    pub m1n1: String,
 }
 
 /// A feature from `features.toml`: its key and its label.
@@ -536,17 +544,19 @@ struct DeviceFile {
     #[serde(default)]
     kernel: KernelSection,
     #[serde(default)]
+    boot: BootSection,
+    #[serde(default)]
     support: SupportSection,
     #[serde(default)]
     features: toml::Table,
-    #[serde(default)]
-    boot: BootSection,
 }
 
 #[derive(Deserialize, Default)]
 struct BootSection {
     #[serde(default)]
     entries: Vec<String>,
+    #[serde(default)]
+    methods: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -597,6 +607,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
         status: file.support.status,
         platform: file.kernel.platform,
         dtb: file.kernel.dtb,
+        boot_methods: file.boot.methods,
         features: file
             .features
             .into_iter()

@@ -2,7 +2,8 @@
 //! Pongo, the static recovery tools and a 32-bit board's Cascadia loader.
 //! Each is taken finished where orchard publishes it for this state, and
 //! otherwise built by its recipe and kept in the cache.
-use crate::platform::descriptor;
+use crate::platform::{descriptor, Descriptor};
+use orchard_boards::catalog::Catalog;
 use crate::{invalid, json, kernel, published, recipes, Build, RELEASES};
 use orchard_cache::component::Key;
 use orchard_cache::{Code, Context, Error, Result};
@@ -413,13 +414,55 @@ pub struct Given {
     pub kernel_tree: Option<PathBuf>,
 }
 
+/// The format in which a board's loader takes its RAM payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayloadLoader {
+    Cascadia,
+    M1n1Armv7,
+    M1n1,
+}
+
+pub(crate) fn payload_loader(root: &Path, board: &str, platform: &Descriptor) -> Result<PayloadLoader> {
+    if platform.arch != "arm" {
+        return Ok(PayloadLoader::M1n1);
+    }
+    let board = Catalog::open(root)?.board(board)?;
+    // Older board data only describes the platform loader.
+    if !board.boot_methods.is_empty() && root.join("methods.toml").is_file() {
+        let path = root.join("methods.toml");
+        let methods: toml::Table = toml::from_str(&crate::read_text(&path)?).map_err(|e| {
+            Error::new(Code::Format, e.message().to_owned()).context(path.display())
+        })?;
+        for method in &board.boot_methods {
+            match methods
+                .get(method)
+                .and_then(|m| m.get("loader"))
+                .and_then(|v| v.as_str())
+            {
+                Some("m1n1") => return Ok(PayloadLoader::M1n1Armv7),
+                Some("cascadia" | "arm32-staging") => return Ok(PayloadLoader::Cascadia),
+                _ => continue,
+            }
+        }
+        return Err(invalid(format!(
+            "{} has no supported ARMv7 payload loader",
+            board.name
+        )));
+    }
+    match platform.loader.as_str() {
+        "m1n1" => Ok(PayloadLoader::M1n1Armv7),
+        _ => Ok(PayloadLoader::Cascadia),
+    }
+}
+
 /// What a payload is assembled from.
 #[derive(Debug, Clone)]
 pub struct Components {
+    pub format: PayloadLoader,
     pub kernel: PathBuf,
     pub busybox: PathBuf,
     pub loader: PathBuf,
-    /// None for boards Cascadia's loader starts.
+    /// Only the ARM64 payload uses Pongo.
     pub pongo: Option<PathBuf>,
 }
 
@@ -431,21 +474,19 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
             "give a staged kernel (--kernel-dir) or a kernel tree (--kernel), not both",
         ));
     }
-    let cascadia = described.loader == "cascadia";
-    if given.pongo.is_some() && cascadia {
-        return Err(invalid(
-            "Cascadia payloads use recovery-autogo firmware stages",
-        ));
+    let format = payload_loader(&build.root, device, &described)?;
+    if given.pongo.is_some() && format != PayloadLoader::M1n1 {
+        return Err(invalid("ARMv7 payloads do not use Pongo"));
     }
     let tree = match &given.kernel_tree {
         Some(tree) => Some(kernel::check_tree(build, device, tree)?),
         None => None,
     };
     let absolute = |path: &PathBuf| path.canonicalize().context(path.display());
-    let pongo = match (&given.pongo, cascadia) {
+    let pongo = match (&given.pongo, format) {
         (Some(pongo), _) => Some(absolute(pongo)?),
-        (None, true) => None,
-        (None, false) => Some(pongo(build)?),
+        (None, PayloadLoader::M1n1) => Some(pongo(build)?),
+        (None, _) => None,
     };
     let kernel = match &given.kernel {
         Some(kernel) => absolute(kernel)?,
@@ -465,16 +506,18 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
         Some(busybox) => absolute(busybox)?,
         None => build_tools(build, &described.arch)?.join("busybox"),
     };
-    let loader = match (&given.loader, cascadia) {
+    let loader = match (&given.loader, format) {
         (Some(loader), _) => absolute(loader)?,
-        (None, true) => cascadia_loader(build, device)?,
+        (None, PayloadLoader::Cascadia) => cascadia_loader(build, device)?,
+        (None, PayloadLoader::M1n1Armv7) => crate::inputs::m1n1_armv7_for(&build_m1n1(build)?, device)?,
         // The nightly's when it was built from these recipes.
-        (None, false) => match published::m1n1(build)? {
+        (None, PayloadLoader::M1n1) => match published::m1n1(build)? {
             Some(loader) => loader,
             None => build_m1n1(build)?,
         },
     };
     Ok(Components {
+        format,
         kernel,
         busybox,
         loader,
@@ -498,8 +541,31 @@ pub fn shared(build: &Build) -> Result<(PathBuf, PathBuf, PathBuf)> {
 }
 
 #[cfg(test)]
-mod ram_tools_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn armv7_boards_choose_the_first_supported_method_loader() {
+        let data = crate::platform::tests::data();
+        let root = data.path();
+        let platform = descriptor(root, "cc3").unwrap();
+        let select = || payload_loader(root, "cc3", &platform).unwrap();
+        assert_eq!(select(), PayloadLoader::Cascadia);
+        std::fs::write(
+            root.join("methods.toml"),
+            "[first]\nloader = 'm1n1'\n[second]\nloader = 'arm32-staging'\n",
+        )
+        .unwrap();
+        let file = root.join("devices/cc3/device.toml");
+        let board = crate::read_text(&file).unwrap();
+        for (methods, expected) in [
+            ("['future', 'first', 'second']", PayloadLoader::M1n1Armv7),
+            ("['second', 'first']", PayloadLoader::Cascadia),
+        ] {
+            std::fs::write(&file, format!("{board}\n[boot]\nmethods = {methods}\n")).unwrap();
+            assert_eq!(select(), expected);
+        }
+    }
 
     fn tools_directory(names: &[&str], list: Option<&str>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

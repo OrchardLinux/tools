@@ -15,6 +15,7 @@ pub mod driver;
 pub mod exec;
 pub mod flags;
 pub mod ibss;
+pub mod kloader;
 pub mod install;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
@@ -83,7 +84,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         // Board data older than routes.toml: palera1n, as it was.
         if !routes::present(catalog) {
             let any = vec![(Version(0, 0, 0), None)];
-            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n] });
+            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false });
         }
         let all = routes::read(catalog).ok()?;
         let version = |v: &routes::Version| Version::parse(&v.to_string());
@@ -129,7 +130,9 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 _ => None,
             })
             .collect();
-        Some(Routes { access, boot })
+        // Entered from its own jailbroken iOS (kloader), where the board says so.
+        let kdfu = board.entries.iter().any(|e| e == "kdfu");
+        Some(Routes { access, boot, kdfu })
     };
     let routes = read().unwrap_or_default();
     READ.lock().expect("routes lock").insert(board.name.clone(), routes.clone());
@@ -163,7 +166,7 @@ pub fn layout(product: &str) -> (Model, Sequence) {
 }
 
 /// The one device a run is for, named by the person: its ECID, the USB port
-/// it is at, or both. Every other device is one too many.
+/// it is at, or both. Other connected devices are outside this run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Only {
     pub ecid: Option<String>,
@@ -171,15 +174,18 @@ pub struct Only {
 }
 
 impl Only {
+    pub(crate) fn at_requested_port(&self, usb: &orchard_usb::Device) -> bool {
+        self.location.as_deref().is_none_or(|location| usb.location == location)
+    }
+
     /// Whether a listed device is the named one; `ecid` is what is known of
     /// its ECID. A device that has not told its ECID yet is not it yet.
     pub fn is(&self, usb: &orchard_usb::Device, ecid: Option<&str>) -> bool {
-        let at = self.location.as_deref().is_none_or(|location| usb.location == location);
         let named = match self.ecid.as_deref() {
             Some(wanted) => ecid.is_some_and(|known| ecid_key(known) == ecid_key(wanted)),
             None => true,
         };
-        at && named
+        self.at_requested_port(usb) && named
     }
 }
 
@@ -366,6 +372,18 @@ impl Watcher {
         orchard_usb::others(&listing, target).into_iter().cloned().collect()
     }
 
+    /// Whether a listed device is `target` itself: by its ECID where both
+    /// are known, else by the port the target was last seen at. Unlike an
+    /// empty `others`, this is not true of a device the rule merely ignores.
+    pub fn is_target(&self, device: &orchard_usb::Device, target: &DeviceId) -> bool {
+        let told = device.identity.udid.as_deref().and_then(|u| self.told.get(u)).and_then(|t| t.ecid.clone());
+        let ecid = device.identity.ecid.clone().or(told);
+        match (ecid.as_deref(), (!target.0.contains('-')).then_some(target.0.as_str())) {
+            (Some(a), Some(b)) => orchard_usb::ecid_key(a) == orchard_usb::ecid_key(b),
+            _ => self.locations.get(target).is_some_and(|at| *at == device.location),
+        }
+    }
+
     /// Identifies a listing and returns the events since the last one.
     pub fn see(&mut self, catalog: &Catalog, listing: &[orchard_usb::Device]) -> Vec<Event> {
         let mut now = Vec::new();
@@ -476,6 +494,8 @@ mod tests {
         assert!(only(None, Some("0x1100000")).is(&device, None));
         assert!(!only(None, Some("0x1200000")).is(&device, ecid.as_deref()));
         assert!(!only(Some("ab"), Some("0x1200000")).is(&device, ecid.as_deref()));
+        let other_port = usb_at(orchard_usb::Mode::Normal, "", "0x2100000");
+        assert!(!only(None, Some("0x100000")).at_requested_port(&other_port));
         assert!(Only::default().is(&device, None));
     }
 
@@ -556,6 +576,7 @@ mod tests {
 
     fn usb_at(mode: orchard_usb::Mode, serial: &str, location: &str) -> orchard_usb::Device {
         orchard_usb::Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),

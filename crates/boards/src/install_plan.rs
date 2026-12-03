@@ -143,6 +143,17 @@ impl Layout {
         }
         partitions.sort_by_key(|p| p.start);
         let chunk = snapshot.chunk_bytes;
+        // An iPhone 5 whose Data iOS has shrunk (resize-hfs-n42) but whose
+        // table is still the restore's: the new entries go into iOS's own
+        // release of Data's tail, in the same header. The device's kernel
+        // takes it only where Data's filesystem fits the released size.
+        let (header, snapshot) = match lwvm::n42_released(&header) {
+            Some(released) => {
+                let snapshot = lwvm::parse(&released, &released, Some(media)).map_err(|e| Error::new(Code::Format, format!("the released LwVM header: {e}")))?;
+                (released, snapshot)
+            }
+            None => (header, snapshot),
+        };
         let mut free: Vec<Free> = lwvm::free_space(&header, &snapshot).into_iter().map(|(first, count)| Free { start: first * chunk / sector, blocks: count * chunk / sector }).collect();
         free.sort_by_key(|f| f.start);
         Ok(Layout {

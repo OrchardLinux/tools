@@ -8,7 +8,7 @@
 //! keys where they are not in the cache yet: those the device itself
 //! unwraps once gaster is in.
 use crate::exec::Executor;
-use orchard_boards::catalog::{Board, Catalog};
+use orchard_boards::catalog::{Board, Catalog, Chip};
 use orchard_boards::data::loaders;
 use orchard_boards::firmware_build::Boot;
 use orchard_boards::{boot_firmware, pack};
@@ -51,7 +51,10 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
     let chip = catalog.chip(board.chip)?;
     let store = Store::open(Some(executor.cache()))?;
     if chip.image_format == "img3" {
-        return start_arm(session, &catalog, &board, &store, keys, image, &mut say);
+        // The m1n1 of the release the run has (the system's own), else
+        // Orchard's published build for the board.
+        let release = if executor.has_index() { crate::chain::release_m1n1_armv7(executor, &board.name)? } else { None };
+        return start_arm(session, &catalog, &board, &chip, &store, keys, release, image, &mut say);
     }
     let two_stage = pack::two_stage(&chip);
 
@@ -255,18 +258,28 @@ fn start_arm(
     session: &mut Session<Host>,
     catalog: &Catalog,
     board: &Board,
+    chip: &Chip,
     store: &Store,
     keys: Option<&Path>,
+    release: Option<Vec<u8>>,
     image: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     say: &mut dyn FnMut(&str),
 ) -> Result<()> {
     say("Preparing m1n1");
-    // Orchard's published 32-bit m1n1, where the build that is current has
-    // one; else the caller brings it.
-    let published = loaders::resolve(store).and_then(|record| loaders::file(store, &record, "m1n1", "m1n1-armv7.macho")).unwrap_or_default();
-    let m1n1 = image(&published)?;
+    // The release's build for the board, else Orchard's published one; the
+    // caller's own (--m1n1) goes before both, inside `image`.
+    let (input, problem) = match release {
+        Some(release) => (release, None),
+        None => match published_arm_m1n1(store, board, chip) {
+            Ok(published) => (published, None),
+            Err(e) => (Vec::new(), Some(e)),
+        },
+    };
+    let m1n1 = image(&input)?;
     if !orchard_formats::m1n1::is_macho_arm(&m1n1) {
-        return Err(Error::new(Code::NotFound, "Orchard's current build publishes no 32-bit m1n1 for this board").hint("give one with --m1n1 FILE (m1n1-armv7.macho), or update: orchard data update"));
+        return Err(problem.unwrap_or_else(|| {
+            Error::new(Code::NotFound, "Orchard's current build publishes no 32-bit m1n1 for this board").hint("give one with --m1n1 FILE (m1n1-armv7.macho), or update: orchard data update")
+        }));
     }
     let kernel = orchard_formats::m1n1::kernel_image_arm(&m1n1).map_err(|e| Error::new(Code::Format, e.to_string()))?;
 
@@ -293,6 +306,55 @@ fn start_arm(
     say("Starting m1n1");
     recovery.command("bootx", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     Ok(())
+}
+
+/// Whether a run on the 32-bit `board` has an m1n1 that starts on it: the
+/// caller's (--m1n1), the release's, or Orchard's published one (checked,
+/// and kept in the cache, before the device leaves iOS for kDFU).
+pub fn arm_m1n1_ready(executor: &Executor, board: &str) -> Result<()> {
+    if executor.given_m1n1()?.is_some() {
+        return Ok(());
+    }
+    let catalog = Catalog::open(&executor.data()?)?;
+    let board = catalog.board(board)?;
+    let chip = catalog.chip(board.chip)?;
+    if chip.image_format != "img3" {
+        return Ok(());
+    }
+    if executor.has_index() && crate::chain::release_m1n1_armv7(executor, &board.name)?.is_some() {
+        return Ok(());
+    }
+    let store = Store::open(Some(executor.cache()))?;
+    published_arm_m1n1(&store, &board, &chip).map(drop)
+}
+
+/// Orchard's published 32-bit m1n1 for `board`: the board's own build,
+/// from the newest build's record where the one kept here predates it; the
+/// generic build only on a chip it starts on.
+fn published_arm_m1n1(store: &Store, board: &Board, chip: &Chip) -> Result<Vec<u8>> {
+    let names = arm_m1n1_files(&board.name);
+    let own = |record: &loaders::Record| loaders::file(store, record, "m1n1", &names[0]).ok();
+    let mut record = loaders::resolve(store).ok();
+    let mut found = record.as_ref().and_then(own);
+    if found.is_none() {
+        if let Ok(newer) = loaders::update(store) {
+            found = own(&newer);
+            record = Some(newer);
+        }
+    }
+    if let Some(m1n1) = found {
+        return Ok(m1n1);
+    }
+    if chip.m1n1 == "board" {
+        return Err(Error::new(Code::NotFound, format!("Orchard publishes no m1n1 for the {} yet, and the generic 32-bit build doesn't start on the {}", board.display_name, chip.name))
+            .hint(format!("give the board's build with --m1n1 FILE ({}), or launch with the release the system came from: --index SOURCE", names[0])));
+    }
+    let record = record.ok_or_else(|| Error::new(Code::NotFound, "Orchard's published builds can't be read"))?;
+    loaders::file(store, &record, "m1n1", &names[1])
+}
+
+fn arm_m1n1_files(board: &str) -> [String; 2] {
+    [format!("m1n1-armv7-{board}.macho"), "m1n1-armv7.macho".to_owned()]
 }
 
 /// On a 32-bit board: starts the patched iBSS and sends the patched iBEC of
@@ -348,5 +410,15 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
             Err(e) if e.code == Code::Usb && Instant::now() < opening => std::thread::sleep(Duration::from_millis(200)),
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_board_specific_armv7_loader_precedes_the_generic_fallback() {
+        assert_eq!(arm_m1n1_files("n42"), ["m1n1-armv7-n42.macho", "m1n1-armv7.macho"]);
     }
 }

@@ -173,6 +173,24 @@ void* ldr_search_up(const void* start_addr, int len) {
 	return pattern_search(start_addr, len, 0x00004800, 0x0000F800, -1);
 }
 
+/* From tihmstar's generic ticket-check patch, carried by Merculous' fork. */
+void* ldr_pcrel_search_up(const void* start_addr, int len) {
+	char* addr = (char*)start_addr;
+	for(unsigned int i = 0; i < 0xff; i++) {
+		len -= 4;
+		if(len < 0)
+			return NULL;
+		addr -= 4;
+
+		uint32_t insn = *(uint32_t*)addr;
+		if((insn & 0xF8FF0000) == (0x48000000 | (i << 16)))
+			return addr + 2;
+		if((insn & 0x0000F8FF) == (0x00004800 | i))
+			return addr;
+	}
+	return NULL;
+}
+
 void* ldr32_search_up(const void* start_addr, int len) {
 	return pattern_search(start_addr, len, 0x0000F8DF, 0x0000FFFF, -1);
 }
@@ -249,6 +267,32 @@ void* pattern_search(const void* addr, int len, int pattern, int mask, int step)
 void* push_r4_r7_lr_search_up(const void* start_addr, int len) {
 	// F0 B5
 	return pattern_search(start_addr, len, 0x0000B5F0, 0x0000FFFF, -2);
+}
+
+void* pop_search(const void* start_addr, int len, int searchup) {
+	return pattern_search(start_addr, len, 0b1011110 << 9, 0xFE << 8,
+	                      searchup ? -2 : 2);
+}
+
+void* branch_thumb_unconditional_search(const void* start_addr, int len, int searchup) {
+	return pattern_search(start_addr, len, 0b11100 << 11, 0b11111 << 11,
+	                      searchup ? -2 : 2);
+}
+
+void* branch_thumb_conditional_search(const void* start_addr, int len, int searchup) {
+	return pattern_search(start_addr, len, 0b1101 << 12, 0b1111 << 12,
+	                      searchup ? -2 : 2);
+}
+
+void* branch_search(const void* start_addr, int len, int searchup) {
+	void* unconditional = branch_thumb_unconditional_search(start_addr, len, searchup);
+	void* conditional = branch_thumb_conditional_search(start_addr, len, searchup);
+	if(!unconditional)
+		return conditional;
+	if(!conditional)
+		return unconditional;
+	return searchup ? (unconditional > conditional ? unconditional : conditional)
+	                : (unconditional < conditional ? unconditional : conditional);
 }
 
 /* Taken from saurik's substrate framework. (See Hooker.cpp) */

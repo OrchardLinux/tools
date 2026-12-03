@@ -560,7 +560,7 @@ mod tests {
     use super::*;
 
     fn device(system: Option<System>, location: &str) -> Device {
-        Device { mode: Mode::Linux, system, location: location.into(), product: None, identity: orchard_usb::Identity::default() }
+        Device { mode: Mode::Linux, system, location: location.into(), product: None, identity: orchard_usb::Identity::default(), approval_pending: false }
     }
 
     #[test]

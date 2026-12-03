@@ -4,7 +4,7 @@
 //! Device startup belongs to the project's `/init`. The components come
 //! from the cache; the image itself is made by orchard's assembly producers
 //! (`initramfs.py`, `assemble.py`, `cascadia.py`), so its format is theirs.
-use crate::components::{self, cascadia_profile, Given};
+use crate::components::{self, cascadia_profile, Given, PayloadLoader};
 use crate::platform::{boards, descriptor, Descriptor};
 use crate::project::{self, Choice, Project};
 use crate::{copy_tree, explain, invalid, read_text, recipes, write_text, Build};
@@ -77,10 +77,10 @@ fn assemble_directory(
     let described = descriptor(root, &platform)?;
     let mut platform_boards = boards(root, &platform)?;
     let chosen = project::board(directory, root, &platform, choice)?;
-    if described.loader == "cascadia" {
+    if described.arch == "arm" {
         let board = chosen
             .clone()
-            .expect("a Cascadia platform needs a chosen board");
+            .expect("an ARMv7 platform needs a chosen board");
         platform_boards.retain(|name, _| *name == board);
     }
     // The kernel's board layer carries one board's external modules: the
@@ -412,7 +412,7 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         parts,
         ..
     } = payload;
-    let cascadia = described.loader == "cascadia";
+    let cascadia = parts.format == PayloadLoader::Cascadia;
     let first = boards.keys().next().expect("a payload has a board");
     let profile = match cascadia {
         true if boards.len() != 1 => {
@@ -423,7 +423,7 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         true => Some(cascadia_profile(&build.root, first)?),
         false => None,
     };
-    if parts.pongo.is_none() && !cascadia {
+    if parts.pongo.is_none() && parts.format == PayloadLoader::M1n1 {
         return Err(invalid("an m1n1 RAM payload requires Pongo"));
     }
     check_busybox(&parts.busybox, &described.arch)?;
@@ -447,7 +447,7 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
             format!("the kernel bundle lacks {name}"),
         ));
     }
-    if cascadia {
+    if described.arch == "arm" {
         check_compatible(&dtbs[0], &build.root, first)?;
     }
     let temporary = tempfile::Builder::new()
@@ -530,18 +530,22 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         ],
     )?;
     let image = work.join("linux.bin");
-    run_assembly(
-        build,
-        &Assembly {
-            bootargs: payload.bootargs,
-            loader: &parts.loader,
-            dtbs: &dtbs,
-            kernel: &kernel,
-            initramfs: &initramfs,
-            profile: profile.as_deref(),
-            output: &image,
-        },
-    )?;
+    if parts.format == PayloadLoader::M1n1Armv7 {
+        pack_armv7(&parts.loader, &kernel, &dtbs[0], &initramfs, payload.bootargs, &image)?;
+    } else {
+        run_assembly(
+            build,
+            &Assembly {
+                bootargs: payload.bootargs,
+                loader: &parts.loader,
+                dtbs: &dtbs,
+                kernel: &kernel,
+                initramfs: &initramfs,
+                profile: profile.as_deref(),
+                output: &image,
+            },
+        )?;
+    }
     if std::fs::metadata(&image).context(image.display())?.len() > LIMIT {
         return Err(Error::new(
             Code::TooLarge,
@@ -582,6 +586,9 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         receipt["boot_method"] = json!("recovery-autogo");
         receipt["assembly"]["profile"] = json!(profile);
     }
+    if parts.format == PayloadLoader::M1n1Armv7 {
+        receipt["loader_format"] = json!("m1n1-armv7");
+    }
     names.extend(["linux.bin.json", "initramfs.cpio.gz"]);
     for name in names {
         std::fs::rename(work.join(name), output.join(name)).context(output.join(name).display())?;
@@ -599,8 +606,48 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
     if profile.is_some() {
         run.insert("loader".into(), parts.loader.to_string_lossy().into_owned().into());
     }
+    if parts.format == PayloadLoader::M1n1Armv7 {
+        run.insert("m1n1".into(), parts.loader.to_string_lossy().into_owned().into());
+    }
     write_text(&output.join("run.toml"), &run.to_string())?;
     Ok(receipt)
+}
+
+/// A 32-bit Mach-O carries its payload in its last segment.
+fn pack_armv7(
+    loader: &Path,
+    kernel: &Path,
+    dtb: &Path,
+    initramfs: &Path,
+    bootargs: &str,
+    output: &Path,
+) -> Result<()> {
+    use orchard_formats::m1n1;
+    let read = |path: &Path| std::fs::read(path).context(path.display());
+    let loader_data = read(loader)?;
+    if !m1n1::is_macho_arm(&loader_data) {
+        return Err(invalid("expected a 32-bit m1n1 Mach-O").context(loader.display()));
+    }
+    let image = m1n1::pack(
+        &loader_data,
+        &m1n1::Payload {
+            kernel: &read(kernel)?,
+            dtbs: &[&read(dtb)?],
+            initramfs: Some(&read(initramfs)?),
+            bootargs: Some(bootargs),
+            logo: None,
+        },
+    )
+    .context("packing the ARMv7 payload")?;
+    std::fs::write(output, &image).context(output.display())?;
+    write_text(
+        &output.with_extension("bin.json"),
+        &pretty(&json!({
+            "image_sha256": crate::json::sha256(&image),
+            "loader_format": "m1n1-armv7",
+            "initramfs_encoding": "m1n1_initramfs",
+        })),
+    )
 }
 
 /// What the assembly producers are given.
@@ -734,8 +781,7 @@ pub fn check_busybox(path: &Path, architecture: &str) -> Result<()> {
     Ok(())
 }
 
-/// Binds a board's Cascadia profile to the device tree before assembly: the
-/// tree has to name the board.
+/// A single-board ARMv7 payload must carry the selected board's device tree.
 fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
     let path = root.join("devices").join(board).join("device.toml");
     let file: toml::Table = toml::from_str(&read_text(&path)?)
@@ -757,7 +803,7 @@ fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
     let Some(value) = compatible.filter(|v| v.ends_with(&[0])) else {
         return Err(Error::new(
             Code::Format,
-            "the Cascadia device tree has no complete compatible list",
+            "the ARMv7 device tree has no complete compatible list",
         ));
     };
     let named = value[..value.len() - 1]
@@ -765,7 +811,7 @@ fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
         .any(|name| expected.iter().any(|e| e.as_bytes() == name));
     if !named {
         return Err(invalid(
-            "the Cascadia device tree's compatible differs from the selected board",
+            "the ARMv7 device tree's compatible differs from the selected board",
         ));
     }
     Ok(())

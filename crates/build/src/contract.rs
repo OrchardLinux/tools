@@ -30,6 +30,8 @@ pub struct Contract {
     pub kernel_producer: u32,
     /// Files and directories that decide orchard's m1n1.
     pub m1n1: Vec<String>,
+    /// Board-specific m1n1 Mach-O files published alongside the generic loader.
+    pub m1n1_boards: Vec<String>,
     /// The same for the static tools.
     pub tools: Vec<String>,
     /// The same for Pongo.
@@ -144,7 +146,16 @@ pub fn read(root: &Path) -> Result<Contract> {
             Some(name.to_owned())
         }
     };
+    let mut m1n1_boards = Vec::new();
+    if let Some(value) = file.get("m1n1-boards") {
+        for board in value.as_array().ok_or_else(|| bad("m1n1-boards must list board names".into()))? {
+            let name = board.as_str().filter(|s| crate::plain_name(s))
+                .ok_or_else(|| bad("invalid m1n1 board name".into()))?;
+            m1n1_boards.push(name.to_owned());
+        }
+    }
     Ok(Contract {
+        m1n1_boards,
         board_modules,
         kernel_producer,
         m1n1: list("m1n1")?,

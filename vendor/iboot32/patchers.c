@@ -24,6 +24,9 @@
 #include <include/patchers.h>
 #include <include/iBoot32Patcher.h>
 
+#define MEMMEM_RELATIVE(iboot_in, start, needle, needle_len) \
+	memmem(start, (iboot_in)->len - ((char*)(start) - (char*)(iboot_in)->buf), needle, needle_len)
+
 int patch_boot_args(struct iboot_img* iboot_in, const char* boot_args) {
 	printf("%s: Entering...\n", __FUNCTION__);
 
@@ -214,6 +217,91 @@ int patch_rsa_check(struct iboot_img* iboot_in) {
 
 	/* BL verify_shsh --> MOVS R0, #0; STR R0, [R3] */
 	*(uint32_t*)bl_verify_shsh = bswap32(0x00201860);
+
+	printf("%s: Leaving...\n", __FUNCTION__);
+	return 1;
+}
+
+/*
+ * Skip the APTicket verification path before bootx. This is tihmstar's
+ * generic patch_ticket_check, carried by Merculous' iBoot32Patcher fork.
+ */
+int patch_ticket_check(struct iboot_img* iboot_in) {
+	printf("%s: Entering...\n", __FUNCTION__);
+
+	const char* version = memstr(iboot_in->buf, iboot_in->len, "iBoot-");
+	if(!version) {
+		printf("%s: Unable to find iBoot version string!\n", __FUNCTION__);
+		return 0;
+	}
+
+	uint32_t version_addr = (uint32_t)GET_IBOOT_ADDR(iboot_in, version);
+	char encoded[4] = {
+		(char)(version_addr & 0xff),
+		(char)((version_addr >> 8) & 0xff),
+		(char)((version_addr >> 16) & 0xff),
+		(char)((version_addr >> 24) & 0xff),
+	};
+	char* version_pointer = MEMMEM_RELATIVE(iboot_in, version, encoded, sizeof(encoded));
+	if(!version_pointer) {
+		printf("%s: Unable to find version string pointer!\n", __FUNCTION__);
+		return 0;
+	}
+
+	uint32_t pointer_addr = (uint32_t)GET_IBOOT_ADDR(iboot_in, version_pointer);
+	encoded[0] = (char)(pointer_addr & 0xff);
+	encoded[1] = (char)((pointer_addr >> 8) & 0xff);
+	encoded[2] = (char)((pointer_addr >> 16) & 0xff);
+	encoded[3] = (char)((pointer_addr >> 24) & 0xff);
+	char* third_xref = (char*)iboot_in->buf;
+	for(int i = 0; i < 3; i++) {
+		third_xref = MEMMEM_RELATIVE(iboot_in, third_xref + 1, encoded, sizeof(encoded));
+		if(!third_xref) {
+			printf("%s: Unable to find version pointer xref %d!\n", __FUNCTION__, i + 1);
+			return 0;
+		}
+	}
+
+	char* load = ldr_pcrel_search_up(third_xref, 0x100);
+	if(!load) {
+		printf("%s: Unable to find version pointer load!\n", __FUNCTION__);
+		return 0;
+	}
+	char* patch = bl_search_down(load, 0x100);
+	if(!patch) {
+		printf("%s: Unable to find ticket setup call!\n", __FUNCTION__);
+		return 0;
+	}
+	patch += 4;
+
+	char* pop = pop_search(patch, 0x100, 0);
+	if(!pop) {
+		printf("%s: Unable to find ticket-check return!\n", __FUNCTION__);
+		return 0;
+	}
+	char* stop = branch_search(pop, 0x20, 1);
+	char* failure = pattern_search(pop, 0x20, bswap32(0x4ff0ff30),
+	                              bswap32(0x4ff0ff30), -2);
+	if(failure && (!stop || failure > stop))
+		stop = failure - 2;
+	if(!stop || stop < patch + 8) {
+		printf("%s: Unable to bound ticket-check path!\n", __FUNCTION__);
+		return 0;
+	}
+
+	printf("%s: Patching ticket check at %p through %p...\n", __FUNCTION__,
+	       GET_IBOOT_FILE_OFFSET(iboot_in, patch), GET_IBOOT_FILE_OFFSET(iboot_in, stop));
+	*(uint32_t*)patch = bswap32(0x4ff00000); /* mov.w r0, #0 */
+	patch += 4;
+	*(uint32_t*)patch = bswap32(0x4ff00001); /* mov.w r1, #0 */
+	patch += 4;
+	while(patch < stop + 2) {
+		patch[0] = 0x00;
+		patch[1] = 0xBF; /* nop */
+		patch += 2;
+	}
+	if(*(uint32_t*)patch == bswap32(0x4ff0ff30))
+		*(uint32_t*)patch = bswap32(0x4ff00000);
 
 	printf("%s: Leaving...\n", __FUNCTION__);
 	return 1;

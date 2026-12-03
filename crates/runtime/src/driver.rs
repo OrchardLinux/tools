@@ -119,6 +119,8 @@ pub trait Observer: Send + 'static {
     fn stepped(&mut self, _flow: &Flow) {}
     /// The flow after every event.
     fn changed(&mut self, flow: &Flow);
+    /// A terminal install failure for which this front end only watches for iOS.
+    fn await_ios<'a>(&self, _state: &'a orchard_flow::State) -> Option<&'a orchard_flow::Device> { None }
     /// Each effect, before it is carried out.
     fn effect(&mut self, _effect: &Effect) {}
     /// Each USB event, before the flow sees it.
@@ -299,6 +301,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::InstallHelper(_)
                     | Effect::InstallHelperAgain(_)
                     | Effect::RemoveHelper(_)
+                    | Effect::EnterKdfu { .. }
             );
             if acts_on_device && !self.live {
                 self.observer.problem(&format!("not live: skipped {effect:?} (run with --live to act on the device)"));
@@ -369,6 +372,33 @@ impl<O: Observer> Driver<O> {
                 // goes on when the device gets there another way (a restart
                 // into recovery mode by hand), and the helper app says so.
                 Effect::EnterRecovery(id) => enter_recovery(self.udids.get(&id).cloned(), self.events.clone()),
+                // kDFU from the device's own iOS: kloader over SSH, on a
+                // thread of its own; the flow waits for kDFU on USB.
+                Effect::EnterKdfu { ref id, ref password } => {
+                    let (udid, board) = (self.udids.get(id).cloned(), next.state.device().map(|d| d.board.clone()));
+                    let (executor, events, password) = (self.executor.clone(), self.events.clone(), password.clone());
+                    std::thread::spawn(move || {
+                        let (Some(udid), Some(board)) = (udid, board) else {
+                            let _ = events.send(Event::KdfuFailed("the device is not known to usbmuxd".into()));
+                            return;
+                        };
+                        let lines = std::sync::Mutex::new(Vec::new());
+                        let say = |step: &str| {
+                            eprintln!("{} kdfu: {step}", crate::install::stamp());
+                            let mut lines = lines.lock().expect("lines lock");
+                            lines.push(step.to_owned());
+                            let _ = events.send(Event::StartLog(lines.clone()));
+                        };
+                        let outcome = crate::kloader::enter(&executor, &udid, &board, password, &say);
+                        eprintln!("{} kdfu: {outcome:?}", crate::install::stamp());
+                        let _ = events.send(match outcome {
+                            crate::kloader::Outcome::Launched => Event::KdfuLaunched,
+                            crate::kloader::Outcome::NeedsPassword => Event::KdfuNeedsPassword,
+                            crate::kloader::Outcome::Refused(why) => Event::KdfuRefused(why),
+                            crate::kloader::Outcome::Failed(why) => Event::KdfuFailed(why),
+                        });
+                    });
+                }
                 Effect::RemoveHelper(_) => {
                     let slot = self.checkra1n.clone();
                     std::thread::spawn(move || {
@@ -458,6 +488,9 @@ impl<O: Observer> Driver<O> {
                 _ => {}
             }
         }
+        if self.observer.await_ios(&next.state).is_some() {
+            let _ = self.jobs.send(Job::Close);
+        }
         self.observer.changed(&next);
         next
     }
@@ -502,6 +535,7 @@ impl<O: Observer> Driver<O> {
         // The devices this run holds, so that no other work touches them.
         let mut held = crate::held::Held::default();
         loop {
+            let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
             if kind != waiting.0 {
                 waiting = (kind, Instant::now(), false);
@@ -530,9 +564,12 @@ impl<O: Observer> Driver<O> {
                                 }
                             }
                         }
+                        // A fixed port is known before lockdown supplies an ECID.
+                        // Other ports are still listed for tools that require exclusive USB access.
+                        let requested_port = |d: &orchard_usb::Device| self.only.as_ref().is_none_or(|only| only.at_requested_port(d));
                         // A device plugged in running iPadOS: ask it who it is,
                         // one question at a time, at most every 5 s.
-                        for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal) {
+                        for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)) {
                             let due = |u: &str| lockdown_next.get(u).is_none_or(|t| Instant::now() >= *t);
                             if let Some(udid) = usb.identity.udid.clone().filter(|u| !watcher.knows(u) && due(u) && !asking.contains(u)) {
                                 lockdown_next.insert(udid.clone(), Instant::now() + Duration::from_secs(5));
@@ -544,9 +581,18 @@ impl<O: Observer> Driver<O> {
                                 });
                             }
                         }
+                        // The CLI is ending this install. Leave the receiver alone: reopening it
+                        // cancels its reboot. Use the same USB and lockdown answers as Connect.
+                        if let Some(device) = &await_ios {
+                            if installing::back_in_ios(&watcher, &devices, &device.id) {
+                                self.feed(flow, Event::Attached { device: device.clone(), mode: UsbMode::Normal });
+                                return;
+                            }
+                            continue;
+                        }
                         // A device unplugged starts again when it comes back.
                         let plugged: std::collections::BTreeSet<String> =
-                            devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal).filter_map(|d| d.identity.udid.clone()).collect();
+                            devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)).filter_map(|d| d.identity.udid.clone()).collect();
                         plugged_since.retain(|u, _| plugged.contains(u));
                         failed.retain(|u| plugged.contains(u));
                         for udid in &plugged {
@@ -583,7 +629,20 @@ impl<O: Observer> Driver<O> {
                                 && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
                                 && watcher.ecid(d).is_none()
                         };
-                        let mut unnamed: Vec<_> = unnamed.into_iter().filter(|d| orchard_usb::apple_device(d) && !asked(d)).collect();
+                        // With the device named (--ecid, --location) the flow never
+                        // waits for other devices to go: it knows which one is its own,
+                        // and everything of ours is addressed to it (its ECID, its port).
+                        // What can't be addressed is guarded where it runs, not here:
+                        // palera1n and checkra1n take the first device they find, so
+                        // their starts check for a device they could take right before
+                        // and while they run (chain::alone, access_checkra1n::start_ios).
+                        // Refusing the whole flow instead stopped runs that were safe:
+                        // a second phone in iOS held up a launch by the ibss route.
+                        let target_named = self.only.is_some();
+                        let mut unnamed: Vec<_> = unnamed
+                            .into_iter()
+                            .filter(|d| orchard_usb::apple_device(d) && !asked(d))
+                            .collect();
                         // One piece of work on a device at a time: a device in
                         // DFU mode is taken before the flow hears of it, and one
                         // that other work holds is left to it.
@@ -627,16 +686,25 @@ impl<O: Observer> Driver<O> {
                             }
                         }
                         // Other Apple devices besides the one being worked on:
-                        // neither app goes on until they're gone.
+                        // neither app goes on until they're gone. An explicit
+                        // --ecid/--location isolates this run, so once that
+                        // device is known, unrelated connected devices do not
+                        // stop it.
                         {
                             let target = flow.state.device().map(|d| d.id.clone());
-                            let mut others = if target.is_none() && !unnamed.is_empty() {
+                            let mut others = if self.only.is_some() && target.is_some() {
+                                Vec::new()
+                            } else if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.
                                 listed_devices(&catalog, &watcher, &unnamed, None)
-                            } else if watcher.others(&devices, target.as_ref()).is_empty() {
-                                Vec::new()
                             } else {
-                                listed_devices(&catalog, &watcher, &devices, flow.state.device())
+                                // The ones in the way, and the target with them:
+                                // not the devices the rule leaves alone.
+                                let mut shown = if target_named { Vec::new() } else { watcher.others(&devices, target.as_ref()) };
+                                if !shown.is_empty() {
+                                    shown.extend(devices.iter().filter(|d| target.as_ref().is_some_and(|t| watcher.is_target(d, t))).cloned());
+                                }
+                                listed_devices(&catalog, &watcher, &shown, flow.state.device())
                             };
                             // A device other work holds says so in place of its mode.
                             for (device, holder) in &in_use {
@@ -702,12 +770,15 @@ impl<O: Observer> Driver<O> {
                     }
                     Err(e) => {
                         self.observer.problem(&format!("usb: {e}"));
-                        flow = self.feed(flow, Event::UsbAccessDenied);
+                        if await_ios.is_none() {
+                            flow = self.feed(flow, Event::UsbAccessDenied);
+                        }
                     }
                 }
             }
             // User input and work results, as they come; USB every half second.
             match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(_) if await_ios.is_some() => {}
                 Ok(event) => flow = self.feed(flow, event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -726,7 +797,7 @@ fn listed_devices(
     target: Option<&orchard_flow::Device>,
 ) -> Vec<orchard_flow::Other> {
     // Whether a listed device is the one being installed on (orchard_usb::others).
-    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.others(std::slice::from_ref(d), Some(&t.id)).is_empty());
+    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.is_target(d, &t.id));
     devices
         .iter()
         .filter(|d| orchard_usb::apple_device(d))

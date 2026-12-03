@@ -169,6 +169,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   system was built on, so they match the kernel and boot files it installs.
   A release that doesn't name one, and the launcher, use orchard's newest
   release as before; `--data` and `ORCHARD_DATA` still come first.
+- A board that enters kDFU from its own jailbroken iOS (the iPhone 5)
+  is taken there by the installer and the launcher: kloader over SSH,
+  then the ibss route, asking for iOS's root password where no key
+  signs in. Orchard carries the kloader executable; the user only needs a
+  supported jailbreak with OpenSSH (`--ios-key`, `--ios-password-file`,
+  `--no-kloader`; `--kloader` overrides the embedded build).
 
 ## [0.3.12] - 2026-12-01
 

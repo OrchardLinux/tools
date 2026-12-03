@@ -51,6 +51,8 @@ pub struct Release {
     /// release for the 32-bit boards names each board's Cascadia loader.
     pub pongo: Option<Receipt>,
     pub m1n1: Option<Receipt>,
+    /// A 32-bit board's m1n1 Mach-O, by board.
+    pub m1n1_armv7: std::collections::BTreeMap<String, Receipt>,
     /// A board's Cascadia loader, by board.
     pub cascadia: std::collections::BTreeMap<String, Receipt>,
     pub install_tools: Receipt,
@@ -66,6 +68,11 @@ impl Release {
     /// The platform that covers a board.
     pub fn platform_for(&self, board: &str) -> Option<&Platform> {
         self.platforms.iter().find(|p| p.boards.iter().any(|b| b == board))
+    }
+
+    /// The board-specific 32-bit m1n1 this release was built with.
+    pub fn m1n1_armv7_for(&self, board: &str) -> Option<&Receipt> {
+        self.m1n1_armv7.get(board)
     }
 
     /// Takes `platform` as it is given in place of the release's own of
@@ -220,6 +227,17 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
         root_map: receipt(table(root, "map")?)?,
         pongo: doc.get("pongo").and_then(toml::Value::as_table).map(receipt).transpose()?,
         m1n1: doc.get("m1n1").and_then(toml::Value::as_table).map(receipt).transpose()?,
+        m1n1_armv7: doc
+            .get("m1n1_armv7")
+            .and_then(toml::Value::as_table)
+            .map(|boards| {
+                boards
+                    .iter()
+                    .filter_map(|(board, row)| row.as_table().map(|row| receipt(row).map(|r| (board.clone(), r))))
+                    .collect::<Result<_>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
         cascadia: doc
             .get("cascadia")
             .and_then(toml::Value::as_table)
@@ -284,6 +302,10 @@ mod tests {
         assert!(parse_release(&ready.replace("/run/omarchy-session", "/etc"), "https://x/").is_err());
         assert_eq!(rel.platform_for("j71b").unwrap().layer.url, "https://example/platform-apple-16k.tar.gz");
         assert!(rel.platform_for("j71").is_none());
+        let arm = release().replace("[install_tools]", &format!("[m1n1_armv7.n42]\n{}[install_tools]", r("m1n1-armv7-n42.macho")));
+        let arm = parse_release(&arm, "https://x/").unwrap();
+        assert_eq!(arm.m1n1_armv7_for("n42").map(|r| r.url.as_str()), Some("https://example/m1n1-armv7-n42.macho"));
+        assert!(arm.m1n1_armv7_for("p105").is_none());
     }
 
     fn local(name: &str, boards: &[&str]) -> Platform {

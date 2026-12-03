@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
+current-version: 275
+exports:
+  - targets:         [ armv7-ios ]
+    symbols:         [ _IOPMFindPowerManagement, _IOPMSchedulePowerEvent, _IOPMSleepSystem ]
+...

@@ -27,6 +27,7 @@ fn a10() -> Routes {
             Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] },
         ],
         boot: vec![Start::Palera1n, Start::Checkra1n, Start::Ibss],
+        kdfu: false,
     }
 }
 
@@ -44,6 +45,7 @@ fn xr() -> Device {
         routes: Routes {
             access: vec![Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }],
             boot: vec![Start::Ibss],
+            kdfu: false,
         },
     }
 }
@@ -287,6 +289,7 @@ fn mini3() -> Device {
         routes: Routes {
             access: vec![Access { helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] }],
             boot: vec![Start::Checkra1n, Start::Ibss],
+            kdfu: false,
         },
         ..ipad6()
     }
@@ -1484,6 +1487,32 @@ fn another_device_holds_the_start_until_it_is_gone() {
 }
 
 #[test]
+fn an_addressed_ibss_start_does_not_wait_for_other_devices() {
+    let phone = n42();
+    for (app, expected) in [
+        (App::Installer, "install"),
+        (App::Launcher, "entries"),
+    ] {
+        let mut flow = Flow::new();
+        flow.options.start = Some(Start::Ibss);
+        flow.state = State::DfuAgain {
+            device: phone.clone(),
+            why: Again::Install,
+            seen: None,
+            recovery: None,
+            again: false,
+        };
+        let (flow, _) = step(app, flow, Event::Others(vec![iphone(), iphone()]));
+        let (_, effects) = step(app, flow, seen(phone.clone(), UsbMode::PwnedDfu));
+        let started = effects.iter().any(|effect| match (expected, effect) {
+            ("install", Effect::BootInstallEnv(id)) | ("entries", Effect::ListEntries(id)) => id == &phone.id,
+            _ => false,
+        });
+        assert!(started, "{app:?}: {effects:?}");
+    }
+}
+
+#[test]
 fn a_held_start_is_dropped_when_the_flow_moves_on() {
     let app = App::Installer;
     let mut flow = Flow::new();
@@ -1812,4 +1841,141 @@ fn stopping_in_dfu_starts_nothing_there() {
     // Without it the launcher goes on to start what's installed.
     let (flow, _) = steps(App::Launcher, vec![dfu(ipad6()), Event::Continue]);
     assert!(matches!(flow.state, State::Launching { .. }), "{:?}", flow.state);
+}
+
+// ---- kDFU from the device's own iOS (kloader) ----
+
+/// An iPhone 5: A6, jailbroken iOS 8.4.1, kDFU entered from its own iOS;
+/// only the iBSS route starts it and no helper works on it.
+fn n42() -> Device {
+    Device {
+        id: DeviceId("0x1b2c3d4e5f".into()),
+        board: "n42".into(),
+        name: "iPhone 5 (Global)".into(),
+        model: Model::IphoneHome,
+        sequence: Sequence::HomePower,
+        support: Support::Supported,
+        os: OsVersion::Exact(Version(8, 4, 1)),
+        routes: Routes { access: vec![], boot: vec![Start::Ibss], kdfu: true },
+    }
+}
+
+fn at_ios() -> Ctx {
+    Ctx { at: Some(UsbMode::Normal), ..Ctx::default() }
+}
+
+fn entering(device: Device) -> State {
+    State::EnteringKdfu { device, why: Again::Install, left: false, problem: None }
+}
+
+#[test]
+fn a_kdfu_board_in_ios_is_installed_through_kdfu_without_a_board() {
+    let phone = n42();
+    let options = Options::default();
+    assert!(rules::kdfu_from_ios(&options, &phone, UsbMode::Normal));
+    assert!(!rules::kdfu_from_ios(&options, &phone, UsbMode::Recovery));
+    assert!(!rules::kdfu_from_ios(&Options { kloader: false, ..Options::default() }, &phone, UsbMode::Normal));
+    assert!(!rules::kdfu_from_ios(&options, &xr(), UsbMode::Normal), "a board without kdfu");
+    let view = rules::found(App::Installer, &options, &phone, UsbMode::Normal, false);
+    assert_eq!(view.next, rules::Next::Install);
+    assert!(view.can_continue && !view.board_notice && !view.can_skip);
+    // Found, Continue: into kDFU from iOS, with a key of ours or the given password.
+    for app in [App::Installer, App::Launcher] {
+        let (s, e) = run(app, State::start(), vec![seen(phone.clone(), UsbMode::Normal), Event::Continue]);
+        assert_eq!(e, vec![Effect::EnterKdfu { id: phone.id.clone(), password: None }], "{app:?}");
+        assert_eq!(s, entering(phone.clone()));
+        assert_eq!(kind(app, &s), ScreenKind::EnteringKdfu);
+        assert_eq!(crate::timer(&s), Some(("kdfu", KDFU_WAIT)));
+    }
+}
+
+#[test]
+fn kdfu_off_in_the_options_leaves_the_board_to_the_user() {
+    let ctx = Ctx { options: Options { kloader: false, ..Options::default() }, at: Some(UsbMode::Normal) };
+    let (s, e) = update_with(App::Launcher, &ctx, State::Found { device: n42(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, Event::Continue);
+    assert!(e.is_empty() && matches!(s, State::WaitPwned { .. }), "{s:?}");
+}
+
+#[test]
+fn kdfu_reached_goes_on_as_from_pwned_dfu() {
+    let phone = n42();
+    // kloader drops the phone off USB; DFU without a mark is kDFU (PwnedDfu).
+    let s = run(App::Installer, entering(phone.clone()), vec![Event::KdfuLaunched, Event::Detached { id: phone.id.clone() }]).0;
+    assert!(matches!(s, State::EnteringKdfu { left: true, problem: None, .. }));
+    assert_eq!(view(App::Installer, &s).0.rings, true);
+    let (s, e) = update(App::Installer, s, seen(phone.clone(), UsbMode::PwnedDfu));
+    assert_eq!(e, vec![Effect::BootInstallEnv(phone.id.clone())]);
+    assert_eq!(kind(App::Installer, &s), ScreenKind::CreateAccount);
+    let (s, e) = update(App::Launcher, entering(phone.clone()), seen(phone.clone(), UsbMode::PwnedDfu));
+    assert_eq!(e, vec![Effect::ListEntries(phone.id)]);
+    assert_eq!(kind(App::Launcher, &s), ScreenKind::Launching);
+}
+
+#[test]
+fn kdfu_asks_for_the_root_password_when_no_key_signs_in() {
+    let phone = n42();
+    let (s, e) = update(App::Installer, entering(phone.clone()), Event::KdfuNeedsPassword);
+    assert!(e.is_empty());
+    assert_eq!(s, State::KdfuPassword { device: phone.clone(), why: Again::Install, password: String::new(), problem: None });
+    assert_eq!(kind(App::Installer, &s), ScreenKind::KdfuPassword);
+    // Empty: nothing to send.
+    let (s, e) = update_with(App::Installer, &at_ios(), s, Event::Continue);
+    assert!(e.is_empty() && matches!(s, State::KdfuPassword { .. }));
+    let (s, _) = update(App::Installer, s, Event::EditIosPassword("alpine".into()));
+    let (s, e) = update_with(App::Installer, &at_ios(), s, Event::Continue);
+    assert_eq!(e, vec![Effect::EnterKdfu { id: phone.id.clone(), password: Some("alpine".into()) }]);
+    assert_eq!(s, entering(phone.clone()));
+    // Refused: asked again, with why.
+    let (s, _) = update(App::Installer, s, Event::KdfuRefused("iOS didn't take the password".into()));
+    assert!(matches!(&s, State::KdfuPassword { password, problem: Some(p), .. } if password.is_empty() && p.contains("password")));
+    // Off USB meanwhile: nothing is sent until it runs iOS again.
+    let (s, e) = update_with(App::Installer, &Ctx::default(), State::KdfuPassword { device: phone.clone(), why: Again::Install, password: "x".into(), problem: None }, Event::Continue);
+    assert!(e.is_empty() && matches!(s, State::KdfuPassword { .. }));
+    let (s, _) = update_with(App::Installer, &at_ios(), s, Event::Cancel);
+    assert!(matches!(s, State::Found { mode: UsbMode::Normal, .. }));
+}
+
+#[test]
+fn kdfu_that_didnt_work_says_why_and_tries_again_from_ios() {
+    let phone = n42();
+    let (s, _) = update(App::Installer, entering(phone.clone()), Event::KdfuFailed("kloader exited: Killed: 9".into()));
+    assert!(matches!(&s, State::EnteringKdfu { problem: Some(p), .. } if p.contains("Killed")));
+    assert_eq!(kind(App::Installer, &s), ScreenKind::KdfuFailed);
+    assert_eq!(crate::timer(&s), None, "no timeout over a shown problem");
+    // Retry only with the phone in iOS.
+    let (same, e) = update_with(App::Installer, &Ctx::default(), s.clone(), Event::Retry);
+    assert!(e.is_empty() && same == s);
+    let (s, e) = update_with(App::Installer, &at_ios(), s, Event::Retry);
+    assert_eq!(e, vec![Effect::EnterKdfu { id: phone.id.clone(), password: None }]);
+    assert_eq!(s, entering(phone.clone()));
+    // Left iOS, then iOS again: kloader didn't get there.
+    let s = run(App::Installer, s, vec![Event::Detached { id: phone.id.clone() }, seen(phone.clone(), UsbMode::Normal)]).0;
+    assert!(matches!(&s, State::EnteringKdfu { left: false, problem: Some(p), .. } if p.contains("iOS again")), "{s:?}");
+    // iOS seen before it ever left (the SSH session runs): no problem.
+    let (s, _) = update(App::Installer, entering(phone.clone()), seen(phone.clone(), UsbMode::Normal));
+    assert_eq!(s, entering(phone.clone()));
+    // Ten minutes without kDFU.
+    let (s, _) = update(App::Installer, entering(phone.clone()), Event::Timeout);
+    assert!(matches!(&s, State::EnteringKdfu { problem: Some(p), .. } if p.contains("in time")));
+}
+
+#[test]
+fn a_failed_install_from_ios_on_a_kdfu_board_goes_back_through_kdfu() {
+    let phone = n42();
+    let (s, e) = update_with(App::Installer, &at_ios(), State::InstallFailed { device: phone.clone() }, Event::Retry);
+    assert_eq!(e, vec![Effect::EnterKdfu { id: phone.id.clone(), password: None }]);
+    assert!(matches!(s, State::EnteringKdfu { why: Again::Retry, .. }));
+}
+
+#[test]
+fn a_phone_known_only_by_its_udid_is_found_again_in_kdfu_by_its_board() {
+    let by_udid = Device { id: DeviceId("udid-0123456789abcdef0123456789abcdef01234567".into()), ..n42() };
+    let s = run(App::Installer, entering(by_udid.clone()), vec![Event::Detached { id: by_udid.id.clone() }]).0;
+    let (s, e) = update(App::Installer, s, seen(n42(), UsbMode::PwnedDfu));
+    assert_eq!(e, vec![Effect::BootInstallEnv(n42().id)], "DFU mode's ECID names it from now on");
+    assert_eq!(s.device().map(|d| d.id.clone()), Some(n42().id));
+    // Another board in kDFU is not it.
+    let other = Device { id: DeviceId("0x99".into()), board: "p105".into(), ..n42() };
+    let (s, e) = update(App::Installer, entering(by_udid), seen(other, UsbMode::PwnedDfu));
+    assert!(e.is_empty() && matches!(s, State::EnteringKdfu { .. }));
 }

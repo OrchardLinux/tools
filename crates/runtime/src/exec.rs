@@ -218,6 +218,11 @@ impl Executor {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
+                if let Some(board) = board {
+                    if let Some(loader) = rel.m1n1_armv7_for(board) {
+                        self.download(loader)?;
+                    }
+                }
                 self.download(&rel.install_tools).map(drop)
             }
             Asset::Firmware => {
@@ -585,6 +590,11 @@ impl Executor {
         Ok(self)
     }
 
+    /// Whether this run reads a release (a stamp, --index or a local build).
+    pub fn has_index(&self) -> bool {
+        !self.index.is_empty()
+    }
+
     /// The current release, read once from the index.
     pub fn release(&self) -> Result<Release> {
         self.load_release(false)
@@ -742,10 +752,10 @@ pub fn root_image_percent() -> Option<u8> {
 }
 
 /// The parts of a board data archive that are board data.
-const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml", "routes.toml"];
+const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml", "routes.toml", "methods.toml"];
 /// Marks an unpacked copy as whole. Its name changes with what is kept, so
-/// a copy from before `routes.toml` was kept is unpacked again.
-pub const BOARD_DATA_COMPLETE: &str = ".complete-2";
+/// an older archive extraction is refreshed when more catalog files are supported.
+pub const BOARD_DATA_COMPLETE: &str = ".complete-3";
 
 /// Unpacks a board data archive (tar.gz) into `dir`: only board data, only
 /// plain relative paths.

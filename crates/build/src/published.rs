@@ -77,6 +77,9 @@ pub fn shared_keys(build: &Build) -> Result<(String, String)> {
 /// `component-keys.json` for `platforms`, as CI publishes it.
 pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
     let (m1n1, tools) = shared_keys(build)?;
+    let mut m1n1_files = ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]
+        .map(str::to_owned).to_vec();
+    m1n1_files.extend(build.contract.m1n1_boards.iter().map(|b| format!("m1n1-armv7-{b}.macho")));
     let mut rows = serde_json::Map::new();
     for platform in platforms {
         rows.insert(
@@ -88,7 +91,7 @@ pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
         "schema": 1,
         "platforms": rows,
         "shared": {
-            "m1n1": {"key": m1n1, "asset": "m1n1.bin", "files": ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]},
+            "m1n1": {"key": m1n1, "asset": "m1n1.bin", "files": m1n1_files},
             "tools": {"key": tools, "asset": "tool-components.tar.gz"},
         },
     }))

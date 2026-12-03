@@ -35,6 +35,18 @@ pub fn others<'a>(listing: &'a [Device], target: Option<Target>) -> Vec<&'a Devi
     let Some(target) = target else {
         return if devices.len() > 1 { devices } else { Vec::new() };
     };
+    // With the target named (--ecid, --location), a device elsewhere that
+    // runs m1n1 or an Orchard system is no danger and doesn't count:
+    // palera1n and checkra1n only take devices in DFU, recovery, Pongo or
+    // iOS, and everything of ours follows the target by its port. People
+    // who work on several devices keep them plugged in.
+    let named = target.ecid.is_some() || target.location.is_some();
+    let known_target = |d: &Device| match (d.identity.ecid.as_deref(), target.ecid) {
+        (Some(a), Some(b)) => ecid_key(a) == ecid_key(b),
+        _ => target.location.is_some_and(|at| d.location == at),
+    };
+    let devices: Vec<&Device> =
+        devices.into_iter().filter(|d| known_target(d) || !(named && matches!(d.mode, Mode::Linux | Mode::M1n1))).collect();
     let lone = devices.len() == 1;
     let is_target = |d: &Device| match (d.identity.ecid.as_deref(), target.ecid) {
         (Some(a), Some(b)) => ecid_key(a) == ecid_key(b),
@@ -61,6 +73,7 @@ mod tests {
 
     fn device(mode: Mode, location: &str, ecid: Option<&str>) -> Device {
         Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),
@@ -125,7 +138,20 @@ mod tests {
     fn without_a_known_port_a_lone_device_is_the_target() {
         let t = Some(Target { ecid: Some("11223344556677"), location: None });
         assert!(others(&[device(Mode::Normal, "x", None)], t).is_empty());
-        let two = [device(Mode::Normal, "x", None), device(Mode::M1n1, "y", None)];
+        let two = [device(Mode::Normal, "x", None), device(Mode::Recovery, "y", None)];
         assert_eq!(others(&two, t).len(), 2);
+    }
+
+    #[test]
+    fn with_the_target_named_devices_in_m1n1_or_linux_elsewhere_dont_count() {
+        let mut system = device(Mode::Linux, "0x100000", None);
+        system.system = Some(crate::System::Installed);
+        let listing = [device(Mode::Normal, "x", None), device(Mode::M1n1, "y", None), system];
+        let t = Some(Target { ecid: Some("11223344556677"), location: None });
+        assert!(others(&listing, t).is_empty());
+        // Unnamed, they still count; and one in DFU mode always does.
+        assert_eq!(others(&listing, None).len(), 3);
+        let dfu = [device(Mode::Normal, "x", None), device(Mode::Dfu, "y", Some("99"))];
+        assert_eq!(others(&dfu, t).len(), 2);
     }
 }

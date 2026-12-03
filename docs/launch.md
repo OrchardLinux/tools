@@ -14,8 +14,9 @@ the device's own boot partition and starts one.
   row; Esc or q leaves without starting. Without a terminal the default
   starts.
 - `--list` prints the systems (id, title, kernel, which is the default) and
-  starts nothing. The device stays in m1n1; to start a system, put it in DFU
-  mode again.
+  starts nothing. The device stays in m1n1.
+- `--from-proxy` uses an already connected m1n1. Run `orchard launch --from-proxy --list`, then
+  `orchard launch --from-proxy --entry ID` to start the chosen entry in the same session.
 - `--entry ID` starts exactly that entry. An unknown id ends the run with
   exit status 2.
 - **Nothing installed**: exit status 6.
@@ -28,7 +29,14 @@ how the device is entered are the same as for
 [install](install.md#finding-the-device), with `--palera1n-version` and
 `--port-reset`:
 `--boot ROUTE`, with `--ibss`, `--palera1n` and `--checkra1n` as its short
-forms here, where a route can only mean the boot route.
+forms here, where a route can only mean the boot route. A board entered by
+kDFU is taken there from its own iOS
+([install](install.md#kdfu-from-the-devices-own-ios)), with `--no-kloader`,
+`--kloader`, `--ios-key`, `--ios-password-file` and `--ios-password`
+(`--ios-resize` only matters to install).
+A 32-bit board starts the m1n1 of the release its system came from: the
+installer's own, or `--index SOURCE` (as install's SOURCE). Without one,
+Orchard's published build for the board is taken.
 That includes the guided run from recovery mode in a terminal, and the
 usual DFU steps without one.
 `--wait SECONDS` and `--log FILE` too.

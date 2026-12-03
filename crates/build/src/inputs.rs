@@ -44,12 +44,23 @@ impl Request {
 }
 
 /// m1n1's 32-bit build, which the m1n1 producer writes beside `m1n1.bin`.
-fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
+pub(crate) fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
     let path = m1n1.with_file_name("m1n1-armv7.macho");
     if !path.is_file() {
         return Err(Error::new(Code::NotFound, format!("missing component {}", path.display())));
     }
     Ok(path)
+}
+
+/// A board-specific ARMv7 loader where the producer publishes one. Keep the
+/// generic build for every other board: early watchdog and breadcrumb MMIO
+/// addresses are not portable between the A5-A6X chips.
+pub(crate) fn m1n1_armv7_for(m1n1: &Path, board: &str) -> Result<PathBuf> {
+    let specific = m1n1.with_file_name(format!("m1n1-armv7-{board}.macho"));
+    if specific.is_file() {
+        return Ok(specific);
+    }
+    m1n1_armv7(m1n1)
 }
 
 /// The commit orchard's data is at, and whether it differs from it.
@@ -249,6 +260,9 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
     if request.wants("m1n1") || request.wants("m1n1-armv7") {
         let m1n1 = match &request.m1n1 {
             Some(given) => given.clone(),
+            // The published plain binary is cached alone. ARMv7 releases need
+            // the companion Mach-O files from the same component recipe.
+            None if request.wants("m1n1-armv7") => components::build_m1n1(build)?,
             None => match published::m1n1(build)? {
                 Some(found) => found,
                 None => components::build_m1n1(build)?,
@@ -262,6 +276,18 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
         }
         if request.wants("m1n1-armv7") {
             shared.insert("m1n1_armv7".to_owned(), json!(absolute(&m1n1_armv7(&m1n1)?)?));
+            let mut board_loaders = Map::new();
+            for name in selected {
+                let platform = platform::descriptor(root, name)?;
+                for board in boards[name].keys() {
+                    if components::payload_loader(root, board, &platform)? == components::PayloadLoader::M1n1Armv7 {
+                        board_loaders.insert(board.clone(), json!(absolute(&m1n1_armv7_for(&m1n1, board)?)?));
+                    }
+                }
+            }
+            if !board_loaders.is_empty() {
+                shared.insert("m1n1_armv7_boards".to_owned(), Value::Object(board_loaders));
+            }
         }
     }
     if request.wants("pongo") {
@@ -310,6 +336,19 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_armv7_board_gets_its_specific_loader_without_changing_the_generic_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let m1n1 = dir.path().join("m1n1.bin");
+        let generic = dir.path().join("m1n1-armv7.macho");
+        let n42 = dir.path().join("m1n1-armv7-n42.macho");
+        for path in [&m1n1, &generic, &n42] {
+            std::fs::write(path, path.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        assert_eq!(m1n1_armv7_for(&m1n1, "n42").unwrap(), n42);
+        assert_eq!(m1n1_armv7_for(&m1n1, "p105").unwrap(), generic);
+    }
 
     #[test]
     fn only_the_parts_asked_for_are_got() {
