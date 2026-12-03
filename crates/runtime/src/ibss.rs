@@ -134,7 +134,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
                 // Where the chip loads only the iBSS, it goes again as the iBEC.
                 let ibec = match two_stage {
                     true => None,
-                    false => Some(orchard_formats::img4::wrap(b"ibec", &serial_console(pack::file(images, "ibss.raw")?), pack::file(images, "im4m.der")?).map_err(Error::from)?),
+                    false => Some(orchard_formats::img4::wrap(b"ibec", &ramdisk_boot_args(pack::file(images, "ibss.raw")?), pack::file(images, "im4m.der")?).map_err(Error::from)?),
                 };
                 Ok(Payload::AppleRamdisk(boot, loaded, ibec))
             }
@@ -227,12 +227,18 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
 /// iBoot builds the kernel's boot arguments for a ramdisk from fixed
 /// strings (`rd=md0`, ` -progress`, ` -restore`). For the experimental
 /// ramdisk boot ` -progress` becomes ` serial=3`, so that the kernel writes
-/// its log to the serial console (the usbliter8 board passes it through).
-fn serial_console(iboot: &[u8]) -> Vec<u8> {
+/// its log to the serial console (the usbliter8 board passes it through),
+/// and ` -restore` becomes ` wdt=-1`: with `-restore` the NVMe driver
+/// starts in its restore mode and publishes the storage with 0 bytes
+/// ("disk0: media is not formatted", J71b, 2026-12-03), and the watchdog
+/// stays off as in Legacy iOS Kit's ramdisk boot, which leaves out
+/// `-restore` from A9 on.
+fn ramdisk_boot_args(iboot: &[u8]) -> Vec<u8> {
     let mut out = iboot.to_vec();
-    let (from, to) = (b" -progress\0", b" serial=3\0\0");
-    if let Some(at) = out.windows(from.len()).position(|w| w == from) {
-        out[at..at + to.len()].copy_from_slice(to);
+    for (from, to) in [(&b" -progress\0"[..], &b" serial=3\0\0"[..]), (b" -restore\0", b" wdt=-1\0\0\0")] {
+        if let Some(at) = out.windows(from.len()).position(|w| w == from) {
+            out[at..at + to.len()].copy_from_slice(to);
+        }
     }
     out
 }
