@@ -62,6 +62,10 @@ pub struct Args {
     /// ramdisk-shell (repeat for several)
     #[arg(long, hide = true, requires = "ramdisk_program")]
     trust: Vec<PathBuf>,
+    /// Experimental, with --apple-ramdisk: sign the boot with this IM4M,
+    /// such as the device's own boot ticket from its Preboot volume
+    #[arg(long, hide = true, requires = "apple_ramdisk")]
+    im4m: Option<PathBuf>,
     /// A Linux device tree; repeat for a kernel of several boards (m1n1
     /// takes the board's)
     #[arg(long)]
@@ -515,7 +519,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         if ramdisk_program.is_some() {
             std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk_token)?;
         }
-        orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref(), program.as_ref())?;
+        orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref(), program.as_ref(), args.im4m.as_deref())?;
         drop(executor);
         drop(log);
         // Apple's restore mode shows up on USB as iOS does; which service

@@ -39,7 +39,7 @@ fn acknowledged(sent: Sent, command: &str) -> Result<()> {
 /// that it starts at once. What it started then shows up on USB. `keys` is
 /// a firmware key file to use instead of the cache and the device.
 pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, image: impl FnOnce(&[u8]) -> Result<Vec<u8>>) -> Result<()> {
-    start_with(executor, session, board, keys, Kernel::M1n1(Box::new(image)))
+    start_with(executor, session, board, keys, Kernel::M1n1(Box::new(image)), None)
 }
 
 /// Experimental, not offered to users: the same route, with Apple's update
@@ -47,8 +47,12 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
 /// (orchard_boards::ramdisk). What started shows up on USB as Apple's
 /// restore mode; the ramdisk's restore daemon then waits for a computer and
 /// changes nothing on its own.
-pub fn start_ramdisk(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, program: Option<&orchard_boards::ramdisk::Program>) -> Result<()> {
-    start_with(executor, session, board, keys, Kernel::AppleRamdisk(program))
+/// `im4m`: the manifest to sign with in place of the chip's pinned one,
+/// such as the device's own boot ticket from its Preboot volume
+/// (`…/System/Library/Caches/apticket.der`), so that the boot is measured as
+/// one of that device.
+pub fn start_ramdisk(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, program: Option<&orchard_boards::ramdisk::Program>, im4m: Option<&Path>) -> Result<()> {
+    start_with(executor, session, board, keys, Kernel::AppleRamdisk(program), im4m)
 }
 
 /// What a caller makes of the published m1n1 Mach-O.
@@ -73,7 +77,7 @@ enum Payload {
     AppleRamdisk(orchard_boards::ramdisk::RamdiskBoot, Vec<(String, Vec<u8>)>, Option<Vec<u8>>),
 }
 
-fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, kernel: Kernel<'_>) -> Result<()> {
+fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, kernel: Kernel<'_>, im4m: Option<&Path>) -> Result<()> {
     let mut lines: Vec<String> = Vec::new();
     let mut say = |message: &str| {
         eprintln!("{} ibss: {message}", crate::install::stamp());
@@ -110,7 +114,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
 
     say("Preparing the patched iBoot");
     let plan = boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?;
-    let mut firmware = plan.prepare(&board, &store, &Boot { chain: Some("iboot"), keys, im4m: None })?;
+    let mut firmware = plan.prepare(&board, &store, &Boot { chain: Some("iboot"), keys, im4m })?;
     if let Some(m1n1) = &m1n1 {
         firmware.check_restore(m1n1, two_stage.then_some(&stub[..]))?;
     }
