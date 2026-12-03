@@ -54,6 +54,22 @@ pub struct RamdiskBoot {
 /// The components as Apple ships them (IM4P), from the cache where they
 /// were fetched before, else from `ipsw` (only the members read).
 pub fn fetch(store: &Store, board: &Board, ipsw: &Ipsw) -> Result<Vec<Vec<u8>>> {
+    fetch_from(store, board, &ipsw.sha256, || Firmware::open_ipsw(ipsw))
+}
+
+/// The same from another firmware, by URL (such as an older iOS's restore
+/// ramdisk and kernel, while the patched iBoot stays the board's).
+pub fn fetch_url(store: &Store, board: &Board, url: &str) -> Result<Vec<Vec<u8>>> {
+    fetch_from(store, board, url, || Firmware::open(url))
+}
+
+fn fetch_from(
+    store: &Store,
+    board: &Board,
+    origin: &str,
+    open: impl FnOnce() -> Result<Firmware>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut open = Some(open);
     let mut firmware: Option<Firmware> = None;
     let mut paths = None;
     let mut out = Vec::new();
@@ -61,20 +77,20 @@ pub fn fetch(store: &Store, board: &Board, ipsw: &Ipsw) -> Result<Vec<Vec<u8>>> 
         // The manifest is read only when something is not cached yet; the
         // cache key names the component, whose path the manifest gives.
         let key = Key::Origin(format!(
-            "ipsw {}, update {name}, board {:x}:{:x}",
-            ipsw.sha256, board.chip, board.board
+            "ipsw {origin}, update {name}, board {:x}:{:x}",
+            board.chip, board.board
         ));
         if let Some(bytes) = store.get(&key)? {
             out.push(bytes);
             continue;
         }
         if firmware.is_none() {
-            let opened = Firmware::open_ipsw(ipsw)?;
+            let opened = (open.take().expect("opened once"))()?;
             let identity = opened
                 .manifest()
                 .update_identity_for(board.chip, board.board)
                 .map_err(Error::from)
-                .context(&ipsw.url)?;
+                .context(origin)?;
             paths = Some(identity.components.clone());
             firmware = Some(opened);
         }
@@ -245,6 +261,7 @@ mod tests {
         assert!(wrap(&fetched[..3], &im4m, None).is_err());
     }
 }
+
 
 
 

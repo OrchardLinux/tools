@@ -51,8 +51,10 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
 /// such as the device's own boot ticket from its Preboot volume
 /// (`…/System/Library/Caches/apticket.der`), so that the boot is measured as
 /// one of that device.
-pub fn start_ramdisk(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, program: Option<&orchard_boards::ramdisk::Program>, im4m: Option<&Path>) -> Result<()> {
-    start_with(executor, session, board, keys, Kernel::AppleRamdisk(program), im4m)
+/// `ipsw`: another firmware's URL for the ramdisk and kernel (the patched
+/// iBoot stays the board's).
+pub fn start_ramdisk(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, program: Option<&orchard_boards::ramdisk::Program>, im4m: Option<&Path>, ipsw: Option<&str>) -> Result<()> {
+    start_with(executor, session, board, keys, Kernel::AppleRamdisk(program, ipsw), im4m)
 }
 
 /// What a caller makes of the published m1n1 Mach-O.
@@ -64,7 +66,7 @@ enum Kernel<'a> {
     M1n1(Image<'a>),
     /// Apple's update ramdisk and restore kernel, with our program in it
     /// where one is given.
-    AppleRamdisk(Option<&'a orchard_boards::ramdisk::Program<'a>>),
+    AppleRamdisk(Option<&'a orchard_boards::ramdisk::Program<'a>>, Option<&'a str>),
 }
 
 /// What the patched iBoot is sent after it shows up in recovery mode.
@@ -89,9 +91,9 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     let board = catalog.board(board)?;
     let chip = catalog.chip(board.chip)?;
     let store = Store::open(Some(executor.cache()))?;
-    let (image, program) = match kernel {
-        Kernel::M1n1(image) => (Some(image), None),
-        Kernel::AppleRamdisk(program) => (None, program),
+    let (image, program, ramdisk_ipsw) = match kernel {
+        Kernel::M1n1(image) => (Some(image), None, None),
+        Kernel::AppleRamdisk(program, ipsw) => (None, program, ipsw),
     };
     if chip.image_format == "img3" {
         let Some(image) = image else {
@@ -125,7 +127,10 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         Some(_) => None,
         None => {
             say("Fetching Apple's update ramdisk and restore kernel");
-            Some(orchard_boards::ramdisk::fetch(&store, &board, plan.firmware())?)
+            Some(match ramdisk_ipsw {
+                Some(url) => orchard_boards::ramdisk::fetch_url(&store, &board, url)?,
+                None => orchard_boards::ramdisk::fetch(&store, &board, plan.firmware())?,
+            })
         }
     };
     let sent = |images: &boot_firmware::Images| -> Result<Payload> {
