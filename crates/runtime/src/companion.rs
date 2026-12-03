@@ -173,7 +173,13 @@ impl Client {
     /// Connects to the helper of the device with this UDID and proves the
     /// overlay's token.
     pub fn connect(socket: &Path, udid: &str, token: &str) -> Result<(Client, Hello)> {
-        let stream = usbmux::connect(socket, udid, PORT)?;
+        Client::connect_port(socket, udid, PORT, token)
+    }
+
+    /// The same protocol on another port: the program in Apple's restore
+    /// ramdisk (orchard_boards::ramdisk::PROBE_PORT).
+    pub fn connect_port(socket: &Path, udid: &str, port: u16, token: &str) -> Result<(Client, Hello)> {
+        let stream = usbmux::connect(socket, udid, port)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut client = Client { reader: BufReader::new(stream.try_clone()?), stream };
         let hello = client.request(json!({"hello": {"token": token, "protocol": PROTOCOL}}))?;
@@ -183,6 +189,13 @@ impl Client {
         let ecid = hello["ecid"].as_str().map(crate::ecid_key);
         let machine = hello["machine"].as_str().unwrap_or_default().to_owned();
         Ok((client, Hello { ecid, machine }))
+    }
+
+    /// How long an answer may take: the ramdisk program's first snapshot
+    /// starts the Secure Enclave and mounts every volume.
+    pub fn answer_within(&mut self, most: Duration) -> Result<()> {
+        self.stream.set_read_timeout(Some(most))?;
+        Ok(())
     }
 
     fn request(&mut self, body: Value) -> Result<Value> {
@@ -508,6 +521,18 @@ fn open(socket: &Path, t: &Target) -> Result<Opened> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ramdisk_programs_snapshot_reads_as_the_helpers() {
+        // ramdisk/orchard-ramdisk's answer for a disk image (one APFS
+        // partition), with its own extra "ramdisk" field.
+        let raw: Value = serde_json::from_str(r#"{"layout":{"revision":"823934A6-8AA3-C823-2780-134346DE211C","diskID":"C51ED221-5A40-4721-BCD1-E5AA1D30265A","diskName":"disk0","deviceName":"arm64","sectorSize":512,"totalBlocks":131072,"firstUsableLBA":34,"lastUsableLBA":131038,"partitions":[{"id":"0267E554-9761-4483-AAFE-6FA14B074718","name":"disk image","bsdName":"disk0s1","kind":"apfs","firstLBA":40,"lastLBA":131031,"typeGUID":"7C3457EF-0000-11AA-AA11-00306543ECAC","contents":"APFS"}],"containerID":"C8AF96FB-B0C2-44F7-9B5F-39A50D01BC2D","backingPartitionID":"0267E554-9761-4483-AAFE-6FA14B074718","containerBytes":67067904,"allocatedBytes":823296,"minimumContainerBytes":null,"growthSupported":false,"issue":null},"operation":null,"ramdisk":{"sep":"not tried","volumes":"not tried"}}"#).unwrap();
+        let mut snapshot: Snapshot = serde_json::from_value(raw.clone()).unwrap();
+        snapshot.layout = snapshot.layout.resolve(&raw["layout"]).unwrap();
+        assert!(snapshot.operation.is_none());
+        assert_eq!(snapshot.layout.splittable_bytes(), (131038 - 40 + 1) * 512);
+        assert!(snapshot.layout.following().is_empty());
+    }
 
     fn snapshot() -> Value {
         // A 32 GB iPad: a small system partition, then APFS to the end.

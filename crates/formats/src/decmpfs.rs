@@ -95,11 +95,15 @@ pub fn resource(header: &Header, fork: &[u8]) -> Result<Vec<u8>> {
 /// classic one [`resource`] reads: the fork header, the data's length, the
 /// chunk table and the 64 KiB chunks, each zlib-compressed (or stored after
 /// 0xff where that is shorter), then `map`, the fork's resource map, which
-/// is taken over from the fork being replaced.
-pub fn zlib_fork(data: &[u8], map: &[u8]) -> Vec<u8> {
+/// is taken over from the fork being replaced. With `size`, the last chunk
+/// is padded after its zlib stream so the fork is exactly `size` bytes, as
+/// a fork written in place of another must be (the system's decompressor
+/// refuses one that ends before its attribute does); `None` where it does
+/// not fit or the last chunk is stored.
+pub fn zlib_fork(data: &[u8], map: &[u8], size: Option<usize>) -> Option<Vec<u8>> {
     use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
-    let chunks: Vec<Vec<u8>> = data
+    let mut chunks: Vec<Vec<u8>> = data
         .chunks(CHUNK)
         .map(|chunk| {
             let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
@@ -111,6 +115,14 @@ pub fn zlib_fork(data: &[u8], map: &[u8]) -> Vec<u8> {
             }
         })
         .collect();
+    if let Some(size) = size {
+        let natural = 0x100 + 4 + 4 + 8 * chunks.len() + chunks.iter().map(Vec::len).sum::<usize>() + map.len();
+        let last = chunks.last_mut()?;
+        if natural > size || last.first() == Some(&0xff) {
+            return None;
+        }
+        last.resize(last.len() + size - natural, 0);
+    }
     let mut table = (chunks.len() as u32).to_le_bytes().to_vec();
     let mut offset = 4 + 8 * chunks.len();
     for chunk in &chunks {
@@ -128,7 +140,7 @@ pub fn zlib_fork(data: &[u8], map: &[u8]) -> Vec<u8> {
     fork.extend((resource.len() as u32).to_be_bytes());
     fork.extend(resource);
     fork.extend(map);
-    fork
+    Some(fork)
 }
 
 /// The resource map of a classic resource fork, which its header places.
@@ -258,9 +270,14 @@ mod tests {
     fn a_written_zlib_fork_reads_back() {
         let mut data: Vec<u8> = (0..CHUNK as u32 + 5000).map(|i| (i % 251) as u8).collect();
         data.extend(vec![0; 70_000]);
-        let fork = zlib_fork(&data, b"map!");
+        let fork = zlib_fork(&data, b"map!", None).unwrap();
         assert_eq!(resource(&header(4, data.len() as u64), &fork).unwrap(), data);
         assert_eq!(fork_map(&fork).unwrap(), b"map!");
+        let padded = zlib_fork(&data, b"map!", Some(fork.len() + 100)).unwrap();
+        assert_eq!(padded.len(), fork.len() + 100);
+        assert_eq!(resource(&header(4, data.len() as u64), &padded).unwrap(), data);
+        assert_eq!(fork_map(&padded).unwrap(), b"map!");
+        assert!(zlib_fork(&data, b"map!", Some(fork.len() - 1)).is_none());
     }
 
     #[test]

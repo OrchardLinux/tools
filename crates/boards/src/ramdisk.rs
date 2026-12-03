@@ -106,7 +106,7 @@ pub fn fetch(store: &Store, board: &Board, ipsw: &Ipsw) -> Result<Vec<Vec<u8>>> 
 /// with that field, under the restore kernel's type. With a `probe` (a
 /// signed arm64 Mach-O), the ramdisk carries it in place of
 /// [`PROBE_IN_PLACE_OF`] and its trust cache lists it.
-pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&[u8]>) -> Result<RamdiskBoot> {
+pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result<RamdiskBoot> {
     let [devicetree, ramdisk, trustcache, kernelcache] = fetched else {
         return Err(Error::new(
             Code::InvalidInput,
@@ -118,9 +118,10 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&[u8]>) -> Result<Ra
     };
     let mut disk = plain(COMPONENTS[1].0, ramdisk)?;
     let mut trusted = plain(COMPONENTS[2].0, trustcache)?;
-    if let Some(probe) = probe {
-        disk = with_probe(&disk, probe)?;
-        trusted = trustcache::with(&trusted, &[cdhash(probe)?]).map_err(Error::from).context("RestoreTrustCache")?;
+    if let Some(program) = probe {
+        let file = [program.binary, b"ORCHARD-TOKEN=", program.token.as_bytes()].concat();
+        disk = with_probe(&disk, &file)?;
+        trusted = trustcache::with(&trusted, &[cdhash(program.binary)?]).map_err(Error::from).context("RestoreTrustCache")?;
     }
 
     let wrap = |(name, kind): (&str, &[u8; 4]), payload: &[u8]| -> Result<Vec<u8>> {
@@ -136,6 +137,15 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&[u8]>) -> Result<Ra
         // bootx on the J71b, 2026-12-03).
         kernelcache: img4::wrap_im4p(kernelcache, b"rkrn", im4m).map_err(Error::from).context("RestoreKernelCache")?,
     })
+}
+
+/// The program the ramdisk carries (ramdisk/orchard-ramdisk) and the token
+/// the installer proves to it, written after the program in the same file
+/// (outside its signature), where the program reads it.
+pub struct Program<'a> {
+    pub binary: &'a [u8],
+    /// 64 hex digits.
+    pub token: &'a str,
 }
 
 /// The SHA-256 CDHash of a signed Mach-O, as a trust cache lists it.
@@ -171,15 +181,12 @@ pub fn with_probe(raw: &[u8], probe: &[u8]) -> Result<Vec<u8>> {
     let old = read(&disk);
     let mut padded = probe.to_vec();
     padded.resize(fork.header.size as usize, 0);
-    let mut new = decmpfs::zlib_fork(&padded, decmpfs::fork_map(&old).map_err(Error::from)?);
-    if new.len() as u64 > fork.size {
-        return Err(Error::new(
-            Code::TooLarge,
-            format!("the compressed probe takes {} bytes; the fork it goes into has {}", new.len(), fork.size),
-        ));
-    }
-    // The rest of the fork is zeroed: nothing reads past the new map.
-    new.resize(fork.size as usize, 0);
+    let map = decmpfs::fork_map(&old).map_err(Error::from)?;
+    // Exactly the fork's size: the decompressor wants the map at its end.
+    let new = decmpfs::zlib_fork(&padded, map, Some(fork.size as usize)).ok_or_else(|| {
+        let takes = decmpfs::zlib_fork(&padded, map, None).map_or(0, |f| f.len());
+        Error::new(Code::TooLarge, format!("the compressed probe takes {takes} bytes; the fork it goes into has {}", fork.size))
+    })?;
     let mut written = 0;
     for &(at, len) in &fork.runs {
         disk[at as usize..(at + len) as usize].copy_from_slice(&new[written..written + len as usize]);
@@ -231,4 +238,5 @@ mod tests {
         assert!(wrap(&fetched[..3], &im4m, None).is_err());
     }
 }
+
 

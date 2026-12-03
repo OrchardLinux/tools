@@ -47,8 +47,8 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
 /// (orchard_boards::ramdisk). What started shows up on USB as Apple's
 /// restore mode; the ramdisk's restore daemon then waits for a computer and
 /// changes nothing on its own.
-pub fn start_ramdisk(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>) -> Result<()> {
-    start_with(executor, session, board, keys, Kernel::AppleRamdisk)
+pub fn start_ramdisk(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, program: Option<&orchard_boards::ramdisk::Program>) -> Result<()> {
+    start_with(executor, session, board, keys, Kernel::AppleRamdisk(program))
 }
 
 /// What a caller makes of the published m1n1 Mach-O.
@@ -58,8 +58,9 @@ type Image<'a> = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>> + 'a>;
 enum Kernel<'a> {
     /// m1n1's Mach-O build, as the closure makes it of the published one.
     M1n1(Image<'a>),
-    /// Apple's update ramdisk and restore kernel.
-    AppleRamdisk,
+    /// Apple's update ramdisk and restore kernel, with our program in it
+    /// where one is given.
+    AppleRamdisk(Option<&'a orchard_boards::ramdisk::Program<'a>>),
 }
 
 /// What the patched iBoot is sent after it shows up in recovery mode.
@@ -84,9 +85,9 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     let board = catalog.board(board)?;
     let chip = catalog.chip(board.chip)?;
     let store = Store::open(Some(executor.cache()))?;
-    let image = match kernel {
-        Kernel::M1n1(image) => Some(image),
-        Kernel::AppleRamdisk => None,
+    let (image, program) = match kernel {
+        Kernel::M1n1(image) => (Some(image), None),
+        Kernel::AppleRamdisk(program) => (None, program),
     };
     if chip.image_format == "img3" {
         let Some(image) = image else {
@@ -127,7 +128,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         match (&m1n1, &apple) {
             (Some(m1n1), _) => Ok(Payload::M1n1(pack::restore(&chip, images, m1n1, &stub)?)),
             (None, Some(apple)) => {
-                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, None)?;
+                let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, program)?;
                 // The firmware iBoot loads on iOS goes along, as with m1n1.
                 let loaded = images.iter().filter_map(|(name, bytes)| Some((boot_firmware::loaded_name(name)?.to_owned(), bytes.clone()))).collect();
                 // Where the chip loads only the iBSS, it goes again as the iBEC.
