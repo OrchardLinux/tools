@@ -11,6 +11,7 @@ use orchard_boards::catalog::Catalog;
 use orchard_cache::Result;
 use orchard_flow::{step, App, Effect, Event, Flow, UsbMode};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -173,6 +174,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         app_options: orchard_flow::Options::default(),
         login: Default::default(),
         checkra1n: Default::default(),
+        picking_up: Default::default(),
         executor,
         events: tx,
         observer,
@@ -245,6 +247,7 @@ struct Driver<O: Observer> {
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
     checkra1n: std::sync::Arc<std::sync::Mutex<Option<crate::access_checkra1n::Companion>>>,
+    picking_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
     observer: O,
 }
 
@@ -350,8 +353,9 @@ impl<O: Observer> Driver<O> {
                                 .and_then(|d| Catalog::open(&executor.data().ok()?).and_then(|c| c.chip(c.board(&d.board)?.chip)).ok())
                                 .map(|chip| chip.soc)
                                 .unwrap_or_default();
+                            let ecid = device.as_ref().map(|d| d.id.0.clone());
                             let started = crate::overlay::Companion::embedded()
-                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, &companion.helper, &token, orchard_flow::system_name()));
+                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, ecid.as_deref(), &companion.helper, &token, orchard_flow::system_name()));
                             match (started, device) {
                                 (Ok(session), Some(device)) => {
                                     let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token });
@@ -583,7 +587,20 @@ impl<O: Observer> Driver<O> {
                                 && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
                                 && watcher.ecid(d).is_none()
                         };
-                        let mut unnamed: Vec<_> = unnamed.into_iter().filter(|d| orchard_usb::apple_device(d) && !asked(d)).collect();
+                        // With the device named (--ecid, --location) the flow never
+                        // waits for other devices to go: it knows which one is its own,
+                        // and everything of ours is addressed to it (its ECID, its port).
+                        // What can't be addressed is guarded where it runs, not here:
+                        // palera1n and checkra1n take the first device they find, so
+                        // their starts check for a device they could take right before
+                        // and while they run (chain::alone, access_checkra1n::start_ios).
+                        // Refusing the whole flow instead stopped runs that were safe:
+                        // a second phone in iOS held up a launch by the ibss route.
+                        let target_named = self.only.is_some();
+                        let mut unnamed: Vec<_> = unnamed
+                            .into_iter()
+                            .filter(|d| orchard_usb::apple_device(d) && !asked(d))
+                            .collect();
                         // One piece of work on a device at a time: a device in
                         // DFU mode is taken before the flow hears of it, and one
                         // that other work holds is left to it.
@@ -624,6 +641,40 @@ impl<O: Observer> Driver<O> {
                                 if let Some(udid) = watcher.udid(&device.id) {
                                     self.udids.insert(device.id.clone(), udid);
                                 }
+                                // iOS as checkra1n started it, from a session before this
+                                // one (the installer was started again): the helper is put
+                                // there now, and the flow picks up at the split when it
+                                // answers, without another round through DFU mode, which
+                                // would restart the device under a split that may be running.
+                                let ours = self.only.as_ref().is_some_and(|only| only.ecid.is_some());
+                                if ours && flow.options.helper == Some(orchard_flow::Helper::Checkra1n) && {
+                                    let slot = self.checkra1n.lock().expect("checkra1n");
+                                    slot.is_none() && self.picking_up.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
+                                } {
+                                    let (events, jobs, slot, device) = (self.events.clone(), self.companion_jobs.clone(), self.checkra1n.clone(), device.clone());
+                                    let picking_up = self.picking_up.clone();
+                                    std::thread::spawn(move || {
+                                        let Some(udid) = crate::access_checkra1n::running(&device.id.0) else {
+                                            picking_up.store(false, SeqCst);
+                                            return;
+                                        };
+                                        let token = crate::overlay::Identity::random().token_hex();
+                                        let started = crate::overlay::Companion::embedded()
+                                            .and_then(|companion| crate::access_checkra1n::companion_on(udid, &companion.helper, &token, orchard_flow::system_name()));
+                                        match started {
+                                            Ok(session) => {
+                                                let mut slot = slot.lock().expect("checkra1n");
+                                                if slot.is_none() {
+                                                    let udid = session.udid.clone();
+                                                    *slot = Some(session);
+                                                    let _ = jobs.send(CompanionJob::Attach { udid, device, token });
+                                                }
+                                            }
+                                            Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),
+                                        }
+                                        picking_up.store(false, SeqCst);
+                                    });
+                                }
                             }
                         }
                         // Other Apple devices besides the one being worked on:
@@ -633,10 +684,14 @@ impl<O: Observer> Driver<O> {
                             let mut others = if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.
                                 listed_devices(&catalog, &watcher, &unnamed, None)
-                            } else if watcher.others(&devices, target.as_ref()).is_empty() {
-                                Vec::new()
                             } else {
-                                listed_devices(&catalog, &watcher, &devices, flow.state.device())
+                                // The ones in the way, and the target with them:
+                                // not the devices the rule leaves alone.
+                                let mut shown = if target_named { Vec::new() } else { watcher.others(&devices, target.as_ref()) };
+                                if !shown.is_empty() {
+                                    shown.extend(devices.iter().filter(|d| target.as_ref().is_some_and(|t| watcher.is_target(d, t))).cloned());
+                                }
+                                listed_devices(&catalog, &watcher, &shown, flow.state.device())
                             };
                             // A device other work holds says so in place of its mode.
                             for (device, holder) in &in_use {
@@ -683,9 +738,19 @@ impl<O: Observer> Driver<O> {
                                 // The token of the helper that runs there: the
                                 // helper app's on the route without DFU, else
                                 // the overlay's.
+                                // A helper this run put there through checkra1n's SSH has its
+                                // own token, whatever the flow makes of the helper just now
+                                // (before the device's version is known it names none, and
+                                // the overlay's token then took the place of the right one:
+                                // the helper refused every connection). With checkra1n chosen
+                                // there is no overlay, so no token until that helper runs.
+                                let ours = self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone());
+                                let chosen = flow.options.helper == Some(orchard_flow::Helper::Checkra1n);
                                 let token = |udid: &str| match flow.helper() {
+                                    _ if ours.is_some() => ours.clone(),
                                     Some(orchard_flow::Helper::Dopamine) => crate::helper_app::token(&self.executor, udid),
-                                    Some(orchard_flow::Helper::Checkra1n) => self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone()),
+                                    Some(orchard_flow::Helper::Checkra1n) => None,
+                                    _ if chosen => None,
                                     _ => self.executor.companion_token(),
                                 };
                                 if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
@@ -730,7 +795,7 @@ fn listed_devices(
     target: Option<&orchard_flow::Device>,
 ) -> Vec<orchard_flow::Other> {
     // Whether a listed device is the one being installed on (orchard_usb::others).
-    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.others(std::slice::from_ref(d), Some(&t.id)).is_empty());
+    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.is_target(d, &t.id));
     devices
         .iter()
         .filter(|d| orchard_usb::apple_device(d))
