@@ -9,6 +9,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Touch firmware builds for the iPad Pro 9.7-inch Cellular (J128), whose
+  touch settings leave out the "Power Off On Reset" flag. Firmware for
+  devices whose settings carry the flag is unchanged.
+
 ## [0.3.16] - 2026-12-03
 
 ### Installer and launcher
