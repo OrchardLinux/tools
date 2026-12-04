@@ -14,6 +14,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, running Orchard as root leaves the USB access rule for your
   regular account in place.
 
+### Command line
+
+- A 32-bit board whose firmware is not encrypted, such as the iPad 4 on
+  iOS 10.3.4, boots past its iBSS after a Pico's checkm8: Orchard sends
+  the plain iBEC there instead of stopping for an encrypted one.
+
 ## [0.3.16] - 2026-12-03
 
 ### Installer and launcher
