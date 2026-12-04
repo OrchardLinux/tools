@@ -18,6 +18,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   elsewhere don't count, and the ibss route and checkra1n's start of iOS
   go ahead beside them. checkra1n waits, and stops, while another device
   it could take is in DFU, recovery or Pongo mode.
+- On iOS 12 to 14, an installer started again while iOS runs as
+  checkra1n started it goes on at the split, without another round
+  through DFU mode.
 
 ### Command line
 
