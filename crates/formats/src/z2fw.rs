@@ -1532,7 +1532,8 @@ mod tests {
                         <key>Clock Period Ms</key><integer>41</integer></dict>\
                         <key>Boot Timeout</key><dict>\
                         <key>Normal Boot Ms</key><integer>500</integer>\
-                        <key>First Boot Ms</key><integer>500</integer></dict></dict>"
+                        <key>First Boot Ms</key><integer>500</integer></dict>\
+                        <key>Boot Sequence</key><array/></dict>"
                     )),
                 ),
                 (
@@ -1561,6 +1562,18 @@ mod tests {
         );
         assert_eq!(&present[0].1[..4], &0x9ffu32.to_le_bytes());
         assert_eq!(&present[0].1[32..36], &1u32.to_le_bytes());
+
+        let off = read_records(
+            &from_packet(
+                &make_profile("<key>Power Off On Reset</key><false/>"),
+                "K1HBPP14",
+                0x100000,
+                0x104,
+            )
+            .unwrap(),
+        );
+        assert_eq!(&off[0].1[..4], &0x9ffu32.to_le_bytes());
+        assert_eq!(&off[0].1[32..36], &0u32.to_le_bytes());
 
         assert!(
             from_packet(
