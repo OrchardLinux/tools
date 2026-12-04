@@ -60,6 +60,8 @@ fn words(name: &str) -> (&'static str, &'static str) {
         "ssh" => ("ssh-keygen", "SSH"),
         "usbmuxd" => ("usbmuxd", "devices"),
         "usbipd" => ("usbipd-win", "devices"),
+        "fwupd" => ("fwupd", "devices"),
+        "modemmanager" => ("ModemManager", "devices"),
         "window" => ("Window libraries", "installer app"),
         _ => ("", ""),
     }
@@ -188,6 +190,21 @@ fn tool(name: &'static str, program: &str, needed_for: &'static str) -> Check {
     }
 }
 
+/// A system service that, while it runs, can take the device from orchard as
+/// it comes back on USB between modes. Stopping it is the person's call:
+/// orchard doesn't change the computer's services.
+fn service(name: &'static str, unit: &str, needed_for: &'static str, running: bool) -> Check {
+    match running {
+        false => Check { name, state: State::Ready, needed_for, detail: format!("{unit} is not running"), setup: None },
+        true => Check { name, state: State::Yours, needed_for, detail: format!("running; sudo systemctl stop {unit}"), setup: None },
+    }
+}
+
+/// Whether systemd runs `unit`; no systemd reads as not running.
+fn running(unit: &str) -> bool {
+    Command::new("systemctl").args(["is-active", "--quiet", unit]).status().is_ok_and(|status| status.success())
+}
+
 /// What Podman says about its VM.
 enum Machine {
     State(String),
@@ -263,6 +280,9 @@ fn usb_check(uses_rule: bool, needed: impl FnOnce() -> bool) -> Check {
     }
 }
 
+const FWUPD: &str = "install, launch: fwupd can claim the device's USB interface while it starts (DFU, Pongo)";
+const MODEMMANAGER: &str = "install, launch: ModemManager probes the device's USB serial console and keeps it busy";
+
 fn checks(cache: &Path) -> Vec<Check> {
     let mut found = Vec::new();
     if cfg!(target_os = "linux") {
@@ -273,6 +293,8 @@ fn checks(cache: &Path) -> Vec<Check> {
     }
     if cfg!(target_os = "linux") {
         found.push(tool("usbmuxd", "usbmuxd", "install: reaching a device running iOS on USB (Trust This Computer)"));
+        found.push(service("fwupd", "fwupd", FWUPD, running("fwupd")));
+        found.push(service("modemmanager", "ModemManager", MODEMMANAGER, running("ModemManager")));
     }
     const PYTHON: &str = "build, inputs: orchard's recipes are Python scripts (3.11 or newer)";
     found.push(match orchard_build::python() {
@@ -537,6 +559,17 @@ mod tests {
         let text = String::from_utf8(Doctor { ready: false, checks: found, done: vec!["ran: x".into()] }.human()).unwrap();
         assert!(text.starts_with("ran: x\n┌"), "{text}");
         assert!(text.contains("│ Check ") && text.contains("│ git ") && text.contains("│ building │"), "{text}");
+    }
+
+    #[test]
+    fn a_running_service_that_takes_the_device_says_how_to_stop_it() {
+        let stopped = service("fwupd", "fwupd", FWUPD, false);
+        assert_eq!((stopped.state, stopped.cells()), (State::Ready, ("ready".into(), String::new())));
+        let busy = service("modemmanager", "ModemManager", MODEMMANAGER, true);
+        assert_eq!(busy.state, State::Yours);
+        assert!(busy.setup.is_none());
+        assert_eq!(busy.cells(), ("running".into(), "sudo systemctl stop ModemManager".into()));
+        assert_eq!(words(busy.name), ("ModemManager", "devices"));
     }
 
     #[test]
