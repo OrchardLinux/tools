@@ -274,6 +274,12 @@ fn job() -> Value {
     d.insert("AbandonProcessGroup".into(), true.into());
     d.insert("StandardOutPath".into(), "/cores/orchard-companion.log".into());
     d.insert("StandardErrorPath".into(), "/cores/orchard-companion.err".into());
+    // Match resize-apfs's helper plist so iPadOS Jetsam does not kill the
+    // daemon at its default unlisted-daemon cap (~18 MB) during long shrinks.
+    let mut jetsam = plist::Dictionary::new();
+    jetsam.insert("JetsamPriority".into(), 160.into());
+    jetsam.insert("JetsamMemoryLimit".into(), 256.into());
+    d.insert("JetsamProperties".into(), Value::Dictionary(jetsam));
     Value::Dictionary(d)
 }
 
@@ -465,5 +471,13 @@ mod tests {
         let mut bad = companion();
         bad.app.push(("../escape".into(), vec![], 0o644));
         assert!(build(&palera1n, &bad, &Identity::random()).is_err());
+    }
+
+    #[test]
+    fn the_helper_job_sets_jetsam_properties() {
+        let dict = job().into_dictionary().expect("job plist dictionary");
+        let jetsam = dict.get("JetsamProperties").and_then(Value::as_dictionary).expect("JetsamProperties");
+        assert_eq!(jetsam.get("JetsamPriority").and_then(Value::as_signed_integer), Some(160));
+        assert_eq!(jetsam.get("JetsamMemoryLimit").and_then(Value::as_signed_integer), Some(256));
     }
 }
