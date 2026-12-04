@@ -4,6 +4,8 @@
 //! otherwise built by its recipe and kept in the cache.
 use crate::platform::descriptor;
 use crate::{invalid, json, kernel, published, recipes, Build, RELEASES};
+use orchard_boards::catalog::Catalog;
+use orchard_boards::routes::{self, Kind};
 use orchard_cache::component::Key;
 use orchard_cache::{Code, Context, Error, Result};
 use std::ffi::OsStr;
@@ -363,11 +365,24 @@ pub fn build_m1n1(build: &Build) -> Result<PathBuf> {
     Ok(entry.join("m1n1.bin"))
 }
 
-/// Whether a payload for `board` is Cascadia's: its platform's payloads are
-/// and the board has a profile for that loader. The platform's other boards
-/// take m1n1's 32-bit build, as `run` starts them.
-pub fn takes_cascadia(root: &Path, described: &crate::platform::Descriptor, board: &str) -> bool {
-    described.loader == "cascadia" && cascadia_profile(root, board).is_ok()
+/// Whether a payload for `board` is Cascadia's: the boot route the board
+/// takes by default (orchard's `routes.toml`) ends in Cascadia's loader. On
+/// the 32-bit boards that route is the patched iBSS, which ends in m1n1's
+/// 32-bit build, as `run` starts them; Cascadia's `autogo` is taken only by
+/// name. Board data older than `routes.toml` keeps the older rule: a board
+/// with a Cascadia profile.
+pub fn takes_cascadia(root: &Path, described: &crate::platform::Descriptor, board: &str) -> Result<bool> {
+    if described.arch != "arm" {
+        return Ok(false);
+    }
+    let catalog = Catalog::open(root)?;
+    if !routes::present(&catalog) {
+        return Ok(cascadia_profile(root, board).is_ok());
+    }
+    let chip = catalog.chip(catalog.board(board)?.chip)?;
+    let routes = routes::read(&catalog)?;
+    let route = routes.pick(Kind::Boot, &chip, None, None)?;
+    Ok(route.ends.as_deref() == Some("cascadia"))
 }
 
 /// A board's profile for Cascadia's loader.
@@ -447,7 +462,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
             "give a staged kernel (--kernel-dir) or a kernel tree (--kernel), not both",
         ));
     }
-    let cascadia = takes_cascadia(&build.root, &described, device);
+    let cascadia = takes_cascadia(&build.root, &described, device)?;
     let arm = described.arch == "arm";
     if given.pongo.is_some() && arm {
         return Err(invalid(
