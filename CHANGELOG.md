@@ -32,6 +32,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   route: the boot request can end in a USB protocol error while the iBSS
   takes over, and the run no longer stops there.
 
+- On Linux, the iPhone 5s and other A7 devices start by the ibss route:
+  the boot ROM's new DFU session after gaster can show as a USB protocol
+  error instead of a disconnect, and the start no longer stops there.
+
 - The A13 iPhones (iPhone 11, 11 Pro, 11 Pro Max, SE 2nd generation) get
   their boot firmware built as the A12's: their patched iBSS takes the same
   borrowed manifest, so no manifest of your own is needed.
