@@ -258,6 +258,15 @@ it too.
 Board data from before `routes.toml` has the one route there was then,
 palera1n; to name another, use newer data (`--data DIR`).
 
+### On an Apple silicon Mac
+
+If the device never reaches PongoOS while it is plugged straight into a
+USB-C port of an Apple silicon Mac, connect it through a USB 2.0 hub, such
+as a USB-C dock, and start again. Seen on a MacBook Pro (M1 Pro) with an
+iPad 6 (Wi-Fi) on iPadOS 17.7.11: plugged in directly, it never got into
+DFU mode; with the same cable through a dock whose ports sit behind a
+USB 2.0 hub (1a40:0801), palera1n reached PongoOS on the first try.
+
 ## A kernel of your own
 
 ```sh

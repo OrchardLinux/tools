@@ -644,11 +644,13 @@ jobs:
       # sources (its build key) and from no other.
       - name: Take the nightly
         if: needs.plan.outputs.promote-nightly == 'true'
+        # macOS has no timeout(1); the step bounds the download.
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          timeout 300 gh release download nightly --dir build
+          gh release download nightly --dir build
           [[ "$(cat build/BUILD-KEY)" == "$KEY" ]] || { echo "The nightly changed: its key is $(cat build/BUILD-KEY), not $KEY" >&2; exit 1; }
           echo "::notice::Promoting the nightly built from $(cat build/BUILD) to $VERSION."
 

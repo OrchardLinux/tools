@@ -7,7 +7,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// A question is waiting for its line (Ctrl-C then quits at once).
 pub static ASKING: AtomicBool = AtomicBool::new(false);
@@ -68,7 +70,9 @@ const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub struct Term {
     /// The terminal, kept aside before stderr went to the log.
-    out: File,
+    out: Box<dyn Write + Send>,
+    /// Its fd, for its size.
+    fd: i32,
     pub tty: bool,
     color: bool,
     live: Option<(Vec<Span>, Instant)>,
@@ -81,6 +85,9 @@ pub struct Term {
     counting: Option<usize>,
     /// Rows of the last block, while nothing was printed after it.
     block: Option<usize>,
+    /// The question being typed into while the run goes on (see
+    /// `open_prompt`): lines print above it, and it is drawn again below.
+    prompt: Option<Prompt>,
 }
 
 impl Term {
@@ -105,10 +112,11 @@ impl Term {
             }
         }
         let log_file = log_path.is_some();
-        {
+        let fd = {
             use std::os::fd::AsRawFd;
-            TTY_FD.store(out.as_raw_fd(), Ordering::SeqCst);
-        }
+            out.as_raw_fd()
+        };
+        TTY_FD.store(fd, Ordering::SeqCst);
         if tty {
             // SAFETY: once, before any signal handler reads it.
             unsafe {
@@ -118,7 +126,13 @@ impl Term {
                 }
             }
         }
-        Term { out, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None }
+        Term { out: Box::new(out), fd, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, prompt: None }
+    }
+
+    /// A terminal that writes to OUT, plain, as a terminal (tests).
+    #[cfg(test)]
+    pub fn to(out: Box<dyn Write + Send>) -> Term {
+        Term { out, fd: -1, tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None }
     }
 
     fn paint(&self, spans: &[Span]) -> String {
@@ -137,7 +151,7 @@ impl Term {
     }
 
     fn clear_live(&mut self) {
-        if self.tty && self.live.is_some() {
+        if self.tty && self.live.is_some() && self.prompt.is_none() {
             let _ = write!(self.out, "\r\x1b[2K");
         }
     }
@@ -150,7 +164,13 @@ impl Term {
         }
         self.clear_live();
         let text = self.paint(&spans);
-        let _ = writeln!(self.out, "{text}");
+        match &self.prompt {
+            // Above the question, which is drawn again below it as it was.
+            Some(prompt) if self.tty => prompt.above(&mut self.out, &text),
+            _ => {
+                let _ = writeln!(self.out, "{text}");
+            }
+        }
         if self.log {
             let plain: String = spans.iter().map(|(t, _)| t.as_str()).collect();
             orchard_cache::runlog::line("shown", &plain);
@@ -184,9 +204,8 @@ impl Term {
     fn rows(&self, spans: &[Span]) -> usize {
         let width: usize = spans.iter().map(|(text, _)| text.chars().count()).sum();
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-        use std::os::fd::AsRawFd;
         // SAFETY: asks the terminal for its size into a struct this owns.
-        let columns = match unsafe { libc::ioctl(self.out.as_raw_fd(), libc::TIOCGWINSZ, &mut size) } {
+        let columns = match unsafe { libc::ioctl(self.fd, libc::TIOCGWINSZ, &mut size) } {
             0 if size.ws_col > 0 => usize::from(size.ws_col),
             _ => 80,
         };
@@ -224,7 +243,7 @@ impl Term {
     }
 
     fn draw_live(&mut self) {
-        if !self.tty {
+        if !self.tty || self.prompt.is_some() {
             return;
         }
         if let Some((spans, started)) = &self.live {
@@ -241,29 +260,105 @@ impl Term {
         }
     }
 
-    /// Asks for a line; None without a terminal.
+    /// Asks for a line, read key by key as the account's questions are:
+    /// Backspace and Ctrl-U edit it, and the Esc key, arrow keys and other
+    /// control keys are never part of it (a plain line read kept them, so a
+    /// stray Esc made "yes" not "yes"). None without a terminal.
     pub fn ask(&mut self, prompt: Vec<Span>, secret: bool) -> Option<String> {
         if !self.tty {
             return None;
         }
+        // Key mode off first: the reader puts back the mode it found.
         self.keys(false);
+        let Some(keys) = KeyReader::start() else {
+            return self.ask_line(prompt);
+        };
+        self.open_prompt(prompt, secret);
+        loop {
+            match keys.next(std::time::Duration::from_millis(100)) {
+                Typed::Byte(byte) if self.prompt_key(byte) => break,
+                Typed::Byte(_) => {}
+                Typed::Nothing => self.prompt_pause(),
+                // The terminal gone: what was typed, as a line read to its end.
+                Typed::Gone => break,
+            }
+        }
+        let typed = self.close_prompt(true);
+        drop(keys);
+        Some(typed)
+    }
+
+    /// A plain line, where the terminal can't give single keys.
+    fn ask_line(&mut self, prompt: Vec<Span>) -> Option<String> {
         self.clear_live();
         self.block = None;
-        let live = self.live.take();
         let text = self.paint(&prompt);
         let _ = write!(self.out, "{text}");
         let _ = self.out.flush();
         let mut line = String::new();
         ASKING.store(true, Ordering::SeqCst);
-        let read = if secret { self.read_secret(&mut line) } else { std::io::stdin().read_line(&mut line).map(|_| ()) };
+        let read = std::io::stdin().read_line(&mut line);
         ASKING.store(false, Ordering::SeqCst);
-        if self.log {
-            let plain: String = prompt.iter().map(|(t, _)| t.as_str()).collect();
-            orchard_cache::runlog::line("shown", &format!("{plain}{}", if secret { "(hidden)" } else { line.trim() }));
-        }
-        self.live = live;
         read.ok()?;
         Some(line.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    /// Opens a question that is typed into key by key (`prompt_key`) while
+    /// the run goes on: what prints meanwhile goes above it. SECRET shows a
+    /// dot per character.
+    pub fn open_prompt(&mut self, prompt: Vec<Span>, secret: bool) {
+        self.keys(false);
+        self.clear_live();
+        self.block = None;
+        let live = self.live.take();
+        let open = Prompt::new(self.paint(&prompt), prompt.iter().map(|(t, _)| t.as_str()).collect(), secret, self.paint(&[s("•", BLUE)]), live);
+        open.draw(&mut self.out);
+        self.prompt = Some(open);
+        ASKING.store(true, Ordering::SeqCst);
+    }
+
+    /// A key typed into the open question; true when it is answered (Enter).
+    pub fn prompt_key(&mut self, byte: u8) -> bool {
+        match &mut self.prompt {
+            Some(prompt) => prompt.key(byte, &mut self.out),
+            None => false,
+        }
+    }
+
+    /// No key came for a moment: an Esc read last was the Esc key itself,
+    /// not the start of an arrow key's sequence.
+    pub fn prompt_pause(&mut self) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.pause();
+        }
+    }
+
+    /// Closes the open question: ANSWERED leaves it standing, otherwise it
+    /// goes. What was typed.
+    pub fn close_prompt(&mut self, answered: bool) -> String {
+        ASKING.store(false, Ordering::SeqCst);
+        let Some(prompt) = self.prompt.take() else {
+            return String::new();
+        };
+        let _ = if answered { writeln!(self.out) } else { write!(self.out, "\r\x1b[2K") };
+        let _ = self.out.flush();
+        if self.log && answered {
+            orchard_cache::runlog::line("shown", &format!("{}{}", prompt.plain, if prompt.secret { "(hidden)".into() } else { prompt.typed() }));
+        }
+        // A live line set meanwhile is the newer one.
+        if self.live.is_none() {
+            self.live = prompt.live.clone();
+        }
+        self.draw_live();
+        prompt.typed()
+    }
+
+    /// The terminal bell, once.
+    pub fn bell(&mut self) {
+        if self.tty {
+            let _ = write!(self.out, "\x07");
+            let _ = self.out.flush();
+        }
     }
 
     /// Lets the person choose one of ROWS with the arrow keys (or j and k, or
@@ -331,60 +426,6 @@ impl Term {
         }
         self.live = live;
         chosen
-    }
-
-    /// A secret line, a dot per character: Backspace takes one back, Ctrl-U
-    /// all. Ctrl-C still quits (the signal handler, ISIG stays on).
-    fn read_secret(&mut self, line: &mut String) -> std::io::Result<()> {
-        let Some(saved) = cbreak() else {
-            return std::io::stdin().read_line(line).map(|_| ());
-        };
-        let dot = self.paint(&[s("•", BLUE)]);
-        let mut bytes = Vec::new();
-        // An escape sequence (arrow keys, Delete, Home: ESC [ … final byte,
-        // or ESC O x) is a key, never part of the secret.
-        let mut escape = Escape::None;
-        let result = loop {
-            let mut b = [0u8; 1];
-            match std::io::stdin().read(&mut b) {
-                Ok(0) => break Ok(()),
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => break Err(e),
-            }
-            if escape.consumes(b[0]) {
-                continue;
-            }
-            match b[0] {
-                b'\r' | b'\n' => break Ok(()),
-                0x7f | 0x08 => {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    if let Some(ch) = text.chars().last() {
-                        bytes.truncate(bytes.len() - ch.len_utf8());
-                        let _ = write!(self.out, "\x08 \x08");
-                    }
-                }
-                0x15 => {
-                    let n = String::from_utf8_lossy(&bytes).chars().count();
-                    let _ = write!(self.out, "{}", "\x08 \x08".repeat(n));
-                    bytes.clear();
-                }
-                0x1b => escape = Escape::Start,
-                c if c < 0x20 => {}
-                c => {
-                    bytes.push(c);
-                    // A dot when a character is complete (UTF-8 lead or ASCII).
-                    if std::str::from_utf8(&bytes).is_ok() {
-                        let _ = write!(self.out, "{dot}");
-                    }
-                }
-            }
-            let _ = self.out.flush();
-        };
-        restore(saved);
-        let _ = writeln!(self.out);
-        line.push_str(&String::from_utf8_lossy(&bytes));
-        result
     }
 
     /// Single keys without Enter (while waiting for DFU mode), or back to lines.
@@ -511,6 +552,7 @@ fn waiting_byte() -> bool {
 
 impl Drop for Term {
     fn drop(&mut self) {
+        self.close_prompt(false);
         self.keys(false);
         self.clear_live();
     }
@@ -592,6 +634,288 @@ impl Escape {
         };
         *self = next;
         consumed
+    }
+}
+
+/// A question typed into key by key, which the terminal holds: its line
+/// can be drawn again below what prints while it is open, with what was
+/// typed (dots for a secret).
+pub struct Prompt {
+    /// The question, painted and plain (the log).
+    text: String,
+    plain: String,
+    secret: bool,
+    dot: String,
+    bytes: Vec<u8>,
+    escape: Escape,
+    /// The live line it took the place of.
+    live: Option<(Vec<Span>, Instant)>,
+}
+
+impl Prompt {
+    fn new(text: String, plain: String, secret: bool, dot: String, live: Option<(Vec<Span>, Instant)>) -> Prompt {
+        Prompt { text, plain, secret, dot, bytes: Vec::new(), escape: Escape::None, live }
+    }
+
+    /// What was typed so far.
+    pub fn typed(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+
+    /// What its line shows of it.
+    fn shown(&self) -> String {
+        let typed = self.typed();
+        if self.secret {
+            self.dot.repeat(typed.chars().count())
+        } else {
+            typed
+        }
+    }
+
+    fn draw(&self, out: &mut dyn Write) {
+        let _ = write!(out, "{}{}", self.text, self.shown());
+        let _ = out.flush();
+    }
+
+    /// A pause after the keys so far: an Esc waiting for the rest of a
+    /// sequence was pressed alone, and what follows is typed again.
+    fn pause(&mut self) {
+        if self.escape == Escape::Start {
+            self.escape = Escape::None;
+        }
+    }
+
+    /// LINE above the question: its line cleared, LINE, the question again.
+    fn above(&self, out: &mut dyn Write, line: &str) {
+        let _ = writeln!(out, "\r\x1b[2K{line}");
+        self.draw(out);
+    }
+
+    /// A key: Backspace takes a character back, Ctrl-U all; an escape
+    /// sequence (arrow keys, Delete) is never part of it. True on Enter.
+    fn key(&mut self, b: u8, out: &mut dyn Write) -> bool {
+        if self.escape.consumes(b) {
+            return false;
+        }
+        match b {
+            b'\r' | b'\n' => return true,
+            0x7f | 0x08 => {
+                if let Some(ch) = self.typed().chars().last() {
+                    self.bytes.truncate(self.bytes.len().saturating_sub(ch.len_utf8()));
+                    let _ = write!(out, "\x08 \x08");
+                }
+            }
+            0x15 => {
+                let _ = write!(out, "{}", "\x08 \x08".repeat(self.typed().chars().count()));
+                self.bytes.clear();
+            }
+            0x1b => self.escape = Escape::Start,
+            c if c < 0x20 => {}
+            c => {
+                self.bytes.push(c);
+                // Shown when a character is complete (UTF-8 lead or ASCII).
+                if let Ok(text) = std::str::from_utf8(&self.bytes) {
+                    let shown = if self.secret { self.dot.clone() } else { text.chars().last().map(String::from).unwrap_or_default() };
+                    let _ = write!(out, "{shown}");
+                }
+            }
+        }
+        let _ = out.flush();
+        false
+    }
+}
+
+/// What the key reader gives.
+pub enum Typed {
+    Byte(u8),
+    /// Nothing within the wait.
+    Nothing,
+    /// The terminal is gone.
+    Gone,
+}
+
+/// The terminal's keys one at a time, without echo, read on a thread of
+/// their own so the run goes on meanwhile. The thread reads a key only when
+/// one is asked for (`next`): what is typed after Enter stays in the
+/// terminal for the next question instead of going with this reader.
+/// Dropping it stops the thread and puts the terminal back as it was
+/// (Ctrl-C: the signal handler does).
+pub struct KeyReader {
+    want: mpsc::Sender<()>,
+    keys: Receiver<Option<u8>>,
+    /// A key is asked for and not received yet.
+    asked: std::cell::Cell<bool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    saved: Option<libc::termios>,
+}
+
+impl KeyReader {
+    pub fn start() -> Option<KeyReader> {
+        let saved = cbreak()?;
+        // SAFETY: poll on stdin with one descriptor.
+        let ready = || {
+            let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            match unsafe { libc::poll(&mut fd, 1, 50) } {
+                0 => Some(false),
+                n if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => Some(false),
+                n if n < 0 => None,
+                _ => Some(true),
+            }
+        };
+        Some(KeyReader::from(ready, terminal_byte, Some(saved)))
+    }
+
+    /// A reader of READ's bytes, each once READY says one is there (None:
+    /// the input is gone); SAVED is put back when it is dropped.
+    fn from(mut ready: impl FnMut() -> Option<bool> + Send + 'static, mut read: impl FnMut() -> Option<u8> + Send + 'static, saved: Option<libc::termios>) -> KeyReader {
+        let (want, wanted) = mpsc::channel::<()>();
+        let (send, keys) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        // It looks for the stop every 50 ms, so it is never left waiting in
+        // a read that takes the next question's first key.
+        let thread = std::thread::spawn(move || loop {
+            match wanted.recv_timeout(Duration::from_millis(50)) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) if !stopped.load(Ordering::SeqCst) => continue,
+                Err(_) => return,
+            }
+            let byte = loop {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                match ready() {
+                    Some(true) => break read(),
+                    Some(false) => {}
+                    None => break None,
+                }
+            };
+            if send.send(byte).is_err() || byte.is_none() {
+                return;
+            }
+        });
+        KeyReader { want, keys, asked: std::cell::Cell::new(false), stop, thread: Some(thread), saved }
+    }
+
+    /// The next key, waited for up to WAIT.
+    pub fn next(&self, wait: Duration) -> Typed {
+        if !self.asked.replace(true) && self.want.send(()).is_err() {
+            return Typed::Gone;
+        }
+        match self.keys.recv_timeout(wait) {
+            Ok(byte) => {
+                self.asked.set(false);
+                byte.map_or(Typed::Gone, Typed::Byte)
+            }
+            Err(RecvTimeoutError::Disconnected) => Typed::Gone,
+            Err(RecvTimeoutError::Timeout) => Typed::Nothing,
+        }
+    }
+}
+
+impl Drop for KeyReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(saved) = self.saved {
+            restore(saved);
+        }
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    /// The question "Password: ", secret (dots as *), with BYTES typed.
+    fn typed(secret: bool, bytes: &[u8]) -> (Prompt, String) {
+        let mut prompt = Prompt::new("Password: ".into(), "Password: ".into(), secret, "*".into(), None);
+        let mut out = Vec::new();
+        for &b in bytes {
+            assert!(!prompt.key(b, &mut out));
+        }
+        (prompt, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn typing_keeps_the_buffer_and_shows_dots_for_a_secret() {
+        let (prompt, shown) = typed(true, b"pa\x1b[Dss\x7fs");
+        assert_eq!(prompt.typed(), "pass");
+        assert_eq!(shown, "****\x08 \x08*");
+        let (prompt, _) = typed(true, b"abc\x15xy");
+        assert_eq!(prompt.typed(), "xy");
+        let (mut prompt, shown) = typed(false, "yé".as_bytes());
+        assert_eq!((prompt.typed().as_str(), shown.as_str()), ("yé", "yé"));
+        assert!(prompt.key(b'\r', &mut Vec::new()));
+    }
+
+    /// The erase consent on a real install (log of 2026-12-03): an Esc
+    /// typed while nothing was asked waited in the terminal, and the line
+    /// read was "\x1byes", not "yes". Read key by key, the Esc pressed alone
+    /// (a pause follows it) is no part of the answer.
+    #[test]
+    fn an_esc_pressed_alone_before_yes_is_no_part_of_the_answer() {
+        let mut prompt = Prompt::new("Type yes: ".into(), "Type yes: ".into(), false, "*".into(), None);
+        let mut out = Vec::new();
+        assert!(!prompt.key(0x1b, &mut out));
+        prompt.pause();
+        for &b in b"yes" {
+            assert!(!prompt.key(b, &mut out));
+        }
+        assert!(prompt.key(b'\r', &mut out));
+        assert_eq!(prompt.typed(), "yes");
+        // An arrow key's sequence comes at once: still no part of it.
+        let (prompt, _) = typed(false, b"y\x1b[Ces");
+        assert_eq!(prompt.typed(), "yes");
+    }
+
+    /// Keys typed ahead (both passwords at once) go to their own questions:
+    /// the reader of the first takes nothing after its Enter.
+    #[test]
+    fn keys_after_enter_stay_for_the_next_question() {
+        let input = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(b"ab\rcd\r".to_vec())));
+        let read = |input: &Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>| {
+            let (ready, take) = (input.clone(), input.clone());
+            KeyReader::from(
+                move || {
+                    let there = !ready.lock().unwrap().is_empty();
+                    if !there {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Some(there)
+                },
+                move || take.lock().unwrap().pop_front(),
+                None,
+            )
+        };
+        let line = |keys: &KeyReader| {
+            let mut prompt = Prompt::new(String::new(), String::new(), true, "*".into(), None);
+            loop {
+                match keys.next(Duration::from_secs(2)) {
+                    Typed::Byte(b) if prompt.key(b, &mut Vec::new()) => return prompt.typed(),
+                    Typed::Byte(_) => {}
+                    _ => panic!("no Enter"),
+                }
+            }
+        };
+        let first = read(&input);
+        assert_eq!(line(&first), "ab");
+        std::thread::sleep(Duration::from_millis(120));
+        drop(first);
+        assert_eq!(input.lock().unwrap().len(), 3);
+        assert_eq!(line(&read(&input)), "cd");
+    }
+
+    #[test]
+    fn a_line_goes_above_the_question_which_is_drawn_again_as_it_was() {
+        let (prompt, _) = typed(true, b"secret");
+        let mut out = Vec::new();
+        prompt.above(&mut out, "! Reconnect");
+        assert_eq!(String::from_utf8(out).unwrap(), "\r\x1b[2K! Reconnect\nPassword: ******");
+        assert_eq!(prompt.typed(), "secret");
     }
 }
 

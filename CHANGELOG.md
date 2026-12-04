@@ -9,8 +9,21 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-03
 
 ### Installer and launcher
+
+- The erase confirmation accepts yes reliably again: an Esc or arrow key
+  pressed before it no longer turns "yes" into a refusal. Typing the next
+  password or PIN right after Enter no longer loses its first keys.
+
+## [0.3.15] - 2026-12-03
+
+
+### Installer and launcher
+
+- The terminal installer shows 'Reconnect the cable' while you type your
+  password, instead of waiting silently.
 
 - On Linux, a start through palera1n or checkra1n begins only once the
   computer has given your account access to the device, so the tool is no
