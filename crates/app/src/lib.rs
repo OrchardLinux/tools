@@ -983,6 +983,13 @@ fn options(app: Kind) -> Options {
     options.pongo = value("--pongo");
     // A local m1n1 in place of the published one (the Mach-O build for iBSS).
     options.m1n1 = value("--m1n1");
+    // One device by its ECID or USB location, as the CLI's --ecid/--location:
+    // other Apple devices on USB then don't hold the install up.
+    let text = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let (ecid, location) = (text("--ecid"), text("--location"));
+    if ecid.is_some() || location.is_some() {
+        options.only = Some(orchard_runtime::Only { ecid: ecid.map(|e| orchard_runtime::ecid_key(&e)), location });
+    }
     // Device actions (palera1n, splitting, installing): always in a release
     // build; a debug build only with --live.
     options.live = args.iter().any(|a| a == "--live") || !cfg!(debug_assertions);
