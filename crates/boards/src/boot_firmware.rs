@@ -53,7 +53,11 @@ const MANIFESTS: &[(&str, &str)] = &[
 ];
 /// Chips with no manifest of their own in that set: their patched iBSS takes
 /// any (`any_manifest`), so they are wrapped with another chip's.
-const BORROWED_MANIFESTS: &[(&str, &str)] = &[("0x8020", "0x8015"), ("0x8027", "0x8015")];
+const BORROWED_MANIFESTS: &[(&str, &str)] = &[
+    ("0x8020", "0x8015"),
+    ("0x8027", "0x8015"),
+    ("0x8030", "0x8015"),
+];
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The number of the build code, part of what a built set is cached under.
