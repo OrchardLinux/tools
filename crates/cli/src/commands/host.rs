@@ -257,23 +257,36 @@ fn usbipd_check() -> Option<Check> {
     })
 }
 
+fn usb_check(uses_rule: bool, needed: impl FnOnce() -> bool) -> Check {
+    const FOR: &str = "every command that works on a device: your account may open it on USB";
+    if !uses_rule {
+        return Check {
+            name: "usb",
+            state: State::Ready,
+            needed_for: FOR,
+            detail: "running as root; run orchard setup usb as your regular user to configure USB access".into(),
+            setup: None,
+        };
+    }
+    match needed() {
+        false => Check { name: "usb", state: State::Ready, needed_for: FOR, detail: orchard_runtime::usb_access::RULES.into(), setup: None },
+        true => Check {
+            name: "usb",
+            state: State::Missing,
+            needed_for: FOR,
+            detail: format!("{} is not there, or not this version's", orchard_runtime::usb_access::RULES),
+            setup: Some("orchard setup usb  (installs the udev rule; asks for your password)".into()),
+        },
+    }
+}
+
 const FWUPD: &str = "install, launch: fwupd can claim the device's USB interface while it starts (DFU, Pongo)";
 const MODEMMANAGER: &str = "install, launch: ModemManager probes the device's USB serial console and keeps it busy";
 
 fn checks(cache: &Path) -> Vec<Check> {
     let mut found = Vec::new();
     if cfg!(target_os = "linux") {
-        const FOR: &str = "every command that works on a device: your account may open it on USB";
-        found.push(match orchard_runtime::usb_access::needed() {
-            false => Check { name: "usb", state: State::Ready, needed_for: FOR, detail: orchard_runtime::usb_access::RULES.into(), setup: None },
-            true => Check {
-                name: "usb",
-                state: State::Missing,
-                needed_for: FOR,
-                detail: format!("{} is not there, or not this version's", orchard_runtime::usb_access::RULES),
-                setup: Some("orchard setup usb  (installs the udev rule; asks for your password)".into()),
-            },
-        });
+        found.push(usb_check(orchard_runtime::usb_access::current_user_uses_usb_rule(), orchard_runtime::usb_access::needed));
     }
     if let Some(check) = usbipd_check() {
         found.push(check);
@@ -509,6 +522,14 @@ pub fn setup(global: &Global, names: &[String], ask: bool) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_setup_explains_how_to_configure_the_regular_account() {
+        let check = usb_check(false, || panic!("root must skip the rule check"));
+        assert!(matches!(check.state, State::Ready));
+        assert!(check.detail.contains("run orchard setup usb as your regular user"));
+        assert!(check.setup.is_none());
+    }
 
     #[test]
     fn packages_are_named_as_each_manager_names_them() {

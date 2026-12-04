@@ -295,10 +295,18 @@ fn start_arm(
     Ok(())
 }
 
+/// The patched iBEC for an iBSS that an entered boot ROM started: encrypted
+/// where the firmware's own is. Firmware that is not encrypted (the iPad 4's
+/// iOS 10.3.4) has no encrypted one; there the plain image is the form the
+/// firmware's own has.
+fn checkm8_ibec(images: &boot_firmware::Images) -> Result<&[u8]> {
+    pack::file(images, "ibec.encrypted.img3").or_else(|_| pack::file(images, "ibec.plain.img3"))
+}
+
 /// On a 32-bit board: starts the patched iBSS and sends the patched iBEC of
 /// `images`, then returns the iBEC in recovery mode. From a boot ROM that
-/// checkm8 from a Pico entered, the iBSS is started and the iBEC goes
-/// encrypted as the firmware's own is; in kDFU the iBSS runs already and
+/// checkm8 from a Pico entered, the iBSS is started and the iBEC goes as the
+/// firmware's own is, encrypted or not; in kDFU the iBSS runs already and
 /// the device's key is off, so the iBEC goes unencrypted. The pauses are
 /// Project Cascadia's (`devices/a5/tools/flash.sh`).
 pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Images, say: &mut dyn FnMut(&str)) -> Result<Box<dyn orchard_device::host::RecoveryMode>> {
@@ -308,6 +316,8 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
     let kdfu = session.device().identity.pwned.is_none();
     match session.device().identity.pwned.clone().as_deref() {
         Some("checkm8") => {
+            // Found before the iBSS starts: nothing is sent without it.
+            let ibec = checkm8_ibec(images)?;
             say("Starting the patched iBSS on the entered boot ROM");
             let mut dfu = session.dfu()?;
             dfu.start_pwned(Pwned::Checkm8, pack::file(images, "ibss.raw")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
@@ -319,7 +329,7 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
             }
             say("Sending the patched iBEC");
             let mut dfu = session.dfu()?;
-            dfu.send(pack::file(images, "ibec.encrypted.img3")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+            dfu.send(ibec, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
         }
         // DFU mode without a mark: kDFU, where the iBSS runs already. An
         // untouched boot ROM looks the same and refuses the upload.
@@ -348,5 +358,23 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
             Err(e) if e.code == Code::Usb && Instant::now() < opening => std::thread::sleep(Duration::from_millis(200)),
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn images(names: &[&str]) -> boot_firmware::Images {
+        names.iter().map(|name| ((*name).to_owned(), name.as_bytes().to_vec())).collect()
+    }
+
+    #[test]
+    fn an_entered_boot_rom_takes_the_ibec_as_the_firmware_has_it() {
+        let encrypted = images(&["ibss.raw", "ibec.plain.img3", "ibec.encrypted.img3"]);
+        assert_eq!(checkm8_ibec(&encrypted).unwrap(), b"ibec.encrypted.img3");
+        let unencrypted = images(&["ibss.raw", "ibec.plain.img3"]);
+        assert_eq!(checkm8_ibec(&unencrypted).unwrap(), b"ibec.plain.img3");
+        assert!(checkm8_ibec(&images(&["ibss.raw"])).is_err());
     }
 }

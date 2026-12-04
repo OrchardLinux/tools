@@ -67,10 +67,29 @@ fn group() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Whether the rule still has to be installed: only on Linux, and only
-/// when the file isn't there exactly as this installer writes it.
+#[cfg(target_os = "linux")]
+fn uses_usb_rule(euid: libc::uid_t) -> bool {
+    // An elevated run must leave the regular user's rule alone, regardless
+    // of how the process was started.
+    euid != 0
+}
+
+/// Whether per-user udev rules apply to this process.
+pub fn current_user_uses_usb_rule() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        uses_usb_rule(unsafe { libc::geteuid() })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether this user needs the rule installed: only for non-root users on
+/// Linux, and only when the file differs from what this installer writes.
 pub fn needed() -> bool {
-    if !cfg!(target_os = "linux") {
+    if !current_user_uses_usb_rule() {
         return false;
     }
     match (group().and_then(|g| rules(&g)), std::fs::read_to_string(RULES)) {
@@ -92,6 +111,9 @@ fn script(file: &Path) -> String {
 /// Installs the rule, asking for the administrator password: pkexec in a
 /// desktop session, else sudo in the terminal.
 pub fn request() -> Result<()> {
+    if cfg!(target_os = "linux") && !current_user_uses_usb_rule() {
+        return Ok(());
+    }
     let text = rules(&group()?)?;
     let file = std::env::temp_dir().join(format!("orchard-installer-{}.rules", std::process::id()));
     std::fs::write(&file, text)?;
@@ -151,6 +173,18 @@ fn is_wsl(version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_leaves_the_usb_rule_alone() {
+        assert!(!uses_usb_rule(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unprivileged_user_uses_the_usb_rule() {
+        assert!(uses_usb_rule(1000));
+    }
 
     #[test]
     fn wsl_is_told_apart_from_linux() {
