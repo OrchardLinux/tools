@@ -64,8 +64,10 @@ final class Resizer: @unchecked Sendable {
     func run() {
         Thread.detachNewThread { [self] in
             while true {
-                engine.refresh()
-                report()
+                autoreleasepool {
+                    engine.refresh()
+                    report()
+                }
                 Thread.sleep(forTimeInterval: 1)
             }
         }
@@ -174,21 +176,25 @@ final class Server: @unchecked Sendable {
         guard raf_peer_uid(fd, &uid) == 0, uid == mobileUID || uid == 0,
               uid == 0 || appExecutable.map({ raf_peer_is_executable(fd, $0) == 1 }) == true else { return }
         while let frame = try? LocalFrames.read(from: fd) {
-            let refused = { (message: String) in
-                (try? JSONSerialization.data(withJSONObject: ["error": ["message": message]])) ?? Data()
+            let keepOpen: Bool = autoreleasepool {
+                let refused = { (message: String) in
+                    (try? JSONSerialization.data(withJSONObject: ["error": ["message": message]])) ?? Data()
+                }
+                guard let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
+                      let given = object["token"] as? String, constantTimeEqual(given, token) else {
+                    try? LocalFrames.write(refused("Invalid helper credentials."), to: fd)
+                    return false
+                }
+                served.lock(); wasServed = true; served.unlock()
+                let answer: Data = String(decoding: frame, as: UTF8.self).withCString { request in
+                    guard let raw = oi_request(request) else { return refused("The installer did not answer.") }
+                    defer { oi_free(raw) }
+                    return Data(String(cString: raw).utf8)
+                }
+                do { try LocalFrames.write(answer, to: fd) } catch { return false }
+                return true
             }
-            guard let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
-                  let given = object["token"] as? String, constantTimeEqual(given, token) else {
-                try? LocalFrames.write(refused("Invalid helper credentials."), to: fd)
-                return
-            }
-            served.lock(); wasServed = true; served.unlock()
-            let answer: Data = String(decoding: frame, as: UTF8.self).withCString { request in
-                guard let raw = oi_request(request) else { return refused("The installer did not answer.") }
-                defer { oi_free(raw) }
-                return Data(String(cString: raw).utf8)
-            }
-            do { try LocalFrames.write(answer, to: fd) } catch { return }
+            if !keepOpen { return }
         }
     }
 }
