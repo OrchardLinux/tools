@@ -21,7 +21,7 @@ fn main() {
     let dir = Path::new(&args[2]);
     let mut resources = Vec::new();
     files(&dir.join("Resources"), &dir.join("Resources"), &mut resources);
-    let access = Access { info: std::fs::read(dir.join("Info.plist")).unwrap(), library: std::fs::read(dir.join("ResizeAccess.dylib")).unwrap(), resources };
+    let access = Access { info: std::fs::read(dir.join("Info.plist")).unwrap(), library: std::fs::read(dir.join("ResizeAccess.dylib")).unwrap(), resources, host: None };
     let prepared = prepare(std::fs::read(&args[1]).unwrap(), &access, Path::new(&args[3])).unwrap();
     // With a fourth argument, also the IPA a signing tool is given.
     if let Some(ipa) = args.get(4) {

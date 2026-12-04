@@ -71,7 +71,7 @@ fn access(token: &str) -> Result<Access> {
     // Split on spaces on the device: a space in the name goes as %20.
     let system = orchard_flow::system_name().replace(' ', "%20");
     resources.push(("helper-arguments.txt".to_owned(), format!("--token {token}\n--system {system}\n").into_bytes()));
-    Ok(Access { info: info.ok_or_else(|| missing("no Info.plist"))?, library: library.ok_or_else(|| missing("no library"))?, resources })
+    Ok(Access { info: info.ok_or_else(|| missing("no Info.plist"))?, library: library.ok_or_else(|| missing("no library"))?, resources, host: None })
 }
 
 /// What installing the helper app came to.

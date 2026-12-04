@@ -20,6 +20,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   iOS 10.3.4, boots past its iBSS after a Pico's checkm8: Orchard sends
   the plain iBEC there instead of stopping for an encrypted one.
 
+- `orchard resize --amethyst` makes room on iOS 12.2 to 13.7 without DFU
+  mode and from any computer, Linux included: Resize APFS comes inside the
+  Amethyst app, signed with your Apple ID. The iPhone 5s, iPad Air and iPad
+  mini 2 and 3 can now make room without a Mac.
+
 - Touch firmware builds for the iPad Pro 9.7-inch Cellular (J128), whose
   touch settings leave out the "Power Off On Reset" flag. Firmware for
   devices whose settings carry the flag is unchanged.
