@@ -16,6 +16,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- A 32-bit board whose firmware is not encrypted, such as the iPad 4 on
+  iOS 10.3.4, boots past its iBSS after a Pico's checkm8: Orchard sends
+  the plain iBEC there instead of stopping for an encrypted one.
+
 - Touch firmware builds for the iPad Pro 9.7-inch Cellular (J128), whose
   touch settings leave out the "Power Off On Reset" flag. Firmware for
   devices whose settings carry the flag is unchanged.
