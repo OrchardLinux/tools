@@ -11,6 +11,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- A long storage split finishes in one go: iOS no longer stops the
+  phone's helper partway for using too much memory, which ended the split
+  with "The previous worker returned after the helper restarted" until a
+  smaller size for Linux was chosen. Thanks to grierj.
+
 - On Linux, running Orchard as root leaves the USB access rule for your
   regular account in place.
 
