@@ -8,7 +8,7 @@ use orchard_cache::store::sha256;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::kernelcache::{self, Kernelcache};
 use orchard_formats::z2fw::{self, Bootloader, Gen1, Profile, N1};
-use orchard_formats::{aop, bluetool, cs42l75, dyld_cache, im4p, isp_setfile, sgx, trx};
+use orchard_formats::{aop, bluetool, cs42l75, dyld_cache, h4isp, im4p, isp_setfile, sgx, trx};
 use std::collections::HashMap;
 use std::path::{Component, Path};
 
@@ -48,6 +48,10 @@ enum Step {
     IspSetfile {
         module: String,
         data: String,
+    },
+    /// Firmware or one module set-file from the armv7s H4ISPServices image.
+    H4isp {
+        module: Option<String>,
     },
     /// The CS42L75 codec's speaker protection firmware, from the IM4P
     /// payload of `<board>_CallanFirmware.im4p`.
@@ -208,9 +212,11 @@ impl<'a> Plan<'a> {
         let mut written = Vec::new();
         let mut kernels = HashMap::new();
         let mut setfiles = Setfiles::new(&self.build);
+        let mut cameras = HashMap::new();
         for (output, steps) in &self.build {
             let dest = &output.destination;
-            let bytes = run(output, steps, inputs, &mut kernels, &mut setfiles).context(dest)?;
+            let bytes = run(output, steps, inputs, &mut kernels, &mut setfiles, &mut cameras)
+                .context(dest)?;
             let actual = sha256(&bytes);
             if let Check::Sha256(expected) = &output.check {
                 if !actual.eq_ignore_ascii_case(expected) {
@@ -294,12 +300,22 @@ fn run(
     inputs: &mut Inputs,
     kernels: &mut Kernels,
     setfiles: &mut Setfiles,
+    cameras: &mut HashMap<String, h4isp::Services>,
 ) -> Result<Vec<u8>> {
     let first = output.steps[0].input.as_deref().unwrap_or_default();
-    let mut data = match steps.first() {
+    // The armv7s cache exceeds the normal file limit. Read it once per input,
+    // then retain only the two H4ISP sections for the other sensor modules.
+    let (mut data, steps) = match steps.split_first() {
+        Some((Step::H4isp { module }, rest)) => {
+            if !cameras.contains_key(first) {
+                let cache = inputs.get(first, MAX_DYLD_CACHE)?.bytes;
+                cameras.insert(first.to_owned(), h4isp::Services::from_cache(&cache)?);
+            }
+            (cameras[first].output(module.as_deref())?.to_vec(), rest)
+        }
         // Read once for all outputs, through `setfiles`.
-        Some(Step::IspSetfile { .. }) => Vec::new(),
-        _ => inputs.get(first, MAX_FILE)?.bytes,
+        Some((Step::IspSetfile { .. }, _)) => (Vec::new(), steps),
+        _ => (inputs.get(first, MAX_FILE)?.bytes, steps),
     };
     for step in steps {
         data = match step {
@@ -385,6 +401,9 @@ fn run(
                 }
                 payload.to_vec()
             }
+            Step::H4isp { module } => h4isp::Services::from_cache(&data)?
+                .output(module.as_deref())?
+                .to_vec(),
             Step::Gunzip => gunzip(&data, MAX_FILE)?,
         };
     }
@@ -659,6 +678,13 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             &["build"],
         ),
         "im4p-payload@1" => (Step::Im4pPayload, &[]),
+        "h4isp-from-services@1" if raw.params.contains_key("module") => (
+            Step::H4isp {
+                module: Some(string("module")?),
+            },
+            &["module"],
+        ),
+        "h4isp-from-services@1" => (Step::H4isp { module: None }, &[]),
         "gunzip@1" => (Step::Gunzip, &[]),
         "isp-setfiles-from-dyld-cache@1" => {
             let module = string("module")?;

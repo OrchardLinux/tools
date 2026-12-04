@@ -19,6 +19,7 @@ pub mod fat32;
 pub mod fat32_read;
 pub mod fdt;
 pub mod gpt;
+pub mod h4isp;
 pub mod hfs;
 pub mod hfs_write;
 pub mod iboot;
