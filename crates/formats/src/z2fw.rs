@@ -135,14 +135,15 @@ pub fn from_packet(
         return Err(Error("unexpected touch firmware load address"));
     }
     let calibration = list_or_empty(&config, "Calibration Sequence")?;
-    let por = match config.get("Power Off On Reset") {
-        Some(Value::Bool(b)) => *b,
-        _ => return Err(Error("Power Off On Reset must be a boolean")),
+    let (por, por_bit) = match config.get("Power Off On Reset") {
+        None => (false, 0u32),
+        Some(Value::Bool(b)) => (*b, 1 << 7),
+        Some(_) => return Err(Error("Power Off On Reset must be a boolean")),
     };
     let spi = field(&config, "SPI Config")?;
     let timeout = field(&config, "Boot Timeout")?;
     let words = [
-        ((1 << 9) - 1) | 1 << 11,
+        (((1 << 9) - 1) & !(1 << 7)) | por_bit | 1 << 11,
         uint(field(&config, "Min DMA Transfer Size")?, u32::MAX)?,
         uint(
             field(field(&config, "Z2 Config")?, "Inter Packet Delay")?,
@@ -1511,5 +1512,77 @@ mod tests {
     fn container_pads_records() {
         let c = container(&[(SEND, vec![1, 2, 3])]);
         assert_eq!(c, [le32s(&[MAGIC, 1, SEND, 3]), vec![1, 2, 3, 0]].concat());
+    }
+
+    #[test]
+    fn from_packet_allows_missing_power_off_on_reset() {
+        let make_profile = |por: &str| Profile {
+            profile: Value::Dict(vec![
+                (
+                    "Firmware Config".into(),
+                    Value::String(format!(
+                        "<dict><key>Protocol</key><string>Z2</string>{por}\
+                        <key>Min DMA Transfer Size</key><integer>16</integer>\
+                        <key>Z2 Config</key><dict><key>Inter Packet Delay</key><integer>125</integer></dict>\
+                        <key>SPI Config</key><dict>\
+                        <key>CS Delay</key><integer>10000</integer>\
+                        <key>Clock Phase</key><integer>1</integer>\
+                        <key>Clock Polarity</key><integer>1</integer>\
+                        <key>Word Delay</key><integer>0</integer>\
+                        <key>Clock Period Ms</key><integer>41</integer></dict>\
+                        <key>Boot Timeout</key><dict>\
+                        <key>Normal Boot Ms</key><integer>500</integer>\
+                        <key>First Boot Ms</key><integer>500</integer></dict>\
+                        <key>Boot Sequence</key><array/></dict>"
+                    )),
+                ),
+                (
+                    "PreconstructedBootloadPacketType".into(),
+                    Value::String("K1HBPP14".into()),
+                ),
+                (
+                    "Constructed Firmware".into(),
+                    Value::Data(encode_blob_for(0x100000, b"firmware", 0x104).unwrap()),
+                ),
+            ]),
+        };
+
+        let missing = read_records(&from_packet(&make_profile(""), "K1HBPP14", 0x100000, 0x104).unwrap());
+        assert_eq!(&missing[0].1[..4], &0x97fu32.to_le_bytes());
+        assert_eq!(&missing[0].1[32..36], &0u32.to_le_bytes());
+
+        let present = read_records(
+            &from_packet(
+                &make_profile("<key>Power Off On Reset</key><true/>"),
+                "K1HBPP14",
+                0x100000,
+                0x104,
+            )
+            .unwrap(),
+        );
+        assert_eq!(&present[0].1[..4], &0x9ffu32.to_le_bytes());
+        assert_eq!(&present[0].1[32..36], &1u32.to_le_bytes());
+
+        let off = read_records(
+            &from_packet(
+                &make_profile("<key>Power Off On Reset</key><false/>"),
+                "K1HBPP14",
+                0x100000,
+                0x104,
+            )
+            .unwrap(),
+        );
+        assert_eq!(&off[0].1[..4], &0x9ffu32.to_le_bytes());
+        assert_eq!(&off[0].1[32..36], &0u32.to_le_bytes());
+
+        assert!(
+            from_packet(
+                &make_profile("<key>Power Off On Reset</key><integer>1</integer>"),
+                "K1HBPP14",
+                0x100000,
+                0x104,
+            )
+            .is_err()
+        );
     }
 }
