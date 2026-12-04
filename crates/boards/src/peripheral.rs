@@ -8,12 +8,15 @@ use orchard_cache::store::sha256;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::kernelcache::{self, Kernelcache};
 use orchard_formats::z2fw::{self, Bootloader, Gen1, Profile, N1};
-use orchard_formats::{aop, bluetool, cs42l75, im4p, sgx, trx};
+use orchard_formats::{aop, bluetool, cs42l75, dyld_cache, im4p, isp_setfile, sgx, trx};
 use std::collections::HashMap;
 use std::path::{Component, Path};
 
 /// Inputs and results larger than this are refused.
 const MAX_FILE: u64 = 256 << 20;
+/// The limit for a dyld shared cache file, which is larger: iOS 15's
+/// subcaches run to over 500 MB.
+const MAX_DYLD_CACHE: u64 = 1 << 30;
 /// The Wi-Fi address firmware carries in place of a unit's own. The platform
 /// layer replaces it at boot.
 const PLACEHOLDER_MAC: &str = "02:00:00:00:00:00";
@@ -39,6 +42,13 @@ enum Step {
     /// A gzip file, inflated: the A10 camera ISP's firmware is one in the
     /// system volume.
     Gunzip,
+    /// An A9 camera set-file: the array H6ISP's selector pairs with this
+    /// module's name, from the dyld cache file with H6ISP's code (the input)
+    /// and the one with its data.
+    IspSetfile {
+        module: String,
+        data: String,
+    },
     /// The CS42L75 codec's speaker protection firmware, from the IM4P
     /// payload of `<board>_CallanFirmware.im4p`.
     Cs42l75Clp,
@@ -156,9 +166,11 @@ impl<'a> Plan<'a> {
                 // only be made from inputs that are pinned themselves.
                 let reads = output.steps.iter().flat_map(|step| {
                     let also = match step.name.as_str() {
-                        "trx-add-nvram@1" => step.params.get("nvram").and_then(|v| v.as_str()),
+                        "trx-add-nvram@1" => step.params.get("nvram"),
+                        "isp-setfiles-from-dyld-cache@1" => step.params.get("data"),
                         _ => None,
-                    };
+                    }
+                    .and_then(|v| v.as_str());
                     step.input.as_deref().into_iter().chain(also)
                 });
                 for name in reads {
@@ -195,9 +207,10 @@ impl<'a> Plan<'a> {
     pub fn build(&self, inputs: &mut Inputs, root: &Path) -> Result<Vec<Written>> {
         let mut written = Vec::new();
         let mut kernels = HashMap::new();
+        let mut setfiles = Setfiles::new(&self.build);
         for (output, steps) in &self.build {
             let dest = &output.destination;
-            let bytes = run(output, steps, inputs, &mut kernels).context(dest)?;
+            let bytes = run(output, steps, inputs, &mut kernels, &mut setfiles).context(dest)?;
             let actual = sha256(&bytes);
             if let Check::Sha256(expected) = &output.check {
                 if !actual.eq_ignore_ascii_case(expected) {
@@ -217,16 +230,80 @@ impl<'a> Plan<'a> {
 /// Decoded kernels by input name, so several outputs share one decode.
 type Kernels = HashMap<String, Vec<u8>>;
 
+/// Set-files carved from a pair of dyld cache files (the one with H6ISP's
+/// code, the one with its data), by module. The files are hundreds of MB, so
+/// a pair is read and parsed once, for every set-file the plan takes from
+/// it, and let go.
+#[derive(Default)]
+struct Setfiles {
+    wanted: HashMap<CachePair, Vec<String>>,
+    carved: HashMap<CachePair, HashMap<String, orchard_formats::Result<Vec<u8>>>>,
+}
+
+/// The input names of the dyld cache file with the code, and of the one with
+/// the data.
+type CachePair = (String, String);
+
+impl Setfiles {
+    fn new(build: &[(&Output, Vec<Step>)]) -> Setfiles {
+        let mut setfiles = Setfiles::default();
+        for (output, steps) in build {
+            let code = output.steps[0].input.clone().unwrap_or_default();
+            for step in steps {
+                if let Step::IspSetfile { module, data } = step {
+                    let pair = (code.clone(), data.clone());
+                    setfiles
+                        .wanted
+                        .entry(pair)
+                        .or_default()
+                        .push(module.clone());
+                }
+            }
+        }
+        setfiles
+    }
+
+    fn get(
+        &mut self,
+        inputs: &mut Inputs,
+        code: &str,
+        data: &str,
+        module: &str,
+    ) -> Result<Vec<u8>> {
+        let pair = (code.to_owned(), data.to_owned());
+        if !self.carved.contains_key(&pair) {
+            let text = inputs.get(code, MAX_DYLD_CACHE)?.bytes;
+            let rest = inputs.get(data, MAX_DYLD_CACHE)?.bytes;
+            let cache = dyld_cache::Cache::new(&[&text, &rest])?;
+            let carved = self.wanted.get(&pair).into_iter().flatten().map(|module| {
+                let setfile = isp_setfile::from_dyld_cache(&cache, module);
+                (module.clone(), setfile.map(<[u8]>::to_vec))
+            });
+            self.carved.insert(pair.clone(), carved.collect());
+        }
+        match self.carved[&pair].get(module) {
+            Some(setfile) => Ok(setfile.clone()?),
+            None => unreachable!("the plan's set-files are all carved"),
+        }
+    }
+}
+
 fn run(
     output: &Output,
     steps: &[Step],
     inputs: &mut Inputs,
     kernels: &mut Kernels,
+    setfiles: &mut Setfiles,
 ) -> Result<Vec<u8>> {
     let first = output.steps[0].input.as_deref().unwrap_or_default();
-    let mut data = inputs.get(first, MAX_FILE)?.bytes;
+    let mut data = match steps.first() {
+        // Read once for all outputs, through `setfiles`.
+        Some(Step::IspSetfile { .. }) => Vec::new(),
+        _ => inputs.get(first, MAX_FILE)?.bytes,
+    };
     for step in steps {
         data = match step {
+            Step::IspSetfile { module, data } => setfiles.get(inputs, first, data, module)?,
             Step::Smartio { kext } => {
                 kernelcache::smartio(&Kernelcache::new(kernel(kernels, first, &data)?)?, kext)?
                     .to_vec()
@@ -583,6 +660,17 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
         ),
         "im4p-payload@1" => (Step::Im4pPayload, &[]),
         "gunzip@1" => (Step::Gunzip, &[]),
+        "isp-setfiles-from-dyld-cache@1" => {
+            let module = string("module")?;
+            isp_setfile::magic(&module)?;
+            (
+                Step::IspSetfile {
+                    module,
+                    data: string("data")?,
+                },
+                &["data", "module"],
+            )
+        }
         "cs42l75-clp@1" => (Step::Cs42l75Clp, &[]),
         "smartio-from-kernelcache@1" => (
             Step::Smartio {
@@ -652,6 +740,7 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
     }
     let mut needed = raw.input.iter().chain(match &step {
         Step::TrxAddNvram { nvram } => Some(nvram),
+        Step::IspSetfile { data, .. } => Some(data),
         _ => None,
     });
     if let Some(missing) = needed.find(|n| !recipe.inputs.contains_key(*n)) {
@@ -1075,6 +1164,80 @@ mod tests {
             std::fs::read(root.join("lib/firmware/apple/isp.bin")).unwrap(),
             b"isp firmware"
         );
+    }
+
+    fn setfile_step(module: &str, data: &str) -> catalog::Step {
+        step(
+            "isp-setfiles-from-dyld-cache@1",
+            Some("dyld.2"),
+            &[("module", module), ("data", data)],
+        )
+    }
+
+    #[test]
+    fn the_set_file_step_takes_a_module_and_a_data_input() {
+        let recipe = recipe(&[("dyld.2", b"text"), ("dyld.4", b"data")], vec![]);
+        assert_eq!(
+            parse(&setfile_step("9611_01XX", "dyld.4"), &recipe).unwrap(),
+            Some(Step::IspSetfile {
+                module: "9611_01XX".into(),
+                data: "dyld.4".into(),
+            })
+        );
+        // A module named as in the C string, and a data input the recipe has.
+        assert!(parse(&setfile_step("9611_01", "dyld.4"), &recipe).is_err());
+        assert!(parse(&setfile_step("9611_01XX", "dyld.5"), &recipe).is_err());
+        let mut fewer = setfile_step("9611_01XX", "dyld.4");
+        fewer.params.remove("data");
+        assert!(parse(&fewer, &recipe).is_err());
+        let mut more = setfile_step("9611_01XX", "dyld.4");
+        more.params.insert("size".into(), 16.into());
+        assert!(parse(&more, &recipe).is_err());
+    }
+
+    #[test]
+    fn a_pending_set_file_needs_a_pinned_data_input() {
+        let mut recipe = recipe(&[("dyld.2", b"text"), ("dyld.4", b"data")], vec![]);
+        recipe.outputs.push(Output {
+            destination: "lib/firmware/apple/isp-s8000-set-9611_01.bin".into(),
+            check: Check::Pending("not measured".into()),
+            steps: vec![setfile_step("9611_01XX", "dyld.4")],
+        });
+        assert_eq!(Plan::new(&recipe).unwrap().pending.len(), 1);
+        recipe.inputs.get_mut("dyld.4").unwrap().sha256 = None;
+        let e = Plan::new(&recipe).unwrap_err();
+        assert!(e.message.contains("unpinned input dyld.4"), "{e}");
+    }
+
+    #[test]
+    fn set_files_read_both_cache_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        // Caches with no mappings and no images: both are read and parsed,
+        // and H6ISP is in neither.
+        let mut empty = b"dyld_v1   arm64\0".to_vec();
+        empty.resize(0x200, 0);
+        empty[0x10] = 0xc8;
+        empty[0x11] = 0x01;
+        let mut other = empty.clone();
+        other[0x1ff] = 1;
+        for file in [&empty, &other] {
+            store.put(&Key::Sha256(sha256(file)), file).unwrap();
+        }
+        let recipe = recipe(
+            &[("dyld.2", &empty), ("dyld.4", &other)],
+            vec![output(
+                "lib/firmware/apple/isp-s8000-set-9611_01.bin",
+                b"set-file",
+                vec![setfile_step("9611_01XX", "dyld.4")],
+            )],
+        );
+        let board = board(dir.path());
+        let e = Plan::new(&recipe)
+            .unwrap()
+            .build(&mut Inputs::new(&store, &board, &recipe), dir.path())
+            .unwrap_err();
+        assert!(e.message.contains("no such image"), "{e}");
     }
 
     #[test]
