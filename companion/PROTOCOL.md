@@ -65,6 +65,7 @@ anything else, or a wrong token, closes the connection.
 {"snapshot": {}}
 {"split": {"apfs_bytes": 64000000000, "revision": "…", "replacing": ["…"]}}
 {"remove_snapshot": {"name": "…", "revision": "…"}}
+{"rename_snapshot": {"name": "…", "revision": "…"}}
 {"ping": {}}
 {"log": {}}
 ```
@@ -95,6 +96,14 @@ Answers are `{"ok": …}` or `{"error": {"message": "…"}}`.
   it nor reverts to it) and no operation runs; afterwards it asks APFS for the
   new minimum. The answer can take two minutes: the installer waits that long,
   and reads the layout again after a dropped connection.
+- `rename_snapshot` → the new snapshot, then the iPad restarts. iPadOS 12-14
+  runs from its update snapshot (`layout.systemSnapshot.mountedAsSystem`):
+  resize-apfs's engine renames it to checkra1n's orig-fs, so the next start
+  runs without it, and restarts the device about 3 s after answering. It
+  refuses (nothing renamed, no restart) unless `revision` is the current
+  layout's, the name is the one iPadOS runs from and its boot data names it.
+  The user approves it on the split screen; once the companion answers
+  again after the next start, `remove_snapshot` takes the renamed one.
 - `log` → `{"text": "…"}`: the last 64 KiB of the helper's log (see the
   table above), with seconds since the helper started.
   The installer saves it after connecting, to see where the time between

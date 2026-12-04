@@ -54,23 +54,29 @@ fn earlier_system(gb: u32) -> Vec<Partition> {
 /// split asks before it erases it.
 /// ORCHARD_DEMO_SNAPSHOT=1: iPadOS 12's update snapshot holds the space
 /// (an iPad Air on iPadOS 12.5.8: 32 GB, 13 GB used, APFS's minimum 32 GB),
-/// until the demo removes it.
+/// until the demo removes it. `=running`: iPadOS runs from it until the demo
+/// renames it (restart and remove). `=room`: 64 GB, 20 GB used, 19 GB held,
+/// so the split has room with it too.
 static SNAPSHOT_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SNAPSHOT_RENAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn ipados_layout() -> Layout {
-    if std::env::var_os("ORCHARD_DEMO_SNAPSHOT").is_some() {
+    if let Some(kind) = std::env::var_os("ORCHARD_DEMO_SNAPSHOT") {
         let gone = SNAPSHOT_GONE.load(std::sync::atomic::Ordering::Relaxed);
+        let renamed = SNAPSHOT_RENAMED.load(std::sync::atomic::Ordering::Relaxed);
+        let running = kind == "running" && !renamed;
+        let (total, used, held) = if kind == "room" { (64, 20, 19) } else { (32, 13, 19) };
         return Layout {
-            total_gb: 32,
-            ipados_gb: 32,
-            ipados_used_gb: 13,
-            ipados_floor_gb: if gone { 13 } else { 32 },
+            total_gb: total,
+            ipados_gb: total,
+            ipados_used_gb: used,
+            ipados_floor_gb: if gone { used } else { used + held },
             snapshot: (!gone).then(|| orchard_flow::HeldSnapshot {
-                name: "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483".into(),
-                held_gb: Some(19),
-                removable: true,
-                runs_from: false,
-                floor_after_gb: Some(13),
+                name: if renamed { "orig-fs".into() } else { "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483".into() },
+                held_gb: Some(held),
+                removable: !running,
+                runs_from: running,
+                floor_after_gb: Some(used),
             }),
             outside: Vec::new(),
             outside_bytes: 0,
@@ -174,6 +180,14 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                     due.push((at(5.), Event::IpadosReady { layout: ipados_layout() }));
                 }
                 Effect::RefreshLayout => due.push((at(1.), Event::IpadosReady { layout: ipados_layout() })),
+                // Renamed: the iPad restarts into normal iPadOS; the round into
+                // DFU mode and the start follow as after Continue.
+                Effect::RenameSnapshot { .. } => {
+                    SNAPSHOT_RENAMED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    due.push((at(2.), Event::SnapshotRenamed));
+                    due.push((at(3.), Event::Detached { id: ipad().id }));
+                    due.push((at(6.), attached(UsbMode::Normal)));
+                }
                 Effect::RemoveSnapshot { .. } => {
                     SNAPSHOT_GONE.store(true, std::sync::atomic::Ordering::Relaxed);
                     due.push((at(4.), Event::IpadosReady { layout: ipados_layout() }));

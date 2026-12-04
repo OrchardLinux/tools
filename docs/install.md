@@ -37,11 +37,12 @@ the release. Each file is checked before it is used.
    On iPadOS 12 to 14 a system snapshot (iPadOS's update snapshot, or
    checkra1n's orig-fs) can keep APFS from shrinking far below its size
    although iPadOS uses much less. The run shows what iPadOS uses and what
-   the snapshot holds. When iPadOS doesn't run from the snapshot and it keeps
-   the system from fitting, the run explains it and asks whether to remove
-   it (it can't be undone; apps and data stay); `--remove-snapshot` approves
-   that, also where there is room without it. A snapshot iPadOS runs from is
-   renamed and the device restarted by Resize APFS ([resize.md](resize.md)).
+   the snapshot holds, and asks before the size whether to remove it,
+   whatever the room (it can't be undone; apps and data stay). Where iPadOS
+   runs from the snapshot, it asks whether to restart and remove it: the
+   snapshot is renamed, the device restarts without it, the round into DFU
+   mode and the start follow, and the run removes it without asking again.
+   `--remove-snapshot` or `--yes` answer the question for scripts.
 3. **DFU mode.** To start the install system, orchard restarts the device
    into recovery mode and guides it from there into DFU mode
    ([DFU mode](#dfu-mode)).
@@ -88,11 +89,11 @@ into iPadOS.
 
 Nothing is asked. What no option answers ends the run with exit status 5 and
 names the option: `--yes`, `--password-file`, `--pin-file`, `--split GB`,
-`--remove-snapshot`,
 `--replace` or `--another` (with `--disk`),
 `--apple-id` with `--apple-password-file`. Apple's sign-in code can only be
 typed, so a first sign-in with the Dopamine helper needs a terminal.
-Resizing and SSH are off unless their options are given.
+Resizing and SSH are off unless their options are given, and a system
+snapshot stays unless `--remove-snapshot` or `--yes` is given.
 
 ```sh
 orchard --json install NAME --yes --no-ssh \

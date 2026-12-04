@@ -307,6 +307,16 @@ impl Client {
         Snapshot::parse(raw?)
     }
 
+    /// Renames the system snapshot `name` iPadOS runs from (layout
+    /// `revision`) to checkra1n's orig-fs, so iPadOS starts without it; the
+    /// helper then restarts the iPad (resize-apfs's `renameSnapshot`).
+    pub fn rename_snapshot(&mut self, name: &str, revision: &str) -> Result<()> {
+        self.stream.set_read_timeout(Some(SNAPSHOT_REMOVAL))?;
+        let raw = self.request(json!({"rename_snapshot": {"name": name, "revision": revision}}));
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
+        raw.map(|_| ())
+    }
+
     pub fn split(&mut self, apfs_bytes: i64, revision: &str, replacing: &[String]) -> Result<()> {
         let mut body = json!({"apfs_bytes": apfs_bytes, "revision": revision});
         if !replacing.is_empty() {
@@ -325,6 +335,8 @@ pub enum Job {
     Refresh,
     /// Remove the system snapshot of this name, then report the storage.
     RemoveSnapshot { name: String },
+    /// Rename the system snapshot iPadOS runs from; the iPad restarts.
+    RenameSnapshot { name: String },
     /// Restart the iPad; answers when the companion took the request (or not).
     Restart(Sender<bool>),
 }
@@ -473,6 +485,37 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             layout_pending = true;
                             next_try = Instant::now() + RETRY;
                             let _ = events.send(Event::CompanionLost);
+                        }
+                    }
+                }
+            },
+            Some(Job::RenameSnapshot { name }) => match session.as_mut() {
+                None => {
+                    let _ = events.send(Event::SnapshotRefused("The installer lost the connection to your iPad. Try again.".into()));
+                }
+                Some(s) => {
+                    let revision = s.layout.revision.clone();
+                    match s.client.rename_snapshot(&name, &revision) {
+                        // Renamed; the iPad restarts in a moment and the
+                        // companion goes with it.
+                        Ok(()) => {
+                            eprintln!("companion: renamed snapshot {name}; the iPad restarts");
+                            session = None;
+                            next_try = Instant::now() + RETRY;
+                            let _ = events.send(Event::SnapshotRenamed);
+                        }
+                        Err(e) if e.code == Code::InvalidInput => {
+                            eprintln!("companion: rename snapshot: {e}");
+                            let _ = events.send(Event::SnapshotRefused(e.to_string()));
+                        }
+                        // No answer: it may have been renamed and the iPad be
+                        // restarting. The round into DFU mode follows either
+                        // way; the next layout says what is left.
+                        Err(e) => {
+                            eprintln!("companion: rename snapshot: {e}; going on with the restart");
+                            session = None;
+                            next_try = Instant::now() + RETRY;
+                            let _ = events.send(Event::SnapshotRenamed);
                         }
                     }
                 }
@@ -734,7 +777,7 @@ mod tests {
         let l = parse(raw).layout.flow_layout();
         let snap = l.snapshot.clone().unwrap();
         assert!(snap.runs_from && !snap.removable);
-        assert_eq!(l.max_omarchy_gb_without_snapshot(), None);
+        assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17), "after the restart without it");
     }
 
     #[test]

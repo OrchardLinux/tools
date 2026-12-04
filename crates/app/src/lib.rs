@@ -225,6 +225,9 @@ pub enum DialogKind {
     Replug,
     /// The split erases partitions: confirm (2.3).
     SplitErase,
+    /// Remove the system snapshot, or restart and remove it: confirm
+    /// (8.1c, 8.3g).
+    Snapshot,
     /// ⌘Q / close: "Quit the installer?"
     Quit,
     /// ⌘Q / close while the split or the install runs: not now.
@@ -367,6 +370,8 @@ pub struct Installer {
     pub erase_shown: Option<(orchard_flow::Layout, bool)>,
     /// The split's erase dialog's content, likewise.
     pub split_erase_shown: Option<(orchard_flow::Layout, bool)>,
+    /// The snapshot dialog's content, kept while it fades out.
+    pub snapshot_shown: Option<(orchard_flow::Layout, orchard_flow::SnapshotOffer)>,
     /// The failed asset's dialog's content, likewise: "Try again" clears the
     /// failure while the dialog still fades out.
     pub download_shown: Option<(orchard_flow::assets::Asset, orchard_flow::Cause, String)>,
@@ -412,7 +417,7 @@ impl Installer {
     }
 
     /// Seconds since the window opened, for the device's animations.
-    fn seconds(&self) -> f32 {
+    pub(crate) fn seconds(&self) -> f32 {
         self.started.elapsed().as_secs_f32()
     }
 
@@ -858,6 +863,9 @@ impl Installer {
                 }
                 if let orchard_flow::State::ChooseSplit { layout, approved, .. } = &self.flow.state {
                     self.split_erase_shown = Some((layout.clone(), *approved));
+                    if let Some((_, offer)) = layout.snapshot_offer() {
+                        self.snapshot_shown = Some((layout.clone(), offer));
+                    }
                 }
                 if let Some(failed) = screens::failed_download(self) {
                     self.download_shown = Some(failed);
@@ -903,6 +911,10 @@ impl Installer {
                     this.send(Event::CancelSkip);
                 } else if matches!(this.flow.state, orchard_flow::State::ConfirmErase { .. }) || this.flow.confirming_split {
                     this.send(Event::Cancel);
+                } else if this.flow.confirming_snapshot {
+                    this.send(Event::AskRemoveSnapshot(false));
+                } else if this.flow.confirming_restart {
+                    this.send(Event::AskRestartSnapshot(false));
                 }
             }))
             .on_action(|_: &FocusNext, window, _| {
@@ -1176,6 +1188,7 @@ pub fn run(app: Kind) {
                     finish_hold: None,
                     erase_shown: None,
                     split_erase_shown: None,
+                    snapshot_shown: None,
                     download_shown: None,
                     quitting: None,
                     companion_lost_at: None,
