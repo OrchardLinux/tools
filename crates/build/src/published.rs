@@ -270,6 +270,27 @@ pub fn m1n1(build: &Build) -> Result<Option<PathBuf>> {
     Ok(entry.map(|e| e.join("m1n1.bin")))
 }
 
+/// m1n1's 32-bit build, published beside `m1n1.bin` and made by the same
+/// recipe, or `None` to build it.
+pub fn m1n1_armv7(build: &Build) -> Result<Option<PathBuf>> {
+    const FILE: &str = "m1n1-armv7.macho";
+    let entry = published(
+        build,
+        "m1n1-armv7-published",
+        "32-bit m1n1",
+        &shared_keys(build)?.0,
+        &|keys| {
+            let mut entry = keys["shared"].get("m1n1")?.clone();
+            let files = entry["files"].as_array()?;
+            files.iter().any(|f| f == FILE).then_some(())?;
+            entry["asset"] = json!(FILE);
+            Some(entry)
+        },
+        &|file, stage| crate::link_or_copy(file, &stage.join(FILE)),
+    )?;
+    Ok(entry.map(|e| e.join(FILE)))
+}
+
 /// The published static tools directory for this data's tool recipes, or
 /// `None` to build them.
 pub fn tools(build: &Build) -> Result<Option<PathBuf>> {

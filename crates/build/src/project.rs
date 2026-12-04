@@ -580,7 +580,7 @@ pub fn board(
         Some(board) if choice.device.is_some() => Err(invalid(format!(
             "{board} is not a board of platform {platform}"
         ))),
-        _ if loader == "cascadia" => Err(invalid("select the Cascadia board with --device BOARD")),
+        _ if loader == "cascadia" => Err(invalid("select the 32-bit board with --device BOARD")),
         _ => Ok(None),
     }
 }
@@ -838,6 +838,6 @@ mod tests {
         assert!(pick("small", None, None)
             .unwrap_err()
             .message
-            .contains("Cascadia board"));
+            .contains("32-bit board"));
     }
 }

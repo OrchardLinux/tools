@@ -69,7 +69,7 @@ and the loader into one image.
 | File | Is |
 | --- | --- |
 | `linux.bin` | the image to load |
-| `pongo.bin` | the Pongo to load it through (not for boards Cascadia starts) |
+| `pongo.bin` | the Pongo to load it through (not for the 32-bit boards) |
 | `initramfs.cpio.gz` | the RAM filesystem alone |
 | `build.json`, `linux.bin.json` | what the build and the image were made from |
 | `commands.sh` | what the build ran, as plain commands |

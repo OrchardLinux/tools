@@ -43,15 +43,6 @@ impl Request {
     }
 }
 
-/// m1n1's 32-bit build, which the m1n1 producer writes beside `m1n1.bin`.
-fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
-    let path = m1n1.with_file_name("m1n1-armv7.macho");
-    if !path.is_file() {
-        return Err(Error::new(Code::NotFound, format!("missing component {}", path.display())));
-    }
-    Ok(path)
-}
-
 /// The commit orchard's data is at, and whether it differs from it.
 fn revision(root: &Path) -> Value {
     if root.join(".git").exists() {
@@ -261,7 +252,17 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
             shared.insert("m1n1".to_owned(), json!(absolute(&m1n1)?));
         }
         if request.wants("m1n1-armv7") {
-            shared.insert("m1n1_armv7".to_owned(), json!(absolute(&m1n1_armv7(&m1n1)?)?));
+            // A given or built m1n1 has it beside it; a published one is
+            // a download of its own.
+            let beside = components::m1n1_armv7(&m1n1);
+            let armv7 = match (&request.m1n1, beside) {
+                (None, Err(_)) => match published::m1n1_armv7(build)? {
+                    Some(found) => found,
+                    None => components::m1n1_armv7(&components::build_m1n1(build)?)?,
+                },
+                (_, beside) => beside?,
+            };
+            shared.insert("m1n1_armv7".to_owned(), json!(absolute(&armv7)?));
         }
     }
     if request.wants("pongo") {
