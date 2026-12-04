@@ -13,6 +13,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 - On Linux, running Orchard as root leaves the USB access rule for your
   regular account in place.
+- With the device named (`--ecid`, `--location`), other devices on USB no
+  longer hold the install or launch up: devices running m1n1 or Linux
+  elsewhere don't count, and the ibss route and checkra1n's start of iOS
+  go ahead beside them. checkra1n waits, and stops, while another device
+  it could take is in DFU, recovery or Pongo mode.
 
 ### Command line
 
