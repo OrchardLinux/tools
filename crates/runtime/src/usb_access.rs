@@ -2,7 +2,8 @@
 //! computer: a udev rule for every stage orchard and the windows talk to
 //! (DFU, recovery, Pongo, m1n1, and Orchard's own systems with their serial
 //! consoles), plus write access to the port's `disable` control of a device
-//! in DFU, for the USB port reset after checkm8 (replug.rs).
+//! in DFU, for the USB port reset after checkm8 (replug.rs). ModemManager
+//! is told to leave all of them alone.
 //!
 //! Installed with pkexec (a graphical password prompt) when there is a
 //! desktop session, else sudo. macOS needs none of this.
@@ -29,13 +30,22 @@ const INSTALLED: u16 = 0x1014;
 /// m1n1's proxy, which is a serial port too.
 const M1N1: (u16, u16) = (0x1209, 0x316d);
 const DFU: u16 = 0x1227;
+/// What tells ModemManager to leave a device alone.
+const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
+
+/// Whether the installed rule keeps ModemManager away from the device.
+pub fn keeps_modemmanager_away() -> bool {
+    std::fs::read_to_string(RULES).is_ok_and(|rule| rule.contains(MM_IGNORE))
+}
 
 /// The rule file for this group.
 pub fn rules(group: &str) -> Result<String> {
     if group.is_empty() || !group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err(Error::new(Code::InvalidInput, format!("unsupported group name: {group}")));
     }
-    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\"");
+    // ModemManager probes every new serial port as a modem: on Orchard's
+    // consoles and m1n1's proxy that garbles logins and proxy commands.
+    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\", {MM_IGNORE}");
     let mut lines = vec!["# Orchard: the device's USB stages and m1n1, with their serial consoles, for the logged-in user.".to_owned()];
     let devices = PRODUCTS.iter().map(|product| (APPLE, *product, WITH_CONSOLE.contains(product))).chain([(M1N1.0, M1N1.1, true)]);
     for (vendor, product, console) in devices {
@@ -202,6 +212,8 @@ mod tests {
         // m1n1's proxy and the systems' consoles are serial ports as well.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1209\", ATTR{idProduct}==\"316d\""));
         assert_eq!(r.matches("SUBSYSTEM==\"tty\"").count(), 6);
+        // ModemManager leaves every one of them alone.
+        assert_eq!(r.matches("ENV{ID_MM_DEVICE_IGNORE}=\"1\"").count(), r.matches("TAG+=\"uaccess\"").count());
         // An installed system's 0x1014 only with an Orchard serial: real Apple
         // hardware presents it too.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1014\", ATTR{serial}==\"*BOARD:*\", MODE=\"0660\""));
