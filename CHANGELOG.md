@@ -9,11 +9,24 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- On Linux, running Orchard as root leaves the USB access rule for your
+  regular account in place.
+
 ### Command line
 
 - `orchard build` makes RAM payloads for the 32-bit boards without a
   Cascadia profile, such as the iPad 4: the kernel goes behind m1n1's 32-bit
   build, as `orchard run` starts them.
+
+- A 32-bit board whose firmware is not encrypted, such as the iPad 4 on
+  iOS 10.3.4, boots past its iBSS after a Pico's checkm8: Orchard sends
+  the plain iBEC there instead of stopping for an encrypted one.
+
+- Touch firmware builds for the iPad Pro 9.7-inch Cellular (J128), whose
+  touch settings leave out the "Power Off On Reset" flag. Firmware for
+  devices whose settings carry the flag is unchanged.
 
 ## [0.3.16] - 2026-12-03
 
