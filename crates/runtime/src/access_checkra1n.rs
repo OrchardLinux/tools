@@ -113,21 +113,51 @@ fn ssh_answers(ecid: Option<&str>) -> Result<Option<String>> {
     Ok(udid.filter(|u| greets(u)))
 }
 
-/// Other devices checkra1n would take or disturb: it has no way to be told
-/// which device it is for, and goes for any in DFU mode. Recovery mode and
-/// Pongo count too (it starts devices from there). `ecid` and `at` (the
-/// target's port) say which one is ours.
-fn in_checkra1ns_way(ecid: Option<&str>, at: Option<&str>) -> Vec<String> {
+/// The modes checkra1n takes a device in, or starts it from.
+fn checkra1n_takes(mode: orchard_usb::Mode) -> bool {
+    matches!(mode, orchard_usb::Mode::Dfu | orchard_usb::Mode::Recovery | orchard_usb::Mode::Pongo)
+}
+
+/// The target's port in `listing`, what it is known by in the modes that
+/// don't tell an ECID: the device in DFU mode with `ecid`, or, without an
+/// ECID, the one device checkra1n could take (the target, as the route
+/// has always required one there).
+fn target_port(listing: &[orchard_usb::Device], ecid: Option<&str>) -> Option<String> {
+    match ecid {
+        Some(e) => listing
+            .iter()
+            .find(|d| d.mode == orchard_usb::Mode::Dfu && d.identity.ecid.as_deref().is_some_and(|k| crate::ecid_key(k) == crate::ecid_key(e)))
+            .map(|d| d.location.clone()),
+        None => {
+            let mut takeable = listing.iter().filter(|d| checkra1n_takes(d.mode));
+            match (takeable.next(), takeable.next()) {
+                (Some(d), None) => Some(d.location.clone()),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Other devices in `listing` checkra1n would take or disturb: it has no
+/// way to be told which device it is for, and goes for any in DFU mode.
+/// Recovery mode and Pongo count too (it starts devices from there). `ecid`
+/// and `at` (the target's port) say which one is ours; the target itself is
+/// never counted.
+fn in_the_way(listing: &[orchard_usb::Device], ecid: Option<&str>, at: Option<&str>) -> Vec<String> {
     let ours = |d: &orchard_usb::Device| match (d.identity.ecid.as_deref(), ecid) {
         (Some(a), Some(b)) => crate::ecid_key(a) == crate::ecid_key(b),
         _ => at.is_some_and(|at| d.location == at),
     };
-    orchard_usb::list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|d| matches!(d.mode, orchard_usb::Mode::Dfu | orchard_usb::Mode::Recovery | orchard_usb::Mode::Pongo) && !ours(d))
+    listing
+        .iter()
+        .filter(|d| checkra1n_takes(d.mode) && !ours(d))
         .map(|d| format!("{} in {} mode at {}", d.product.clone().unwrap_or_else(|| "a device".into()), d.mode.as_str(), d.location))
         .collect()
+}
+
+/// [`in_the_way`], on the devices on USB now.
+fn in_checkra1ns_way(ecid: Option<&str>, at: Option<&str>) -> Vec<String> {
+    in_the_way(&orchard_usb::list().unwrap_or_default(), ecid, at)
 }
 
 /// usbmuxd is not running: on Linux it may start only once iOS is on USB.
@@ -164,12 +194,9 @@ fn timed_out(log: &str, usbmuxd_down: Option<Error>) -> Error {
 /// Runs checkra1n until the device's SSH server answers, and returns the
 /// device's UDID.
 fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
-    // The target's port, while it is in DFU mode: what it is known by in
-    // the modes that don't tell an ECID.
-    let at: Option<String> = orchard_usb::list().unwrap_or_default().into_iter().find_map(|d| {
-        let named = ecid.is_some_and(|e| d.identity.ecid.as_deref().is_some_and(|k| crate::ecid_key(k) == crate::ecid_key(e)));
-        (d.mode == orchard_usb::Mode::Dfu && named).then(|| d.location.clone())
-    });
+    // The target's port: what it is known by in the modes that don't tell
+    // an ECID. Without it, the target would count as a device in the way.
+    let at = target_port(&orchard_usb::list().unwrap_or_default(), ecid);
     // checkra1n takes any device in DFU mode: it only starts once ours is
     // the only one it could take. Others are waited for, a minute at most.
     let clear = Instant::now() + Duration::from_secs(60);
@@ -633,6 +660,49 @@ fn round(executor: &Executor, soc: &str, app: &Older, say: &dyn Fn(&str), done: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usb(mode: orchard_usb::Mode, location: &str, ecid: Option<&str>) -> orchard_usb::Device {
+        orchard_usb::Device {
+            mode,
+            system: None,
+            location: location.into(),
+            product: None,
+            identity: orchard_usb::Identity { ecid: ecid.map(str::to_owned), ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn without_an_ecid_the_lone_device_in_dfu_mode_is_the_target() {
+        use orchard_usb::Mode;
+        // orchard resize on iOS 12 to 14 names no device: the one in DFU
+        // mode is the target, also once it is in Pongo or recovery mode.
+        let listing = [usb(Mode::Dfu, "0x1100000", None), usb(Mode::Normal, "0x1200000", Some("0xAA"))];
+        let at = target_port(&listing, None);
+        assert_eq!(at.as_deref(), Some("0x1100000"));
+        assert!(in_the_way(&listing, None, at.as_deref()).is_empty());
+        assert!(in_the_way(&[usb(Mode::Pongo, "0x1100000", None)], None, at.as_deref()).is_empty());
+        // A second device checkra1n could take still counts.
+        let two = [usb(Mode::Dfu, "0x1100000", None), usb(Mode::Recovery, "0x1300000", None)];
+        assert_eq!(target_port(&two, None), None);
+        assert_eq!(in_the_way(&two, None, at.as_deref()).len(), 1);
+    }
+
+    #[test]
+    fn with_an_ecid_only_other_devices_checkra1n_could_take_count() {
+        use orchard_usb::Mode;
+        let listing = [
+            usb(Mode::Dfu, "0x1100000", Some("0x0011223344556677")),
+            usb(Mode::Dfu, "0x1200000", Some("0x00AABBCCDDEEFF00")),
+            usb(Mode::Normal, "0x1300000", Some("0x0099887766554433")),
+            usb(Mode::M1n1, "0x1400000", None),
+        ];
+        let at = target_port(&listing, Some("11223344556677"));
+        assert_eq!(at.as_deref(), Some("0x1100000"));
+        let way = in_the_way(&listing, Some("11223344556677"), at.as_deref());
+        assert_eq!(way, ["a device in dfu mode at 0x1200000"]);
+        // The target in Pongo, which tells no ECID, is known by its port.
+        assert!(in_the_way(&[usb(Mode::Pongo, "0x1100000", None)], Some("11223344556677"), at.as_deref()).is_empty());
+    }
 
     #[test]
     fn device_paths_are_quoted_and_executables_told_apart() {
