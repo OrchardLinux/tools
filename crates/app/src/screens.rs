@@ -258,17 +258,52 @@ pub fn trouble_link(cx: &mut Context<Installer>) -> impl IntoElement {
 }
 
 pub(crate) fn trouble(cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
-    pressable(link("trouble"), link_ring, cx, |this, _, cx| {
+    let frame = pressable(link("trouble"), link_ring, cx, |this, _, cx| {
         this.trouble = true;
         cx.notify();
-    })
-    .flex()
+    });
+    link_look(frame, "life-buoy", "Having trouble?", Tone::Accent)
+}
+
+/// A link's colour (the designs' Link component, `tone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Help, as "Having trouble?".
+    Accent,
+    /// Another way, as "Options" and "Details".
+    Muted,
+    /// Something that can't be undone, as "Remove snapshot…".
+    Danger,
+}
+
+impl Tone {
+    fn color(self) -> Hsla {
+        c(match self {
+            Tone::Accent => BLUE,
+            Tone::Muted => MUTED,
+            Tone::Danger => RED,
+        })
+    }
+}
+
+/// The designs' Link: a 15 px icon and mono text in its tone, on a link
+/// frame (`link`, made pressable by the caller). Every link looks like this.
+pub fn link_look(frame: gpui::Stateful<Div>, icon_name: &str, label: impl Into<SharedString>, tone: Tone) -> gpui::Stateful<Div> {
+    let color = tone.color();
+    frame
+        .flex()
         .flex_row()
         .items_center()
         .gap(px(6.))
         .py(px(4.))
-        .child(icon("life-buoy", 15., c(BLUE)))
-        .child(div().font_family(MONO).text_size(px(12.)).text_color(c(BLUE)).child("Having trouble?"))
+        .child(icon(icon_name, 15., color))
+        .child(div().font_family(MONO).text_size(px(12.)).text_color(color).child(label.into()))
+}
+
+/// A Link that sends a flow event.
+pub fn event_link(id: &'static str, icon_name: &str, label: impl Into<SharedString>, tone: Tone, event: Event, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
+    let frame = pressable(link(id), link_ring, cx, move |this, _, _| this.send(event.clone()));
+    link_look(frame, icon_name, label, tone)
 }
 
 /// The header of a round into DFU mode: "Put your iPad in DFU mode", the
@@ -401,6 +436,12 @@ fn mode_word(mode: UsbMode) -> Option<&'static str> {
         UsbMode::M1n1 => "m1n1",
         UsbMode::Install | UsbMode::Installed => "Linux",
     })
+}
+
+/// The designs' Status: what the window waits for, with the spinner. Every
+/// waiting state shows it.
+pub fn status(text: impl Into<SharedString>, seconds: f32) -> Div {
+    waiting_line(text, seconds)
 }
 
 /// What the window waits for, with a small spinner.
@@ -727,7 +768,11 @@ pub fn overlay(installer: &Installer, cx: &mut Context<Installer>) -> Option<Any
         crate::DialogKind::SplitErase => {
             let (layout, approved) = installer.split_erase_shown.clone()?;
             let (connected, stuck) = (installer.flow.companion, installer.link_stuck());
-            crate::install_screens::split_erase_dialog(&layout, approved, connected, stuck, &focus, cx)
+            crate::install_screens::split_erase_dialog(&layout, approved, connected, stuck, installer.seconds(), &focus, cx)
+        }
+        crate::DialogKind::Snapshot => {
+            let (layout, offer) = installer.snapshot_shown.clone()?;
+            crate::install_screens::snapshot_dialog(&layout, offer, &focus, cx)
         }
         crate::DialogKind::Erase => {
             let (layout, approved) = installer.erase_shown.clone()?;
@@ -796,6 +841,10 @@ fn with_default_on_enter(dialog: Div, cx: &mut Context<Installer>) -> Div {
             this.send(Event::CancelSkip);
         } else if matches!(this.flow.state, State::ConfirmErase { .. }) || this.flow.confirming_split {
             this.send(Event::Cancel);
+        } else if this.flow.confirming_snapshot {
+            this.send(Event::AskRemoveSnapshot(false));
+        } else if this.flow.confirming_restart {
+            this.send(Event::AskRestartSnapshot(false));
         }
         cx.stop_propagation();
     }))
@@ -831,6 +880,8 @@ pub fn open_dialog(installer: &Installer) -> Option<crate::DialogKind> {
         Some(crate::DialogKind::Erase)
     } else if installer.flow.confirming_split {
         Some(crate::DialogKind::SplitErase)
+    } else if installer.flow.confirming_snapshot || installer.flow.confirming_restart {
+        Some(crate::DialogKind::Snapshot)
     } else if installer.flow.boot_stalled {
         Some(crate::DialogKind::Replug)
     } else {
@@ -840,14 +891,13 @@ pub fn open_dialog(installer: &Installer) -> Option<crate::DialogKind> {
 
 /// The "Options" link beside a screen's buttons.
 pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
-    pressable(link("options"), link_ring, cx, move |this, _, cx| {
+    let frame = pressable(link("options"), link_ring, cx, move |this, _, cx| {
         this.options_menu = None;
         this.options_tip = None;
         this.options_open = Some(kind);
         cx.notify();
-    })
-    .py(px(4.))
-    .child(div().text_size(px(14.)).text_color(c(MUTED)).child("Options"))
+    });
+    link_look(frame, "sliders-horizontal", "Options", Tone::Muted)
 }
 
 /// 2.4 and 10.3: how the helper, or the system, is started. A choice that

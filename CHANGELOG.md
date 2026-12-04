@@ -11,6 +11,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- On iPadOS 12 to 14 the split no longer shows a system snapshot's space as
+  used: an iPad with 11 GB in use used to read "32 GB used" and "can spare
+  0 GB". The split screen and the terminal show what the snapshot holds and
+  offer to remove it, whatever the room. Where iPadOS runs from it, the
+  installer restarts the iPad without it, walks you through starting it
+  again and then removes it. Thanks to ionutm87.
+
 - A long storage split finishes in one go: iOS no longer stops the
   phone's helper partway for using too much memory, which ended the split
   with "The previous worker returned after the helper restarted" until a

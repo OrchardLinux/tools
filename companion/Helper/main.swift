@@ -400,6 +400,30 @@ final class Server: @unchecked Sendable {
                         try reply(fd, okJSON: data)
                         // The copy shows the running split from now on.
                         publish(try? engine.snapshot())
+                    case "remove_snapshot":
+                        // iPadOS 12-14: the system snapshot that keeps APFS from shrinking,
+                        // which the user approved removing. The engine checks it again (the
+                        // layout's revision, the name, that iPadOS neither runs from it nor
+                        // reverts to it) and inspects the storage afterwards.
+                        guard let name = args["name"] as? String, !name.isEmpty,
+                              let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
+                        else { throw ResizeError("Removing a snapshot needs its name and the layout's revision.") }
+                        log("removing the snapshot \(name)")
+                        let snapshot = try engine.removeSnapshot(SnapshotRequest(revision: revision, name: name))
+                        log("removed the snapshot \(name)")
+                        try reply(fd, okJSON: JSONEncoder().encode(snapshot))
+                        publish(snapshot)
+                    case "rename_snapshot":
+                        // iPadOS 12-14 runs from its update snapshot: renamed (to
+                        // checkra1n's orig-fs) so the next start runs without it,
+                        // which the user approved. The engine checks it again,
+                        // answers, then restarts the device itself.
+                        guard let name = args["name"] as? String, !name.isEmpty,
+                              let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
+                        else { throw ResizeError("Renaming a snapshot needs its name and the layout's revision.") }
+                        log("renaming the snapshot \(name); the device restarts")
+                        let snapshot = try engine.renameSnapshot(SnapshotRequest(revision: revision, name: name))
+                        try reply(fd, okJSON: JSONEncoder().encode(snapshot))
                     default: throw ResizeError("Unknown request.")
                     }
                 } catch {

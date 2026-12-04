@@ -99,7 +99,7 @@ const NARROWEST: usize = 6;
 
 /// `text` in pieces of at most `width` columns, broken after a space, `/`
 /// or `-` where there is one, else anywhere.
-fn wrapped(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrapped(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut rest = text;
     while UnicodeWidthStr::width(rest) > width {

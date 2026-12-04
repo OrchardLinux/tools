@@ -3,7 +3,7 @@
 //! storage layout and the split's progress to the flow as events.
 use crate::usbmux;
 use orchard_cache::{Code, Error, Result};
-use orchard_flow::{Device, Event, Layout, Partition};
+use orchard_flow::{Device, Event, HeldSnapshot, Layout, Partition};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -16,6 +16,9 @@ pub const PORT: u16 = 49720;
 const PROTOCOL: u64 = 1;
 const PING: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_secs(5);
+/// How long removing a system snapshot may take before the installer reads
+/// the storage again instead (the helper allows itself 120 s).
+const SNAPSHOT_REMOVAL: Duration = Duration::from_secs(150);
 
 fn fail(message: impl Into<String>) -> Error {
     Error::new(Code::Network, message.into())
@@ -64,8 +67,27 @@ pub struct StorageLayout {
     pub minimum_container_bytes: Option<i64>,
     #[serde(default)]
     pub issue: Option<String>,
+    /// The system snapshot that can hold APFS's minimum up (iOS 12-14).
+    #[serde(default)]
+    pub system_snapshot: Option<SystemSnapshot>,
     #[serde(skip)]
     backing: Option<usize>,
+}
+
+/// resize-apfs's `SystemSnapshot`: iOS's update snapshot or checkra1n's
+/// orig-fs on iOS 12-14, whose blocks stay where they are, so APFS can't
+/// shrink below them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSnapshot {
+    pub name: String,
+    pub present: bool,
+    pub removable: bool,
+    /// How much it raises APFS's minimum, as resize-apfs estimates it.
+    #[serde(default)]
+    pub held_bytes: Option<i64>,
+    #[serde(default)]
+    pub mounted_as_system: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,7 +112,34 @@ pub struct Snapshot {
     pub operation: Option<Operation>,
 }
 
+impl Snapshot {
+    fn parse(raw: Value) -> Result<Snapshot> {
+        let mut snapshot: Snapshot =
+            serde_json::from_value(raw.clone()).map_err(|e| fail(format!("unreadable snapshot: {e}")))?;
+        snapshot.layout = snapshot.layout.resolve(&raw["layout"])?;
+        Ok(snapshot)
+    }
+}
+
 impl StorageLayout {
+    /// The numbers the split is sized from, for the run log.
+    pub fn describe(&self) -> String {
+        let snapshot = match &self.system_snapshot {
+            None => "none reported".to_owned(),
+            Some(s) => format!(
+                "{} (present {}, removable {}, holds {:?} bytes, iPadOS runs from it {:?})",
+                s.name, s.present, s.removable, s.held_bytes, s.mounted_as_system
+            ),
+        };
+        format!(
+            "storage: splittable {} bytes, APFS container {} bytes, allocated {} bytes, APFS minimum {:?} bytes; system snapshot: {snapshot}",
+            self.splittable_bytes(),
+            self.container_bytes,
+            self.allocated_bytes,
+            self.minimum_container_bytes
+        )
+    }
+
     fn apfs(&self) -> Option<&StoragePartition> {
         self.backing.map(|i| &self.partitions[i])
     }
@@ -114,13 +163,33 @@ impl StorageLayout {
         (self.last_usable_lba - apfs.first_lba + 1) * self.sector_size
     }
 
-    /// The flow's view: iPadOS keeps at least what APFS reports as its
-    /// smallest size; everything after it becomes Omarchy A's.
+    /// The flow's view: iPadOS uses what APFS has allocated, and keeps at
+    /// least what APFS reports as its smallest size (more than it uses where
+    /// a system snapshot holds blocks); everything after it becomes Omarchy A's.
     pub fn flow_layout(&self) -> Layout {
         let gb = |b: i64| (b.max(0) as f64 / 1e9).round() as u32;
         let up = |b: i64| (b.max(0) as f64 / 1e9).ceil() as u32;
         let apfs = self.apfs().unwrap();
-        let used = self.allocated_bytes.max(self.minimum_container_bytes.unwrap_or(0));
+        let floor = self.allocated_bytes.max(self.minimum_container_bytes.unwrap_or(0));
+        // A snapshot can't hold more than APFS's minimum keeps above what is
+        // allocated. Reported so after its removal (resize-apfs's engine can
+        // answer its scan from before), it is gone: APFS's own minimum decides.
+        let stale = |s: &&SystemSnapshot| match (self.minimum_container_bytes, s.held_bytes) {
+            (Some(minimum), Some(held)) => held > minimum - self.allocated_bytes + 1_000_000_000,
+            _ => false,
+        };
+        let snapshot = self.system_snapshot.as_ref().filter(|s| s.present).filter(|s| !stale(s)).map(|s| HeldSnapshot {
+            name: s.name.clone(),
+            held_gb: s.held_bytes.map(gb),
+            removable: s.removable,
+            runs_from: s.mounted_as_system == Some(true),
+            // APFS's minimum without what the snapshot holds, never below
+            // what iPadOS has allocated (resize-apfs's estimate, rounded up).
+            floor_after_gb: match (self.minimum_container_bytes, s.held_bytes) {
+                (Some(minimum), Some(held)) => Some(up(self.allocated_bytes.max(minimum - held))),
+                _ => None,
+            },
+        });
         let outside = self
             .partitions
             .iter()
@@ -134,7 +203,9 @@ impl StorageLayout {
         Layout {
             total_gb: gb(self.splittable_bytes()),
             ipados_gb: gb((apfs.last_lba - apfs.first_lba + 1) * self.sector_size),
-            ipados_used_gb: up(used),
+            ipados_used_gb: up(self.allocated_bytes),
+            ipados_floor_gb: up(floor),
+            snapshot,
             outside,
             outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
         }
@@ -222,10 +293,28 @@ impl Client {
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
         let raw = self.request(json!({"snapshot": {}}))?;
-        let mut snapshot: Snapshot =
-            serde_json::from_value(raw.clone()).map_err(|e| fail(format!("unreadable snapshot: {e}")))?;
-        snapshot.layout = snapshot.layout.resolve(&raw["layout"])?;
-        Ok(snapshot)
+        Snapshot::parse(raw)
+    }
+
+    /// Removes the system snapshot `name` of the layout `revision` (the one
+    /// the user saw) and answers the storage as it is then. The helper
+    /// remounts the system volume, removes it and asks APFS for its new
+    /// minimum, which can take minutes (resize-apfs#34).
+    pub fn remove_snapshot(&mut self, name: &str, revision: &str) -> Result<Snapshot> {
+        self.stream.set_read_timeout(Some(SNAPSHOT_REMOVAL))?;
+        let raw = self.request(json!({"remove_snapshot": {"name": name, "revision": revision}}));
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
+        Snapshot::parse(raw?)
+    }
+
+    /// Renames the system snapshot `name` iPadOS runs from (layout
+    /// `revision`) to checkra1n's orig-fs, so iPadOS starts without it; the
+    /// helper then restarts the iPad (resize-apfs's `renameSnapshot`).
+    pub fn rename_snapshot(&mut self, name: &str, revision: &str) -> Result<()> {
+        self.stream.set_read_timeout(Some(SNAPSHOT_REMOVAL))?;
+        let raw = self.request(json!({"rename_snapshot": {"name": name, "revision": revision}}));
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(10)));
+        raw.map(|_| ())
     }
 
     pub fn split(&mut self, apfs_bytes: i64, revision: &str, replacing: &[String]) -> Result<()> {
@@ -244,6 +333,10 @@ pub enum Job {
     Split { omarchy_gb: u32 },
     /// Read the storage again and report it.
     Refresh,
+    /// Remove the system snapshot of this name, then report the storage.
+    RemoveSnapshot { name: String },
+    /// Rename the system snapshot iPadOS runs from; the iPad restarts.
+    RenameSnapshot { name: String },
     /// Restart the iPad; answers when the companion took the request (or not).
     Restart(Sender<bool>),
 }
@@ -309,6 +402,9 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
     // reconnect, which may find it already done (the connection can drop
     // while the iPad works).
     let mut split_pending = false;
+    // A snapshot removal whose answer didn't come (the connection dropped or
+    // timed out): the layout is reported again after the reconnect.
+    let mut layout_pending = false;
     let mut next_try = Instant::now();
     let mut last_error = String::new();
     let (mut last_ping, mut last_poll) = (Instant::now(), Instant::now());
@@ -364,6 +460,66 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 let ok = session.as_mut().is_some_and(|s| s.client.restart().map_err(|e| eprintln!("companion: restart: {e}")).is_ok());
                 let _ = done.send(ok);
             }
+            Some(Job::RemoveSnapshot { name }) => match session.as_mut() {
+                None => {
+                    let _ = events.send(Event::SnapshotRefused("The installer lost the connection to your iPad. Try again.".into()));
+                }
+                Some(s) => {
+                    let revision = s.layout.revision.clone();
+                    match s.client.remove_snapshot(&name, &revision) {
+                        Ok(fresh) => {
+                            eprintln!("companion: removed snapshot {name}; {}", fresh.layout.describe());
+                            s.layout = fresh.layout;
+                            let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                        }
+                        // The helper's answer: it didn't remove it.
+                        Err(e) if e.code == Code::InvalidInput => {
+                            eprintln!("companion: remove snapshot: {e}");
+                            let _ = events.send(Event::SnapshotRefused(e.to_string()));
+                        }
+                        // No answer: it may have been removed all the same.
+                        // Read the storage again once reconnected.
+                        Err(e) => {
+                            eprintln!("companion: remove snapshot: {e}; reading the storage again");
+                            session = None;
+                            layout_pending = true;
+                            next_try = Instant::now() + RETRY;
+                            let _ = events.send(Event::CompanionLost);
+                        }
+                    }
+                }
+            },
+            Some(Job::RenameSnapshot { name }) => match session.as_mut() {
+                None => {
+                    let _ = events.send(Event::SnapshotRefused("The installer lost the connection to your iPad. Try again.".into()));
+                }
+                Some(s) => {
+                    let revision = s.layout.revision.clone();
+                    match s.client.rename_snapshot(&name, &revision) {
+                        // Renamed; the iPad restarts in a moment and the
+                        // companion goes with it.
+                        Ok(()) => {
+                            eprintln!("companion: renamed snapshot {name}; the iPad restarts");
+                            session = None;
+                            next_try = Instant::now() + RETRY;
+                            let _ = events.send(Event::SnapshotRenamed);
+                        }
+                        Err(e) if e.code == Code::InvalidInput => {
+                            eprintln!("companion: rename snapshot: {e}");
+                            let _ = events.send(Event::SnapshotRefused(e.to_string()));
+                        }
+                        // No answer: it may have been renamed and the iPad be
+                        // restarting. The round into DFU mode follows either
+                        // way; the next layout says what is left.
+                        Err(e) => {
+                            eprintln!("companion: rename snapshot: {e}; going on with the restart");
+                            session = None;
+                            next_try = Instant::now() + RETRY;
+                            let _ = events.send(Event::SnapshotRenamed);
+                        }
+                    }
+                }
+            },
             Some(Job::Refresh) => match session.as_mut().map(|s| s.client.snapshot().map(|f| (f, s))) {
                 Some(Ok((fresh, s))) => {
                     s.layout = fresh.layout;
@@ -395,6 +551,9 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         let splitting = running.is_some() || split_pending;
                         if announced {
                             let _ = events.send(Event::CompanionBack);
+                            if std::mem::take(&mut layout_pending) {
+                                let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
+                            }
                         } else if let Some(op) = running {
                             // A split this run didn't start is running (the
                             // installer was closed during it): watch it again.
@@ -499,6 +658,7 @@ fn open(socket: &Path, t: &Target) -> Result<Opened> {
         Ok(s) => s,
         Err(e) => return Ok(Opened::NotYet(e.to_string())),
     };
+    eprintln!("companion: {}", snapshot.layout.describe());
     if let Some(issue) = &snapshot.layout.issue {
         return Ok(Opened::Refused(issue.clone()));
     }
@@ -538,9 +698,86 @@ mod tests {
     fn the_engine_layout_becomes_the_flow_layout() {
         let s = parse(snapshot());
         let l = s.layout.flow_layout();
-        assert_eq!((l.total_gb, l.ipados_gb, l.ipados_used_gb), (32, 32, 20), "iPadOS keeps APFS's minimum");
+        assert_eq!((l.total_gb, l.ipados_gb, l.ipados_used_gb), (32, 32, 19), "used is what APFS has allocated");
+        assert_eq!(l.ipados_kept_gb(), 20, "iPadOS keeps APFS's minimum");
         assert!(l.outside.is_empty());
+        assert!(l.snapshot.is_none());
         assert_eq!(l.max_omarchy_gb(), 10);
+    }
+
+    /// Ionuț's iPad Air (J71, iPadOS 12.5.8, checkra1n 0.12.4), as its
+    /// companion reported it on 3 December 2026: 12.6 GB allocated, but iPadOS's
+    /// update snapshot holds APFS's minimum at 31.7 of 32 GB.
+    fn j71_ios12() -> Value {
+        let mut raw = snapshot();
+        let layout = &mut raw["layout"];
+        layout["sectorSize"] = json!(4096);
+        layout["lastUsableLBA"] = json!(7_812_494);
+        layout["partitions"] = json!([
+            {"id": "B", "name": "Container", "bsdName": "disk0s1", "kind": "apfs", "firstLBA": 8, "lastLBA": 7_812_487, "typeGUID": "x", "contents": "APFS"}
+        ]);
+        layout["containerBytes"] = json!(31_999_918_080u64);
+        layout["allocatedBytes"] = json!(12_638_662_656u64);
+        layout["minimumContainerBytes"] = json!(31_711_035_392u64);
+        layout["systemSnapshot"] = json!({
+            "name": "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483",
+            "present": true, "removable": true, "heldBytes": 18_998_099_968u64
+        });
+        raw
+    }
+
+    #[test]
+    fn a_system_snapshot_is_held_space_not_used_space() {
+        let s = parse(j71_ios12());
+        assert_eq!(s.layout.splittable_bytes(), 31_999_946_752);
+        let l = s.layout.flow_layout();
+        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_kept_gb(), l.held_gb()), (32, 13, 32, 19), "13 GB used, the rest held");
+        assert_eq!(l.max_omarchy_gb(), 0, "no more than APFS can shrink to");
+        let snap = l.snapshot.clone().unwrap();
+        assert!(snap.removable && !snap.runs_from);
+        assert_eq!((snap.held_gb, snap.floor_after_gb), (Some(19), Some(13)));
+        assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17));
+        // The split itself never goes below APFS's minimum while it is there.
+        assert!(s.layout.apfs_bytes_for(10).is_err());
+        assert!(s.layout.describe().contains("allocated 12638662656 bytes, APFS minimum Some(31711035392) bytes"));
+    }
+
+    #[test]
+    fn once_the_snapshot_is_gone_the_split_has_room() {
+        let mut raw = j71_ios12();
+        raw["layout"]["minimumContainerBytes"] = json!(12_713_000_960u64);
+        raw["layout"]["systemSnapshot"] = Value::Null;
+        let s = parse(raw);
+        let l = s.layout.flow_layout();
+        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 13, 17));
+        assert!(l.snapshot.is_none());
+        assert!(s.layout.apfs_bytes_for(17).is_ok());
+    }
+
+    /// The J71's answer to remove_snapshot (3 December 2026): APFS's minimum
+    /// fell to 13.1 GB, but the engine still listed the snapshot as before.
+    #[test]
+    fn a_removed_snapshot_reported_as_before_is_gone_by_apfs_minimum() {
+        let mut raw = j71_ios12();
+        raw["layout"]["allocatedBytes"] = json!(12_642_488_320u64);
+        raw["layout"]["minimumContainerBytes"] = json!(13_134_462_976u64);
+        raw["layout"]["systemSnapshot"]["heldBytes"] = json!(18_981_322_752u64);
+        let s = parse(raw);
+        let l = s.layout.flow_layout();
+        assert!(l.snapshot.is_none(), "it can't hold 19 GB under a 13.1 GB minimum");
+        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 14, 16));
+        assert!(s.layout.apfs_bytes_for(16).is_ok());
+    }
+
+    #[test]
+    fn a_snapshot_ios_runs_from_is_reported_but_not_removable() {
+        let mut raw = j71_ios12();
+        raw["layout"]["systemSnapshot"]["removable"] = json!(false);
+        raw["layout"]["systemSnapshot"]["mountedAsSystem"] = json!(true);
+        let l = parse(raw).layout.flow_layout();
+        let snap = l.snapshot.clone().unwrap();
+        assert!(snap.runs_from && !snap.removable);
+        assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17), "after the restart without it");
     }
 
     #[test]
