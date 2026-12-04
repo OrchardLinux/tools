@@ -9,6 +9,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- On Linux, running Orchard as root leaves the USB access rule for your
+  regular account in place.
+
 ### Command line
 
 - Touch firmware builds for the iPad Pro 9.7-inch Cellular (J128), whose
