@@ -3,7 +3,7 @@
 //! are what orchard's Python extractors gave for them before they went.
 use orchard_formats::kernelcache::{self, Kernelcache};
 use orchard_formats::z2fw::{self, Profile, N1};
-use orchard_formats::{bluetool, sgx};
+use orchard_formats::{bluetool, h4isp, sgx};
 use sha2::{Digest, Sha256};
 
 fn sha256(bytes: &[u8]) -> String {
@@ -124,4 +124,79 @@ fn smartio_of_a_kext_merged_into_the_kernel() {
     assert!(kernelcache::smartio(&cache, "com.apple.driver.AppleT7000SmartIO").is_err());
     assert!(kernelcache::smartio(&cache, "com.apple.driver.Other").is_err());
     assert_eq!(kernelcache::SMARTIO_KEXTS.len(), 7);
+}
+
+#[test]
+fn h4isp_firmware_and_module_from_the_armv7s_shared_cache() {
+    fn put(buf: &mut [u8], at: usize, n: u32) {
+        buf[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    const PATH: &[u8] =
+        b"/System/Library/PrivateFrameworks/H4ISPServices.framework/H4ISPServices\0";
+    // The test cache has separate text and data mappings with different slides.
+    const HEADER: usize = 0x200;
+    const DATA: usize = 0x1000;
+    const DATA_VM: u32 = 0x30000000;
+    const FW: usize = 0x158004;
+    const SETS: usize = 0xd778c;
+    let mut cache = vec![0; DATA + FW + SETS];
+    cache[..16].copy_from_slice(b"dyld_v1  armv7s\0");
+    for (at, n) in [
+        (16, 0x40),
+        (20, 2),
+        (24, 0x80),
+        (28, 1),
+        (0x40, 0x20000000),
+        (0x48, DATA as u32),
+        (0x60, DATA_VM),
+        (0x68, (FW + SETS) as u32),
+        (0x70, DATA as u32),
+        (0x80, 0x20000000 + HEADER as u32),
+        (0x98, 0xa0),
+    ] {
+        put(&mut cache, at, n);
+    }
+    cache[0xa0..0xa0 + PATH.len()].copy_from_slice(PATH);
+    let command = HEADER + 28;
+    let mh = &mut cache[HEADER..];
+    put(mh, 0, 0xfeedface);
+    put(mh, 4, 12);
+    put(mh, 16, 1);
+    put(mh, 20, 56 + 2 * 68);
+    let seg = &mut cache[command..];
+    put(seg, 0, 1);
+    put(seg, 4, 56 + 2 * 68);
+    seg[8..14].copy_from_slice(b"__DATA");
+    put(seg, 24, DATA_VM);
+    put(seg, 28, (FW + SETS) as u32);
+    put(seg, 48, 2);
+    for (at, name, addr, size) in [
+        (56, b"H4ISPFIRMWARE".as_slice(), DATA_VM, FW),
+        (
+            56 + 68,
+            b"H4ISPSETFILE".as_slice(),
+            DATA_VM + FW as u32,
+            SETS,
+        ),
+    ] {
+        seg[at..at + name.len()].copy_from_slice(name);
+        seg[at + 16..at + 22].copy_from_slice(b"__DATA");
+        put(seg, at + 32, addr);
+        put(seg, at + 36, size as u32);
+    }
+    cache[DATA + 0x1040..DATA + 0x1043].copy_from_slice(b"adc");
+    let start = DATA + FW + 0x9000;
+    cache[start..start + 0x831c].fill(0xa5);
+    cache[start..start + 3].copy_from_slice(&[0x81, 0x12, 0x01]);
+    let services = h4isp::Services::from_cache(&cache).unwrap();
+    assert_eq!(services.output(None).unwrap(), &cache[DATA..DATA + FW]);
+    assert_eq!(
+        services.output(Some("8112_01XX")).unwrap(),
+        &cache[start..start + 0x831c]
+    );
+    assert!(services.output(Some("8111_01XX")).is_err()); // wrong module header
+    assert!(services.output(Some("unknown")).is_err());
+    assert!(h4isp::Services::from_cache(&cache[..cache.len() - 1]).is_err());
+    cache[DATA + 0x1040] = 0;
+    assert!(h4isp::Services::from_cache(&cache).is_err());
 }
