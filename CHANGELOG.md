@@ -16,6 +16,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- The A13 iPhones (iPhone 11, 11 Pro, 11 Pro Max, SE 2nd generation) get
+  their boot firmware built as the A12's: their patched iBSS takes the same
+  borrowed manifest, so no manifest of your own is needed.
+
 - `orchard build` makes RAM payloads for every 32-bit board, such as the
   iPad 4: the kernel goes behind m1n1's 32-bit build, as `orchard run`
   starts them. The loader follows the board's boot route, so the iPad 3rd
