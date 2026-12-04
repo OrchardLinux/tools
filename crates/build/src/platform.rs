@@ -1,7 +1,8 @@
 //! Kernel platforms: one kernel build shared by every board that names the
 //! platform in its `device.toml`. A platform is described by
 //! `platforms/<name>.toml`: its architecture, image, upstream base, patch
-//! config and the loader its payloads are for.
+//! config. Which loader a payload is for follows from the boot route
+//! (`routes.toml`), not from the platform.
 use crate::{invalid, plain_name, read_text};
 use orchard_boards::catalog::Catalog;
 use orchard_cache::{Code, Error, Result};
@@ -23,8 +24,6 @@ pub struct Descriptor {
     pub config: String,
     pub defconfig: String,
     pub branch: String,
-    /// `m1n1` or `cascadia`.
-    pub loader: String,
 }
 
 impl Descriptor {
@@ -122,7 +121,6 @@ pub fn descriptor(root: &Path, name: &str) -> Result<Descriptor> {
         config: text(kernel, "config"),
         defconfig: text(kernel, "defconfig"),
         branch: text(kernel, "branch"),
-        loader: text(kernel, "loader"),
     };
     if !["arm64", "arm"].contains(&descriptor.arch.as_str()) {
         return Err(bad("kernel.arch must be arm64 or arm"));
@@ -151,9 +149,6 @@ pub fn descriptor(root: &Path, name: &str) -> Result<Descriptor> {
     }
     if !word(&descriptor.branch, "._/-") {
         return Err(bad("invalid kernel.branch"));
-    }
-    if !["m1n1", "cascadia"].contains(&descriptor.loader.as_str()) {
-        return Err(bad("kernel.loader must be m1n1 or cascadia"));
     }
     Ok(descriptor)
 }
@@ -329,10 +324,7 @@ pub(crate) mod tests {
     fn a_descriptor_is_checked() {
         let dir = data();
         let described = descriptor(dir.path(), "bb2").unwrap();
-        assert_eq!(
-            (described.platform.as_str(), described.loader.as_str()),
-            ("wide", "m1n1")
-        );
+        assert_eq!(described.platform, "wide");
         assert_eq!(pin(dir.path(), "wide").unwrap().1.len(), 40);
         std::fs::remove_file(dir.path().join("kernel/configs/small/config")).unwrap();
         assert!(descriptor(dir.path(), "cc3")

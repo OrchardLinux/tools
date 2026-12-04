@@ -574,13 +574,13 @@ pub fn board(
         .map(str::to_owned)
         .or(settings.device)
         .or(choice.attached.map(str::to_owned));
-    let loader = descriptor(root, platform)?.loader;
+    let arm = descriptor(root, platform)?.arch == "arm";
     match chosen {
         Some(board) if boards.contains_key(&board) => Ok(Some(board)),
         Some(board) if choice.device.is_some() => Err(invalid(format!(
             "{board} is not a board of platform {platform}"
         ))),
-        _ if loader == "cascadia" => Err(invalid("select the 32-bit board with --device BOARD")),
+        _ if arm => Err(invalid("select the 32-bit board with --device BOARD")),
         _ => Ok(None),
     }
 }

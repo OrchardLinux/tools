@@ -77,7 +77,7 @@ fn assemble_directory(
     let described = descriptor(root, &platform)?;
     let mut platform_boards = boards(root, &platform)?;
     let chosen = project::board(directory, root, &platform, choice)?;
-    if described.loader == "cascadia" {
+    if described.arch == "arm" {
         let board = chosen
             .clone()
             .expect("a 32-bit platform needs a chosen board");
@@ -413,8 +413,8 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         ..
     } = payload;
     let first = boards.keys().next().expect("a payload has a board");
-    let cascadia = takes_cascadia(&build.root, described, first);
-    if described.loader == "cascadia" && boards.len() != 1 {
+    let cascadia = takes_cascadia(&build.root, described, first)?;
+    if described.arch == "arm" && boards.len() != 1 {
         return Err(invalid("a 32-bit RAM payload requires one selected board"));
     }
     let profile = match cascadia {
@@ -814,30 +814,32 @@ fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Only a board with a Cascadia profile gets Cascadia's payload; the
-    /// 64-bit platforms never do.
+    /// A 32-bit board's payload is for the loader its default boot route
+    /// ends in, whatever Cascadia profile it has; the 64-bit platforms never
+    /// take Cascadia's.
     #[test]
-    fn a_32_bit_board_without_a_cascadia_profile_takes_m1n1() {
-        let root = tempfile::tempdir().unwrap();
-        for board in ["old", "new"] {
-            std::fs::create_dir_all(root.path().join("devices").join(board)).unwrap();
-        }
-        std::fs::write(root.path().join("devices/old/cascadia.toml"), "").unwrap();
-        let described = |loader: &str, arch: &str| Descriptor {
-            platform: "p".into(),
-            arch: arch.into(),
-            image: "zImage".into(),
-            dtbs: String::new(),
-            upstream: String::new(),
-            config: String::new(),
-            defconfig: String::new(),
-            branch: String::new(),
-            loader: loader.into(),
+    fn the_boot_route_decides_the_loader() {
+        let data = crate::platform::tests::data();
+        let root = data.path();
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+        std::fs::create_dir_all(root.join("chips")).unwrap();
+        write("chips/s5l8950x.toml", "cpid = 0x8950\nname = \"A6\"\nsoc = \"s5l8950x\"\n");
+        write("devices/cc3/cascadia.toml", "");
+        let routes = |first: &str, second: &str| {
+            format!(
+                "schema = 1\n[boot.{first}]\nends = \"{first}\"\nfits = [{{ chips = [\"s5l8950x\"] }}]\nsource = \"s\"\n\
+                 [boot.{second}]\nends = \"{second}\"\nnamed = true\nfits = [{{ chips = [\"s5l8950x\"] }}]\nsource = \"s\"\n"
+            )
         };
-        let arm = described("cascadia", "arm");
-        assert!(takes_cascadia(root.path(), &arm, "old"));
-        assert!(!takes_cascadia(root.path(), &arm, "new"));
-        assert!(!takes_cascadia(root.path(), &described("m1n1", "arm64"), "old"));
+        let small = crate::platform::descriptor(root, "cc3").unwrap();
+        // Older data: the board's Cascadia profile decides.
+        assert!(takes_cascadia(root, &small, "cc3").unwrap());
+        write("routes.toml", &routes("m1n1", "cascadia"));
+        assert!(!takes_cascadia(root, &small, "cc3").unwrap());
+        write("routes.toml", &routes("cascadia", "m1n1"));
+        assert!(takes_cascadia(root, &small, "cc3").unwrap());
+        let wide = crate::platform::descriptor(root, "aa1").unwrap();
+        assert!(!takes_cascadia(root, &wide, "aa1").unwrap());
     }
 
     /// A minimal ELF64 header with one program header of `kind`.

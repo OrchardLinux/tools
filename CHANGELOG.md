@@ -16,9 +16,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
-- `orchard build` makes RAM payloads for the 32-bit boards without a
-  Cascadia profile, such as the iPad 4: the kernel goes behind m1n1's 32-bit
-  build, as `orchard run` starts them.
+- `orchard build` makes RAM payloads for every 32-bit board, such as the
+  iPad 4: the kernel goes behind m1n1's 32-bit build, as `orchard run`
+  starts them. The loader follows the board's boot route, so the iPad 3rd
+  generation gets m1n1 too; a platform's `loader` line is no longer read.
 
 - A 32-bit board whose firmware is not encrypted, such as the iPad 4 on
   iOS 10.3.4, boots past its iBSS after a Pico's checkm8: Orchard sends
