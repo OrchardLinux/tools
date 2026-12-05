@@ -1176,6 +1176,9 @@ static void usb_up(const char *type, const char *serial, int force, int cycle) {
 static void first_process(void) {
     int console = open("/dev/console", O_RDWR);
     if (console >= 0) { dup2(console, 0); dup2(console, 1); dup2(console, 2); if (console > 2) close(console); }
+    // A restart ends every process with SIGTERM first; the kernel panics when
+    // the first one ends ("initproc failed to start", J71b, 2026-12-05).
+    signal(SIGTERM, SIG_IGN);
     base = "/cores";
     self_path = "/cores/ploosh";
     strlcpy(ram_dir, "/cores/mnt10", sizeof ram_dir);
