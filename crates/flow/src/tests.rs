@@ -339,6 +339,37 @@ fn unplugging_the_found_device_goes_back_to_connect() {
 }
 
 #[test]
+fn below_ios_15_prepare_waits_for_manual_dfu() {
+    let app = App::Installer;
+    let ipad = Device { os: OsVersion::Below15, ..ipad6() };
+    let (s, e) = run(app, State::start(), vec![seen(ipad.clone(), UsbMode::Normal), Event::Continue]);
+    assert!(e.is_empty());
+    assert!(matches!(&s, State::DfuAgain { why: Again::Prepare, seen: None, recovery: None, again: false, .. }));
+    let (reattached, e) = update(app, s.clone(), seen(ipad, UsbMode::Normal));
+    assert!(e.is_empty());
+    assert_eq!(reattached, s);
+}
+
+#[test]
+fn the_helper_answering_during_manual_dfu_opens_the_split_for_the_same_device() {
+    let app = App::Installer;
+    let ipad = Device { os: OsVersion::Below15, ..ipad6() };
+    let (s, _) = run(app, State::start(), vec![seen(ipad.clone(), UsbMode::Normal), Event::Continue]);
+    assert!(matches!(s, State::DfuAgain { why: Again::Prepare, seen: None, .. }));
+    let (s, e) = update(app, s, Event::IpadosReady { layout: fresh() });
+    assert!(matches!(s, State::ChooseSplit { device, layout, .. } if device == ipad && layout == fresh()));
+    assert!(e.is_empty());
+}
+
+#[test]
+fn ios_15_still_enters_recovery_to_prepare() {
+    let ipad = on(ipad6(), "15.0");
+    let (s, e) = run(App::Installer, State::start(), vec![seen(ipad.clone(), UsbMode::Normal), Event::Continue]);
+    assert_eq!(e, vec![Effect::EnterRecovery(ipad.id)]);
+    assert!(matches!(s, State::DfuAgain { why: Again::Prepare, seen: Some(UsbMode::Normal), .. }));
+}
+
+#[test]
 fn continue_from_ios_restarts_into_recovery_and_the_guided_run_follows() {
     let app = App::Installer;
     let ipad = on(ipad6(), "16.5");
