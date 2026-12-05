@@ -46,12 +46,29 @@ final class DialogView: UIView {
                                           eraseAlert(m, partitions), approve, buttons])
         column.setCustomSpacing(24, after: approve)
         let padding: CGFloat = m.pick(28, 20, 20)
-        embed(column, in: box, UIEdgeInsets(top: padding, left: padding, bottom: padding, right: padding))
+        // Where the screen is lower than the dialog (a phone on its side), the dialog scrolls.
+        let scroll = UIScrollView()
+        scroll.alwaysBounceVertical = false
+        scroll.indicatorStyle = .white
+        scroll.contentInsetAdjustmentBehavior = .never
+        embed(scroll, in: box, .zero)
+        column.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(column)
+        let fit = scroll.frameLayoutGuide.heightAnchor.constraint(equalTo: scroll.contentLayoutGuide.heightAnchor)
+        // Below the text's own height (750): the dialog never squeezes its text, it scrolls.
+        fit.priority = UILayoutPriority(500)
         box.translatesAutoresizingMaskIntoConstraints = false
         addSubview(box)
         NSLayoutConstraint.activate([
+            column.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: padding),
+            column.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -padding),
+            column.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: padding),
+            column.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -padding),
+            column.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -2 * padding),
+            fit,
             box.centerXAnchor.constraint(equalTo: centerXAnchor), box.centerYAnchor.constraint(equalTo: centerYAnchor),
             box.widthAnchor.constraint(equalToConstant: m.pick(480, m.screenWidth - 32, m.screenWidth - 16)),
+            box.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, constant: -16),
         ])
     }
     required init?(coder: NSCoder) { fatalError() }

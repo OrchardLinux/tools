@@ -70,6 +70,9 @@ final class RootViewController: UIViewController {
         for child in [scroll, footer] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
         content.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(content)
+        // As high as the screen, unless the column needs more: then it scrolls.
+        let fit = content.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
+        fit.priority = .defaultLow
         footerHeight = scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -72)
         footerCenter = footer.centerYAnchor.constraint(equalTo: view.bottomAnchor, constant: -36)
         NSLayoutConstraint.activate([
@@ -82,6 +85,7 @@ final class RootViewController: UIViewController {
             content.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
             content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
             content.heightAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.heightAnchor),
+            fit,
         ])
         let tap = UITapGestureRecognizer(target: self, action: #selector(backgroundTapped))
         tap.cancelsTouchesInView = false

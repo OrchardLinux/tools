@@ -2,7 +2,16 @@
 import UIKit
 
 private func makeWindow(_ window: UIWindow) -> UIWindow {
-    let window = companionWindow(window, StatusController())
+    #if targetEnvironment(simulator)
+    // The simulator shows the Storage access pages too, to check them.
+    let gates: [String: StatusController.Gate] = ["ask": .ask, "working": .working, "failed": .failed, "checking": .checking]
+    let env = ProcessInfo.processInfo.environment
+    let controller = StatusController(gate: env["ORCHARD_COMPANION_GATE"].flatMap { gates[$0] } ?? .open)
+    controller.restartsDevice = env["ORCHARD_COMPANION_RESTARTS"] != nil
+    #else
+    let controller = StatusController()
+    #endif
+    let window = companionWindow(window, controller)
     window.makeKeyAndVisible()
     return window
 }
@@ -23,6 +32,21 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["ORCHARD_LAYOUT_CHECK"] != nil {
+            LayoutCheck.finish([false, true].flatMap { restarts in
+                StatusController.screens.flatMap { screen in
+                    LayoutCheck.problems(screen + (restarts ? " (restarts)" : "")) { _ in
+                        let controller = StatusController(gate: .open) { nil }
+                        controller.restartsDevice = restarts
+                        controller.loadViewIfNeeded()
+                        controller.show(screen)
+                        return controller
+                    }
+                }
+            })
+        }
+        #endif
         application.isIdleTimerDisabled = true
         // iOS 12 has no scenes: the window is the app's own.
         if #available(iOS 13, *) {} else { window = makeWindow(UIWindow(frame: UIScreen.main.bounds)) }

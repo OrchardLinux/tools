@@ -19,16 +19,20 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # --simulator: only the app, for the iOS simulator, to check the screens.
-if [ "${1:-}" = "--simulator" ]; then
+# --check-layout: that app's layout check (App/LayoutCheck.swift) in a simulator:
+# every screen at every device size; fails on any problem it prints.
+if [ "${1:-}" = "--simulator" ] || [ "${1:-}" = "--check-layout" ]; then
   app=$PWD/out-simulator/OrchardCompanion.app
   rm -rf "$app" && mkdir -p "$app/Fonts" "$app/Icons"
-  xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios15.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-    -swift-version 5 -O -parse-as-library App/App.swift App/AppDelegate.swift -o "$app/OrchardCompanion"
+  arch=$(uname -m)
+  xcrun --sdk iphonesimulator swiftc -target "$arch-apple-ios15.0-simulator" -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+    -swift-version 5 -O -parse-as-library App/App.swift App/AppDelegate.swift App/LayoutCheck.swift -o "$app/OrchardCompanion"
   cp App/Info.plist "$app/" && plutil -replace CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' "$app/Info.plist"
   cp ../crates/app/assets/fonts/*.ttf "$app/Fonts/" && cp App/Icons/*.png "$app/Icons/"
   codesign --force --sign - --timestamp=none "$app"
   echo "Built $app"
-  exit 0
+  [ "$1" = "--check-layout" ] || exit 0
+  exec ./check-layout.sh "$app" org.orchardlinux.companion
 fi
 RESIZE_APFS_COMMIT=ade540a2dd457173d85e11e73cfe4293cc5b4696
 resize=${RESIZE_APFS:-$PWD/../../worktrees/resize-shared-access}

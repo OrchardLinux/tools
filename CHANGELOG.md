@@ -7,6 +7,16 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Installer and launcher
+
+- On iOS 12 the app on the iPad or iPhone shows its Storage access page as
+  designed: its text was a column a few letters wide that pushed Continue
+  off the screen. Every screen of the app on the device and of the in-app
+  installer now fits every iPhone, iPod touch and iPad upright and on its
+  side, scrolling where a screen is taller than the display.
+
 ## [0.3.19] - 2026-12-05
 
 ### Installer and launcher
