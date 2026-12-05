@@ -566,7 +566,16 @@ impl Installer {
             shown.device = device;
         }
         if shown.content != content {
-            self.since = now;
+            let same_work = matches!(
+                (shown.content, content),
+                (ScreenKind::Splitting | ScreenKind::SplittingReopened, ScreenKind::Reconnect)
+                    | (ScreenKind::Reconnect, ScreenKind::Splitting | ScreenKind::SplittingReopened)
+                    | (ScreenKind::Installing, ScreenKind::Reconnect)
+                    | (ScreenKind::Reconnect, ScreenKind::Installing)
+            );
+            if !same_work {
+                self.since = now;
+            }
             self.refocus = true;
             // A new screen closes the trouble dialog; focus starts afresh.
             self.trouble = false;

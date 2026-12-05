@@ -116,7 +116,17 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
         0 => blocks(gpt.partitions.iter().map(|p| p.blocks).sum::<u64>() + gpt.free.iter().map(|f| f.blocks).sum::<u64>()),
         bytes => bytes,
     };
-    Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, outside_bytes: disk.saturating_sub(blocks(ipados)) }
+    Layout {
+        total_gb: total,
+        ipados_gb: gb(ipados),
+        ipados_used_gb: 0,
+        ipados_floor_gb: 0,
+        snapshot: None,
+        outside,
+        outside_bytes: disk.saturating_sub(blocks(ipados)),
+        splittable_bytes: 0,
+        ipados_container_bytes: 0,
+    }
 }
 
 impl Worker {

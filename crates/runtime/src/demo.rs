@@ -80,12 +80,14 @@ fn ipados_layout() -> Layout {
             }),
             outside: Vec::new(),
             outside_bytes: 0,
+            splittable_bytes: 0,
+            ipados_container_bytes: 0,
         };
     }
     if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0 };
+        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
     }
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 }
 }
 
 /// What the install system reports: empty space after a split, which asked
@@ -100,6 +102,8 @@ fn env_layout(omarchy_gb: u32) -> Layout {
         snapshot: None,
         outside: if SPLIT.load(std::sync::atomic::Ordering::Relaxed) { Vec::new() } else { earlier_system(omarchy_gb) },
         outside_bytes: 0,
+        splittable_bytes: 0,
+        ipados_container_bytes: 0,
     }
 }
 
