@@ -10,4 +10,24 @@
     <array><string>AppleAPFSUserClient</string><string>AppleKeyStoreUserClient</string><string>IOUSBDeviceInterfaceUserClient</string></array>
     <!-- As the first process: the USB configuration, as Apple's restore daemon sets it. -->
     <key>com.apple.private.usbdevice.setdescription</key><true/>
+    <!-- As the first process the system's loader mounts Preboot and the system's
+         library image inside this program, before its own code runs (libignition):
+         launchd's entitlements for those steps. Without the first one the kernel
+         refuses the lookup of the Preboot volume and no library loads (J71b, 2026-12-05). -->
+    <key>com.apple.apfs.get-dev-by-role</key><true/>
+    <key>com.apple.private.amfi.can-allow-non-platform</key><true/>
+    <key>com.apple.private.iokit.system-nvram-allow</key><true/>
+    <key>com.apple.private.pmap.load-trust-cache</key>
+    <array><string>cryptex1.boot.os</string><string>cryptex1.boot.app</string><string>cryptex1.safari-downlevel</string></array>
+    <key>com.apple.private.roots-installed-read-write</key><true/>
+    <key>com.apple.private.security.storage.launchd</key><true/>
+    <key>com.apple.private.security.system-mount-authority</key><true/>
+    <key>com.apple.private.spawn-subsystem-root</key><true/>
+    <key>com.apple.private.vfs.allow-low-space-writes</key><true/>
+    <key>com.apple.private.vfs.graftdmg</key><true/>
+    <key>com.apple.private.vfs.pivot-root</key><true/>
+    <key>com.apple.rootless.restricted-block-devices</key><true/>
+    <key>com.apple.rootless.storage.early_boot_mount</key><true/>
+    <key>com.apple.rootless.volume.Preboot</key><true/>
+    <key>com.apple.security.network.server</key><true/>
 </dict></plist>
