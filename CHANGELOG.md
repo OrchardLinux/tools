@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.3.17] - 2026-12-05
+
 ### Installer and launcher
 
 - On iPadOS 12 to 14 the split no longer shows a system snapshot's space as
@@ -16,20 +18,21 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   0 GB". The split screen and the terminal show what the snapshot holds and
   offer to remove it, whatever the room. Where iPadOS runs from it, the
   installer restarts the iPad without it, walks you through starting it
-  again and then removes it. Thanks to ionutm87.
+  again and then removes it (ionutm87).
 
 - A long storage split finishes in one go: iOS no longer stops the
   phone's helper partway for using too much memory, which ended the split
   with "The previous worker returned after the helper restarted" until a
-  smaller size for Linux was chosen. Thanks to grierj.
+  smaller size for Linux was chosen (grierj).
 
 - On Linux, running Orchard as root leaves the USB access rule for your
   regular account in place.
+
 - With the device named (`--ecid`, `--location`), other devices on USB no
   longer hold the install or launch up: devices running m1n1 or Linux
   elsewhere don't count, and the ibss route and checkra1n's start of iOS
   go ahead beside them. checkra1n waits, and stops, while another device
-  it could take is in DFU, recovery or Pongo mode.
+  it could take is in DFU, recovery or Pongo mode (brkosebay).
 
 - On Linux, ModemManager no longer probes the device's serial console or
   m1n1's port as a modem, which garbled logins and starts: Orchard's USB
@@ -39,13 +42,21 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard install` builds more camera and audio firmware from Apple's own
+  images: the iPhone 6s cameras' tuning files (set-files) from iOS's shared
+  library cache (jeroentrappers), the iPhone 5 cameras' firmware and
+  set-files from iOS 8.4.1 (brkosebay), and the SmartIO firmware the iPad
+  Pro (1st generation) needs for audio (danlovaj). Orchard's device
+  recipes use them as they land.
+
 - On Linux, an A12 device entered by a usbliter8 board starts by the ibss
   route: the boot request can end in a USB protocol error while the iBSS
-  takes over, and the run no longer stops there.
+  takes over, and the run no longer stops there (17xande).
 
 - On Linux, the iPhone 5s and other A7 devices start by the ibss route:
   the boot ROM's new DFU session after gaster can show as a USB protocol
-  error instead of a disconnect, and the start no longer stops there.
+  error instead of a disconnect, and the start no longer stops there
+  (ashtonamory).
 
 - The A13 iPhones (iPhone 11, 11 Pro, 11 Pro Max, SE 2nd generation) get
   their boot firmware built as the A12's: their patched iBSS takes the same
@@ -72,7 +83,7 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, `orchard doctor` says when fwupd or ModemManager is running,
   with the command that stops it: either can take the device as it comes
   back on USB during a start (fwupd its USB interface, ModemManager its
-  serial console). usbmuxd is still needed and not flagged.
+  serial console). usbmuxd is still needed and not flagged (li0nic).
 
 ## [0.3.16] - 2026-12-03
 

@@ -3814,7 +3814,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orchard-boards"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "cc",
  "crc32fast",
@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-build"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "flate2",
  "libc",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-cache"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "libc",
  "orchard-formats",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-cli"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "clap",
  "libc",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-device"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "libc",
  "orchard-boards",
@@ -3901,11 +3901,11 @@ dependencies = [
 
 [[package]]
 name = "orchard-flow"
-version = "0.3.16"
+version = "0.3.17"
 
 [[package]]
 name = "orchard-formats"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "aes",
  "bzip2",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-inapp"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -3936,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-installer-app"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "gpui",
  "orchard-boards",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-remote"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "libc",
  "orchard-cache",
@@ -3962,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-runtime"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-usb"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "crc32fast",
  "libc",
@@ -4000,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-version"
-version = "0.3.16"
+version = "0.3.17"
 
 [[package]]
 name = "ordered-stream"
