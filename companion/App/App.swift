@@ -241,9 +241,13 @@ private func wide(_ view: UIView) {
 }
 
 /// Some devices restart their screen once before access; nothing can open the app again
-/// then, and what that restart was for holds only about 20 seconds.
-private func reopenNotice() -> UIView {
-    let text = label("If Orchard Installer doesn’t open again by itself, reopen it within 20 seconds.", sans(16, semibold: true), .rule, lineSpacing: 4)
+/// then, and what that restart was for holds only about 20 seconds. In Amethyst (iOS 12
+/// and 13) the first run restarts the whole device instead, and the app is opened again
+/// by hand (`restartsDevice`, resize-apfs's same notice).
+private func reopenNotice(_ restartsDevice: Bool) -> UIView {
+    let line = restartsDevice ? "Your \(UIDevice.current.model) restarts once. Open Orchard Installer again when it’s back."
+                              : "If Orchard Installer doesn’t open again by itself, reopen it within 20 seconds."
+    let text = label(line, sans(16, semibold: true), .rule, lineSpacing: 4)
     text.numberOfLines = 0
     let content = row([icon("timer", 18), text], spacing: 14)
     let box = framed(content, UIColor.amber.withAlphaComponent(0.05), UIColor.amber.withAlphaComponent(0.32), vertical: 18, horizontal: 24)
@@ -254,7 +258,7 @@ private func reopenNotice() -> UIView {
 
 /// Storage access (the app inside Dopamine, 9.1 and 9.2): with Continue, then with the
 /// spinner while access is obtained.
-private func storageAccess(working: Bool, proceed: @escaping () -> Void) -> UIView {
+private func storageAccess(working: Bool, restartsDevice: Bool, proceed: @escaping () -> Void) -> UIView {
     let steps = UIStackView(arrangedSubviews: ["The screen restarts and open apps close", "Unlock the device when it is back",
                                                "Orchard Installer opens again by itself"].map {
         row([icon("arrow-right", 18), label($0, sans(16), .rule)], spacing: 14)
@@ -266,16 +270,16 @@ private func storageAccess(working: Bool, proceed: @escaping () -> Void) -> UIVi
     wide(steps)
     var views = [working ? badge(.accent, 0.08, fixed(Spinner(), 40, 40)) : badge(.accent, 0.12, icon("hard-drive", 38)),
                  heading("Storage access", "Orchard Installer needs access to your device’s storage. This takes about a minute."),
-                 steps, reopenNotice()]
+                 steps, reopenNotice(restartsDevice)]
     if !working { views.append(ActionButton("Continue", action: proceed)) }
     return column(views)
 }
 
 /// 9.3.
-private func accessFailed(retry: @escaping () -> Void) -> UIView {
+private func accessFailed(restartsDevice: Bool, retry: @escaping () -> Void) -> UIView {
     column([badge(.red, 0.12, icon("x", 38)),
             heading("Couldn’t get storage access", "Your storage was not changed."),
-            reopenNotice(), ActionButton("Try again", action: retry)])
+            reopenNotice(restartsDevice), ActionButton("Try again", action: retry)])
 }
 
 /// Shows the screen for the helper's status, read every second. Inside the Dopamine app
@@ -291,6 +295,8 @@ final class StatusController: UIViewController {
             refresh()
         }
     }
+    /// The device restarts once while access is obtained (Amethyst's first run).
+    var restartsDevice = false
     /// Continue and Try again on the Storage access page.
     var proceed: () -> Void = {}
     var retry: () -> Void = {}
@@ -374,9 +380,9 @@ final class StatusController: UIViewController {
         content.subviews.forEach { $0.removeFromSuperview() }
         let view: UIView
         switch screen {
-        case "access": view = storageAccess(working: false) { [weak self] in self?.proceed() }
-        case "access-working": view = storageAccess(working: true) {}
-        case "access-failed": view = accessFailed { [weak self] in self?.retry() }
+        case "access": view = storageAccess(working: false, restartsDevice: restartsDevice) { [weak self] in self?.proceed() }
+        case "access-working": view = storageAccess(working: true, restartsDevice: restartsDevice) {}
+        case "access-failed": view = accessFailed(restartsDevice: restartsDevice) { [weak self] in self?.retry() }
         case "splitting": updateMinutes(); view = splitting(minutes: minutes)
         case "done": view = done()
         case "before": view = before(system: status?.system ?? "the system")

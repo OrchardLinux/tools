@@ -91,7 +91,7 @@ Nothing is asked. What no option answers ends the run with exit status 5 and
 names the option: `--yes`, `--password-file`, `--pin-file`, `--split GB`,
 `--replace` or `--another` (with `--disk`),
 `--apple-id` with `--apple-password-file`. Apple's sign-in code can only be
-typed, so a first sign-in with the Dopamine helper needs a terminal.
+typed, so a first sign-in with the Dopamine or Amethyst helper needs a terminal.
 Resizing and SSH are off unless their options are given, and a system
 snapshot stays unless `--remove-snapshot` or `--yes` is given.
 
@@ -152,14 +152,22 @@ first route that fits the device and its version is taken.
 | `palera1n` | the device goes through DFU mode, and palera1n starts iPadOS with the helper (iPadOS 15 and later) |
 | `checkra1n` | the same with checkra1n (iOS 12 to 14) |
 | `dopamine` | a helper app is signed with your Apple ID and installed while iPadOS runs; no DFU mode for this step |
+| `amethyst` | the same in the Amethyst app, for iOS 12.0 to 13.7 (where the data puts it); the device restarts once on the way |
 
-With `dopamine` the run asks for the Apple ID and its password
+With `dopamine` and `amethyst` the run asks for the Apple ID and its password
 (`--apple-id ID`, `--apple-password-file FILE`), then for the code Apple
 sends to your devices, where Apple asks for one. They go only to Apple. A
 sign-in that Xcode or an earlier run left on this computer is used without
 asking. The run then lists the steps on the device (Developer Mode,
 trusting the Apple ID, opening the app) and goes on when the app answers;
 `r` installs the app again.
+
+`amethyst` always signs with xtool: Xcode builds nothing for iOS 12 and 13,
+so an Xcode sign-in is not used, and a computer xtool has no build for
+can't take this route (the run says so). iOS 12 and 13 have no Developer
+Mode: the steps are trusting the Apple ID and opening the app. The first
+time, the device restarts once: open Orchard Installer again when it is back
+and tap Continue again.
 
 ## DFU mode
 

@@ -20,6 +20,7 @@ fn ipad() -> Device {
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },
+                Access { helper: Helper::Amethyst, versions: vec![(Version(12, 0, 0), Some(Version(13, 7, 0)))] },
                 Access { helper: Helper::Checkra1n, versions: vec![(Version(12, 0, 0), Some(Version(14, 8, 1)))] },
                 Access { helper: Helper::Dopamine, versions: vec![(Version(15, 0, 0), Some(Version(18, 7, 1))), (Version(26, 0, 0), Some(Version(26, 0, 1)))] },
             ],

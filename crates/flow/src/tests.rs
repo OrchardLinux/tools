@@ -23,6 +23,7 @@ fn a10() -> Routes {
     Routes {
         access: vec![
             Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+            Access { helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] },
             Access { helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
             Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] },
         ],
@@ -229,6 +230,27 @@ fn the_helper_follows_the_version() {
     assert_eq!(rules::helper(&checkra1n, &on(ipad6(), "17.7")), Some(Helper::Palera1n));
 }
 
+/// Amethyst where the data puts it: ahead of checkra1n within its versions,
+/// checkra1n after them; the answer "12 to 14" may still be one of them.
+#[test]
+fn amethyst_takes_its_versions_in_the_datas_order() {
+    use rules::{default_helper, helper_fit, Fit};
+    assert_eq!(default_helper(&on(ipad6(), "13.5")), Some(Helper::Amethyst));
+    assert_eq!(default_helper(&on(ipad6(), "12.0")), Some(Helper::Amethyst));
+    assert_eq!(default_helper(&on(ipad6(), "14.2")), Some(Helper::Checkra1n));
+    assert_eq!(helper_fit(&on(ipad6(), "16.5"), Helper::Amethyst), Fit::No);
+    let below15 = Device { os: OsVersion::Below15, ..ipad6() };
+    assert_eq!(helper_fit(&below15, Helper::Amethyst), Fit::Later);
+    assert_eq!(default_helper(&below15), Some(Helper::Checkra1n));
+    // Where checkra1n doesn't reach (an A12), it is the one that may.
+    let a12 = Device { routes: Routes { access: vec![Access { helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] }], boot: vec![Start::Ibss] }, ..below15 };
+    assert_eq!(default_helper(&a12), Some(Helper::Amethyst));
+    // Chosen where it can't work: the default.
+    let amethyst = Options { helper: Some(Helper::Amethyst), ..Options::default() };
+    assert_eq!(rules::helper(&amethyst, &on(ipad6(), "14.2")), Some(Helper::Checkra1n));
+    assert_eq!(rules::helper(&amethyst, &on(ipad6(), "13.5")), Some(Helper::Amethyst));
+}
+
 #[test]
 fn from_pwned_dfu_only_ibss_starts() {
     use rules::{start, start_fits};
@@ -265,6 +287,13 @@ fn the_options_grey_what_cannot_work_and_keep_their_rows() {
     assert!(o.port_reset_enabled && o.busy_cpu_enabled);
     let checkra1n = options(OptionsFor::Helper, &defaults, &on(ipad6(), "14.8"), false, true);
     assert!(!checkra1n.palera1n_enabled && checkra1n.port_reset_enabled && checkra1n.busy_cpu_enabled);
+    // Amethyst: a choice of its own, taken within its versions, and like
+    // Dopamine no tool through DFU mode.
+    let o = options(OptionsFor::Helper, &defaults, &on(ipad6(), "13.5"), false, true);
+    let helper = |h| *o.helpers.iter().find(|c| c.value == h).unwrap();
+    assert!(helper(Helper::Amethyst).selected && helper(Helper::Checkra1n).available && !helper(Helper::Dopamine).available);
+    assert!(!o.palera1n_enabled && !o.port_reset_enabled && !o.busy_cpu_enabled);
+    assert!(!options(OptionsFor::Helper, &defaults, &on(ipad6(), "16.5"), false, true).helpers.iter().any(|c| c.value == Helper::Amethyst && c.available));
 }
 
 #[test]
@@ -507,6 +536,36 @@ fn dopamine_signs_in_only_when_needed_then_waits_for_the_helper_app() {
     // The helper app answers: the split, as with any helper.
     let (s, _) = update(app, s, Event::IpadosReady { layout: fresh() });
     assert_eq!(kind(app, &s), ScreenKind::ChooseSplit);
+}
+
+/// Amethyst is a helper app as Dopamine is: no DFU mode, signed and
+/// installed while iOS runs, then the same steps and the split.
+#[test]
+fn amethyst_takes_the_helper_app_path() {
+    use rules::{found, Next};
+    let app = App::Installer;
+    let ipad = on(ipad6(), "13.5");
+    assert_eq!(found(app, &Options::default(), &ipad, UsbMode::Normal, false).next, Next::RoomWithHelperApp);
+    let (s, e) = run(app, State::start(), vec![seen(ipad.clone(), UsbMode::Normal), Event::Continue]);
+    assert_eq!(e, vec![Effect::InstallHelper(ipad.id.clone())]);
+    assert_eq!(kind(app, &s), ScreenKind::HelperInstalling);
+    let (s, _) = update(app, s, Event::HelperInstalled);
+    assert_eq!(kind(app, &s), ScreenKind::HelperSteps);
+    // The device restarts once on the way (Amethyst's first run): the steps stay.
+    let s = run(app, s, vec![Event::Detached { id: ipad.id.clone() }, seen(ipad.clone(), UsbMode::Normal)]).0;
+    assert_eq!(kind(app, &s), ScreenKind::HelperSteps);
+    let (s, _) = update(app, s, Event::IpadosReady { layout: fresh() });
+    assert_eq!(kind(app, &s), ScreenKind::ChooseSplit);
+    // Out of recovery mode the installer restarts it for the app; out of DFU
+    // mode the user does.
+    let ctx = Ctx { options: Options { helper: Some(Helper::Amethyst), ..Options::default() }, at: Some(UsbMode::Normal) };
+    let found = update(app, State::start(), recovery(Device { os: OsVersion::Exact(v("13.5")), ..ipad6() })).0;
+    let (s, e) = update_with(app, &ctx, found, Event::Continue);
+    assert_eq!(e, vec![Effect::PrepareRecovery(ipad6().id), Effect::RestartFromRecovery(ipad6().id)]);
+    assert_eq!(kind(app, &s), ScreenKind::Restarting);
+    let found = update(app, State::start(), dfu(Device { os: OsVersion::Exact(v("13.5")), ..ipad6() })).0;
+    let (s, e) = update_with(app, &ctx, found, Event::Continue);
+    assert!(e.is_empty() && matches!(s, State::Found { restart: true, .. }));
 }
 
 #[test]

@@ -97,6 +97,16 @@ pub enum Helper {
     Palera1n,
     Checkra1n,
     Dopamine,
+    /// As Dopamine, with the Amethyst app (where it fits: the data's routes).
+    Amethyst,
+}
+
+impl Helper {
+    /// Whether the helper is an app signed and installed on the device
+    /// while iOS runs (Dopamine, Amethyst), with no round into DFU mode.
+    pub fn is_app(self) -> bool {
+        matches!(self, Helper::Dopamine | Helper::Amethyst)
+    }
 }
 
 /// What takes a device from DFU mode to a loader that starts Linux.
@@ -433,7 +443,7 @@ pub enum State {
     // Prepare: split the storage in iPadOS
     /// The restart out of recovery mode, for a helper that needs iOS running.
     Restarting { device: Device, slow: bool },
-    /// The helper app is signed and installed (Dopamine): the first try
+    /// The helper app is signed and installed (Dopamine, Amethyst): the first try
     /// finds out whether an Apple sign-in is needed.
     HelperInstalling { device: Device },
     HelperSignIn { device: Device, apple_id: String, password: String, problem: Option<String>, busy: bool },
@@ -616,7 +626,7 @@ pub enum Event {
     EntryStarted,
     /// A command to the device in recovery mode didn't go through, with why.
     RecoveryFailed(String),
-    // The helper app (Dopamine)
+    // The helper app (Dopamine, Amethyst)
     /// Signing the helper app needs an Apple sign-in first.
     HelperNeedsSignIn,
     /// The helper app is on the device (it may have been there, still valid).
@@ -992,7 +1002,7 @@ pub fn start_stage(lines: &[String]) -> Option<&'static str> {
             "Checkmate · waiting for the iPad on USB"
         } else if l.contains("Setting up the exploit") || l.contains("setup stage") || l.contains("UaF race") || l.contains("checkm8") {
             "Setting up the exploit"
-        } else if l.contains("Fetching Dopamine") || l.contains("Fetching xtool") {
+        } else if l.contains("Fetching Dopamine") || l.contains("Fetching Amethyst") || l.contains("Fetching xtool") {
             "Fetching the app"
         } else if l.contains("Putting the app into it") {
             "Preparing the helper app"
@@ -1091,11 +1101,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::SetOptions(ref options) => {
             flow.options = options.clone();
-            // Dopamine, chosen during a round into DFU mode for the split,
-            // ends that round (update_plain); any other choice waits for
-            // the next step.
+            // A helper app (Dopamine, Amethyst), chosen during a round into
+            // DFU mode for the split, ends that round (update_plain); any
+            // other choice waits for the next step.
             let leaves_round = matches!(&flow.state, State::DfuAgain { device, why: Again::Prepare | Again::RetryPrepare, .. }
-                if rules::helper(&flow.options, device) == Some(Helper::Dopamine));
+                if rules::helper(&flow.options, device).is_some_and(Helper::is_app));
             if !leaves_round {
                 return (flow, out);
             }
@@ -1759,7 +1769,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::Restarting { device, .. }, E::Timeout) => (S::Restarting { device, slow: true }, none()),
         (S::Restarting { device, slow: true }, E::Retry) => start_over(device, ctx.at),
 
-        // ---- The helper app (Dopamine) ----
+        // ---- The helper app (Dopamine, Amethyst) ----
         (S::HelperInstalling { device }, E::HelperNeedsSignIn) => {
             (S::HelperSignIn { device, apple_id: String::new(), password: String::new(), problem: None, busy: false }, none())
         }
@@ -1855,11 +1865,11 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened: true }, none()),
 
         // ---- A round into DFU mode ----
-        // Dopamine chosen in its Options (palera1n's start didn't work, say):
-        // the helper app needs iOS, not DFU mode. The device is found again
-        // as it is, and Continue takes the app.
+        // A helper app chosen in its Options (palera1n's start didn't work,
+        // say): it needs iOS, not DFU mode. The device is found again as it
+        // is, and Continue takes the app.
         (S::DfuAgain { device, why: Again::Prepare | Again::RetryPrepare, .. }, E::SetOptions(_))
-            if rules::helper(&ctx.options, &device) == Some(Helper::Dopamine) =>
+            if rules::helper(&ctx.options, &device).is_some_and(Helper::is_app) =>
         {
             start_over(device, ctx.at)
         }
@@ -1939,7 +1949,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // Back to the split, by the helper it takes. The device has to leave
         // the install system first.
         (S::NotPrepared { device }, E::Continue) => {
-            if rules::helper(&ctx.options, &device) == Some(Helper::Dopamine) {
+            if rules::helper(&ctx.options, &device).is_some_and(Helper::is_app) {
                 let mode = ctx.at.unwrap_or(UsbMode::Install);
                 return (S::Found { device, mode, confirm_skip: false, restart: true }, none());
             }
@@ -2079,13 +2089,13 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode) -> (State, Vec<Effe
     }
     match (mode, rules::helper(&ctx.options, &device)) {
         (_, None) => stay(device),
-        (UsbMode::Normal, Some(Helper::Dopamine)) => helper_setup(device),
+        (UsbMode::Normal, Some(h)) if h.is_app() => helper_setup(device),
         // Out of recovery mode the installer restarts the device itself.
-        (UsbMode::Recovery, Some(Helper::Dopamine)) => {
+        (UsbMode::Recovery, Some(h)) if h.is_app() => {
             (State::Restarting { device, slow: false }, vec![Effect::PrepareRecovery(id.clone()), Effect::RestartFromRecovery(id)])
         }
         // Out of DFU mode it can't: the user restarts it.
-        (_, Some(Helper::Dopamine)) => (State::Found { device, mode, confirm_skip: false, restart: true }, Vec::new()),
+        (_, Some(h)) if h.is_app() => (State::Found { device, mode, confirm_skip: false, restart: true }, Vec::new()),
         (UsbMode::Dfu, Some(_)) => reached_dfu(app, ctx, device, Again::Prepare),
         (_, Some(_)) => to_dfu(device, Again::Prepare, Some(mode)),
     }

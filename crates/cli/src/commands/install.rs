@@ -92,19 +92,20 @@ pub struct InstallArgs {
     /// ORCHARD_BUSY_CPU=1)
     #[arg(long)]
     pub busy_cpu: bool,
-    /// How iPadOS is entered to resize it (palera1n, checkra1n, dopamine);
-    /// otherwise the first that fits the device
+    /// How iPadOS is entered to resize it (palera1n, checkra1n, dopamine,
+    /// amethyst); otherwise the first that fits the device
     #[arg(long, value_name = "ROUTE", value_parser = ACCESS_ROUTES)]
     pub access: Option<String>,
     /// The iPadOS or iOS version on the device, where it can't say (DFU and
     /// recovery mode): 14, 15.8, ...; asked when not given
     #[arg(long, value_name = "VERSION")]
     pub ios: Option<String>,
-    /// dopamine: the Apple ID that signs the helper app; asked when needed
+    /// dopamine, amethyst: the Apple ID that signs the helper app; asked
+    /// when needed
     #[arg(long, value_name = "ID")]
     pub apple_id: Option<String>,
-    /// dopamine: the Apple ID's password: a file, or - for the first line of
-    /// stdin; asked when needed
+    /// dopamine, amethyst: the Apple ID's password: a file, or - for the
+    /// first line of stdin; asked when needed
     #[arg(long, value_name = "FILE")]
     pub apple_password_file: Option<PathBuf>,
     #[command(flatten)]
@@ -151,7 +152,7 @@ pub struct ToolFlags {
 /// The access routes `install --access` runs: each has its helper in
 /// [`access_helper`]. A route the board data names but this list lacks is
 /// refused when the command line is read, never run as another one.
-const ACCESS_ROUTES: [&str; 3] = ["palera1n", "checkra1n", "dopamine"];
+const ACCESS_ROUTES: [&str; 4] = ["palera1n", "checkra1n", "dopamine", "amethyst"];
 
 /// The helper of an access route, by its name; None for one this version
 /// does not run.
@@ -161,8 +162,29 @@ fn access_helper(route: &str) -> Option<orchard_flow::Helper> {
         "palera1n" => Some(Helper::Palera1n),
         "checkra1n" => Some(Helper::Checkra1n),
         "dopamine" => Some(Helper::Dopamine),
+        "amethyst" => Some(Helper::Amethyst),
         _ => None,
     }
+}
+
+/// What the user does on the device once the helper app is on it, and the
+/// note under it. Amethyst's iOS 12 and 13 have no Developer Mode, and its
+/// first run restarts the device once (tools#115).
+fn helper_steps(helper: Option<orchard_flow::Helper>) -> (&'static [&'static str], &'static str) {
+    if helper == Some(orchard_flow::Helper::Amethyst) {
+        return (
+            &["Trust your Apple ID in Settings > General > Profiles & Device Management", "Open Orchard Installer and tap Continue"],
+            "Your iPad restarts once. Open Orchard Installer again when it's back.",
+        );
+    }
+    (
+        &[
+            "Turn on Developer Mode in Settings > Privacy & Security, if it isn't on yet. Your iPad restarts. Confirm Turn On.",
+            "Trust your Apple ID in Settings > General > VPN & Device Management",
+            "Open Orchard Installer and tap Continue",
+        ],
+        "The screen restarts once after step 3. If Orchard Installer doesn't open again by itself, reopen it within 20 seconds.",
+    )
 }
 
 /// The flow's Options from the flags; None when none of them was given, so
@@ -1733,20 +1755,16 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             }
             State::HelperSteps { .. } => {
                 if first {
-                    const STEPS: [&str; 3] = [
-                        "Turn on Developer Mode in Settings > Privacy & Security, if it isn't on yet. Your iPad restarts. Confirm Turn On.",
-                        "Trust your Apple ID in Settings > General > VPN & Device Management",
-                        "Open Orchard Installer and tap Continue",
-                    ];
+                    let (steps, note) = helper_steps(flow.helper());
                     out.term.live(None);
-                    out.event(json!({"event": "needs", "action": "helper-steps", "steps": STEPS.iter().map(|t| orchard_flow::for_device(t)).collect::<Vec<_>>()}));
+                    out.event(json!({"event": "needs", "action": "helper-steps", "steps": steps.iter().map(|t| orchard_flow::for_device(t)).collect::<Vec<_>>()}));
                     out.term.blank();
                     out.heading("Set up the helper app", None);
                     out.sub(orchard_flow::for_device("Orchard Installer is now on your iPad. Do these steps there."));
-                    for (i, step) in STEPS.iter().enumerate() {
+                    for (i, step) in steps.iter().enumerate() {
                         out.term.line(vec![s(format!("  {}  ", i + 1), MUTED), s(orchard_flow::for_device(step), FG)]);
                     }
-                    out.term.line(vec![s("  The screen restarts once after step 3. If Orchard Installer doesn't open again by itself, reopen it within 20 seconds.", YELLOW)]);
+                    out.term.line(vec![s(format!("  {}", orchard_flow::for_device(note)), YELLOW)]);
                     shared.offer_retry(&mut out, "install the app again");
                     out.term.live_restart(vec![s("Waiting for the helper app", SUB)]);
                 }
@@ -2782,10 +2800,26 @@ mod tests {
             helpers.push(helper);
             assert_eq!(flow_options(Some(route), &tool, false).unwrap().unwrap().helper, Some(helper));
         }
-        let refused = flow_options(Some("amethyst"), &tool, false).unwrap_err();
-        assert!(refused.contains("does not run the amethyst access route"), "{refused}");
+        let refused = flow_options(Some("unknown"), &tool, false).unwrap_err();
+        assert!(refused.contains("does not run the unknown access route"), "{refused}");
         use clap::Parser;
-        assert!(crate::args::Cli::try_parse_from(["orchard", "install", "--access", "amethyst"]).is_err());
+        assert!(crate::args::Cli::try_parse_from(["orchard", "install", "--access", "unknown"]).is_err());
+    }
+
+    /// `install --access amethyst` takes the Amethyst helper app, and its
+    /// steps on the device are Amethyst's: no Developer Mode, one restart.
+    #[test]
+    fn install_takes_the_amethyst_route() {
+        use clap::Parser;
+        let parsed = crate::args::Cli::try_parse_from(["orchard", "install", "--access", "amethyst"]).map(|cli| cli.command);
+        let Ok(crate::args::Command::Install(args)) = parsed else { panic!("--access amethyst does not parse") };
+        assert_eq!(args.access.as_deref(), Some("amethyst"));
+        let tool = ToolFlags { palera1n_version: None, port_reset: None };
+        assert_eq!(flow_options(Some("amethyst"), &tool, false).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
+        let (steps, note) = helper_steps(Some(orchard_flow::Helper::Amethyst));
+        assert!(!steps.iter().any(|s| s.contains("Developer Mode")));
+        assert_eq!(note, "Your iPad restarts once. Open Orchard Installer again when it's back.");
+        assert!(helper_steps(Some(orchard_flow::Helper::Dopamine)).0[0].contains("Developer Mode"));
     }
 
     #[test]

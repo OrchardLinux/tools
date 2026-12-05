@@ -35,7 +35,7 @@ pub enum Tool {
     /// The iBSS route's way into the boot ROM.
     Gaster,
     /// The app the helper app is put into.
-    Dopamine,
+    Host(crate::access_dopamine::Host),
 }
 
 /// The tools of the helper and the start in effect in `flow`.
@@ -52,7 +52,8 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
         match flow.helper() {
             Some(Helper::Palera1n) => add(Tool::Palera1n { two }),
             Some(Helper::Checkra1n) => add(Tool::Checkra1n),
-            Some(Helper::Dopamine) => add(Tool::Dopamine),
+            Some(Helper::Dopamine) => add(Tool::Host(crate::access_dopamine::Host::Dopamine)),
+            Some(Helper::Amethyst) => add(Tool::Host(crate::access_dopamine::Host::Amethyst)),
             None => {}
         }
     }
@@ -259,7 +260,7 @@ impl Executor {
                             let store = orchard_cache::store::Store::open(Some(&self.cache))?;
                             orchard_usb::Host.gaster_worker(&store)?;
                         }
-                        Tool::Dopamine => crate::access_dopamine::fetch(self)?,
+                        Tool::Host(host) => crate::access_dopamine::fetch(self, host)?,
                     }
                 }
                 Ok(())

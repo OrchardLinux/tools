@@ -1,5 +1,7 @@
-// The companion inside the Dopamine app (no DFU): its settings for resize-apfs's shared
-// access code (Access/StorageAccess.swift there) and its start.
+// The companion inside the Dopamine app, or the Amethyst app on iOS 12 and 13 (no DFU):
+// its settings for resize-apfs's shared access code (Access/StorageAccess.swift there)
+// and its start. Amethyst's files live in the system's root, not /var/jb: StorageAccess
+// moves the payload's path there by itself (`rooted(at:)`).
 import UIKit
 
 extension StorageAccess.Configuration {
@@ -10,9 +12,16 @@ extension StorageAccess.Configuration {
         let given = Bundle.main.url(forResource: "helper-arguments", withExtension: "txt")
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?
             .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty } ?? []
+        // The Amethyst part (iOS 12.0 to 13.7) brings the Swift runtime its helper needs
+        // where iOS has none (12.0 and 12.1), as payloads; the helper looks for it here.
+        let runtime: [(resource: String, path: String)] = (Bundle.main.urls(forResourcesWithExtension: "payload", subdirectory: nil) ?? [])
+            .map { $0.deletingPathExtension().lastPathComponent }
+            .filter { $0.hasPrefix("libswift") && $0.hasSuffix(".dylib") }
+            .sorted()
+            .map { (resource: $0, path: "/var/jb/usr/libexec/orchard-companion/Frameworks/" + $0) }
         return StorageAccess.Configuration(
             name: "Orchard Installer", state: "OrchardCompanion", folder: folder, label: "org.orchardlinux.companion.embedded",
-            payloads: [("orchard-companion", "/var/jb/usr/libexec/orchard-companion/orchard-companion")],
+            payloads: [(resource: "orchard-companion", path: "/var/jb/usr/libexec/orchard-companion/orchard-companion")] + runtime,
             // The helper's status file and log are in the folder.
             arguments: ["--state-dir", folder] + given,
             lock: "/var/root/Library/OrchardCompanion/helper.lock",
@@ -20,7 +29,8 @@ extension StorageAccess.Configuration {
     }
 }
 
-/// Started by resize-apfs's Access/AccessBridge.m once the Dopamine app has launched.
+/// Started by resize-apfs's Access/AccessBridge.m (Dopamine) or Access/AmethystBridge.m
+/// (Amethyst) once the app has launched.
 @objc(RAFEmbeddedApp) final class EmbeddedApp: NSObject {
     private static var window: UIWindow?
 
@@ -45,6 +55,7 @@ extension StorageAccess.Configuration {
                 }
             }
         }
+        controller.restartsDevice = access.restartsDevice
         controller.proceed = { begin(.confirmed) }
         controller.retry = { begin(.retry) }
         let window = companionWindow(UIWindow(frame: UIScreen.main.bounds), controller)

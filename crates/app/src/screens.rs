@@ -945,7 +945,12 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
     let mut greyed = Vec::new();
     let (label, explanation): (&str, String) = match kind_of {
         OptionsFor::Helper => {
-            for (at, (id, text, helper)) in [("helper-dopamine", "Dopamine", Helper::Dopamine), ("helper-palera1n", "palera1n", Helper::Palera1n), ("helper-checkra1n", "checkra1n", Helper::Checkra1n)].into_iter().enumerate() {
+            for (at, (id, text, helper)) in [
+                ("helper-dopamine", "Dopamine", Helper::Dopamine),
+                ("helper-amethyst", "Amethyst", Helper::Amethyst),
+                ("helper-palera1n", "palera1n", Helper::Palera1n),
+                ("helper-checkra1n", "checkra1n", Helper::Checkra1n),
+            ].into_iter().enumerate() {
                 let choice = view.helpers.iter().find(|c| c.value == helper).copied();
                 let (selected, available) = choice.map_or((false, false), |c| (c.selected, c.available));
                 if !available {
@@ -955,6 +960,8 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
             }
             let line = match view.helpers.iter().find(|c| c.selected).map(|c| c.value) {
                 Some(Helper::Dopamine) => format!("Jailbreaks your {name} without a restart."),
+                // tools#115: the device restarts once on Amethyst's first run.
+                Some(Helper::Amethyst) => format!("Jailbreaks your {name} without DFU mode. Your {name} restarts once."),
                 Some(_) => format!("Restarts your {name} via DFU mode into a temporary jailbreak."),
                 None => String::new(),
             };
