@@ -294,7 +294,9 @@ fn checks(cache: &Path) -> Vec<Check> {
     if cfg!(target_os = "linux") {
         found.push(tool("usbmuxd", "usbmuxd", "install: reaching a device running iOS on USB (Trust This Computer)"));
         found.push(service("fwupd", "fwupd", FWUPD, running("fwupd")));
-        found.push(service("modemmanager", "ModemManager", MODEMMANAGER, running("ModemManager")));
+        // Orchard's USB rule tells ModemManager to leave the device alone.
+        let in_the_way = running("ModemManager") && !orchard_runtime::usb_access::keeps_modemmanager_away();
+        found.push(service("modemmanager", "ModemManager", MODEMMANAGER, in_the_way));
     }
     const PYTHON: &str = "build, inputs: orchard's recipes are Python scripts (3.11 or newer)";
     found.push(match orchard_build::python() {

@@ -31,6 +31,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   go ahead beside them. checkra1n waits, and stops, while another device
   it could take is in DFU, recovery or Pongo mode.
 
+- On Linux, ModemManager no longer probes the device's serial console or
+  m1n1's port as a modem, which garbled logins and starts: Orchard's USB
+  rule tells it to leave them alone. Orchard asks once for your password to
+  update the rule, and `orchard doctor` then no longer flags a running
+  ModemManager.
+
 ### Command line
 
 - On Linux, an A12 device entered by a usbliter8 board starts by the ibss
