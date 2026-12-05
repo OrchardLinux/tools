@@ -946,6 +946,48 @@ pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str
 /// Pongo started the Secure Enclave, so the program loads no firmware into it.
 const RAMDISK_BOOT_ARGS: &str = "rd=md0 serial=3 wdt=-1 orchard-sep=up";
 
+/// The boot arguments with the program alone: no `rd=`, so the kernel
+/// patcher keeps palera1n's layout (the installed system volume as the root,
+/// the ramdisk at /cores, /cores/ploosh as the first process). No launchd
+/// runs, so nothing feeds the watchdog: it is off.
+const PROGRAM_BOOT_ARGS: &str = "serial=3 wdt=-1 orchard-sep=up";
+
+/// What Pongo hands the kernel as its ramdisk.
+pub enum Ramdisk<'a> {
+    /// Apple's update ramdisk as the root, with the program in it where one
+    /// is given; from another firmware's URL where one is given.
+    Apple(Option<&'a orchard_boards::ramdisk::Program<'a>>, Option<&'a str>),
+    /// The program alone, in a small image of ours: it runs as the first
+    /// process on the installed iOS system volume, whose own tools and
+    /// libraries it uses. Nothing of Apple's is fetched.
+    Program(&'a orchard_boards::ramdisk::Program<'a>),
+}
+
+/// The small HFS+ image the kernel patcher mounts at /cores: the program as
+/// `ploosh` (what the patched kernel starts in place of launchd), with its
+/// token after it, and the folders it mounts volumes and its RAM folder on.
+fn program_image(program: &orchard_boards::ramdisk::Program) -> Result<Vec<u8>> {
+    use orchard_formats::hfs::{Entry, Kind, Meta};
+    let meta = |mode: u16| Meta { owner: 0, group: 0, mode, ..Meta::default() };
+    let mut entries = vec![
+        Entry { path: "/".into(), meta: meta(0o040755), kind: Kind::Folder },
+        Entry { path: "/ploosh".into(), meta: meta(0o100755), kind: Kind::File([program.binary, b"ORCHARD-TOKEN=", program.token.as_bytes()].concat()) },
+    ];
+    for n in 1..=10 {
+        entries.push(Entry { path: format!("/mnt{n}"), meta: meta(0o040755), kind: Kind::Folder });
+    }
+    let options = orchard_formats::hfs_write::Options {
+        name: "orchard".into(),
+        block_size: 4096,
+        created: 0,
+        modified: 0,
+        finder: [0; 32],
+        min_size: 4 << 20,
+        slack: 2 << 20,
+    };
+    orchard_formats::hfs_write::write(&entries, &options).map_err(|e| Error::new(Code::Format, e.to_string()))
+}
+
 /// Experimental, not offered to users: Apple's update ramdisk as the root,
 /// through Pongo, on the kernel iBoot loaded from the device (iOS's own).
 /// palera1n or checkra1n only starts Pongo, as for a Linux boot; Pongo then
@@ -958,8 +1000,7 @@ pub fn start_ramdisk(
     session: &mut Session<Host>,
     board: &str,
     kpf: &[u8],
-    program: Option<&orchard_boards::ramdisk::Program>,
-    ipsw: Option<&str>,
+    ramdisk: Ramdisk,
 ) -> Result<()> {
     let say = |message: &str| eprintln!("{} pongo: {message}", crate::install::stamp());
     let route = executor.boot_route(board)?;
@@ -972,15 +1013,20 @@ pub fn start_ramdisk(
     let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
     let entry = catalog.board(board)?;
     let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
-    say("Fetching Apple's update ramdisk");
-    let fetched = match ipsw {
-        Some(url) => orchard_boards::ramdisk::fetch_url(&store, &entry, url)?,
-        None => {
-            let plan = orchard_boards::boot_firmware::Plan::new(&catalog, &entry, Some("iboot"))?;
-            orchard_boards::ramdisk::fetch(&store, &entry, plan.firmware())?
+    let (ramdisk, boot_args) = match ramdisk {
+        Ramdisk::Apple(program, ipsw) => {
+            say("Fetching Apple's update ramdisk");
+            let fetched = match ipsw {
+                Some(url) => orchard_boards::ramdisk::fetch_url(&store, &entry, url)?,
+                None => {
+                    let plan = orchard_boards::boot_firmware::Plan::new(&catalog, &entry, Some("iboot"))?;
+                    orchard_boards::ramdisk::fetch(&store, &entry, plan.firmware())?
+                }
+            };
+            (orchard_boards::ramdisk::raw(&fetched, program)?, RAMDISK_BOOT_ARGS)
         }
+        Ramdisk::Program(program) => (program_image(program)?, PROGRAM_BOOT_ARGS),
     };
-    let ramdisk = orchard_boards::ramdisk::raw(&fetched, program)?;
     let pongo_image = executor.pongo_image()?;
 
     let _usb = UsbWatch::start();
@@ -998,13 +1044,13 @@ pub fn start_ramdisk(
     pongo.send(kpf, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
     pongo.command("modload", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     pongo_wait(pongo.as_mut(), session, 30)?;
-    say(&format!("Sending Apple's update ramdisk ({} MiB)", ramdisk.len() >> 20));
+    say(&format!("Sending the ramdisk ({} KiB)", ramdisk.len() >> 10));
     pongo.send(&ramdisk, session.timeout(Duration::from_secs(600))?).map_err(usb::error)?;
     pongo.command("ramdisk", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     pongo_wait(pongo.as_mut(), session, 60)?;
-    pongo.command(&format!("xargs {RAMDISK_BOOT_ARGS}"), session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+    pongo.command(&format!("xargs {boot_args}"), session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     pongo_wait(pongo.as_mut(), session, 10)?;
-    say("Starting iOS's kernel with the ramdisk as its root");
+    say("Starting iOS's kernel with the ramdisk");
     // Pongo is gone once the kernel runs: what shows up on USB next
     // (Apple's restore mode) confirms the start.
     let _ = pongo.command("bootx", session.timeout(Duration::from_secs(10))?);
@@ -1027,6 +1073,25 @@ fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Sessio
             return Err(fail("Pongo is still busy with the last command"));
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod program_image {
+    #[test]
+    fn carries_the_program_as_ploosh_with_its_token_and_the_mount_folders() {
+        let program = orchard_boards::ramdisk::Program { binary: b"macho", token: "ab", trusted: &[] };
+        let image = super::program_image(&program).unwrap();
+        assert!(image.len() >= 4 << 20);
+        let mut volume = orchard_formats::hfs::Volume::open(image.as_slice(), 0).unwrap();
+        let entries = volume.entries().unwrap();
+        let ploosh = entries.iter().find(|e| e.path == "/ploosh").unwrap();
+        assert_eq!(ploosh.kind, orchard_formats::hfs::Kind::File(b"machoORCHARD-TOKEN=ab".to_vec()));
+        assert_eq!(ploosh.meta.mode, 0o100755);
+        assert!(entries.iter().any(|e| e.path == "/mnt10" && e.kind == orchard_formats::hfs::Kind::Folder));
+        if let Ok(path) = std::env::var("ORCHARD_WRITE_PROGRAM_IMAGE") {
+            std::fs::write(path, &image).unwrap();
+        }
     }
 }
 

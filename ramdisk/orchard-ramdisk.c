@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <spawn.h>
@@ -56,6 +57,12 @@ extern int launch_activate_socket(const char *name, int **fds, size_t *count);
 #define MAX_LINE (4 << 20)
 #define LOG_MAX (64 << 10)
 
+// As the first process (see first_process below) the root is the installed
+// iOS system volume, read-only, and everything of ours is under /cores.
+static const char *base = "";
+static const char *self_path = SELF;
+static char log_path[64] = "/mnt10/orchard.log", ram_bin[64] = "/mnt10/bin", ram_dir[64] = "/mnt10", ram_toybox[64] = "/mnt10/bin/toybox";
+
 static const char APFS_TYPE[] = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 static const char LINUX_TYPE[] = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 
@@ -84,7 +91,7 @@ static void say(const char *fmt, ...) {
     loglen += n;
     write(2, line, n);
     // Every connection is its own process: the shared log is a file in RAM.
-    int f = open("/mnt10/orchard.log", O_WRONLY | O_APPEND | O_CREAT, 0644);
+    int f = open(log_path, O_WRONLY | O_APPEND | O_CREAT, 0644);
     if (f >= 0) { write(f, line, n); close(f); }
 }
 
@@ -284,7 +291,7 @@ static int run(const char *const argv[], int seconds) { return run_into(argv, se
 // files the computer puts keep them.
 static int resolve(const char *name, char *out, size_t max) {
     if (strchr(name, '/')) { strlcpy(out, name, max); return 0; }
-    static const char *dirs[] = {"/mnt10/bin", "/mnt10", "/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/libexec", "/usr/local/bin", NULL};
+    const char *dirs[] = {ram_bin, ram_dir, "/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/libexec", "/usr/local/bin", NULL};
     for (int i = 0; dirs[i]; i++) {
         snprintf(out, max, "%s/%s", dirs[i], name);
         if (!access(out, X_OK)) return 0;
@@ -801,7 +808,7 @@ static void prepare(int part_index) {
         snprintf(v->dev, sizeof v->dev, "/dev/%ss%d", container, s);
         struct stat st;
         if (stat(v->dev, &st)) continue;
-        snprintf(v->mnt, sizeof v->mnt, "/mnt%d", nvolumes + 1);
+        snprintf(v->mnt, sizeof v->mnt, "%s/mnt%d", base, nvolumes + 1);
         nvolumes++;
         if (mount_ro(v)) find_sep(v);
     }
@@ -837,7 +844,7 @@ static void prepare(int part_index) {
 static char token[65];
 
 static void read_token(void) {
-    int fd = open(SELF, O_RDONLY);
+    int fd = open(self_path, O_RDONLY);
     if (fd < 0) return;
     static char file[256 << 10];
     ssize_t n = read(fd, file, sizeof file);
@@ -904,7 +911,7 @@ static void serve(int fd) {
             answer(fd, &b);
         } else if (!strcmp(name, "log")) {
             puts_(&b, "{\"ok\":{\"text\":");
-            int f = open("/mnt10/orchard.log", O_RDONLY);
+            int f = open(log_path, O_RDONLY);
             static char shared[LOG_MAX];
             off_t end = f < 0 ? -1 : lseek(f, 0, SEEK_END);
             ssize_t got = f < 0 ? -1 : pread(f, shared, LOG_MAX, end > LOG_MAX ? end - LOG_MAX : 0);
@@ -952,9 +959,9 @@ static void serve(int fd) {
             int argc = strings(line, "argv", argv, 255, store, sizeof store);
             char path[1024];
             // A name found nowhere goes to toybox, once the computer put it.
-            if (argc >= 1 && argc < 255 && resolve(argv[0], path, sizeof path) && !access("/mnt10/bin/toybox", X_OK)) {
+            if (argc >= 1 && argc < 255 && resolve(argv[0], path, sizeof path) && !access(ram_toybox, X_OK)) {
                 memmove(argv + 1, argv, argc * sizeof *argv);
-                argv[0] = "/mnt10/bin/toybox";
+                argv[0] = ram_toybox;
                 argc++;
             }
             if (argc < 1) fail(fd, "exec takes argv, a non-empty array of strings");
@@ -1064,10 +1071,88 @@ static void serve(int fd) {
     }
 }
 
+#ifndef ORCHARD_TEST
+// ---- as the first process -------------------------------------------------
+//
+// Started by the kernel in place of launchd (palera1n's kernel patcher starts
+// /cores/ploosh, with its small ramdisk mounted at /cores and the installed
+// iOS system volume as the root): no launchd and no restore daemon runs, so
+// what they would have done for us is done here. Apple's restore daemon
+// brings USB up with the same IOKit calls.
+
+typedef struct __IOUSBDeviceController *IOUSBDeviceControllerRef;
+typedef struct __IOUSBDeviceDescription *IOUSBDeviceDescriptionRef;
+extern IOUSBDeviceDescriptionRef IOUSBDeviceDescriptionCreateFromDefaults(CFAllocatorRef);
+extern kern_return_t IOUSBDeviceControllerCreate(CFAllocatorRef, IOUSBDeviceControllerRef *);
+extern kern_return_t IOUSBDeviceControllerSetDescription(IOUSBDeviceControllerRef, IOUSBDeviceDescriptionRef);
+
+// 127.0.0.1 on lo0: the kernel's USB multiplexer hands a connection from the
+// computer to a port on this address.
+static void loopback_up(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    strlcpy(r.ifr_name, "lo0", sizeof r.ifr_name);
+    int got = ioctl(s, SIOCGIFFLAGS, &r);
+    r.ifr_flags |= IFF_UP | IFF_RUNNING;
+    int up = ioctl(s, SIOCSIFFLAGS, &r);
+    struct ifaliasreq a;
+    memset(&a, 0, sizeof a);
+    strlcpy(a.ifra_name, "lo0", sizeof a.ifra_name);
+    struct sockaddr_in *addr = (struct sockaddr_in *)&a.ifra_addr, *mask = (struct sockaddr_in *)&a.ifra_mask;
+    addr->sin_len = mask->sin_len = sizeof *addr;
+    addr->sin_family = mask->sin_family = AF_INET;
+    addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    mask->sin_addr.s_addr = htonl(0xff000000);
+    int set = ioctl(s, SIOCAIFADDR, &a);
+    say("lo0: flags read %d, up %d, 127.0.0.1 %d%s%s", got, up, set, set ? ": " : "", set ? strerror(errno) : "");
+    close(s);
+}
+
+// The default USB configuration (Apple Mobile Device, with the multiplexer's
+// interface), as the system's USBDeviceConfiguration.plist describes it.
+static void usb_up(void) {
+    IOUSBDeviceDescriptionRef description = IOUSBDeviceDescriptionCreateFromDefaults(kCFAllocatorDefault);
+    say("USB description from the system's defaults: %s", description ? "made" : "none");
+    if (!description) return;
+    IOUSBDeviceControllerRef controller = NULL;
+    kern_return_t r = KERN_FAILURE;
+    for (int i = 0; i < 20 && (r = IOUSBDeviceControllerCreate(kCFAllocatorDefault, &controller)); i++) sleep(1);
+    say("USB device controller: 0x%x", r);
+    if (r) return;
+    r = IOUSBDeviceControllerSetDescription(controller, description);
+    say("USB description set: 0x%x", r);
+}
+
+static void first_process(void) {
+    int console = open("/dev/console", O_RDWR);
+    if (console >= 0) { dup2(console, 0); dup2(console, 1); dup2(console, 2); if (console > 2) close(console); }
+    base = "/cores";
+    self_path = "/cores/ploosh";
+    strlcpy(ram_dir, "/cores/mnt10", sizeof ram_dir);
+    strlcpy(ram_bin, "/cores/mnt10/bin", sizeof ram_bin);
+    strlcpy(ram_toybox, "/cores/mnt10/bin/toybox", sizeof ram_toybox);
+    strlcpy(log_path, "/cores/mnt10/orchard.log", sizeof log_path);
+    setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec", 1);
+    say("orchard-ramdisk is the first process; the root is the installed system volume");
+    static const char *wanted[] = {"/sbin/mount_apfs", "/sbin/mount_tmpfs", "/usr/libexec/seputil", "/System/Library/AppleUSBDevice/USBDeviceConfiguration.plist",
+                                   "/System/Library/Filesystems/apfs.fs/apfs.util", "/cores/mnt10", NULL};
+    for (int i = 0; wanted[i]; i++) say("  %s: %s", wanted[i], access(wanted[i], F_OK) ? strerror(errno) : "there");
+    void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+    say("  Apple's APFS library: %s", apfs ? "loads" : dlerror());
+    loopback_up();
+    usb_up();
+}
+#endif
+
 int main(void) {
     clock_gettime(CLOCK_MONOTONIC, &started);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);  // children are reaped by the kernel
+    int first = getpid() == 1;
+#ifndef ORCHARD_TEST
+    if (first) first_process();
+#endif
     read_token();
     say("orchard-ramdisk started%s", token[0] ? "" : " without a token: every connection is refused");
 #ifndef ORCHARD_TEST
@@ -1089,13 +1174,14 @@ int main(void) {
         free(procs);
     }
     // A folder in RAM for what the computer puts (the ramdisk is read-only).
-    const char *tmpfs[] = {"/sbin/mount_tmpfs", "-s", "268435456", "/mnt10", NULL};
-    say("RAM folder /mnt10: %s", run(tmpfs, 30) == 0 ? "mounted" : "failed");
-    mkdir("/mnt10/bin", 0755);
+    const char *tmpfs[] = {"/sbin/mount_tmpfs", "-s", "268435456", ram_dir, NULL};
+    say("RAM folder %s: %s", ram_dir, run(tmpfs, 30) == 0 ? "mounted" : "failed");
+    mkdir(ram_bin, 0755);
 #endif
     int *fds = NULL;
     size_t count = 0;
-    int err = launch_activate_socket("ctrl", &fds, &count);
+    // The first process has no launchd to ask.
+    int err = first ? -1 : launch_activate_socket("ctrl", &fds, &count);
     if (err || !count) {
         // Started by hand: listen on the same port.
         say("no socket from launchd (%d); listening on 127.0.0.1:1082", err);
@@ -1104,7 +1190,12 @@ int main(void) {
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(1082)};
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1)) return 1;
+        while (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1)) {
+            // The first process never ends: the kernel panics when it does.
+            if (!first) return 1;
+            say("listening on 127.0.0.1:1082: %s", strerror(errno));
+            sleep(5);
+        }
         fds = malloc(sizeof *fds);
         fds[0] = s;
         count = 1;

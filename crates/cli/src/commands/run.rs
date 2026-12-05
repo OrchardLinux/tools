@@ -75,6 +75,11 @@ pub struct Args {
     /// which Pongo loads before it boots iOS's kernel with the ramdisk
     #[arg(long, hide = true, requires = "apple_ramdisk")]
     kpf: Option<PathBuf>,
+    /// Experimental, with --kpf and --ramdisk-program: no Apple ramdisk.
+    /// The program alone in a small image, as the first process on the
+    /// installed iOS system volume; nothing is fetched
+    #[arg(long, hide = true, requires_all = ["kpf", "ramdisk_program"], conflicts_with = "ramdisk_ipsw")]
+    program_only: bool,
     /// A Linux device tree; repeat for a kernel of several boards (m1n1
     /// takes the board's)
     #[arg(long)]
@@ -539,7 +544,13 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk_token)?;
         }
         match &kpf {
-            Some(kpf) => orchard_runtime::chain::start_ramdisk(&executor, &mut session, &device.board, kpf, program.as_ref(), args.ramdisk_ipsw.as_deref())?,
+            Some(kpf) => {
+                let ramdisk = match (args.program_only, program.as_ref()) {
+                    (true, Some(program)) => orchard_runtime::chain::Ramdisk::Program(program),
+                    _ => orchard_runtime::chain::Ramdisk::Apple(program.as_ref(), args.ramdisk_ipsw.as_deref()),
+                };
+                orchard_runtime::chain::start_ramdisk(&executor, &mut session, &device.board, kpf, ramdisk)?
+            }
             None => orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref(), program.as_ref(), args.im4m.as_deref(), args.ramdisk_ipsw.as_deref())?,
         }
         drop(executor);

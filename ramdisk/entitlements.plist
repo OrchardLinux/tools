@@ -7,5 +7,7 @@
     <key>com.apple.private.security.disk-device-access</key><true/>
     <key>com.apple.security.iokit-user-client-class</key>
     <!-- APFS's minimum-size query; the key store for the Secure Enclave steps. -->
-    <array><string>AppleAPFSUserClient</string><string>AppleKeyStoreUserClient</string></array>
+    <array><string>AppleAPFSUserClient</string><string>AppleKeyStoreUserClient</string><string>IOUSBDeviceInterfaceUserClient</string></array>
+    <!-- As the first process: the USB configuration, as Apple's restore daemon sets it. -->
+    <key>com.apple.private.usbdevice.setdescription</key><true/>
 </dict></plist>
