@@ -9,6 +9,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- On a Mac, installing on an iPad mini 2 no longer stops early in DFU mode
+  with "DFU clear status: unknown (error 0xe00002ed)": Orchard connects to
+  it again, checks that it is ready and goes on (theChristopher16).
+
 ### Command line
 
 - The iPhone 5's GPU firmware and its graphics event template now build from
