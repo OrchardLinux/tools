@@ -3,6 +3,10 @@
 //! sections of the IMGSGX543 kext in a 32-bit prelinked kernel, behind a
 //! header with their sizes, their addresses and the kernel's build.
 //!
+//! The A5's kext (S5L8940X/8942X) names its driver class `SGXDriver543`,
+//! the A6's (S5L8950X, an SGX543MP3) `SGXDriver543RC2`: another build of
+//! the kext with a microkernel of its own, taken the same way.
+//!
 //! The driver's offsets into these sections hold for one kernel build only,
 //! so the recipe pins the whole container's hash, addresses and build
 //! included.
@@ -10,6 +14,9 @@ use crate::{Error, Result};
 use std::collections::BTreeMap;
 
 const MAGIC_32: &[u8] = b"\xce\xfa\xed\xfe";
+/// The GPU kext's driver class, as its strings name it: the A5's, then
+/// the A6's.
+const DRIVER_CLASSES: [&[u8]; 2] = [b"SGXDriver543\0", b"SGXDriver543RC2\0"];
 const LC_SEGMENT: u32 = 1;
 
 /// A segment of a 32-bit Mach-O: where it is in memory and in the file, and
@@ -117,7 +124,8 @@ pub fn extract(kernel: &[u8], build: &str) -> Result<Vec<u8>> {
         let kext = segments(kernel, base)?;
         let strings = kext.get("__TEXT").and_then(|text| text.sections.get("__cstring").copied());
         if let Some(strings) = strings {
-            if contains(section(strings)?, b"SGXDriver543\0") {
+            let strings = section(strings)?;
+            if DRIVER_CLASSES.iter().any(|class| contains(strings, class)) {
                 matches.push(kext);
             }
         }

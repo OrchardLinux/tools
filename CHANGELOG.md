@@ -9,6 +9,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- The iPhone 5's GPU firmware and its graphics event template now build from
+  Apple's files, as the iPad mini 1's and iPad 2's do: the firmware build for
+  the iPhone 5 used to stop without them (brkosebay).
+
 ## [0.3.17] - 2026-12-05
 
 ### Installer and launcher
