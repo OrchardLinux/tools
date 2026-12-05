@@ -32,6 +32,14 @@ enum LayoutCheck {
             window.frame = CGRect(origin: .zero, size: size)
             window.layoutIfNeeded()
             problems += check(controller.view, in: window).map { "\(screen) at \(Int(size.width))x\(Int(size.height)): \($0)" }
+            // ORCHARD_LAYOUT_SHOTS=DIR: a picture of the screen, upright, at 2x, for review.
+            if let dir = ProcessInfo.processInfo.environment["ORCHARD_LAYOUT_SHOTS"], size.height > size.width {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 2
+                let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { window.layer.render(in: $0.cgContext) }
+                let name = screen.replacingOccurrences(of: " ", with: "_").replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "")
+                try? image.pngData()?.write(to: URL(fileURLWithPath: "\(dir)/\(name)@\(Int(size.width))x\(Int(size.height)).png"))
+            }
             window.isHidden = true
         }
         return problems
