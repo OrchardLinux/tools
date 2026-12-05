@@ -7,7 +7,7 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
-## [Unreleased]
+## [0.3.18] - 2026-12-05
 
 ### Installer and launcher
 
