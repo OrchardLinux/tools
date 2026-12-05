@@ -8,7 +8,7 @@
 use crate::args::Global;
 use super::term::{bar, gradient, s, KeyReader, Span, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, YELLOW};
 use orchard_flow::recovery::{self, Phase, Run};
-use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMode, MIN_OMARCHY_GB};
+use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, SplitAction, SplitProgress, State, UsbMode, MIN_OMARCHY_GB};
 use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
 use orchard_runtime::release::{Platform, Receipt};
@@ -575,6 +575,90 @@ fn after_row(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     after.extend(layout_bar(layout, ipados, Some(gb), 40));
     after.push(s(orchard_flow::for_device(&format!("  iPadOS {ipados} GB · {name} {gb} GB")).to_owned(), MUTED));
     out.term.line(after);
+    if let SplitAction::Shrink { gb: shrink_gb } = orchard_flow::split_action(layout, gb) {
+        let approx = orchard_flow::format_approx_minutes(orchard_flow::shrink_estimate_minutes(shrink_gb));
+        out.muted(orchard_flow::for_device(&format!("Shrinking iPadOS by {shrink_gb} GB typically takes {approx} (~1 min per GB, depending on data layout).")).to_owned());
+    }
+}
+
+fn split_heading_sub(action: Option<SplitAction>, target_ipados: Option<u32>, replaces: bool, name: &str) -> String {
+    match (action, target_ipados) {
+        (Some(SplitAction::Grow), Some(ipados)) => orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned(),
+        (Some(SplitAction::PartitionOnly), _) if replaces => format!("Removing the old {name} partitions. This takes a moment."),
+        (Some(SplitAction::PartitionOnly), _) => "Updating the partition table. This takes a moment.".to_owned(),
+        (Some(SplitAction::Shrink { gb }), Some(ipados)) => {
+            let approx = orchard_flow::format_approx_minutes(orchard_flow::shrink_estimate_minutes(gb));
+            orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB. This can take {approx} (~1 min per GB, depending on data layout).")).to_owned()
+        }
+        (_, Some(ipados)) => orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB. Shrinking typically takes around 1 minute per GB, depending on data layout.")).to_owned(),
+        (_, None) => "Shrinking typically takes around 1 minute per GB, depending on data layout.".to_owned(),
+    }
+}
+
+fn split_step_label(action: Option<SplitAction>, replaces: bool) -> &'static str {
+    match action {
+        Some(SplitAction::Grow) => orchard_flow::for_device("Grow iPadOS"),
+        Some(SplitAction::PartitionOnly) if replaces => "Remove old partitions",
+        Some(SplitAction::PartitionOnly) => "Update partitions",
+        Some(SplitAction::Shrink { .. }) | None => orchard_flow::for_device("Shrink iPadOS"),
+    }
+}
+
+/// Compact live TTY status line for a running split, kept within 80 columns
+/// including `Term::draw_live`'s spinner prefix and elapsed-time suffix.
+fn split_live_spans(action: Option<SplitAction>, replaces: bool, progress: Option<SplitProgress>, name: &str, omarchy_gb: u32) -> Vec<Span> {
+    match progress {
+        Some(p) if p.is_finishing() => vec![s("Check the result", FG), s("  100% · finishing up", MUTED)],
+        Some(p) => {
+            let done_gb = p.released_bytes as f64 / 1e9;
+            let total_gb = p.total_bytes as f64 / 1e9;
+            let pct = p.percent();
+            let mut detail = format!("  {done_gb:.1}/{total_gb:.1} GB ({pct}%)");
+            if let (Some(step), Some(total)) = (p.step, p.planned_steps) {
+                if total > 0 {
+                    detail.push_str(&format!(" · {step}/{total}"));
+                }
+            }
+            if let Some(left) = p.remaining_minutes() {
+                detail.push_str(&format!(" · {}", orchard_flow::format_remaining_compact(left)));
+            }
+            vec![s(split_step_label(action, replaces), FG), s(detail, MUTED)]
+        }
+        None => vec![s(split_step_label(action, replaces), FG), s(format!("  {name} gets {omarchy_gb} GB"), MUTED)],
+    }
+}
+
+/// Permanent progress line for non-TTY output (emitted on first progress,
+/// every 5% thereafter, and once when entering the finishing stage).
+fn split_non_tty_milestone(progress: SplitProgress, last_pct: &mut Option<u8>, finishing_said: &mut bool) -> Option<String> {
+    if progress.is_finishing() {
+        if *finishing_said {
+            return None;
+        }
+        *finishing_said = true;
+        return Some("Shrink reached 100%; checking the storage and updating the partition table…".to_owned());
+    }
+    let pct = progress.percent();
+    let emit = match *last_pct {
+        None => progress.released_bytes > 0 || pct >= 5,
+        Some(prev) => pct >= prev.saturating_add(5),
+    };
+    if !emit {
+        return None;
+    }
+    *last_pct = Some(pct);
+    let done_gb = progress.released_bytes as f64 / 1e9;
+    let total_gb = progress.total_bytes as f64 / 1e9;
+    let mut line = format!("Shrink progress: {done_gb:.1} / {total_gb:.1} GB ({pct}%)");
+    if let (Some(step), Some(total)) = (progress.step, progress.planned_steps) {
+        if total > 0 {
+            line.push_str(&format!(" · step {step}/{total}"));
+        }
+    }
+    if let Some(left) = progress.remaining_minutes() {
+        line.push_str(&format!(" · {}", orchard_flow::format_remaining_minutes(left)));
+    }
+    Some(line)
 }
 
 /// The red list of what gets erased, and the consent.
@@ -1531,6 +1615,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut account_sent = false;
     let mut account_continued = false;
     let mut split_layout: Option<(Layout, u32)> = None;
+    let mut split_progress_said: Option<SplitProgress> = None;
+    let mut split_milestone_pct: Option<u8> = None;
+    let mut split_finishing_said = false;
+    let mut split_target_ipados: Option<u32> = None;
     let mut installed_at: Option<Instant> = None;
     // Since when the system is written, for its speed, and the download
     // the write waits for, as said last.
@@ -1891,6 +1979,18 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                     split_done = false;
                 }
+                // A split that this run started or adopted was refused: show
+                // the iPad's reason and exit instead of hanging on ChooseSplit.
+                if split_done {
+                    if let Some(problem) = flow.split_problem.as_deref() {
+                        out.term.live(None);
+                        out.fail(orchard_flow::for_device("Your iPad didn't split the storage"));
+                        out.para(problem);
+                        send(Event::Quit);
+                        std::thread::sleep(Duration::from_secs(1));
+                        return finish(&mut out, Exit::Failed, "split-refused", problem);
+                    }
+                }
                 if !split_done {
                     split_done = true;
                     out.term.live(None);
@@ -1980,21 +2080,48 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                 }
             }
-            State::Splitting { omarchy_gb, link, .. } => {
+            State::Splitting { omarchy_gb, link, progress, .. } => {
+                let action = split_layout.as_ref().map(|(l, gb)| orchard_flow::split_action(l, *gb));
+                let replaces = split_layout.as_ref().is_some_and(|(l, _)| !l.outside.is_empty());
+                if let Some(gb) = progress.and_then(|p| p.target_ipados_gb) {
+                    split_target_ipados = Some(gb);
+                }
+                let target_ipados = split_layout.as_ref().map(|(l, gb)| l.total_gb.saturating_sub(*gb)).or(split_target_ipados);
                 if first {
-                    let (grow, ipados) = match &split_layout {
-                        Some((l, gb)) => (l.total_gb.saturating_sub(*gb) > l.ipados_gb, l.total_gb.saturating_sub(*gb)),
-                        None => (false, 0),
-                    };
+                    split_done = true;
+                    split_progress_said = None;
+                    split_milestone_pct = None;
+                    split_finishing_said = false;
                     out.term.blank();
                     out.heading("Splitting the storage", None);
-                    out.sub(if grow { orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned() } else { orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB. This can take around 30 minutes.")).to_owned() });
+                    out.sub(split_heading_sub(action, target_ipados, replaces, &name));
                     out.term.blank();
                     out.warn(orchard_flow::for_device("Keep your iPad connected and leave it alone."));
                     out.sub("It may freeze or look idle for a long time. That doesn't mean it's finished or failed.");
                     out.term.blank();
                     out.term.line(vec![s("  ✓ ", GREEN), s("Check storage", MUTED)]);
-                    out.term.live_restart(vec![s(if grow { orchard_flow::for_device("Grow iPadOS") } else { orchard_flow::for_device("Shrink iPadOS") }, FG), s(format!("  {name} gets {omarchy_gb} GB"), MUTED)]);
+                    out.term.live_restart(split_live_spans(action, replaces, *progress, &name, *omarchy_gb));
+                }
+                if let Some(p) = *progress {
+                    if split_progress_said != Some(p) {
+                        split_progress_said = Some(p);
+                        out.event(json!({
+                            "event": "split-progress",
+                            "released_bytes": p.released_bytes,
+                            "total_bytes": p.total_bytes,
+                            "percent": p.percent(),
+                            "step": p.step,
+                            "planned_steps": p.planned_steps,
+                            "finishing": p.is_finishing(),
+                            "remaining_minutes": p.remaining_minutes(),
+                        }));
+                        out.term.live(Some(split_live_spans(action, replaces, Some(p), &name, *omarchy_gb)));
+                        if !out.term.tty {
+                            if let Some(line) = split_non_tty_milestone(p, &mut split_milestone_pct, &mut split_finishing_said) {
+                                out.sub(line);
+                            }
+                        }
+                    }
                 }
                 if matches!(link, Link::Lost) && !lost_said {
                     lost_said = true;
@@ -2009,9 +2136,13 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.term.live(None);
                     out.term.line(vec![s("  ✓ ", GREEN), s(orchard_flow::for_device("Resize iPadOS"), MUTED), s(format!("  {}:{:02}", took / 60, took % 60), MUTED)]);
                     out.term.line(vec![s("  ✓ ", GREEN), s("Check the result", MUTED)]);
-                    let ipados = split_layout.as_ref().map(|(l, _)| l.total_gb.saturating_sub(*omarchy_gb)).unwrap_or(0);
+                    let ipados = split_layout.as_ref().map(|(l, _)| l.total_gb.saturating_sub(*omarchy_gb)).or(split_target_ipados);
                     out.term.blank();
-                    out.ok_note("The storage is split", orchard_flow::for_device(&format!("iPadOS {ipados} GB · {name} {omarchy_gb} GB")).to_owned());
+                    let note = match ipados {
+                        Some(gb) => orchard_flow::for_device(&format!("iPadOS {gb} GB · {name} {omarchy_gb} GB")).to_owned(),
+                        None => format!("{name} {omarchy_gb} GB"),
+                    };
+                    out.ok_note("The storage is split", note);
                     send(Event::Continue);
                 }
             }
@@ -2803,7 +2934,7 @@ mod tests {
         use orchard_flow::assets::{Asset, AssetState};
         let device = run(Sequence::HomePower, Phase::ready()).device;
         let installing = |percent, streamed| State::Installing { device: device.clone(), percent, link: Link::Up, streamed, step: None };
-        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
         let account = |env| State::CreateAccount { device: device.clone(), account: Default::default(), env, erase_approved: false, slow: false };
         let mut flow = Flow::new();
         for asset in [Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage] {
@@ -2949,9 +3080,72 @@ mod tests {
 
     #[test]
     fn the_layout_bars_fill_their_width() {
-        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);
+    }
+
+    #[test]
+    fn split_live_line_fits_within_80_columns_and_handles_finishing() {
+        orchard_flow::set_device_model(orchard_flow::Model::IpadHome);
+        let p = SplitProgress {
+            released_bytes: 256_000_000_000,
+            total_bytes: 256_100_000_000,
+            target_ipados_gb: Some(131),
+            step: Some(999),
+            planned_steps: Some(999),
+            stage: orchard_flow::SplitStage::Shrinking,
+            rate_elapsed_secs: Some(3_600),
+            rate_released_bytes: Some(25_600_000_000),
+            elapsed_secs: Some(3_600),
+        };
+        let spans = split_live_spans(Some(SplitAction::Shrink { gb: 256 }), false, Some(p), "Omarchy A", 256);
+        let text = plain(&spans);
+        // Term::draw_live adds 2 columns for spinner ("⠋ ") and 8 for "  999:59".
+        assert!(2 + text.chars().count() + 8 <= 80, "live line too wide for 80 cols: {text:?} ({} cols)", 2 + text.chars().count() + 8);
+        assert!(text.contains("256.0/256.1 GB") && text.contains("999/999"), "{text}");
+
+        // Finishing stage switches to checking copy instead of flashing an estimate.
+        let fin = SplitProgress { stage: orchard_flow::SplitStage::Finishing, ..p };
+        let fin_text = plain(&split_live_spans(Some(SplitAction::Shrink { gb: 256 }), false, Some(fin), "Omarchy A", 256));
+        assert!(fin_text.contains("Check the result") && fin_text.contains("finishing up"), "{fin_text}");
+    }
+
+    #[test]
+    fn split_heading_never_prints_zero_gb_on_resume() {
+        orchard_flow::set_device_model(orchard_flow::Model::IpadHome);
+        let unknown = split_heading_sub(None, None, false, "Omarchy A");
+        assert!(!unknown.contains("0 GB"), "{unknown}");
+        let with_target = split_heading_sub(None, Some(131), false, "Omarchy A");
+        assert!(with_target.contains("131 GB") && !with_target.contains("0 GB"), "{with_target}");
+        let part_only = split_heading_sub(Some(SplitAction::PartitionOnly), Some(80), false, "Omarchy A");
+        assert!(part_only.contains("partition table"), "{part_only}");
+    }
+
+    #[test]
+    fn split_non_tty_milestones_emit_at_start_every_5_percent_and_finishing() {
+        let mut last_pct = None;
+        let mut finishing_said = false;
+        let mk = |pct_gb: u64, stage| SplitProgress {
+            released_bytes: pct_gb * 1_000_000_000,
+            total_bytes: 100_000_000_000,
+            target_ipados_gb: Some(156),
+            step: Some(pct_gb as u32),
+            planned_steps: Some(100),
+            stage,
+            rate_elapsed_secs: Some(600),
+            rate_released_bytes: Some(10_000_000_000),
+            elapsed_secs: Some(600),
+        };
+        assert!(split_non_tty_milestone(mk(0, orchard_flow::SplitStage::Shrinking), &mut last_pct, &mut finishing_said).is_none());
+        let first = split_non_tty_milestone(mk(2, orchard_flow::SplitStage::Shrinking), &mut last_pct, &mut finishing_said);
+        assert!(first.as_deref().is_some_and(|s| s.contains("(2%)")), "{first:?}");
+        assert!(split_non_tty_milestone(mk(6, orchard_flow::SplitStage::Shrinking), &mut last_pct, &mut finishing_said).is_none());
+        let next = split_non_tty_milestone(mk(7, orchard_flow::SplitStage::Shrinking), &mut last_pct, &mut finishing_said);
+        assert!(next.as_deref().is_some_and(|s| s.contains("(7%)")), "{next:?}");
+        let fin = split_non_tty_milestone(mk(100, orchard_flow::SplitStage::Finishing), &mut last_pct, &mut finishing_said);
+        assert!(fin.as_deref().is_some_and(|s| s.contains("100%")), "{fin:?}");
+        assert!(split_non_tty_milestone(mk(100, orchard_flow::SplitStage::Finishing), &mut last_pct, &mut finishing_said).is_none());
     }
 }

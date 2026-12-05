@@ -65,7 +65,7 @@ fn ipad8() -> Device {
 }
 
 fn fresh() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 }
 }
 
 fn split_before() -> Layout {
@@ -80,6 +80,8 @@ fn split_before() -> Layout {
             Partition { name: "omarchy-a".into(), filesystem: "ext4".into(), gb: 63 },
         ],
         outside_bytes: 0,
+        splittable_bytes: 0,
+        ipados_container_bytes: 0,
     }
 }
 
@@ -583,10 +585,10 @@ fn a_version_dopamine_does_not_take_is_caught_once_ios_tells_it() {
 #[test]
 fn checkra1ns_helper_app_is_taken_off_after_the_split() {
     let app = App::Installer;
-    let splitting = State::Splitting { device: on(ipad6(), "14.8"), omarchy_gb: 64, link: Link::Up, reopened: false };
+    let splitting = State::Splitting { device: on(ipad6(), "14.8"), omarchy_gb: 64, link: Link::Up, reopened: false, progress: None };
     let (_, e) = update(app, splitting, Event::SplitFinished { ok: true });
     assert!(e.contains(&Effect::RemoveHelper(ipad6().id)), "{e:?}");
-    let splitting = State::Splitting { device: on(ipad6(), "16.5"), omarchy_gb: 64, link: Link::Up, reopened: false };
+    let splitting = State::Splitting { device: on(ipad6(), "16.5"), omarchy_gb: 64, link: Link::Up, reopened: false, progress: None };
     let (_, e) = update(app, splitting, Event::SplitFinished { ok: true });
     assert!(!e.iter().any(|e| matches!(e, Effect::RemoveHelper(_))), "{e:?}");
 }
@@ -774,7 +776,7 @@ fn create_account() -> State {
 }
 
 fn installed_layout() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 }
 }
 
 #[test]
@@ -1309,7 +1311,7 @@ fn an_install_system_found_at_start_continues_by_its_phase() {
 
 #[test]
 fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
-    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
     let (flow, e) = step(App::Installer, with_install_system(), Event::EnvReady { layout: free });
     assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }));
     // Preparing starts once the files it needs are in (they were started
@@ -1319,7 +1321,7 @@ fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
     let (flow, _) = step(App::Installer, flow, Event::Continue);
     assert!(matches!(flow.state, State::Installing { .. }));
     // Too little room: not prepared.
-    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
     let (flow, _) = step(App::Installer, with_install_system(), Event::EnvReady { layout: small });
     assert!(matches!(flow.state, State::NotPrepared { .. }));
 }
@@ -1391,7 +1393,7 @@ fn a_split_that_erases_partitions_is_confirmed_in_a_dialog() {
 // ---- Suggested split and resume ----
 
 fn layout_of(total: u32, used: u32) -> Layout {
-    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 }
 }
 
 #[test]
@@ -1604,7 +1606,7 @@ fn a_device_other_work_holds_is_waited_for_not_unplugged() {
 
 #[test]
 fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
-    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: bytes };
+    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: bytes, splittable_bytes: 0, ipados_container_bytes: 0 };
     // 9.5 GB reads as 10 GB and is less than an 8 GiB root and a 1 GiB boot partition.
     assert_eq!(layout(0).outside_gb(), MIN_OMARCHY_GB);
     assert!(!layout(9_500_000_000).has_room());
@@ -1612,7 +1614,7 @@ fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
     assert!(!layout(MIN_SYSTEM_BYTES - 1).has_room());
     // Where only whole GB are known, they decide.
     assert!(layout(0).has_room());
-    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
     assert!(!small.has_room());
 }
 
@@ -1827,6 +1829,8 @@ fn snapshot_layout(removable: bool) -> Layout {
         snapshot: Some(HeldSnapshot { name: "com.apple.os.update-AB".into(), held_gb: Some(18), removable, runs_from: !removable, floor_after_gb: Some(13) }),
         outside: vec![],
         outside_bytes: 0,
+        splittable_bytes: 0,
+        ipados_container_bytes: 0,
     }
 }
 
@@ -1837,7 +1841,7 @@ fn a_held_floor_limits_the_split_not_the_used_space() {
     assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17));
     assert_eq!(snapshot_layout(false).max_omarchy_gb_without_snapshot(), Some(17), "after the restart without it");
     // The suggestion leaves iPadOS what it keeps, not only what it uses.
-    let roomy = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 20, ipados_floor_gb: 60, snapshot: None, outside: vec![], outside_bytes: 0 };
+    let roomy = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 20, ipados_floor_gb: 60, snapshot: None, outside: vec![], outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
     assert!(matches!(choose_split(roomy), State::ChooseSplit { omarchy_gb: 58, .. }), "128 - 60 - 10");
     assert_eq!(kind(App::Installer, &choose_split(snapshot_layout(true))), ScreenKind::ChooseSplitNoRoom);
 }
@@ -1880,7 +1884,7 @@ fn a_refused_removal_says_why_in_the_box_and_a_running_snapshot_is_not_removed_d
 #[test]
 fn the_offer_does_not_depend_on_the_room() {
     // Room enough as it is: the snapshot is still offered.
-    let roomy = Layout { total_gb: 64, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 39, snapshot: Some(HeldSnapshot { name: "u".into(), held_gb: Some(19), removable: true, runs_from: false, floor_after_gb: Some(20) }), outside: vec![], outside_bytes: 0 };
+    let roomy = Layout { total_gb: 64, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 39, snapshot: Some(HeldSnapshot { name: "u".into(), held_gb: Some(19), removable: true, runs_from: false, floor_after_gb: Some(20) }), outside: vec![], outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 };
     assert_eq!(roomy.max_omarchy_gb(), 23);
     assert_eq!(roomy.snapshot_offer().map(|(_, o)| o), Some(SnapshotOffer::Remove));
     assert_eq!(roomy.max_omarchy_gb_without_snapshot(), Some(42));
@@ -1992,4 +1996,142 @@ fn the_window_asks_before_removing() {
     let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
     assert_eq!(e.len(), 1);
     assert!(!flow.confirming_snapshot && flow.removing_snapshot);
+}
+
+#[test]
+fn adopting_a_running_split_marks_link_up_and_handles_progress_and_refusal() {
+    let progress = SplitProgress {
+        released_bytes: 17_800_000_000,
+        total_bytes: 125_000_000_000,
+        target_ipados_gb: Some(131),
+        step: Some(35),
+        planned_steps: Some(487),
+        stage: SplitStage::Shrinking,
+        rate_elapsed_secs: Some(900),
+        rate_released_bytes: Some(17_800_000_000),
+        elapsed_secs: Some(900),
+    };
+    // Exact event sequence emitted by the companion watcher on reopen:
+    // SplitRunning immediately followed by SplitProgress, with no second USB
+    // Attached event.
+    let (flow, _) = steps(
+        App::Installer,
+        vec![
+            Event::Started,
+            Event::Attached { device: ipad6(), mode: UsbMode::Normal },
+            Event::SplitRunning { device: ipad6(), omarchy_gb: 125 },
+            Event::SplitProgress(progress),
+        ],
+    );
+    assert!(flow.companion, "helper is answering when adopting a running split");
+    assert_eq!(kind(App::Installer, &flow.state), ScreenKind::SplittingReopened);
+    assert!(
+        matches!(flow.state, State::Splitting { link: Link::Up, reopened: true, progress: Some(p), .. } if p == progress),
+        "adopted split must stay connected and keep progress: {:?}",
+        flow.state
+    );
+    // A refusal while connected must return to WaitingForIpados (not DFU) so
+    // the fresh IpadosReady shows the problem on ChooseSplit.
+    let (flow, effects) = step(App::Installer, flow, Event::SplitRefused("stopped".into()));
+    assert!(effects.is_empty());
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }), "got {:?}", flow.state);
+    assert_eq!(flow.split_problem.as_deref(), Some("stopped"));
+    // If the cable really disconnects during an adopted split, the screen
+    // switches to Reconnect until USB or progress comes back.
+    let (flow, _) = steps(
+        App::Installer,
+        vec![
+            Event::Started,
+            Event::SplitRunning { device: ipad6(), omarchy_gb: 32 },
+            Event::Detached { id: ipad6().id },
+        ],
+    );
+    assert_eq!(kind(App::Installer, &flow.state), ScreenKind::Reconnect);
+    let (flow, _) = step(App::Installer, flow, Event::SplitProgress(progress));
+    assert_eq!(kind(App::Installer, &flow.state), ScreenKind::SplittingReopened);
+    assert!(flow.companion);
+}
+
+#[test]
+fn split_action_and_estimates_handle_shrink_grow_and_interrupted_container() {
+    // Fresh 128 GB iPadOS shrinking to leave 64 GB for Omarchy -> shrink 64 GB.
+    assert_eq!(split_action(&fresh(), 64), SplitAction::Shrink { gb: 64 });
+    assert_eq!(shrink_gb_for(&fresh(), 64), 64);
+    assert_eq!(shrink_estimate_minutes(64), 64);
+
+    // Already split (64 GB iPadOS): growing iPadOS to 96 GB (32 GB Omarchy)
+    // is Grow; keeping 64 GB iPadOS (64 GB Omarchy) is PartitionOnly.
+    assert_eq!(split_action(&split_before(), 32), SplitAction::Grow);
+    assert_eq!(split_action(&split_before(), 64), SplitAction::PartitionOnly);
+    assert_eq!(split_action(&split_before(), 80), SplitAction::Shrink { gb: 16 });
+
+    // Interrupted shrink: backing partition is still 128 GB, but the APFS
+    // container inside it is already 80 GB.
+    let interrupted = Layout {
+        total_gb: 128,
+        ipados_gb: 128,
+        ipados_used_gb: 41,
+        ipados_floor_gb: 0,
+        snapshot: None,
+        outside: vec![],
+        outside_bytes: 0,
+        splittable_bytes: 128 * 1_000_000_000,
+        ipados_container_bytes: 80 * 1_000_000_000,
+    };
+    assert_eq!(split_action(&interrupted, 32), SplitAction::Grow, "target 96 GB > 80 GB container");
+    assert_eq!(split_action(&interrupted, 48), SplitAction::PartitionOnly, "target 80 GB == 80 GB container");
+    assert_eq!(split_action(&interrupted, 64), SplitAction::Shrink { gb: 16 }, "target 64 GB < 80 GB container");
+}
+
+#[test]
+fn split_progress_percent_eta_finishing_and_overflow_bounds() {
+    let p = SplitProgress {
+        released_bytes: 25_000_000_000,
+        total_bytes: 100_000_000_000,
+        target_ipados_gb: Some(156),
+        step: Some(10),
+        planned_steps: Some(40),
+        stage: SplitStage::Shrinking,
+        rate_elapsed_secs: Some(1_500), // 25 min
+        rate_released_bytes: Some(25_000_000_000),
+        elapsed_secs: Some(1_500),
+    };
+    assert_eq!(p.percent(), 25);
+    assert!(!p.is_finishing());
+    assert_eq!(p.remaining_minutes(), Some(75));
+
+    // Reopened split using a delta baseline: 50 GB already released before
+    // reopen, 5 GB released in 300 s since reopen -> 50 GB left at 1 GB/min = 50 min.
+    let reopened = SplitProgress {
+        released_bytes: 50_000_000_000,
+        total_bytes: 100_000_000_000,
+        rate_elapsed_secs: Some(300),
+        rate_released_bytes: Some(5_000_000_000),
+        elapsed_secs: None,
+        ..p
+    };
+    assert_eq!(reopened.remaining_minutes(), Some(50));
+
+    // At 100% or in Finishing stage: is_finishing() is true and no ETA.
+    let at_end = SplitProgress { released_bytes: 100_000_000_000, ..p };
+    assert_eq!(at_end.percent(), 100);
+    assert!(at_end.is_finishing());
+    assert_eq!(at_end.remaining_minutes(), None);
+
+    let verifying = SplitProgress { stage: SplitStage::Finishing, ..p };
+    assert!(verifying.is_finishing());
+    assert_eq!(verifying.remaining_minutes(), None);
+
+    // Huge byte counts and u32::MAX minutes never overflow.
+    let huge = SplitProgress { released_bytes: (u64::MAX - 1) / 2, total_bytes: u64::MAX - 1, ..p };
+    assert_eq!(huge.percent(), 50);
+    assert_eq!(format_approx_minutes(0), "around a minute");
+    assert_eq!(format_approx_minutes(45), "around 45 minutes");
+    assert_eq!(format_approx_minutes(120), "around 2 hours");
+    assert_eq!(format_approx_minutes(125), "around 2 hours 10 minutes");
+    assert_eq!(format_approx_minutes(u32::MAX), "around 71582788 hours 20 minutes");
+    assert_eq!(format_remaining_minutes(0), "About 1 minute left");
+    assert_eq!(format_remaining_minutes(90), "About 1 hour 30 minutes left");
+    assert_eq!(format_remaining_compact(110), "~1h 50m left");
+    assert_eq!(format_remaining_compact(u32::MAX), "~71582788h 20m left");
 }

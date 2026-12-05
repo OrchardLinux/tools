@@ -202,6 +202,12 @@ pub struct Layout {
     /// The bytes after iPadOS, where they were read off the disk; 0 where
     /// only whole GB are known.
     pub outside_bytes: u64,
+    /// Total splittable bytes (from APFS start to the end of usable disk),
+    /// where read off the disk; 0 where only whole GB are known.
+    pub splittable_bytes: u64,
+    /// Current APFS container size in bytes (may be smaller than the backing
+    /// partition after an interrupted shrink); 0 where only whole GB are known.
+    pub ipados_container_bytes: u64,
 }
 
 impl Layout {
@@ -338,6 +344,192 @@ pub fn no_room_hint(layout: &Layout) -> Option<String> {
 
 /// Space iPadOS keeps free on top of what it uses.
 pub const HEADROOM_GB: u32 = 2;
+/// Rough rule of thumb for APFS shrink time: about 1 minute per GB shrunk
+/// (actual time varies with how much allocated data sits past the new boundary
+/// and storage speed).
+pub const SHRINK_MINUTES_PER_GB: u32 = 1;
+
+/// What a chosen split size will actually do to the APFS container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitAction {
+    /// Shrink APFS by roughly `gb` GB (rounded once from exact bytes).
+    Shrink { gb: u32 },
+    /// Grow APFS into adjacent space.
+    Grow,
+    /// APFS container is already at the target size; only partition table /
+    /// trailing partitions change.
+    PartitionOnly,
+}
+
+/// Which stage of a split operation the helper is currently in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitStage {
+    /// Relocating APFS blocks in steps toward the target container size.
+    Shrinking,
+    /// APFS reached its target size; verifying metadata and updating GPT.
+    Finishing,
+}
+
+/// Observed progress of a stepwise APFS shrink, reported by the companion
+/// helper from `Operation.observedCapacityBytes`, `Operation.apfsStep`, and
+/// operation timestamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitProgress {
+    /// Container bytes released so far (0 before the first step completes).
+    pub released_bytes: u64,
+    /// Total container bytes the split is shrinking away.
+    pub total_bytes: u64,
+    /// Target iPadOS container size in rounded decimal GB, when known.
+    pub target_ipados_gb: Option<u32>,
+    /// 1-based shrink step currently running, when reported.
+    pub step: Option<u32>,
+    /// Total steps currently estimated, when reported.
+    pub planned_steps: Option<u32>,
+    /// Stage of the operation (shrinking APFS vs verifying / updating GPT).
+    pub stage: SplitStage,
+    /// Elapsed seconds paired with `rate_released_bytes` (from helper
+    /// `observedAt - startedAt`, or delta seconds since this process's first
+    /// sample when helper timestamps are absent).
+    pub rate_elapsed_secs: Option<u64>,
+    /// Bytes released over `rate_elapsed_secs`.
+    pub rate_released_bytes: Option<u64>,
+    /// Total seconds elapsed since the helper started the operation, when known.
+    pub elapsed_secs: Option<u64>,
+}
+
+impl SplitProgress {
+    /// Percentage of the planned shrink released so far, rounded down so it
+    /// reaches 100 only once all planned bytes are released.
+    pub fn percent(&self) -> u8 {
+        if self.total_bytes == 0 {
+            return 0;
+        }
+        let released = u128::from(self.released_bytes.min(self.total_bytes));
+        let total = u128::from(self.total_bytes);
+        (released * 100 / total) as u8
+    }
+
+    /// True once APFS has reached its target size and the helper is verifying
+    /// or updating the partition table.
+    pub fn is_finishing(&self) -> bool {
+        self.stage == SplitStage::Finishing || (self.total_bytes > 0 && self.released_bytes >= self.total_bytes)
+    }
+
+    /// Estimated remaining minutes from paired `(rate_released_bytes,
+    /// rate_elapsed_secs)`, once at least 30 seconds have elapsed with bytes
+    /// released and shrinking is still under way.
+    pub fn remaining_minutes(&self) -> Option<u32> {
+        if self.is_finishing() || self.total_bytes == 0 {
+            return None;
+        }
+        let rate_released = self.rate_released_bytes?;
+        let rate_elapsed = self.rate_elapsed_secs?;
+        if rate_released == 0 || rate_elapsed < 30 {
+            return None;
+        }
+        let remaining = self.total_bytes.saturating_sub(self.released_bytes) as f64;
+        if remaining <= 0.0 {
+            return None;
+        }
+        let mins = (rate_elapsed as f64 * remaining / rate_released as f64 / 60.0).ceil().max(1.0);
+        Some(mins.min(f64::from(u32::MAX)) as u32)
+    }
+}
+
+/// Classifies what choosing `omarchy_gb` will do to APFS, using exact
+/// container bytes when available so an interrupted shrink (where the APFS
+/// container is already smaller than its backing partition) is not misread as
+/// a shrink when APFS actually needs to grow or stay the same size.
+pub fn split_action(layout: &Layout, omarchy_gb: u32) -> SplitAction {
+    // Tolerance for sector/MiB rounding when comparing container to target.
+    const TOLERANCE_BYTES: u64 = 1 << 20;
+    if layout.splittable_bytes > 0 && layout.ipados_container_bytes > 0 {
+        let target = layout.splittable_bytes.saturating_sub(u64::from(omarchy_gb) * 1_000_000_000);
+        if layout.ipados_container_bytes > target.saturating_add(TOLERANCE_BYTES) {
+            let diff = layout.ipados_container_bytes - target;
+            let gb = ((diff as f64) / 1e9).round().max(1.0) as u32;
+            SplitAction::Shrink { gb }
+        } else if target > layout.ipados_container_bytes.saturating_add(TOLERANCE_BYTES) {
+            SplitAction::Grow
+        } else {
+            SplitAction::PartitionOnly
+        }
+    } else {
+        let target_ipados = layout.total_gb.saturating_sub(omarchy_gb);
+        if layout.ipados_gb > target_ipados {
+            SplitAction::Shrink { gb: layout.ipados_gb - target_ipados }
+        } else if target_ipados > layout.ipados_gb {
+            SplitAction::Grow
+        } else {
+            SplitAction::PartitionOnly
+        }
+    }
+}
+
+/// How many GB APFS shrinks by to leave `omarchy_gb` for the Linux system
+/// (0 when growing or keeping the same APFS container size).
+pub fn shrink_gb_for(layout: &Layout, omarchy_gb: u32) -> u32 {
+    match split_action(layout, omarchy_gb) {
+        SplitAction::Shrink { gb } => gb,
+        SplitAction::Grow | SplitAction::PartitionOnly => 0,
+    }
+}
+
+/// Rough upfront shrink duration in minutes (~1 min per GB shrunk).
+pub fn shrink_estimate_minutes(shrink_gb: u32) -> u32 {
+    shrink_gb.saturating_mul(SHRINK_MINUTES_PER_GB)
+}
+
+fn format_hours_minutes(minutes: u32) -> String {
+    if minutes <= 1 {
+        return "1 minute".into();
+    }
+    if minutes < 60 {
+        return format!("{minutes} minutes");
+    }
+    // Round to the nearest 10 minutes above an hour (in u64 to avoid overflow).
+    let rounded = (u64::from(minutes) + 5) / 10 * 10;
+    let hours = rounded / 60;
+    let rem = rounded % 60;
+    let h = if hours == 1 { "1 hour".to_owned() } else { format!("{hours} hours") };
+    if rem == 0 {
+        h
+    } else {
+        format!("{h} {rem} minutes")
+    }
+}
+
+/// Human-readable rough upfront estimate, e.g. `"around 25 minutes"` or `"around 2 hours"`.
+pub fn format_approx_minutes(minutes: u32) -> String {
+    if minutes <= 1 {
+        "around a minute".into()
+    } else {
+        format!("around {}", format_hours_minutes(minutes))
+    }
+}
+
+/// Human-readable live remaining-time line, e.g. `"About 45 minutes left"` or `"About 1 hour 20 minutes left"`.
+pub fn format_remaining_minutes(minutes: u32) -> String {
+    format!("About {} left", format_hours_minutes(minutes))
+}
+
+/// Compact ETA for single-line 80-column terminal progress, e.g. `"~45m left"` or `"~1h 20m left"`.
+pub fn format_remaining_compact(minutes: u32) -> String {
+    if minutes <= 1 {
+        return "~1m left".into();
+    }
+    if minutes < 60 {
+        return format!("~{minutes}m left");
+    }
+    let rounded = (u64::from(minutes) + 5) / 10 * 10;
+    let hours = rounded / 60;
+    let rem = rounded % 60;
+    if rem == 0 {
+        format!("~{hours}h left")
+    } else {
+        format!("~{hours}h {rem}m left")
+    }
+}
 /// The least the install system takes, until the release states its unpacked
 /// size: orchard's install layout needs an 8 GiB root and a 1 GiB boot
 /// partition (9.7 GB).
@@ -444,7 +636,7 @@ pub enum State {
     HelperSteps { device: Device },
     WaitingForIpados { device: Device, slow: bool },
     ChooseSplit { device: Device, layout: Layout, omarchy_gb: u32, approved: bool },
-    Splitting { device: Device, omarchy_gb: u32, link: Link, reopened: bool },
+    Splitting { device: Device, omarchy_gb: u32, link: Link, reopened: bool, progress: Option<SplitProgress> },
     SplitDone { device: Device, omarchy_gb: u32 },
     // A round into DFU mode
     /// `seen`: the mode the device was last seen in. `recovery`: it is in
@@ -558,6 +750,8 @@ pub enum Event {
     CompanionLost,
     /// It is back.
     CompanionBack,
+    /// Observed APFS shrink progress from the companion's snapshot.
+    SplitProgress(SplitProgress),
     SplitFinished { ok: bool },
     /// The companion refused the split or it stopped, with the reason: as
     /// a failed split, and the reason shows on the split screen.
@@ -1343,6 +1537,9 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.companion = true;
         flow.removing_snapshot = false;
     }
+    if matches!(event, Event::SplitRunning { .. } | Event::SplitProgress(_)) {
+        flow.companion = true;
+    }
     let fresh_layout = matches!(event, Event::IpadosReady { .. });
     // A changed split is a new attempt: the old reason no longer applies.
     if matches!(event, Event::SetOmarchySize(_) | Event::Approve(_)) && matches!(flow.state, State::ChooseSplit { .. }) {
@@ -1715,7 +1912,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 S::CreateAccount {
                     device,
                     account: Account::default(),
-                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }),
+                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, splittable_bytes: 0, ipados_container_bytes: 0 }),
                     erase_approved: true,
                     slow: false,
                 },
@@ -1801,24 +1998,27 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, E::Continue)
             if omarchy_gb >= MIN_OMARCHY_GB && omarchy_gb <= layout.max_omarchy_gb() =>
         {
-            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false }, vec![Effect::StartSplit { omarchy_gb }])
+            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false, progress: None }, vec![Effect::StartSplit { omarchy_gb }])
         }
         (S::ChooseSplit { device, .. }, E::IpadosReady { layout }) => {
             // "Check again" after the user freed up space.
             let omarchy_gb = suggested_size(&layout);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
-        (S::Splitting { device, omarchy_gb, reopened, .. }, E::Detached { id }) if device.id == id => {
-            (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened }, none())
+        (S::Splitting { device, omarchy_gb, reopened, progress, .. }, E::Detached { id }) if device.id == id => {
+            (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened, progress }, none())
         }
-        (S::Splitting { device: d, omarchy_gb, reopened, .. }, E::Attached { device, mode }) if d.id == device.id => {
+        (S::Splitting { device: d, omarchy_gb, reopened, progress, .. }, E::Attached { device, mode }) if d.id == device.id => {
             let device = carried(&d, device);
             match mode {
                 // Still running iPadOS: re-attach, never restart the chain.
-                UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened }, none()),
+                UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened, progress }, none()),
                 // It reset: the result is unknown until the installer looks.
                 _ => (dfu_round(device, Again::CheckSplit, Some(mode)), none()),
             }
+        }
+        (S::Splitting { device, omarchy_gb, reopened, .. }, E::SplitProgress(progress)) => {
+            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened, progress: Some(progress) }, none())
         }
         (S::Splitting { device, omarchy_gb, .. }, E::SplitFinished { ok: true }) => {
             let mut effects = vec![Effect::Notify("The storage is split.".into())];
@@ -1839,7 +2039,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::WaitPwned { device, why: Again::Install, failed: 0, left: false, restarting: true }, vec![Effect::RestartIpad])
         }
         (S::SplitDone { device, .. }, E::Continue) => to_dfu(device, Again::Install, ctx.at),
-        (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened: true }, none()),
+        (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: true, progress: None }, none()),
 
         // ---- A round into DFU mode ----
         // Dopamine chosen in its Options (palera1n's start didn't work, say):

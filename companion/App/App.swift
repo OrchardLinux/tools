@@ -204,7 +204,7 @@ private func splitting(minutes: UILabel) -> UIView {
     width.priority = .defaultHigh
     width.isActive = true
     return column([badge(.accent, 0.08, fixed(Spinner(), 40, 40)),
-                   heading("Splitting the storage", "This can take around 30 minutes. Your computer shows how it's going."),
+                   heading("Splitting the storage", "Shrinking can take around 1 minute per GB. Your computer shows how it's going."),
                    minutes, box])
 }
 

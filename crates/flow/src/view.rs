@@ -165,7 +165,7 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
             };
             (DeviceView { visible: false, ..lit(m, G::None) }, kind)
         }
-        S::Splitting { link: Link::Lost, reopened: false, .. } => {
+        S::Splitting { link: Link::Lost, .. } => {
             (DeviceView { rings: true, ..error(m, G::Unplugged) }, ScreenKind::Reconnect)
         }
         S::Splitting { reopened: true, .. } => (lit(m, G::Spinner), ScreenKind::SplittingReopened),

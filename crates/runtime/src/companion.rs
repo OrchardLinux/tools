@@ -3,7 +3,7 @@
 //! storage layout and the split's progress to the flow as events.
 use crate::usbmux;
 use orchard_cache::{Code, Error, Result};
-use orchard_flow::{Device, Event, HeldSnapshot, Layout, Partition};
+use orchard_flow::{Device, Event, HeldSnapshot, Layout, Partition, SplitProgress, SplitStage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -91,19 +91,126 @@ pub struct SystemSnapshot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Operation {
+    #[serde(default)]
+    pub id: Option<String>,
     pub status: String,
     #[serde(default)]
     pub message: Option<String>,
-    /// The plan it carries out (only its target is read).
+    /// The plan it carries out.
     #[serde(default)]
     pub plan: Option<OperationPlan>,
+    /// Index into `plan.steps` of the step currently running.
+    #[serde(default)]
+    pub step_index: Option<usize>,
+    /// Seconds since Apple's 2001 reference date when the operation began.
+    #[serde(default)]
+    pub started_at: Option<f64>,
+    /// Seconds since Apple's 2001 reference date when `observed_capacity_bytes`
+    /// was measured.
+    #[serde(default)]
+    pub observed_at: Option<f64>,
+    /// Latest APFS container capacity observed by the helper.
+    #[serde(default)]
+    pub observed_capacity_bytes: Option<i64>,
+    /// Current stepwise APFS shrink metadata, decoded tolerantly so partial or
+    /// changed optional telemetry can never reject a valid snapshot.
+    #[serde(default)]
+    pub apfs_step: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperationPlan {
-    pub target_bytes: i64,
+    #[serde(default)]
+    pub target_bytes: Option<i64>,
+    #[serde(default)]
+    pub before: Option<Value>,
+    #[serde(default)]
+    pub steps: Option<Value>,
+}
+
+impl Operation {
+    /// Target APFS container size in bytes, when present and non-negative.
+    pub fn target_bytes(&self) -> Option<i64> {
+        self.plan.as_ref()?.target_bytes.filter(|&b| b >= 0)
+    }
+
+    fn current_step_name(&self) -> Option<&str> {
+        let steps = self.plan.as_ref()?.steps.as_ref()?.as_array()?;
+        let index = self.step_index?;
+        steps.get(index)?.as_str()
+    }
+
+    /// Observed APFS shrink progress from the helper's operation snapshot.
+    /// Tolerates missing, null, partial, or unexpected optional fields.
+    pub fn split_progress(&self) -> Option<SplitProgress> {
+        let plan = self.plan.as_ref()?;
+        let target = plan.target_bytes.filter(|&b| b >= 0)?;
+        let before = plan
+            .before
+            .as_ref()
+            .and_then(|v| v.get("containerBytes"))
+            .and_then(Value::as_i64)
+            .filter(|&b| b > 0)?;
+        if before <= target {
+            return None;
+        }
+        let total_bytes = (before - target) as u64;
+        let current = self
+            .observed_capacity_bytes
+            .filter(|&b| b >= 0)
+            .unwrap_or(before)
+            .clamp(target, before);
+        let released_bytes = (before - current) as u64;
+        let step = self
+            .apfs_step
+            .as_ref()
+            .and_then(|v| v.get("number"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
+        let planned_steps = self
+            .apfs_step
+            .as_ref()
+            .and_then(|v| v.get("plannedCount"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .map(|p| step.map_or(p, |s| p.max(s)))
+            .filter(|&n| n > 0);
+        let finishing_step = matches!(
+            self.current_step_name(),
+            Some("verifyAPFS" | "shrinkPartition" | "verifyPartition" | "verifyLayout")
+        );
+        let stage = if finishing_step || released_bytes >= total_bytes {
+            SplitStage::Finishing
+        } else {
+            SplitStage::Shrinking
+        };
+        let elapsed_secs = match (self.started_at, self.observed_at) {
+            (Some(start), Some(obs)) if start.is_finite() && obs.is_finite() && obs >= start => {
+                Some((obs - start).floor() as u64)
+            }
+            _ => None,
+        };
+        let (rate_elapsed_secs, rate_released_bytes) = match elapsed_secs {
+            Some(secs) => (Some(secs), Some(released_bytes)),
+            None => (None, None),
+        };
+        let target_ipados_gb = Some((target as f64 / 1e9).round() as u32);
+        Some(SplitProgress {
+            released_bytes,
+            total_bytes,
+            target_ipados_gb,
+            step,
+            planned_steps,
+            stage,
+            rate_elapsed_secs,
+            rate_released_bytes,
+            elapsed_secs,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,6 +315,8 @@ impl StorageLayout {
             snapshot,
             outside,
             outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
+            splittable_bytes: self.splittable_bytes().max(0) as u64,
+            ipados_container_bytes: self.container_bytes.max(0) as u64,
         }
     }
 
@@ -317,12 +426,17 @@ impl Client {
         raw.map(|_| ())
     }
 
-    pub fn split(&mut self, apfs_bytes: i64, revision: &str, replacing: &[String]) -> Result<()> {
+    fn split_start(&mut self, apfs_bytes: i64, revision: &str, replacing: &[String]) -> Result<Option<String>> {
         let mut body = json!({"apfs_bytes": apfs_bytes, "revision": revision});
         if !replacing.is_empty() {
             body["replacing"] = json!(replacing);
         }
-        self.request(json!({ "split": body })).map(drop)
+        let ok = self.request(json!({ "split": body }))?;
+        Ok(ok.get("operation").and_then(|o| o.get("id")).and_then(Value::as_str).map(str::to_owned))
+    }
+
+    pub fn split(&mut self, apfs_bytes: i64, revision: &str, replacing: &[String]) -> Result<()> {
+        self.split_start(apfs_bytes, revision, replacing).map(drop)
     }
 }
 
@@ -391,6 +505,107 @@ fn save_log(client: &mut Client, logs: &Path, udid: &str) {
     }
 }
 
+/// Tracks an active split (either started by this process or adopted when
+/// attaching to a running operation) across disconnects and provides a paired
+/// local delta baseline when helper timestamps are absent.
+#[derive(Debug, Default)]
+struct SplitWatcher {
+    watched: Option<(String, Option<String>)>,
+    last_progress: Option<SplitProgress>,
+    first_sample: Option<(Instant, u64)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SplitOutcome {
+    StillRunning { progress: Option<SplitProgress> },
+    Completed,
+    Stopped { why: String },
+    None,
+}
+
+impl SplitWatcher {
+    fn on_device(&mut self, udid: &str) {
+        if self.watched.as_ref().is_some_and(|(u, _)| u != udid) {
+            self.clear();
+        }
+    }
+
+    fn watch(&mut self, udid: &str, operation_id: Option<String>) {
+        self.watched = Some((udid.to_owned(), operation_id));
+        self.last_progress = None;
+        self.first_sample = None;
+    }
+
+    fn clear(&mut self) {
+        self.watched = None;
+        self.last_progress = None;
+        self.first_sample = None;
+    }
+
+    fn is_watching(&self, udid: &str) -> bool {
+        self.watched.as_ref().is_some_and(|(u, _)| u == udid)
+    }
+
+    fn matches(&self, udid: &str, op: &Operation) -> bool {
+        match &self.watched {
+            Some((u, Some(wid))) if u == udid => op.id.as_deref().is_none_or(|oid| oid == wid),
+            Some((u, None)) if u == udid => true,
+            _ => false,
+        }
+    }
+
+    fn progress_for(&mut self, op: &Operation, now: Instant) -> Option<SplitProgress> {
+        let mut progress = op.split_progress()?;
+        if progress.rate_elapsed_secs.is_none() {
+            let (first_at, first_released) = *self.first_sample.get_or_insert((now, progress.released_bytes));
+            if progress.released_bytes > first_released {
+                progress.rate_elapsed_secs = Some(now.saturating_duration_since(first_at).as_secs());
+                progress.rate_released_bytes = Some(progress.released_bytes - first_released);
+            }
+        }
+        Some(progress)
+    }
+
+    fn handle_snapshot(&mut self, udid: &str, snapshot: &Snapshot, now: Instant) -> SplitOutcome {
+        let Some(op) = snapshot.operation.as_ref() else {
+            return SplitOutcome::None;
+        };
+        if self.is_watching(udid) && !self.matches(udid, op) {
+            return SplitOutcome::None;
+        }
+        match op.status.as_str() {
+            "completed" => {
+                self.clear();
+                SplitOutcome::Completed
+            }
+            "stopped" | "unknown" => {
+                let why = unknown_outcome(op)
+                    .or_else(|| op.message.clone())
+                    .unwrap_or_else(|| "The split stopped.".into());
+                self.clear();
+                SplitOutcome::Stopped { why }
+            }
+            "running" => {
+                if let Some((_, id_slot)) = &mut self.watched {
+                    if id_slot.is_none() {
+                        *id_slot = op.id.clone();
+                    }
+                }
+                let progress = self.progress_for(op, now);
+                let emitted = match progress {
+                    Some(p) if self.last_progress != Some(p) => {
+                        self.last_progress = Some(p);
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                SplitOutcome::StillRunning { progress: emitted }
+            }
+            _ => SplitOutcome::None,
+        }
+    }
+}
+
 fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
     let socket = Path::new(usbmux::SOCKET);
     let mut target: Option<Target> = None;
@@ -398,10 +613,9 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
     // Whether the flow has this target's layout (later connections are
     // reconnects), and when to try connecting next.
     let mut announced = false;
-    // A split this run started and hasn't seen end: watched again after a
-    // reconnect, which may find it already done (the connection can drop
-    // while the iPad works).
-    let mut split_pending = false;
+    // Any split this worker is watching (started here or adopted on attach):
+    // tracked across disconnects until its terminal status is delivered.
+    let mut watcher = SplitWatcher::default();
     // A snapshot removal whose answer didn't come (the connection dropped or
     // timed out): the layout is reported again after the reconnect.
     let mut layout_pending = false;
@@ -422,6 +636,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 if !(same && session.is_some()) {
                     if !same {
                         announced = false;
+                        watcher.on_device(&udid);
                     }
                     target = Some(Target { udid, device, token });
                     session = None;
@@ -429,23 +644,25 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 }
             }
             Some(Job::Split { omarchy_gb }) => {
+                let udid = target.as_ref().map(|t| t.udid.clone()).unwrap_or_default();
                 let result = session.as_mut().ok_or_else(|| fail("the companion is not connected")).and_then(|s| {
                     let bytes = s.layout.apfs_bytes_for(omarchy_gb)?;
                     let replacing = s.layout.following();
                     // Already split exactly so (only free space after APFS, the
                     // same size, e.g. after an accidental close): nothing to do.
                     if s.layout.split_as(bytes) {
+                        watcher.clear();
                         let _ = events.send(Event::SplitFinished { ok: true });
                         return Ok(());
                     }
-                    s.client.split(bytes, &s.layout.revision, &replacing)?;
+                    let op_id = s.client.split_start(bytes, &s.layout.revision, &replacing)?;
                     s.splitting = true;
-                    split_pending = true;
+                    watcher.watch(&udid, op_id);
                     last_poll = Instant::now();
                     Ok(())
                 });
                 if let Err(e) = result {
-                    split_pending = false;
+                    watcher.clear();
                     eprintln!("companion: split: {e}");
                     let fresh = session.as_mut().and_then(|s| s.client.snapshot().ok());
                     let why = fresh.as_ref().and_then(|f| f.operation.as_ref()).and_then(unknown_outcome).unwrap_or_else(|| e.to_string());
@@ -547,27 +764,56 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     Ok(Opened::Ready(mut client, snapshot)) => {
                         save_log(&mut client, &logs, &t.udid);
                         last_log = Instant::now();
+                        let now = Instant::now();
                         let running = snapshot.operation.as_ref().filter(|o| o.status == "running");
-                        let splitting = running.is_some() || split_pending;
+                        let mut splitting = false;
                         if announced {
                             let _ = events.send(Event::CompanionBack);
                             if std::mem::take(&mut layout_pending) {
                                 let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
                             }
+                            if watcher.is_watching(&t.udid) || running.is_some() {
+                                if !watcher.is_watching(&t.udid) {
+                                    watcher.watch(&t.udid, running.and_then(|o| o.id.clone()));
+                                }
+                                match watcher.handle_snapshot(&t.udid, &snapshot, now) {
+                                    SplitOutcome::Completed => {
+                                        let _ = events.send(Event::SplitFinished { ok: true });
+                                    }
+                                    SplitOutcome::Stopped { why } => {
+                                        eprintln!("companion: split stopped: {why}");
+                                        let _ = events.send(Event::SplitRefused(why));
+                                        let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
+                                    }
+                                    SplitOutcome::StillRunning { progress } => {
+                                        splitting = true;
+                                        if let Some(p) = progress {
+                                            let _ = events.send(Event::SplitProgress(p));
+                                        }
+                                    }
+                                    SplitOutcome::None => {
+                                        splitting = watcher.is_watching(&t.udid);
+                                    }
+                                }
+                            }
                         } else if let Some(op) = running {
                             // A split this run didn't start is running (the
-                            // installer was closed during it): watch it again.
-                            let target = op.plan.as_ref().map_or(0, |p| p.target_bytes);
+                            // installer was closed during it): adopt and watch it.
+                            let target = op.target_bytes().unwrap_or(0);
                             let omarchy_gb = ((snapshot.layout.splittable_bytes() - target).max(0) as f64 / 1e9).round() as u32;
+                            watcher.watch(&t.udid, op.id.clone());
                             let _ = events.send(Event::SplitRunning { device: t.device.clone(), omarchy_gb });
+                            if let SplitOutcome::StillRunning { progress: Some(p) } = watcher.handle_snapshot(&t.udid, &snapshot, now) {
+                                let _ = events.send(Event::SplitProgress(p));
+                            }
                             announced = true;
+                            splitting = true;
                         } else {
                             let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
                             announced = true;
                         }
                         session = Some(Session { client, layout: snapshot.layout.clone(), splitting });
-                        // A split of ours: its state now, not in POLL.
-                        last_poll = if split_pending { Instant::now() - POLL } else { Instant::now() };
+                        last_poll = if splitting && snapshot.operation.is_none() { Instant::now() - POLL } else { Instant::now() };
                         last_ping = Instant::now();
                         last_error.clear();
                     }
@@ -603,18 +849,15 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             if s.splitting && last_poll.elapsed() >= POLL {
                 last_poll = Instant::now();
                 let snapshot = s.client.snapshot()?;
-                match snapshot.operation.as_ref().map(|o| o.status.as_str()) {
-                    Some("completed") => {
+                let udid = target.as_ref().map(|t| t.udid.as_str()).unwrap_or("");
+                match watcher.handle_snapshot(udid, &snapshot, Instant::now()) {
+                    SplitOutcome::Completed => {
                         s.splitting = false;
-                        split_pending = false;
                         s.layout = snapshot.layout;
                         let _ = events.send(Event::SplitFinished { ok: true });
                     }
-                    Some("stopped" | "unknown") => {
+                    SplitOutcome::Stopped { why } => {
                         s.splitting = false;
-                        split_pending = false;
-                        let op = snapshot.operation.as_ref();
-                        let why = op.and_then(unknown_outcome).or_else(|| op.and_then(|o| o.message.clone())).unwrap_or_else(|| "The split stopped.".into());
                         eprintln!("companion: split stopped: {why}");
                         let _ = events.send(Event::SplitRefused(why));
                         // The split is chosen again from the layout as it is now.
@@ -622,7 +865,12 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         s.layout = fresh.layout;
                         let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
                     }
-                    _ => {}
+                    SplitOutcome::StillRunning { progress } => {
+                        if let Some(p) = progress {
+                            let _ = events.send(Event::SplitProgress(p));
+                        }
+                    }
+                    SplitOutcome::None => {}
                 }
             }
             Ok(())
@@ -805,13 +1053,168 @@ mod tests {
 
     #[test]
     fn an_unknown_outcome_keeps_its_reason_and_asks_for_a_restart() {
-        let op = |status: &str, message: Option<&str>| Operation { status: status.into(), message: message.map(Into::into), plan: None };
+        let op = |status: &str, message: Option<&str>| Operation {
+            id: None,
+            status: status.into(),
+            message: message.map(Into::into),
+            plan: None,
+            step_index: None,
+            started_at: None,
+            observed_at: None,
+            observed_capacity_bytes: None,
+            apfs_step: None,
+        };
         assert_eq!(
             unknown_outcome(&op("unknown", Some("The worker exited."))).as_deref(),
             Some("The worker exited. Restart your iPad, then try again.")
         );
         assert_eq!(unknown_outcome(&op("unknown", None)).as_deref(), Some("The split stopped. Restart your iPad, then try again."));
         assert!(unknown_outcome(&op("stopped", Some("Storage changed."))).is_none());
+    }
+
+    #[test]
+    fn a_running_shrink_reports_step_released_bytes_and_helper_elapsed_time() {
+        let mut raw = snapshot();
+        raw["operation"] = json!({
+            "id": "op-1",
+            "status": "running",
+            "stepIndex": 2,
+            "startedAt": 1000.0,
+            "observedAt": 2500.0,
+            "observedCapacityBytes": 238_200_000_000i64,
+            "plan": {
+                "targetBytes": 131_000_000_000i64,
+                "before": { "containerBytes": 256_000_000_000i64 },
+                "steps": ["checking", "preparing", "shrinkAPFS", "verifyAPFS", "shrinkPartition", "verifyPartition", "verifyLayout"]
+            },
+            "apfsStep": {
+                "number": 35,
+                "plannedCount": 487
+            }
+        });
+        let s = parse(raw);
+        let progress = s.operation.as_ref().unwrap().split_progress().unwrap();
+        assert_eq!(progress.released_bytes, 17_800_000_000);
+        assert_eq!(progress.total_bytes, 125_000_000_000);
+        assert_eq!(progress.target_ipados_gb, Some(131));
+        assert_eq!(progress.step, Some(35));
+        assert_eq!(progress.planned_steps, Some(487));
+        assert_eq!(progress.stage, SplitStage::Shrinking);
+        assert_eq!(progress.elapsed_secs, Some(1500));
+        assert_eq!(progress.rate_elapsed_secs, Some(1500));
+        assert_eq!(progress.rate_released_bytes, Some(17_800_000_000));
+        assert_eq!(progress.percent(), 14);
+        assert_eq!(progress.remaining_minutes(), Some(151));
+    }
+
+    #[test]
+    fn a_running_shrink_at_target_capacity_or_verify_step_is_finishing() {
+        let mut raw = snapshot();
+        raw["operation"] = json!({
+            "id": "op-1",
+            "status": "running",
+            "stepIndex": 3,
+            "startedAt": 1000.0,
+            "observedAt": 4600.0,
+            "observedCapacityBytes": 131_000_000_000i64,
+            "plan": {
+                "targetBytes": 131_000_000_000i64,
+                "before": { "containerBytes": 256_000_000_000i64 },
+                "steps": ["checking", "preparing", "shrinkAPFS", "verifyAPFS", "shrinkPartition"]
+            },
+            "apfsStep": { "number": 487, "plannedCount": 487 }
+        });
+        let p = parse(raw).operation.unwrap().split_progress().unwrap();
+        assert!(p.is_finishing());
+        assert_eq!(p.percent(), 100);
+        assert_eq!(p.remaining_minutes(), None);
+    }
+
+    #[test]
+    fn partial_null_and_extra_optional_telemetry_never_breaks_terminal_status() {
+        for op in [
+            json!({"status": "completed"}),
+            json!({"status": "completed", "apfsStep": null, "plan": null, "extraField": [1, 2, 3]}),
+            json!({"status": "completed", "apfsStep": {"number": 2}, "plan": {"before": {}}}),
+            json!({"status": "stopped", "message": "Stopped.", "apfsStep": "unexpected", "plan": {"targetBytes": -1, "before": {"containerBytes": -5}}}),
+            json!({"status": "unknown", "message": "Worker exited.", "plan": {"targetBytes": 10, "steps": "not-an-array"}}),
+        ] {
+            let mut raw = snapshot();
+            raw["operation"] = op.clone();
+            let s = parse(raw);
+            let parsed = s.operation.as_ref().expect("operation parsed");
+            assert_eq!(parsed.status, op["status"].as_str().unwrap());
+            assert!(parsed.split_progress().is_none());
+        }
+    }
+
+    #[test]
+    fn adopted_split_delivers_all_terminal_outcomes_after_disconnect() {
+        let now = Instant::now();
+        for (status, expected) in [
+            ("completed", SplitOutcome::Completed),
+            ("stopped", SplitOutcome::Stopped { why: "Stopped by helper.".into() }),
+            ("unknown", SplitOutcome::Stopped { why: "Worker lost. Restart your iPad, then try again.".into() }),
+        ] {
+            let mut watcher = SplitWatcher::default();
+            let mut running = snapshot();
+            running["operation"] = json!({
+                "id": "op-adopt",
+                "status": "running",
+                "observedCapacityBytes": 25_000_000_000i64,
+                "plan": { "targetBytes": 20_000_000_000i64, "before": { "containerBytes": 30_000_000_000i64 } }
+            });
+            let running = parse(running);
+            watcher.watch("udid-1", running.operation.as_ref().and_then(|o| o.id.clone()));
+            assert!(matches!(watcher.handle_snapshot("udid-1", &running, now), SplitOutcome::StillRunning { progress: Some(_) }));
+            assert!(watcher.is_watching("udid-1"));
+
+            // Reconnect after disconnect: terminal status is processed immediately.
+            let mut ended = snapshot();
+            ended["operation"] = json!({
+                "id": "op-adopt",
+                "status": status,
+                "message": if status == "stopped" { "Stopped by helper." } else { "Worker lost." }
+            });
+            let ended = parse(ended);
+            assert_eq!(watcher.handle_snapshot("udid-1", &ended, now + Duration::from_secs(60)), expected);
+            assert!(!watcher.is_watching("udid-1"));
+        }
+    }
+
+    #[test]
+    fn reopened_split_without_helper_timestamps_uses_delta_rate_not_lifetime_bytes() {
+        let mut watcher = SplitWatcher::default();
+        watcher.watch("udid-1", Some("op-no-ts".into()));
+        let t0 = Instant::now();
+        let make = |obs: i64| {
+            let mut raw = snapshot();
+            raw["operation"] = json!({
+                "id": "op-no-ts",
+                "status": "running",
+                "observedCapacityBytes": obs,
+                "plan": { "targetBytes": 100_000_000_000i64, "before": { "containerBytes": 200_000_000_000i64 } }
+            });
+            parse(raw)
+        };
+        // First sample on reopen: already 50 GB shrunk -> no ETA yet (avoid dividing 50 GB by 30 s!).
+        let first = watcher.handle_snapshot("udid-1", &make(150_000_000_000), t0);
+        match first {
+            SplitOutcome::StillRunning { progress: Some(p) } => {
+                assert_eq!(p.percent(), 50);
+                assert_eq!(p.remaining_minutes(), None);
+            }
+            other => panic!("expected StillRunning, got {other:?}"),
+        }
+        // Two minutes later, 2 GB more shrunk -> rate is 1 GB/min -> 48 GB left => 48 min left.
+        let next = watcher.handle_snapshot("udid-1", &make(148_000_000_000), t0 + Duration::from_secs(120));
+        match next {
+            SplitOutcome::StillRunning { progress: Some(p) } => {
+                assert_eq!(p.percent(), 52);
+                assert_eq!(p.remaining_minutes(), Some(48));
+            }
+            other => panic!("expected StillRunning, got {other:?}"),
+        }
     }
 
     #[test]
@@ -822,6 +1225,11 @@ mod tests {
         let s = parse(raw.clone());
         let bytes = s.layout.container_bytes;
         assert!(!s.layout.split_as(bytes), "the partition still has to shrink");
+        // Flow layout preserves exact container bytes so growing back above
+        // container_bytes is classified as Grow, not Shrink.
+        let flow = s.layout.flow_layout();
+        assert_eq!(flow.ipados_container_bytes, bytes as u64);
+        assert_eq!(orchard_flow::split_action(&flow, 8), orchard_flow::SplitAction::Grow);
         // Both shrunk: done.
         raw["layout"]["partitions"][1]["lastLBA"] = json!(3_999_999);
         assert!(parse(raw).layout.split_as(bytes));
