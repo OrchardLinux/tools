@@ -26,6 +26,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, running Orchard as root leaves the USB access rule for your
   regular account in place.
 
+- On Linux, ModemManager no longer probes the device's serial console or
+  m1n1's port as a modem, which garbled logins and starts: Orchard's USB
+  rule tells it to leave them alone. Orchard asks once for your password to
+  update the rule, and `orchard doctor` then no longer flags a running
+  ModemManager.
+
 ### Command line
 
 - The A13 iPhones (iPhone 11, 11 Pro, 11 Pro Max, SE 2nd generation) get
