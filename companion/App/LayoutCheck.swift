@@ -26,7 +26,20 @@ enum LayoutCheck {
         for size in sizes {
             let controller = make(size)
             let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
-            window.rootViewController = controller
+            // The size classes of the device of that size (an iPad is regular both ways;
+            // a phone is compact across, and compact high on its side).
+            let host = UIViewController()
+            host.addChild(controller)
+            controller.view.frame = host.view.bounds
+            controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            host.view.addSubview(controller.view)
+            controller.didMove(toParent: host)
+            let pad = min(size.width, size.height) >= 600
+            host.setOverrideTraitCollection(UITraitCollection(traitsFrom: [
+                UITraitCollection(horizontalSizeClass: pad ? .regular : .compact),
+                UITraitCollection(verticalSizeClass: pad || size.height > size.width ? .regular : .compact),
+                UITraitCollection(userInterfaceIdiom: pad ? .pad : .phone)]), forChild: controller)
+            window.rootViewController = host
             window.isHidden = false
             window.layoutIfNeeded()
             window.frame = CGRect(origin: .zero, size: size)
