@@ -937,6 +937,99 @@ pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str
     Ok(())
 }
 
+/// The boot arguments of the ramdisk boot through Pongo: the ramdisk is the
+/// root (which the kernel patcher of Orchard's Pongo build reads too: it then
+/// leaves out palera1n's own ramdisk handling), the kernel log goes to the
+/// serial console, and the watchdog is off as in the ibss route's.
+/// Without `-restore`, with which the NVMe driver publishes no storage.
+/// `orchard-sep=up` is for the ramdisk's program (ramdisk/orchard-ramdisk):
+/// Pongo started the Secure Enclave, so the program loads no firmware into it.
+const RAMDISK_BOOT_ARGS: &str = "rd=md0 serial=3 wdt=-1 orchard-sep=up";
+
+/// Experimental, not offered to users: Apple's update ramdisk as the root,
+/// through Pongo, on the kernel iBoot loaded from the device (iOS's own).
+/// palera1n or checkra1n only starts Pongo, as for a Linux boot; Pongo then
+/// brings the Secure Enclave up as it does for palera1n (`sep auto`), takes
+/// its kernel patcher (`kpf`, from Orchard's Pongo build) and the ramdisk,
+/// and boots. iOS itself never starts.
+/// `ipsw`: another firmware's URL for the ramdisk.
+pub fn start_ramdisk(
+    executor: &Executor,
+    session: &mut Session<Host>,
+    board: &str,
+    kpf: &[u8],
+    program: Option<&orchard_boards::ramdisk::Program>,
+    ipsw: Option<&str>,
+) -> Result<()> {
+    let say = |message: &str| eprintln!("{} pongo: {message}", crate::install::stamp());
+    let route = executor.boot_route(board)?;
+    let with = match route.name.as_str() {
+        "palera1n" => Tool::Palera1n,
+        "checkra1n" => Tool::Checkra1n,
+        other => return Err(Error::new(Code::Unsupported, format!("the {other} route does not go through Pongo"))),
+    };
+    // Everything is made before the device is touched.
+    let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
+    let entry = catalog.board(board)?;
+    let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
+    say("Fetching Apple's update ramdisk");
+    let fetched = match ipsw {
+        Some(url) => orchard_boards::ramdisk::fetch_url(&store, &entry, url)?,
+        None => {
+            let plan = orchard_boards::boot_firmware::Plan::new(&catalog, &entry, Some("iboot"))?;
+            orchard_boards::ramdisk::fetch(&store, &entry, plan.firmware())?
+        }
+    };
+    let ramdisk = orchard_boards::ramdisk::raw(&fetched, program)?;
+    let pongo_image = executor.pongo_image()?;
+
+    let _usb = UsbWatch::start();
+    into_pongo(executor, session, &pongo_image, with)?;
+    let mut pongo = session.pongo()?;
+    // What Pongo printed while it started.
+    pongo_wait(pongo.as_mut(), session, 10)?;
+    // palera1n's order (its pongo_helper).
+    for command in ["fuse lock", "sep auto"] {
+        say(command);
+        pongo.command(command, session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+        pongo_wait(pongo.as_mut(), session, 60)?;
+    }
+    say("Sending the kernel patcher");
+    pongo.send(kpf, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+    pongo.command("modload", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+    pongo_wait(pongo.as_mut(), session, 30)?;
+    say(&format!("Sending Apple's update ramdisk ({} MiB)", ramdisk.len() >> 20));
+    pongo.send(&ramdisk, session.timeout(Duration::from_secs(600))?).map_err(usb::error)?;
+    pongo.command("ramdisk", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+    pongo_wait(pongo.as_mut(), session, 60)?;
+    pongo.command(&format!("xargs {RAMDISK_BOOT_ARGS}"), session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+    pongo_wait(pongo.as_mut(), session, 10)?;
+    say("Starting iOS's kernel with the ramdisk as its root");
+    // Pongo is gone once the kernel runs: what shows up on USB next
+    // (Apple's restore mode) confirms the start.
+    let _ = pongo.command("bootx", session.timeout(Duration::from_secs(10))?);
+    Ok(())
+}
+
+/// Waits until Pongo's shell is idle again, with what it printed meanwhile
+/// in the run log.
+fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Session<Host>, seconds: u64) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let output = pongo.output(session.timeout(Duration::from_secs(5))?).map_err(usb::error)?;
+        for line in output.text.lines().filter(|line| !line.trim().is_empty()) {
+            eprintln!("{} pongo: | {line}", crate::install::stamp());
+        }
+        if !output.busy && output.text.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() > until {
+            return Err(fail("Pongo is still busy with the last command"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[cfg(test)]
 mod palera1n_errors {
     use super::*;

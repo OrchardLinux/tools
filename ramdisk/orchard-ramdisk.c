@@ -805,7 +805,15 @@ static void prepare(int part_index) {
         nvolumes++;
         if (mount_ro(v)) find_sep(v);
     }
-    if (!sep_firmware[0]) {
+    // Started through Pongo, the Secure Enclave runs already: Pongo brought
+    // it up before the kernel, and says so in the boot arguments.
+    char bootargs[1024] = "";
+    size_t bootargs_size = sizeof bootargs - 1;
+    sysctlbyname("kern.bootargs", bootargs, &bootargs_size, NULL, 0);
+    if (strstr(bootargs, "orchard-sep=up")) {
+        snprintf(sep_result, sizeof sep_result, "the Secure Enclave was started before the kernel (Pongo); nothing loaded");
+        say("%s", sep_result);
+    } else if (!sep_firmware[0]) {
         snprintf(sep_result, sizeof sep_result, "no Secure Enclave firmware found on any volume");
         say("%s", sep_result);
     } else {

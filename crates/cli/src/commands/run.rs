@@ -70,6 +70,11 @@ pub struct Args {
     /// this IPSW (URL) instead of the board's firmware
     #[arg(long, hide = true, requires = "apple_ramdisk")]
     ramdisk_ipsw: Option<String>,
+    /// Experimental, with --apple-ramdisk by the palera1n or checkra1n
+    /// route: the kernel patcher of Orchard's Pongo build (a Pongo module),
+    /// which Pongo loads before it boots iOS's kernel with the ramdisk
+    #[arg(long, hide = true, requires = "apple_ramdisk")]
+    kpf: Option<PathBuf>,
     /// A Linux device tree; repeat for a kernel of several boards (m1n1
     /// takes the board's)
     #[arg(long)]
@@ -358,8 +363,18 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         return Err(invalid("this route starts Linux with Cascadia's loader: --m1n1, --proxy and --bare are for the routes that end in m1n1"));
     }
     let ibss = route.name == "ibss";
-    if args.apple_ramdisk && !ibss {
-        return Err(invalid(&format!("Apple's ramdisk is started by the ibss route, not the {} route: give --boot ibss", route.name)));
+    // Read before the device is touched.
+    let kpf = args.kpf.as_deref().map(read).transpose()?;
+    if args.apple_ramdisk {
+        match (ibss, through_pongo(&route.name), &kpf) {
+            (true, _, None) | (false, true, Some(_)) => {}
+            (true, _, Some(_)) => return Err(invalid("--kpf is for the routes through Pongo: the ibss route starts Apple's restore kernel")),
+            (false, true, None) => return Err(invalid(&format!("by the {} route Pongo boots iOS's kernel with Apple's ramdisk: give its kernel patcher with --kpf FILE", route.name))),
+            (false, false, _) => return Err(invalid(&format!("Apple's ramdisk is started by the ibss, palera1n and checkra1n routes, not the {} route", route.name))),
+        }
+        if !ibss && args.im4m.is_some() {
+            return Err(invalid("--im4m signs the ibss route's boot: Pongo boots without a manifest"));
+        }
     }
     // The 32-bit chips take a 32-bit m1n1 and a zImage.
     let arm = catalog.chip(board.chip)?.architecture == "arm";
@@ -516,14 +531,17 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     let deadline = Deadline::after(Duration::from_secs(args.timeout));
     if args.apple_ramdisk {
-        say("Starting Apple's update ramdisk by the ibss route; nothing is restored");
+        say(&format!("Starting Apple's update ramdisk by the {} route; nothing is restored", route.name));
         let device_started = Instant::now();
         let program = ramdisk_program.as_deref().map(|binary| orchard_boards::ramdisk::Program { binary, token: &ramdisk_token, trusted: &ramdisk_trusted });
         // orchard ramdisk-shell finds this boot's token there.
         if ramdisk_program.is_some() {
             std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk_token)?;
         }
-        orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref(), program.as_ref(), args.im4m.as_deref(), args.ramdisk_ipsw.as_deref())?;
+        match &kpf {
+            Some(kpf) => orchard_runtime::chain::start_ramdisk(&executor, &mut session, &device.board, kpf, program.as_ref(), args.ramdisk_ipsw.as_deref())?,
+            None => orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref(), program.as_ref(), args.im4m.as_deref(), args.ramdisk_ipsw.as_deref())?,
+        }
         drop(executor);
         drop(log);
         // Apple's restore mode shows up on USB as iOS does; which service

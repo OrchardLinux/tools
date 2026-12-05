@@ -132,11 +132,9 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
     let plain = |name: &str, bytes: &[u8]| -> Result<Vec<u8>> {
         img4::decode(bytes, None, MAX_COMPONENT as usize).map_err(Error::from).context(name.to_owned())
     };
-    let mut disk = plain(COMPONENTS[1].0, ramdisk)?;
+    let disk = disk(ramdisk, probe)?;
     let mut trusted = plain(COMPONENTS[2].0, trustcache)?;
     if let Some(program) = probe {
-        let file = [program.binary, b"ORCHARD-TOKEN=", program.token.as_bytes()].concat();
-        disk = with_probe(&disk, &file)?;
         let mut hashes = vec![cdhash(program.binary)?];
         for other in program.trusted {
             hashes.push(cdhash(other)?);
@@ -157,6 +155,25 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
         // bootx on the J71b, 2026-12-03).
         kernelcache: img4::wrap_im4p(kernelcache, b"rkrn", im4m).map_err(Error::from).context("RestoreKernelCache")?,
     })
+}
+
+/// The ramdisk alone, raw (its APFS container), with the `probe` in it: what
+/// a loader that hands the kernel its ramdisk itself takes, such as Pongo.
+/// No manifest goes with it, and no trust cache: that boot's kernel patcher
+/// has the kernel trust every program.
+pub fn raw(fetched: &[Vec<u8>], probe: Option<&Program>) -> Result<Vec<u8>> {
+    let [_, ramdisk, _, _] = fetched else {
+        return Err(Error::new(Code::InvalidInput, "expected four restore components"));
+    };
+    disk(ramdisk, probe)
+}
+
+fn disk(ramdisk: &[u8], probe: Option<&Program>) -> Result<Vec<u8>> {
+    let disk = img4::decode(ramdisk, None, MAX_COMPONENT as usize).map_err(Error::from).context(COMPONENTS[1].0.to_owned())?;
+    match probe {
+        Some(program) => with_probe(&disk, &[program.binary, b"ORCHARD-TOKEN=", program.token.as_bytes()].concat()),
+        None => Ok(disk),
+    }
 }
 
 /// The program the ramdisk carries (ramdisk/orchard-ramdisk) and the token
@@ -259,6 +276,9 @@ mod tests {
         }
         assert_eq!(boot.kernelcache, img4::wrap_im4p(&fetched[3], b"rkrn", &im4m).unwrap());
         assert!(wrap(&fetched[..3], &im4m, None).is_err());
+        // For a loader that hands the kernel its ramdisk itself: the ramdisk alone, unwrapped.
+        assert_eq!(raw(&fetched, None).unwrap(), b"disk");
+        assert!(raw(&fetched[..3], None).is_err());
     }
 }
 
