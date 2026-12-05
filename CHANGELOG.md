@@ -7,6 +7,16 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- `orchard dfu enter` now guides a device running Orchard Linux (a RAM
+  payload or an installed system) into DFU mode: it shows the model's button
+  steps and waits there, instead of ending at "Linux is running". Linux
+  cannot enter DFU mode by itself, so the full button hold is still needed.
+  `orchard run` guides the same way.
+
 ## [0.3.20] - 2026-12-05
 
 ### Installer and launcher
