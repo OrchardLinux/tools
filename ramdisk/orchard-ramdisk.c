@@ -1190,7 +1190,9 @@ static void first_process(void) {
     void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
     say("  Apple's APFS library: %s", apfs ? "loads" : dlerror());
     loopback_up();
-    usb_up("", "", 0, 0);
+    // The multiplexer's interface alone: all the computer's connection needs.
+    // (The system's default description came out empty on the J71b.)
+    usb_up("standardMuxOnly", "", 0, 0);
 }
 
 static void serve(int fd);

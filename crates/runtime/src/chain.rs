@@ -950,7 +950,15 @@ const RAMDISK_BOOT_ARGS: &str = "rd=md0 serial=3 wdt=-1 orchard-sep=up";
 /// patcher keeps palera1n's layout (the installed system volume as the root,
 /// the ramdisk at /cores, /cores/ploosh as the first process). No launchd
 /// runs, so nothing feeds the watchdog: it is off.
-const PROGRAM_BOOT_ARGS: &str = "serial=3 wdt=-1 orchard-sep=up";
+///
+/// `rootdev=md0` is for the kernel's drivers, not for its root: with
+/// `orchard-usb=open` the patcher of Orchard's Pongo build leaves it in the
+/// boot arguments and has the kernel itself not read it. The accessory
+/// driver then sees a boot from a ramdisk and leaves USB Restricted Mode
+/// off, as for a restore; with the system volume as the root and without
+/// it, USB data stays off until the passcode is entered on a screen that
+/// never comes (J71b, 2026-12-05).
+const PROGRAM_BOOT_ARGS: &str = "rootdev=md0 orchard-usb=open serial=3 wdt=-1 orchard-sep=up";
 
 /// What Pongo hands the kernel as its ramdisk.
 pub enum Ramdisk<'a> {
