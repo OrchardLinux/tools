@@ -912,10 +912,9 @@ pub fn install_into(executor: &Executor, host: Host, access: &Access, signer: &S
     done
 }
 
-/// The pinned Dopamine, into the cache ahead of its use.
-pub fn fetch(executor: &Executor) -> Result<()> {
-    let receipt = Receipt { url: DOPAMINE.into(), bytes: DOPAMINE_BYTES, sha256: DOPAMINE_SHA256.into(), expanded_bytes: None };
-    executor.download(&receipt).map(drop)
+/// The pinned Dopamine or Amethyst, into the cache ahead of its use.
+pub fn fetch(executor: &Executor, host: Host) -> Result<()> {
+    executor.download(&host.receipt()).map(drop)
 }
 
 /// Whether xtool holds an Apple sign-in from an earlier run.

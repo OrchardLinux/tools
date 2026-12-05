@@ -6,6 +6,9 @@
 # - out/access: what goes into the Dopamine app, so that one app is installed
 #   without DFU. That is the app's interface as a library (iOS 15+, as
 #   Dopamine), its Info.plist, its resources and the same helper as a payload.
+# - out/access-ios12: the same for the Amethyst app (iOS 12.0 to 13.7), with
+#   Amethyst's executable built from its source (host/Amethyst) and the Swift
+#   runtime iOS 12.0 and 12.1 lack.
 # Needs Xcode's iOS SDK and ldid.
 #
 # From a resize-apfs checkout at the pinned commit (RESIZE_APFS, default
@@ -27,7 +30,7 @@ if [ "${1:-}" = "--simulator" ]; then
   echo "Built $app"
   exit 0
 fi
-RESIZE_APFS_COMMIT=cd1f9db334af55104884aca77edfcd2a327140e2
+RESIZE_APFS_COMMIT=ade540a2dd457173d85e11e73cfe4293cc5b4696
 resize=${RESIZE_APFS:-$PWD/../../worktrees/resize-shared-access}
 [ -d "$resize" ] || { echo "No resize-apfs checkout at $resize (set RESIZE_APFS)" >&2; exit 1; }
 resize=$(cd "$resize" && pwd)
@@ -58,7 +61,7 @@ swiftc -parse-as-library -emit-library -static -emit-module -module-name ResizeD
 clang -c Helper/native.c -o "$work/native.o"
 swiftc -I "$work" -I "$resize/Sources/NativeSystem/include" -L "$work" -lResizeDevice -lResizeCore \
   "$work/NativeSystem.o" "$work/native.o" -framework IOKit -framework CoreFoundation -framework MobileCoreServices \
-  Helper/main.swift -o "$out/orchard-companion"
+  Helper/main.swift -Xlinker -rpath -Xlinker /usr/libexec/orchard-companion/Frameworks -o "$out/orchard-companion"
 
 # The entry program.
 clang Entry/entry.c -o "$out/orchard-companion-entry"
@@ -77,10 +80,10 @@ xcrun ibtool --minimum-deployment-target 12.0 --target-device iphone --target-de
   --compile "$app/LaunchScreen.storyboardc" App/Launch/LaunchScreen.storyboard
 
 # Swift runtime: iOS 12.2 and later have it in /usr/lib/swift, searched first.
-# iOS 12.0 and 12.1 don't; the checkra1n route's payload will bring Apple's
-# back-deployment runtime in the app's Frameworks (as resize-apfs's
-# scripts/build-device-ios12.sh does). Not here: palera1n needs iOS 15, and the
-# runtime would add about 11 MB to the installer and every overlay.
+# iOS 12.0 and 12.1 don't; only the Amethyst part below brings Apple's
+# back-deployment runtime (palera1n needs iOS 15, and the overlays stay small).
+# The helper also searches /usr/libexec/orchard-companion/Frameworks, where the
+# Amethyst part puts it.
 
 # The app as the library the Dopamine app loads. AppDelegate.swift is the app's
 # start as a program of its own, which the library has no part in.
@@ -115,5 +118,65 @@ ldid -SHelper/helper.entitlements.plist "$out/orchard-companion-entry"
 # the app with an Apple ID re-signs every program it finds, which would cost
 # the helper its own signature (StorageAccess takes the line off).
 { printf 'RESIZE-APFS-HELPER\n'; cat "$out/orchard-companion"; } > "$access/Resources/orchard-companion.payload"
+
+# The same for the Amethyst app (iOS 12.0 to 13.7, no DFU): the interface as a library
+# for iOS 12 with resize-apfs's Access/AmethystBridge.m, the same Info.plist, resources
+# and helper, and Amethyst's executable built from its source (resize-apfs's
+# scripts/build-amethyst.sh: the official one is stripped of what the bridge calls).
+access12="$out/access-ios12"
+mkdir -p "$access12/host"
+clang -fobjc-arc -fmodules -c "$resize/Access/AmethystBridge.m" -o "$work/AmethystBridge.o"
+swiftc -parse-as-library -emit-library -module-name OrchardCompanion \
+  "$resize/Access/StorageAccess.swift" App/App.swift App/EmbeddedApp.swift "$work/AmethystBridge.o" \
+  -Xlinker -install_name -Xlinker @executable_path/Frameworks/OrchardCompanion.dylib \
+  -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+  -o "$access12/OrchardCompanion.dylib"
+for binary in "$access12/OrchardCompanion.dylib" "$out/orchard-companion"; do
+  first=$(xcrun otool -l "$binary" | awk '/cmd LC_RPATH/ {getline; getline; print $2; exit}')
+  [ "$first" = /usr/lib/swift ] || { echo "$binary must search /usr/lib/swift first, not $first" >&2; exit 1; }
+done
+xcrun --sdk iphoneos strip -x "$access12/OrchardCompanion.dylib"
+codesign --force --sign - --timestamp=none "$access12/OrchardCompanion.dylib"
+cp "$access/Info.plist" "$access12/Info.plist"
+cp -R "$access/Resources" "$access12/Resources"
+bash "$resize/scripts/build-amethyst.sh" "$access12/host/Amethyst"
+
+# Amethyst brings no Swift runtime, and iOS 12.0 and 12.1 have none (as resize-apfs's
+# scripts/build-device-ios12.sh): Apple's back-deployment runtime comes along, each
+# library the one that needs it: the interface's in Resources/Frameworks, which lands in
+# the app's Frameworks; the helper's as payloads (signing with an Apple ID leaves them
+# alone), which the app puts into /usr/libexec/orchard-companion/Frameworks
+# (EmbeddedApp.swift). iOS 12.2 and later take their own from /usr/lib/swift, searched first.
+runtime="$(dirname "$(dirname "$(xcrun --find swiftc)")")/lib/swift-5.0/iphoneos"
+[ -f "$runtime/libswiftCore.dylib" ] || { echo "No Swift back-deployment runtime at $runtime" >&2; exit 1; }
+rpath_libs() { xcrun otool -L "$1" | awk '/@rpath\/libswift.*\.dylib/ {sub("@rpath/", "", $1); print $1}'; }
+strong_libs() { xcrun otool -l "$1" | awk '/cmd LC_LOAD_DYLIB/ {strong=1} /cmd LC_LOAD_WEAK_DYLIB/ {strong=0} /name @rpath\/libswift/ && strong {sub("@rpath/", "", $2); print $2}'; }
+# The runtime libraries `binary` needs, with what they need themselves, into `folder`.
+bundle_runtime() {
+  local binary=$1 folder=$2 pending next lib each
+  mkdir -p "$folder"
+  pending=$(rpath_libs "$binary" | sort -u)
+  while [ -n "$pending" ]; do
+    next=""
+    for lib in $pending; do
+      { [ -f "$folder/$lib" ] || [ ! -f "$runtime/$lib" ]; } && continue
+      # Bitcode is not used at runtime; Xcode strips it the same way when embedding.
+      xcrun bitcode_strip -r "$runtime/$lib" -o "$folder/$lib"
+      codesign --force --sign - --timestamp=none "$folder/$lib"
+      next+=" $(rpath_libs "$folder/$lib")"
+    done
+    pending=$(echo $next | tr ' ' '\n' | sort -u)
+  done
+  for each in "$binary" "$folder"/*.dylib; do
+    for lib in $(strong_libs "$each"); do
+      [ -f "$folder/$lib" ] || { echo "$each needs $lib, which iOS 12.0 lacks and which is not bundled" >&2; exit 1; }
+    done
+  done
+}
+bundle_runtime "$access12/OrchardCompanion.dylib" "$access12/Resources/Frameworks"
+bundle_runtime "$out/orchard-companion" "$work/helper-runtime"
+for lib in "$work"/helper-runtime/*.dylib; do
+  { printf 'RESIZE-APFS-HELPER\n'; cat "$lib"; } > "$access12/Resources/$(basename "$lib").payload"
+done
 rm -rf "$work"
 echo "Built the companion in $out"

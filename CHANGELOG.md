@@ -7,6 +7,21 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Installer and launcher
+
+- iPads and iPhones on iOS 12.0 to 13.7 can split their storage without DFU
+  mode: the installer offers Amethyst, signs its helper app with your Apple
+  ID through xtool and installs it. The device restarts once on the way;
+  open Orchard Installer again when it is back. It is the first choice on
+  those versions, ahead of checkra1n, and the only one on A12 and A13
+  devices there.
+
+### Command line
+
+- `orchard install --access amethyst` takes the same route from the terminal.
+
 ## [0.3.18] - 2026-12-05
 
 ### Installer and launcher

@@ -382,11 +382,15 @@ impl<O: Observer> Driver<O> {
                         }
                     });
                 }
-                // The helper app (Dopamine): signed and installed on a
-                // thread of its own; once it is there, the companion's
+                // The helper app (Dopamine, Amethyst): signed and installed
+                // on a thread of its own; once it is there, the companion's
                 // connection is tried with its token.
                 Effect::InstallHelper(ref id) | Effect::InstallHelperAgain(ref id) => {
                     let again = matches!(effect, Effect::InstallHelperAgain(_));
+                    let host = match next.helper() {
+                        Some(orchard_flow::Helper::Amethyst) => crate::access_dopamine::Host::Amethyst,
+                        _ => crate::access_dopamine::Host::Dopamine,
+                    };
                     let (udid, device) = (self.udids.get(id).cloned(), next.state.device().cloned());
                     let (executor, events, jobs) = (self.executor.clone(), self.events.clone(), self.companion_jobs.clone());
                     std::thread::spawn(move || {
@@ -404,7 +408,7 @@ impl<O: Observer> Driver<O> {
                             lines.push(step.to_owned());
                             let _ = events.send(Event::StartLog(lines.clone()));
                         };
-                        let _ = events.send(match crate::helper_app::install(&executor, &udid, &say) {
+                        let _ = events.send(match crate::helper_app::install(&executor, &udid, host, &say) {
                             crate::helper_app::Outcome::Installed { token } => {
                                 let _ = jobs.send(CompanionJob::Attach { udid, device, token });
                                 Event::HelperInstalled
@@ -704,7 +708,7 @@ impl<O: Observer> Driver<O> {
                                 // helper app's on the route without DFU, else
                                 // the overlay's.
                                 let token = |udid: &str| match flow.helper() {
-                                    Some(orchard_flow::Helper::Dopamine) => crate::helper_app::token(&self.executor, udid),
+                                    Some(orchard_flow::Helper::Dopamine | orchard_flow::Helper::Amethyst) => crate::helper_app::token(&self.executor, udid),
                                     Some(orchard_flow::Helper::Checkra1n) => self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone()),
                                     _ => self.executor.companion_token(),
                                 };

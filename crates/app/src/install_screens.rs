@@ -879,20 +879,30 @@ fn helper_failed(reason: &str, connected: bool, cx: &mut Context<Installer>) -> 
 }
 
 /// 7.8: the helper app is on the device; the rest is the user's there.
-fn helper_steps(cx: &mut Context<Installer>) -> Div {
+/// `amethyst`: in Amethyst (iOS 12 and 13), which have no Developer Mode,
+/// and where the device restarts once on the first run (tools#115).
+fn helper_steps(amethyst: bool, cx: &mut Context<Installer>) -> Div {
     const STEPS: &[Step] = &[
         Step { parts: &[Part::Text("Turn on Developer Mode in Settings > Privacy & Security, if it isn't on yet. Your iPad restarts. Confirm Turn On.")], duration: None },
         Step { parts: &[Part::Text("Trust your Apple ID in Settings > General > VPN & Device Management")], duration: None },
+        Step { parts: &[Part::Text("Open Orchard Installer and tap Continue")], duration: None },
+    ];
+    const AMETHYST_STEPS: &[Step] = &[
+        Step { parts: &[Part::Text("Trust your Apple ID in Settings > General > Profiles & Device Management")], duration: None },
         Step { parts: &[Part::Text("Open Orchard Installer and tap Continue")], duration: None },
     ];
     // The app can get lost over the restarts on the way: once more, then.
     let again = pressable(crate::screens::link("install-again"), crate::screens::link_ring, cx, |this, _, _| this.send(Event::Retry))
         .py(px(4.))
         .child(div().text_size(px(14.)).text_color(c(MUTED)).child("Install the app again"));
-    let note = div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child("The screen restarts once after step 3. If Orchard Installer doesn't open again by itself, reopen it within 20 seconds.");
+    let (note, steps) = match amethyst {
+        true => (orchard_flow::for_device("Your iPad restarts once. Open Orchard Installer again when it's back."), AMETHYST_STEPS),
+        false => ("The screen restarts once after step 3. If Orchard Installer doesn't open again by itself, reopen it within 20 seconds.", STEPS),
+    };
+    let note = div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(note);
     column()
         .child(header("Set up the helper app", orchard_flow::for_device("Orchard Installer is now on your iPad. Do these steps there. This window moves on as soon as it's ready."), TITLE))
-        .child(div().w_full().flex().flex_col().gap(px(16.)).child(note).child(steps_natural(STEPS)))
+        .child(div().w_full().flex().flex_col().gap(px(16.)).child(note).child(steps_natural(steps)))
         .child(div().flex().flex_row().mt(px(-20.)).child(again))
 }
 
@@ -1365,7 +1375,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
             helper_failed(reason, connected, cx).into_any_element()
         }
-        State::HelperSteps { .. } => helper_steps(cx).into_any_element(),
+        State::HelperSteps { .. } => helper_steps(installer.flow.helper() == Some(orchard_flow::Helper::Amethyst), cx).into_any_element(),
         State::WaitPwned { device, failed, restarting, .. } => wait_pwned(device, *failed, *restarting, cx).into_any_element(),
         State::ChooseSplit { layout, omarchy_gb, approved, .. } => {
             installer.layout = Some(layout.clone());

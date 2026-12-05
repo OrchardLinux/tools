@@ -14,6 +14,9 @@ pub fn user_restarts(mode: UsbMode) -> bool {
 
 /// iOS and iPadOS 15.0: what the version question asks about.
 const FIFTEEN: Version = Version(15, 0, 0);
+/// The answer "12 to 14" spans these: 12.0 up to the last 14.
+const TWELVE: Version = Version(12, 0, 0);
+const FOURTEEN: Version = Version(14, 0, 0);
 
 /// Whether a helper works on a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,10 +74,14 @@ impl Access {
                     Fit::No
                 }
             }
-            // "12 to 14": every route that reaches below 15.
+            // "12 to 14": a route that takes all of them; one that reaches
+            // below 15 but not over all of it (up to 13, say) may:
+            // it is checked once iOS runs.
             OsVersion::Below15 => {
-                if self.versions.iter().any(|(from, _)| *from < FIFTEEN) {
+                if self.versions.iter().any(|(from, to)| *from <= TWELVE && to.is_none_or(|to| to >= FOURTEEN)) {
                     Fit::Yes
+                } else if self.versions.iter().any(|(from, _)| *from < FIFTEEN) {
+                    Fit::Later
                 } else {
                     Fit::No
                 }
@@ -217,7 +224,7 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         mode => {
             let Some(helper) = helper(options, device) else { return waiting(Next::VersionUnsupported) };
             let next = match (mode, helper) {
-                (UsbMode::Normal, Helper::Dopamine) => Next::RoomWithHelperApp,
+                (UsbMode::Normal, h) if h.is_app() => Next::RoomWithHelperApp,
                 (UsbMode::Normal, _) => Next::RoomAfterRestart,
                 (UsbMode::Recovery, _) => Next::RoomGuided,
                 _ => Next::RoomFromDfu,
@@ -254,7 +261,7 @@ pub struct OptionsView {
 pub fn options(kind: OptionsFor, options: &Options, device: &Device, pwned: bool, linux: bool) -> OptionsView {
     let taken_helper = helper(options, device);
     let taken_start = start(options, device, pwned);
-    let helpers = [Helper::Dopamine, Helper::Palera1n, Helper::Checkra1n]
+    let helpers = [Helper::Dopamine, Helper::Amethyst, Helper::Palera1n, Helper::Checkra1n]
         .into_iter()
         .map(|h| Choice { value: h, selected: taken_helper == Some(h), available: helper_fit(device, h) != Fit::No })
         .collect();

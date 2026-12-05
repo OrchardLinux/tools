@@ -96,6 +96,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                     "palera1n" => Helper::Palera1n,
                     "checkra1n" => Helper::Checkra1n,
                     "dopamine" => Helper::Dopamine,
+                    "amethyst" => Helper::Amethyst,
                     _ => return None,
                 };
                 let fits = on_chip(offer.route);
