@@ -246,7 +246,7 @@ fn board_notice(out: &mut Out, device: &orchard_flow::Device) {
 
 /// A device the flow can't go on with as it is: what it is in, and what
 /// the person does next. The end of the run where nothing they do helps.
-fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view: &orchard_flow::rules::FoundView) -> Option<(Exit, &'static str, String)> {
+fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view: &orchard_flow::rules::FoundView, wait: u64) -> Option<(Exit, &'static str, String)> {
     use orchard_flow::rules::Next as Then;
     out.term.live(None);
     out.term.blank();
@@ -268,6 +268,21 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
             out.sub(orchard_flow::for_device(&format!("Making room on this iPad needs iPadOS {}.", ranges.join(" or "))).to_owned());
             out.muted("Supported devices: https://github.com/OrchardLinux/orchard/blob/main/docs/compatibility.md");
             return Some((Exit::Unsupported, "unsupported-version", said.to_owned()));
+        }
+        Then::LinuxSteps => {
+            // `orchard dfu enter` on a device running Orchard Linux (a RAM
+            // payload or an installed system). The boot ROM only enters DFU
+            // mode from the buttons, so show the full hold; there is no
+            // guided restart from recovery mode here.
+            dfu_block(
+                out,
+                orchard_flow::for_device("Put your iPad in DFU mode"),
+                Some("Linux can't enter DFU mode by itself; the buttons do the restart."),
+                device.sequence,
+                Some(&device.name),
+                wait,
+            );
+            return None;
         }
         Then::LinuxRunning => {
             out.event(json!({"event": "needs", "action": "shut-down-linux", "device": device.name}));
@@ -812,12 +827,13 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
     }
     let mut options = Options::new(app);
+    options.flow_options = flow_options;
     options.index = index;
     options.boot = boot.map(str::to_owned);
     options.m1n1 = m1n1.map(Path::to_owned);
@@ -873,6 +889,9 @@ struct Waiting {
     sequence: Option<Sequence>,
     /// The connected device, and its mode, whose own steps are showing.
     seen: Option<(String, UsbMode, bool)>,
+    /// The steps are for `orchard dfu enter` on Orchard Linux, not the guided
+    /// run: `--wait` ends here, not at "Waiting for iPadOS".
+    dfu: bool,
 }
 
 /// The app's three tabs (1.1): which buttons the device has.
@@ -926,7 +945,7 @@ fn tabbed_steps(out: &mut Out, waiting: &mut Waiting, sequence: Sequence, wait: 
 
 impl Waiting {
     fn new() -> Waiting {
-        Waiting { since: Instant::now(), shown: false, sequence: None, seen: None }
+        Waiting { since: Instant::now(), shown: false, sequence: None, seen: None, dfu: false }
     }
 }
 
@@ -999,6 +1018,10 @@ fn idle(out: &mut Out, last: &str, waiting: &mut Waiting, wait: u64) -> Option<E
         out.term.live_restart(vec![s("Looking for a device", SUB)]);
     }
     if wait > 0 && waiting.shown && waiting.since.elapsed() > Duration::from_secs(wait) {
+        if waiting.dfu && last == "found" {
+            out.fail("No device showed up in DFU mode in time");
+            return Some(finish(out, Exit::NoDevice, "timeout", "no device in DFU mode"));
+        }
         if last == "connect" {
             out.fail("No device showed up in time");
             return Some(finish(out, Exit::NoDevice, "timeout", "no device"));
@@ -1277,7 +1300,7 @@ impl Shared {
             }
             None => dfu_block(out, &title, Some(&sub), device.sequence, Some(&device.name), wait),
         }
-        self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None };
+        self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: false };
     }
 
     fn see(&mut self, out: &mut Out, flow: &Flow) -> Next {
@@ -1383,14 +1406,30 @@ impl Shared {
                 if !orchard_flow::rules::found(self.app, &flow.options, device, *mode, *restart).can_continue =>
             {
                 let now = (device.id.0.clone(), *mode, *restart);
-                if self.waiting.seen.as_ref() != Some(&now) {
+                // The options can arrive after the device: show the steps for
+                // `orchard dfu enter` then, not only when the mode changes.
+                let view = orchard_flow::rules::found(self.app, &flow.options, device, *mode, *restart);
+                let steps = view.next == orchard_flow::rules::Next::LinuxSteps;
+                if self.waiting.seen.as_ref() != Some(&now) || (steps && !self.waiting.dfu) {
                     self.waiting.seen = Some(now);
                     self.waiting.shown = true;
-                    let view = orchard_flow::rules::found(self.app, &flow.options, device, *mode, *restart);
-                    if let Some((exit, code, why)) = found_stop(out, device, *mode, &view) {
+                    if let Some((exit, code, why)) = found_stop(out, device, *mode, &view, self.wait) {
                         return Next::Exit(finish(out, exit, code, &why));
                     }
+                    // Its steps have no guided restart, so the wait starts now.
+                    self.waiting.dfu = steps;
+                    if steps {
+                        self.waiting.since = Instant::now();
+                    }
                 }
+                if !steps {
+                    self.waiting.dfu = false;
+                }
+            }
+            // A Found state the flow can go on with (DFU, recovery, iOS):
+            // the Linux wait is over.
+            State::Found { .. } => {
+                self.waiting.dfu = false;
             }
             State::Unsupported { device } => {
                 out.term.live(None);
@@ -1507,7 +1546,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, orchard_flow::Options::default()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2407,7 +2446,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo) {
+    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2567,7 +2606,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2578,9 +2617,6 @@ pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    // Nothing is started, so how it would be doesn't matter.
-    let options = orchard_flow::Options { stop_in_dfu: true, ..Default::default() };
-    send(Event::SetOptions(options));
     let mut shared = Shared::new(App::Launcher, wait, global);
     loop {
         out.term.tick();
@@ -2875,6 +2911,48 @@ mod tests {
     fn dfu_steps_follow_the_buttons() {
         assert_eq!(steps(Sequence::HomePower).len(), 4);
         assert!(steps(Sequence::VolumeSequence).iter().any(|(p, _)| plain(p).contains("Volume Up")));
+    }
+
+    #[test]
+    fn dfu_enter_from_linux_shows_the_full_button_steps() {
+        use orchard_flow::rules::{found, Next, Options as FlowOptions};
+        use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
+        let device = Device {
+            id: DeviceId("1".into()),
+            board: "j71b".into(),
+            name: "iPad 6".into(),
+            model: Model::IpadHome,
+            sequence: Sequence::HomePower,
+            support: Support::Supported,
+            os: OsVersion::Unknown,
+            routes: Routes::default(),
+        };
+        let options = FlowOptions { stop_in_dfu: true, ..Default::default() };
+        let view = found(App::Launcher, &options, &device, UsbMode::Installed, false);
+        assert_eq!(view.next, Next::LinuxSteps);
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        assert!(found_stop(&mut out, &device, UsbMode::Installed, &view, 30).is_none());
+        let shown = screen.take();
+        assert!(shown.contains("DFU mode"), "{shown:?}");
+        assert!(shown.contains("Hold Home and Power together"), "{shown:?}");
+        assert!(!shown.contains("shut down Linux"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_dfu_enter_wait_from_linux_ends_with_no_device_in_dfu_mode() {
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let mut waiting = Waiting {
+            since: Instant::now() - Duration::from_secs(31),
+            shown: true,
+            sequence: Some(Sequence::HomePower),
+            seen: None,
+            dfu: true,
+        };
+        assert!(idle(&mut out, "found", &mut waiting, 30).is_some());
+        let shown = screen.take();
+        assert!(shown.contains("No device showed up in DFU mode in time"), "{shown:?}");
     }
 
     fn run(sequence: Sequence, phase: Phase) -> Run {

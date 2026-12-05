@@ -609,6 +609,7 @@ fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView
         Next::StartSystem => ("Next, start the installed system".into(), format!("Your {name} restarts and Orchard walks you through the next steps. If more than one system is installed, you choose.")),
         Next::RestartNormally => ("Next, restart it normally".into(), restart()),
         Next::LinuxRunning => ("Linux is running".into(), format!("To install again, shut down Linux and start your {name} normally.")),
+        Next::LinuxSteps => ("Put it in DFU mode".into(), format!("Linux is running, so use the buttons: it cannot enter DFU mode by itself.")),
         Next::VersionUnsupported => unreachable!("shown above"),
     };
     let mut next = div().w_full().flex().flex_col().gap(px(10.)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(heading)).child(paragraph(body));
@@ -633,7 +634,11 @@ fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView
         column = column.child(actions);
     } else {
         let _ = app;
-        column = column.child(waiting_line(format!("Waiting for {os}…"), seconds));
+        let waiting = match view.next {
+            Next::LinuxSteps => "Waiting for DFU mode…".to_owned(),
+            _ => format!("Waiting for {os}…"),
+        };
+        column = column.child(waiting_line(waiting, seconds));
     }
     column
 }

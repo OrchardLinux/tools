@@ -53,6 +53,8 @@ pub struct Options {
     /// effects are reported and skipped, so the flow can be clicked through
     /// safely with a real device attached.
     pub live: bool,
+    /// The flow's options from its first step, before a `SetOptions` event.
+    pub flow_options: orchard_flow::Options,
     pub cache: PathBuf,
 }
 
@@ -72,6 +74,7 @@ impl Options {
             only: None,
             fetch: true,
             live: false,
+            flow_options: orchard_flow::Options::default(),
             // orchard's cache (the cache crate's place, or ORCHARD_CACHE),
             // shared with resize-apfs and the command line.
             cache: std::env::var_os("ORCHARD_CACHE")
@@ -170,7 +173,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         launcher_jobs: crate::launcher::spawn(executor.clone(), tx.clone()),
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
-        app_options: orchard_flow::Options::default(),
+        app_options: options.flow_options,
         login: Default::default(),
         checkra1n: Default::default(),
         executor,
@@ -493,7 +496,9 @@ impl<O: Observer> Driver<O> {
         // Sightings in normal or recovery mode wait a moment: a device passes
         // through them on its way to DFU, and screens shouldn't flicker.
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
-        let mut flow = self.feed(Flow::new(), Event::Started);
+        let mut start = Flow::new();
+        start.options = self.app_options.clone();
+        let mut flow = self.feed(start, Event::Started);
         // Linux: the user's account can't reach the device until the udev rule is in.
         if usb_access::needed() {
             flow = self.feed(flow, Event::UsbAccessDenied);

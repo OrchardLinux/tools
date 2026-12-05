@@ -17,6 +17,11 @@ The boot ROM's DFU protocol.
 | `dfu send FILE` | sends an image, which the boot ROM runs: the device comes back as whatever the image is |
 | `dfu reset` | resets the device's USB port |
 
+On a device running Orchard Linux (a RAM payload or an installed system),
+`dfu enter` shows the full button steps for its model and waits: Linux cannot
+restart into DFU mode, and the boot ROM only enters it from the buttons.
+`orchard run` guides there too.
+
 ## recovery
 
 iBoot, in recovery mode.

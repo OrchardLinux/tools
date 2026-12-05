@@ -184,6 +184,13 @@ fn found_says_what_comes_next_by_mode_and_helper() {
         assert_eq!((f.next, f.can_continue, f.can_skip), (Next::RestartNormally, false, false));
     }
     assert_eq!(found(app, &options, &ipad6(), UsbMode::Installed, false).next, Next::LinuxRunning);
+    // `orchard dfu enter` on Orchard Linux: the full button steps, not the
+    // installer's "shut down Linux" advice.
+    let stop = Options { stop_in_dfu: true, ..Options::default() };
+    for mode in [UsbMode::Installed, UsbMode::Install] {
+        let f = found(App::Launcher, &stop, &ipad6(), mode, false);
+        assert_eq!((f.next, f.can_continue), (Next::LinuxSteps, false));
+    }
     // The launcher starts what is installed.
     let f = found(App::Launcher, &options, &ipad, UsbMode::Normal, false);
     assert_eq!((f.next, f.can_skip, f.options), (Next::StartSystem, false, Some(OptionsFor::Start)));

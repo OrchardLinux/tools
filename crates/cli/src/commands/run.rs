@@ -243,7 +243,9 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // A device on USB that isn't in DFU mode yet: guided there first, as
     // `orchard dfu enter` (on a terminal; JSON and scripts keep waiting).
     if !global.json && std::io::IsTerminal::is_terminal(&std::io::stdout()) && find(global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
-        let other = orchard_usb::list().map_err(usb::error)?.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery));
+        let other = orchard_usb::list().map_err(usb::error)?.iter().any(|d| {
+            matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some())
+        });
         if other && !super::install::guide_to_dfu(global, args.wait).0 {
             return Err(Error::new(Code::NoDevice, "the device did not reach DFU mode"));
         }

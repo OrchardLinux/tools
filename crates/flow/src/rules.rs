@@ -167,6 +167,9 @@ pub enum Next {
     /// "Linux is running. To install again, shut down Linux and start your
     /// iPad normally."
     LinuxRunning,
+    /// `orchard dfu enter` on Orchard Linux: show the model's buttons and
+    /// wait in DFU mode. Linux can't restart into DFU, so the buttons do it.
+    LinuxSteps,
     /// No helper works on this version: "This iOS version isn't supported yet".
     VersionUnsupported,
 }
@@ -214,6 +217,7 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         return waiting(Next::RestartNormally);
     }
     match mode {
+        UsbMode::Installed | UsbMode::Install if options.stop_in_dfu => waiting(Next::LinuxSteps),
         UsbMode::Installed | UsbMode::Install => waiting(Next::LinuxRunning),
         UsbMode::Pongo | UsbMode::M1n1 => waiting(Next::RestartNormally),
         // Nothing of ours starts from plain DFU mode here.
