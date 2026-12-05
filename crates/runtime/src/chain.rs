@@ -1042,12 +1042,19 @@ pub fn start_ramdisk(
     }
     say("Sending the kernel patcher");
     pongo.send(kpf, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+    // The shell is busy for a moment after an upload (seen on the J71b: the
+    // next command was refused).
+    pongo_wait(pongo.as_mut(), session, 30)?;
     pongo.command("modload", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     pongo_wait(pongo.as_mut(), session, 30)?;
     say(&format!("Sending the ramdisk ({} KiB)", ramdisk.len() >> 10));
     pongo.send(&ramdisk, session.timeout(Duration::from_secs(600))?).map_err(usb::error)?;
-    pongo.command("ramdisk", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     pongo_wait(pongo.as_mut(), session, 60)?;
+    pongo.command("ramdisk", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
+    // Without a ramdisk the patched kernel hangs where it mounts one: stop here.
+    if pongo_wait(pongo.as_mut(), session, 60)?.contains("please upload a ramdisk") {
+        return Err(fail("Pongo did not take the ramdisk"));
+    }
     pongo.command(&format!("xargs {boot_args}"), session.timeout(Duration::from_secs(10))?).map_err(usb::error)?;
     pongo_wait(pongo.as_mut(), session, 10)?;
     say("Starting iOS's kernel with the ramdisk");
@@ -1059,15 +1066,17 @@ pub fn start_ramdisk(
 
 /// Waits until Pongo's shell is idle again, with what it printed meanwhile
 /// in the run log.
-fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Session<Host>, seconds: u64) -> Result<()> {
+fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Session<Host>, seconds: u64) -> Result<String> {
     let until = Instant::now() + Duration::from_secs(seconds);
+    let mut printed = String::new();
     loop {
         let output = pongo.output(session.timeout(Duration::from_secs(5))?).map_err(usb::error)?;
         for line in output.text.lines().filter(|line| !line.trim().is_empty()) {
             eprintln!("{} pongo: | {line}", crate::install::stamp());
         }
+        printed.push_str(&output.text);
         if !output.busy && output.text.is_empty() {
-            return Ok(());
+            return Ok(printed);
         }
         if Instant::now() > until {
             return Err(fail("Pongo is still busy with the last command"));
