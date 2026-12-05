@@ -270,6 +270,52 @@ jobs:
           test -s "$RUNNER_TEMP/payload/out/apple-16k/linux.bin"
           grep -q 'apple-16k kernel: its source key matches' build.log
 
+  # Every screen of the companion and the in-app installer at the size of every
+  # iPhone, iPod touch and iPad (companion/App/LayoutCheck.swift): fails on a
+  # width the layout leaves to iOS (iOS 12 drew such a page two letters wide),
+  # broken or cut-off text and anything off the screen. Only when their code or
+  # the fonts change.
+  ios-layout:
+    name: Check the iOS screens' layout
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: See whether the screens changed
+        id: changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet "$BASE" HEAD -- companion ios-installer crates/app/assets/fonts; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' ios-installer/build.sh)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.changed.outputs.run == 'true'
+        with:
+          repository: OrchardLinux/resize-apfs
+          ref: ${{ steps.changed.outputs.commit }}
+          path: resize-apfs
+          persist-credentials: false
+
+      - name: The companion
+        if: steps.changed.outputs.run == 'true'
+        run: companion/build.sh --check-layout
+
+      - name: The in-app installer
+        if: steps.changed.outputs.run == 'true'
+        env:
+          RESIZE_APFS: ${{ github.workspace }}/resize-apfs
+        run: ios-installer/build-simulator.sh --check-layout
+
   companion:
     name: Build the iPad companion
     needs: plan

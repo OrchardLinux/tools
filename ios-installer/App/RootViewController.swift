@@ -18,6 +18,9 @@ final class RootViewController: UIViewController {
 
     private let scroll = UIScrollView()
     private let content = UIView()
+    /// The room above the footer, which the column is centred in. The footer is part of
+    /// the content: at the bottom where there is room, after the column where there isn't.
+    private let area = UIView()
     private let footer = text("Orchard Installer", Theme.mono(12), Theme.comment, lines: 1)
     private var footerHeight: NSLayoutConstraint!
     private var footerCenter: NSLayoutConstraint!
@@ -67,21 +70,30 @@ final class RootViewController: UIViewController {
         scroll.keyboardDismissMode = .interactive
         scroll.indicatorStyle = .white
         scroll.contentInsetAdjustmentBehavior = .never
-        for child in [scroll, footer] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
         content.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(content)
-        footerHeight = scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -72)
-        footerCenter = footer.centerYAnchor.constraint(equalTo: view.bottomAnchor, constant: -36)
+        for child in [area, footer] { child.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(child) }
+        // As high as the screen, unless the column needs more: then it scrolls.
+        let fit = content.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
+        fit.priority = .defaultLow
+        footerHeight = area.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -72)
+        footerCenter = footer.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -36)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            footerHeight, footerCenter, footer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            area.topAnchor.constraint(equalTo: content.topAnchor),
+            area.leadingAnchor.constraint(equalTo: content.leadingAnchor), area.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            footerHeight, footerCenter, footer.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
             content.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
             content.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
             content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
             content.heightAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.heightAnchor),
+            fit,
         ])
         let tap = UITapGestureRecognizer(target: self, action: #selector(backgroundTapped))
         tap.cancelsTouchesInView = false
@@ -254,10 +266,10 @@ final class RootViewController: UIViewController {
         // The group is centred between the status bar and the footer and never stretched; a taller one scrolls.
         NSLayoutConstraint.activate([
             column.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            column.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            column.centerYAnchor.constraint(equalTo: area.centerYAnchor),
             column.widthAnchor.constraint(equalToConstant: metrics.column),
-            column.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 24),
-            column.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -24),
+            column.topAnchor.constraint(greaterThanOrEqualTo: area.topAnchor, constant: 24),
+            column.bottomAnchor.constraint(lessThanOrEqualTo: area.bottomAnchor, constant: -24),
         ])
         self.column = column
         if current?.screen == "account" { refreshAccount() }

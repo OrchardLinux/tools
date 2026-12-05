@@ -40,8 +40,10 @@ final class ActionButton: UIControl {
             label.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: padding),
         ])
         if hug {
+            // Exactly as wide as its title: a line beside it (I3.3 on iPad) gets the rest.
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: padding).isActive = true
-            setContentHuggingPriority(.required, for: .horizontal)
+            label.setContentHuggingPriority(.required, for: .horizontal)
+            label.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
         addTarget(self, action: #selector(tapped), for: .touchUpInside)
         isAccessibilityElement = true

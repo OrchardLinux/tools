@@ -18,8 +18,15 @@ enum Mock {
         return parts.count == 2 ? CGSize(width: parts[0], height: parts[1]) : nil
     }
 
+    /// The frames, in the design's order.
+    static let frames = ["A0.1", "A0.2", "A0.3", "I0.1", "I0.2"] + (1...8).map { "I1.\($0)" } + (1...3).map { "I2.\($0)" } + (1...8).map { "I3.\($0)" }
+
+    /// The device the layout check words the frames for, at each size.
+    static var kindOverride: String?
+
     /// `--mock-kind "iPod touch"`: the device the frames are worded for.
     private static var kind: String {
+        if let kind = kindOverride { return kind }
         let arguments = ProcessInfo.processInfo.arguments
         if let index = arguments.firstIndex(of: "--mock-kind"), index + 1 < arguments.count { return arguments[index + 1] }
         return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
