@@ -17,6 +17,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard resize` no longer fails with "http status: 403" after many runs
+  from one network: it finds the newest Resize APFS through the release page,
+  not GitHub's API, which allows 60 lookups an hour.
 - `orchard resize --amethyst` also works on iOS 12.0 and 12.1: Resize APFS
   0.5.1 brings the Swift runtime those versions lack.
 - The iPhone 5's GPU firmware and its graphics event template now build from
