@@ -352,8 +352,9 @@ impl<O: Observer> Driver<O> {
                                 .and_then(|d| Catalog::open(&executor.data().ok()?).and_then(|c| c.chip(c.board(&d.board)?.chip)).ok())
                                 .map(|chip| chip.soc)
                                 .unwrap_or_default();
+                            let ecid = device.as_ref().map(|d| d.id.0.clone());
                             let started = crate::overlay::Companion::embedded()
-                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, &companion.helper, &token, orchard_flow::system_name()));
+                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, ecid.as_deref(), &companion.helper, &token, orchard_flow::system_name()));
                             match (started, device) {
                                 (Ok(session), Some(device)) => {
                                     let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token });
@@ -585,7 +586,20 @@ impl<O: Observer> Driver<O> {
                                 && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
                                 && watcher.ecid(d).is_none()
                         };
-                        let mut unnamed: Vec<_> = unnamed.into_iter().filter(|d| orchard_usb::apple_device(d) && !asked(d)).collect();
+                        // With the device named (--ecid, --location) the flow never
+                        // waits for other devices to go: it knows which one is its own,
+                        // and everything of ours is addressed to it (its ECID, its port).
+                        // What can't be addressed is guarded where it runs, not here:
+                        // palera1n and checkra1n take the first device they find, so
+                        // their starts check for a device they could take right before
+                        // and while they run (chain::alone, access_checkra1n::start_ios).
+                        // Refusing the whole flow instead stopped runs that were safe:
+                        // a second phone in iOS held up a launch by the ibss route.
+                        let target_named = self.only.is_some();
+                        let mut unnamed: Vec<_> = unnamed
+                            .into_iter()
+                            .filter(|d| orchard_usb::apple_device(d) && !asked(d))
+                            .collect();
                         // One piece of work on a device at a time: a device in
                         // DFU mode is taken before the flow hears of it, and one
                         // that other work holds is left to it.
@@ -635,10 +649,14 @@ impl<O: Observer> Driver<O> {
                             let mut others = if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.
                                 listed_devices(&catalog, &watcher, &unnamed, None)
-                            } else if watcher.others(&devices, target.as_ref()).is_empty() {
-                                Vec::new()
                             } else {
-                                listed_devices(&catalog, &watcher, &devices, flow.state.device())
+                                // The ones in the way, and the target with them:
+                                // not the devices the rule leaves alone.
+                                let mut shown = if target_named { Vec::new() } else { watcher.others(&devices, target.as_ref()) };
+                                if !shown.is_empty() {
+                                    shown.extend(devices.iter().filter(|d| target.as_ref().is_some_and(|t| watcher.is_target(d, t))).cloned());
+                                }
+                                listed_devices(&catalog, &watcher, &shown, flow.state.device())
                             };
                             // A device other work holds says so in place of its mode.
                             for (device, holder) in &in_use {
@@ -732,7 +750,7 @@ fn listed_devices(
     target: Option<&orchard_flow::Device>,
 ) -> Vec<orchard_flow::Other> {
     // Whether a listed device is the one being installed on (orchard_usb::others).
-    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.others(std::slice::from_ref(d), Some(&t.id)).is_empty());
+    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.is_target(d, &t.id));
     devices
         .iter()
         .filter(|d| orchard_usb::apple_device(d))
