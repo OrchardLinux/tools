@@ -167,7 +167,10 @@ fn fresh_dfu_after_gaster(session: &mut Session<Host>, say: &mut dyn FnMut(&str)
                     dfu.reset().map_err(usb::error)?;
                     break;
                 }
-                Err(e) if e.kind == orchard_usb::Kind::Disconnected => {
+                // Leaving mid-transfer can also end it with a protocol error
+                // (Linux EPROTO: Kind::Fault), as on an A7 (N51); wait_marked
+                // below still requires the boot ROM back with gaster's mark.
+                Err(e) if matches!(e.kind, orchard_usb::Kind::Disconnected | orchard_usb::Kind::Fault) => {
                     say("The boot ROM started a new DFU session");
                     break;
                 }
