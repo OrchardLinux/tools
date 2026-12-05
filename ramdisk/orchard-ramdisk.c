@@ -1199,6 +1199,9 @@ static void serve(int fd);
 // process that answers there for as long as the system runs.
 static void serve_console(void) {
     if (fork() != 0) return;
+    // The parent's connection to the controller does not come along (the
+    // usb request failed with 0x10000003 on the J71b): made again when asked.
+    usb_controller = NULL;
     struct termios t;
     if (!tcgetattr(0, &t)) { cfmakeraw(&t); t.c_oflag |= OPOST | ONLCR; tcsetattr(0, TCSANOW, &t); }
     for (;;) { serve(0); sleep(1); }
