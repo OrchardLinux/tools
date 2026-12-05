@@ -310,9 +310,15 @@ final class StatusController: UIViewController {
     private let reading = DispatchQueue(label: "org.orchardlinux.companion.status")
     private var status: Status?
     private var shown: String?
-    /// The screen, in a scroll view for screens taller than the window (phones on their side).
+    /// The screen and the footer under it, in a scroll view for screens taller than the
+    /// window (phones on their side): the footer is at the bottom where there is room
+    /// and follows the screen where there isn't, never over it.
     private let scroll = UIScrollView()
     private let content = UIView()
+    /// The room above the footer, which the screen is centred in.
+    private let area = UIView()
+    /// The screen shown now, in the content beside the footer.
+    private var screenView: UIView?
     private var margins: [NSLayoutConstraint] = []
     private let minutes = label("", mono(14), .faint)
     private var timer: Timer?
@@ -334,9 +340,14 @@ final class StatusController: UIViewController {
         scroll.contentInsetAdjustmentBehavior = .never
         scroll.alwaysBounceVertical = false
         scroll.showsHorizontalScrollIndicator = false
-        for v in [scroll, footer] { v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v) }
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
         content.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(content)
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(footer)
+        area.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(area)
         // The content is as wide as the window and at least as high; higher scrolls.
         let fit = content.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
         fit.priority = .defaultLow
@@ -344,7 +355,7 @@ final class StatusController: UIViewController {
             scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
             content.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
@@ -352,9 +363,13 @@ final class StatusController: UIViewController {
             content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
             content.heightAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.heightAnchor),
             fit,
-            footer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            area.topAnchor.constraint(equalTo: content.topAnchor),
+            area.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            area.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            area.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            footer.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             footer.heightAnchor.constraint(equalToConstant: 72),
-            footer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
         render()
         refresh()
@@ -412,7 +427,7 @@ final class StatusController: UIViewController {
     func show(_ screen: String) {
         guard screen != shown else { return }
         shown = screen
-        content.subviews.forEach { $0.removeFromSuperview() }
+        screenView?.removeFromSuperview()
         let view: UIView
         switch screen {
         case "access": view = storageAccess(working: false, restartsDevice: restartsDevice) { [weak self] in self?.proceed() }
@@ -425,15 +440,17 @@ final class StatusController: UIViewController {
         }
         view.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(view)
+        screenView = view
         // The column: 500 wide, or what the margins leave.
         let wanted = view.widthAnchor.constraint(equalTo: content.widthAnchor)
         wanted.priority = .required - 1
         let margin: CGFloat = min(self.view.bounds.width, self.view.bounds.height) < 600 ? 24 : 72
         margins = [view.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: margin),
-                   view.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: margin)]
+                   view.topAnchor.constraint(greaterThanOrEqualTo: area.topAnchor, constant: margin),
+                   area.bottomAnchor.constraint(greaterThanOrEqualTo: view.bottomAnchor, constant: margin)]
         NSLayoutConstraint.activate(margins + [
             view.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            view.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            view.centerYAnchor.constraint(equalTo: area.centerYAnchor),
             view.widthAnchor.constraint(lessThanOrEqualToConstant: 500),
             wanted,
         ])

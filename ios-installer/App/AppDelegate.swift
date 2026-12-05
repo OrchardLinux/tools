@@ -31,14 +31,15 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         #if targetEnvironment(simulator)
         // build-simulator.sh --check-layout: every frame at every size (LayoutCheck.swift in companion/App).
         if ProcessInfo.processInfo.environment["ORCHARD_LAYOUT_CHECK"] != nil {
-            LayoutCheck.finish(Mock.frames.flatMap { frame in
+            LayoutCheck.start { Mock.frames.flatMap { frame in
                 LayoutCheck.problems(frame) { size in
                     Mock.kindOverride = min(size.width, size.height) >= 600 ? "iPad" : size.width == 320 || size.height == 320 ? "iPod touch" : "iPhone"
                     let controller = RootViewController(mock: frame)
                     controller.loadViewIfNeeded()
                     return controller
                 }
-            })
+            }}
+            return true
         }
         #endif
         // iOS 12 has no scenes: the window is the app's own.

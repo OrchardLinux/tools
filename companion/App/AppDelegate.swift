@@ -34,7 +34,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.environment["ORCHARD_LAYOUT_CHECK"] != nil {
-            LayoutCheck.finish([false, true].flatMap { restarts in
+            LayoutCheck.start { [false, true].flatMap { restarts in
                 StatusController.screens.flatMap { screen in
                     LayoutCheck.problems(screen + (restarts ? " (restarts)" : "")) { _ in
                         let controller = StatusController(gate: .open) { nil }
@@ -44,7 +44,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                         return controller
                     }
                 }
-            })
+            }}
+            return true
         }
         #endif
         application.isIdleTimerDisabled = true
