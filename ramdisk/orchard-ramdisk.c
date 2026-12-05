@@ -38,6 +38,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -261,7 +262,10 @@ static int run_into(const char *const argv[], int seconds, buf *capture) {
     for (int ticks = 0;; ticks++) {
         ssize_t r;
         while ((r = read(pipefd[0], chunk, sizeof chunk)) > 0) if (out.n < (1 << 20)) put(&out, chunk, r);
-        if (waitpid(pid, &status, WNOHANG) == pid) break;
+        pid_t ended = waitpid(pid, &status, WNOHANG);
+        if (ended == pid) break;
+        // Reaped already (SIGCHLD is ignored where the kernel does it): ended, status unknown.
+        if (ended < 0 && errno == ECHILD) { status = 0; break; }
         if (ticks > seconds * 10) {
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
@@ -876,6 +880,10 @@ static void fail(int fd, const char *message) {
     free(b.p);
 }
 
+#ifndef ORCHARD_TEST
+static void usb_up(const char *type, const char *serial, int force, int cycle);
+#endif
+
 static void serve(int fd) {
     static char line[MAX_LINE];
     size_t len = 0;
@@ -1054,6 +1062,17 @@ static void serve(int fd) {
                      (long long)after.capacity, (long long)after.allocated);
                 answer(fd, &b);
             }
+#ifndef ORCHARD_TEST
+        } else if (!strcmp(name, "usb")) {
+            // {"usb": {"type": "", "serial": "", "force": 0, "cycle": 0}}: the USB
+            // configuration again, as the first process sets it at its start.
+            char type[64] = "", serial[64] = "";
+            text(line, "type", type, sizeof type);
+            text(line, "serial", serial, sizeof serial);
+            usb_up(type, serial, (int)number(line, "force", -1), (int)number(line, "cycle", 0));
+            puts_(&b, "{\"ok\":{}}");
+            answer(fd, &b);
+#endif
         } else if (!strcmp(name, "split")) {
             fail(fd, "Resizing from the restore ramdisk is not in this build yet; the layout and checks are.");
         } else if (!strcmp(name, "restart")) {
@@ -1085,6 +1104,10 @@ typedef struct __IOUSBDeviceDescription *IOUSBDeviceDescriptionRef;
 extern IOUSBDeviceDescriptionRef IOUSBDeviceDescriptionCreateFromDefaults(CFAllocatorRef);
 extern kern_return_t IOUSBDeviceControllerCreate(CFAllocatorRef, IOUSBDeviceControllerRef *);
 extern kern_return_t IOUSBDeviceControllerSetDescription(IOUSBDeviceControllerRef, IOUSBDeviceDescriptionRef);
+extern IOUSBDeviceDescriptionRef IOUSBDeviceDescriptionCreateFromControllerWithType(CFAllocatorRef, IOUSBDeviceControllerRef, CFStringRef);
+extern void IOUSBDeviceDescriptionSetSerialString(IOUSBDeviceDescriptionRef, CFStringRef);
+extern kern_return_t IOUSBDeviceControllerForceOffBus(IOUSBDeviceControllerRef, int);
+extern kern_return_t IOUSBDeviceControllerGoOffAndOnBus(IOUSBDeviceControllerRef, uint32_t);
 
 // 127.0.0.1 on lo0: the kernel's USB multiplexer hands a connection from the
 // computer to a port on this address.
@@ -1109,19 +1132,45 @@ static void loopback_up(void) {
     close(s);
 }
 
-// The default USB configuration (Apple Mobile Device, with the multiplexer's
-// interface), as the system's USBDeviceConfiguration.plist describes it.
-static void usb_up(void) {
-    IOUSBDeviceDescriptionRef description = IOUSBDeviceDescriptionCreateFromDefaults(kCFAllocatorDefault);
-    say("USB description from the system's defaults: %s", description ? "made" : "none");
-    if (!description) return;
-    IOUSBDeviceControllerRef controller = NULL;
-    kern_return_t r = KERN_FAILURE;
-    for (int i = 0; i < 20 && (r = IOUSBDeviceControllerCreate(kCFAllocatorDefault, &controller)); i++) sleep(1);
+// The USB configuration, with the calls Apple's restore daemon makes
+// (restored_update: a description by type from the controller, the serial
+// string, the description set, the bus). `type` names a configuration type of
+// the system's USBDeviceConfiguration.plist, or is empty for its defaults;
+// `force` is given to IOUSBDeviceControllerForceOffBus (0: on the bus), -1
+// leaves it; `cycle` > 0 takes the device off the bus and on again after that
+// many milliseconds.
+static IOUSBDeviceControllerRef usb_controller;
+
+static void usb_up(const char *type, const char *serial, int force, int cycle) {
+    kern_return_t r = KERN_SUCCESS;
+    for (int i = 0; !usb_controller && i < 20 && (r = IOUSBDeviceControllerCreate(kCFAllocatorDefault, &usb_controller)); i++) sleep(1);
     say("USB device controller: 0x%x", r);
-    if (r) return;
-    r = IOUSBDeviceControllerSetDescription(controller, description);
-    say("USB description set: 0x%x", r);
+    if (!usb_controller) return;
+    IOUSBDeviceDescriptionRef description = NULL;
+    if (type && type[0]) {
+        CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, type, kCFStringEncodingUTF8);
+        description = IOUSBDeviceDescriptionCreateFromControllerWithType(kCFAllocatorDefault, usb_controller, name);
+        CFRelease(name);
+        say("USB description of type %s: %s", type, description ? "made" : "none");
+    } else {
+        description = IOUSBDeviceDescriptionCreateFromDefaults(kCFAllocatorDefault);
+        say("USB description from the system's defaults: %s", description ? "made" : "none");
+    }
+    if (description) {
+        if (serial && serial[0]) {
+            CFStringRef text = CFStringCreateWithCString(kCFAllocatorDefault, serial, kCFStringEncodingUTF8);
+            IOUSBDeviceDescriptionSetSerialString(description, text);
+            CFRelease(text);
+        }
+        CFStringRef shown = CFCopyDescription((CFTypeRef)description);
+        char line[900] = "";
+        if (shown) { CFStringGetCString(shown, line, sizeof line, kCFStringEncodingUTF8); CFRelease(shown); }
+        say("  %s", line);
+        r = IOUSBDeviceControllerSetDescription(usb_controller, description);
+        say("USB description set: 0x%x", r);
+    }
+    if (force >= 0) say("USB force off bus %d: 0x%x", force, IOUSBDeviceControllerForceOffBus(usb_controller, force));
+    if (cycle > 0) say("USB off and on the bus after %d ms: 0x%x", cycle, IOUSBDeviceControllerGoOffAndOnBus(usb_controller, (uint32_t)cycle));
 }
 
 static void first_process(void) {
@@ -1141,7 +1190,18 @@ static void first_process(void) {
     void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
     say("  Apple's APFS library: %s", apfs ? "loads" : dlerror());
     loopback_up();
-    usb_up();
+    usb_up("", "", 0, 0);
+}
+
+static void serve(int fd);
+
+// The same protocol on the serial console, for when USB is not up: one
+// process that answers there for as long as the system runs.
+static void serve_console(void) {
+    if (fork() != 0) return;
+    struct termios t;
+    if (!tcgetattr(0, &t)) { cfmakeraw(&t); t.c_oflag |= OPOST | ONLCR; tcsetattr(0, TCSANOW, &t); }
+    for (;;) { serve(0); sleep(1); }
 }
 #endif
 
@@ -1154,6 +1214,9 @@ int main(void) {
     if (first) first_process();
 #endif
     read_token();
+#ifndef ORCHARD_TEST
+    if (first) serve_console();
+#endif
     say("orchard-ramdisk started%s", token[0] ? "" : " without a token: every connection is refused");
 #ifndef ORCHARD_TEST
     // Apple's restore daemon gives up after a few minutes without a
