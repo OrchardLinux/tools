@@ -57,10 +57,18 @@ const SUFFIX: [u8; 12] = [
 
 /// The reply to a request that starts code, or that an exploit payload
 /// answers, can be lost: the device leaves or the payload does not answer.
+/// On Linux a device that leaves in the middle of the request can show as a
+/// broken transfer (EPROTO) rather than a disconnect, as usbliter8's boot
+/// request does on an iPhone XS Max while the iBSS starts.
 fn reply_may_be_lost<T>(reply: Result<T, Fault>) -> Result<Sent, Fault> {
     match reply {
         Ok(_) => Ok(Sent::Acknowledged),
-        Err(e) if matches!(e.kind, Kind::Timeout | Kind::Stall | Kind::Disconnected) => {
+        Err(e)
+            if matches!(
+                e.kind,
+                Kind::Timeout | Kind::Stall | Kind::Disconnected | Kind::Fault
+            ) =>
+        {
             Ok(Sent::Unconfirmed)
         }
         Err(e) => Err(e),
@@ -546,7 +554,7 @@ mod tests {
 
     #[test]
     fn only_transfer_failures_can_be_unconfirmed() {
-        for kind in [Kind::Timeout, Kind::Stall, Kind::Disconnected] {
+        for kind in [Kind::Timeout, Kind::Stall, Kind::Disconnected, Kind::Fault] {
             assert_eq!(
                 reply_may_be_lost::<()>(Err(Fault::new(kind, "test"))).unwrap(),
                 Sent::Unconfirmed
