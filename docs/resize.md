@@ -32,7 +32,7 @@ and the iOS version it runs, by `routes.toml` in the board data.
 | `palera1n` | palera1n starts iPadOS from DFU mode with the app in the place of its own loader app | A8 to A11, iOS 15 or later |
 | `checkra1n` | checkra1n starts iOS and the app is copied in over the cable | A7 to A11, iOS 12 to 14 |
 | `dopamine` | the app is installed and gets access by itself, without DFU mode | A8 to A13 and later, by iOS version |
-| `amethyst` | the same without DFU mode, for iOS 12 and 13 | every device, iOS 12.2 to 13.7 |
+| `amethyst` | the same without DFU mode, for iOS 12 and 13 | every device, iOS 12.0 to 13.7 |
 
 `--access ROUTE` names one; `--palera1n`, `--checkra1n`, `--dopamine` and
 `--amethyst` are its short forms. palera1n is taken when none is named.
@@ -93,7 +93,7 @@ itself: its helper stays idle there.
 
 ### amethyst
 
-The dopamine route for iOS 12.2 to 13.7, the iPhone 5s, iPad Air and iPad
+The dopamine route for iOS 12.0 to 13.7, the iPhone 5s, iPad Air and iPad
 mini 2 and 3 included, from any computer.
 
 1. Connect the device, unlock it and trust the computer.
@@ -109,7 +109,6 @@ mini 2 and 3 included, from any computer.
 Before a shrink, Resize APFS offers to remove the `orig-fs` snapshot that
 first restart sets aside: iOS can't shrink while it is there. A free Apple
 ID signs the app for 7 days; run the command again when it stops opening.
-iOS 12.0 and 12.1 take the checkra1n route.
 
 ## Options
 

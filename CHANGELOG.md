@@ -17,6 +17,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard resize --amethyst` also works on iOS 12.0 and 12.1: Resize APFS
+  0.5.1 brings the Swift runtime those versions lack.
 - The iPhone 5's GPU firmware and its graphics event template now build from
   Apple's files, as the iPad mini 1's and iPad 2's do: the firmware build for
   the iPhone 5 used to stop without them (brkosebay).

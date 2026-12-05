@@ -76,7 +76,7 @@ const LIBRARY: &str = "@executable_path/Frameworks/ResizeAccess.dylib";
 pub enum Host {
     /// iOS 15 and later.
     Dopamine,
-    /// iOS 12.2 to 13.7.
+    /// iOS 12.0 to 13.7.
     Amethyst,
 }
 

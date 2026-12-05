@@ -230,7 +230,7 @@ fn dopamine(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::r
     Ok(Installed { version: app.version.clone(), seconds: started.elapsed().as_secs_f64(), developer_mode: true }.into())
 }
 
-/// The route without DFU on iOS 12.2 to 13.7: as [`dopamine`], with the
+/// The route without DFU on iOS 12.0 to 13.7: as [`dopamine`], with the
 /// pinned Amethyst, always signed by xtool (Xcode builds nothing for iOS 12
 /// and 13), and without Developer Mode, which those versions do not have.
 fn amethyst(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::resize_app::App, args: &Args, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
