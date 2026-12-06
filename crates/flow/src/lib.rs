@@ -1717,6 +1717,13 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             let omarchy_gb = suggested_size(&layout);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
+        // The same once the round into DFU mode for the split has begun: the
+        // helper answers (iOS as checkra1n started it earlier still runs), so
+        // there is nothing to start and the device stays as it is.
+        (S::DfuAgain { device, why, .. }, E::IpadosReady { layout }) if !why.installs() => {
+            let omarchy_gb = suggested_size(&layout);
+            (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
+        }
         // An install system already running when the installer started (or
         // came back): continue by its phase (the install worker reads it).
         // Nothing planned yet: the account form, as after a boot.
@@ -1884,6 +1891,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // into recovery mode again.
         (S::DfuAgain { device: d, why, seen, again, .. }, E::Attached { device, mode: UsbMode::Normal }) if d.id == device.id => {
             let device = carried(&d, device);
+            if !via_recovery(&device, why) {
+                return (S::DfuAgain { device, why, seen, recovery: None, again }, none());
+            }
             let effects = vec![Effect::EnterRecovery(device.id.clone())];
             (S::DfuAgain { device, why, seen: Some(UsbMode::Normal), recovery: None, again: again || seen == Some(UsbMode::Recovery) }, effects)
         }
@@ -2113,12 +2123,29 @@ fn dfu_round(device: Device, why: Again, at: Option<UsbMode>) -> State {
     State::DfuAgain { device, why, seen: at, recovery: None, again: false }
 }
 
+/// Whether a device running iOS is restarted into recovery mode before the
+/// person brings it into DFU mode. Not for the rounds checkra1n starts (iOS
+/// 12 to 14, into iOS for the split): on an iPhone 7 with iOS 14.1, DFU mode
+/// entered from recovery mode made checkra1n's exploit reset the device
+/// every time (0.1337.3, arm64 and x86_64 slices, 7 of 7), and DFU mode
+/// entered straight from iOS worked (3 of 3, 0.1337.3 and 0.12.4;
+/// 2026-11-30). Only that one device was tried.
+fn via_recovery(device: &Device, why: Again) -> bool {
+    let below_15 = match device.os {
+        OsVersion::Below15 => true,
+        OsVersion::Exact(v) => v < Version(15, 0, 0),
+        OsVersion::AtLeast15 | OsVersion::Unknown => false,
+    };
+    why.installs() || !below_15
+}
+
 /// Begins a round into DFU mode: the installer sends a device running iOS
-/// into recovery mode, and the guided run follows there. One that runs
-/// something the installer can't leave (the install system, a loader) is
-/// the user's to restart first; the round's screen says so. A device the
-/// installer can't take from DFU mode into a loader is the user's to bring
-/// into pwned DFU mode.
+/// into recovery mode, and the guided run follows there (except where
+/// `via_recovery` says the person goes into DFU mode straight from iOS).
+/// One that runs something the installer can't leave (the install system,
+/// a loader) is the user's to restart first; the round's screen says so. A
+/// device the installer can't take from DFU mode into a loader is the
+/// user's to bring into pwned DFU mode.
 fn to_dfu(device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect>) {
     if why.installs() && device.routes.needs_pwned() {
         // The user's board takes the device as it is, running iOS: nothing
@@ -2127,12 +2154,14 @@ fn to_dfu(device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect
         let failed = u32::from(matches!(why, Again::Retry | Again::RetryPrepare) && at == Some(UsbMode::Normal));
         return (State::WaitPwned { device, why, failed, left: at != Some(UsbMode::Normal), restarting: false }, Vec::new());
     }
-    let id = device.id.clone();
-    let effects = match at {
-        Some(UsbMode::Normal) => vec![Effect::EnterRecovery(id)],
-        _ => Vec::new(),
-    };
-    (dfu_round(device, why, at), effects)
+    if at == Some(UsbMode::Normal) {
+        if !via_recovery(&device, why) {
+            return (dfu_round(device, why, None), Vec::new());
+        }
+        let effects = vec![Effect::EnterRecovery(device.id.clone())];
+        return (dfu_round(device, why, at), effects);
+    }
+    (dfu_round(device, why, at), Vec::new())
 }
 
 /// DFU mode is reached: what the round was for.

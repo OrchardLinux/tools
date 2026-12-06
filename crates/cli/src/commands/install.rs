@@ -1852,6 +1852,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     };
                     resize_chosen = Some(resize);
                     if resize {
+                        // The device as it is once the version below is answered:
+                        // the check after it must not go by the unanswered one.
+                        let mut answered = device.clone();
                         // "Which iPadOS is on it?", where the device can't say.
                         if view.version_question {
                             let os = args.ios.as_deref().and_then(ios_answer).or_else(|| {
@@ -1859,11 +1862,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                                 out.term.ask(q, false).map(|a| if a.trim() == "2" { orchard_flow::OsVersion::Below15 } else { orchard_flow::OsVersion::AtLeast15 })
                             });
                             if let Some(os) = os {
+                                answered.os = os;
                                 send(Event::SelectVersion(os));
                             }
                         }
                         // --access names a helper this device doesn't take.
-                        if let Some(wanted) = flow.options.helper.filter(|h| orchard_flow::rules::helper_fit(device, *h) == orchard_flow::rules::Fit::No) {
+                        if let Some(wanted) = flow.options.helper.filter(|h| orchard_flow::rules::helper_fit(&answered, *h) == orchard_flow::rules::Fit::No) {
                             out.warn(format!("{wanted:?} isn't available for this {}. The installer takes one that is.", kind_of(device)));
                         }
                     }
