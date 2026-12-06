@@ -7,6 +7,12 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- `orchard` and the installer are about 26 MB smaller per architecture (`orchard-macos` from 68 MB to about 16 MB): the iPad companion inside them is now compressed, so `orchard update` on macOS works again from v0.3.20 and earlier.
+
 ## [0.3.20] - 2026-12-05
 
 ### Installer and launcher
