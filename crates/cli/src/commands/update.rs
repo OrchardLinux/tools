@@ -15,6 +15,7 @@ const RELEASE: &str = "https://github.com/OrchardLinux/tools/releases/latest/dow
 const NIGHTLY: &str = "https://github.com/OrchardLinux/tools/releases/download/nightly";
 /// The commit this program was built from, in a published build.
 const BUILT_FROM: Option<&str> = option_env!("ORCHARD_BUILD");
+const MAX_BINARY: u64 = 256 << 20;
 
 /// The published file for this computer, as `install.sh` names it.
 fn asset() -> Option<String> {
@@ -108,7 +109,7 @@ pub fn update(_: &Global, nightly: bool) -> Result<Output> {
     let sums = published::fetch(&format!("{builds}/SHA256SUMS"), 64 << 10)?;
     let sums = published::sums(&String::from_utf8_lossy(&sums));
     let expected = sums.get(&asset).ok_or_else(|| Error::new(Code::NotFound, format!("the newest build has no {asset}")))?;
-    let bytes = published::fetch(&format!("{builds}/{asset}"), 64 << 20)?;
+    let bytes = published::fetch(&format!("{builds}/{asset}"), MAX_BINARY)?;
     if &store::sha256(&bytes) != expected {
         return Err(Error::new(Code::Format, format!("{asset} does not match the build's checksum")));
     }
