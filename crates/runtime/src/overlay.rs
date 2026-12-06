@@ -25,6 +25,7 @@ use orchard_cache::{Code, Error, Result};
 use orchard_formats::hfs::{Entry, Kind, Meta, Volume};
 use orchard_formats::{hfs_write, udif};
 use plist::Value;
+use std::io::Read;
 
 /// Where the binpack is mounted on the device.
 const BINPACK: &str = "/cores/binpack";
@@ -57,22 +58,39 @@ pub struct Companion {
     pub entry: Vec<u8>,
 }
 
-/// The companion built into this installer (see build.rs), if it was.
-static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/companion.tar"));
+/// The companion built into this installer (see build.rs), if it was:
+/// a zstd-compressed tar archive.
+static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/companion.tar.zst"));
 
 /// The companion as it was built into this installer: a tar archive, empty
-/// where there was none.
-pub(crate) fn embedded() -> &'static [u8] {
-    EMBEDDED
+/// where there was none. Decompressed once, on first use.
+pub(crate) fn embedded() -> Result<&'static [u8]> {
+    static ARCHIVE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    if let Some(archive) = ARCHIVE.get() {
+        return Ok(archive);
+    }
+    let archive = unpack(EMBEDDED)?;
+    Ok(ARCHIVE.get_or_init(|| archive))
+}
+
+/// A zstd-compressed archive's contents; nothing for nothing.
+fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
+    let mut archive = Vec::new();
+    if !packed.is_empty() {
+        let fail = |e: &dyn std::fmt::Display| format(format!("the embedded companion: {e}"));
+        ruzstd::decoding::StreamingDecoder::new(packed).map_err(|e| fail(&e))?.read_to_end(&mut archive).map_err(|e| fail(&e))?;
+    }
+    Ok(archive)
 }
 
 impl Companion {
     /// The companion built into the installer.
     pub fn embedded() -> Result<Companion> {
-        if EMBEDDED.is_empty() {
+        let embedded = embedded()?;
+        if embedded.is_empty() {
             return Err(Error::new(Code::NotFound, "this installer was built without the iPad companion"));
         }
-        let archive = orchard_formats::tar::read(EMBEDDED)?;
+        let archive = orchard_formats::tar::read(embedded)?;
         let file = |name: &str| archive.files.iter().find(|f| f.path == name).map(|f| f.data.to_vec());
         let prefix = "OrchardCompanion.app/";
         let app: Vec<(String, Vec<u8>, u16)> = archive
@@ -463,6 +481,16 @@ mod tests {
         assert_eq!(embedded.app_executable, built.app_executable);
         let names = |c: &Companion| c.app.iter().map(|(p, d, _)| (p.clone(), d.clone())).collect::<Vec<_>>();
         assert_eq!(names(&embedded), names(&built));
+    }
+
+    #[test]
+    fn the_embedded_archive_unpacks() {
+        let tar = orchard_formats::tar::write(&[orchard_formats::tar::Entry { path: "orchard-companion", mode: 0o644, data: b"helper" }]).unwrap();
+        let mut packed = Vec::new();
+        ruzstd::encoding::compress(tar.as_slice(), &mut packed, ruzstd::encoding::CompressionLevel::Fastest);
+        assert_eq!(unpack(&packed).unwrap(), tar);
+        assert!(unpack(&[]).unwrap().is_empty());
+        assert!(unpack(b"not zstd").is_err());
     }
 
     #[test]

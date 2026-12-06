@@ -52,7 +52,7 @@ pub fn forget(executor: &Executor, udid: &str) {
 /// The companion's build for `host`, with the arguments its helper is
 /// started with.
 fn access(token: &str, host: Host) -> Result<Access> {
-    access_in(crate::overlay::embedded(), token, host)
+    access_in(crate::overlay::embedded()?, token, host)
 }
 
 /// [`access`] from the companion's archive.
