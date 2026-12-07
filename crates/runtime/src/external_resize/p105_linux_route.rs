@@ -12,7 +12,7 @@ use super::journal::{
 };
 use super::transaction_keys::TransactionKeys;
 use super::transport::SshTransport;
-use crate::exec::Executor;
+use crate::exec::{Executor, ReleaseSnapshot};
 use base64::Engine;
 use orchard_boards::data::loaders;
 use orchard_boards::install_env::{self, BootFiles};
@@ -215,6 +215,37 @@ pub fn resolve_public(
     resolve_public_with_loader(executor, target, release_binding, index, loader)
 }
 
+/// Requires the public route to be the same release snapshot retained by the
+/// prepared driver before transaction keys or materialization exist.
+pub fn require_snapshot(public: &PublicRoute, snapshot: &ReleaseSnapshot) -> Result<()> {
+    require_receipt(&snapshot.index, &public.index, "Orchard ARM index")?;
+    require_receipt(
+        &snapshot.selected,
+        &public.release,
+        "selected Orchard ARM release",
+    )?;
+    let platform = snapshot
+        .release
+        .platform_for(BOARD)
+        .ok_or_else(|| format_error("the resolved ARM release does not cover p105"))?;
+    require_receipt(
+        &platform.layer,
+        &public.platform_layer,
+        "P105 platform layer",
+    )?;
+    require_receipt(
+        &snapshot.release.install_tools,
+        &public.install_tools,
+        "P105 install tools",
+    )?;
+    let m1n1 = snapshot
+        .release
+        .m1n1
+        .as_ref()
+        .ok_or_else(|| format_error("the resolved ARM release has no m1n1"))?;
+    require_receipt(m1n1, &public.m1n1, "P105 m1n1")
+}
+
 fn resolve_public_with_loader(
     executor: &Executor,
     target: &TargetBinding,
@@ -345,7 +376,11 @@ pub fn bind_transaction(
         m1n1_source_key: public.m1n1_source_key.clone(),
         devicetree: public.devicetree.clone(),
         storage_fence: public.storage_fence.clone(),
-        authorized_keys: member_binding("install/authorized_keys", 0o600, keys.linux_authorized_line.as_bytes()),
+        authorized_keys: member_binding(
+            "install/authorized_keys",
+            0o600,
+            keys.linux_authorized_line.as_bytes(),
+        ),
         authorized_key_blob_sha256: key_blob_sha256,
         boot_payload_sha256: String::new(),
     };
@@ -1508,6 +1543,37 @@ mod tests {
         assert_eq!(binding.platform_layer, public.platform_layer);
         assert_eq!(binding.install_tools, public.install_tools);
         assert_eq!(binding.m1n1, public.m1n1);
+    }
+
+    #[test]
+    fn public_route_must_match_the_shared_release_snapshot() {
+        let fixture = release_fixture(false, true);
+        let public = resolve_public(
+            &fixture.executor,
+            &fixture.target,
+            &fixture.release,
+            &fixture.index,
+        )
+        .unwrap();
+        let release_text = fs::read_to_string(&fixture.release_path).unwrap();
+        let snapshot = ReleaseSnapshot {
+            index: fixture.index.clone(),
+            selected: Receipt {
+                url: public.release.url.clone(),
+                bytes: public.release.bytes,
+                sha256: public.release.sha256.clone(),
+                expanded_bytes: None,
+            },
+            release: release::parse_release(&release_text, "file:///").unwrap(),
+        };
+        require_snapshot(&public, &snapshot).unwrap();
+
+        let mut changed = snapshot;
+        changed.selected.sha256 = "f".repeat(64);
+        assert_eq!(
+            require_snapshot(&public, &changed).unwrap_err().code,
+            Code::DeviceChanged
+        );
     }
 
     #[test]
