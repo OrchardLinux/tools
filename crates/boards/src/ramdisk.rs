@@ -252,6 +252,29 @@ mod tests {
         der::write(SEQUENCE, &body)
     }
 
+    /// By hand, with ORCHARD_RAMDISK_CHECK_BOARD (a board name) and
+    /// ORCHARD_RAMDISK_CHECK_PROGRAM (the signed program): fetches that
+    /// board's real restore components and puts the program in, as a boot
+    /// would, without a device.
+    #[test]
+    fn a_boards_real_components_take_the_program() {
+        let (Some(board), Some(program)) = (std::env::var_os("ORCHARD_RAMDISK_CHECK_BOARD"), std::env::var_os("ORCHARD_RAMDISK_CHECK_PROGRAM")) else {
+            return;
+        };
+        let store = Store::open(None).unwrap();
+        let data = crate::data::board_data::resolve(None, &store).unwrap().dir;
+        let catalog = crate::catalog::Catalog::open(&data).unwrap();
+        let board = catalog.board(board.to_str().unwrap()).unwrap();
+        let plan = crate::boot_firmware::Plan::new(&catalog, &board, Some("iboot")).unwrap();
+        eprintln!("firmware: {}", plan.firmware().url);
+        let fetched = fetch(&store, &board, plan.firmware()).unwrap();
+        let binary = std::fs::read(program).unwrap();
+        let im4m = der::write(SEQUENCE, &der::write(IA5_STRING, b"IM4M"));
+        let token = "0".repeat(64);
+        let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[] })).unwrap();
+        eprintln!("device tree {} bytes, ramdisk {}, trust cache {}, kernel {}", boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len());
+    }
+
     #[test]
     fn each_component_goes_under_the_type_iboot_expects() {
         let im4m = der::write(SEQUENCE, &der::write(IA5_STRING, b"IM4M"));

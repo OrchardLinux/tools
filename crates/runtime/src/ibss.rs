@@ -151,6 +151,19 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         }
     };
 
+    // Experimental: everything the boot sends is made and checked, and
+    // nothing is sent (a board-entered chip, whose keys are in the board data).
+    if std::env::var_os("ORCHARD_RAMDISK_PREPARE_ONLY").is_some() && !firmware.needs_device() {
+        let images = firmware.finish(&store)?;
+        if let Payload::AppleRamdisk(boot, loaded, ibec) = sent(&images)? {
+            say(&format!(
+                "Prepared, nothing sent: device tree {} bytes, ramdisk {}, trust cache {}, kernel {}, {} firmware files, the iBSS again as iBEC: {}",
+                boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len(), loaded.len(),
+                match &ibec { Some(ibec) => format!("{} bytes, restore boot arguments {}", ibec.len(), if ibec.windows(9).any(|w| w == b" wdt=-1\0\0") { "replaced" } else { "NOT found" }), None => "no (two stages)".to_owned() },
+            ));
+        }
+        return Err(fail("prepared only (ORCHARD_RAMDISK_PREPARE_ONLY)"));
+    }
     if session.check()?.mode != Mode::Dfu {
         return Err(fail("the device is no longer in DFU mode"));
     }
