@@ -13,6 +13,8 @@ pub const MAGIC: [u8; 16] = [0x6a, 0x90, 0x88, 0xcf, 0x8a, 0xfd, 0x63, 0x0a, 0xe
 pub const HEADER_BYTES: usize = 4096;
 /// The type of a Linux partition.
 pub const LINUX_TYPE: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+/// The Discoverable Partitions Specification type for an XBOOTLDR partition.
+pub const XBOOTLDR_TYPE: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 /// The type of an HFS+ partition (iOS's system and data).
 pub const HFS_TYPE: &str = "48465300-0000-11aa-aa11-00306543ecac";
 /// A physical chunk nobody owns.
@@ -54,6 +56,21 @@ pub struct Snapshot {
     /// Where the header's copy lies.
     pub backup_offset: u64,
     pub partitions: Vec<Partition>,
+}
+
+/// A checked, in-memory plan for splitting whole trailing chunks from an
+/// existing Linux entry. The caller writes `header` as both LwVM copies only
+/// after it has checked the returned partition geometry against its install
+/// plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailSplit {
+    pub header: Vec<u8>,
+    pub source: Partition,
+    pub root: Partition,
+    pub boot: Partition,
+    /// The first physical chunk reassigned from `source` to `boot`.
+    pub tail_first_chunk: u64,
+    pub tail_chunks: u64,
 }
 
 fn le32(data: &[u8], at: usize) -> u32 {
@@ -304,4 +321,271 @@ pub fn allocate(primary: &[u8], backup: &[u8], kind: &str, name: &str, linux_uui
     let after = parse(&header, &header, Some(before.media_bytes))?;
     let made = after.partitions.into_iter().find(|p| p.partuuid == text).ok_or(Error("LwVM partition identity was not found"))?;
     Ok((header, made))
+}
+
+/// Plan an XBOOTLDR partition in whole chunks taken from the physical tail of
+/// the final LwVM entry. The source must be one contiguous, unencrypted Linux
+/// entry. Its identity, start, partial final chunk and every leading chunk stay
+/// with `root`. The next descriptor must be entirely zero. No bytes outside
+/// the entry count and checksum, source end, destination descriptor and moved
+/// allocation words may change.
+///
+/// `boot_bytes` must be a nonzero whole number of LwVM chunks.
+/// `minimum_root_bytes` is the smallest root the caller can use and must be
+/// aligned to an LwVM header block. The returned bytes remain an in-memory
+/// plan; this function performs no I/O.
+pub fn split_linux_tail(
+    primary: &[u8],
+    backup: &[u8],
+    number: usize,
+    boot_partuuid: &str,
+    boot_bytes: u64,
+    minimum_root_bytes: u64,
+) -> Result<TailSplit> {
+    let before = parse(primary, backup, None)?;
+    let count = before.partitions.len();
+    let index = number
+        .checked_sub(1)
+        .ok_or(Error("LwVM Linux partition number is invalid"))?;
+    let source = before
+        .partitions
+        .get(index)
+        .ok_or(Error("LwVM Linux partition was not found"))?;
+    if index.checked_add(1) != Some(count)
+        || source.end
+            != before
+                .partitions
+                .iter()
+                .map(|part| part.end)
+                .max()
+                .unwrap_or(0)
+    {
+        return Err(Error("only the final LwVM Linux entry can be split"));
+    }
+    if source.kind != LINUX_TYPE || source.attributes != 0 || source.extents.len() != 1 {
+        return Err(Error(
+            "the LwVM entry to split is not contiguous, unencrypted Linux space",
+        ));
+    }
+    if before
+        .partitions
+        .iter()
+        .any(|partition| partition.end > virtual_end(&before))
+    {
+        return Err(Error("an LwVM partition exceeds iOS's virtual range"));
+    }
+    if count >= MOST_PARTITIONS {
+        return Err(Error("the LwVM header has no destination entry"));
+    }
+    let slot = DESCRIPTORS
+        .checked_add(
+            count
+                .checked_mul(DESCRIPTOR)
+                .ok_or(Error("LwVM descriptor offset overflow"))?,
+        )
+        .ok_or(Error("LwVM descriptor offset overflow"))?;
+    let slot_end = slot
+        .checked_add(DESCRIPTOR)
+        .ok_or(Error("LwVM descriptor offset overflow"))?;
+    if slot_end > primary.len() || primary[slot..slot_end].iter().any(|byte| *byte != 0) {
+        return Err(Error("the LwVM destination descriptor is not zero"));
+    }
+
+    let chunk = before.chunk_bytes;
+    if boot_bytes == 0 || !boot_bytes.is_multiple_of(chunk) {
+        return Err(Error(
+            "the XBOOTLDR size is not aligned to whole LwVM chunks",
+        ));
+    }
+    if minimum_root_bytes == 0 || !minimum_root_bytes.is_multiple_of(HEADER_BYTES as u64) {
+        return Err(Error("the minimum root size is not LwVM-block aligned"));
+    }
+    let root_bytes = source
+        .bytes
+        .checked_sub(boot_bytes)
+        .ok_or(Error("the LwVM Linux tail is larger than its source"))?;
+    if root_bytes < minimum_root_bytes {
+        return Err(Error(
+            "splitting the LwVM Linux tail leaves too little root space",
+        ));
+    }
+    let total_chunks = source
+        .bytes
+        .checked_add(chunk - 1)
+        .ok_or(Error("LwVM chunk count overflow"))?
+        / chunk;
+    let root_chunks = root_bytes
+        .checked_add(chunk - 1)
+        .ok_or(Error("LwVM chunk count overflow"))?
+        / chunk;
+    let tail_chunks = boot_bytes / chunk;
+    if root_chunks.checked_add(tail_chunks) != Some(total_chunks) {
+        return Err(Error(
+            "the XBOOTLDR tail does not preserve the root's partial chunk",
+        ));
+    }
+    let split = source
+        .begin
+        .checked_add(root_bytes)
+        .ok_or(Error("LwVM partition range overflow"))?;
+    if split <= source.begin || split.checked_add(boot_bytes) != Some(source.end) {
+        return Err(Error(
+            "the split LwVM virtual ranges do not cover their source",
+        ));
+    }
+
+    let extent = &source.extents[0];
+    if extent.logical != 0 || extent.bytes != source.bytes || !extent.physical.is_multiple_of(chunk)
+    {
+        return Err(Error(
+            "the LwVM Linux entry is not a whole contiguous mapping",
+        ));
+    }
+    let first_chunk = extent.physical / chunk;
+    let tail_first_chunk = first_chunk
+        .checked_add(root_chunks)
+        .ok_or(Error("LwVM physical chunk overflow"))?;
+    let tail_end = tail_first_chunk
+        .checked_add(tail_chunks)
+        .ok_or(Error("LwVM physical chunk overflow"))?;
+    if tail_end > before.media_bytes / chunk || tail_end > MAP_WORDS as u64 {
+        return Err(Error("the LwVM Linux tail exceeds the allocation map"));
+    }
+    for logical in 0..tail_chunks {
+        let physical = tail_first_chunk
+            .checked_add(logical)
+            .ok_or(Error("LwVM physical chunk overflow"))?;
+        let physical =
+            usize::try_from(physical).map_err(|_| Error("LwVM physical chunk overflow"))?;
+        let expected_logical = root_chunks
+            .checked_add(logical)
+            .ok_or(Error("LwVM logical chunk overflow"))?;
+        if expected_logical > 0xfff
+            || word(primary, physical) != ((index as u16) << 12 | expected_logical as u16)
+        {
+            return Err(Error(
+                "the LwVM Linux tail is not owned contiguously by its source",
+            ));
+        }
+    }
+
+    let identity = uuid_bytes(boot_partuuid)?;
+    let boot_uuid = uuid_text(&identity);
+    if identity.iter().all(|byte| *byte == 0)
+        || before
+            .partitions
+            .iter()
+            .any(|part| part.partuuid == boot_uuid)
+    {
+        return Err(Error("LwVM partition identity is zero or repeated"));
+    }
+    let boot_kind = uuid_bytes(XBOOTLDR_TYPE)?;
+
+    let mut header = primary.to_vec();
+    let new_count = u32::try_from(
+        count
+            .checked_add(1)
+            .ok_or(Error("LwVM descriptor count overflow"))?,
+    )
+    .map_err(|_| Error("LwVM descriptor count overflow"))?;
+    header[0x28..0x2c].copy_from_slice(&new_count.to_le_bytes());
+    let root_end = DESCRIPTORS
+        .checked_add(
+            index
+                .checked_mul(DESCRIPTOR)
+                .ok_or(Error("LwVM descriptor offset overflow"))?,
+        )
+        .and_then(|at| at.checked_add(40))
+        .ok_or(Error("LwVM descriptor offset overflow"))?;
+    header[root_end..root_end + 8].copy_from_slice(&split.to_le_bytes());
+
+    let mut descriptor = [0u8; DESCRIPTOR];
+    descriptor[..16].copy_from_slice(&boot_kind);
+    descriptor[16..32].copy_from_slice(&identity);
+    descriptor[32..40].copy_from_slice(&split.to_le_bytes());
+    descriptor[40..48].copy_from_slice(&source.end.to_le_bytes());
+    for (offset, unit) in "Boot".encode_utf16().enumerate() {
+        descriptor[56 + offset * 2..58 + offset * 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    header[slot..slot_end].copy_from_slice(&descriptor);
+
+    let map_first =
+        usize::try_from(tail_first_chunk).map_err(|_| Error("LwVM physical chunk overflow"))?;
+    let map_last = usize::try_from(tail_end).map_err(|_| Error("LwVM physical chunk overflow"))?;
+    for logical in 0..tail_chunks {
+        let physical = usize::try_from(tail_first_chunk + logical)
+            .map_err(|_| Error("LwVM physical chunk overflow"))?;
+        let at = MAP
+            .checked_add(
+                physical
+                    .checked_mul(2)
+                    .ok_or(Error("LwVM map offset overflow"))?,
+            )
+            .ok_or(Error("LwVM map offset overflow"))?;
+        header[at..at + 2].copy_from_slice(&((count as u16) << 12 | logical as u16).to_le_bytes());
+    }
+    let sum = checksum(&header);
+    header[0x2c..0x30].copy_from_slice(&sum.to_le_bytes());
+
+    let map_start = MAP + map_first * 2;
+    let map_end = MAP + map_last * 2;
+    for (at, (old, new)) in primary.iter().zip(&header).enumerate() {
+        let allowed = (0x28..0x30).contains(&at)
+            || (root_end..root_end + 8).contains(&at)
+            || (slot..slot_end).contains(&at)
+            || (map_start..map_end).contains(&at);
+        if old != new && !allowed {
+            return Err(Error(
+                "splitting the LwVM Linux tail changed unrelated bytes",
+            ));
+        }
+    }
+
+    let after = parse(&header, &header, Some(before.media_bytes))?;
+    if after.partitions.len() != count + 1
+        || after.partitions[..index] != before.partitions[..index]
+    {
+        return Err(Error(
+            "splitting the LwVM Linux tail changed another partition",
+        ));
+    }
+    let root = after.partitions[index].clone();
+    let boot = after.partitions[count].clone();
+    if root.number != source.number
+        || root.kind != source.kind
+        || root.partuuid != source.partuuid
+        || root.begin != source.begin
+        || root.end != split
+        || root.bytes != root_bytes
+        || root.attributes != source.attributes
+        || root.name != source.name
+        || root.extents.len() != 1
+        || root.extents[0].logical != 0
+        || root.extents[0].physical != extent.physical
+        || root.extents[0].bytes != root_bytes
+        || boot.number != count + 1
+        || boot.kind != XBOOTLDR_TYPE
+        || boot.partuuid != boot_uuid
+        || boot.begin != split
+        || boot.end != source.end
+        || boot.bytes != boot_bytes
+        || boot.attributes != 0
+        || boot.name != "Boot"
+        || boot.extents.len() != 1
+        || boot.extents[0].logical != 0
+        || boot.extents[0].physical != tail_first_chunk * chunk
+        || boot.extents[0].bytes != boot_bytes
+    {
+        return Err(Error(
+            "the split LwVM entries differ from their planned geometry",
+        ));
+    }
+    Ok(TailSplit {
+        header,
+        source: source.clone(),
+        root,
+        boot,
+        tail_first_chunk,
+        tail_chunks,
+    })
 }
