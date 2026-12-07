@@ -154,6 +154,7 @@ pub struct NativePublicKeyBinding {
     pub algorithm: String,
     pub bytes: u64,
     pub sha256: String,
+    pub blob_sha256: String,
     pub comment: String,
 }
 
@@ -206,6 +207,7 @@ pub struct LinuxRouteBinding {
     pub devicetree: MemberReceipt,
     pub storage_fence: MemberReceipt,
     pub authorized_keys: MemberReceipt,
+    pub authorized_key_blob_sha256: String,
     pub boot_payload_sha256: String,
 }
 
@@ -1579,6 +1581,13 @@ fn validate_routes(binding: &RunBinding) -> Result<()> {
         &format!("orchard-p105-host-{suffix}"),
         "native host public key",
     )?;
+    if routes.native.materialization.client_public.blob_sha256
+        != routes.linux.authorized_key_blob_sha256
+    {
+        return Err(format_error(
+            "the native and Linux recovery routes use different client keys",
+        ));
+    }
     validate_typed_member(
         &routes.native.launcher,
         "bin/launch-native",
@@ -1703,7 +1712,16 @@ fn validate_routes(binding: &RunBinding) -> Result<()> {
         0o600,
         "Linux authorized keys",
     )?;
+    require_sha(
+        &routes.linux.authorized_key_blob_sha256,
+        "Linux authorized key blob",
+    )?;
     require_sha(&routes.linux.boot_payload_sha256, "Linux boot payload")?;
+    if routes.linux.boot_payload_sha256 != linux_boot_payload_sha256(binding)? {
+        return Err(format_error(
+            "the Linux boot payload digest differs from its bound receipts",
+        ));
+    }
     Ok(())
 }
 
@@ -1716,7 +1734,8 @@ fn validate_native_public_key(
     if key.algorithm != "ssh-ed25519" || key.bytes != bytes || key.comment != comment {
         return Err(format_error(format!("the {name} contract is invalid")));
     }
-    require_sha(&key.sha256, name)
+    require_sha(&key.sha256, name)?;
+    require_sha(&key.blob_sha256, &format!("{name} blob"))
 }
 
 /// Recomputes the canonical digest of every byte-bearing native boot role.
@@ -1747,6 +1766,42 @@ pub fn native_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
             "devicetree_img3": native.inputs.devicetree_img3,
             "kernelcache_img3": native.inputs.kernelcache_img3,
             "recovery_marker": native.inputs.recovery_marker,
+        },
+    });
+    Ok(hex_digest(&canonical_bytes(&value)?))
+}
+
+/// Recomputes the authenticated P105 Linux recovery payload identity.
+pub fn linux_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
+    let linux = &binding.routes.linux;
+    let value = json!({
+        "kind": "orchard.p105-resize-linux-boot-payload.v1",
+        "schema": 1,
+        "route": {
+            "name": linux.name,
+            "protocol": 1,
+        },
+        "provider": {
+            "repository": linux.orchard_repository,
+            "revision": linux.orchard_revision,
+        },
+        "target": binding.target,
+        "client_public_key_blob_sha256": linux.authorized_key_blob_sha256,
+        "artifacts": {
+            "index": linux.index,
+            "release": linux.release,
+            "platform_layer": linux.platform_layer,
+            "install_tools": linux.install_tools,
+            "m1n1": linux.m1n1,
+        },
+        "m1n1": {
+            "revision": linux.m1n1_revision,
+            "source_key": linux.m1n1_source_key,
+        },
+        "members": {
+            "devicetree": linux.devicetree,
+            "storage_fence": linux.storage_fence,
+            "authorized_keys": linux.authorized_keys,
         },
     });
     Ok(hex_digest(&canonical_bytes(&value)?))
@@ -2481,12 +2536,14 @@ mod tests {
                         algorithm: "ssh-ed25519".into(),
                         bytes: 108,
                         sha256: A.into(),
+                        blob_sha256: E.into(),
                         comment: "orchard-p105-client-123456".into(),
                     },
                     host_public: NativePublicKeyBinding {
                         algorithm: "ssh-ed25519".into(),
                         bytes: 106,
                         sha256: B.into(),
+                        blob_sha256: C.into(),
                         comment: "orchard-p105-host-123456".into(),
                     },
                 },
@@ -2533,6 +2590,7 @@ mod tests {
                     mode: 0o600,
                     sha256: C.into(),
                 },
+                authorized_key_blob_sha256: E.into(),
                 boot_payload_sha256: D.into(),
             },
         }
@@ -2561,6 +2619,7 @@ mod tests {
             routes: routes(),
         };
         binding.routes.native.boot_payload_sha256 = native_boot_payload_sha256(&binding).unwrap();
+        binding.routes.linux.boot_payload_sha256 = linux_boot_payload_sha256(&binding).unwrap();
         binding
     }
 
@@ -3126,6 +3185,7 @@ mod tests {
         let mut other = expected.clone();
         other.target.ecid = "0x1f5e41c7da9".into();
         other.routes.native.boot_payload_sha256 = native_boot_payload_sha256(&other).unwrap();
+        other.routes.linux.boot_payload_sha256 = linux_boot_payload_sha256(&other).unwrap();
         assert_eq!(
             Store::open(&directory, &other).unwrap_err().code,
             Code::DeviceChanged
@@ -3480,6 +3540,16 @@ mod tests {
         let revision_directory = temporary.path().join("m1n1-route-swap");
         let store = Store::create(&revision_directory, expected.clone()).unwrap();
         drop(store);
+        let mut another_m1n1 = expected.clone();
+        another_m1n1.routes.linux.m1n1_revision = "d".repeat(40);
+        another_m1n1.routes.linux.boot_payload_sha256 =
+            linux_boot_payload_sha256(&another_m1n1).unwrap();
+        assert_eq!(
+            Store::open(&revision_directory, &another_m1n1)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
         rewrite_outer_receipt(&revision_directory.join(JOURNAL), |value| {
             value["journal"]["binding"]["routes"]["linux"]["m1n1_revision"] =
                 Value::String("d".repeat(40));
@@ -3488,7 +3558,7 @@ mod tests {
             Store::open(&revision_directory, &expected)
                 .unwrap_err()
                 .code,
-            Code::DeviceChanged
+            Code::Format
         );
 
         let mut wrong_revision = binding();
@@ -3574,6 +3644,10 @@ mod tests {
             expected.routes.native.boot_payload_sha256,
             "37a45d1b1a4f7aec64229c58d24f014235cfa3220d6d1a308e4534d7c34c09d5"
         );
+        assert_eq!(
+            expected.routes.linux.boot_payload_sha256,
+            "45044d1943404204e1d9de3ea4063549bafacc6574f4441d31f2d1496e727cca"
+        );
 
         let mut invalid = binding();
         invalid.run_id = "12345678-1234-4234-8234-123456789ABC".into();
@@ -3605,6 +3679,15 @@ mod tests {
         assert!(Store::create(&temporary.path().join("client-bytes"), invalid).is_err());
 
         let mut invalid = binding();
+        invalid
+            .routes
+            .native
+            .materialization
+            .client_public
+            .blob_sha256 = D.into();
+        assert!(Store::create(&temporary.path().join("client-route-swap"), invalid).is_err());
+
+        let mut invalid = binding();
         invalid.routes.native.materialization.client_public.comment =
             "orchard-p105-client-654321".into();
         assert!(Store::create(&temporary.path().join("client-comment"), invalid).is_err());
@@ -3630,6 +3713,10 @@ mod tests {
         assert!(Store::create(&temporary.path().join("ramdisk-mode-v2"), invalid).is_err());
 
         let mut invalid = binding();
+        invalid.routes.linux.authorized_keys.sha256 = D.into();
+        assert!(Store::create(&temporary.path().join("linux-key-receipt"), invalid).is_err());
+
+        let mut invalid = binding();
         std::mem::swap(
             &mut invalid.routes.native.inputs.devicetree_img3.sha256,
             &mut invalid.routes.native.inputs.kernelcache_img3.sha256,
@@ -3644,6 +3731,21 @@ mod tests {
         another_request.routes.native.materialization.request.sha256 = E.into();
         assert_eq!(
             Store::open(&directory, &another_request).unwrap_err().code,
+            Code::DeviceChanged
+        );
+
+        let mut another_key = expected.clone();
+        another_key
+            .routes
+            .native
+            .materialization
+            .client_public
+            .blob_sha256 = D.into();
+        another_key.routes.linux.authorized_key_blob_sha256 = D.into();
+        another_key.routes.linux.boot_payload_sha256 =
+            linux_boot_payload_sha256(&another_key).unwrap();
+        assert_eq!(
+            Store::open(&directory, &another_key).unwrap_err().code,
             Code::DeviceChanged
         );
 
