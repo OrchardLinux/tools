@@ -24,6 +24,16 @@ const CHUNK: usize = 8 << 20;
 /// published for exactly the layer.
 pub type Resolved = Option<(Package, PathBuf)>;
 
+/// One exact release-index view retained by an executor. The outer index and
+/// selected manifest receipts stay with the parsed release so recovery route
+/// preparation and the later installer share one resolved source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseSnapshot {
+    pub index: Receipt,
+    pub selected: Receipt,
+    pub release: Release,
+}
+
 /// A local file's hash as checked, with the size and modification time it had.
 type Checked = (String, u64, Option<std::time::SystemTime>);
 
@@ -78,9 +88,9 @@ pub struct Executor {
     /// Where finished files go, named by their SHA-256.
     cache: PathBuf,
     events: Sender<Event>,
-    release: Arc<Mutex<Option<Release>>>,
+    release: Arc<Mutex<Option<ReleaseSnapshot>>>,
     /// The release's manifest for the 32-bit boards, once read.
-    release_arm: Arc<Mutex<Option<Release>>>,
+    release_arm: Arc<Mutex<Option<ReleaseSnapshot>>>,
     /// Where the release index is: the published one, or a local build's.
     index: String,
     /// A companion built into a directory, until the installer embeds it.
@@ -588,13 +598,19 @@ impl Executor {
 
     /// The current release, read once from the index.
     pub fn release(&self) -> Result<Release> {
-        self.load_release(false)
+        Ok(self.load_release_snapshot(false)?.release)
     }
 
     /// The release for `board`: a release has one root, and so one manifest,
     /// per architecture, and a 32-bit board takes the 32-bit one.
     pub fn release_for(&self, board: &str) -> Result<Release> {
-        self.load_release(self.is_arm(board))
+        Ok(self.release_snapshot_for(board)?.release)
+    }
+
+    /// The exact outer index, selected manifest and parsed release retained
+    /// for `board`. Repeated calls return the first resolved snapshot.
+    pub fn release_snapshot_for(&self, board: &str) -> Result<ReleaseSnapshot> {
+        self.load_release_snapshot(self.is_arm(board))
     }
 
     /// Whether a board's chip is one of the 32-bit ones.
@@ -607,10 +623,10 @@ impl Executor {
         read().unwrap_or(false)
     }
 
-    fn load_release(&self, arm: bool) -> Result<Release> {
+    fn load_release_snapshot(&self, arm: bool) -> Result<ReleaseSnapshot> {
         let mut slot = if arm { &self.release_arm } else { &self.release }.lock().expect("release lock");
-        if let Some(rel) = slot.as_ref() {
-            return Ok(rel.clone());
+        if let Some(snapshot) = slot.as_ref() {
+            return Ok(snapshot.clone());
         }
         if self.index.is_empty() {
             return Err(Error::new(Code::InvalidInput, "this installer has no release to install (it isn't stamped)"));
@@ -623,25 +639,28 @@ impl Executor {
                 http.fetch(0, size)?
             }
         };
+        let index_receipt = Receipt { url: self.index.clone(), bytes: index.len() as u64, sha256: hex(&Sha256::digest(&index)), expanded_bytes: None };
         let text = String::from_utf8(index).map_err(|_| Error::new(Code::Format, "index is not UTF-8"))?;
         // A release's manifest given itself is read as it is; an index pins
         // the one to read.
-        let mut rel = if release::is_release(&text) {
-            release::parse_release(&text, release::base_of(&self.index))?
+        let (selected, mut rel) = if release::is_release(&text) {
+            (index_receipt.clone(), release::parse_release(&text, release::base_of(&self.index))?)
         } else {
             let manifest = match arm {
                 true => release::parse_index_arm(&text, release::base_of(&self.index))?,
                 false => release::parse_index(&text, release::base_of(&self.index))?,
             };
-            let bytes = get(&manifest)?;
+            let bytes = std::fs::read(self.download(&manifest)?)?;
             let text = String::from_utf8(bytes).map_err(|_| Error::new(Code::Format, "release is not UTF-8"))?;
-            release::parse_release(&text, release::base_of(&manifest.url))?
+            let release = release::parse_release(&text, release::base_of(&manifest.url))?;
+            (manifest, release)
         };
         if let Some(platform) = &self.platform {
             rel.set_platform(platform.clone());
         }
-        *slot = Some(rel.clone());
-        Ok(rel)
+        let snapshot = ReleaseSnapshot { index: index_receipt, selected, release: rel };
+        *slot = Some(snapshot.clone());
+        Ok(snapshot)
     }
 
     /// Streams a pinned file into the cache, checking its size and SHA-256
@@ -797,19 +816,6 @@ fn verify_local(path: &Path, receipt: &Receipt) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
-/// A small pinned file, read into memory and checked.
-fn get(receipt: &Receipt) -> Result<Vec<u8>> {
-    if let Some(path) = receipt.url.strip_prefix("file://") {
-        return Ok(std::fs::read(verify_local(Path::new(path), receipt)?)?);
-    }
-    let bytes = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?.fetch(0, receipt.bytes as usize)?;
-    let actual = hex(&Sha256::digest(&bytes));
-    if actual != receipt.sha256 {
-        return Err(Error::new(Code::Format, format!("SHA-256 is {actual}, expected {}", receipt.sha256)).context(&receipt.url));
-    }
-    Ok(bytes)
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -823,6 +829,41 @@ mod tests {
         let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         z.write_all(&write(entries).unwrap()).unwrap();
         z.finish().unwrap()
+    }
+
+    #[test]
+    fn release_snapshot_keeps_one_exact_arm_index_view() {
+        let dir = std::env::temp_dir().join(format!("release-snapshot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let asset = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        let release = format!(
+            "schema = 2\nkind = \"orchard.install\"\nname = \"Omarchy A\"\nversion = \"1\"\n[root]\n{}[root.map]\n{}[install_tools]\n{}[platforms.armv7]\nboards = [\"p105\"]\n[platforms.armv7.layer]\n{}",
+            asset("root"), asset("map"), asset("tools"), asset("layer")
+        );
+        let release_path = dir.join("release-armv7.toml");
+        std::fs::write(&release_path, release.as_bytes()).unwrap();
+        let release_sha256 = hex(&Sha256::digest(release.as_bytes()));
+        let index = format!(
+            "schema = 2\nkind = \"orchard.index\"\n[releases.armv7]\nurl = \"file://{}\"\nbytes = {}\nsha256 = \"{}\"\n",
+            release_path.display(), release.len(), release_sha256
+        );
+        let index_path = dir.join("index.toml");
+        std::fs::write(&index_path, index.as_bytes()).unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let executor = Executor::new(None, &dir.join("cache"), events).with_index(&format!("file://{}", index_path.display()));
+
+        let first = executor.load_release_snapshot(true).unwrap();
+        assert_eq!(first.index.bytes, index.len() as u64);
+        assert_eq!(first.index.sha256, hex(&Sha256::digest(index.as_bytes())));
+        assert_eq!(first.selected.sha256, release_sha256);
+        assert_eq!(first.release.name, "Omarchy A");
+
+        std::fs::write(&index_path, b"changed after resolution").unwrap();
+        std::fs::write(&release_path, b"changed after resolution").unwrap();
+        assert_eq!(executor.load_release_snapshot(true).unwrap(), first);
+        assert_eq!(executor.clone().load_release_snapshot(true).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
