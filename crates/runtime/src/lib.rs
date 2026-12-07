@@ -13,6 +13,7 @@ pub mod demo;
 pub mod disk_file;
 pub mod driver;
 pub mod exec;
+pub mod external_resize;
 pub mod flags;
 pub mod ibss;
 pub mod install;
