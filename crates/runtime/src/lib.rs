@@ -18,6 +18,7 @@ pub mod ibss;
 pub mod install;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
+mod leftovers;
 pub mod stamp;
 pub mod orchard_tools;
 pub mod ssh_config;
@@ -38,6 +39,7 @@ pub mod usbmux;
 pub mod replug;
 pub mod resize_app;
 pub use orchard_boards::release;
+pub mod terminal;
 pub mod tools;
 
 use orchard_boards::catalog::{Board, Catalog};
