@@ -1648,8 +1648,10 @@ mod tests {
         );
     }
 
-    /// Release acceptance uses the exact produced archive instead of a
-    /// synthetic fixture:
+    /// Release acceptance uses the exact produced index and archive instead
+    /// of a synthetic fixture:
+    /// ORCHARD_RESIZE_DRIVER_INDEX=/abs/index.json
+    /// ORCHARD_RESIZE_DRIVER_INDEX_SHA256=<64 hex>
     /// ORCHARD_RESIZE_DRIVER_ARCHIVE=/abs/bundle.tar.gz
     /// ORCHARD_RESIZE_DRIVER_SHA256=<64 hex> cargo test -p orchard-runtime
     /// released_resize_driver_archive -- --ignored --nocapture
@@ -1666,22 +1668,17 @@ mod tests {
             std::env::var("ORCHARD_RESIZE_DRIVER_SHA256").expect("ORCHARD_RESIZE_DRIVER_SHA256");
         assert_eq!(sha256(&archive), expected);
 
+        let index_path = fs::canonicalize(
+            std::env::var_os("ORCHARD_RESIZE_DRIVER_INDEX").expect("ORCHARD_RESIZE_DRIVER_INDEX"),
+        )
+        .unwrap();
+        let index = fs::read(&index_path).unwrap();
+        let expected_index = std::env::var("ORCHARD_RESIZE_DRIVER_INDEX_SHA256")
+            .expect("ORCHARD_RESIZE_DRIVER_INDEX_SHA256");
+        assert_eq!(sha256(&index), expected_index);
+
         let temporary = tempfile::tempdir().unwrap();
         let platform = host_platform().unwrap();
-        let index = serde_json::to_vec_pretty(&serde_json::json!({
-            "kind": INDEX_KIND,
-            "schema": 1,
-            "drivers": {
-                platform.clone(): {
-                    "url": format!("file://{}", archive_path.display()),
-                    "bytes": archive.len(),
-                    "sha256": expected,
-                }
-            }
-        }))
-        .unwrap();
-        let index_path = temporary.path().join("index.json");
-        fs::write(&index_path, &index).unwrap();
         let policy = Resize {
             filesystem: "hfs".into(),
             tool: "resize-hfs".into(),
@@ -1692,7 +1689,7 @@ mod tests {
             driver_index: Some(ResizeDriverIndex {
                 url: format!("file://{}", index_path.display()),
                 size: index.len() as u64,
-                sha256: sha256(&index),
+                sha256: expected_index,
             }),
             native_provider_index: None,
         };
