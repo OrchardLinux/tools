@@ -6,6 +6,7 @@
 use crate::companion::{self, Job as CompanionJob};
 use crate::exec::Executor;
 use crate::install::{self as installing, Job};
+use crate::install_guard::InstallGuard;
 use crate::{records, usb_access, Watcher};
 use orchard_boards::catalog::Catalog;
 use orchard_cache::Result;
@@ -40,6 +41,8 @@ pub struct Options {
     /// Start a qualified ARM installed default through loader autoboot.
     /// Listing, explicit selection and ordinary arm64 launch retain the proxy.
     pub autonomous_launch: bool,
+    /// Exact P105 resize and receiver evidence for the normal installer.
+    pub install_guard: Option<InstallGuard>,
     /// A platform whose layer is a file on this computer, installed in
     /// place of the release's own (a kernel built here).
     pub platform: Option<orchard_boards::release::Platform>,
@@ -71,6 +74,7 @@ impl Options {
             boot: None,
             m1n1: None,
             autonomous_launch: false,
+            install_guard: None,
             platform: None,
             disk_file: None,
             only: None,
@@ -143,6 +147,18 @@ pub struct Handle {
     /// Send user input (Continue, Skip, the account …) here.
     pub events: Sender<Event>,
     pub executor: Executor,
+    install_guard: Option<InstallGuard>,
+}
+
+impl Handle {
+    /// Requires the guarded receiver and durable journal to have completed
+    /// before a front end requests post-install launch.
+    pub fn require_install_complete(&self) -> Result<()> {
+        match &self.install_guard {
+            Some(guard) => guard.require_complete(),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Starts the demo script instead of the driver: no USB, no work, no device
@@ -150,7 +166,7 @@ pub struct Handle {
 pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
-    let handle = Handle { events: tx.clone(), executor };
+    let handle = Handle { events: tx.clone(), executor, install_guard: options.install_guard.clone() };
     let app = options.app;
     std::thread::spawn(move || crate::demo::run(app, observer, rx, tx));
     Ok(handle)
@@ -164,15 +180,17 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     let executor = options.executor(tx.clone())?;
     let catalog = Catalog::open(&executor.data()?)?;
     executor.check_boot()?;
-    let handle = Handle { events: tx.clone(), executor: executor.clone() };
+    let handle = Handle { events: tx.clone(), executor: executor.clone(), install_guard: options.install_guard.clone() };
+    let install_guard = options.install_guard.clone();
     let driver = Driver {
         app: options.app,
         fetch: options.fetch,
         live: options.live,
         only: options.only.clone(),
-        jobs: installing::spawn(executor.clone(), tx.clone()),
+        jobs: installing::spawn(executor.clone(), tx.clone(), install_guard.clone()),
         launcher_jobs: crate::launcher::spawn(executor.clone(), tx.clone()),
         autonomous_launch: options.autonomous_launch,
+        install_guard,
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
         app_options: orchard_flow::Options::default(),
@@ -241,6 +259,7 @@ struct Driver<O: Observer> {
     jobs: Sender<Job>,
     launcher_jobs: Sender<crate::launcher::Job>,
     autonomous_launch: bool,
+    install_guard: Option<InstallGuard>,
     companion_jobs: Sender<CompanionJob>,
     /// The UDID each device had while it ran iOS, for what is asked of it there.
     udids: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
@@ -310,6 +329,16 @@ fn launcher_job(
     }
 }
 
+fn gate_guarded_launch(event: Event, complete: impl FnOnce() -> Result<()>) -> Event {
+    if event != Event::LaunchInstalled {
+        return event;
+    }
+    match complete() {
+        Ok(()) => Event::LaunchInstalled,
+        Err(error) => Event::ChainFailed(error.to_string()),
+    }
+}
+
 impl<O: Observer> Driver<O> {
     /// Hands a start what the Options chose. `system`: it starts the
     /// install system or an installed one (the helper has its own tool).
@@ -337,6 +366,10 @@ impl<O: Observer> Driver<O> {
     }
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
+        let event = match &self.install_guard {
+            Some(guard) => gate_guarded_launch(event, || guard.require_complete()),
+            None => event,
+        };
         // Failures carry their reason only in the event: keep it.
         if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
             self.observer.problem(&format!("failed: {event:?}"));
@@ -994,5 +1027,21 @@ mod launch_tests {
         )
         .unwrap_err();
         assert!(error.contains("does not support post-install autonomous launch"), "{error}");
+    }
+
+    #[test]
+    fn guarded_post_install_launch_requires_durable_completion() {
+        let blocked = gate_guarded_launch(Event::LaunchInstalled, || {
+            Err(orchard_cache::Error::new(
+                orchard_cache::Code::Refused,
+                "the install journal is incomplete",
+            ))
+        });
+        assert!(matches!(blocked, Event::ChainFailed(reason) if reason.contains("incomplete")));
+        assert_eq!(gate_guarded_launch(Event::LaunchInstalled, || Ok(())), Event::LaunchInstalled);
+        assert_eq!(
+            gate_guarded_launch(Event::Continue, || panic!("other events do not inspect the journal")),
+            Event::Continue
+        );
     }
 }

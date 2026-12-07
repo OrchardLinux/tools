@@ -4,6 +4,7 @@
 //! streams the root image. Runs on its own thread; everything it learns goes
 //! back to the flow as events.
 use crate::exec::Executor;
+use crate::install_guard::InstallGuard;
 use crate::release::Release;
 use orchard_boards::install_env;
 use orchard_boards::install_plan::{self, Layout as Gpt, Sizes, XBOOTLDR};
@@ -60,14 +61,16 @@ pub enum Job {
 }
 
 /// Starts the worker; jobs go in, flow events come out.
-pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
+pub fn spawn(executor: Executor, events: Sender<Event>, guard: Option<InstallGuard>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, guard, usb: None, session: None, device: None, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
     tx
 }
 
 struct Worker {
     executor: Executor,
+    /// Exact storage and receiver evidence for the P105 resize path.
+    guard: Option<InstallGuard>,
     /// The install system's USB device, to start a fresh session on.
     usb: Option<orchard_usb::Device>,
     events: Sender<Event>,
@@ -143,8 +146,16 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         // A read-only request keeps both directions active.
                         if let Some(session) = self.session.as_mut() {
-                            if let Err(error) = session.info() {
-                                self.report_failure(Fail::Proto(error));
+                            let result = session.info();
+                            match result {
+                                Ok(info) => {
+                                    if let Some(guard) = &self.guard {
+                                        if let Err(error) = guard.observe_info(&info) {
+                                            self.report_failure(Fail::Other(error));
+                                        }
+                                    }
+                                }
+                                Err(error) => self.report_failure(Fail::Proto(error)),
                             }
                         }
                         continue;
@@ -288,6 +299,14 @@ impl Worker {
         self.session.as_mut().ok_or(Fail::Other(Error::new(Code::NotFound, "the install system is not connected")))
     }
 
+    fn info(&mut self) -> std::result::Result<proto::Info, Fail> {
+        let info = self.session()?.info()?;
+        if let Some(guard) = &self.guard {
+            guard.observe_info(&info)?;
+        }
+        Ok(info)
+    }
+
     /// Opens the session and reports by the device's phase.
     fn open(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<(), Fail> {
         // Selecting the receiver interface starts a new protocol session. A
@@ -306,7 +325,11 @@ impl Worker {
     /// The disk again, for a job that carries on (the flow already has it).
     fn inspect_quietly(&mut self) -> std::result::Result<(), Fail> {
         let value = self.session()?.inspect()?;
-        self.gpt = Some(Gpt::from_inspect(&value)?);
+        let gpt = Gpt::from_inspect(&value)?;
+        if let Some(guard) = &self.guard {
+            guard.inspect(&gpt)?;
+        }
+        self.gpt = Some(gpt);
         Ok(())
     }
 
@@ -317,12 +340,26 @@ impl Worker {
         let mut session = Session::open(usb)?;
         let events = self.events.clone();
         let disk_stop = self.disk.as_ref().map(|(_, stop)| stop.clone());
+        let event_guard = self.guard.clone();
         // A release that names a ready file: once installed and started, the
         // system says when it is ready (not a disk file: that system doesn't start).
         let ready_from = match (self.disk.is_none(), self.executor.release_for(&device.board).ok().and_then(|r| r.ready)) {
             (true, Some(_)) => Some((device.board.clone(), usb.identity.unit.clone(), self.events.clone())),
             _ => None,
         };
+        let info = session.info()?;
+        if !same_install_system(&info, usb, &device.id.0, &device.board) {
+            return Err(Fail::Other(Error::new(
+                Code::Format,
+                format!(
+                    "the install system answers for another device (it says protocol ECID {:?}, USB ECID {:?}, board {:?}; this is ECID {} board {})",
+                    info.ecid, usb.identity.ecid, info.board, device.id.0, device.board
+                ),
+            )));
+        }
+        if let Some(guard) = &self.guard {
+            guard.observe_info(&info)?;
+        }
         session.on_event(move |e| {
             let event = match e {
                 proto::Event::Stream { written, bytes } if *bytes > 0 => {
@@ -332,11 +369,17 @@ impl Worker {
                     eprintln!("{} timing: finishing step {step}", stamp());
                     Event::InstallStep(step.clone())
                 }
-                proto::Event::Done { .. } => {
+                proto::Event::Done { plan_sha256, record } => {
                     eprintln!("{} timing: done", stamp());
                     // The install system unmounted the disk before it said so: all of it is in the file.
                     if let Some(stop) = &disk_stop {
                         stop.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(guard) = &event_guard {
+                        if let Err(error) = guard.observe_done(plan_sha256.as_deref(), record) {
+                            let _ = events.send(Event::InstallRefused(error.to_string()));
+                            return;
+                        }
                     }
                     if let Some((board, unit, events)) = &ready_from {
                         crate::ready::watch(board.clone(), unit.clone(), events.clone());
@@ -348,15 +391,15 @@ impl Worker {
             };
             let _ = events.send(event);
         });
+        // Close the interval between identity validation and handler
+        // installation. A completion event in that interval is repeated by
+        // Info with its Plan digest and record.
         let info = session.info()?;
         if !same_install_system(&info, usb, &device.id.0, &device.board) {
-            return Err(Fail::Other(Error::new(
-                Code::Format,
-                format!(
-                    "the install system answers for another device (it says protocol ECID {:?}, USB ECID {:?}, board {:?}; this is ECID {} board {})",
-                    info.ecid, usb.identity.ecid, info.board, device.id.0, device.board
-                ),
-            )));
+            return Err(Fail::Other(Error::new(Code::Format, "the install system identity changed while opening its session")));
+        }
+        if let Some(guard) = &self.guard {
+            guard.observe_info(&info)?;
         }
         self.usb = Some(usb.clone());
         self.session = Some(session);
@@ -423,7 +466,14 @@ impl Worker {
                 self.send(Event::Streamed);
             }
             Phase::Done => {
-                self.send(Event::InstallFinished { ok: true });
+                if let Some(guard) = &self.guard {
+                    match guard.require_complete() {
+                        Ok(()) => self.send(Event::InstallFinished { ok: true }),
+                        Err(error) => self.send(Event::InstallRefused(error.to_string())),
+                    }
+                } else {
+                    self.send(Event::InstallFinished { ok: true });
+                }
             }
             Phase::Failed => {
                 let why = info.error.map(|e| e.message).unwrap_or_else(|| "The install system stopped.".into());
@@ -435,6 +485,9 @@ impl Worker {
     fn inspect(&mut self) -> std::result::Result<(), Fail> {
         let value = self.session()?.inspect()?;
         let gpt = Gpt::from_inspect(&value)?;
+        if let Some(guard) = &self.guard {
+            guard.inspect(&gpt)?;
+        }
         let layout = flow_layout(&gpt);
         self.gpt = Some(gpt);
         self.send(Event::EnvReady { layout });
@@ -451,7 +504,7 @@ impl Worker {
     /// Writes the plan, with what the account chose, unless the device holds
     /// one already (an install picked up after a restart).
     fn write_plan(&mut self, account: &Account) -> std::result::Result<(), Fail> {
-        if self.session()?.info()?.phase != Phase::Ready {
+        if self.info()?.phase != Phase::Ready {
             return Ok(());
         }
         let device = self.device.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no device")))?;
@@ -510,7 +563,14 @@ impl Worker {
             plan["timezone"] = json!(zone);
         }
         let t = std::time::Instant::now();
-        let nodes = self.session()?.plan(&plan)?;
+        let nodes = if let Some(guard) = self.guard.clone() {
+            let payload = guard.prepare_plan(&gpt, &plan)?;
+            let nodes = self.session()?.plan_payload(&payload)?;
+            self.info()?;
+            nodes
+        } else {
+            self.session()?.plan(&plan)?
+        };
         eprintln!("{} timing: plan written in {:.1} s; partitions {nodes}", stamp(), t.elapsed().as_secs_f64());
         Ok(())
     }
@@ -525,7 +585,7 @@ impl Worker {
             .platform_for(&device.board)
             .ok_or_else(|| Error::new(Code::NotFound, format!("{} does not cover this board yet", release.name)))?
             .clone();
-        let staged = self.session()?.info()?.staged;
+        let staged = self.info()?.staged;
         let has = |name: &str| staged.iter().any(|f| f == name);
         if !has(LAYER) {
             let layer_path = self.executor.download(&platform.layer)?;
@@ -559,7 +619,7 @@ impl Worker {
         // The secrets likewise: after a cut-off stream the device holds them
         // (it starts no stream without them) and takes no Put any more, only
         // the stream again from its start.
-        if !self.session()?.info()?.staged.iter().any(|f| f == SECRETS) {
+        if !self.info()?.staged.iter().any(|f| f == SECRETS) {
             let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
             let sha = sha256(&secrets);
             self.session()?.put(SECRETS, secrets.len() as u64, &sha, &mut secrets.as_slice())?;
