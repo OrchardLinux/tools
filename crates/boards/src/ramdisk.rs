@@ -331,10 +331,15 @@ mod tests {
             }
             return;
         }
-        let fetched = fetch(&store, &board, plan.firmware()).unwrap();
+        // With ORCHARD_RAMDISK_CHECK_IPSW (a URL): that firmware's components.
+        let fetched = match std::env::var("ORCHARD_RAMDISK_CHECK_IPSW") {
+            Ok(url) => fetch_url(&store, &board, &url).unwrap(),
+            Err(_) => fetch(&store, &board, plan.firmware()).unwrap(),
+        };
         let binary = std::fs::read(program).unwrap();
         let im4m = der::write(SEQUENCE, &der::write(IA5_STRING, b"IM4M"));
-        let token = "0".repeat(64);
+        // As incompressible as a real token.
+        let token = "3f9a1c7e5b2d8046e1a9c3f7052b6d84a7e0c19f3b5d2684f0a1c3e5972b4d68".to_owned();
         let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[] })).unwrap();
         eprintln!("device tree {} bytes, ramdisk {}, trust cache {}, kernel {}", boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len());
         for (name, image) in &boot.firmware {
