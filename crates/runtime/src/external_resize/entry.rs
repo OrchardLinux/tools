@@ -123,7 +123,7 @@ pub struct Store {
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PersistStage {
+pub(crate) enum PersistStage {
     TempFsync,
     Rename,
     DirectoryFsync,
@@ -637,7 +637,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn fail_next_persist_at(&mut self, stage: PersistStage) {
+    pub(crate) fn fail_next_persist_at(&mut self, stage: PersistStage) {
         self.persist_failure = Some(stage);
     }
 
@@ -707,8 +707,17 @@ fn inject_persist_failure(fail_at: Option<PersistStage>, stage: PersistStage) ->
 #[serde(deny_unknown_fields)]
 pub struct IosSessionEvidence {
     pub udid: String,
+    pub ecid: String,
+    pub hardware_model: String,
+    pub product: String,
+    pub ios_build: String,
+    pub identity_source: String,
+    pub usb_location: String,
+    pub identity_receipt_sha256: String,
+    pub provider_worker_sha256: String,
     pub alias: String,
     pub ssh_config_sha256: String,
+    pub known_hosts_sha256: String,
     pub host_key_blob_sha256: String,
 }
 
@@ -1004,14 +1013,49 @@ fn ios_identity_binding(
     if !lower_hex(&evidence.udid, 40) {
         return Err(format_error("the iOS session UDID is invalid"));
     }
+    if evidence.ecid != target.ecid
+        || evidence.hardware_model != target.hardware_model
+        || evidence.product != target.product
+        || evidence.ios_build != target.ios_build
+        || evidence.identity_source != "IODeviceTree:/chosen"
+        || evidence.usb_location.is_empty()
+        || evidence.usb_location.len() > 128
+        || !evidence
+            .usb_location
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the live iOS identity differs from the retained resize target",
+        ));
+    }
+    require_sha(
+        &evidence.identity_receipt_sha256,
+        "live iOS identity receipt",
+    )?;
+    require_sha(
+        &evidence.provider_worker_sha256,
+        "provider identity-bound worker",
+    )?;
     require_word(&evidence.alias, "iOS SSH alias")?;
     require_sha(&evidence.ssh_config_sha256, "iOS SSH config")?;
+    require_sha(&evidence.known_hosts_sha256, "iOS SSH known hosts")?;
     require_sha(&evidence.host_key_blob_sha256, "iOS SSH host key")?;
     let session = json!({
         "alias": evidence.alias,
+        "ecid": evidence.ecid,
+        "hardware_model": evidence.hardware_model,
         "host_key_blob_sha256": evidence.host_key_blob_sha256,
-        "kind": "orchard.external-resize-ios-session.v1",
-        "schema": 1,
+        "identity_receipt_sha256": evidence.identity_receipt_sha256,
+        "identity_source": evidence.identity_source,
+        "ios_build": evidence.ios_build,
+        "kind": "orchard.external-resize-ios-session.v2",
+        "known_hosts_sha256": evidence.known_hosts_sha256,
+        "product": evidence.product,
+        "provider_worker_sha256": evidence.provider_worker_sha256,
+        "usb_location": evidence.usb_location,
+        "schema": 2,
         "ssh_config_sha256": evidence.ssh_config_sha256,
         "target": target,
         "udid": evidence.udid,
@@ -2254,8 +2298,17 @@ mod tests {
             &binding,
             &IosSessionEvidence {
                 udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
+                ecid: binding.target.ecid.clone(),
+                hardware_model: binding.target.hardware_model.clone(),
+                product: binding.target.product.clone(),
+                ios_build: binding.target.ios_build.clone(),
+                identity_source: "IODeviceTree:/chosen".into(),
+                usb_location: "0x2110000".into(),
+                identity_receipt_sha256: D.into(),
+                provider_worker_sha256: A.into(),
                 alias: "orchard-resize-ios-1f5e41c7da8".into(),
                 ssh_config_sha256: B.into(),
+                known_hosts_sha256: A.into(),
                 host_key_blob_sha256: C.into(),
             },
         )
@@ -2325,8 +2378,17 @@ mod tests {
             &binding,
             &IosSessionEvidence {
                 udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
+                ecid: binding.target.ecid.clone(),
+                hardware_model: binding.target.hardware_model.clone(),
+                product: binding.target.product.clone(),
+                ios_build: binding.target.ios_build.clone(),
+                identity_source: "IODeviceTree:/chosen".into(),
+                usb_location: "0x2110000".into(),
+                identity_receipt_sha256: D.into(),
+                provider_worker_sha256: C.into(),
                 alias: "orchard-resize-ios-1f5e41c7da8".into(),
                 ssh_config_sha256: A.into(),
+                known_hosts_sha256: D.into(),
                 host_key_blob_sha256: B.into(),
             },
         )
@@ -2334,7 +2396,7 @@ mod tests {
         assert_eq!(ios.binding().boot_sha256, None);
         assert_eq!(
             ios.binding().session_sha256,
-            "95c9148d6d0e39df4eacdf652bab02d095572363d6ede668b428e9cf190aa9c5"
+            "b573fd48d8364c9555e7e50383a2a2de011be6f2282c471ee3f2ea91e28c0177"
         );
 
         let native = native_identity(
@@ -2649,8 +2711,22 @@ mod tests {
 
     #[test]
     fn noncanonical_and_unsafe_ledger_files_are_rejected() {
-        let (_temporary, run) = directory();
+        let (_temporary, old_run) = directory();
         let binding = binding();
+        drop(Store::open_or_create(&old_run, &binding).unwrap());
+        rewrite(&old_run, |stored| {
+            stored.kind = "orchard.external-resize-entry-ledger.v1".into();
+            stored.schema = 1;
+        });
+        assert_eq!(
+            Store::open_or_create(&old_run, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Format
+        );
+
+        let (_temporary, run) = directory();
         let store = Store::open_or_create(&run, &binding).unwrap();
         drop(store);
         let path = run.join(LEDGER);

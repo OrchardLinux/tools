@@ -3,6 +3,7 @@ pub mod artifact;
 pub mod coordinator;
 pub mod convert;
 pub mod entry;
+pub mod ios_entry;
 pub mod journal;
 pub mod launch_receipt;
 pub mod native_dispatch;
