@@ -1068,6 +1068,7 @@ mod tests {
             operation: Operation::OrchardInstall,
             state: PhaseState::Completed,
             approval: None,
+            entry_inspection: None,
             attempts: vec![Attempt {
                 approval: None,
                 dispatch: DispatchBinding {
