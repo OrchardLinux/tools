@@ -1,0 +1,1685 @@
+//! Host coordinator for the qualified P105 resize and install sequence.
+//!
+//! The coordinator owns ordering and durable state. Device entry, SSH
+//! admission, the external driver process and Orchard installation stay
+//! behind injected boundaries. This keeps every handoff visible while the
+//! journal remains the only authority after a process restart.
+
+use super::artifact::Driver;
+use super::convert::{
+    self, CollectedTicket, DriverRequest, RequestContext, Ssh, StatusTarget, VerifiedP105Ticket,
+};
+use super::journal::{
+    self, ApprovalBinding, DispatchBinding, IdentityBinding, Operation, PhaseState, PlanBinding,
+    RunBinding, RunOutcome, StatusResolutionBinding, Store, TerminalBinding, TerminalOutcome,
+    TicketBinding,
+};
+use super::protocol::{Invocation, MutationState, MutationStatus, PreparedInvocation, Terminal};
+use orchard_cache::{Code, Error, Result};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const IOS_TARGET_BYTES: u64 = 40 << 30;
+const DRIVER_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
+/// A transport which has already proved the current target and session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub ssh: Ssh,
+    pub identity: IdentityBinding,
+}
+
+/// Device entry never happens implicitly. A backend can return the required
+/// handoff before it opens a transport or sends a boot payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Ready(Session),
+    HandoffRequired { route: String },
+}
+
+/// One approval prompt with the exact prepared request and affected geometry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRequest {
+    pub operation: Operation,
+    pub request_sha256: String,
+    pub plan_id: String,
+    pub target_bytes: Option<u64>,
+    pub ticket: Option<TicketBinding>,
+    pub request: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Required,
+    Granted { receipt_sha256: String },
+}
+
+/// Frozen downstream install work. Install-layout and receiver-plan evidence
+/// can be added to this boundary without changing the backend payload type.
+#[derive(Debug)]
+pub struct PreparedInstall<T> {
+    pub request_sha256: String,
+    pub payload: T,
+}
+
+/// The externally visible stop points of one coordinator pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Completed,
+    HandoffRequired {
+        operation: Operation,
+        route: String,
+    },
+    ApprovalRequired {
+        operation: Operation,
+        request_sha256: String,
+        plan_id: String,
+    },
+    NeedsAction {
+        operation: Operation,
+    },
+    InspectionRequired {
+        operation: Operation,
+    },
+    Failed {
+        operation: Operation,
+    },
+}
+
+/// The real implementation calls [`super::protocol::prepare`], retains the
+/// returned value without rebinding its inputs, then calls
+/// [`super::protocol::invoke_prepared`]. Tests can supply a simulated runner.
+pub trait DriverIo {
+    type Prepared;
+
+    fn prepare(&mut self, driver: &Driver, request: &Value) -> Result<Self::Prepared>;
+    fn invoke(
+        &mut self,
+        driver: &Driver,
+        prepared: Self::Prepared,
+        timeout: Duration,
+    ) -> Result<Invocation>;
+    fn mutation_status(
+        &mut self,
+        driver: &Driver,
+        terminal: &Terminal,
+        operation: &str,
+        plan_id: &str,
+    ) -> Result<MutationStatus>;
+}
+
+/// Production process boundary for the authenticated Resize HFS bundle.
+#[derive(Debug, Default)]
+pub struct ProcessDriver;
+
+impl DriverIo for ProcessDriver {
+    type Prepared = PreparedInvocation;
+
+    fn prepare(&mut self, driver: &Driver, request: &Value) -> Result<Self::Prepared> {
+        super::protocol::prepare(driver, request)
+    }
+
+    fn invoke(
+        &mut self,
+        driver: &Driver,
+        prepared: Self::Prepared,
+        timeout: Duration,
+    ) -> Result<Invocation> {
+        super::protocol::invoke_prepared(driver, prepared, timeout)
+    }
+
+    fn mutation_status(
+        &mut self,
+        driver: &Driver,
+        terminal: &Terminal,
+        operation: &str,
+        plan_id: &str,
+    ) -> Result<MutationStatus> {
+        super::protocol::mutation_status(driver, terminal, operation, plan_id)
+    }
+}
+
+/// Mode transitions and evidence which do not belong to the driver process.
+pub trait Backend {
+    type Install;
+
+    fn enter(
+        &mut self,
+        operation: Operation,
+        binding: &RunBinding,
+        ticket: Option<&VerifiedP105Ticket>,
+    ) -> Result<Entry>;
+
+    fn approve(&mut self, request: &ApprovalRequest) -> Result<ApprovalDecision>;
+
+    /// Independently reopens the protected ticket named by the terminal.
+    fn collect_ticket(
+        &mut self,
+        terminal: &Terminal,
+        reviewed_plan: &PlanBinding,
+        binding: &RunBinding,
+    ) -> Result<CollectedTicket>;
+
+    /// Reopens the protected ticket for every later recovery or install step.
+    fn reopen_ticket(
+        &mut self,
+        ticket: &TicketBinding,
+        plan: &PlanBinding,
+        binding: &RunBinding,
+    ) -> Result<VerifiedP105Ticket>;
+
+    /// Freezes the exact downstream install request before the journal records
+    /// its dispatch. The hash covers the bytes the install receiver consumes.
+    fn prepare_install(
+        &mut self,
+        binding: &RunBinding,
+        ticket: &VerifiedP105Ticket,
+    ) -> Result<PreparedInstall<Self::Install>>;
+
+    fn install(
+        &mut self,
+        prepared: Self::Install,
+        identity: &IdentityBinding,
+    ) -> Result<TerminalBinding>;
+}
+
+/// Opens a bound journal or creates it once. An existing path always passes
+/// through [`Store::open`], including provider and target comparison.
+pub fn open_or_create(directory: &Path, binding: RunBinding) -> Result<Store> {
+    match fs::symlink_metadata(directory) {
+        Ok(_) => Store::open(directory, &binding),
+        Err(error) if error.kind() == ErrorKind::NotFound => Store::create(directory, binding),
+        Err(error) => Err(Error::from(error).context(directory.display())),
+    }
+}
+
+pub struct Coordinator<'a, B, D> {
+    driver: &'a Driver,
+    context: RequestContext,
+    store: Store,
+    backend: B,
+    driver_io: D,
+}
+
+impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
+    pub fn new(
+        driver: &'a Driver,
+        context: RequestContext,
+        store: Store,
+        backend: B,
+        driver_io: D,
+    ) -> Result<Self> {
+        if context.run_id != store.journal().binding.run_id
+            || context.target != store.journal().binding.target
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the coordinator context differs from the durable run binding",
+            ));
+        }
+        validate_driver_binding(driver, &store.journal().binding)?;
+        Ok(Self {
+            driver,
+            context,
+            store,
+            backend,
+            driver_io,
+        })
+    }
+
+    pub fn journal(&self) -> &journal::Journal {
+        self.store.journal()
+    }
+
+    pub fn into_parts(self) -> (Store, B, D) {
+        (self.store, self.backend, self.driver_io)
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn driver_io_mut(&mut self) -> &mut D {
+        &mut self.driver_io
+    }
+
+    /// Runs until the journal completes or reaches one explicit external stop.
+    pub fn run(&mut self) -> Result<Progress> {
+        loop {
+            match self.store.journal().outcome {
+                RunOutcome::Completed => return Ok(Progress::Completed),
+                RunOutcome::Failed => {
+                    return Ok(Progress::Failed {
+                        operation: self.current_operation()?,
+                    })
+                }
+                RunOutcome::InspectionRequired => {
+                    let operation = self.current_operation()?;
+                    if matches!(operation, Operation::IosShrink | Operation::LinuxApply) {
+                        match self.resolve_mutation(operation)? {
+                            Some(progress) => return Ok(progress),
+                            None => continue,
+                        }
+                    }
+                    return Ok(Progress::InspectionRequired { operation });
+                }
+                RunOutcome::Active => {}
+            }
+
+            let operation = self.current_operation()?;
+            if operation == Operation::OrchardInstall {
+                match self.orchard_install()? {
+                    Some(progress) => return Ok(progress),
+                    None => continue,
+                }
+            }
+            match self.driver_operation(operation)? {
+                Some(progress) => return Ok(progress),
+                None => continue,
+            }
+        }
+    }
+
+    fn driver_operation(&mut self, operation: Operation) -> Result<Option<Progress>> {
+        let ticket = self.reopen_ticket()?;
+        let session =
+            match self
+                .backend
+                .enter(operation, &self.store.journal().binding, ticket.as_ref())?
+            {
+                Entry::Ready(session) => session,
+                Entry::HandoffRequired { route } => {
+                    return Ok(Some(Progress::HandoffRequired { operation, route }))
+                }
+            };
+
+        if operation == Operation::LinuxApply
+            && self.linux_preflight_identity()? != &session.identity
+        {
+            return self.repeat_linux_preflight(
+                session,
+                ticket.as_ref().ok_or_else(|| {
+                    format_error("the Linux preflight has no verified recovery ticket")
+                })?,
+            );
+        }
+
+        let intent = self.intent(operation)?;
+        let request =
+            self.driver_request(operation, &session, ticket.as_ref(), intent.as_deref())?;
+        let value = convert::request(&self.context, &request)?;
+        let request_sha256 = request_sha256(&value)?;
+        let prepared = self.driver_io.prepare(self.driver, &value)?;
+
+        if operation_is_mutation(operation) {
+            let plan_id = self.plan_id(operation)?.to_owned();
+            let phase = self
+                .store
+                .current()
+                .ok_or_else(|| format_error("the mutation has no current phase"))?;
+            match phase.state {
+                PhaseState::Approved => {
+                    if phase
+                        .approval
+                        .as_ref()
+                        .map(|approval| approval.request_sha256.as_str())
+                        != Some(request_sha256.as_str())
+                    {
+                        return Err(Error::new(
+                            Code::DeviceChanged,
+                            "the retained mutation approval names another prepared request",
+                        ));
+                    }
+                }
+                PhaseState::Pending => {
+                    let decision = self.backend.approve(&ApprovalRequest {
+                        operation,
+                        request_sha256: request_sha256.clone(),
+                        plan_id: plan_id.clone(),
+                        target_bytes: (operation == Operation::IosShrink)
+                            .then_some(IOS_TARGET_BYTES),
+                        ticket: self.store.journal().ticket.clone(),
+                        request: value,
+                    })?;
+                    let receipt_sha256 = match decision {
+                        ApprovalDecision::Required => {
+                            return Ok(Some(Progress::ApprovalRequired {
+                                operation,
+                                request_sha256,
+                                plan_id,
+                            }))
+                        }
+                        ApprovalDecision::Granted { receipt_sha256 } => receipt_sha256,
+                    };
+                    self.store.approve(
+                        operation,
+                        ApprovalBinding {
+                            request_sha256: request_sha256.clone(),
+                            receipt_sha256,
+                        },
+                    )?;
+                }
+                _ => return Err(format_error("the mutation is not ready for dispatch")),
+            }
+        }
+
+        let ledger_key = if operation_is_mutation(operation) {
+            Some(journal::mutation_ledger_key(
+                &self.store.journal().binding,
+                operation,
+                self.plan_id(operation)?,
+            )?)
+        } else {
+            None
+        };
+        self.store.begin(
+            operation,
+            DispatchBinding {
+                request_sha256,
+                intent_sha256: intent,
+                ledger_key,
+                identity: session.identity.clone(),
+            },
+        )?;
+        let invocation = self
+            .driver_io
+            .invoke(self.driver, prepared, DRIVER_TIMEOUT)?;
+        let terminal =
+            convert::terminal_binding(operation, &invocation.terminal, session.identity.clone())?;
+
+        if terminal.outcome == TerminalOutcome::Ok {
+            match operation {
+                Operation::IosPlan => {
+                    let plan = convert::plan_binding(&invocation.terminal)?;
+                    self.store.bind_plan(plan)?;
+                }
+                Operation::IosCollectTicket => {
+                    let plan = self
+                        .store
+                        .journal()
+                        .plan
+                        .as_ref()
+                        .ok_or_else(|| format_error("the ticket has no reviewed iOS plan"))?
+                        .clone();
+                    let collected = self.backend.collect_ticket(
+                        &invocation.terminal,
+                        &plan,
+                        &self.store.journal().binding,
+                    )?;
+                    validate_collected_ticket(&collected, &plan)?;
+                    self.store.bind_ticket(collected.binding)?;
+                }
+                _ => {}
+            }
+        }
+        let outcome = terminal.outcome;
+        self.store.finish(operation, terminal)?;
+        Ok(progress_for_terminal(operation, outcome))
+    }
+
+    fn repeat_linux_preflight(
+        &mut self,
+        session: Session,
+        ticket: &VerifiedP105Ticket,
+    ) -> Result<Option<Progress>> {
+        let request = convert::request(
+            &self.context,
+            &DriverRequest::LinuxPreflight {
+                ssh: session.ssh.clone(),
+                ticket: ticket.path.clone(),
+            },
+        )?;
+        let request_sha256 = request_sha256(&request)?;
+        let prepared = self.driver_io.prepare(self.driver, &request)?;
+        self.store.repeat_linux_preflight(DispatchBinding {
+            request_sha256,
+            intent_sha256: None,
+            ledger_key: None,
+            identity: session.identity.clone(),
+        })?;
+        let invocation = self
+            .driver_io
+            .invoke(self.driver, prepared, DRIVER_TIMEOUT)?;
+        let terminal = convert::terminal_binding(
+            Operation::LinuxPreflight,
+            &invocation.terminal,
+            session.identity,
+        )?;
+        let outcome = terminal.outcome;
+        self.store.finish(Operation::LinuxPreflight, terminal)?;
+        Ok(progress_for_terminal(Operation::LinuxPreflight, outcome))
+    }
+
+    fn resolve_mutation(&mut self, operation: Operation) -> Result<Option<Progress>> {
+        let (dispatch_intent, plan_id) = {
+            let phase = self
+                .store
+                .current()
+                .ok_or_else(|| format_error("the inspection journal has no current phase"))?;
+            let attempt = phase
+                .attempts
+                .last()
+                .ok_or_else(|| format_error("the interrupted mutation has no dispatch"))?;
+            (
+                attempt
+                    .dispatch
+                    .intent_sha256
+                    .clone()
+                    .ok_or_else(|| format_error("the interrupted mutation has no intent"))?,
+                self.plan_id(operation)?.to_owned(),
+            )
+        };
+        let ticket = self.reopen_ticket()?;
+        let session =
+            match self
+                .backend
+                .enter(operation, &self.store.journal().binding, ticket.as_ref())?
+            {
+                Entry::Ready(session) => session,
+                Entry::HandoffRequired { route } => {
+                    return Ok(Some(Progress::HandoffRequired { operation, route }))
+                }
+            };
+        let target = match operation {
+            Operation::IosShrink => StatusTarget::IosShrink { ssh: session.ssh },
+            Operation::LinuxApply => StatusTarget::LinuxApply {
+                ssh: session.ssh,
+                ticket: ticket
+                    .as_ref()
+                    .ok_or_else(|| format_error("the Linux status has no verified ticket"))?
+                    .path
+                    .clone(),
+            },
+            _ => return Err(format_error("the inspected phase is not a mutation")),
+        };
+        let request = convert::request(
+            &self.context,
+            &DriverRequest::Status {
+                target,
+                plan_id: plan_id.clone(),
+                dispatch_intent_sha256: dispatch_intent,
+            },
+        )?;
+        let request_sha256 = request_sha256(&request)?;
+        let prepared = self.driver_io.prepare(self.driver, &request)?;
+        let invocation = self
+            .driver_io
+            .invoke(self.driver, prepared, DRIVER_TIMEOUT)?;
+        let status = self.driver_io.mutation_status(
+            self.driver,
+            &invocation.terminal,
+            operation.as_str(),
+            &plan_id,
+        )?;
+        let state = status.state;
+        self.store.resolve_mutation(
+            &status,
+            StatusResolutionBinding {
+                status_request_sha256: request_sha256,
+                status_terminal_receipt_sha256: invocation.terminal.receipt_sha256,
+            },
+        )?;
+        match state {
+            MutationState::InspectionRequired => {
+                Ok(Some(Progress::InspectionRequired { operation }))
+            }
+            MutationState::NotStarted | MutationState::Completed => Ok(None),
+        }
+    }
+
+    fn orchard_install(&mut self) -> Result<Option<Progress>> {
+        let ticket = self
+            .reopen_ticket()?
+            .ok_or_else(|| format_error("the Orchard install has no verified ticket"))?;
+        let operation = Operation::OrchardInstall;
+        let session =
+            match self
+                .backend
+                .enter(operation, &self.store.journal().binding, Some(&ticket))?
+            {
+                Entry::Ready(session) => session,
+                Entry::HandoffRequired { route } => {
+                    return Ok(Some(Progress::HandoffRequired { operation, route }))
+                }
+            };
+        let prepared = self
+            .backend
+            .prepare_install(&self.store.journal().binding, &ticket)?;
+        require_sha(&prepared.request_sha256, "Orchard install request")?;
+        self.store.begin(
+            operation,
+            DispatchBinding {
+                request_sha256: prepared.request_sha256,
+                intent_sha256: None,
+                ledger_key: None,
+                identity: session.identity.clone(),
+            },
+        )?;
+        let terminal = self.backend.install(prepared.payload, &session.identity)?;
+        let outcome = terminal.outcome;
+        self.store.finish(operation, terminal)?;
+        Ok(progress_for_terminal(operation, outcome))
+    }
+
+    fn reopen_ticket(&mut self) -> Result<Option<VerifiedP105Ticket>> {
+        let Some(ticket) = self.store.journal().ticket.clone() else {
+            return Ok(None);
+        };
+        let plan = self
+            .store
+            .journal()
+            .plan
+            .as_ref()
+            .ok_or_else(|| format_error("the bound recovery ticket has no iOS plan"))?
+            .clone();
+        let verified = self
+            .backend
+            .reopen_ticket(&ticket, &plan, &self.store.journal().binding)?;
+        validate_reopened_ticket(&verified, &ticket, &plan)?;
+        Ok(Some(verified))
+    }
+
+    fn driver_request(
+        &self,
+        operation: Operation,
+        session: &Session,
+        ticket: Option<&VerifiedP105Ticket>,
+        intent: Option<&str>,
+    ) -> Result<DriverRequest> {
+        let ssh = session.ssh.clone();
+        let request = match operation {
+            Operation::IosPrepare => DriverRequest::IosPrepare { ssh },
+            Operation::IosPlan => DriverRequest::IosPlan { ssh },
+            Operation::IosShrink => DriverRequest::IosShrink {
+                ssh,
+                plan_id: self.plan_id(operation)?.into(),
+                dispatch_intent_sha256: intent
+                    .ok_or_else(|| format_error("the iOS mutation has no dispatch intent"))?
+                    .into(),
+            },
+            Operation::IosCollectTicket => DriverRequest::IosCollectTicket {
+                ssh,
+                plan_id: self.plan_id(operation)?.into(),
+            },
+            Operation::NativeProve => DriverRequest::NativeProve {
+                ssh,
+                ticket: ticket_path(ticket)?,
+            },
+            Operation::LinuxPreflight => DriverRequest::LinuxPreflight {
+                ssh,
+                ticket: ticket_path(ticket)?,
+            },
+            Operation::LinuxApply => DriverRequest::LinuxApply {
+                ssh,
+                ticket: ticket_path(ticket)?,
+                plan_id: self.plan_id(operation)?.into(),
+                dispatch_intent_sha256: intent
+                    .ok_or_else(|| format_error("the Linux mutation has no dispatch intent"))?
+                    .into(),
+            },
+            Operation::IosVerify => DriverRequest::IosVerify {
+                ssh,
+                ticket: ticket_path(ticket)?,
+            },
+            Operation::OrchardInstall => {
+                return Err(format_error("the Orchard install is not a driver request"))
+            }
+        };
+        Ok(request)
+    }
+
+    fn current_operation(&self) -> Result<Operation> {
+        self.store
+            .current()
+            .map(|phase| phase.operation)
+            .ok_or_else(|| format_error("the active journal has no current phase"))
+    }
+
+    fn plan_id(&self, operation: Operation) -> Result<&str> {
+        match operation {
+            Operation::IosShrink | Operation::IosCollectTicket => self
+                .store
+                .journal()
+                .plan
+                .as_ref()
+                .map(|plan| plan.plan_id.as_str())
+                .ok_or_else(|| format_error("the iOS operation has no reviewed plan")),
+            Operation::LinuxApply => self
+                .store
+                .journal()
+                .ticket
+                .as_ref()
+                .map(|ticket| ticket.recovery_plan_id.as_str())
+                .ok_or_else(|| format_error("the Linux mutation has no recovery plan")),
+            _ => Err(format_error("this operation has no mutation plan")),
+        }
+    }
+
+    fn intent(&self, operation: Operation) -> Result<Option<String>> {
+        if !operation_is_mutation(operation) {
+            return Ok(None);
+        }
+        let phase = self
+            .store
+            .current()
+            .ok_or_else(|| format_error("the mutation has no journal phase"))?;
+        let attempt = u64::try_from(phase.attempts.len() + 1)
+            .map_err(|_| format_error("the mutation attempt number overflowed"))?;
+        let mut hash = Sha256::new();
+        for field in [
+            "orchard.external-resize-dispatch-intent.v1",
+            &self.store.journal().binding.run_id,
+            operation.as_str(),
+            self.plan_id(operation)?,
+            &attempt.to_string(),
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        Ok(Some(hex_digest(&hash.finalize())))
+    }
+
+    fn linux_preflight_identity(&self) -> Result<&IdentityBinding> {
+        let phase = self
+            .store
+            .journal()
+            .phases
+            .iter()
+            .find(|phase| phase.operation == Operation::LinuxPreflight)
+            .ok_or_else(|| format_error("the journal has no Linux preflight"))?;
+        if phase.state != PhaseState::Completed {
+            return Err(format_error("the Linux preflight is not complete"));
+        }
+        phase
+            .attempts
+            .last()
+            .and_then(|attempt| attempt.terminal.as_ref())
+            .map(|terminal| &terminal.identity)
+            .ok_or_else(|| format_error("the Linux preflight has no terminal identity"))
+    }
+}
+
+fn ticket_path(ticket: Option<&VerifiedP105Ticket>) -> Result<PathBuf> {
+    ticket
+        .map(|ticket| ticket.path.clone())
+        .ok_or_else(|| format_error("the recovery operation has no verified ticket"))
+}
+
+fn validate_driver_binding(driver: &Driver, binding: &RunBinding) -> Result<()> {
+    let target = &binding.target;
+    let release = &binding.release;
+    if driver.protocol != 1
+        || driver.target.board != target.board
+        || driver.target.hardware_model != target.hardware_model
+        || driver.target.product != target.product
+        || driver.target.ios_build != target.ios_build
+        || driver.target.capacity_bytes != target.capacity_bytes
+        || driver.target.data_target_bytes != IOS_TARGET_BYTES
+        || driver.index_sha256 != release.index_sha256
+        || driver.archive_sha256 != release.archive_sha256
+        || driver.manifest_sha256 != release.manifest_sha256
+        || driver.source_revision != release.source_revision
+        || driver.driver_revision != release.driver_revision
+        || driver.orchard_recovery_revision != release.orchard_recovery_revision
+        || driver.storage_fence_sha256 != release.storage_fence_sha256
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the resize driver differs from the durable release binding",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_collected_ticket(collected: &CollectedTicket, plan: &PlanBinding) -> Result<()> {
+    validate_reopened_ticket(&collected.verified, &collected.binding, plan)
+}
+
+fn validate_reopened_ticket(
+    verified: &VerifiedP105Ticket,
+    binding: &TicketBinding,
+    plan: &PlanBinding,
+) -> Result<()> {
+    if !verified.path.is_absolute()
+        || verified.ticket_sha256 != binding.ticket_sha256
+        || verified.material_sha256 != binding.layout_sha256
+        || verified.recovery_plan_id != binding.recovery_plan_id
+        || verified.resize_plan_id != plan.plan_id
+        || verified.linux.number != 3
+        || verified.linux.bytes != binding.linux_bytes
+        || verified.linux.mapped_chunks != binding.mapped_chunks
+        || verified.linux.chunk_bytes != 64 << 20
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the reopened recovery ticket differs from its durable binding",
+        ));
+    }
+    Ok(())
+}
+
+fn progress_for_terminal(operation: Operation, outcome: TerminalOutcome) -> Option<Progress> {
+    match outcome {
+        TerminalOutcome::Ok => None,
+        TerminalOutcome::NeedsAction => Some(Progress::NeedsAction { operation }),
+        TerminalOutcome::BlockedInspection => Some(Progress::InspectionRequired { operation }),
+        TerminalOutcome::Failed if operation_is_mutation(operation) => {
+            Some(Progress::InspectionRequired { operation })
+        }
+        TerminalOutcome::Failed => Some(Progress::Failed { operation }),
+    }
+}
+
+fn operation_is_mutation(operation: Operation) -> bool {
+    matches!(operation, Operation::IosShrink | Operation::LinuxApply)
+}
+
+fn request_sha256(value: &Value) -> Result<String> {
+    let bytes = serde_json::to_vec(&canonical(value.clone()))
+        .map_err(|error| format_error(format!("cannot encode driver request: {error}")))?;
+    Ok(hex_digest(&Sha256::digest(bytes)))
+}
+
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
+        Value::Object(values) => {
+            let mut values: Vec<_> = values.into_iter().collect();
+            values.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            let mut ordered = serde_json::Map::new();
+            for (key, value) in values {
+                ordered.insert(key, canonical(value));
+            }
+            Value::Object(ordered)
+        }
+        value => value,
+    }
+}
+
+fn require_sha(value: &str, name: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(format_error(format!(
+            "the {name} is not a lowercase SHA-256"
+        )));
+    }
+    Ok(())
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut value, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    value
+}
+
+fn format_error(message: impl Into<String>) -> Error {
+    Error::new(Code::Format, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::artifact::Target;
+    use super::super::journal::{
+        ContentReceipt, LinuxRouteBinding, MemberReceipt, NativeInputsBinding,
+        NativeMaterializationBinding, NativePublicKeyBinding, NativeRouteBinding, ProviderBinding,
+        ReleaseBinding, RouteBinding, TargetBinding,
+    };
+    use super::super::protocol::UpdateProvider;
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const F: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    fn content(url: &str, sha256: &str) -> ContentReceipt {
+        ContentReceipt {
+            url: url.into(),
+            bytes: 1024,
+            sha256: sha256.into(),
+        }
+    }
+
+    fn member(path: &str, mode: u32, sha256: &str) -> MemberReceipt {
+        MemberReceipt {
+            path: path.into(),
+            bytes: 1024,
+            mode,
+            sha256: sha256.into(),
+        }
+    }
+
+    fn binding() -> RunBinding {
+        let mut binding = RunBinding {
+            run_id: "12345678-1234-4234-8234-123456789abc".into(),
+            target: TargetBinding {
+                board: "p105".into(),
+                hardware_model: "p105ap".into(),
+                product: "iPad2,5".into(),
+                ios_build: "13G36".into(),
+                ecid: "0x1f5e41c7da8".into(),
+                capacity_bytes: 64_000_000_000,
+            },
+            release: ReleaseBinding {
+                index_sha256: A.into(),
+                archive_sha256: B.into(),
+                manifest_sha256: C.into(),
+                source_revision: "a".repeat(40),
+                driver_revision: "b".repeat(40),
+                orchard_recovery_revision: "c".repeat(40),
+                storage_fence_sha256: A.into(),
+            },
+            routes: RouteBinding {
+                native: NativeRouteBinding {
+                    name: "p105-resize-native".into(),
+                    provider: ProviderBinding {
+                        repository: "example/native-provider".into(),
+                        revision: "d".repeat(40),
+                        index: content("native-index.json", A),
+                        archive: content("native-provider.tar.gz", B),
+                        manifest_sha256: C.into(),
+                        materializer: member("bin/materialize-native", 0o755, A),
+                        recipe: member("recipe/p105-13G36.json", 0o644, B),
+                    },
+                    materialization: NativeMaterializationBinding {
+                        request: member("native/materialize-request.json", 0o600, A),
+                        manifest: member("native/materialized/MANIFEST.json", 0o600, B),
+                        client_public: NativePublicKeyBinding {
+                            algorithm: "ssh-ed25519".into(),
+                            bytes: 108,
+                            sha256: A.into(),
+                            blob_sha256: E.into(),
+                            comment: "orchard-p105-client-123456".into(),
+                        },
+                        host_public: NativePublicKeyBinding {
+                            algorithm: "ssh-ed25519".into(),
+                            bytes: 106,
+                            sha256: B.into(),
+                            blob_sha256: C.into(),
+                            comment: "orchard-p105-host-123456".into(),
+                        },
+                    },
+                    launcher: member("bin/launch-native", 0o755, A),
+                    host_key: MemberReceipt {
+                        bytes: 106,
+                        ..member("etc/ssh/ssh_host_ed25519_key.pub", 0o644, B)
+                    },
+                    inputs: NativeInputsBinding {
+                        ios_kloader: member("inputs/kloader", 0o755, A),
+                        ibss_raw: member("inputs/iBSS.raw", 0o644, B),
+                        ibec_raw: MemberReceipt {
+                            bytes: 282_624,
+                            sha256:
+                                "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9"
+                                    .into(),
+                            ..member("inputs/iBEC.raw", 0o644, C)
+                        },
+                        ramdisk: member("inputs/ramdisk.dmg", 0o600, D),
+                        devicetree_img3: member("inputs/devicetree.img3", 0o644, A),
+                        kernelcache_img3: member("inputs/kernelcache.img3", 0o644, B),
+                        recovery_marker: member("inputs/recovery-marker", 0o644, C),
+                    },
+                    boot_payload_sha256: D.into(),
+                },
+                linux: LinuxRouteBinding {
+                    name: "p105-resize-linux".into(),
+                    orchard_repository: "OrchardLinux/orchard".into(),
+                    orchard_revision: "c".repeat(40),
+                    index: content("orchard-index.toml", A),
+                    release: content("orchard-release.toml", B),
+                    platform_layer: content("platform-armv7.tar.gz", C),
+                    install_tools: content("install-tools.tar.gz", D),
+                    m1n1: content("m1n1-armv7.macho", A),
+                    m1n1_revision: "e".repeat(40),
+                    m1n1_source_key: E.into(),
+                    devicetree: member("boot/p105.dtb", 0o644, B),
+                    storage_fence: member("install/storage-fence", 0o755, A),
+                    authorized_keys: MemberReceipt {
+                        path: "install/authorized_keys".into(),
+                        bytes: 81,
+                        mode: 0o600,
+                        sha256: C.into(),
+                    },
+                    authorized_key_blob_sha256: E.into(),
+                    boot_payload_sha256: D.into(),
+                },
+            },
+        };
+        binding.routes.native.boot_payload_sha256 =
+            journal::native_boot_payload_sha256(&binding).unwrap();
+        binding.routes.linux.boot_payload_sha256 =
+            journal::linux_boot_payload_sha256(&binding).unwrap();
+        binding
+    }
+
+    fn driver(binding: &RunBinding) -> Driver {
+        Driver {
+            root: PathBuf::from("/private/tmp/resize-driver"),
+            entrypoint: PathBuf::from("/usr/bin/true"),
+            platform: "darwin-arm64".into(),
+            protocol: 1,
+            index_sha256: binding.release.index_sha256.clone(),
+            archive_sha256: binding.release.archive_sha256.clone(),
+            manifest_sha256: binding.release.manifest_sha256.clone(),
+            source_repository: "example/resize-hfs".into(),
+            source_revision: binding.release.source_revision.clone(),
+            driver_revision: binding.release.driver_revision.clone(),
+            driver_topics: [
+                "1".repeat(40),
+                "2".repeat(40),
+                "3".repeat(40),
+                binding.release.driver_revision.clone(),
+            ],
+            ios_package_sha256: D.into(),
+            ios_worker_sha256: E.into(),
+            orchard_recovery_revision: binding.release.orchard_recovery_revision.clone(),
+            storage_fence_sha256: binding.release.storage_fence_sha256.clone(),
+            target: Target {
+                board: binding.target.board.clone(),
+                hardware_model: binding.target.hardware_model.clone(),
+                product: binding.target.product.clone(),
+                ios_build: binding.target.ios_build.clone(),
+                capacity_bytes: binding.target.capacity_bytes,
+                data_target_bytes: IOS_TARGET_BYTES,
+            },
+        }
+    }
+
+    fn ticket(root: &Path) -> CollectedTicket {
+        let binding = TicketBinding {
+            ticket_sha256: A.into(),
+            layout_sha256: B.into(),
+            recovery_plan_id: E.into(),
+            layout_class: "p105-allocated".into(),
+            space: "linux".into(),
+            created_linux: true,
+            replace_following: false,
+            linux_bytes: 17_752_043_520,
+            mapped_chunks: 265,
+        };
+        let begin = 45_665_857_536;
+        CollectedTicket {
+            binding: binding.clone(),
+            verified: VerifiedP105Ticket {
+                path: root.join(E).join("ResizeHFS-Recovery.json"),
+                ticket_sha256: binding.ticket_sha256,
+                material_sha256: binding.layout_sha256,
+                recovery_plan_id: binding.recovery_plan_id,
+                resize_plan_id: B.into(),
+                before_header: [0; orchard_formats::lwvm::HEADER_BYTES],
+                allocated_header: [0; orchard_formats::lwvm::HEADER_BYTES],
+                volume_identity: [0; 12],
+                linux: convert::LinuxGeometry {
+                    number: 3,
+                    partuuid: "11111111-2222-3333-4444-555555555555".into(),
+                    virtual_begin: begin,
+                    virtual_end: begin + 17_752_043_520,
+                    physical_begin: 45_768_245_248,
+                    bytes: 17_752_043_520,
+                    chunk_bytes: 64 << 20,
+                    mapped_chunks: 265,
+                },
+            },
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeBackend {
+        collected: CollectedTicket,
+        approve: bool,
+        corrupt_reopen: bool,
+        handoff_once: Option<Operation>,
+        linux_apply_boot: Option<String>,
+        entered: Vec<Operation>,
+    }
+
+    impl FakeBackend {
+        fn new(root: &Path) -> Self {
+            Self {
+                collected: ticket(root),
+                approve: true,
+                corrupt_reopen: false,
+                handoff_once: None,
+                linux_apply_boot: None,
+                entered: Vec::new(),
+            }
+        }
+
+        fn identity(&self, operation: Operation) -> IdentityBinding {
+            let boot_sha256 = match operation {
+                Operation::NativeProve => Some(A.into()),
+                Operation::LinuxPreflight => Some(D.into()),
+                Operation::LinuxApply => {
+                    Some(self.linux_apply_boot.clone().unwrap_or_else(|| D.into()))
+                }
+                Operation::OrchardInstall => Some(D.into()),
+                _ => None,
+            };
+            IdentityBinding {
+                boot_sha256,
+                session_sha256: if matches!(
+                    operation,
+                    Operation::LinuxPreflight | Operation::LinuxApply | Operation::OrchardInstall
+                ) {
+                    E.into()
+                } else {
+                    B.into()
+                },
+            }
+        }
+    }
+
+    impl Backend for FakeBackend {
+        type Install = ();
+
+        fn enter(
+            &mut self,
+            operation: Operation,
+            _binding: &RunBinding,
+            _ticket: Option<&VerifiedP105Ticket>,
+        ) -> Result<Entry> {
+            self.entered.push(operation);
+            if self.handoff_once == Some(operation) {
+                self.handoff_once = None;
+                return Ok(Entry::HandoffRequired {
+                    route: match operation {
+                        Operation::NativeProve => "p105-resize-native",
+                        Operation::LinuxPreflight | Operation::LinuxApply => "p105-resize-linux",
+                        _ => "ios",
+                    }
+                    .into(),
+                });
+            }
+            let environment = match operation {
+                Operation::NativeProve => "native",
+                Operation::LinuxPreflight | Operation::LinuxApply | Operation::OrchardInstall => {
+                    "linux"
+                }
+                _ => "ios",
+            };
+            Ok(Entry::Ready(Session {
+                ssh: Ssh {
+                    alias: format!("p105-{environment}"),
+                    config: PathBuf::from(format!("/private/tmp/p105-{environment}-ssh")),
+                },
+                identity: self.identity(operation),
+            }))
+        }
+
+        fn approve(&mut self, _request: &ApprovalRequest) -> Result<ApprovalDecision> {
+            Ok(if self.approve {
+                ApprovalDecision::Granted {
+                    receipt_sha256: D.into(),
+                }
+            } else {
+                ApprovalDecision::Required
+            })
+        }
+
+        fn collect_ticket(
+            &mut self,
+            _terminal: &Terminal,
+            _reviewed_plan: &PlanBinding,
+            _binding: &RunBinding,
+        ) -> Result<CollectedTicket> {
+            Ok(self.collected.clone())
+        }
+
+        fn reopen_ticket(
+            &mut self,
+            _ticket: &TicketBinding,
+            _plan: &PlanBinding,
+            _binding: &RunBinding,
+        ) -> Result<VerifiedP105Ticket> {
+            let mut ticket = self.collected.verified.clone();
+            if self.corrupt_reopen {
+                ticket.material_sha256 = C.into();
+            }
+            Ok(ticket)
+        }
+
+        fn prepare_install(
+            &mut self,
+            _binding: &RunBinding,
+            _ticket: &VerifiedP105Ticket,
+        ) -> Result<PreparedInstall<Self::Install>> {
+            Ok(PreparedInstall {
+                request_sha256: A.into(),
+                payload: (),
+            })
+        }
+
+        fn install(
+            &mut self,
+            _prepared: Self::Install,
+            identity: &IdentityBinding,
+        ) -> Result<TerminalBinding> {
+            Ok(TerminalBinding {
+                receipt_sha256: C.into(),
+                outcome: TerminalOutcome::Ok,
+                identity: identity.clone(),
+                mutation: None,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeDriver {
+        binding: RunBinding,
+        invoked: Vec<String>,
+        interrupt_once: Option<String>,
+        status_state: MutationState,
+    }
+
+    impl FakeDriver {
+        fn new(binding: RunBinding) -> Self {
+            Self {
+                binding,
+                invoked: Vec::new(),
+                interrupt_once: None,
+                status_state: MutationState::Completed,
+            }
+        }
+
+        fn terminal(&self, request: &Value) -> Terminal {
+            let operation = request["operation"].as_str().unwrap();
+            if operation == "ios-plan" {
+                return plan_terminal(&self.binding);
+            }
+            let mutation = matches!(operation, "ios-shrink" | "linux-apply");
+            let plan_id = request
+                .get("plan_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let intent = request
+                .get("dispatch_intent_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let ledger_key = if mutation {
+                Some(
+                    journal::mutation_ledger_key(
+                        &self.binding,
+                        if operation == "ios-shrink" {
+                            Operation::IosShrink
+                        } else {
+                            Operation::LinuxApply
+                        },
+                        plan_id.as_deref().unwrap(),
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            let (status, needs_action) = match operation {
+                "ios-shrink" => ("needs-action", Some("collect-ticket".into())),
+                "status" if self.status_state == MutationState::InspectionRequired => {
+                    ("blocked-inspection", Some("inspect-media".into()))
+                }
+                _ => ("ok", None),
+            };
+            Terminal {
+                run_id: self.binding.run_id.clone(),
+                operation: operation.into(),
+                status: status.into(),
+                target: json!({}),
+                plan_id,
+                ticket_sha256: None,
+                ssh_config_sha256: Some(A.into()),
+                observed_identity: Some(json!({"qualified": true})),
+                intent_receipt_sha256: mutation.then(|| B.into()),
+                dispatch_intent_sha256: intent,
+                ledger_key,
+                mutation_count: u32::from(mutation),
+                dispatch_state: if mutation { "reported" } else { "not-started" }.into(),
+                needs_action,
+                result: None,
+                message: None,
+                receipt_sha256: C.into(),
+            }
+        }
+    }
+
+    impl DriverIo for FakeDriver {
+        type Prepared = Value;
+
+        fn prepare(&mut self, _driver: &Driver, request: &Value) -> Result<Self::Prepared> {
+            Ok(request.clone())
+        }
+
+        fn invoke(
+            &mut self,
+            _driver: &Driver,
+            prepared: Self::Prepared,
+            _timeout: Duration,
+        ) -> Result<Invocation> {
+            let operation = prepared["operation"].as_str().unwrap().to_owned();
+            self.invoked.push(operation.clone());
+            if self.interrupt_once.as_deref() == Some(operation.as_str()) {
+                self.interrupt_once = None;
+                return Err(Error::new(Code::Io, "simulated coordinator interruption"));
+            }
+            Ok(Invocation {
+                terminal: self.terminal(&prepared),
+                diagnostics: String::new(),
+            })
+        }
+
+        fn mutation_status(
+            &mut self,
+            _driver: &Driver,
+            terminal: &Terminal,
+            operation: &str,
+            plan_id: &str,
+        ) -> Result<MutationStatus> {
+            let operation_kind = if operation == "ios-shrink" {
+                Operation::IosShrink
+            } else {
+                Operation::LinuxApply
+            };
+            let completed = self.status_state == MutationState::Completed;
+            let definitive = self.status_state != MutationState::InspectionRequired;
+            Ok(MutationStatus {
+                operation: operation.into(),
+                plan_id: plan_id.into(),
+                dispatch_intent_sha256: terminal
+                    .dispatch_intent_sha256
+                    .clone()
+                    .expect("status request carries intent"),
+                mutation_count: u32::from(self.status_state != MutationState::NotStarted),
+                state: self.status_state,
+                observation_sha256: A.into(),
+                intent_receipt_sha256: completed.then(|| B.into()),
+                terminal_receipt_sha256: completed.then(|| C.into()),
+                local_intent_sha256: None,
+                ledger_key: journal::mutation_ledger_key(&self.binding, operation_kind, plan_id)?,
+                issues: Vec::new(),
+                orchard_recovery_revision: (operation_kind == Operation::LinuxApply)
+                    .then(|| self.binding.release.orchard_recovery_revision.clone()),
+                storage_fence_sha256: (operation_kind == Operation::LinuxApply)
+                    .then(|| self.binding.release.storage_fence_sha256.clone()),
+                update_request_sha256: (operation_kind == Operation::LinuxApply && definitive)
+                    .then(|| A.into()),
+                update_capabilities_sha256: (operation_kind == Operation::LinuxApply && definitive)
+                    .then(|| B.into()),
+                update_provider: (operation_kind == Operation::LinuxApply && definitive).then(
+                    || UpdateProvider {
+                        name: "applesftl0".into(),
+                        dev: "8:0".into(),
+                    },
+                ),
+                receipt_sha256: C.into(),
+            })
+        }
+    }
+
+    fn plan_terminal(binding: &RunBinding) -> Terminal {
+        Terminal {
+            run_id: binding.run_id.clone(),
+            operation: "ios-plan".into(),
+            status: "ok".into(),
+            target: json!({}),
+            plan_id: Some(B.into()),
+            ticket_sha256: None,
+            ssh_config_sha256: Some(A.into()),
+            observed_identity: Some(json!({"qualified": true})),
+            intent_receipt_sha256: None,
+            dispatch_intent_sha256: None,
+            ledger_key: None,
+            mutation_count: 0,
+            dispatch_state: "not-started".into(),
+            needs_action: None,
+            result: Some(json!({
+                "inspection": {
+                    "schemaVersion": 1,
+                    "scope": "mounted_geometry",
+                    "productType": "iPad2,5",
+                    "buildVersion": "13G36",
+                    "system": {
+                        "bsdName": "disk0s1s1",
+                        "filesystemType": "hfs",
+                        "blockBytes": 4096,
+                        "filesystemBytes": 2u64 << 30,
+                        "filesystemFreeBytes": 1u64 << 30,
+                        "filesystemAvailableBytes": 1u64 << 30,
+                        "providerBytes": 2u64 << 30,
+                    },
+                    "data": {
+                        "bsdName": "disk0s1s2",
+                        "filesystemType": "hfs",
+                        "blockBytes": 4096,
+                        "filesystemBytes": 60_701_716_480u64,
+                        "filesystemFreeBytes": 15u64 << 30,
+                        "filesystemAvailableBytes": 10u64 << 30,
+                        "providerBytes": 60_701_716_480u64,
+                    },
+                },
+                "plan": {
+                    "schemaVersion": 1,
+                    "protocol": 2,
+                    "planID": B,
+                    "layoutID": C,
+                    "filesystemBytes": 60_701_716_480u64,
+                    "targetBytes": IOS_TARGET_BYTES,
+                    "providerBytes": 60_701_716_480u64,
+                    "minimumTargetBytes": 30u64 << 30,
+                    "filesystemAvailableBytes": 10u64 << 30,
+                    "applyAvailable": true,
+                    "reason": "",
+                },
+                "planID": B,
+                "ticketPolicy": {"space": "linux", "replace_following": false},
+            })),
+            message: None,
+            receipt_sha256: A.into(),
+        }
+    }
+
+    fn setup<'a>(
+        temporary: &'a tempfile::TempDir,
+        binding: &RunBinding,
+        driver: &'a Driver,
+        backend: FakeBackend,
+        driver_io: FakeDriver,
+    ) -> Coordinator<'a, FakeBackend, FakeDriver> {
+        let directory = temporary.path().join("run");
+        let store = open_or_create(&directory, binding.clone()).unwrap();
+        let context = RequestContext {
+            run_id: binding.run_id.clone(),
+            target: binding.target.clone(),
+            records_directory: temporary.path().join("records"),
+        };
+        Coordinator::new(driver, context, store, backend, driver_io).unwrap()
+    }
+
+    #[test]
+    fn simulated_clean_run_completes_all_nine_operations() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(coordinator.run().unwrap(), Progress::Completed);
+        assert_eq!(coordinator.journal().outcome, RunOutcome::Completed);
+        assert!(coordinator
+            .journal()
+            .phases
+            .iter()
+            .all(|phase| phase.state == PhaseState::Completed));
+        let (_, backend, driver_io) = coordinator.into_parts();
+        assert_eq!(backend.entered, journal::OPERATIONS);
+        assert_eq!(
+            driver_io.invoked,
+            [
+                "ios-prepare",
+                "ios-plan",
+                "ios-shrink",
+                "ios-collect-ticket",
+                "native-prove",
+                "linux-preflight",
+                "linux-apply",
+                "ios-verify",
+            ]
+        );
+    }
+
+    #[test]
+    fn approval_stops_before_mutation_dispatch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.approve = false;
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        let progress = coordinator.run().unwrap();
+        assert!(matches!(
+            progress,
+            Progress::ApprovalRequired {
+                operation: Operation::IosShrink,
+                ..
+            }
+        ));
+        let phase = coordinator.journal().phases.get(2).unwrap();
+        assert_eq!(phase.state, PhaseState::Pending);
+        assert!(phase.approval.is_none());
+        assert!(phase.attempts.is_empty());
+
+        coordinator.backend_mut().approve = true;
+        assert_eq!(coordinator.run().unwrap(), Progress::Completed);
+    }
+
+    #[test]
+    fn durable_approval_resumes_without_a_second_prompt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.approve = false;
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        let request_sha256 = match coordinator.run().unwrap() {
+            Progress::ApprovalRequired {
+                operation: Operation::IosShrink,
+                request_sha256,
+                ..
+            } => request_sha256,
+            progress => panic!("unexpected progress: {progress:?}"),
+        };
+        let (mut store, backend, driver_io) = coordinator.into_parts();
+        store
+            .approve(
+                Operation::IosShrink,
+                ApprovalBinding {
+                    request_sha256,
+                    receipt_sha256: D.into(),
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&temporary.path().join("run"), &binding).unwrap();
+        let context = RequestContext {
+            run_id: binding.run_id.clone(),
+            target: binding.target.clone(),
+            records_directory: temporary.path().join("records"),
+        };
+        let mut resumed = Coordinator::new(&driver, context, store, backend, driver_io).unwrap();
+        assert!(matches!(
+            resumed.run().unwrap(),
+            Progress::ApprovalRequired {
+                operation: Operation::LinuxApply,
+                ..
+            }
+        ));
+        assert_eq!(resumed.journal().phases[2].state, PhaseState::Completed);
+        resumed.backend_mut().approve = true;
+        assert_eq!(resumed.run().unwrap(), Progress::Completed);
+    }
+
+    #[test]
+    fn interrupted_mutation_resolves_from_authenticated_status() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let mut driver_io = FakeDriver::new(binding.clone());
+        driver_io.interrupt_once = Some("ios-shrink".into());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert!(coordinator.run().is_err());
+        let (store, backend, mut driver_io) = coordinator.into_parts();
+        drop(store);
+
+        let store = Store::open(&temporary.path().join("run"), &binding).unwrap();
+        assert_eq!(store.journal().outcome, RunOutcome::InspectionRequired);
+        driver_io.status_state = MutationState::Completed;
+        let context = RequestContext {
+            run_id: binding.run_id.clone(),
+            target: binding.target.clone(),
+            records_directory: temporary.path().join("records"),
+        };
+        let mut resumed = Coordinator::new(&driver, context, store, backend, driver_io).unwrap();
+        assert_eq!(resumed.run().unwrap(), Progress::Completed);
+        assert_eq!(
+            resumed.journal().phases[2].attempts[0]
+                .status
+                .as_ref()
+                .unwrap()
+                .state,
+            journal::RecordedMutationState::Completed
+        );
+    }
+
+    #[test]
+    fn not_started_status_requires_a_new_approval_and_intent() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let mut driver_io = FakeDriver::new(binding.clone());
+        driver_io.interrupt_once = Some("ios-shrink".into());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert!(coordinator.run().is_err());
+        let (store, backend, mut driver_io) = coordinator.into_parts();
+        drop(store);
+        let store = Store::open(&temporary.path().join("run"), &binding).unwrap();
+        driver_io.status_state = MutationState::NotStarted;
+        let context = RequestContext {
+            run_id: binding.run_id.clone(),
+            target: binding.target.clone(),
+            records_directory: temporary.path().join("records"),
+        };
+        let mut resumed = Coordinator::new(&driver, context, store, backend, driver_io).unwrap();
+        assert_eq!(resumed.run().unwrap(), Progress::Completed);
+        let attempts = &resumed.journal().phases[2].attempts;
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(
+            attempts[0].dispatch.intent_sha256,
+            attempts[1].dispatch.intent_sha256
+        );
+        assert_eq!(
+            attempts[0].status.as_ref().unwrap().state,
+            journal::RecordedMutationState::NotStarted
+        );
+    }
+
+    #[test]
+    fn corrupt_reopened_ticket_stops_before_native_handoff() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.corrupt_reopen = true;
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        let error = coordinator.run().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("reopened recovery ticket differs"));
+        assert_eq!(
+            coordinator
+                .journal()
+                .phases
+                .iter()
+                .find(|phase| phase.state != PhaseState::Completed)
+                .unwrap()
+                .operation,
+            Operation::NativeProve
+        );
+    }
+
+    #[test]
+    fn provider_swap_is_rejected_on_resume() {
+        let temporary = tempfile::tempdir().unwrap();
+        let expected = binding();
+        let directory = temporary.path().join("run");
+        drop(Store::create(&directory, expected.clone()).unwrap());
+        let mut swapped = expected;
+        swapped.routes.native.provider.revision = "f".repeat(40);
+        swapped.routes.native.boot_payload_sha256 =
+            journal::native_boot_payload_sha256(&swapped).unwrap();
+        assert!(Store::open(&directory, &swapped).is_err());
+    }
+
+    #[test]
+    fn explicit_handoff_leaves_the_phase_pending() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.handoff_once = Some(Operation::NativeProve);
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(
+            coordinator.run().unwrap(),
+            Progress::HandoffRequired {
+                operation: Operation::NativeProve,
+                route: "p105-resize-native".into(),
+            }
+        );
+        assert_eq!(
+            coordinator
+                .journal()
+                .phases
+                .iter()
+                .find(|phase| phase.state != PhaseState::Completed)
+                .unwrap()
+                .state,
+            PhaseState::Pending
+        );
+        assert_eq!(coordinator.run().unwrap(), Progress::Completed);
+    }
+
+    #[test]
+    fn changed_linux_boot_repeats_preflight_before_approval() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.linux_apply_boot = Some(F.into());
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(coordinator.run().unwrap(), Progress::Completed);
+        let (_, _, driver_io) = coordinator.into_parts();
+        assert_eq!(
+            driver_io
+                .invoked
+                .iter()
+                .filter(|operation| operation.as_str() == "linux-preflight")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn request_hash_and_intent_are_stable_and_distinct() {
+        let value = json!({"z": [3, {"b": 2, "a": 1}], "a": true});
+        let reordered = json!({"a": true, "z": [3, {"a": 1, "b": 2}]});
+        assert_eq!(
+            request_sha256(&value).unwrap(),
+            request_sha256(&reordered).unwrap()
+        );
+        assert_eq!(request_sha256(&value).unwrap().len(), 64);
+
+        let values: BTreeSet<_> = [A, B, C, D, E, F].into_iter().collect();
+        assert_eq!(values.len(), 6);
+    }
+}
