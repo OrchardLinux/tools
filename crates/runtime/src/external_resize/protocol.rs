@@ -6,7 +6,7 @@
 //! before any coordinator may act on the reported state.
 use super::artifact::Driver;
 use orchard_cache::{Code, Context, Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -31,6 +31,7 @@ pub struct Terminal {
     pub ssh_config_sha256: Option<String>,
     pub observed_identity: Option<Value>,
     pub intent_receipt_sha256: Option<String>,
+    pub dispatch_intent_sha256: Option<String>,
     pub ledger_key: Option<String>,
     pub mutation_count: u32,
     pub dispatch_state: String,
@@ -57,6 +58,14 @@ pub enum MutationState {
     InspectionRequired,
 }
 
+/// The live Linux block provider which supplied updater evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProvider {
+    pub name: String,
+    pub dev: String,
+}
+
 /// Authenticated, plan-bound state returned by the driver's `status`
 /// operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +83,9 @@ pub struct MutationStatus {
     pub issues: Vec<String>,
     pub orchard_recovery_revision: Option<String>,
     pub storage_fence_sha256: Option<String>,
+    pub update_request_sha256: Option<String>,
+    pub update_capabilities_sha256: Option<String>,
+    pub update_provider: Option<UpdateProvider>,
     pub receipt_sha256: String,
 }
 
@@ -106,6 +118,7 @@ struct TerminalEvent {
     ssh_config_sha256: Option<String>,
     observed_identity: Option<Value>,
     intent_receipt_sha256: Option<String>,
+    dispatch_intent_sha256: RequiredNullable<String>,
     ledger_key: Option<String>,
     mutation_count: u32,
     dispatch_state: String,
@@ -116,6 +129,10 @@ struct TerminalEvent {
     message: Option<String>,
     receipt_sha256: String,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct RequiredNullable<T>(Option<T>);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +152,9 @@ struct MutationReceipt {
     issues: Vec<String>,
     orchard_recovery_revision: Option<String>,
     storage_fence_sha256: Option<String>,
+    update_request_sha256: Option<String>,
+    update_capabilities_sha256: Option<String>,
+    update_provider: Option<UpdateProvider>,
     receipt_sha256: String,
 }
 
@@ -193,6 +213,15 @@ pub fn mutation_status(
         .cloned()
         .ok_or_else(|| format_error("the resize driver status has no mutation receipt"))?;
     verify_receipt(&value, "mutation status")?;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| format_error("the mutation status is not an object"))?;
+    let updater_fields_present = [
+        "update_request_sha256",
+        "update_capabilities_sha256",
+        "update_provider",
+    ]
+    .map(|field| fields.contains_key(field));
     let receipt: MutationReceipt = serde_json::from_value(value).map_err(|error| {
         format_error(format!("the mutation status fields are invalid: {error}"))
     })?;
@@ -205,6 +234,13 @@ pub fn mutation_status(
             "the mutation status is bound to different work",
         ));
     }
+    if terminal.dispatch_intent_sha256.as_deref()
+        != Some(receipt.dispatch_intent_sha256.as_str())
+    {
+        return Err(format_error(
+            "the mutation status names a different dispatch intent",
+        ));
+    }
     require_sha(&receipt.dispatch_intent_sha256, "mutation dispatch intent")?;
     require_sha(&receipt.observation_sha256, "mutation observation")?;
     require_sha(&receipt.ledger_key, "mutation ledger key")?;
@@ -212,6 +248,11 @@ pub fn mutation_status(
         (&receipt.intent_receipt_sha256, "intent receipt"),
         (&receipt.terminal_receipt_sha256, "terminal receipt"),
         (&receipt.local_intent_sha256, "local intent"),
+        (&receipt.update_request_sha256, "Linux update request"),
+        (
+            &receipt.update_capabilities_sha256,
+            "Linux update capabilities",
+        ),
     ] {
         if let Some(value) = value {
             require_sha(value, name)?;
@@ -264,7 +305,12 @@ pub fn mutation_status(
     }
     match expected_operation {
         "ios-shrink" => {
-            if receipt.orchard_recovery_revision.is_some() || receipt.storage_fence_sha256.is_some()
+            if updater_fields_present.into_iter().any(|present| present)
+                || receipt.orchard_recovery_revision.is_some()
+                || receipt.storage_fence_sha256.is_some()
+                || receipt.update_request_sha256.is_some()
+                || receipt.update_capabilities_sha256.is_some()
+                || receipt.update_provider.is_some()
             {
                 return Err(format_error(
                     "the iOS mutation receipt contains Linux evidence",
@@ -272,6 +318,11 @@ pub fn mutation_status(
             }
         }
         "linux-apply" => {
+            if updater_fields_present.into_iter().any(|present| !present) {
+                return Err(format_error(
+                    "the Linux mutation receipt omits updater evidence fields",
+                ));
+            }
             let revision = receipt
                 .orchard_recovery_revision
                 .as_deref()
@@ -288,6 +339,18 @@ pub fn mutation_status(
                 return Err(format_error(
                     "the Linux mutation receipt differs from the verified recovery pins",
                 ));
+            }
+            if receipt.state != MutationState::InspectionRequired
+                && (receipt.update_request_sha256.is_none()
+                    || receipt.update_capabilities_sha256.is_none()
+                    || receipt.update_provider.is_none())
+            {
+                return Err(format_error(
+                    "the definitive Linux mutation receipt lacks updater evidence",
+                ));
+            }
+            if let Some(provider) = &receipt.update_provider {
+                validate_update_provider(provider)?;
             }
         }
         _ => return Err(format_error("the mutation operation is unsupported")),
@@ -306,6 +369,9 @@ pub fn mutation_status(
         issues: receipt.issues,
         orchard_recovery_revision: receipt.orchard_recovery_revision,
         storage_fence_sha256: receipt.storage_fence_sha256,
+        update_request_sha256: receipt.update_request_sha256,
+        update_capabilities_sha256: receipt.update_capabilities_sha256,
+        update_provider: receipt.update_provider,
         receipt_sha256: receipt.receipt_sha256,
     })
 }
@@ -443,6 +509,9 @@ fn validate_output(
         .as_str()
         .expect("validated operation");
     let target = &request_object["target"];
+    let dispatch_intent_sha256 = request_object
+        .get("dispatch_intent_sha256")
+        .and_then(Value::as_str);
     let request_sha256 = &binding.request_sha256;
     if lines.len() == 2 {
         let event_value = parse_canonical_line(lines[0], "running event")?;
@@ -476,6 +545,7 @@ fn validate_output(
         || terminal.request_sha256 != *request_sha256
         || terminal.ticket_sha256 != binding.ticket_sha256
         || terminal.ssh_config_sha256 != binding.ssh_config_sha256
+        || terminal.dispatch_intent_sha256.0.as_deref() != dispatch_intent_sha256
         || terminal.completed_at_ns == 0
         || terminal.automatic_retry
     {
@@ -485,6 +555,7 @@ fn validate_output(
         (&terminal.ticket_sha256, "ticket"),
         (&terminal.ssh_config_sha256, "SSH config"),
         (&terminal.intent_receipt_sha256, "intent receipt"),
+        (&terminal.dispatch_intent_sha256.0, "dispatch intent"),
         (&terminal.ledger_key, "ledger key"),
     ] {
         if let Some(value) = value {
@@ -539,6 +610,7 @@ fn validate_output(
             ssh_config_sha256: terminal.ssh_config_sha256,
             observed_identity: terminal.observed_identity,
             intent_receipt_sha256: terminal.intent_receipt_sha256,
+            dispatch_intent_sha256: terminal.dispatch_intent_sha256.0,
             ledger_key: terminal.ledger_key,
             mutation_count: terminal.mutation_count,
             dispatch_state: terminal.dispatch_state,
@@ -585,14 +657,22 @@ fn validate_request(driver: &Driver, request: &Value, bytes: &[u8]) -> Result<()
             "the resize driver request lacks its protocol identity",
         ));
     }
-    if object.get("operation").and_then(Value::as_str) == Some("status") {
-        let intent = object
-            .get("dispatch_intent_sha256")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                format_error("the resize driver status request lacks its dispatch intent")
-            })?;
-        require_sha(intent, "status dispatch intent")?;
+    let operation = object["operation"].as_str().expect("validated operation");
+    let dispatch_intent = object
+        .get("dispatch_intent_sha256")
+        .and_then(Value::as_str);
+    if matches!(operation, "ios-shrink" | "linux-apply" | "status") {
+        let intent = dispatch_intent.ok_or_else(|| {
+            format_error("the resize driver mutation or status request lacks its dispatch intent")
+        })?;
+        require_sha(intent, "dispatch intent")?;
+    } else if object
+        .get("dispatch_intent_sha256")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format_error(
+            "a read-only resize driver request carries a dispatch intent",
+        ));
     }
     let target = object["target"]
         .as_object()
@@ -684,6 +764,21 @@ fn canonical_ecid(value: &str) -> bool {
         return false;
     }
     u64::from_str_radix(hex, 16).is_ok_and(|number| format!("0x{number:x}") == value)
+}
+
+fn validate_update_provider(provider: &UpdateProvider) -> Result<()> {
+    let valid_dev = provider.dev.split_once(':').is_some_and(|(major, minor)| {
+        !major.is_empty()
+            && !minor.is_empty()
+            && major.bytes().all(|byte| byte.is_ascii_digit())
+            && minor.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if provider.name != "applesftl0" || !valid_dev {
+        return Err(format_error(
+            "the Linux mutation receipt names another update provider",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_canonical_line(line: &[u8], name: &str) -> Result<Value> {
@@ -899,6 +994,7 @@ mod tests {
         });
         let terminal = with_receipt(json!({
             "automatic_retry": false, "completed_at_ns": 1, "dispatch_state": "not-started",
+            "dispatch_intent_sha256": HASH,
             "intent_receipt_sha256": null, "kind": "resize-hfs.driver.terminal.v1",
             "ledger_key": null, "message": null, "mutation_count": 0,
             "needs_action": if state == "inspection-required" { Some("inspect-media") } else { None },
@@ -1041,6 +1137,17 @@ mod tests {
             .remove("dispatch_intent_sha256");
         let bytes = canonical_bytes(&request).unwrap();
         assert!(validate_request(&driver, &request, &bytes).is_err());
+
+        for operation in ["ios-shrink", "linux-apply"] {
+            request["operation"] = Value::String(operation.into());
+            let bytes = canonical_bytes(&request).unwrap();
+            assert!(validate_request(&driver, &request, &bytes).is_err());
+        }
+
+        request["operation"] = Value::String("ios-plan".into());
+        request["dispatch_intent_sha256"] = Value::String(HASH.into());
+        let bytes = canonical_bytes(&request).unwrap();
+        assert!(validate_request(&driver, &request, &bytes).is_err());
     }
 
     fn linux_receipt(revision: &str, fence: &str) -> Value {
@@ -1052,7 +1159,10 @@ mod tests {
             "observation_sha256": HASH,
             "operation": "linux-apply", "orchard_recovery_revision": revision,
             "plan_id": PLAN, "schema": 1, "state": "completed",
-            "storage_fence_sha256": fence, "terminal_receipt_sha256": HASH
+            "storage_fence_sha256": fence, "terminal_receipt_sha256": HASH,
+            "update_capabilities_sha256": HASH,
+            "update_provider": {"dev": "8:0", "name": "applesftl0"},
+            "update_request_sha256": HASH
         }))
     }
 
@@ -1064,15 +1174,205 @@ mod tests {
             &driver.orchard_recovery_revision,
             &driver.storage_fence_sha256,
         );
+        let status =
+            mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).unwrap();
+        assert_eq!(status.state, MutationState::Completed);
+        assert_eq!(status.update_request_sha256.as_deref(), Some(HASH));
+        assert_eq!(status.update_capabilities_sha256.as_deref(), Some(HASH));
         assert_eq!(
-            mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN)
-                .unwrap()
-                .state,
-            MutationState::Completed
+            status.update_provider,
+            Some(UpdateProvider {
+                name: "applesftl0".into(),
+                dev: "8:0".into(),
+            })
         );
         invocation.terminal.result.as_mut().unwrap()["mutationStatus"] =
             linux_receipt(&"d".repeat(40), &driver.storage_fence_sha256);
         assert!(mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).is_err());
+    }
+
+    #[test]
+    fn linux_definitive_status_requires_canonical_updater_evidence() {
+        let driver = test_driver();
+        for field in [
+            "update_request_sha256",
+            "update_capabilities_sha256",
+            "update_provider",
+        ] {
+            let mut invocation = validated("completed");
+            let mut receipt = linux_receipt(
+                &driver.orchard_recovery_revision,
+                &driver.storage_fence_sha256,
+            );
+            receipt.as_object_mut().unwrap().remove(field);
+            let body = receipt.as_object_mut().unwrap();
+            body.remove("receipt_sha256");
+            let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+            body.insert("receipt_sha256".into(), Value::String(digest));
+            invocation.terminal.result.as_mut().unwrap()["mutationStatus"] = receipt;
+            assert!(mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).is_err());
+        }
+
+        for provider in [
+            json!({"dev": "8:a", "name": "applesftl0"}),
+            json!({"dev": "8:0", "name": "another-device"}),
+            json!({"dev": "8", "name": "applesftl0"}),
+        ] {
+            let mut invocation = validated("completed");
+            let mut receipt = linux_receipt(
+                &driver.orchard_recovery_revision,
+                &driver.storage_fence_sha256,
+            );
+            receipt["update_provider"] = provider;
+            let body = receipt.as_object_mut().unwrap();
+            body.remove("receipt_sha256");
+            let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+            body.insert("receipt_sha256".into(), Value::String(digest));
+            invocation.terminal.result.as_mut().unwrap()["mutationStatus"] = receipt;
+            assert!(mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).is_err());
+        }
+    }
+
+    #[test]
+    fn linux_inspection_keeps_present_null_updater_fields() {
+        let driver = test_driver();
+        let mut invocation = validated("inspection-required");
+        let mut receipt = linux_receipt(
+            &driver.orchard_recovery_revision,
+            &driver.storage_fence_sha256,
+        );
+        receipt["state"] = Value::String("inspection-required".into());
+        receipt["update_request_sha256"] = Value::Null;
+        receipt["update_capabilities_sha256"] = Value::Null;
+        receipt["update_provider"] = Value::Null;
+        let body = receipt.as_object_mut().unwrap();
+        body.remove("receipt_sha256");
+        let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+        body.insert("receipt_sha256".into(), Value::String(digest));
+        invocation.terminal.result.as_mut().unwrap()["mutationStatus"] = receipt.clone();
+        let status =
+            mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).unwrap();
+        assert!(status.update_request_sha256.is_none());
+        assert!(status.update_capabilities_sha256.is_none());
+        assert!(status.update_provider.is_none());
+
+        receipt.as_object_mut().unwrap().remove("update_provider");
+        let body = receipt.as_object_mut().unwrap();
+        body.remove("receipt_sha256");
+        let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+        body.insert("receipt_sha256".into(), Value::String(digest));
+        invocation.terminal.result.as_mut().unwrap()["mutationStatus"] = receipt;
+        assert!(mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).is_err());
+    }
+
+    #[test]
+    fn linux_not_started_status_retains_updater_evidence() {
+        let driver = test_driver();
+        let mut invocation = validated("not-started");
+        let mut receipt = linux_receipt(
+            &driver.orchard_recovery_revision,
+            &driver.storage_fence_sha256,
+        );
+        receipt["state"] = Value::String("not-started".into());
+        receipt["mutation_count"] = Value::from(0);
+        receipt["intent_receipt_sha256"] = Value::Null;
+        receipt["terminal_receipt_sha256"] = Value::Null;
+        let body = receipt.as_object_mut().unwrap();
+        body.remove("receipt_sha256");
+        let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+        body.insert("receipt_sha256".into(), Value::String(digest));
+        invocation.terminal.result.as_mut().unwrap()["mutationStatus"] = receipt;
+        let status =
+            mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).unwrap();
+        assert_eq!(status.state, MutationState::NotStarted);
+        assert_eq!(status.update_request_sha256.as_deref(), Some(HASH));
+        assert_eq!(status.update_capabilities_sha256.as_deref(), Some(HASH));
+        assert_eq!(status.update_provider.unwrap().dev, "8:0");
+    }
+
+    #[test]
+    fn mutation_status_is_bound_to_the_terminal_dispatch_intent() {
+        let mut invocation = validated("completed");
+        let receipt = invocation.terminal.result.as_mut().unwrap()["mutationStatus"]
+            .as_object_mut()
+            .unwrap();
+        receipt.insert("dispatch_intent_sha256".into(), Value::String("c".repeat(64)));
+        receipt.remove("receipt_sha256");
+        let digest = hex_digest(&canonical_bytes(&Value::Object(receipt.clone())).unwrap());
+        receipt.insert("receipt_sha256".into(), Value::String(digest));
+        assert!(mutation_status(&test_driver(), &invocation.terminal, "ios-shrink", PLAN).is_err());
+    }
+
+    #[test]
+    fn terminal_dispatch_intent_is_required_and_bound_to_the_request() {
+        for replacement in [None, Some(Value::String("c".repeat(64)))] {
+            let mut output = transcript("completed");
+            let mut lines: Vec<Value> = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            let body = lines[1].as_object_mut().unwrap();
+            match replacement.clone() {
+                Some(value) => {
+                    body.insert("dispatch_intent_sha256".into(), value);
+                }
+                None => {
+                    body.remove("dispatch_intent_sha256");
+                }
+            }
+            body.remove("receipt_sha256");
+            let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+            body.insert("receipt_sha256".into(), Value::String(digest));
+            output.stdout = lines
+                .into_iter()
+                .flat_map(|line| {
+                    let mut bytes = canonical_bytes(&line).unwrap();
+                    bytes.push(b'\n');
+                    bytes
+                })
+                .collect();
+            assert!(validate_output(&request(), &binding(), output).is_err());
+        }
+    }
+
+    #[test]
+    fn read_only_terminal_carries_an_explicit_null_dispatch_intent() {
+        let driver = test_driver();
+        let mut request = request();
+        request["operation"] = Value::String("ios-plan".into());
+        request.as_object_mut().unwrap().remove("dispatch_intent_sha256");
+        let request_bytes = canonical_bytes(&request).unwrap();
+        validate_request(&driver, &request, &request_bytes).unwrap();
+
+        let mut output = transcript("completed");
+        let mut lines: Vec<Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        lines[0]["operation"] = Value::String("ios-plan".into());
+        lines[0]["phase"] = Value::String("ios-plan".into());
+        lines[1]["operation"] = Value::String("ios-plan".into());
+        lines[1]["phase"] = Value::String("ios-plan".into());
+        lines[1]["dispatch_intent_sha256"] = Value::Null;
+        lines[1]["result"] = Value::Null;
+        let body = lines[1].as_object_mut().unwrap();
+        body.remove("receipt_sha256");
+        let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+        body.insert("receipt_sha256".into(), Value::String(digest));
+        output.stdout = lines
+            .into_iter()
+            .flat_map(|line| {
+                let mut bytes = canonical_bytes(&line).unwrap();
+                bytes.push(b'\n');
+                bytes
+            })
+            .collect();
+        let invocation = validate_output(&request, &binding(), output).unwrap();
+        assert!(invocation.terminal.dispatch_intent_sha256.is_none());
     }
 
     #[test]

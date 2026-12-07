@@ -2248,6 +2248,15 @@ mod tests {
                 .then(|| binding().release.orchard_recovery_revision),
             storage_fence_sha256: (operation_kind == Operation::LinuxApply)
                 .then(|| binding().release.storage_fence_sha256),
+            update_request_sha256: (operation_kind == Operation::LinuxApply).then(|| A.into()),
+            update_capabilities_sha256: (operation_kind == Operation::LinuxApply)
+                .then(|| B.into()),
+            update_provider: (operation_kind == Operation::LinuxApply).then(|| {
+                super::super::protocol::UpdateProvider {
+                    name: "applesftl0".into(),
+                    dev: "8:0".into(),
+                }
+            }),
             receipt_sha256: C.into(),
         }
     }
