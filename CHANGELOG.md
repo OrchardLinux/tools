@@ -16,6 +16,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   while iOS was writing to it. When it is refused, the message says why:
   iOS runs from it, boots from it, would revert to it, or its details could
   not be read. The device's log lists every snapshot it found.
+- On iOS 12 and 13 (the Amethyst route) the Storage access pages no longer
+  tell you to reopen Orchard Installer within 20 seconds: that applies only
+  where the screen restarts before access, which Amethyst never does.
 
 ## [0.3.20] - 2026-12-05
 
