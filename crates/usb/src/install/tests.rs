@@ -58,6 +58,7 @@ struct Seen {
     staged: Vec<(String, Vec<u8>)>,
     streamed: Vec<u8>,
     plan: Option<Value>,
+    plan_payload: Option<Vec<u8>>,
     data_frames: Vec<usize>,
     writes: Vec<(u8, usize)>,
 }
@@ -108,6 +109,7 @@ fn fake_for_board(script: Script, board: Option<&str>) -> (Session, Arc<Mutex<Se
                     0x02 => reply(&dev_tx, 0x81, &json!({"disk": {"bytes": 128_000_000_000u64}, "partitions": [], "free": []})),
                     0x04 if script.refuse_plan => reply(&dev_tx, 0x82, &json!({"code": "layout-changed", "message": "the table changed"})),
                     0x04 => {
+                        record.lock().unwrap().plan_payload = Some(payload);
                         record.lock().unwrap().plan = Some(body);
                         reply(&dev_tx, 0x81, &json!({"root": "/dev/nvme0n1p5", "boot": "/dev/nvme0n1p4"}));
                     }
@@ -167,6 +169,43 @@ fn inspect_and_plan_round_trip() {
     let nodes = s.plan(&json!({"version": 2, "root": {"blocks": 1}})).unwrap();
     assert_eq!(nodes["root"], "/dev/nvme0n1p5");
     assert_eq!(seen.lock().unwrap().plan.as_ref().unwrap()["version"], 2);
+}
+
+#[test]
+fn encoded_plan_bytes_are_sent_without_reserializing() {
+    let (mut session, seen) = fake(ok());
+    let payload = br#"{ "version": 1 }"#;
+    session.plan_payload(payload).unwrap();
+    assert_eq!(seen.lock().unwrap().plan_payload.as_deref(), Some(payload.as_slice()));
+}
+
+#[test]
+fn plan_evidence_is_optional_and_preserved() {
+    let digest = "2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8";
+    let info: Info = serde_json::from_value(json!({
+        "protocol": 1,
+        "ecid": "1a2b",
+        "board": "p105ap",
+        "boot_id": "boot-a",
+        "phase": "planned",
+        "plan_sha256": digest,
+        "staged": [],
+        "stream": null,
+        "record": null,
+        "error": null
+    }))
+    .unwrap();
+    assert_eq!(info.plan_sha256.as_deref(), Some(digest));
+    let done = Event::parse(json!({"event": "done", "plan_sha256": digest, "record": {"entry": "omarchy-a-x"}}));
+    assert!(matches!(
+        done,
+        Event::Done { plan_sha256: Some(found), record }
+            if found == digest && record["entry"] == "omarchy-a-x"
+    ));
+    assert!(matches!(
+        Event::parse(json!({"event": "done", "record": {}})),
+        Event::Done { plan_sha256: None, .. }
+    ));
 }
 
 #[test]
@@ -245,13 +284,13 @@ fn stream_reports_progress_steps_and_the_record_as_events() {
     // The finishing steps and `done` come after the last answer, with no
     // request in flight (as in a real install): they must arrive by themselves.
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !events.lock().unwrap().iter().any(|e| matches!(e, Event::Done(_))) && std::time::Instant::now() < deadline {
+    while !events.lock().unwrap().iter().any(|e| matches!(e, Event::Done { .. })) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     let events = events.lock().unwrap();
     assert!(events.iter().any(|e| matches!(e, Event::Stream { written, .. } if *written as usize == image.len())));
     assert!(events.contains(&Event::Step("account".into())));
-    assert!(events.iter().any(|e| matches!(e, Event::Done(r) if r["entry"] == "omarchy-a-x")));
+    assert!(events.iter().any(|e| matches!(e, Event::Done { plan_sha256: None, record } if record["entry"] == "omarchy-a-x")));
     assert!(events.iter().any(|e| matches!(e, Event::Heartbeat { phase: Phase::Ready })));
 }
 

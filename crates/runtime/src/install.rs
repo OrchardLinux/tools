@@ -332,7 +332,7 @@ impl Worker {
                     eprintln!("{} timing: finishing step {step}", stamp());
                     Event::InstallStep(step.clone())
                 }
-                proto::Event::Done(_) => {
+                proto::Event::Done { .. } => {
                     eprintln!("{} timing: done", stamp());
                     // The install system unmounted the disk before it said so: all of it is in the file.
                     if let Some(stop) = &disk_stop {
@@ -804,6 +804,7 @@ mod install_system_tests {
             board: board.into(),
             boot_id: "boot".into(),
             phase: Phase::Ready,
+            plan_sha256: None,
             staged: Vec::new(),
             stream: None,
             record: None,

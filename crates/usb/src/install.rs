@@ -159,6 +159,10 @@ pub struct Info {
     pub board: String,
     pub boot_id: String,
     pub phase: Phase,
+    /// SHA-256 of the exact accepted Plan payload. Protocol-1 receivers
+    /// before the plan-evidence extension omit it.
+    #[serde(default)]
+    pub plan_sha256: Option<String>,
     #[serde(default)]
     pub staged: Vec<String>,
     pub stream: Option<Streaming>,
@@ -175,7 +179,7 @@ pub enum Event {
     /// A finishing step started: `filesystem`, `layer`, `kernel`, `firmware`,
     /// `account`, `entry` or `sync`.
     Step(String),
-    Done(Value),
+    Done { plan_sha256: Option<String>, record: Value },
     Failed(Refusal),
     /// An event this host doesn't know; newer receivers may send more.
     Other(Value),
@@ -196,7 +200,10 @@ impl Event {
                 _ => Event::Other(value),
             },
             Some("step") => Event::Step(text("step")),
-            Some("done") => Event::Done(get("record").unwrap_or(Value::Null)),
+            Some("done") => Event::Done {
+                plan_sha256: get("plan_sha256").and_then(|digest| digest.as_str().map(str::to_owned)),
+                record: get("record").unwrap_or(Value::Null),
+            },
             Some("failed") => Event::Failed(Refusal { code: text("code"), message: text("message") }),
             _ => Event::Other(value),
         }
@@ -400,6 +407,12 @@ impl Session {
         self.answer(action)
     }
 
+    /// The exact bytes sent as a Plan payload. A guarded install hashes this
+    /// value and sends the same value with [`Session::plan_payload`].
+    pub fn encode_plan(plan: &Value) -> Vec<u8> {
+        plan.to_string().into_bytes()
+    }
+
     /// The device's state. Checks the protocol version first.
     pub fn info(&mut self) -> Result<Info, Failure> {
         let value = self.request("info", Type::Info, &serde_json::json!({}))?;
@@ -418,7 +431,14 @@ impl Session {
     /// table, writes the new one and answers the new partitions' nodes
     /// (`{"root", "boot"}`).
     pub fn plan(&mut self, plan: &Value) -> Result<Value, Failure> {
-        self.request("plan", Type::Plan, plan)
+        self.plan_payload(&Self::encode_plan(plan))
+    }
+
+    /// Hands over an already encoded Plan. This keeps the receiver's digest
+    /// bound to the same bytes the guarded host retained.
+    pub fn plan_payload(&mut self, payload: &[u8]) -> Result<Value, Failure> {
+        self.send("plan", Type::Plan, payload)?;
+        self.answer("plan")
     }
 
     /// Stages a file under `name`; `sha256` is what the device checks.
