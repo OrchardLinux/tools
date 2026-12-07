@@ -9,6 +9,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- `orchard` and the installer are about 26 MB smaller per architecture (`orchard-macos` from 68 MB to about 16 MB): the iPad companion inside them is now compressed, so `orchard update` on macOS works again from v0.3.20 and earlier.
+
 ### Installer and launcher
 
 - On iPads and iPhones with iOS 12 to 14, removing the system snapshot

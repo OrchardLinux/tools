@@ -1,7 +1,8 @@
 //! Packs the companion built for iOS (companion/out, or the directory named
 //! by ORCHARD_COMPANION, e.g. a macOS build's copy on a Linux builder) into
-//! the installer. Without one the installer still builds; building the iPadOS
-//! overlay then says the companion is missing.
+//! the installer, as a zstd-compressed tar archive. Without one the installer
+//! still builds; building the iPadOS overlay then says the companion is
+//! missing.
 use std::path::{Path, PathBuf};
 
 fn files(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) {
@@ -31,6 +32,18 @@ fn main() {
     let entries: Vec<orchard_formats::tar::Entry> =
         list.iter().map(|(p, d)| orchard_formats::tar::Entry { path: p, mode: 0o644, data: d }).collect();
     let tar = if entries.is_empty() { Vec::new() } else { orchard_formats::tar::write(&entries).expect("companion archive") };
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("companion.tar");
-    std::fs::write(out, tar).unwrap();
+    let packed = if tar.is_empty() { tar } else { compress(&tar) };
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("companion.tar.zst");
+    std::fs::write(out, packed).unwrap();
+}
+
+// The archive holds whole files more than once (each host's build carries the
+// same resources, the helper and Apple's Swift runtime), megabytes apart:
+// long-distance matching finds them, zstd's default window does not.
+fn compress(tar: &[u8]) -> Vec<u8> {
+    use zstd::zstd_safe::CParameter;
+    let mut compressor = zstd::bulk::Compressor::new(19).expect("zstd");
+    compressor.set_parameter(CParameter::EnableLongDistanceMatching(true)).expect("zstd long-distance matching");
+    compressor.set_parameter(CParameter::WindowLog(27)).expect("zstd window");
+    compressor.compress(tar).expect("companion archive compression")
 }
