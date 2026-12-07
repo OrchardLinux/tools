@@ -319,6 +319,9 @@ pub struct InstallPartitionBinding {
 pub struct InstallLayoutBinding {
     pub installed_evidence: String,
     pub plan_sha256: String,
+    pub entry_id: String,
+    pub image_sha256: String,
+    pub layer_sha256: String,
     pub hfs_plan_id: String,
     pub recovery_plan_id: String,
     pub ticket_sha256: String,
@@ -2113,6 +2116,8 @@ fn validate_ticket(ticket: &TicketBinding) -> Result<()> {
 fn validate_install_layout(layout: &InstallLayoutBinding) -> Result<()> {
     for (digest, name) in [
         (&layout.plan_sha256, "Orchard Plan payload"),
+        (&layout.image_sha256, "installed image"),
+        (&layout.layer_sha256, "installed platform layer"),
         (&layout.hfs_plan_id, "install HFS plan"),
         (&layout.recovery_plan_id, "install recovery plan"),
         (&layout.ticket_sha256, "install recovery ticket"),
@@ -2135,6 +2140,15 @@ fn validate_install_layout(layout: &InstallLayoutBinding) -> Result<()> {
         return Err(format_error(
             "the P105 install lacks its autonomous split evidence profile",
         ));
+    }
+    if layout.entry_id.is_empty()
+        || layout.entry_id.len() > 64
+        || !layout
+            .entry_id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(format_error("the P105 install entry ID is invalid"));
     }
     if layout.table.path != "/dev/applesftl0"
         || layout.table.kind != "lwvm"
@@ -2994,6 +3008,9 @@ mod tests {
         InstallLayoutBinding {
             installed_evidence: "p105-autonomous-v1".into(),
             plan_sha256: A.into(),
+            entry_id: "omarchy-a".into(),
+            image_sha256: B.into(),
+            layer_sha256: C.into(),
             hfs_plan_id: B.into(),
             recovery_plan_id: E.into(),
             ticket_sha256: A.into(),

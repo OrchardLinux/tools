@@ -18,6 +18,7 @@ pub mod external_resize;
 pub mod flags;
 pub mod ibss;
 pub mod install;
+pub mod install_guard;
 pub mod install_plan_digest;
 pub use orchard_boards::kernel_package;
 pub mod launcher;

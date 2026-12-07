@@ -526,9 +526,7 @@ pub fn admit_p105_install_layout(
     layout: &Layout,
     plan_payload: &[u8],
 ) -> Result<InstallLayoutBinding> {
-    validate_target(target)?;
-    validate_collected_ticket(ticket, target)?;
-    validate_live_install_layout(ticket, layout)?;
+    validate_p105_install_preimage(ticket, target, layout)?;
     if plan_payload.is_empty() || plan_payload.len() > 4 << 20 {
         return Err(format_error(
             "the Orchard install Plan payload size is invalid",
@@ -548,6 +546,20 @@ pub fn admit_p105_install_layout(
             "the Orchard install Plan lacks the qualified P105 policy",
         ));
     }
+    let plan_text = |member: &str, field: &str| {
+        object
+            .get(member)
+            .and_then(Value::as_object)
+            .and_then(|value| value.get(field))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format_error(format!("the Orchard install Plan lacks {member}.{field}")))
+    };
+    let entry_id = plan_text("entry", "id")?;
+    let image_sha256 = plan_text("image", "sha256")?;
+    let layer_sha256 = plan_text("layer", "sha256")?;
+    require_sha(&image_sha256, "installed image")?;
+    require_sha(&layer_sha256, "installed platform layer")?;
     let disk: InstallDiskPlan = plan_member(object, "disk")?;
     let root: InstallRootPlan = plan_member(object, "root")?;
     let boot: InstallBootPlan = plan_member(object, "boot")?;
@@ -621,6 +633,9 @@ pub fn admit_p105_install_layout(
     Ok(InstallLayoutBinding {
         installed_evidence: "p105-autonomous-v1".into(),
         plan_sha256: hex_digest(plan_payload),
+        entry_id,
+        image_sha256,
+        layer_sha256,
         hfs_plan_id: ticket.verified.resize_plan_id.clone(),
         recovery_plan_id: ticket.verified.recovery_plan_id.clone(),
         ticket_sha256: ticket.verified.ticket_sha256.clone(),
@@ -675,6 +690,19 @@ pub fn admit_p105_install_layout(
             label: String::new(),
         },
     })
+}
+
+/// Admits the live count-three P105 table before the receiver accepts its
+/// count-four install Plan. This is read-only and binds the complete inspect
+/// result to the retained allocated-ticket bytes.
+pub fn validate_p105_install_preimage(
+    ticket: &CollectedTicket,
+    target: &TargetBinding,
+    layout: &Layout,
+) -> Result<()> {
+    validate_target(target)?;
+    validate_collected_ticket(ticket, target)?;
+    validate_live_install_layout(ticket, layout)
 }
 
 fn validate_collected_ticket(ticket: &CollectedTicket, target: &TargetBinding) -> Result<()> {
@@ -2414,8 +2442,8 @@ mod tests {
                 image_expanded: 1 << 30,
                 layer_expanded: 1 << 20,
             },
-            json!({"bytes": 1}),
-            json!({"path": "/run/orchard/layer"}),
+            json!({"bytes": 1, "sha256": A}),
+            json!({"path": "/run/orchard/layer", "sha256": C}),
             install_plan::entry("Omarchy A", None, "s5l8942x-p105"),
             None,
             None,

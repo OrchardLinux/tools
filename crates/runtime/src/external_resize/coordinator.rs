@@ -1100,6 +1100,9 @@ mod tests {
         InstallLayoutBinding {
             installed_evidence: "p105-autonomous-v1".into(),
             plan_sha256: A.into(),
+            entry_id: "omarchy-a".into(),
+            image_sha256: B.into(),
+            layer_sha256: C.into(),
             hfs_plan_id: ticket.resize_plan_id.clone(),
             recovery_plan_id: ticket.recovery_plan_id.clone(),
             ticket_sha256: ticket.ticket_sha256.clone(),
