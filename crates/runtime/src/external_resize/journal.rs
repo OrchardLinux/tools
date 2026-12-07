@@ -195,6 +195,7 @@ pub struct NativeInputsBinding {
 pub struct NativeRouteBinding {
     pub name: String,
     pub provider: ProviderBinding,
+    pub launch_contract_sha256: String,
     pub materialization: NativeMaterializationBinding,
     pub launcher: MemberReceipt,
     pub host_key: MemberReceipt,
@@ -1840,6 +1841,10 @@ fn validate_routes(binding: &RunBinding) -> Result<()> {
         "native provider repository",
     )?;
     require_revision(&routes.native.provider.revision, "native provider revision")?;
+    require_sha(
+        &routes.native.launch_contract_sha256,
+        "native launch contract",
+    )?;
     validate_content(&routes.native.provider.index, "native provider index")?;
     validate_content(&routes.native.provider.archive, "native provider archive")?;
     require_sha(
@@ -2057,6 +2062,7 @@ pub fn native_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
             "repository": native.provider.repository,
             "revision": native.provider.revision,
         },
+        "launch_contract_sha256": native.launch_contract_sha256,
         "target": binding.target,
         "client_public_key_sha256": native.materialization.client_public.sha256,
         "host_public_key_sha256": native.materialization.host_public.sha256,
@@ -2997,6 +3003,7 @@ mod tests {
                     },
                     recipe: member("recipe/p105-13G36.json", B),
                 },
+                launch_contract_sha256: D.into(),
                 materialization: NativeMaterializationBinding {
                     request: MemberReceipt {
                         mode: 0o600,
@@ -4331,7 +4338,7 @@ mod tests {
         let expected = binding();
         assert_eq!(
             expected.routes.native.boot_payload_sha256,
-            "37a45d1b1a4f7aec64229c58d24f014235cfa3220d6d1a308e4534d7c34c09d5"
+            "1f9af0b3618cdf1be266fca26fe86f954d39921bff6e0d075b95f57601725d88"
         );
         assert_eq!(
             expected.routes.linux.boot_payload_sha256,
@@ -4341,6 +4348,10 @@ mod tests {
         let mut invalid = binding();
         invalid.run_id = "12345678-1234-4234-8234-123456789ABC".into();
         assert!(Store::create(&temporary.path().join("run-id"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.launch_contract_sha256 = C.into();
+        assert!(Store::create(&temporary.path().join("launch-contract"), invalid).is_err());
 
         let mut invalid = binding();
         invalid.target.capacity_bytes -= 1;

@@ -1070,6 +1070,7 @@ mod tests {
                         materializer: member("bin/materialize-native", 0o755, A),
                         recipe: member("recipe/p105-13G36.json", 0o644, B),
                     },
+                    launch_contract_sha256: D.into(),
                     materialization: NativeMaterializationBinding {
                         request: member("native/materialize-request.json", 0o600, A),
                         manifest: member("native/materialized/MANIFEST.json", 0o600, B),

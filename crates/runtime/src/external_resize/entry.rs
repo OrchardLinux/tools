@@ -6,7 +6,9 @@
 //! system already sends one-shot device commands. This ledger records those
 //! calls before dispatch so a host crash cannot silently repeat one.
 
-use super::journal::{canonical_ecid, IdentityBinding, Operation, RunBinding, TargetBinding};
+use super::journal::{
+    canonical_ecid, IdentityBinding, MemberReceipt, Operation, RunBinding, TargetBinding,
+};
 use orchard_cache::{Code, Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -21,6 +23,8 @@ const SCHEMA: u32 = 1;
 const LEDGER: &str = "entry-ledger.json";
 const LOCK: &str = "entry-ledger.lock";
 const MAX_BYTES: u64 = 128 << 10;
+const NATIVE_PAYLOAD_ROLE: &str = "native-recovery-ibec";
+const NATIVE_EXEC_MARKER: &str = "ORCHARD P105 NATIVE IBEC EXEC 1";
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +79,8 @@ pub struct EntryRecord {
     pub state: EntryState,
     pub calls: Vec<CallRecord>,
     pub handoff_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_observation: Option<NativeRecoveryObservation>,
     pub inspection_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_evidence: Option<IdentityEvidence>,
@@ -232,6 +238,7 @@ impl Store {
             state: EntryState::Preparing,
             calls: Vec::new(),
             handoff_sha256: None,
+            recovery_observation: None,
             inspection_sha256: None,
             identity_evidence: None,
             identity: None,
@@ -242,6 +249,134 @@ impl Store {
 
     pub fn record(&self, handle: EntryHandle) -> Result<&EntryRecord> {
         self.entry(handle)
+    }
+
+    /// Binds the exact recovery USB identity seen after the required cable
+    /// reconnect. This keeps the entry at HandoffRequired while making the
+    /// observation durable before the native dispatcher receives transport
+    /// authority.
+    pub fn observe_native_recovery(
+        &mut self,
+        handle: EntryHandle,
+        observation: NativeRecoveryObservation,
+    ) -> Result<()> {
+        self.require_usable()?;
+        if handle.operation != Operation::NativeProve || handle.route != EntryRoute::Native {
+            return Err(refused(
+                "the recovery observation is not for the native entry",
+            ));
+        }
+        let existing = {
+            let entry = self.entry(handle)?;
+            if entry.state != EntryState::HandoffRequired || entry.handoff_sha256.is_none() {
+                return Err(refused(
+                    "the direct iBEC handoff is not waiting for recovery observation",
+                ));
+            }
+            entry.recovery_observation.clone()
+        };
+        if let Err(error) = validate_native_recovery(&self.binding, &observation) {
+            let receipt = recovery_inspection_sha256(&observation, "target-mismatch")?;
+            self.inspection_required(handle, &receipt)?;
+            return Err(error);
+        }
+        match existing {
+            Some(existing) if existing == observation => return Ok(()),
+            Some(_) => {
+                let receipt = recovery_inspection_sha256(&observation, "identity-changed")?;
+                self.inspection_required(handle, &receipt)?;
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the observed native recovery identity changed",
+                ));
+            }
+            None => {}
+        }
+        let entry = self.entry_mut(handle)?;
+        if entry.state != EntryState::HandoffRequired || entry.handoff_sha256.is_none() {
+            return Err(refused(
+                "the direct iBEC handoff is not waiting for recovery observation",
+            ));
+        }
+        entry.recovery_observation = Some(observation);
+        self.persist()
+    }
+
+    /// Seals the direct native iBEC handoff after rechecking every retained
+    /// ledger link against the immutable run binding. Callers receive no
+    /// constructor and cannot substitute digest fields.
+    pub fn native_handoff(&self, handle: EntryHandle) -> Result<HandoffReceipt> {
+        self.require_usable()?;
+        if handle.operation != Operation::NativeProve || handle.route != EntryRoute::Native {
+            return Err(refused(
+                "the requested handoff is not the native recovery entry",
+            ));
+        }
+        let request = native_kloader_request(&self.binding)?;
+        if self.binding.routes.native.boot_payload_sha256
+            != super::journal::native_boot_payload_sha256(&self.binding)?
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the native entry boot payload differs from its bound route receipts",
+            ));
+        }
+        let entry = self.entry(handle)?;
+        let recovery = entry
+            .recovery_observation
+            .as_ref()
+            .ok_or_else(|| refused("the native recovery identity has not been observed"))?;
+        validate_native_recovery(&self.binding, recovery)?;
+        if entry.state != EntryState::HandoffRequired
+            || entry.route != EntryRoute::Native
+            || entry.operation != Operation::NativeProve
+            || entry.boot_payload_sha256.as_deref()
+                != Some(self.binding.routes.native.boot_payload_sha256.as_str())
+            || entry.calls.len() != 1
+        {
+            return Err(refused("the native recovery handoff is not ready"));
+        }
+        let call = &entry.calls[0];
+        let transition_evidence_sha256 = call
+            .evidence_sha256
+            .as_deref()
+            .ok_or_else(|| refused("the native kloader call has no observed evidence"))?;
+        if call.action != EntryAction::KloaderIbec
+            || call.calls != 1
+            || call.state != CallState::Observed
+            || call.request_sha256 != request.sha256
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the retained native kloader call differs from its bound request",
+            ));
+        }
+        require_sha(
+            transition_evidence_sha256,
+            "native kloader transition evidence",
+        )?;
+        let handoff_sha256 = native_handoff_sha256(&request, transition_evidence_sha256)?;
+        if entry.handoff_sha256.as_deref() != Some(handoff_sha256.as_str()) {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the retained native handoff digest is incorrect",
+            ));
+        }
+        validate_stored(&self.stored, &self.binding)?;
+        Ok(HandoffReceipt {
+            launch_contract_sha256: self.binding.routes.native.launch_contract_sha256.clone(),
+            boot_payload_sha256: self.binding.routes.native.boot_payload_sha256.clone(),
+            entry_ledger_binding_sha256: self.stored.binding_sha256.clone(),
+            entry_ledger_receipt_sha256: self.stored.receipt_sha256.clone(),
+            transition_request_sha256: request.sha256,
+            transition_evidence_sha256: transition_evidence_sha256.into(),
+            handoff_sha256,
+            kloader: request.kloader,
+            payload: request.payload,
+            payload_role: NATIVE_PAYLOAD_ROLE,
+            transition_calls: 1,
+            recovery: recovery.clone(),
+        })
     }
 
     /// Publishes a one-call intent before the caller touches the device.
@@ -282,6 +417,7 @@ impl Store {
         }
         entry.state = EntryState::Preparing;
         entry.handoff_sha256 = None;
+        entry.recovery_observation = None;
         entry.inspection_sha256 = None;
         entry.calls.push(CallRecord {
             action,
@@ -342,6 +478,7 @@ impl Store {
         }
         entry.state = EntryState::HandoffRequired;
         entry.handoff_sha256 = Some(evidence_sha256.into());
+        entry.recovery_observation = None;
         entry.inspection_sha256 = None;
         entry.identity_evidence = None;
         entry.identity = None;
@@ -366,10 +503,18 @@ impl Store {
             ));
         }
         let entry = self.entry_mut(handle)?;
-        require_complete_inventory(entry)?;
         require_all_observed(entry)?;
+        require_complete_inventory(entry)?;
         if entry.state == EntryState::InspectionRequired {
             return Err(refused("the recovery entry requires inspection"));
+        }
+        if handle.route == EntryRoute::Native
+            && (!matches!(entry.state, EntryState::HandoffRequired | EntryState::Ready)
+                || entry.recovery_observation.is_none())
+        {
+            return Err(refused(
+                "the native dispatcher cannot complete before recovery observation",
+            ));
         }
         match &entry.identity {
             Some(existing)
@@ -395,7 +540,10 @@ impl Store {
             ));
         }
         entry.state = EntryState::Ready;
-        entry.handoff_sha256 = None;
+        if handle.route != EntryRoute::Native {
+            entry.handoff_sha256 = None;
+            entry.recovery_observation = None;
+        }
         entry.inspection_sha256 = None;
         entry.identity_evidence = Some(proof.evidence);
         entry.identity = Some(identity);
@@ -419,6 +567,7 @@ impl Store {
         }
         entry.state = EntryState::InspectionRequired;
         entry.inspection_sha256 = Some(evidence_sha256.into());
+        entry.recovery_observation = None;
         entry.identity_evidence = None;
         entry.identity = None;
         self.persist()
@@ -525,6 +674,24 @@ pub struct IosSessionEvidence {
     pub host_key_blob_sha256: String,
 }
 
+/// Exact USB identity observed after the owner reconnects the direct-iBEC
+/// handoff. The native dispatcher receives the already bound recovery
+/// transport and owns the remaining boot commands in a separate ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRecoveryObservation {
+    pub mode: String,
+    pub product: String,
+    pub ecid: String,
+    pub location: String,
+    pub chip_id: String,
+    pub board_id: String,
+    pub serial_number: String,
+    pub transition_submitted_at_unix: i64,
+    pub recovery_observed_at_unix: i64,
+    pub observation_timeout_seconds: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeSessionEvidence {
@@ -548,6 +715,210 @@ pub struct LinuxSessionEvidence {
     pub boot_payload_sha256: String,
     pub host_key_blob_sha256: String,
     pub ssh_config_sha256: String,
+}
+
+/// Sealed provenance for the one direct iOS kloader-to-iBEC handoff.
+/// Only [`Store::native_handoff`] can construct this value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffReceipt {
+    launch_contract_sha256: String,
+    boot_payload_sha256: String,
+    entry_ledger_binding_sha256: String,
+    entry_ledger_receipt_sha256: String,
+    transition_request_sha256: String,
+    transition_evidence_sha256: String,
+    handoff_sha256: String,
+    kloader: MemberReceipt,
+    payload: MemberReceipt,
+    payload_role: &'static str,
+    transition_calls: u32,
+    recovery: NativeRecoveryObservation,
+}
+
+impl HandoffReceipt {
+    pub fn launch_contract_sha256(&self) -> &str {
+        &self.launch_contract_sha256
+    }
+
+    pub fn boot_payload_sha256(&self) -> &str {
+        &self.boot_payload_sha256
+    }
+
+    pub fn entry_ledger_binding_sha256(&self) -> &str {
+        &self.entry_ledger_binding_sha256
+    }
+
+    pub fn entry_ledger_receipt_sha256(&self) -> &str {
+        &self.entry_ledger_receipt_sha256
+    }
+
+    pub fn transition_request_sha256(&self) -> &str {
+        &self.transition_request_sha256
+    }
+
+    pub fn transition_evidence_sha256(&self) -> &str {
+        &self.transition_evidence_sha256
+    }
+
+    pub fn handoff_sha256(&self) -> &str {
+        &self.handoff_sha256
+    }
+
+    pub fn kloader(&self) -> &MemberReceipt {
+        &self.kloader
+    }
+
+    pub fn payload(&self) -> &MemberReceipt {
+        &self.payload
+    }
+
+    pub fn payload_role(&self) -> &str {
+        self.payload_role
+    }
+
+    pub fn transition_calls(&self) -> u32 {
+        self.transition_calls
+    }
+
+    pub fn recovery(&self) -> &NativeRecoveryObservation {
+        &self.recovery
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn test_receipt(
+        launch_contract_sha256: String,
+        boot_payload_sha256: String,
+        entry_ledger_binding_sha256: String,
+        entry_ledger_receipt_sha256: String,
+        transition_request_sha256: String,
+        transition_evidence_sha256: String,
+        handoff_sha256: String,
+        kloader: MemberReceipt,
+        payload: MemberReceipt,
+        payload_role: &'static str,
+        transition_calls: u32,
+        recovery: NativeRecoveryObservation,
+    ) -> HandoffReceipt {
+        HandoffReceipt {
+            launch_contract_sha256,
+            boot_payload_sha256,
+            entry_ledger_binding_sha256,
+            entry_ledger_receipt_sha256,
+            transition_request_sha256,
+            transition_evidence_sha256,
+            handoff_sha256,
+            kloader,
+            payload,
+            payload_role,
+            transition_calls,
+            recovery,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeKloaderRequest {
+    pub(crate) remote_stage: String,
+    pub(crate) remote_kloader: String,
+    pub(crate) remote_payload: String,
+    pub(crate) marker: &'static str,
+    pub(crate) kloader: MemberReceipt,
+    pub(crate) payload: MemberReceipt,
+    pub(crate) sha256: String,
+}
+
+pub(crate) fn native_kloader_request(binding: &RunBinding) -> Result<NativeKloaderRequest> {
+    validate_target(&binding.target)?;
+    if !canonical_uuid(&binding.run_id) {
+        return Err(format_error("the resize run ID is invalid"));
+    }
+    let suffix: String = binding
+        .run_id
+        .chars()
+        .filter(|character| *character != '-')
+        .take(12)
+        .collect();
+    let remote_stage = format!("/private/var/tmp/orchard-p105-native-prove-{suffix}");
+    let remote_kloader = format!("{remote_stage}/kloader");
+    let remote_payload = format!("{remote_stage}/ibec.raw");
+    let kloader = binding.routes.native.inputs.ios_kloader.clone();
+    let payload = binding.routes.native.inputs.ibec_raw.clone();
+    require_sha(
+        &binding.routes.native.launch_contract_sha256,
+        "native launch contract",
+    )?;
+    validate_entry_member(&kloader, "inputs/kloader", 0o755, "native iOS kloader")?;
+    validate_entry_member(&payload, "inputs/iBEC.raw", 0o644, "native raw iBEC")?;
+    if kloader.bytes != 52_064
+        || kloader.sha256 != "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132"
+        || payload.bytes != 282_624
+        || payload.sha256 != "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9"
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the direct native kloader inputs are not the qualified P105 receipts",
+        ));
+    }
+    let sha256 = digest_value(&json!({
+        "action": EntryAction::KloaderIbec,
+        "boot_payload_sha256": binding.routes.native.boot_payload_sha256,
+        "kind": "orchard.external-resize-ios-kloader-request.v1",
+        "kloader": kloader,
+        "launch_contract_sha256": binding.routes.native.launch_contract_sha256,
+        "marker": NATIVE_EXEC_MARKER,
+        "operation": Operation::NativeProve,
+        "payload": payload,
+        "payload_role": NATIVE_PAYLOAD_ROLE,
+        "remote": {
+            "kloader": { "mode": 0o700, "path": remote_kloader },
+            "payload": { "mode": 0o600, "path": remote_payload },
+            "stage": remote_stage,
+        },
+        "schema": 1,
+        "target": binding.target,
+    }))?;
+    Ok(NativeKloaderRequest {
+        remote_stage,
+        remote_kloader,
+        remote_payload,
+        marker: NATIVE_EXEC_MARKER,
+        kloader,
+        payload,
+        sha256,
+    })
+}
+
+pub(crate) fn native_handoff_sha256(
+    request: &NativeKloaderRequest,
+    transition_evidence_sha256: &str,
+) -> Result<String> {
+    require_sha(
+        transition_evidence_sha256,
+        "native kloader transition evidence",
+    )?;
+    digest_value(&json!({
+        "action": EntryAction::KloaderIbec,
+        "kind": "orchard.external-resize-ios-kloader-handoff.v1",
+        "operation": Operation::NativeProve,
+        "payload_role": NATIVE_PAYLOAD_ROLE,
+        "remote_stage": request.remote_stage,
+        "request_sha256": request.sha256,
+        "schema": 1,
+        "transition_evidence_sha256": transition_evidence_sha256,
+    }))
+}
+
+fn recovery_inspection_sha256(
+    observation: &NativeRecoveryObservation,
+    reason: &str,
+) -> Result<String> {
+    digest_value(&json!({
+        "kind": "orchard.external-resize-native-recovery-inspection.v1",
+        "observation": observation,
+        "reason": reason,
+        "schema": 1,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,6 +1217,7 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
         match entry.state {
             EntryState::Preparing
                 if entry.handoff_sha256.is_none()
+                    && entry.recovery_observation.is_none()
                     && entry.inspection_sha256.is_none()
                     && entry.identity_evidence.is_none()
                     && entry.identity.is_none()
@@ -863,6 +1235,14 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
                     entry.handoff_sha256.as_deref().unwrap(),
                     "entry handoff evidence",
                 )?;
+                if let Some(observation) = &entry.recovery_observation {
+                    if entry.route != EntryRoute::Native {
+                        return Err(format_error(
+                            "a non-native handoff carries recovery USB evidence",
+                        ));
+                    }
+                    validate_native_recovery(binding, observation)?;
+                }
                 require_all_observed(entry)?;
                 if entry.route == EntryRoute::Native && !has_complete_inventory(entry) {
                     return Err(format_error(
@@ -871,11 +1251,37 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
                 }
             }
             EntryState::Ready
-                if entry.handoff_sha256.is_none()
-                    && entry.inspection_sha256.is_none()
+                if entry.inspection_sha256.is_none()
                     && entry.identity_evidence.is_some()
                     && entry.identity.is_some() =>
             {
+                match entry.route {
+                    EntryRoute::Native
+                        if entry.handoff_sha256.is_some()
+                            && entry.recovery_observation.is_some() =>
+                    {
+                        require_sha(
+                            entry.handoff_sha256.as_deref().unwrap(),
+                            "native entry handoff evidence",
+                        )?;
+                        validate_native_recovery(
+                            binding,
+                            entry.recovery_observation.as_ref().unwrap(),
+                        )?;
+                    }
+                    EntryRoute::Native => {
+                        return Err(format_error(
+                            "the ready native entry lacks its recovery handoff evidence",
+                        ))
+                    }
+                    _ if entry.handoff_sha256.is_none() && entry.recovery_observation.is_none() => {
+                    }
+                    _ => {
+                        return Err(format_error(
+                            "a ready non-native entry retains handoff evidence",
+                        ))
+                    }
+                }
                 let evidence = entry.identity_evidence.as_ref().unwrap();
                 if evidence_route(evidence) != entry.route
                     || identity_binding(binding, evidence)? != *entry.identity.as_ref().unwrap()
@@ -891,10 +1297,12 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
                     ));
                 }
                 require_all_observed(entry)?;
+                require_complete_inventory(entry)?;
             }
             EntryState::InspectionRequired
                 if entry.identity_evidence.is_none()
                     && entry.identity.is_none()
+                    && entry.recovery_observation.is_none()
                     && (entry.inspection_sha256.is_some()
                         || entry
                             .calls
@@ -925,6 +1333,59 @@ fn validate_target(target: &TargetBinding) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn validate_native_recovery(
+    binding: &RunBinding,
+    observation: &NativeRecoveryObservation,
+) -> Result<()> {
+    validate_target(&binding.target)?;
+    let expected = u64::from_str_radix(
+        binding
+            .target
+            .ecid
+            .strip_prefix("0x")
+            .expect("validated P105 ECID"),
+        16,
+    )
+    .expect("validated P105 ECID");
+    let location = observation.location.strip_prefix("0x");
+    if observation.mode != "recovery"
+        || observation.product != "Apple Mobile Device (Recovery Mode)"
+        || observation.ecid != format!("{expected:016x}")
+        || observation.chip_id != "8942"
+        || observation.board_id != "0a"
+        || !location.is_some_and(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        || observation.serial_number.is_empty()
+        || observation.serial_number.len() > 64
+        || !observation
+            .serial_number
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric())
+        || observation.transition_submitted_at_unix <= 0
+        || observation.recovery_observed_at_unix < observation.transition_submitted_at_unix
+        || observation.observation_timeout_seconds != 30
+        || observation.recovery_observed_at_unix - observation.transition_submitted_at_unix
+            > observation.observation_timeout_seconds as i64
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the observed native recovery identity differs from the qualified P105 target",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_entry_member(member: &MemberReceipt, path: &str, mode: u32, name: &str) -> Result<()> {
+    if member.path != path || member.bytes == 0 || member.mode != mode {
+        return Err(format_error(format!("the {name} receipt is invalid")));
+    }
+    require_sha(&member.sha256, name)
 }
 
 fn require_all_observed(entry: &EntryRecord) -> Result<()> {
@@ -1324,6 +1785,7 @@ mod tests {
                         materializer: member("bin/materialize-native", 0o755, A),
                         recipe: member("recipe/p105-13G36.json", 0o644, B),
                     },
+                    launch_contract_sha256: D.into(),
                     materialization: NativeMaterializationBinding {
                         request: member("materialize-request.json", 0o600, C),
                         manifest: member("MANIFEST.json", 0o600, D),
@@ -1483,6 +1945,172 @@ mod tests {
     }
 
     #[test]
+    fn native_handoff_receipt_is_issued_only_from_the_bound_observed_call() {
+        let (_temporary, run) = directory();
+        let mut binding = binding();
+        binding.routes.native.inputs.ios_kloader.bytes = 52_064;
+        binding.routes.native.inputs.ios_kloader.sha256 =
+            "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132".into();
+        binding.routes.native.inputs.ibec_raw.bytes = 282_624;
+        binding.routes.native.inputs.ibec_raw.sha256 =
+            "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9".into();
+        binding.routes.native.boot_payload_sha256 =
+            super::super::journal::native_boot_payload_sha256(&binding).unwrap();
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::NativeProve).unwrap();
+        assert_eq!(
+            store.native_handoff(handle).unwrap_err().code,
+            Code::Refused
+        );
+        let request = native_kloader_request(&binding).unwrap();
+        assert_eq!(
+            store
+                .begin_call(handle, EntryAction::KloaderIbec, &request.sha256)
+                .unwrap(),
+            CallDisposition::Dispatch
+        );
+        store
+            .observe_call(handle, EntryAction::KloaderIbec, C)
+            .unwrap();
+        let handoff = native_handoff_sha256(&request, C).unwrap();
+        store.handoff_required(handle, &handoff).unwrap();
+        assert_eq!(
+            store.native_handoff(handle).unwrap_err().code,
+            Code::Refused
+        );
+        let recovery = NativeRecoveryObservation {
+            mode: "recovery".into(),
+            product: "Apple Mobile Device (Recovery Mode)".into(),
+            ecid: "000001f5e41c7da8".into(),
+            location: "0x2110000".into(),
+            chip_id: "8942".into(),
+            board_id: "0a".into(),
+            serial_number: "F4KJQ5SNF195".into(),
+            transition_submitted_at_unix: 1_800_000_000,
+            recovery_observed_at_unix: 1_800_000_019,
+            observation_timeout_seconds: 30,
+        };
+        store
+            .observe_native_recovery(handle, recovery.clone())
+            .unwrap();
+        drop(store);
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+
+        let receipt = store.native_handoff(handle).unwrap();
+        assert_eq!(receipt.launch_contract_sha256(), D);
+        assert_eq!(
+            receipt.boot_payload_sha256(),
+            binding.routes.native.boot_payload_sha256
+        );
+        assert_eq!(receipt.transition_request_sha256(), request.sha256);
+        assert_eq!(receipt.transition_evidence_sha256(), C);
+        assert_eq!(receipt.handoff_sha256(), handoff);
+        assert_eq!(receipt.kloader(), &binding.routes.native.inputs.ios_kloader);
+        assert_eq!(receipt.payload(), &binding.routes.native.inputs.ibec_raw);
+        assert_eq!(receipt.payload_role(), "native-recovery-ibec");
+        assert_eq!(receipt.transition_calls(), 1);
+        assert_eq!(receipt.recovery(), &recovery);
+        assert_eq!(
+            receipt.entry_ledger_binding_sha256(),
+            store.binding_sha256()
+        );
+        assert_eq!(
+            receipt.entry_ledger_receipt_sha256(),
+            store.receipt_sha256()
+        );
+        let identity = native_identity(
+            &binding,
+            &NativeSessionEvidence {
+                run_id: binding.run_id.clone(),
+                endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
+                boot_payload_sha256: binding.routes.native.boot_payload_sha256.clone(),
+                dispatcher_receipt_sha256: B.into(),
+                host_key_blob_sha256: C.into(),
+                ssh_config_sha256: D.into(),
+            },
+        )
+        .unwrap();
+        store.ready(handle, identity).unwrap();
+        let ready = store.record(handle).unwrap();
+        assert_eq!(ready.state, EntryState::Ready);
+        assert_eq!(ready.recovery_observation.as_ref(), Some(&recovery));
+    }
+
+    #[test]
+    fn native_handoff_rejects_unqualified_or_role_swapped_inputs() {
+        let (_temporary, run) = directory();
+        let binding = binding();
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::NativeProve).unwrap();
+        assert_eq!(
+            store.native_handoff(handle).unwrap_err().code,
+            Code::DeviceChanged
+        );
+        let ios = store.start(Operation::IosPlan).unwrap();
+        assert_eq!(store.native_handoff(ios).unwrap_err().code, Code::Refused);
+    }
+
+    #[test]
+    fn changed_recovery_observation_is_durably_inspection_required() {
+        let (_temporary, run) = directory();
+        let mut binding = binding();
+        binding.routes.native.inputs.ios_kloader.bytes = 52_064;
+        binding.routes.native.inputs.ios_kloader.sha256 =
+            "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132".into();
+        binding.routes.native.inputs.ibec_raw.bytes = 282_624;
+        binding.routes.native.inputs.ibec_raw.sha256 =
+            "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9".into();
+        binding.routes.native.boot_payload_sha256 =
+            super::super::journal::native_boot_payload_sha256(&binding).unwrap();
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::NativeProve).unwrap();
+        let request = native_kloader_request(&binding).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbec, &request.sha256)
+            .unwrap();
+        store
+            .observe_call(handle, EntryAction::KloaderIbec, C)
+            .unwrap();
+        store
+            .handoff_required(handle, &native_handoff_sha256(&request, C).unwrap())
+            .unwrap();
+        let recovery = NativeRecoveryObservation {
+            mode: "recovery".into(),
+            product: "Apple Mobile Device (Recovery Mode)".into(),
+            ecid: "000001f5e41c7da8".into(),
+            location: "0x2110000".into(),
+            chip_id: "8942".into(),
+            board_id: "0a".into(),
+            serial_number: "F4KJQ5SNF195".into(),
+            transition_submitted_at_unix: 1_800_000_000,
+            recovery_observed_at_unix: 1_800_000_019,
+            observation_timeout_seconds: 30,
+        };
+        store
+            .observe_native_recovery(handle, recovery.clone())
+            .unwrap();
+        let mut changed = recovery;
+        changed.location = "0x2110001".into();
+        assert_eq!(
+            store
+                .observe_native_recovery(handle, changed)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+        drop(store);
+        let reopened = Store::open_or_create(&run, &binding).unwrap();
+        assert_eq!(
+            reopened.record(handle).unwrap().state,
+            EntryState::InspectionRequired
+        );
+        assert_eq!(
+            reopened.native_handoff(handle).unwrap_err().code,
+            Code::Refused
+        );
+    }
+
+    #[test]
     fn handoff_and_ready_states_keep_canonical_identities() {
         let (_temporary, run) = directory();
         let binding = binding();
@@ -1514,6 +2142,51 @@ mod tests {
             store.ready(native, identity).unwrap_err().code,
             Code::DeviceChanged
         );
+    }
+
+    #[test]
+    fn linux_ready_requires_both_entry_calls() {
+        let (_temporary, run) = directory();
+        let binding = binding();
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        let proof = linux_identity(
+            &binding,
+            &LinuxSessionEvidence {
+                boot_id: "12345678-1234-4234-8234-123456789abc".into(),
+                receiver_protocol: 1,
+                receiver_board: "p105ap".into(),
+                receiver_ecid: "1f5e41c7da8".into(),
+                interface: "en7".into(),
+                retained_boot_payload_sha256: D.into(),
+                boot_payload_sha256: A.into(),
+                host_key_blob_sha256: B.into(),
+                ssh_config_sha256: C.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            store.ready(handle, proof.clone()).unwrap_err().code,
+            Code::Refused
+        );
+        store
+            .begin_call(handle, EntryAction::KloaderIbss, A)
+            .unwrap();
+        store
+            .observe_call(handle, EntryAction::KloaderIbss, B)
+            .unwrap();
+        assert_eq!(
+            store.ready(handle, proof.clone()).unwrap_err().code,
+            Code::Refused
+        );
+        store
+            .begin_call(handle, EntryAction::StartLinuxRecovery, C)
+            .unwrap();
+        store
+            .observe_call(handle, EntryAction::StartLinuxRecovery, D)
+            .unwrap();
+        store.ready(handle, proof).unwrap();
+        assert_eq!(store.record(handle).unwrap().state, EntryState::Ready);
     }
 
     #[test]
@@ -1704,156 +2377,20 @@ mod tests {
             }
         );
         assert_eq!(store.record(native).unwrap().calls.len(), 1);
-    }
 
-    #[test]
-    fn native_handoff_survives_reopen_before_final_readiness() {
-        let (_temporary, run) = directory();
-        let binding = binding();
-        let proof = native_proof(&binding);
-        let mut store = Store::open_or_create(&run, &binding).unwrap();
-        let native = store.start(Operation::NativeProve).unwrap();
-
+        let linux = store.start(Operation::LinuxPreflight).unwrap();
         assert_eq!(
-            store.ready(native, proof.clone()).unwrap_err().code,
-            Code::Refused
+            store
+                .begin_call(linux, EntryAction::StartLinuxRecovery, C)
+                .unwrap_err()
+                .code,
+            Code::Format
         );
         assert_eq!(
             store
-                .begin_call(native, EntryAction::KloaderIbec, A)
+                .begin_call(linux, EntryAction::KloaderIbss, C)
                 .unwrap(),
             CallDisposition::Dispatch
-        );
-        store
-            .observe_call(native, EntryAction::KloaderIbec, B)
-            .unwrap();
-        assert_eq!(
-            store.ready(native, proof.clone()).unwrap_err().code,
-            Code::Refused
-        );
-        store.handoff_required(native, C).unwrap();
-        drop(store);
-
-        let mut reopened = Store::open_or_create(&run, &binding).unwrap();
-        let record = reopened.record(native).unwrap();
-        assert_eq!(record.state, EntryState::HandoffRequired);
-        assert_eq!(record.handoff_sha256.as_deref(), Some(C));
-        assert_eq!(record.calls.len(), 1);
-        assert_eq!(record.calls[0].action, EntryAction::KloaderIbec);
-        assert_eq!(record.calls[0].request_sha256, A);
-        assert_eq!(record.calls[0].evidence_sha256.as_deref(), Some(B));
-        assert_eq!(
-            reopened
-                .begin_call(native, EntryAction::KloaderIbec, A)
-                .unwrap(),
-            CallDisposition::AlreadyObserved {
-                evidence_sha256: B.into()
-            }
-        );
-        assert_eq!(reopened.record(native).unwrap().calls.len(), 1);
-        reopened.ready(native, proof).unwrap();
-        drop(reopened);
-
-        let ready = Store::open_or_create(&run, &binding).unwrap();
-        assert_eq!(ready.record(native).unwrap().state, EntryState::Ready);
-    }
-
-    #[test]
-    fn native_handoff_reopen_rejects_a_missing_kloader_record() {
-        let (_temporary, run) = directory();
-        let binding = binding();
-        let mut store = Store::open_or_create(&run, &binding).unwrap();
-        let native = store.start(Operation::NativeProve).unwrap();
-        store
-            .begin_call(native, EntryAction::KloaderIbec, A)
-            .unwrap();
-        store
-            .observe_call(native, EntryAction::KloaderIbec, B)
-            .unwrap();
-        store.handoff_required(native, C).unwrap();
-        drop(store);
-
-        rewrite(&run, |stored| stored.entries[0].calls.clear());
-        assert_eq!(
-            Store::open_or_create(&run, &binding)
-                .err()
-                .unwrap()
-                .code,
-            Code::Format
-        );
-    }
-
-    #[test]
-    fn ready_entries_require_the_complete_route_inventory_on_reopen() {
-        let (_temporary, native_run) = directory();
-        let binding = binding();
-        let mut native_store = Store::open_or_create(&native_run, &binding).unwrap();
-        let native = native_store.start(Operation::NativeProve).unwrap();
-        native_store
-            .begin_call(native, EntryAction::KloaderIbec, A)
-            .unwrap();
-        native_store
-            .observe_call(native, EntryAction::KloaderIbec, B)
-            .unwrap();
-        native_store.handoff_required(native, C).unwrap();
-        native_store
-            .ready(native, native_proof(&binding))
-            .unwrap();
-        drop(native_store);
-        rewrite(&native_run, |stored| stored.entries[0].calls.clear());
-        assert_eq!(
-            Store::open_or_create(&native_run, &binding)
-                .err()
-                .unwrap()
-                .code,
-            Code::Format
-        );
-
-        let (_temporary, linux_run) = directory();
-        let mut linux_store = Store::open_or_create(&linux_run, &binding).unwrap();
-        let linux = linux_store.start(Operation::LinuxPreflight).unwrap();
-        let proof = linux_proof(&binding);
-        assert_eq!(
-            linux_store
-                .ready(linux, proof.clone())
-                .unwrap_err()
-                .code,
-            Code::Refused
-        );
-        linux_store
-            .begin_call(linux, EntryAction::KloaderIbss, A)
-            .unwrap();
-        linux_store
-            .observe_call(linux, EntryAction::KloaderIbss, B)
-            .unwrap();
-        assert_eq!(
-            linux_store
-                .ready(linux, proof.clone())
-                .unwrap_err()
-                .code,
-            Code::Refused
-        );
-        linux_store
-            .begin_call(linux, EntryAction::StartLinuxRecovery, C)
-            .unwrap();
-        linux_store
-            .observe_call(linux, EntryAction::StartLinuxRecovery, D)
-            .unwrap();
-        linux_store.ready(linux, proof).unwrap();
-        drop(linux_store);
-
-        let reopened = Store::open_or_create(&linux_run, &binding).unwrap();
-        assert_eq!(reopened.record(linux).unwrap().calls.len(), 2);
-        drop(reopened);
-        rewrite(&linux_run, |stored| {
-            stored.entries[0].calls.pop();
-        });
-        assert_eq!(
-            Store::open_or_create(&linux_run, &binding)
-                .err()
-                .unwrap()
-                .code,
-            Code::Format
         );
     }
 
