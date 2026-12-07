@@ -346,18 +346,46 @@ impl Session {
         Ok(Session::new_for_board(out, input, device.identity.board.as_deref()))
     }
 
+    /// Opens the receiver within a caller-owned step budget. This keeps udev
+    /// access retries inside a larger route deadline.
+    pub fn open_with_timeout(device: &Device, most: Duration) -> Result<Session, Failure> {
+        if Instant::now().checked_add(most).is_none() {
+            return Err(usb(
+                "opening the install system",
+                Fault::unexpected("the open timeout is too large"),
+            ));
+        }
+        let (out, input) = crate::error::denied_for(|| usb_link::open(device), most)
+            .map_err(|f| usb("opening the install system", f))?;
+        Ok(Session::new_for_board(out, input, device.identity.board.as_deref()))
+    }
+
     /// Called for every event, also while a request waits for its answer.
     pub fn on_event(&mut self, f: impl FnMut(&Event) + Send + 'static) {
         *self.on_event.lock().unwrap() = Box::new(f);
     }
 
     fn send(&mut self, action: &'static str, kind: Type, payload: &[u8]) -> Result<(), Failure> {
+        self.send_until(action, kind, payload, None)
+    }
+
+    fn send_until(
+        &mut self,
+        action: &'static str,
+        kind: Type,
+        payload: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<(), Failure> {
         let message = frame(kind, payload);
         // The device takes a message when it has room for it, which on a slow
         // disk is when it has written what came before. So the wait is judged
         // by life (heartbeats), not by a clock on the transfer.
         let (heard, started, stalled) = (self.heard.clone(), Instant::now(), self.stalled);
-        let alive = move || heard.lock().unwrap().elapsed() < SILENCE && started.elapsed() < stalled;
+        let alive = move || {
+            heard.lock().unwrap().elapsed() < SILENCE
+                && started.elapsed() < stalled
+                && deadline.is_none_or(|deadline| Instant::now() < deadline)
+        };
         if !compat() {
             for piece in message.chunks(TRANSFER_MAX) {
                 self.out.write(piece, &alive).map_err(|f| usb(action, f))?;
@@ -378,8 +406,22 @@ impl Session {
     /// Waits for the answer to the request in flight (events reach the
     /// handler from the reader; each one counts as a sign of life).
     fn answer(&mut self, action: &'static str) -> Result<Value, Failure> {
+        self.answer_until(action, None)
+    }
+
+    fn answer_until(
+        &mut self,
+        action: &'static str,
+        deadline: Option<Instant>,
+    ) -> Result<Value, Failure> {
         loop {
-            match self.incoming.recv_timeout(SILENCE) {
+            let wait = deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()).min(SILENCE))
+                .unwrap_or(SILENCE);
+            if wait.is_zero() {
+                return Err(usb(action, Fault::new(Kind::Timeout, "the install request deadline expired")));
+            }
+            match self.incoming.recv_timeout(wait) {
                 Ok(Ok(Incoming::Alive)) => continue,
                 Ok(Ok(Incoming::Answer(Type::Ok, p))) => {
                     return serde_json::from_slice(&p).or_else(|_| if p.is_empty() { Ok(Value::Null) } else {
@@ -407,6 +449,20 @@ impl Session {
         self.answer(action)
     }
 
+    fn request_with_timeout(
+        &mut self,
+        action: &'static str,
+        kind: Type,
+        body: &Value,
+        most: Duration,
+    ) -> Result<Value, Failure> {
+        let deadline = Instant::now()
+            .checked_add(most)
+            .ok_or_else(|| usb(action, Fault::unexpected("the request timeout is too large")))?;
+        self.send_until(action, kind, body.to_string().as_bytes(), Some(deadline))?;
+        self.answer_until(action, Some(deadline))
+    }
+
     /// The exact bytes sent as a Plan payload. A guarded install hashes this
     /// value and sends the same value with [`Session::plan_payload`].
     pub fn encode_plan(plan: &Value) -> Vec<u8> {
@@ -416,6 +472,17 @@ impl Session {
     /// The device's state. Checks the protocol version first.
     pub fn info(&mut self) -> Result<Info, Failure> {
         let value = self.request("info", Type::Info, &serde_json::json!({}))?;
+        Self::decode_info(value)
+    }
+
+    /// The device's state within one caller-owned absolute step budget.
+    /// Heartbeats still prove liveness, though they cannot extend `most`.
+    pub fn info_with_timeout(&mut self, most: Duration) -> Result<Info, Failure> {
+        let value = self.request_with_timeout("info", Type::Info, &serde_json::json!({}), most)?;
+        Self::decode_info(value)
+    }
+
+    fn decode_info(value: Value) -> Result<Info, Failure> {
         if let Some(v) = value.get("protocol").and_then(Value::as_u64).filter(|&v| v != VERSION) {
             return Err(Failure::Version(v));
         }

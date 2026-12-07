@@ -193,6 +193,12 @@ impl Identity {
                 }
                 continue;
             }
+            if key == "BOOT" {
+                if canonical_boot_id(value) {
+                    id.boot_id = Some(value.to_owned());
+                }
+                continue;
+            }
             let value = value.to_ascii_lowercase();
             match key {
                 "CPID" => id.chip = Some(value),
@@ -201,7 +207,6 @@ impl Identity {
                 "SRTG" => id.iboot = Some(value),
                 "PWND" => id.pwned = Some(value),
                 "BOARD" => id.board = Some(value),
-                "BOOT" if canonical_boot_id(&value) => id.boot_id = Some(value),
                 "ID" if value.len() == 12 && value.bytes().all(|b| b.is_ascii_hexdigit()) => id.unit = Some(value),
                 _ => {}
             }
@@ -274,6 +279,7 @@ mod tests {
             "11111111-1111-4111-7111-111111111111",
             "11111111-1111-4111-8111-11111111111g",
             "11111111111141118111111111111111",
+            "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
         ] {
             assert_eq!(Identity::parse(&format!("BOOT:{invalid} BOARD:p105ap")).boot_id, None, "{invalid}");
         }

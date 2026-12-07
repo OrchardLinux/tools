@@ -313,6 +313,16 @@ fn a_silent_device_counts_as_lost() {
 }
 
 #[test]
+fn a_caller_owned_info_deadline_is_not_extended_by_silence() {
+    let (mut session, _) = fake(Script { silent: true, ..ok() });
+    let started = Instant::now();
+    let error = session.info_with_timeout(Duration::from_millis(50)).unwrap_err();
+    assert!(error.lost(), "{error}");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(session.info_with_timeout(Duration::MAX).is_err());
+}
+
+#[test]
 fn slow_heartbeats_keep_a_delayed_answer_alive() {
     let (host_tx, dev_rx) = mpsc::channel();
     let (dev_tx, host_rx) = mpsc::channel();

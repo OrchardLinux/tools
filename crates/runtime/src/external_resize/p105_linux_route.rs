@@ -17,9 +17,11 @@ use orchard_device::session::Session as DeviceSession;
 use orchard_usb::install::{Info, Phase};
 use orchard_usb::{Device, Host, Mode, System};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BOARD: &str = "p105";
 const HARDWARE_MODEL: &str = "p105ap";
@@ -27,6 +29,7 @@ const PRODUCT: &str = "iPad2,5";
 const IOS_BUILD: &str = "13G36";
 const CAPACITY_BYTES: u64 = 64_000_000_000;
 const DEVICETREE: &str = "s5l8942x-p105.dtb";
+const OBSERVE_WAIT: Duration = Duration::from_secs(180);
 const OBSERVATIONS: usize = 1_200;
 const LINUX_WAIT: Duration = Duration::from_secs(180);
 
@@ -38,11 +41,15 @@ pub struct ByteEvidence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedReceiptEvidence {
+    pub orchard_repository: String,
+    pub orchard_revision: String,
     pub index: ContentReceipt,
     pub release: ContentReceipt,
     pub platform_layer: ContentReceipt,
     pub install_tools: ContentReceipt,
     pub m1n1: ContentReceipt,
+    pub m1n1_revision: String,
+    pub m1n1_source_key: String,
     pub devicetree: MemberReceipt,
     pub storage_fence: MemberReceipt,
     pub authorized_keys: MemberReceipt,
@@ -66,8 +73,14 @@ pub struct PayloadEvidence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
-    pub payload: Vec<u8>,
-    pub evidence: PayloadEvidence,
+    payload: Vec<u8>,
+    evidence: PayloadEvidence,
+}
+
+impl Prepared {
+    pub fn evidence(&self) -> &PayloadEvidence {
+        &self.evidence
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -89,7 +102,7 @@ pub struct ValidatedReceiver {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SshAdmissionEvidence {
+struct SshAdmissionEvidence {
     pub host_key_blob_sha256: String,
     pub ssh_config_sha256: String,
 }
@@ -111,11 +124,11 @@ pub struct Ready {
 /// Injectable boundary around receiver discovery, USB network lookup and SSH
 /// admission. Production uses [`enter_and_admit`]; tests use this boundary
 /// without touching USB or a host key store.
-pub trait RouteIo {
-    fn observe_receiver(&mut self) -> Result<Option<ObservedReceiver>>;
+trait RouteIo {
+    fn observe_receiver(&mut self, remaining: Duration) -> Result<Option<ObservedReceiver>>;
     fn resolve_interface(&mut self, device: &Device) -> Result<Option<String>>;
     fn admit_ssh(&mut self, receiver: &ValidatedReceiver) -> Result<SshAdmissionEvidence>;
-    fn retry(&mut self) {}
+    fn retry(&mut self, _remaining: Duration) {}
 }
 
 /// Recreates the P105 ARMv7 install image solely from retained release
@@ -129,6 +142,9 @@ pub fn prepare(
     let linux = &binding.routes.linux;
     if linux.name != "p105-resize-linux"
         || linux.orchard_repository != "OrchardLinux/orchard"
+        || !valid_revision(&linux.orchard_revision)
+        || !valid_revision(&linux.m1n1_revision)
+        || !valid_sha(&linux.m1n1_source_key)
         || keys.run_id != binding.run_id
         || keys.client_public.blob_sha256 != linux.authorized_key_blob_sha256
         || keys.linux_authorized_sha256 != linux.authorized_keys.sha256
@@ -248,11 +264,15 @@ fn payload_evidence(
         authorized_keys: evidence(&add_on.authorized_keys),
         m1n1: evidence(m1n1),
         receipts: RetainedReceiptEvidence {
+            orchard_repository: linux.orchard_repository.clone(),
+            orchard_revision: linux.orchard_revision.clone(),
             index: linux.index.clone(),
             release: linux.release.clone(),
             platform_layer: linux.platform_layer.clone(),
             install_tools: linux.install_tools.clone(),
             m1n1: linux.m1n1.clone(),
+            m1n1_revision: linux.m1n1_revision.clone(),
+            m1n1_source_key: linux.m1n1_source_key.clone(),
             devicetree: linux.devicetree.clone(),
             storage_fence: linux.storage_fence.clone(),
             authorized_keys: linux.authorized_keys.clone(),
@@ -375,7 +395,7 @@ fn validate_receiver_for_target(
 
 /// Runs the injected observation state machine. It pins the first valid boot
 /// identity before waiting for USB networking and admits SSH once.
-pub fn observe_and_admit_with(
+fn observe_and_admit_with(
     binding: &RunBinding,
     prepared: &Prepared,
     io: &mut impl RouteIo,
@@ -385,19 +405,28 @@ pub fn observe_and_admit_with(
     {
         return Err(changed("the prepared P105 Linux payload changed"));
     }
-    observe_and_admit_target(&binding.target, &prepared.evidence, io, OBSERVATIONS)
+    observe_and_admit_target(
+        &binding.target,
+        &prepared.evidence,
+        io,
+        Instant::now() + OBSERVE_WAIT,
+        OBSERVATIONS,
+    )
 }
 
 fn observe_and_admit_target(
     target: &TargetBinding,
     payload: &PayloadEvidence,
     io: &mut impl RouteIo,
+    deadline: Instant,
     observations: usize,
 ) -> Result<Ready> {
     let mut pinned: Option<(String, String, String)> = None;
+    let mut admitted: Option<(ValidatedReceiver, SshAdmissionEvidence)> = None;
     for _ in 0..observations {
-        let Some(observed) = io.observe_receiver()? else {
-            io.retry();
+        let left = remaining(deadline)?;
+        let Some(observed) = io.observe_receiver(left)? else {
+            io.retry(remaining(deadline)?);
             continue;
         };
         let identity = validate_receiver_identity(target, &observed)?;
@@ -415,29 +444,55 @@ fn observe_and_admit_target(
             None => pinned = Some(current),
             _ => {}
         }
+        remaining(deadline)?;
         let Some(interface) = io.resolve_interface(&observed.device)? else {
-            io.retry();
+            io.retry(remaining(deadline)?);
             continue;
         };
         let receiver = validate_receiver_for_target(target, &observed, &interface)?;
-        let admitted = io.admit_ssh(&receiver)?;
-        return Ok(Ready {
-            target_ecid: receiver.ecid,
-            target_board: receiver.board,
-            boot_id: receiver.boot_id,
-            protocol: receiver.protocol,
-            phase: receiver.phase,
-            plan_sha256: receiver.plan_sha256,
-            usb_interface: receiver.usb_interface,
-            host_key_blob_sha256: admitted.host_key_blob_sha256,
-            ssh_config_sha256: admitted.ssh_config_sha256,
-            payload: payload.clone(),
-        });
+        match &admitted {
+            Some((first, evidence)) => {
+                if first != &receiver {
+                    return Err(changed(
+                        "the P105 receiver identity changed during SSH admission",
+                    ));
+                }
+                return Ok(Ready {
+                    target_ecid: receiver.ecid,
+                    target_board: receiver.board,
+                    boot_id: receiver.boot_id,
+                    protocol: receiver.protocol,
+                    phase: receiver.phase,
+                    plan_sha256: receiver.plan_sha256,
+                    usb_interface: receiver.usb_interface,
+                    host_key_blob_sha256: evidence.host_key_blob_sha256.clone(),
+                    ssh_config_sha256: evidence.ssh_config_sha256.clone(),
+                    payload: payload.clone(),
+                });
+            }
+            None => {
+                remaining(deadline)?;
+                let evidence = io.admit_ssh(&receiver)?;
+                remaining(deadline)?;
+                admitted = Some((receiver, evidence));
+            }
+        }
     }
     Err(Error::new(
         Code::Timeout,
         "the P105 install receiver did not expose its USB network interface in time",
     ))
+}
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Error::new(
+            Code::Timeout,
+            "the P105 install receiver observation deadline expired",
+        ));
+    }
+    Ok(left)
 }
 
 /// Enters the retained image from kDFU, observes its install receiver and
@@ -491,7 +546,8 @@ struct LiveRouteIo<'a> {
 }
 
 impl RouteIo for LiveRouteIo<'_> {
-    fn observe_receiver(&mut self) -> Result<Option<ObservedReceiver>> {
+    fn observe_receiver(&mut self, remaining: Duration) -> Result<Option<ObservedReceiver>> {
+        let deadline = Instant::now() + remaining;
         let device = match self.session.check() {
             Ok(device) => device.clone(),
             Err(error) if matches!(error.code, Code::NoDevice | Code::Usb | Code::Timeout) => {
@@ -499,7 +555,10 @@ impl RouteIo for LiveRouteIo<'_> {
             }
             Err(error) => return Err(error),
         };
-        let mut receiver = match orchard_usb::install::Session::open(&device) {
+        let mut receiver = match orchard_usb::install::Session::open_with_timeout(
+            &device,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
             Ok(receiver) => receiver,
             Err(orchard_usb::install::Failure::Usb(_)) => return Ok(None),
             Err(error) => {
@@ -509,16 +568,17 @@ impl RouteIo for LiveRouteIo<'_> {
                 ))
             }
         };
-        let info = match receiver.info() {
-            Ok(info) => info,
-            Err(orchard_usb::install::Failure::Usb(_)) => return Ok(None),
-            Err(error) => {
-                return Err(Error::new(
-                    Code::Usb,
-                    format!("reading the P105 install receiver identity: {error}"),
-                ))
-            }
-        };
+        let info =
+            match receiver.info_with_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(info) => info,
+                Err(orchard_usb::install::Failure::Usb(_)) => return Ok(None),
+                Err(error) => {
+                    return Err(Error::new(
+                        Code::Usb,
+                        format!("reading the P105 install receiver identity: {error}"),
+                    ))
+                }
+            };
         Ok(Some(ObservedReceiver { device, info }))
     }
 
@@ -552,8 +612,8 @@ impl RouteIo for LiveRouteIo<'_> {
         })
     }
 
-    fn retry(&mut self) {
-        std::thread::sleep(Duration::from_millis(200));
+    fn retry(&mut self, remaining: Duration) {
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
     }
 }
 
@@ -650,15 +710,69 @@ fn parse_ecid(value: &str) -> Option<u64> {
 }
 
 fn read_small(path: &Path, maximum: u64, name: &str) -> Result<Vec<u8>> {
-    let metadata = fs::metadata(path).context(path.display())?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > maximum {
-        return Err(changed(format!("the {name} file is invalid")));
+    read_small_with(path, maximum, name, || {})
+}
+
+fn read_small_with(
+    path: &Path,
+    maximum: u64,
+    name: &str,
+    after_open: impl FnOnce(),
+) -> Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context(path.display())?;
+    let opened = file.metadata().context(path.display())?;
+    let named = fs::symlink_metadata(path).context(path.display())?;
+    if !safe_private_file(&opened, maximum) || !same_file(&opened, &named) {
+        return Err(changed(format!("the {name} file has unsafe metadata")));
     }
-    let bytes = fs::read(path).context(path.display())?;
-    if bytes.len() as u64 != metadata.len() {
+    after_open();
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    (&mut file)
+        .take(maximum.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context(path.display())?;
+    let opened_after = file.metadata().context(path.display())?;
+    let named_after = fs::symlink_metadata(path).context(path.display())?;
+    if bytes.len() as u64 != opened.len()
+        || !same_metadata(&opened, &opened_after)
+        || !same_file(&opened_after, &named_after)
+        || !safe_private_file(&named_after, maximum)
+    {
         return Err(changed(format!("the {name} changed while it was read")));
     }
     Ok(bytes)
+}
+
+fn safe_private_file(metadata: &fs::Metadata, maximum: u64) -> bool {
+    metadata.file_type().is_file()
+        && metadata.uid() == effective_uid()
+        && metadata.nlink() == 1
+        && metadata.mode() & 0o7777 == 0o600
+        && metadata.len() > 0
+        && metadata.len() <= maximum
+}
+
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+fn same_metadata(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    same_file(left, right)
+        && left.uid() == right.uid()
+        && left.nlink() == right.nlink()
+        && left.mode() == right.mode()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and does not dereference pointers.
+    unsafe { libc::geteuid() }
 }
 
 fn learned_host_key_blob_sha256(known_hosts: &[u8]) -> Result<String> {
@@ -709,6 +823,13 @@ fn valid_sha(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn valid_revision(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -726,6 +847,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::io::Write;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     const ECID: u64 = 0x1f5e41c7da8;
     const BOOT_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -805,11 +927,15 @@ mod tests {
             authorized_keys: byte.clone(),
             m1n1: byte,
             receipts: RetainedReceiptEvidence {
+                orchard_repository: "OrchardLinux/orchard".into(),
+                orchard_revision: "d".repeat(40),
                 index: content("index.toml", H),
                 release: content("release.toml", H),
                 platform_layer: content("layer.tar.gz", H),
                 install_tools: content("tools.tar.gz", H),
                 m1n1: content("m1n1.macho", H),
+                m1n1_revision: "e".repeat(40),
+                m1n1_source_key: H.into(),
                 devicetree: member("boot/p105.dtb", 0o644),
                 storage_fence: member("install/storage-fence", 0o755),
                 authorized_keys: member("install/authorized_keys", 0o600),
@@ -824,7 +950,7 @@ mod tests {
     }
 
     impl RouteIo for TestIo {
-        fn observe_receiver(&mut self) -> Result<Option<ObservedReceiver>> {
+        fn observe_receiver(&mut self, _remaining: Duration) -> Result<Option<ObservedReceiver>> {
             self.calls.push("observe");
             Ok(self.observations.pop_front().unwrap_or(None))
         }
@@ -842,7 +968,7 @@ mod tests {
             })
         }
 
-        fn retry(&mut self) {
+        fn retry(&mut self, _remaining: Duration) {
             self.calls.push("retry");
         }
     }
@@ -945,7 +1071,14 @@ mod tests {
         let mut wrong = observed(BOOT_A);
         wrong.info.ecid = Some("1".into());
         let mut io = io([Some(wrong)], [Some("en7")]);
-        let error = observe_and_admit_target(&target(), &payload(), &mut io, 1).unwrap_err();
+        let error = observe_and_admit_target(
+            &target(),
+            &payload(),
+            &mut io,
+            Instant::now() + Duration::from_secs(1),
+            1,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("another ECID"), "{error}");
         assert_eq!(io.calls, ["observe"]);
     }
@@ -953,7 +1086,14 @@ mod tests {
     #[test]
     fn changed_boot_uuid_is_rejected_before_admission() {
         let mut io = io([Some(observed(BOOT_A)), Some(observed(BOOT_B))], [None]);
-        let error = observe_and_admit_target(&target(), &payload(), &mut io, 2).unwrap_err();
+        let error = observe_and_admit_target(
+            &target(),
+            &payload(),
+            &mut io,
+            Instant::now() + Duration::from_secs(1),
+            2,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("identity changed"), "{error}");
         assert_eq!(io.calls, ["observe", "interface", "retry", "observe"]);
     }
@@ -961,10 +1101,22 @@ mod tests {
     #[test]
     fn transient_observation_and_network_absence_retry_once_identity_is_pinned() {
         let mut io = io(
-            [None, Some(observed(BOOT_A)), Some(observed(BOOT_A))],
-            [None, Some("en7")],
+            [
+                None,
+                Some(observed(BOOT_A)),
+                Some(observed(BOOT_A)),
+                Some(observed(BOOT_A)),
+            ],
+            [None, Some("en7"), Some("en7")],
         );
-        let ready = observe_and_admit_target(&target(), &payload(), &mut io, 3).unwrap();
+        let ready = observe_and_admit_target(
+            &target(),
+            &payload(),
+            &mut io,
+            Instant::now() + Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
         assert_eq!(ready.boot_id, BOOT_A);
         assert_eq!(ready.usb_interface, "en7");
         assert_eq!(
@@ -977,9 +1129,38 @@ mod tests {
                 "retry",
                 "observe",
                 "interface",
-                "admit"
+                "admit",
+                "observe",
+                "interface"
             ]
         );
+    }
+
+    #[test]
+    fn receiver_is_reproved_after_ssh_admission() {
+        let mut io = io(
+            [Some(observed(BOOT_A)), Some(observed(BOOT_B))],
+            [Some("en7")],
+        );
+        let error = observe_and_admit_target(
+            &target(),
+            &payload(),
+            &mut io,
+            Instant::now() + Duration::from_secs(1),
+            2,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("identity changed"), "{error}");
+        assert_eq!(io.calls, ["observe", "interface", "admit", "observe"]);
+    }
+
+    #[test]
+    fn observation_uses_one_absolute_deadline() {
+        let mut io = io([Some(observed(BOOT_A))], [Some("en7")]);
+        let error = observe_and_admit_target(&target(), &payload(), &mut io, Instant::now(), 10)
+            .unwrap_err();
+        assert_eq!(error.code, Code::Timeout);
+        assert!(io.calls.is_empty());
     }
 
     #[test]
@@ -996,6 +1177,30 @@ mod tests {
             sha256(&blob)
         );
         assert!(learned_host_key_blob_sha256(b"alias ssh-rsa AAAA\n").is_err());
+    }
+
+    #[test]
+    fn identity_evidence_files_reject_symlinks_and_path_replacement() {
+        let temporary = tempfile::tempdir().unwrap();
+        let target = temporary.path().join("target");
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temporary.path().join("link");
+        symlink(&target, &link).unwrap();
+        assert!(read_small(&link, 1024, "identity evidence").is_err());
+
+        let held = temporary.path().join("held");
+        let replacement = temporary.path().join("replacement");
+        fs::write(&held, b"first").unwrap();
+        fs::write(&replacement, b"second").unwrap();
+        for path in [&held, &replacement] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = read_small_with(&held, 1024, "identity evidence", || {
+            fs::rename(&replacement, &held).unwrap();
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("changed while it was read"));
     }
 
     fn targz(files: &[(&str, &[u8])]) -> Vec<u8> {
