@@ -33,6 +33,7 @@ pub struct Driver {
     pub manifest_sha256: String,
     pub source_repository: String,
     pub source_revision: String,
+    pub driver_revision: String,
     pub target: Target,
 }
 
@@ -146,6 +147,7 @@ struct Manifest {
 struct ManifestDriver {
     entrypoint: String,
     protocol: u32,
+    python_minimum: String,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +163,7 @@ struct ManifestHost {
 struct ManifestSource {
     repository: String,
     revision: String,
+    driver_revision: String,
 }
 
 #[derive(Deserialize)]
@@ -325,6 +328,7 @@ fn resolve_for(
         manifest_sha256,
         source_repository: manifest.source.repository,
         source_revision: manifest.source.revision,
+        driver_revision: manifest.source.driver_revision,
         target: manifest.target,
     })
 }
@@ -512,16 +516,17 @@ fn verify_manifest(
             "resize driver source repository is invalid",
         ));
     }
-    if manifest.source.revision.len() != 40
-        || !manifest
-            .source
-            .revision
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    if !full_revision(&manifest.source.revision) || !full_revision(&manifest.source.driver_revision)
     {
         return Err(Error::new(
             Code::Format,
             "resize driver source revision is not a full lowercase commit",
+        ));
+    }
+    if manifest.driver.python_minimum != "3.9" {
+        return Err(Error::new(
+            Code::Format,
+            "resize driver Python minimum is not the qualified 3.9 floor",
         ));
     }
     if manifest.target.board != board
@@ -691,6 +696,13 @@ fn verify_manifest(
         }
     }
     Ok(())
+}
+
+fn full_revision(revision: &str) -> bool {
+    revision.len() == 40
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn add_parents(path: &str, result: &mut BTreeSet<String>) {
@@ -1022,9 +1034,13 @@ mod tests {
         let mut manifest = serde_json::json!({
             "kind": BUNDLE_KIND,
             "schema": 1,
-            "driver": {"entrypoint": "driver/resize-hfs", "protocol": 1},
+            "driver": {"entrypoint": "driver/resize-hfs", "protocol": 1, "python_minimum": "3.9"},
             "host": {"platform": platform, "system": system, "machine": machine},
-            "source": {"repository": "shaynelegault/resize-hfs", "revision": "a".repeat(40)},
+            "source": {
+                "repository": "shaynelegault/resize-hfs",
+                "revision": "a".repeat(40),
+                "driver_revision": "b".repeat(40),
+            },
             "attestation": {"external": "<archive>.attestation.json"},
             "target": {
                 "board": "p105", "hardware_model": "p105ap", "product": "iPad2,5",
@@ -1116,6 +1132,7 @@ mod tests {
         assert_eq!(driver.archive_sha256, fixture.archive_sha256);
         assert_eq!(driver.source_repository, "shaynelegault/resize-hfs");
         assert_eq!(driver.source_revision, "a".repeat(40));
+        assert_eq!(driver.driver_revision, "b".repeat(40));
         assert_eq!(driver.target.product, "iPad2,5");
         assert_eq!(fs::read(&driver.entrypoint).unwrap(), b"#!/bin/sh\n");
         assert_eq!(fixture.resolve().unwrap().entrypoint, driver.entrypoint);
@@ -1280,5 +1297,91 @@ mod tests {
             &[],
         );
         assert_eq!(wrong_hash.resolve().unwrap_err().code, Code::Format);
+    }
+
+    /// Release acceptance uses the exact produced archive instead of a
+    /// synthetic fixture:
+    /// ORCHARD_RESIZE_DRIVER_ARCHIVE=/abs/bundle.tar.gz
+    /// ORCHARD_RESIZE_DRIVER_SHA256=<64 hex> cargo test -p orchard-runtime
+    /// released_resize_driver_archive -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs an exact release archive and its expected SHA-256"]
+    fn released_resize_driver_archive_matches_the_resolver_contract() {
+        let archive_path = fs::canonicalize(
+            std::env::var_os("ORCHARD_RESIZE_DRIVER_ARCHIVE")
+                .expect("ORCHARD_RESIZE_DRIVER_ARCHIVE"),
+        )
+        .unwrap();
+        let archive = fs::read(&archive_path).unwrap();
+        let expected =
+            std::env::var("ORCHARD_RESIZE_DRIVER_SHA256").expect("ORCHARD_RESIZE_DRIVER_SHA256");
+        assert_eq!(sha256(&archive), expected);
+
+        let temporary = tempfile::tempdir().unwrap();
+        let platform = host_platform().unwrap();
+        let index = serde_json::to_vec_pretty(&serde_json::json!({
+            "kind": INDEX_KIND,
+            "schema": 1,
+            "drivers": {
+                platform.clone(): {
+                    "url": format!("file://{}", archive_path.display()),
+                    "bytes": archive.len(),
+                    "sha256": expected,
+                }
+            }
+        }))
+        .unwrap();
+        let index_path = temporary.path().join("index.json");
+        fs::write(&index_path, &index).unwrap();
+        let policy = Resize {
+            filesystem: "hfs".into(),
+            tool: "resize-hfs".into(),
+            ticket_kind: "resize-hfs.recovery.v1".into(),
+            builds: vec!["13G36".into()],
+            protocol: 1,
+            routes: None,
+            driver_index: Some(ResizeDriverIndex {
+                url: format!("file://{}", index_path.display()),
+                size: index.len() as u64,
+                sha256: sha256(&index),
+            }),
+        };
+        let (events, _received) = std::sync::mpsc::channel();
+        let executor = Executor::new(None, &temporary.path().join("cache"), events);
+        let driver = resolve_for(
+            "p105",
+            &["iPad2,5".into()],
+            &policy,
+            policy.driver_index.as_ref().unwrap(),
+            &executor,
+            &platform,
+        )
+        .unwrap();
+        assert_eq!(driver.archive_sha256, expected);
+        assert_eq!(driver.platform, platform);
+        assert_eq!(driver.protocol, 1);
+        assert!(driver.entrypoint.is_file());
+        let worker = driver.root.join("recovery/linux_media.py");
+        let worker_bytes = fs::read(&worker).unwrap();
+        fs::write(&worker, b"changed release cache\n").unwrap();
+        let reused = resolve_for(
+            "p105",
+            &["iPad2,5".into()],
+            &policy,
+            policy.driver_index.as_ref().unwrap(),
+            &executor,
+            &platform,
+        )
+        .unwrap();
+        assert_eq!(reused.archive_sha256, driver.archive_sha256);
+        assert_eq!(fs::read(worker).unwrap(), worker_bytes);
+        println!(
+            "archive={} manifest={} source={} driver={} entrypoint={}",
+            driver.archive_sha256,
+            driver.manifest_sha256,
+            driver.source_revision,
+            driver.driver_revision,
+            driver.entrypoint.display()
+        );
     }
 }
