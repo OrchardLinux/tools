@@ -346,6 +346,21 @@ impl<D: Disk> Volume<D> {
         self.contents(&record)
     }
 
+    /// One catalog entry at `path`, including its metadata and contents.
+    /// This targeted lookup does not depend on unrelated reserved or hard-link
+    /// records elsewhere in the catalog.
+    pub fn entry(&mut self, path: &str) -> Result<Entry> {
+        let record = self.lookup(path)?;
+        let mut meta = Meta::parse(&record)?;
+        let kind = self.kind(&record, &meta)?;
+        meta.owner_flags &= !UF_COMPRESSED;
+        Ok(Entry {
+            path: format!("/{}", path.trim_matches('/')),
+            meta,
+            kind,
+        })
+    }
+
     /// Every leaf record of a B-tree, in key order.
     fn leaves(&mut self, tree: Tree) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let fork = self.tree(tree);
@@ -424,31 +439,34 @@ impl<D: Disk> Volume<D> {
         for (cnid, record) in records {
             let meta = Meta::parse(&record)?;
             let path = path_of(cnid)?;
-            let kind = if u16_at(&record, 0)? == 1 {
-                Kind::Folder
-            } else {
-                if record.len() < 248 {
-                    return Err(Error("unexpected HFS catalog record"));
-                }
-                let (file_type, creator) = (&record[48..52], &record[52..56]);
-                if file_type == b"hlnk" && creator == b"hfs+" {
-                    return Err(Error("HFS hard links are not supported"));
-                }
-                if u64_at(&record, 168)? != 0 && meta.owner_flags & UF_COMPRESSED == 0 {
-                    return Err(Error("HFS resource forks are not supported"));
-                }
-                let data = self.contents(&record)?;
-                if file_type == b"slnk" && creator == b"rhap" {
-                    Kind::Symlink(data)
-                } else {
-                    Kind::File(data)
-                }
-            };
+            let kind = self.kind(&record, &meta)?;
             let meta = Meta { owner_flags: meta.owner_flags & !UF_COMPRESSED, ..meta };
             out.push(Entry { path, meta, kind });
         }
         out.sort_by(|a, b| (a.path != "/", &a.path).cmp(&(b.path != "/", &b.path)));
         Ok(out)
+    }
+
+    fn kind(&mut self, record: &[u8], meta: &Meta) -> Result<Kind> {
+        if u16_at(record, 0)? == 1 {
+            return Ok(Kind::Folder);
+        }
+        if record.len() < 248 {
+            return Err(Error("unexpected HFS catalog record"));
+        }
+        let (file_type, creator) = (&record[48..52], &record[52..56]);
+        if file_type == b"hlnk" && creator == b"hfs+" {
+            return Err(Error("HFS hard links are not supported"));
+        }
+        if u64_at(record, 168)? != 0 && meta.owner_flags & UF_COMPRESSED == 0 {
+            return Err(Error("HFS resource forks are not supported"));
+        }
+        let data = self.contents(record)?;
+        if file_type == b"slnk" && creator == b"rhap" {
+            Ok(Kind::Symlink(data))
+        } else {
+            Ok(Kind::File(data))
+        }
     }
 
     /// A file record's contents, decompressed if needed.
