@@ -2,6 +2,7 @@
 //! m1n1 image and observes Linux without opening the proxy. Listing and
 //! explicit entry selection retain BootManager.
 use crate::exec::Executor;
+use crate::external_resize::journal::LinuxRouteBinding;
 use orchard_flow::{Device, Entry, Event, LaunchReceipt};
 use orchard_usb::boot_manager::BootManager;
 use std::sync::mpsc::{self, Sender};
@@ -9,7 +10,12 @@ use std::sync::mpsc::{self, Sender};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
     /// Start the default entry through loader autoboot, without a proxy.
-    Autonomous(Device),
+    Autonomous {
+        device: Device,
+        /// The exact route from a completed guarded install. A standalone
+        /// launcher has no retained run and resolves the current loader.
+        retained: Option<LinuxRouteBinding>,
+    },
     /// Start m1n1's proxy and list the entries.
     List(Device),
     /// Start this entry through the proxy retained by `List`.
@@ -19,7 +25,11 @@ pub enum Job {
 trait Backend {
     type Manager;
 
-    fn autonomous(&self, device: &Device) -> Result<LaunchReceipt, String>;
+    fn autonomous(
+        &self,
+        device: &Device,
+        retained: Option<&LinuxRouteBinding>,
+    ) -> Result<LaunchReceipt, String>;
     fn list(&self, device: &Device) -> Result<(Self::Manager, Vec<Entry>), String>;
     fn boot(
         &self,
@@ -36,8 +46,18 @@ struct Runtime {
 impl Backend for Runtime {
     type Manager = BootManager;
 
-    fn autonomous(&self, device: &Device) -> Result<LaunchReceipt, String> {
-        crate::autonomous_launch::launch(&self.executor, device).map_err(|error| error.to_string())
+    fn autonomous(
+        &self,
+        device: &Device,
+        retained: Option<&LinuxRouteBinding>,
+    ) -> Result<LaunchReceipt, String> {
+        match retained {
+            Some(retained) => {
+                crate::autonomous_launch::launch_retained(&self.executor, device, retained)
+            }
+            None => crate::autonomous_launch::launch(&self.executor, device),
+        }
+        .map_err(|error| error.to_string())
     }
 
     fn list(&self, device: &Device) -> Result<(BootManager, Vec<Entry>), String> {
@@ -78,11 +98,11 @@ fn perform<B: Backend>(
     job: Job,
 ) -> Result<(), String> {
     match job {
-        Job::Autonomous(device) => {
+        Job::Autonomous { device, retained } => {
             // A retained diagnostic proxy can never become an autonomous
             // fallback. Drop it before beginning the independent path.
             *manager = None;
-            let receipt = backend.autonomous(&device)?;
+            let receipt = backend.autonomous(&device, retained.as_ref())?;
             let _ = events.send(Event::AutonomousStarted(receipt));
             Ok(())
         }
@@ -161,7 +181,11 @@ mod tests {
     impl Backend for Fake {
         type Manager = ();
 
-        fn autonomous(&self, _device: &Device) -> Result<LaunchReceipt, String> {
+        fn autonomous(
+            &self,
+            _device: &Device,
+            _retained: Option<&LinuxRouteBinding>,
+        ) -> Result<LaunchReceipt, String> {
             self.calls.lock().unwrap().push("autonomous");
             self.autonomous.clone()
         }
@@ -242,7 +266,16 @@ mod tests {
         let backend = Fake::success();
         let (events, received) = mpsc::channel();
         let mut manager = None;
-        perform(&backend, &mut manager, &events, Job::Autonomous(device())).unwrap();
+        perform(
+            &backend,
+            &mut manager,
+            &events,
+            Job::Autonomous {
+                device: device(),
+                retained: None,
+            },
+        )
+        .unwrap();
         assert_eq!(*backend.calls.lock().unwrap(), ["autonomous"]);
         assert!(manager.is_none());
         let Event::AutonomousStarted(receipt) = received.recv().unwrap() else {
@@ -259,8 +292,16 @@ mod tests {
         };
         let (events, _received) = mpsc::channel();
         let mut manager = None;
-        let error =
-            perform(&backend, &mut manager, &events, Job::Autonomous(device())).unwrap_err();
+        let error = perform(
+            &backend,
+            &mut manager,
+            &events,
+            Job::Autonomous {
+                device: device(),
+                retained: None,
+            },
+        )
+        .unwrap_err();
         assert!(error.contains("proxy-fallback"));
         assert_eq!(*backend.calls.lock().unwrap(), ["autonomous"]);
     }

@@ -2,12 +2,15 @@
 
 use crate::external_resize::convert::{self, CollectedTicket};
 use crate::external_resize::journal::{
-    Attempt, DispatchBinding, IdentityBinding, InstallLayoutBinding, Journal, Operation, Phase,
-    PhaseState, RunOutcome, Store, TargetBinding, TerminalBinding, TerminalOutcome,
+    Attempt, DispatchBinding, IdentityBinding, InstallLayoutBinding, Journal, LinuxRouteBinding,
+    Operation, Phase, PhaseState, RunOutcome, Store, TargetBinding, TerminalBinding,
+    TerminalOutcome,
 };
+use crate::external_resize::launch_receipt::{self, QualificationReceipt};
 use crate::install_plan_digest::Guard as DigestGuard;
 use orchard_boards::install_plan::Layout;
 use orchard_cache::{Code, Error, Result};
+use orchard_flow::LaunchReceipt;
 use orchard_usb::install::{Info, Phase as ReceiverPhase, Session};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -351,6 +354,51 @@ impl InstallGuard {
             Err(refused(
                 "the guarded Orchard install has no completed receiver evidence",
             ))
+        }
+    }
+
+    /// Returns the exact Linux route retained by the completed install run.
+    /// The guarded launcher must use this binding instead of resolving the
+    /// mutable current release again.
+    pub fn retained_linux_route(&self) -> Result<LinuxRouteBinding> {
+        let state = self.lock()?;
+        require_unpoisoned(&state)?;
+        if !state.journal.completed() || !state.durable_complete {
+            return Err(refused(
+                "the guarded Orchard install has no completed receiver evidence",
+            ));
+        }
+        match &state.journal {
+            JournalBackend::Store(store) => Ok(store.journal().binding.routes.linux.clone()),
+            #[cfg(test)]
+            JournalBackend::Test(_) => Err(refused(
+                "the in-memory install journal has no retained Linux route",
+            )),
+        }
+    }
+
+    /// Persists autonomous launch evidence while this guard still owns the
+    /// completed run journal lock. A flow event is accepted only after this
+    /// call returns its durable, reread qualification receipt.
+    pub fn persist_autonomous_launch(
+        &self,
+        launch: &LaunchReceipt,
+    ) -> Result<QualificationReceipt> {
+        let state = self.lock()?;
+        require_unpoisoned(&state)?;
+        if !state.journal.completed() || !state.durable_complete {
+            return Err(refused(
+                "the guarded Orchard install has no completed receiver evidence",
+            ));
+        }
+        match &state.journal {
+            JournalBackend::Store(store) => {
+                launch_receipt::persist(store.directory(), store.journal(), launch)
+            }
+            #[cfg(test)]
+            JournalBackend::Test(_) => Err(refused(
+                "the in-memory install journal has no durable run directory",
+            )),
         }
     }
 

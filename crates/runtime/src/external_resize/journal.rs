@@ -689,6 +689,11 @@ impl Store {
         &self.journal
     }
 
+    /// The owner-private run directory held by this store's live journal lock.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn current(&self) -> Option<&Phase> {
         self.journal
             .phases

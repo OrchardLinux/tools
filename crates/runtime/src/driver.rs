@@ -5,6 +5,7 @@
 //! from (events sent to [`Handle::events`]).
 use crate::companion::{self, Job as CompanionJob};
 use crate::exec::Executor;
+use crate::external_resize::journal::LinuxRouteBinding;
 use crate::install::{self as installing, Job};
 use crate::install_guard::InstallGuard;
 use crate::{records, usb_access, Watcher};
@@ -310,13 +311,17 @@ fn launcher_job(
     autonomous_requested: bool,
     ask_entry: bool,
     capability: impl FnOnce() -> std::result::Result<bool, String>,
+    retained: impl FnOnce() -> std::result::Result<Option<LinuxRouteBinding>, String>,
     device: orchard_flow::Device,
 ) -> std::result::Result<crate::launcher::Job, String> {
     if !autonomous_requested || ask_entry {
         return Ok(crate::launcher::Job::List(device));
     }
     match capability() {
-        Ok(true) => Ok(crate::launcher::Job::Autonomous(device)),
+        Ok(true) => Ok(crate::launcher::Job::Autonomous {
+            device,
+            retained: retained()?,
+        }),
         Ok(false) if app == App::Launcher => Ok(crate::launcher::Job::List(device)),
         Ok(false) => Err(format!(
             "{} does not support post-install autonomous launch; --launch requires a 32-bit ARM IMG3 board using ibss",
@@ -330,15 +335,23 @@ fn launcher_job(
 }
 
 fn gate_guarded_launch(
+    flow: &Flow,
     event: Event,
     complete: impl FnOnce() -> Result<()>,
+    persist: impl FnOnce(&orchard_flow::LaunchReceipt) -> Result<()>,
 ) -> std::result::Result<Event, String> {
-    if event != Event::LaunchInstalled {
-        return Ok(event);
-    }
-    match complete() {
-        Ok(()) => Ok(Event::LaunchInstalled),
-        Err(error) => Err(error.to_string()),
+    match event {
+        Event::LaunchInstalled => complete()
+            .map(|()| Event::LaunchInstalled)
+            .map_err(|error| error.to_string()),
+        Event::AutonomousStarted(receipt)
+            if matches!(flow.state, orchard_flow::State::Launching { .. }) =>
+        {
+            persist(&receipt)
+                .map(|()| Event::AutonomousStarted(receipt))
+                .map_err(|error| error.to_string())
+        }
+        event => Ok(event),
     }
 }
 
@@ -370,7 +383,12 @@ impl<O: Observer> Driver<O> {
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         let event = match &self.install_guard {
-            Some(guard) => match gate_guarded_launch(event, || guard.require_complete()) {
+            Some(guard) => match gate_guarded_launch(
+                &flow,
+                event,
+                || guard.require_complete(),
+                |receipt| guard.persist_autonomous_launch(receipt).map(drop),
+            ) {
                 Ok(event) => event,
                 Err(error) => {
                     self.observer.problem(&format!("failed: {error}"));
@@ -443,6 +461,13 @@ impl<O: Observer> Driver<O> {
                             || {
                                 autonomous_capability(&self.executor, &device.board)
                                     .map_err(|error| error.to_string())
+                            },
+                            || match &self.install_guard {
+                                Some(guard) => guard
+                                    .retained_linux_route()
+                                    .map(Some)
+                                    .map_err(|error| error.to_string()),
+                                None => Ok(None),
                             },
                             device.clone(),
                         );
@@ -900,6 +925,7 @@ fn listed_devices(
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+    use crate::external_resize::journal::{ContentReceipt, MemberReceipt};
     use std::fs;
 
     fn device(board: &str) -> orchard_flow::Device {
@@ -912,6 +938,79 @@ mod launch_tests {
             support: orchard_flow::Support::Supported,
             os: orchard_flow::OsVersion::Unknown,
             routes: Default::default(),
+        }
+    }
+
+    fn retained_route() -> LinuxRouteBinding {
+        let content = |url: &str, fill: char| ContentReceipt {
+            url: url.into(),
+            bytes: 1,
+            sha256: fill.to_string().repeat(64),
+        };
+        let member = |path: &str, fill: char| MemberReceipt {
+            path: path.into(),
+            bytes: 1,
+            mode: 0o644,
+            sha256: fill.to_string().repeat(64),
+        };
+        LinuxRouteBinding {
+            name: "p105-resize-linux".into(),
+            orchard_repository: "OrchardLinux/orchard".into(),
+            orchard_revision: "1".repeat(40),
+            index: content("index", 'a'),
+            release: content("release", 'b'),
+            platform_layer: content("platform", 'c'),
+            install_tools: content("tools", 'd'),
+            m1n1: content("m1n1", 'e'),
+            m1n1_revision: "2".repeat(40),
+            m1n1_source_key: "f".repeat(64),
+            devicetree: member("boot/p105.dtb", '3'),
+            storage_fence: member("install/storage-fence", '4'),
+            authorized_keys: member("install/authorized_keys", '5'),
+            authorized_key_blob_sha256: "6".repeat(64),
+            boot_payload_sha256: "7".repeat(64),
+        }
+    }
+
+    fn launch_receipt() -> orchard_flow::LaunchReceipt {
+        orchard_flow::LaunchReceipt {
+            board: "p105".into(),
+            unit: "001122aabbcc".into(),
+            installed_location: "0x2110000".into(),
+            installed_product: Some("Orchard Linux".into()),
+            ready_path: "/run/omarchy-session/ready.json".into(),
+            boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
+            kernel_boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
+            ready_boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
+            ready_sha256: "c".repeat(64),
+            shell_pid: 321,
+            shell_uid: 1000,
+            wayland_socket: "/run/user/1000/wayland-1".into(),
+            wayland_socket_uid: 1000,
+            bls_entry: "omarchy-a".into(),
+            sftl_map_runs: 42,
+            linux_bytes: 100,
+            initrd_bytes: 200,
+            devicetree_bytes: 300,
+            chosen: [
+                ("orchard,m1n1-bls-entry".into(), "omarchy-a".into()),
+                ("orchard,m1n1-sftl-map-runs".into(), "42".into()),
+                ("orchard,m1n1-linux-bytes".into(), "100".into()),
+                ("orchard,m1n1-initrd-bytes".into(), "200".into()),
+                ("orchard,m1n1-devicetree-bytes".into(), "300".into()),
+            ]
+            .into(),
+            root_device: "/dev/applesftl0p3".into(),
+            root_filesystem: "ext4".into(),
+            boot_device: "/dev/applesftl0p4".into(),
+            boot_filesystem: "vfat".into(),
+            loader_release: "retained:1111111111111111111111111111111111111111".into(),
+            m1n1_revision: "2".repeat(40),
+            m1n1_source_key: "d".repeat(64),
+            m1n1_artifact_sha256: "a".repeat(64),
+            autoboot_macho_sha256: "b".repeat(64),
+            final_img3_sha256: "e".repeat(64),
+            proxy_opened: false,
         }
     }
 
@@ -962,6 +1061,7 @@ mod launch_tests {
                 true,
                 false,
                 || Ok(capability),
+                || Ok(None),
                 device("n51")
             )
             .unwrap(),
@@ -978,10 +1078,11 @@ mod launch_tests {
                 true,
                 false,
                 || autonomous_capability(&executor, "p105").map_err(|error| error.to_string()),
+                || Ok(None),
                 device("p105")
             )
             .unwrap(),
-            crate::launcher::Job::Autonomous(_)
+            crate::launcher::Job::Autonomous { retained: None, .. }
         ));
         assert!(matches!(
             launcher_job(
@@ -989,11 +1090,35 @@ mod launch_tests {
                 true,
                 true,
                 || panic!("explicit selection must not resolve autonomous capability"),
+                || panic!("explicit selection must not read a retained route"),
                 device("p105")
             )
             .unwrap(),
             crate::launcher::Job::List(_)
         ));
+    }
+
+    #[test]
+    fn guarded_autonomous_job_carries_the_exact_retained_route() {
+        let (_root, executor) = executor("p105", "arm", "img3", Some("ibss"));
+        let retained = retained_route();
+        let job = launcher_job(
+            App::Installer,
+            true,
+            false,
+            || autonomous_capability(&executor, "p105").map_err(|error| error.to_string()),
+            || Ok(Some(retained.clone())),
+            device("p105"),
+        )
+        .unwrap();
+        let crate::launcher::Job::Autonomous {
+            retained: Some(observed),
+            ..
+        } = job
+        else {
+            panic!("guarded install must retain its exact Linux route")
+        };
+        assert_eq!(observed, retained);
     }
 
     #[test]
@@ -1007,6 +1132,7 @@ mod launch_tests {
                 autonomous_capability(&route_executor, "p105")
                     .map_err(|error| error.to_string())
             },
+            || Ok(None),
             device("p105"),
         )
         .unwrap_err();
@@ -1019,6 +1145,7 @@ mod launch_tests {
             true,
             false,
             || autonomous_capability(&executor, "p105").map_err(|error| error.to_string()),
+            || Ok(None),
             device("p105"),
         )
         .unwrap_err();
@@ -1033,6 +1160,7 @@ mod launch_tests {
             true,
             false,
             || autonomous_capability(&executor, "n51").map_err(|error| error.to_string()),
+            || Ok(None),
             device("n51"),
         )
         .unwrap_err();
@@ -1041,21 +1169,89 @@ mod launch_tests {
 
     #[test]
     fn guarded_starting_launch_returns_before_the_flow_step() {
-        let blocked = gate_guarded_launch(Event::LaunchInstalled, || {
-            Err(orchard_cache::Error::new(
-                orchard_cache::Code::Refused,
-                "the install journal is incomplete",
-            ))
-        })
+        let flow = Flow::new();
+        let blocked = gate_guarded_launch(
+            &flow,
+            Event::LaunchInstalled,
+            || {
+                Err(orchard_cache::Error::new(
+                    orchard_cache::Code::Refused,
+                    "the install journal is incomplete",
+                ))
+            },
+            |_| panic!("pre-launch events do not persist a receipt"),
+        )
         .unwrap_err();
         assert!(blocked.contains("incomplete"), "{blocked}");
         assert_eq!(
-            gate_guarded_launch(Event::LaunchInstalled, || Ok(())).unwrap(),
+            gate_guarded_launch(
+                &flow,
+                Event::LaunchInstalled,
+                || Ok(()),
+                |_| panic!("pre-launch events do not persist a receipt")
+            )
+            .unwrap(),
             Event::LaunchInstalled
         );
         assert_eq!(
-            gate_guarded_launch(Event::Continue, || panic!("other events do not inspect the journal")).unwrap(),
+            gate_guarded_launch(
+                &flow,
+                Event::Continue,
+                || panic!("other events do not inspect the journal"),
+                |_| panic!("other events do not persist a receipt")
+            )
+            .unwrap(),
             Event::Continue
         );
+    }
+
+    #[test]
+    fn autonomous_event_is_accepted_only_after_receipt_persistence() {
+        let receipt = launch_receipt();
+        let mut flow = Flow::new();
+        flow.state = orchard_flow::State::Launching {
+            device: device("p105"),
+        };
+        let failure = gate_guarded_launch(
+            &flow,
+            Event::AutonomousStarted(receipt.clone()),
+            || panic!("post-launch events do not reopen the install gate"),
+            |_| {
+                Err(orchard_cache::Error::new(
+                    orchard_cache::Code::Io,
+                    "simulated autonomous receipt persistence failure",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(failure.contains("persistence failure"), "{failure}");
+
+        let mut persisted = false;
+        let accepted = gate_guarded_launch(
+            &flow,
+            Event::AutonomousStarted(receipt.clone()),
+            || panic!("post-launch events do not reopen the install gate"),
+            |observed| {
+                assert_eq!(observed, &receipt);
+                persisted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(persisted);
+        assert_eq!(accepted, Event::AutonomousStarted(receipt));
+    }
+
+    #[test]
+    fn autonomous_event_outside_launching_does_not_publish_evidence() {
+        let receipt = launch_receipt();
+        let event = gate_guarded_launch(
+            &Flow::new(),
+            Event::AutonomousStarted(receipt.clone()),
+            || panic!("post-launch events do not reopen the install gate"),
+            |_| panic!("an event the flow will ignore must not publish evidence"),
+        )
+        .unwrap();
+        assert_eq!(event, Event::AutonomousStarted(receipt));
     }
 }

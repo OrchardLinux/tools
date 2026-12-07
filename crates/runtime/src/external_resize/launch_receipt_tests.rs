@@ -1,4 +1,5 @@
 use super::*;
+use crate::external_resize::convert::{CollectedTicket, LinuxGeometry, VerifiedP105Ticket};
 use crate::external_resize::journal::{
     linux_boot_payload_sha256, mutation_ledger_key, native_boot_payload_sha256, ApprovalBinding,
     ContentReceipt, DispatchBinding, DriverMutationEvidence, IdentityBinding,
@@ -6,6 +7,7 @@ use crate::external_resize::journal::{
     NativeMaterializationBinding, NativePublicKeyBinding, NativeRouteBinding, Operation,
     PlanBinding, ProviderBinding, ReleaseBinding, RouteBinding, RunBinding, Store, TicketBinding,
 };
+use crate::install_guard::InstallGuard;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -196,6 +198,33 @@ fn ticket() -> TicketBinding {
         chunk_bytes: CHUNK_BYTES,
         linux_bytes: LINUX_BYTES_TOTAL,
         mapped_chunks: 265,
+    }
+}
+
+fn collected_ticket(path: &Path) -> CollectedTicket {
+    let binding = ticket();
+    CollectedTicket {
+        verified: VerifiedP105Ticket {
+            path: path.join("ResizeHFS-Recovery.json"),
+            ticket_sha256: binding.ticket_sha256.clone(),
+            material_sha256: binding.layout_sha256.clone(),
+            recovery_plan_id: binding.recovery_plan_id.clone(),
+            resize_plan_id: binding.resize_plan_id.clone(),
+            before_header: [0; orchard_formats::lwvm::HEADER_BYTES],
+            allocated_header: [0; orchard_formats::lwvm::HEADER_BYTES],
+            volume_identity: [0; 12],
+            linux: LinuxGeometry {
+                number: binding.linux_number as usize,
+                partuuid: binding.linux_partuuid.clone(),
+                virtual_begin: binding.linux_virtual_begin,
+                virtual_end: binding.linux_virtual_end,
+                physical_begin: binding.linux_physical_begin,
+                bytes: binding.linux_bytes,
+                chunk_bytes: binding.chunk_bytes,
+                mapped_chunks: binding.mapped_chunks,
+            },
+        },
+        binding,
     }
 }
 
@@ -428,6 +457,26 @@ fn persists_private_complete_autonomous_evidence_and_reopens_it() {
     let lock = fs::symlink_metadata(directory.join(LOCK)).unwrap();
     assert_eq!(lock.permissions().mode() & 0o7777, 0o600);
     assert_eq!(lock.nlink(), 1);
+}
+
+#[test]
+fn install_guard_persists_beside_its_locked_completed_journal() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("run");
+    let store = complete_store(&directory, "12345678-1234-4234-8234-123456789abc");
+    let expected_route = store.journal().binding.routes.linux.clone();
+    let guard = InstallGuard::new(
+        store,
+        collected_ticket(&directory),
+        identity(Operation::OrchardInstall),
+    )
+    .unwrap();
+    assert_eq!(guard.retained_linux_route().unwrap(), expected_route);
+
+    let journal = guard.journal().unwrap();
+    let persisted = guard.persist_autonomous_launch(&launch()).unwrap();
+    assert_eq!(open(&directory, &journal).unwrap(), persisted);
+    assert!(directory.join(RECEIPT).is_file());
 }
 
 #[test]

@@ -4,12 +4,16 @@
 //! observes the installed Linux identity and its ready record. It never opens
 //! m1n1's host proxy.
 use crate::exec::Executor;
+use crate::external_resize::journal::{ContentReceipt, LinuxRouteBinding};
+use crate::release::Receipt;
 use orchard_boards::catalog::Catalog;
 use orchard_boards::data::loaders;
+use orchard_boards::release;
 use orchard_cache::store::{self, Store};
 use orchard_flow::{Device, LaunchReceipt};
 use orchard_usb::{Mode, System};
 use std::fmt;
+use std::fs;
 use std::time::{Duration, Instant};
 
 const LOADER_ASSET: &str = "m1n1-armv7.macho";
@@ -233,24 +237,137 @@ fn loader(executor: &Executor) -> Result<Loader, Failure> {
             "the pinned m1n1 revision, source key, or artifact digest is invalid",
         ));
     }
-    let artifact_sha256 = store::sha256(&bytes);
-    if artifact_sha256 != file.sha256 {
+    if store::sha256(&bytes) != file.sha256 {
         return Err(Failure::new(
             Class::Loader,
             "the pinned m1n1 artifact hash changed after verification",
         ));
     }
-    let autoboot = orchard_formats::m1n1::autoboot_arm(&bytes)
+    pack_loader(
+        record.release,
+        revision,
+        &published.key,
+        &file.sha256,
+        &bytes,
+    )
+}
+
+fn retained_loader(executor: &Executor, retained: &LinuxRouteBinding) -> Result<Loader, Failure> {
+    if retained.name != "p105-resize-linux"
+        || retained.orchard_repository != "OrchardLinux/orchard"
+        || !git_revision(&retained.orchard_revision)
+        || !git_revision(&retained.m1n1_revision)
+        || !sha256(&retained.m1n1_source_key)
+    {
+        return Err(Failure::new(
+            Class::Loader,
+            "the retained Linux route has invalid m1n1 provenance",
+        ));
+    }
+    let bytes = retained_bytes(executor, &retained.m1n1, "m1n1")?;
+    pack_loader(
+        format!("retained:{}", retained.orchard_revision),
+        &retained.m1n1_revision,
+        &retained.m1n1_source_key,
+        &retained.m1n1.sha256,
+        &bytes,
+    )
+}
+
+fn retained_bytes(
+    executor: &Executor,
+    receipt: &ContentReceipt,
+    name: &str,
+) -> Result<Vec<u8>, Failure> {
+    if receipt.url.is_empty() || receipt.bytes == 0 || !sha256(&receipt.sha256) {
+        return Err(Failure::new(
+            Class::Loader,
+            format!("the retained Linux route has an invalid {name} content receipt"),
+        ));
+    }
+    let path = executor
+        .download(&Receipt {
+            url: receipt.url.clone(),
+            bytes: receipt.bytes,
+            sha256: receipt.sha256.clone(),
+            expanded_bytes: None,
+        })
+        .map_err(|error| Failure::new(Class::Loader, error.to_string()))?;
+    let bytes = fs::read(&path)
+        .map_err(|error| Failure::new(Class::Loader, format!("{}: {error}", path.display())))?;
+    if bytes.len() as u64 != receipt.bytes || store::sha256(&bytes) != receipt.sha256 {
+        return Err(Failure::new(
+            Class::Loader,
+            format!("the retained {name} artifact changed while it was read"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn retained_ready_path(
+    executor: &Executor,
+    retained: &LinuxRouteBinding,
+) -> Result<String, Failure> {
+    let bytes = retained_bytes(executor, &retained.release, "release")?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        Failure::new(
+            Class::Loader,
+            "the retained ARM release manifest is not UTF-8",
+        )
+    })?;
+    let released = release::parse_release(text, release::base_of(&retained.release.url))
+        .map_err(|error| Failure::new(Class::Loader, error.to_string()))?;
+    let m1n1 = released.m1n1.ok_or_else(|| {
+        Failure::new(
+            Class::Loader,
+            "the retained ARM release manifest names no m1n1 loader",
+        )
+    })?;
+    if m1n1.url != retained.m1n1.url
+        || m1n1.bytes != retained.m1n1.bytes
+        || m1n1.sha256 != retained.m1n1.sha256
+    {
+        return Err(Failure::new(
+            Class::Loader,
+            "the retained ARM release selects another m1n1 loader",
+        ));
+    }
+    released.ready.ok_or_else(|| {
+        Failure::new(
+            Class::Loader,
+            "the retained ARM release names no ready record",
+        )
+    })
+}
+
+fn pack_loader(
+    release: impl Into<String>,
+    revision: &str,
+    source_key: &str,
+    expected_artifact_sha256: &str,
+    bytes: &[u8],
+) -> Result<Loader, Failure> {
+    if !git_revision(revision)
+        || !sha256(source_key)
+        || !sha256(expected_artifact_sha256)
+        || store::sha256(bytes) != expected_artifact_sha256
+    {
+        return Err(Failure::new(
+            Class::Loader,
+            "the retained m1n1 revision, source key, or artifact digest is invalid",
+        ));
+    }
+    let autoboot = orchard_formats::m1n1::autoboot_arm(bytes)
         .map_err(|error| Failure::new(Class::Loader, error.to_string()))?;
     let autoboot_macho_sha256 = store::sha256(&autoboot);
     let final_img3 = orchard_formats::m1n1::kernel_image_arm(&autoboot)
         .map_err(|error| Failure::new(Class::Loader, error.to_string()))?;
     let final_img3_sha256 = store::sha256(&final_img3);
     Ok(Loader {
-        release: record.release,
+        release: release.into(),
         revision: revision.to_owned(),
-        source_key: published.key.clone(),
-        artifact_sha256,
+        source_key: source_key.to_owned(),
+        artifact_sha256: expected_artifact_sha256.to_owned(),
         autoboot_macho_sha256,
         final_img3_sha256,
         autoboot,
@@ -290,6 +407,36 @@ fn wait_for_identity(
 /// Starts the installed default entry without opening BootManager, then waits
 /// for the exact installed identity and the release's ready record.
 pub fn launch(executor: &Executor, device: &Device) -> Result<LaunchReceipt, Failure> {
+    let loader = loader(executor)?;
+    let ready_path = executor
+        .release_for(&device.board)
+        .map_err(|error| Failure::new(Class::Loader, error.to_string()))?
+        .ready
+        .ok_or_else(|| {
+            Failure::new(Class::Loader, "the installed release names no ready record")
+        })?;
+    launch_with_loader(executor, device, loader, ready_path)
+}
+
+/// Starts the installed system with the exact m1n1 receipt retained by the
+/// completed resize and install journal. Mutable release selection is outside
+/// this guarded path.
+pub fn launch_retained(
+    executor: &Executor,
+    device: &Device,
+    retained: &LinuxRouteBinding,
+) -> Result<LaunchReceipt, Failure> {
+    let loader = retained_loader(executor, retained)?;
+    let ready_path = retained_ready_path(executor, retained)?;
+    launch_with_loader(executor, device, loader, ready_path)
+}
+
+fn launch_with_loader(
+    executor: &Executor,
+    device: &Device,
+    loader: Loader,
+    ready_path: String,
+) -> Result<LaunchReceipt, Failure> {
     let route = executor
         .boot_route(&device.board)
         .map_err(|error| Failure::new(Class::Route, error.to_string()))?;
@@ -320,14 +467,6 @@ pub fn launch(executor: &Executor, device: &Device) -> Result<LaunchReceipt, Fai
             "the loader-only ARM launch requires an IMG3 board",
         ));
     }
-    let ready_path = executor
-        .release_for(&device.board)
-        .map_err(|error| Failure::new(Class::Loader, error.to_string()))?
-        .ready
-        .ok_or_else(|| {
-            Failure::new(Class::Loader, "the installed release names no ready record")
-        })?;
-    let loader = loader(executor)?;
     eprintln!(
         "autonomous-launch: m1n1 release={} revision={} source_key={} artifact_sha256={} autoboot_macho_sha256={} final_img3_sha256={}",
         loader.release,
@@ -411,6 +550,85 @@ pub fn launch(executor: &Executor, device: &Device) -> Result<LaunchReceipt, Fai
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external_resize::journal::MemberReceipt;
+    use std::sync::mpsc;
+
+    fn macho_arm() -> Vec<u8> {
+        let mut macho = vec![0xce, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 0];
+        macho.extend([0u8; 8]);
+        macho.extend(1u32.to_le_bytes());
+        macho.extend(56u32.to_le_bytes());
+        macho.extend(0u32.to_le_bytes());
+        macho.extend(1u32.to_le_bytes());
+        macho.extend(56u32.to_le_bytes());
+        macho.extend(b"__LAST\0\0\0\0\0\0\0\0\0\0");
+        macho.extend(0x8000u32.to_le_bytes());
+        macho.extend(0u32.to_le_bytes());
+        macho.extend(84u32.to_le_bytes());
+        macho.extend([0u8; 20]);
+        assert_eq!(macho.len(), 84);
+        macho
+    }
+
+    fn content(url: &str, bytes: &[u8]) -> ContentReceipt {
+        ContentReceipt {
+            url: url.into(),
+            bytes: bytes.len() as u64,
+            sha256: store::sha256(bytes),
+        }
+    }
+
+    fn receipt_toml(receipt: &ContentReceipt) -> String {
+        format!(
+            "url = {:?}\nbytes = {}\nsha256 = {:?}\n",
+            receipt.url, receipt.bytes, receipt.sha256
+        )
+    }
+
+    fn member(path: &str) -> MemberReceipt {
+        MemberReceipt {
+            path: path.into(),
+            bytes: 1,
+            mode: 0o644,
+            sha256: "b".repeat(64),
+        }
+    }
+
+    fn retained(m1n1: ContentReceipt) -> LinuxRouteBinding {
+        LinuxRouteBinding {
+            name: "p105-resize-linux".into(),
+            orchard_repository: "OrchardLinux/orchard".into(),
+            orchard_revision: "1".repeat(40),
+            index: ContentReceipt {
+                url: "index".into(),
+                bytes: 1,
+                sha256: "a".repeat(64),
+            },
+            release: ContentReceipt {
+                url: "release".into(),
+                bytes: 1,
+                sha256: "a".repeat(64),
+            },
+            platform_layer: ContentReceipt {
+                url: "layer".into(),
+                bytes: 1,
+                sha256: "a".repeat(64),
+            },
+            install_tools: ContentReceipt {
+                url: "tools".into(),
+                bytes: 1,
+                sha256: "a".repeat(64),
+            },
+            m1n1,
+            m1n1_revision: "2".repeat(40),
+            m1n1_source_key: "c".repeat(64),
+            devicetree: member("boot/p105.dtb"),
+            storage_fence: member("install/storage-fence"),
+            authorized_keys: member("install/authorized_keys"),
+            authorized_key_blob_sha256: "d".repeat(64),
+            boot_payload_sha256: "e".repeat(64),
+        }
+    }
 
     fn usb(
         mode: Mode,
@@ -496,5 +714,90 @@ mod tests {
         assert!(sha256(&"a".repeat(64)));
         assert!(!sha256(&"A".repeat(64)));
         assert!(!sha256(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn guarded_loader_reads_only_the_retained_content_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("retained.macho");
+        let bytes = macho_arm();
+        fs::write(&path, &bytes).unwrap();
+        let (events, _) = mpsc::channel();
+        let executor = Executor::new(None, &root.path().join("cache"), events);
+        let route = retained(content(&format!("file://{}", path.display()), &bytes));
+
+        let loaded = retained_loader(&executor, &route).unwrap();
+        assert_eq!(loaded.revision, route.m1n1_revision);
+        assert_eq!(loaded.source_key, route.m1n1_source_key);
+        assert_eq!(loaded.artifact_sha256, route.m1n1.sha256);
+        assert_eq!(
+            loaded.release,
+            format!("retained:{}", route.orchard_revision)
+        );
+    }
+
+    #[test]
+    fn guarded_loader_rejects_artifact_or_provenance_drift() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("retained.macho");
+        let bytes = macho_arm();
+        fs::write(&path, &bytes).unwrap();
+        let route = retained(content(&format!("file://{}", path.display()), &bytes));
+
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() = 1;
+        fs::write(&path, changed).unwrap();
+        let (events, _) = mpsc::channel();
+        let executor = Executor::new(None, &root.path().join("cache"), events);
+        let Err(error) = retained_loader(&executor, &route) else {
+            panic!("changed retained loader must be rejected")
+        };
+        assert_eq!(error.class, Class::Loader);
+
+        let mut provenance = route;
+        provenance.m1n1_source_key = "C".repeat(64);
+        let Err(error) = retained_loader(&executor, &provenance) else {
+            panic!("changed retained provenance must be rejected")
+        };
+        assert_eq!(error.class, Class::Loader);
+    }
+
+    #[test]
+    fn guarded_ready_path_uses_the_retained_release_and_rejects_drift() {
+        let root = tempfile::tempdir().unwrap();
+        let m1n1_path = root.path().join("retained.macho");
+        let m1n1_bytes = macho_arm();
+        fs::write(&m1n1_path, &m1n1_bytes).unwrap();
+        let m1n1 = content(&format!("file://{}", m1n1_path.display()), &m1n1_bytes);
+        let release_path = root.path().join("release.toml");
+        let release_text = format!(
+            "schema = 2\nkind = \"orchard.install\"\nname = \"Omarchy A\"\nversion = \"test\"\n\
+             [install]\nready = \"/run/omarchy-session/ready.json\"\n\
+             [root]\n{}[root.map]\n{}[m1n1]\n{}[install_tools]\n{}\
+             [platforms.armv7]\nboards = [\"p105\"]\n[platforms.armv7.layer]\n{}",
+            receipt_toml(&m1n1),
+            receipt_toml(&m1n1),
+            receipt_toml(&m1n1),
+            receipt_toml(&m1n1),
+            receipt_toml(&m1n1),
+        );
+        fs::write(&release_path, release_text.as_bytes()).unwrap();
+        let mut route = retained(m1n1);
+        route.release = content(
+            &format!("file://{}", release_path.display()),
+            release_text.as_bytes(),
+        );
+        let (events, _) = mpsc::channel();
+        let executor = Executor::new(None, &root.path().join("cache-a"), events);
+        assert_eq!(
+            retained_ready_path(&executor, &route).unwrap(),
+            "/run/omarchy-session/ready.json"
+        );
+
+        fs::write(&release_path, release_text.replace("Omarchy A", "Changed")).unwrap();
+        let (events, _) = mpsc::channel();
+        let executor = Executor::new(None, &root.path().join("cache-b"), events);
+        let error = retained_ready_path(&executor, &route).unwrap_err();
+        assert_eq!(error.class, Class::Loader);
     }
 }
