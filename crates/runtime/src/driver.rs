@@ -156,7 +156,6 @@ struct PreparedState {
     events: Sender<Event>,
     receiver: Receiver<Event>,
     executor: Executor,
-    catalog: Catalog,
 }
 
 /// A driver whose release state and event channel are ready for work that
@@ -196,7 +195,7 @@ impl PreparedDriver {
     /// Starts the prepared driver on its own thread.
     pub fn start(mut self, observer: impl Observer) -> Result<Handle> {
         let state = self.take_state()?;
-        Ok(start_prepared(state, observer))
+        start_prepared(state, observer)
     }
 }
 
@@ -235,7 +234,7 @@ pub fn prepare(options: Options) -> Result<PreparedDriver> {
     crate::flags::log_active();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
-    let catalog = Catalog::open(&executor.data()?)?;
+    open_prepared_catalog(&executor)?;
     executor.check_boot()?;
     Ok(PreparedDriver {
         state: Some(PreparedState {
@@ -243,19 +242,22 @@ pub fn prepare(options: Options) -> Result<PreparedDriver> {
             events: tx,
             receiver: rx,
             executor,
-            catalog,
         }),
     })
 }
 
-fn start_prepared(state: PreparedState, observer: impl Observer) -> Handle {
+fn open_prepared_catalog(executor: &Executor) -> Result<Catalog> {
+    Catalog::open(&executor.data()?)
+}
+
+fn start_prepared(state: PreparedState, observer: impl Observer) -> Result<Handle> {
     let PreparedState {
         options,
         events: tx,
         receiver: rx,
         executor,
-        catalog,
     } = state;
+    let catalog = open_prepared_catalog(&executor)?;
     let handle = Handle { events: tx.clone(), executor: executor.clone(), install_guard: options.install_guard.clone() };
     let install_guard = options.install_guard.clone();
     let driver = Driver {
@@ -277,7 +279,7 @@ fn start_prepared(state: PreparedState, observer: impl Observer) -> Handle {
         observer,
     };
     std::thread::spawn(move || driver.run(catalog, rx));
-    handle
+    Ok(handle)
 }
 
 /// Starts the driver on its own thread. Fails before starting when the
@@ -1007,12 +1009,16 @@ fn listed_devices(
 mod prepared_tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     fn fixture() -> (tempfile::TempDir, Options, PathBuf, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         let cache = root.path().join("cache");
-        fs::create_dir_all(data.join("devices")).unwrap();
+        fs::create_dir_all(data.join("devices/test")).unwrap();
+        fs::create_dir_all(data.join("chips")).unwrap();
+        fs::create_dir_all(data.join("platforms")).unwrap();
+        fs::write(data.join("devices/test/device.toml"), b"fixture").unwrap();
         let asset = |name: &str| {
             format!(
                 "url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n",
@@ -1091,6 +1097,21 @@ mod prepared_tests {
             prepared.set_install_guard(guard).unwrap_err().code,
             Code::Refused
         );
+    }
+
+    #[test]
+    fn prepared_driver_opens_its_catalog_from_the_later_frozen_root() {
+        let (root, options, _index, _cache) = fixture();
+        let mut prepared = prepare(options).unwrap();
+        let executor = prepared.executor();
+        let run = root.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot = executor.freeze_board_data(&run).unwrap();
+
+        let state = prepared.take_state().unwrap();
+        let catalog = open_prepared_catalog(&state.executor).unwrap();
+        assert_eq!(catalog.root(), snapshot.root());
     }
 }
 
