@@ -313,6 +313,14 @@ struct ManifestFile {
 /// driver index fails before any device operation can begin.
 pub fn resolve(board: &Board, executor: &Executor) -> Result<Driver> {
     let policy = super::policy::resolve(board)?;
+    resolve_with_policy(board, &policy, executor)
+}
+
+pub(crate) fn resolve_with_policy(
+    board: &Board,
+    policy: &Resize,
+    executor: &Executor,
+) -> Result<Driver> {
     let index = policy.driver_index.as_ref().ok_or_else(|| {
         Error::new(
             Code::NotFound,

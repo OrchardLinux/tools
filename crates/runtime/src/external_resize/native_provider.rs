@@ -316,6 +316,14 @@ struct RecipeOutput {
 /// release-state error and occurs before any device operation.
 pub fn resolve(board: &Board, executor: &Executor) -> Result<Provider> {
     let policy = super::policy::resolve(board)?;
+    resolve_with_policy(board, &policy, executor)
+}
+
+pub(crate) fn resolve_with_policy(
+    board: &Board,
+    policy: &Resize,
+    executor: &Executor,
+) -> Result<Provider> {
     let route = policy
         .routes
         .as_ref()
