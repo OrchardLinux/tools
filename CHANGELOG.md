@@ -13,6 +13,14 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 - `orchard` and the installer are about 26 MB smaller per architecture (`orchard-macos` from 68 MB to about 16 MB): the iPad companion inside them is now compressed, so `orchard update` on macOS works again from v0.3.20 and earlier.
 
+### Installer and launcher
+
+- On iPads and iPhones with iOS 12 to 14, removing the system snapshot
+  (orig-fs) to make room is no longer refused because the storage was read
+  while iOS was writing to it. When it is refused, the message says why:
+  iOS runs from it, boots from it, would revert to it, or its details could
+  not be read. The device's log lists every snapshot it found.
+
 ## [0.3.20] - 2026-12-05
 
 ### Installer and launcher
