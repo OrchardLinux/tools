@@ -144,6 +144,26 @@ pub struct ProviderBinding {
     pub index: ContentReceipt,
     pub archive: ContentReceipt,
     pub manifest_sha256: String,
+    pub materializer: MemberReceipt,
+    pub recipe: MemberReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePublicKeyBinding {
+    pub algorithm: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeMaterializationBinding {
+    pub request: MemberReceipt,
+    pub manifest: MemberReceipt,
+    pub client_public: NativePublicKeyBinding,
+    pub host_public: NativePublicKeyBinding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +183,7 @@ pub struct NativeInputsBinding {
 pub struct NativeRouteBinding {
     pub name: String,
     pub provider: ProviderBinding,
+    pub materialization: NativeMaterializationBinding,
     pub launcher: MemberReceipt,
     pub host_key: MemberReceipt,
     pub inputs: NativeInputsBinding,
@@ -1452,13 +1473,25 @@ fn validate_phase_state(phase: &Phase) -> Result<()> {
 }
 
 fn validate_binding(binding: &RunBinding) -> Result<()> {
-    require_plain(&binding.run_id, 1, 128, "run ID")?;
+    if !canonical_uuid(&binding.run_id) {
+        return Err(format_error("the resize run ID is not a canonical UUID"));
+    }
     require_plain(&binding.target.board, 1, 32, "board")?;
     require_plain(&binding.target.hardware_model, 1, 32, "hardware model")?;
     require_plain(&binding.target.product, 1, 32, "product")?;
     require_plain(&binding.target.ios_build, 1, 32, "iOS build")?;
     if !canonical_ecid(&binding.target.ecid) || binding.target.capacity_bytes == 0 {
         return Err(format_error("the resize target identity is invalid"));
+    }
+    if binding.target.board != "p105"
+        || binding.target.hardware_model != "p105ap"
+        || binding.target.product != "iPad2,5"
+        || binding.target.ios_build != "13G36"
+        || binding.target.capacity_bytes != 64_000_000_000
+    {
+        return Err(format_error(
+            "the resize target is not the qualified P105 configuration",
+        ));
     }
     for (digest, name) in [
         (&binding.release.index_sha256, "release index"),
@@ -1478,7 +1511,7 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
     ] {
         require_revision(revision, name)?;
     }
-    validate_routes(&binding.routes)?;
+    validate_routes(binding)?;
     if binding.routes.linux.orchard_revision != binding.release.orchard_recovery_revision
         || binding.routes.linux.storage_fence.sha256 != binding.release.storage_fence_sha256
     {
@@ -1490,7 +1523,8 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
     Ok(())
 }
 
-fn validate_routes(routes: &RouteBinding) -> Result<()> {
+fn validate_routes(binding: &RunBinding) -> Result<()> {
+    let routes = &binding.routes;
     require_route_text(&routes.native.name, 1, 64, "native route name")?;
     if routes.native.name != "p105-resize-native" {
         return Err(format_error("the native resize route name is invalid"));
@@ -1509,6 +1543,43 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
         "native provider manifest",
     )?;
     validate_typed_member(
+        &routes.native.provider.materializer,
+        "bin/materialize-native",
+        0o755,
+        "native provider materializer",
+    )?;
+    validate_typed_member(
+        &routes.native.provider.recipe,
+        "recipe/p105-13G36.json",
+        0o644,
+        "native provider recipe",
+    )?;
+    validate_typed_member(
+        &routes.native.materialization.request,
+        "native/materialize-request.json",
+        0o600,
+        "native materialization request",
+    )?;
+    validate_typed_member(
+        &routes.native.materialization.manifest,
+        "native/materialized/MANIFEST.json",
+        0o600,
+        "native materialization manifest",
+    )?;
+    let suffix = run_suffix(&binding.run_id).expect("validated run UUID");
+    validate_native_public_key(
+        &routes.native.materialization.client_public,
+        108,
+        &format!("orchard-p105-client-{suffix}"),
+        "native client public key",
+    )?;
+    validate_native_public_key(
+        &routes.native.materialization.host_public,
+        106,
+        &format!("orchard-p105-host-{suffix}"),
+        "native host public key",
+    )?;
+    validate_typed_member(
         &routes.native.launcher,
         "bin/launch-native",
         0o755,
@@ -1520,6 +1591,13 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
         0o644,
         "native host key",
     )?;
+    if routes.native.host_key.bytes != routes.native.materialization.host_public.bytes
+        || routes.native.host_key.sha256 != routes.native.materialization.host_public.sha256
+    {
+        return Err(format_error(
+            "the materialized native host key differs from its route receipt",
+        ));
+    }
     validate_typed_member(
         &routes.native.inputs.ios_kloader,
         "inputs/kloader",
@@ -1569,7 +1647,18 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
     ] {
         validate_typed_member(member, path, 0o644, name)?;
     }
+    if routes.native.inputs.ibec_raw.bytes != 282_624
+        || routes.native.inputs.ibec_raw.sha256
+            != "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9"
+    {
+        return Err(format_error("the native raw iBEC receipt is unqualified"));
+    }
     require_sha(&routes.native.boot_payload_sha256, "native boot payload")?;
+    if routes.native.boot_payload_sha256 != native_boot_payload_sha256(binding)? {
+        return Err(format_error(
+            "the native boot payload digest differs from its bound receipts",
+        ));
+    }
 
     require_route_text(&routes.linux.name, 1, 64, "Linux route name")?;
     if routes.linux.name != "p105-resize-linux" {
@@ -1616,6 +1705,76 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
     )?;
     require_sha(&routes.linux.boot_payload_sha256, "Linux boot payload")?;
     Ok(())
+}
+
+fn validate_native_public_key(
+    key: &NativePublicKeyBinding,
+    bytes: u64,
+    comment: &str,
+    name: &str,
+) -> Result<()> {
+    if key.algorithm != "ssh-ed25519" || key.bytes != bytes || key.comment != comment {
+        return Err(format_error(format!("the {name} contract is invalid")));
+    }
+    require_sha(&key.sha256, name)
+}
+
+/// Recomputes the canonical digest of every byte-bearing native boot role.
+/// Both materialization verification and journal reopen use this function.
+pub fn native_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
+    let native = &binding.routes.native;
+    let value = json!({
+        "kind": "resize-hfs.native-boot-payload.v1",
+        "schema": 1,
+        "route": {
+            "name": native.name,
+            "protocol": 1,
+        },
+        "provider": {
+            "archive_sha256": native.provider.archive.sha256,
+            "manifest_sha256": native.provider.manifest_sha256,
+            "repository": native.provider.repository,
+            "revision": native.provider.revision,
+        },
+        "target": binding.target,
+        "client_public_key_sha256": native.materialization.client_public.sha256,
+        "host_public_key_sha256": native.materialization.host_public.sha256,
+        "members": {
+            "ios_kloader": native.inputs.ios_kloader,
+            "ibss_raw": native.inputs.ibss_raw,
+            "ibec_raw": native.inputs.ibec_raw,
+            "ramdisk": native.inputs.ramdisk,
+            "devicetree_img3": native.inputs.devicetree_img3,
+            "kernelcache_img3": native.inputs.kernelcache_img3,
+            "recovery_marker": native.inputs.recovery_marker,
+        },
+    });
+    Ok(hex_digest(&canonical_bytes(&value)?))
+}
+
+fn canonical_uuid(value: &str) -> bool {
+    if value.len() != 36
+        || value.as_bytes().get(8) != Some(&b'-')
+        || value.as_bytes().get(13) != Some(&b'-')
+        || value.as_bytes().get(18) != Some(&b'-')
+        || value.as_bytes().get(23) != Some(&b'-')
+    {
+        return false;
+    }
+    value.bytes().enumerate().all(|(index, byte)| {
+        matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+    })
+}
+
+fn run_suffix(run_id: &str) -> Option<String> {
+    canonical_uuid(run_id).then(|| {
+        run_id
+            .bytes()
+            .filter(|byte| *byte != b'-')
+            .take(6)
+            .map(char::from)
+            .collect()
+    })
 }
 
 fn validate_content(receipt: &ContentReceipt, name: &str) -> Result<()> {
@@ -2303,13 +2462,48 @@ mod tests {
                     index: content("native-index.json", A),
                     archive: content("native-provider.tar.gz", B),
                     manifest_sha256: C.into(),
+                    materializer: MemberReceipt {
+                        mode: 0o755,
+                        ..member("bin/materialize-native", A)
+                    },
+                    recipe: member("recipe/p105-13G36.json", B),
+                },
+                materialization: NativeMaterializationBinding {
+                    request: MemberReceipt {
+                        mode: 0o600,
+                        ..member("native/materialize-request.json", A)
+                    },
+                    manifest: MemberReceipt {
+                        mode: 0o600,
+                        ..member("native/materialized/MANIFEST.json", B)
+                    },
+                    client_public: NativePublicKeyBinding {
+                        algorithm: "ssh-ed25519".into(),
+                        bytes: 108,
+                        sha256: A.into(),
+                        comment: "orchard-p105-client-123456".into(),
+                    },
+                    host_public: NativePublicKeyBinding {
+                        algorithm: "ssh-ed25519".into(),
+                        bytes: 106,
+                        sha256: B.into(),
+                        comment: "orchard-p105-host-123456".into(),
+                    },
                 },
                 launcher: member("bin/launch-native", A),
-                host_key: member("etc/ssh/ssh_host_ed25519_key.pub", B),
+                host_key: MemberReceipt {
+                    bytes: 106,
+                    ..member("etc/ssh/ssh_host_ed25519_key.pub", B)
+                },
                 inputs: NativeInputsBinding {
                     ios_kloader: member("inputs/kloader", A),
                     ibss_raw: member("inputs/iBSS.raw", B),
-                    ibec_raw: member("inputs/iBEC.raw", C),
+                    ibec_raw: MemberReceipt {
+                        bytes: 282_624,
+                        sha256: "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9"
+                            .into(),
+                        ..member("inputs/iBEC.raw", C)
+                    },
                     ramdisk: MemberReceipt {
                         mode: 0o600,
                         ..member("inputs/ramdisk.dmg", D)
@@ -2345,8 +2539,8 @@ mod tests {
     }
 
     fn binding() -> RunBinding {
-        RunBinding {
-            run_id: "clean-p105-01".into(),
+        let mut binding = RunBinding {
+            run_id: "12345678-1234-4234-8234-123456789abc".into(),
             target: TargetBinding {
                 board: "p105".into(),
                 hardware_model: "p105ap".into(),
@@ -2365,7 +2559,9 @@ mod tests {
                 storage_fence_sha256: A.into(),
             },
             routes: routes(),
-        }
+        };
+        binding.routes.native.boot_payload_sha256 = native_boot_payload_sha256(&binding).unwrap();
+        binding
     }
 
     fn plan() -> PlanBinding {
@@ -2929,6 +3125,7 @@ mod tests {
 
         let mut other = expected.clone();
         other.target.ecid = "0x1f5e41c7da9".into();
+        other.routes.native.boot_payload_sha256 = native_boot_payload_sha256(&other).unwrap();
         assert_eq!(
             Store::open(&directory, &other).unwrap_err().code,
             Code::DeviceChanged
@@ -3367,6 +3564,97 @@ mod tests {
             missing_m1n1_revision,
         )
         .is_err());
+    }
+
+    #[test]
+    fn native_materialization_receipts_are_exact_and_immutable() {
+        let temporary = tempfile::tempdir().unwrap();
+        let expected = binding();
+        assert_eq!(
+            expected.routes.native.boot_payload_sha256,
+            "37a45d1b1a4f7aec64229c58d24f014235cfa3220d6d1a308e4534d7c34c09d5"
+        );
+
+        let mut invalid = binding();
+        invalid.run_id = "12345678-1234-4234-8234-123456789ABC".into();
+        assert!(Store::create(&temporary.path().join("run-id"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.target.capacity_bytes -= 1;
+        invalid.routes.native.boot_payload_sha256 = native_boot_payload_sha256(&invalid).unwrap();
+        assert!(Store::create(&temporary.path().join("target-capacity"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.provider.materializer.mode = 0o644;
+        assert!(Store::create(&temporary.path().join("materializer"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.provider.recipe.path = "recipe/other.json".into();
+        assert!(Store::create(&temporary.path().join("recipe"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.materialization.request.mode = 0o644;
+        assert!(Store::create(&temporary.path().join("request-mode"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.materialization.manifest.path = "native/MANIFEST.json".into();
+        assert!(Store::create(&temporary.path().join("manifest-path"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.materialization.client_public.bytes = 107;
+        assert!(Store::create(&temporary.path().join("client-bytes"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.materialization.client_public.comment =
+            "orchard-p105-client-654321".into();
+        assert!(Store::create(&temporary.path().join("client-comment"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.materialization.host_public.algorithm = "ssh-rsa".into();
+        assert!(Store::create(&temporary.path().join("host-algorithm"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.host_key.sha256 = C.into();
+        assert!(Store::create(&temporary.path().join("host-key"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.inputs.ibec_raw.bytes -= 1;
+        assert!(Store::create(&temporary.path().join("ibec-bytes"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.inputs.ibec_raw.sha256 = C.into();
+        assert!(Store::create(&temporary.path().join("ibec-hash"), invalid).is_err());
+
+        let mut invalid = binding();
+        invalid.routes.native.inputs.ramdisk.mode = 0o644;
+        assert!(Store::create(&temporary.path().join("ramdisk-mode-v2"), invalid).is_err());
+
+        let mut invalid = binding();
+        std::mem::swap(
+            &mut invalid.routes.native.inputs.devicetree_img3.sha256,
+            &mut invalid.routes.native.inputs.kernelcache_img3.sha256,
+        );
+        assert!(Store::create(&temporary.path().join("role-hash-swap"), invalid).is_err());
+
+        let directory = temporary.path().join("run");
+        let store = Store::create(&directory, expected.clone()).unwrap();
+        drop(store);
+
+        let mut another_request = expected.clone();
+        another_request.routes.native.materialization.request.sha256 = E.into();
+        assert_eq!(
+            Store::open(&directory, &another_request).unwrap_err().code,
+            Code::DeviceChanged
+        );
+
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["binding"]["routes"]["native"]["materialization"]["request"]
+                ["sha256"] = Value::String(E.into());
+        });
+        assert_eq!(
+            Store::open(&directory, &expected).unwrap_err().code,
+            Code::DeviceChanged
+        );
     }
 
     #[test]
