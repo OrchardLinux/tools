@@ -7,6 +7,14 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Installer and launcher
+
+- Save log, on the screen after a failed step, now opens the folder the
+  logs are really written to (`~/Library/Caches/orchard/logs` on a Mac,
+  `~/.cache/orchard/logs` on Linux). It opened an empty temporary folder.
+
 ## [0.3.22] - 2026-12-07
 
 ### Installer and launcher
