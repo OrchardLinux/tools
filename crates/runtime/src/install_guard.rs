@@ -2,9 +2,9 @@
 
 use crate::external_resize::convert::{self, CollectedTicket};
 use crate::external_resize::journal::{
-    Attempt, CompletedRunReceipt, DispatchBinding, IdentityBinding, InstallLayoutBinding, Journal,
-    LinuxRouteBinding, Operation, Phase, PhaseState, RunOutcome, Store, TargetBinding,
-    TerminalBinding, TerminalOutcome,
+    Attempt, BoardDataBinding, CompletedRunReceipt, DispatchBinding, IdentityBinding,
+    InstallLayoutBinding, Journal, LinuxRouteBinding, Operation, Phase, PhaseState, RunOutcome,
+    Store, TargetBinding, TerminalBinding, TerminalOutcome,
 };
 use crate::external_resize::launch_receipt::{self, QualificationReceipt};
 use crate::install_plan_digest::Guard as DigestGuard;
@@ -45,6 +45,7 @@ enum JournalBackend {
 #[cfg(test)]
 #[derive(Debug)]
 struct TestJournal {
+    board_data: BoardDataBinding,
     layout: Option<InstallLayoutBinding>,
     state: PhaseState,
     dispatch: Option<DispatchBinding>,
@@ -58,6 +59,7 @@ struct TestJournal {
 impl TestJournal {
     fn pending() -> Self {
         Self {
+            board_data: crate::external_resize::journal::test_board_data_binding(),
             layout: None,
             state: PhaseState::Pending,
             dispatch: None,
@@ -163,6 +165,26 @@ impl InstallGuard {
     #[cfg(test)]
     pub(crate) fn pending_for_test() -> Self {
         tests::guard()
+    }
+
+    /// Requires a prepared driver's board-data receipt to match the durable
+    /// run binding before the guarded installer can start.
+    pub(crate) fn require_board_data(
+        &self,
+        receipt: &crate::board_data_snapshot::Receipt,
+    ) -> Result<()> {
+        let state = self.lock()?;
+        let retained = match &state.journal {
+            JournalBackend::Store(store) => &store.journal().binding.board_data,
+            #[cfg(test)]
+            JournalBackend::Test(journal) => &journal.board_data,
+        };
+        if retained != &BoardDataBinding::from(receipt) {
+            return Err(changed(
+                "the prepared board data differs from the resize journal",
+            ));
+        }
+        Ok(())
     }
 
     /// Takes the phase journal lock for the normal installer. The preceding
@@ -1133,6 +1155,7 @@ mod tests {
     #[test]
     fn a_completed_durable_journal_reopens_as_launchable() {
         let journal = TestJournal {
+            board_data: crate::external_resize::journal::test_board_data_binding(),
             layout: Some(binding(A)),
             state: PhaseState::Completed,
             dispatch: Some(DispatchBinding {

@@ -255,10 +255,10 @@ fn start_prepared(state: PreparedState, observer: impl Observer) -> Result<Handl
         receiver: rx,
         executor,
     } = state;
-    executor.require_frozen_board_data_if_present()?;
+    require_start_board_data(&executor, options.install_guard.as_ref())?;
     let catalog = open_prepared_catalog(&executor)?;
     executor.check_boot()?;
-    executor.require_frozen_board_data_if_present()?;
+    require_start_board_data(&executor, options.install_guard.as_ref())?;
     let handle = Handle { events: tx.clone(), executor: executor.clone(), install_guard: options.install_guard.clone() };
     let install_guard = options.install_guard.clone();
     let driver = Driver {
@@ -281,6 +281,16 @@ fn start_prepared(state: PreparedState, observer: impl Observer) -> Result<Handl
     };
     std::thread::spawn(move || driver.run(catalog, rx));
     Ok(handle)
+}
+
+fn require_start_board_data(executor: &Executor, guard: Option<&InstallGuard>) -> Result<()> {
+    match guard {
+        Some(guard) => {
+            let receipt = executor.frozen_board_data_receipt()?;
+            guard.require_board_data(&receipt)
+        }
+        None => executor.require_frozen_board_data_if_present(),
+    }
 }
 
 /// Starts the driver on its own thread. Fails before starting when the
@@ -1134,6 +1144,41 @@ mod prepared_tests {
 
         let error = match prepared.start(TestObserver) {
             Ok(_) => panic!("a prepared driver started with changed board data"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, Code::DeviceChanged);
+    }
+
+    #[test]
+    fn guarded_start_requires_a_frozen_board_data_snapshot() {
+        let (_root, options, _index, _cache) = fixture();
+        let mut prepared = prepare(options).unwrap();
+        prepared
+            .set_install_guard(InstallGuard::pending_for_test())
+            .unwrap();
+
+        let error = match prepared.start(TestObserver) {
+            Ok(_) => panic!("a guarded driver started without frozen board data"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, Code::NotFound);
+    }
+
+    #[test]
+    fn guarded_start_rejects_another_valid_board_data_receipt() {
+        let (root, options, _index, _cache) = fixture();
+        let mut prepared = prepare(options).unwrap();
+        let executor = prepared.executor();
+        let run = root.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        executor.freeze_board_data(&run).unwrap();
+        prepared
+            .set_install_guard(InstallGuard::pending_for_test())
+            .unwrap();
+
+        let error = match prepared.start(TestObserver) {
+            Ok(_) => panic!("a guarded driver started with swapped board data"),
             Err(error) => error,
         };
         assert_eq!(error.code, Code::DeviceChanged);

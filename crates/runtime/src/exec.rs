@@ -603,15 +603,23 @@ impl Executor {
 
     /// Reauthenticates the source and frozen tree retained by a prepared run.
     pub fn require_frozen_board_data(&self, expected: &crate::board_data_snapshot::Receipt) -> Result<()> {
-        let held = self.board_data_snapshot.lock().expect("board data snapshot lock");
-        let snapshot = held.as_ref().ok_or_else(|| Error::new(Code::NotFound, "this executor has no frozen board data"))?;
-        if snapshot.receipt() != expected {
+        let actual = self.frozen_board_data_receipt()?;
+        if &actual != expected {
             return Err(Error::new(Code::DeviceChanged, "the prepared board-data receipt changed"));
         }
+        Ok(())
+    }
+
+    /// Reauthenticates and returns the exact receipt retained by a prepared
+    /// run. A guarded install requires this snapshot to exist.
+    pub fn frozen_board_data_receipt(&self) -> Result<crate::board_data_snapshot::Receipt> {
+        let held = self.board_data_snapshot.lock().expect("board data snapshot lock");
+        let snapshot = held.as_ref().ok_or_else(|| Error::new(Code::NotFound, "this executor has no frozen board data"))?;
         if self.data.lock().expect("data lock").as_ref().map(PathBuf::as_path) != Some(snapshot.root()) {
             return Err(Error::new(Code::DeviceChanged, "the executor's frozen board-data path changed"));
         }
-        snapshot.require_unchanged()
+        snapshot.require_unchanged()?;
+        Ok(snapshot.receipt().clone())
     }
 
     /// Reauthenticates a frozen tree when this executor has one. Ordinary
