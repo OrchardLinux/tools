@@ -1,0 +1,3115 @@
+//! Durable host journal for the clean external-resize and install sequence.
+//!
+//! The journal is the coordinator's authority for resuming a run. It binds
+//! every phase to one physical target and one verified driver release. The
+//! two storage mutations publish their dispatch intent before the driver is
+//! called. If Orchard restarts while either call is outstanding, the journal
+//! requires a fresh, authenticated driver status receipt before work can
+//! continue.
+
+use super::protocol::{MutationState, MutationStatus};
+use orchard_cache::{Code, Context, Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const KIND: &str = "orchard.external-resize-journal.v1";
+const SCHEMA: u32 = 1;
+const JOURNAL: &str = "journal.json";
+const LOCK: &str = "journal.lock";
+const MAX_BYTES: u64 = 128 << 10;
+const MAX_ATTEMPTS: usize = 16;
+const IOS_SHRINK_BYTES: u64 = 40 << 30;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// The complete clean-resize sequence. Installed launch starts only after
+/// this journal reaches [`RunOutcome::Completed`].
+pub const OPERATIONS: [Operation; 9] = [
+    Operation::IosPrepare,
+    Operation::IosPlan,
+    Operation::IosShrink,
+    Operation::IosCollectTicket,
+    Operation::NativeProve,
+    Operation::LinuxPreflight,
+    Operation::LinuxApply,
+    Operation::IosVerify,
+    Operation::OrchardInstall,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Operation {
+    IosPrepare,
+    IosPlan,
+    IosShrink,
+    IosCollectTicket,
+    NativeProve,
+    LinuxPreflight,
+    LinuxApply,
+    IosVerify,
+    OrchardInstall,
+}
+
+impl Operation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IosPrepare => "ios-prepare",
+            Self::IosPlan => "ios-plan",
+            Self::IosShrink => "ios-shrink",
+            Self::IosCollectTicket => "ios-collect-ticket",
+            Self::NativeProve => "native-prove",
+            Self::LinuxPreflight => "linux-preflight",
+            Self::LinuxApply => "linux-apply",
+            Self::IosVerify => "ios-verify",
+            Self::OrchardInstall => "orchard-install",
+        }
+    }
+
+    fn mutation(self) -> bool {
+        matches!(self, Self::IosShrink | Self::LinuxApply)
+    }
+
+    fn requires_plan(self) -> bool {
+        !matches!(self, Self::IosPrepare | Self::IosPlan)
+    }
+
+    fn requires_ticket(self) -> bool {
+        matches!(
+            self,
+            Self::NativeProve
+                | Self::LinuxPreflight
+                | Self::LinuxApply
+                | Self::IosVerify
+                | Self::OrchardInstall
+        )
+    }
+
+    fn requires_boot_identity(self) -> bool {
+        matches!(
+            self,
+            Self::NativeProve | Self::LinuxPreflight | Self::LinuxApply | Self::OrchardInstall
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetBinding {
+    pub board: String,
+    pub hardware_model: String,
+    pub product: String,
+    pub ios_build: String,
+    pub ecid: String,
+    pub capacity_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseBinding {
+    pub index_sha256: String,
+    pub archive_sha256: String,
+    pub manifest_sha256: String,
+    pub source_revision: String,
+    pub driver_revision: String,
+    pub orchard_recovery_revision: String,
+    pub storage_fence_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentReceipt {
+    pub url: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberReceipt {
+    pub path: String,
+    pub bytes: u64,
+    pub mode: u32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderBinding {
+    pub repository: String,
+    pub revision: String,
+    pub index: ContentReceipt,
+    pub archive: ContentReceipt,
+    pub manifest_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeInputsBinding {
+    pub ios_kloader: MemberReceipt,
+    pub ibss_raw: MemberReceipt,
+    pub ibec_img3: MemberReceipt,
+    pub ramdisk: MemberReceipt,
+    pub devicetree_img3: MemberReceipt,
+    pub kernelcache_img3: MemberReceipt,
+    pub recovery_marker: MemberReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRouteBinding {
+    pub name: String,
+    pub provider: ProviderBinding,
+    pub launcher: MemberReceipt,
+    pub host_key: MemberReceipt,
+    pub inputs: NativeInputsBinding,
+    pub boot_payload_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxRouteBinding {
+    pub name: String,
+    pub orchard_repository: String,
+    pub orchard_revision: String,
+    pub index: ContentReceipt,
+    pub release: ContentReceipt,
+    pub platform_layer: ContentReceipt,
+    pub install_tools: ContentReceipt,
+    pub m1n1: ContentReceipt,
+    pub devicetree: MemberReceipt,
+    pub storage_fence: MemberReceipt,
+    pub authorized_keys_sha256: String,
+    pub boot_payload_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteBinding {
+    pub native: NativeRouteBinding,
+    pub linux: LinuxRouteBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunBinding {
+    pub run_id: String,
+    pub target: TargetBinding,
+    pub release: ReleaseBinding,
+    pub routes: RouteBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanBinding {
+    /// The HFS resize plan ID used by ios-plan and ios-shrink.
+    pub plan_id: String,
+    pub receipt_sha256: String,
+}
+
+/// The only recovery ticket shape accepted by the P105 install route. The
+/// names mirror the resize-hfs result: the requested space is assigned to a
+/// Linux partition rather than released as unowned LwVM chunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketBinding {
+    pub ticket_sha256: String,
+    pub layout_sha256: String,
+    pub recovery_plan_id: String,
+    pub layout_class: String,
+    pub space: String,
+    pub created_linux: bool,
+    pub replace_following: bool,
+    pub linux_bytes: u64,
+    pub mapped_chunks: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalBinding {
+    pub request_sha256: String,
+    pub receipt_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityBinding {
+    pub boot_sha256: Option<String>,
+    pub session_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchBinding {
+    pub request_sha256: String,
+    pub intent_sha256: Option<String>,
+    pub ledger_key: Option<String>,
+    pub identity: IdentityBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverMutationEvidence {
+    pub mutation_count: u32,
+    pub ledger_key: String,
+    pub intent_receipt_sha256: Option<String>,
+    pub terminal_receipt_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalOutcome {
+    Ok,
+    NeedsAction,
+    Failed,
+    BlockedInspection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalBinding {
+    pub receipt_sha256: String,
+    pub outcome: TerminalOutcome,
+    pub identity: IdentityBinding,
+    pub mutation: Option<DriverMutationEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PhaseState {
+    Pending,
+    Approved,
+    Running,
+    Dispatching,
+    NeedsAction,
+    Completed,
+    InspectionRequired,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunOutcome {
+    Active,
+    Completed,
+    InspectionRequired,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusBinding {
+    pub dispatch_intent_sha256: String,
+    pub plan_id: String,
+    pub status_request_sha256: String,
+    pub status_terminal_receipt_sha256: String,
+    pub mutation_count: u32,
+    pub state: RecordedMutationState,
+    pub observation_sha256: String,
+    pub intent_receipt_sha256: Option<String>,
+    pub terminal_receipt_sha256: Option<String>,
+    pub local_intent_sha256: Option<String>,
+    pub ledger_key: String,
+    pub orchard_recovery_revision: Option<String>,
+    pub storage_fence_sha256: Option<String>,
+    pub receipt_sha256: String,
+}
+
+/// Binds a status response to the unresolved attempt and to the validated
+/// outer status invocation. Each mutation attempt has a unique intent hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusResolutionBinding {
+    pub status_request_sha256: String,
+    pub status_terminal_receipt_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordedMutationState {
+    NotStarted,
+    Completed,
+    InspectionRequired,
+}
+
+impl From<MutationState> for RecordedMutationState {
+    fn from(state: MutationState) -> Self {
+        match state {
+            MutationState::NotStarted => Self::NotStarted,
+            MutationState::Completed => Self::Completed,
+            MutationState::InspectionRequired => Self::InspectionRequired,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attempt {
+    pub approval: Option<ApprovalBinding>,
+    pub dispatch: DispatchBinding,
+    pub terminal: Option<TerminalBinding>,
+    pub status: Option<StatusBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Phase {
+    pub operation: Operation,
+    pub state: PhaseState,
+    pub approval: Option<ApprovalBinding>,
+    pub attempts: Vec<Attempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Journal {
+    pub binding: RunBinding,
+    pub plan: Option<PlanBinding>,
+    pub ticket: Option<TicketBinding>,
+    pub phases: Vec<Phase>,
+    pub outcome: RunOutcome,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    kind: String,
+    schema: u32,
+    journal: Journal,
+    receipt_sha256: String,
+}
+
+/// Holds the per-run journal lock and persists each accepted transition.
+#[derive(Debug)]
+pub struct Store {
+    directory: PathBuf,
+    _lock: File,
+    journal: Journal,
+    poisoned: bool,
+    #[cfg(test)]
+    persist_failure: Option<PersistStage>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistStage {
+    TempFsync,
+    Rename,
+    DirectoryFsync,
+    Readback,
+}
+
+impl Store {
+    /// Creates one private run directory and its initial durable journal.
+    pub fn create(directory: &Path, binding: RunBinding) -> Result<Self> {
+        validate_binding(&binding)?;
+        let parent = directory
+            .parent()
+            .ok_or_else(|| format_error("the resize journal has no parent"))?;
+        if fs::symlink_metadata(directory).is_ok() {
+            return Err(Error::new(
+                Code::Refused,
+                "the resize journal directory already exists",
+            ));
+        }
+        create_private_directory(directory)?;
+        set_mode(directory, 0o700)?;
+        sync_dir(directory)?;
+        sync_dir(parent)?;
+        validate_directory(directory)?;
+        let lock = open_lock(directory, true)?;
+        let journal = Journal {
+            binding,
+            plan: None,
+            ticket: None,
+            phases: OPERATIONS
+                .iter()
+                .copied()
+                .map(|operation| Phase {
+                    operation,
+                    state: PhaseState::Pending,
+                    approval: None,
+                    attempts: Vec::new(),
+                })
+                .collect(),
+            outcome: RunOutcome::Active,
+        };
+        let mut store = Self {
+            directory: directory.to_owned(),
+            _lock: lock,
+            journal,
+            poisoned: false,
+            #[cfg(test)]
+            persist_failure: None,
+        };
+        store.persist()?;
+        Ok(store)
+    }
+
+    /// Opens an existing journal only when its immutable run binding matches.
+    /// An interrupted mutation becomes inspection-required before this call
+    /// returns. An interrupted read-only operation returns to pending while
+    /// retaining its incomplete attempt as evidence.
+    pub fn open(directory: &Path, expected: &RunBinding) -> Result<Self> {
+        validate_binding(expected)?;
+        validate_directory(directory)?;
+        let lock = open_lock(directory, false)?;
+        let bytes = read_bounded(&directory.join(JOURNAL))?;
+        let mut journal = decode(&bytes)?;
+        if &journal.binding != expected {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the resize journal belongs to another target or release",
+            ));
+        }
+        validate_journal(&journal)?;
+        let mut changed = false;
+        if journal.outcome == RunOutcome::Active {
+            if let Some(phase) = journal
+                .phases
+                .iter_mut()
+                .find(|phase| matches!(phase.state, PhaseState::Running | PhaseState::Dispatching))
+            {
+                if phase.operation.mutation() || phase.state == PhaseState::Dispatching {
+                    phase.state = PhaseState::InspectionRequired;
+                    journal.outcome = RunOutcome::InspectionRequired;
+                } else {
+                    phase.state = PhaseState::Pending;
+                }
+                changed = true;
+            }
+        }
+        let mut store = Self {
+            directory: directory.to_owned(),
+            _lock: lock,
+            journal,
+            poisoned: false,
+            #[cfg(test)]
+            persist_failure: None,
+        };
+        if changed {
+            store.persist()?;
+        }
+        Ok(store)
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    pub fn current(&self) -> Option<&Phase> {
+        self.journal
+            .phases
+            .iter()
+            .find(|phase| phase.state != PhaseState::Completed)
+    }
+
+    /// Binds the reviewed plan produced by `ios-plan`. It can be recorded
+    /// once and can never be replaced by another plan on resume.
+    pub fn bind_plan(&mut self, plan: PlanBinding) -> Result<()> {
+        self.require_usable()?;
+        require_sha(&plan.plan_id, "plan ID")?;
+        require_sha(&plan.receipt_sha256, "plan receipt")?;
+        let phase = self.current_required(Operation::IosPlan)?;
+        if phase.state != PhaseState::Running {
+            return Err(refused("the iOS plan is not running"));
+        }
+        match &self.journal.plan {
+            Some(existing) if existing == &plan => return Ok(()),
+            Some(_) => return Err(refused("the reviewed resize plan is already bound")),
+            None => self.journal.plan = Some(plan),
+        }
+        self.persist()
+    }
+
+    /// Persists one exact approval for a storage mutation. The request hash
+    /// must match the dispatch which consumes it.
+    pub fn approve(&mut self, operation: Operation, approval: ApprovalBinding) -> Result<()> {
+        self.require_usable()?;
+        if !operation.mutation() {
+            return Err(refused("this phase does not take a storage approval"));
+        }
+        require_sha(&approval.request_sha256, "approved request")?;
+        require_sha(&approval.receipt_sha256, "approval receipt")?;
+        self.require_active()?;
+        self.require_plan()?;
+        let phase = self.current_required_mut(operation)?;
+        if phase.state != PhaseState::Pending {
+            return Err(refused("the mutation is not awaiting approval"));
+        }
+        phase.approval = Some(approval);
+        phase.state = PhaseState::Approved;
+        self.persist()
+    }
+
+    /// Freezes the recovery ticket selected by `ios-collect-ticket`. P105
+    /// table work accepts the allocated Linux layout only. A ticket which
+    /// merely releases the tail stays outside the mutation gate.
+    pub fn bind_ticket(&mut self, ticket: TicketBinding) -> Result<()> {
+        self.require_usable()?;
+        validate_ticket(&ticket)?;
+        let phase = self.current_required(Operation::IosCollectTicket)?;
+        if !matches!(phase.state, PhaseState::Running | PhaseState::NeedsAction) {
+            return Err(refused("the recovery ticket collection is not active"));
+        }
+        match &self.journal.ticket {
+            Some(existing) if existing == &ticket => return Ok(()),
+            Some(_) => return Err(refused("the recovery ticket is already bound")),
+            None => self.journal.ticket = Some(ticket),
+        }
+        self.persist()
+    }
+
+    /// Publishes dispatch intent before any external call. A mutation intent
+    /// is mandatory and consumes an approval for the identical request.
+    pub fn begin(&mut self, operation: Operation, dispatch: DispatchBinding) -> Result<()> {
+        self.require_usable()?;
+        validate_dispatch(operation, &dispatch)?;
+        self.require_active()?;
+        if operation.requires_plan() {
+            self.require_plan()?;
+        }
+        if operation.requires_ticket() {
+            self.require_ticket()?;
+        }
+        let expected_ledger = if operation.mutation() {
+            let plan_id = self.mutation_plan_id(operation)?.to_owned();
+            Some(mutation_ledger_key(
+                &self.journal.binding,
+                operation,
+                &plan_id,
+            )?)
+        } else {
+            None
+        };
+        if dispatch.ledger_key.as_deref() != expected_ledger.as_deref() {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the mutation ledger key differs from the qualified request",
+            ));
+        }
+        let phase = self.current_required_mut(operation)?;
+        if phase.attempts.len() >= MAX_ATTEMPTS {
+            return Err(Error::new(
+                Code::TooLarge,
+                "the resize journal has too many attempts",
+            ));
+        }
+        if operation.mutation() {
+            if phase.state != PhaseState::Approved {
+                return Err(refused("the mutation lacks its exact approval"));
+            }
+            let approval = phase.approval.as_ref().expect("approved phase");
+            if approval.request_sha256 != dispatch.request_sha256 {
+                return Err(refused("the mutation request differs from its approval"));
+            }
+            if dispatch.intent_sha256.is_none() {
+                return Err(refused("the mutation lacks a durable dispatch intent"));
+            }
+            if phase
+                .attempts
+                .iter()
+                .any(|attempt| attempt.dispatch.intent_sha256 == dispatch.intent_sha256)
+            {
+                return Err(refused(
+                    "the mutation dispatch intent was already used by another attempt",
+                ));
+            }
+            phase.state = PhaseState::Dispatching;
+        } else {
+            if !matches!(phase.state, PhaseState::Pending | PhaseState::NeedsAction) {
+                return Err(refused(
+                    "the phase cannot be started from its current state",
+                ));
+            }
+            if dispatch.intent_sha256.is_some() {
+                return Err(refused("a read-only phase carries mutation intent"));
+            }
+            phase.state = PhaseState::Running;
+        }
+        let approval = phase.approval.clone();
+        phase.attempts.push(Attempt {
+            approval,
+            dispatch,
+            terminal: None,
+            status: None,
+        });
+        self.persist()
+    }
+
+    /// Records the authenticated terminal receipt and advances the sequence
+    /// only for a completed operation.
+    pub fn finish(&mut self, operation: Operation, terminal: TerminalBinding) -> Result<()> {
+        self.require_usable()?;
+        validate_terminal(operation, &terminal)?;
+        self.require_active()?;
+        if terminal.outcome == TerminalOutcome::Ok
+            && operation == Operation::IosPlan
+            && self.journal.plan.is_none()
+        {
+            return Err(refused(
+                "the completed iOS plan has no reviewed plan receipt",
+            ));
+        }
+        if terminal.outcome == TerminalOutcome::Ok
+            && operation == Operation::IosCollectTicket
+            && self.journal.ticket.is_none()
+        {
+            return Err(refused(
+                "the completed ticket collection has no allocated Linux layout",
+            ));
+        }
+        let phase = self.current_required_mut(operation)?;
+        let expected_state = if operation.mutation() {
+            PhaseState::Dispatching
+        } else {
+            PhaseState::Running
+        };
+        if phase.state != expected_state {
+            return Err(refused("the phase has no outstanding dispatch"));
+        }
+        let attempt = phase
+            .attempts
+            .last_mut()
+            .ok_or_else(|| format_error("the phase has no dispatch evidence"))?;
+        if attempt.terminal.is_some() {
+            return Err(format_error("the phase has two terminal receipts"));
+        }
+        if attempt.dispatch.identity != terminal.identity {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the terminal identity differs from dispatch",
+            ));
+        }
+        if let Some(mutation) = &terminal.mutation {
+            if attempt.dispatch.ledger_key.as_deref() != Some(&mutation.ledger_key) {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the terminal mutation ledger differs from dispatch",
+                ));
+            }
+        }
+        attempt.terminal = Some(terminal.clone());
+        match terminal.outcome {
+            TerminalOutcome::Ok => {
+                phase.state = PhaseState::Completed;
+                phase.approval = None;
+                self.advance_outcome();
+            }
+            TerminalOutcome::NeedsAction if !operation.mutation() => {
+                phase.state = PhaseState::NeedsAction;
+            }
+            TerminalOutcome::NeedsAction => {
+                phase.state = PhaseState::InspectionRequired;
+                self.journal.outcome = RunOutcome::InspectionRequired;
+            }
+            TerminalOutcome::BlockedInspection => {
+                phase.state = PhaseState::InspectionRequired;
+                self.journal.outcome = RunOutcome::InspectionRequired;
+            }
+            TerminalOutcome::Failed if operation.mutation() => {
+                phase.state = PhaseState::InspectionRequired;
+                self.journal.outcome = RunOutcome::InspectionRequired;
+            }
+            TerminalOutcome::Failed => {
+                phase.state = PhaseState::Failed;
+                self.journal.outcome = RunOutcome::Failed;
+            }
+        }
+        self.persist()
+    }
+
+    /// Applies an authenticated status receipt after an interrupted or
+    /// inspection-blocked mutation. A not-started result clears the old
+    /// approval, so any later dispatch needs a new explicit approval.
+    pub fn resolve_mutation(
+        &mut self,
+        status: &MutationStatus,
+        resolution: StatusResolutionBinding,
+    ) -> Result<()> {
+        self.require_usable()?;
+        let operation = match status.operation.as_str() {
+            "ios-shrink" => Operation::IosShrink,
+            "linux-apply" => Operation::LinuxApply,
+            _ => return Err(format_error("the status names another mutation")),
+        };
+        self.require_mutation_plan_id(operation, &status.plan_id)?;
+        validate_status_shape(operation, status, &self.journal.binding.release)?;
+        require_sha(&resolution.status_request_sha256, "status request")?;
+        require_sha(
+            &resolution.status_terminal_receipt_sha256,
+            "status terminal receipt",
+        )?;
+        if self.journal.outcome != RunOutcome::InspectionRequired {
+            return Err(refused("the mutation is not awaiting inspection"));
+        }
+        let phase = self.current_required_mut(operation)?;
+        if phase.state != PhaseState::InspectionRequired {
+            return Err(refused("the mutation is not awaiting inspection"));
+        }
+        let attempt = phase
+            .attempts
+            .last_mut()
+            .ok_or_else(|| format_error("the interrupted mutation has no dispatch"))?;
+        if attempt.status.is_some() {
+            return Err(refused(
+                "the mutation attempt already has a status resolution",
+            ));
+        }
+        if attempt.dispatch.intent_sha256.as_deref() != Some(status.dispatch_intent_sha256.as_str())
+            || attempt.dispatch.ledger_key.as_deref() != Some(status.ledger_key.as_str())
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the mutation status differs from the current dispatch intent",
+            ));
+        }
+        if let Some(terminal) = &attempt.terminal {
+            let evidence = terminal
+                .mutation
+                .as_ref()
+                .ok_or_else(|| format_error("the mutation terminal lacks driver evidence"))?;
+            if evidence.ledger_key != status.ledger_key
+                || evidence.mutation_count != status.mutation_count
+                || evidence.intent_receipt_sha256 != status.intent_receipt_sha256
+                || evidence.terminal_receipt_sha256 != status.terminal_receipt_sha256
+            {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the mutation status differs from retained driver evidence",
+                ));
+            }
+        }
+        attempt.status = Some(StatusBinding {
+            dispatch_intent_sha256: status.dispatch_intent_sha256.clone(),
+            plan_id: status.plan_id.clone(),
+            status_request_sha256: resolution.status_request_sha256,
+            status_terminal_receipt_sha256: resolution.status_terminal_receipt_sha256,
+            mutation_count: status.mutation_count,
+            state: status.state.into(),
+            observation_sha256: status.observation_sha256.clone(),
+            intent_receipt_sha256: status.intent_receipt_sha256.clone(),
+            terminal_receipt_sha256: status.terminal_receipt_sha256.clone(),
+            local_intent_sha256: status.local_intent_sha256.clone(),
+            ledger_key: status.ledger_key.clone(),
+            orchard_recovery_revision: status.orchard_recovery_revision.clone(),
+            storage_fence_sha256: status.storage_fence_sha256.clone(),
+            receipt_sha256: status.receipt_sha256.clone(),
+        });
+        match status.state {
+            MutationState::NotStarted => {
+                phase.state = PhaseState::Pending;
+                phase.approval = None;
+                self.journal.outcome = RunOutcome::Active;
+            }
+            MutationState::Completed => {
+                phase.state = PhaseState::Completed;
+                phase.approval = None;
+                self.journal.outcome = RunOutcome::Active;
+                self.advance_outcome();
+            }
+            MutationState::InspectionRequired => {}
+        }
+        self.persist()
+    }
+
+    fn current_required(&self, operation: Operation) -> Result<&Phase> {
+        match self.current() {
+            Some(phase) if phase.operation == operation => Ok(phase),
+            _ => Err(refused("the requested phase is out of order")),
+        }
+    }
+
+    fn current_required_mut(&mut self, operation: Operation) -> Result<&mut Phase> {
+        let index = self
+            .journal
+            .phases
+            .iter()
+            .position(|phase| phase.state != PhaseState::Completed)
+            .ok_or_else(|| refused("the resize and install sequence is complete"))?;
+        if self.journal.phases[index].operation != operation {
+            return Err(refused("the requested phase is out of order"));
+        }
+        Ok(&mut self.journal.phases[index])
+    }
+
+    fn require_active(&self) -> Result<()> {
+        self.require_usable()?;
+        if self.journal.outcome != RunOutcome::Active {
+            return Err(refused("the resize journal is not active"));
+        }
+        Ok(())
+    }
+
+    fn require_usable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(refused(
+                "the resize journal persistence failed; reopen its durable state",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_plan(&self) -> Result<&PlanBinding> {
+        self.journal
+            .plan
+            .as_ref()
+            .ok_or_else(|| refused("the reviewed resize plan is not bound"))
+    }
+
+    fn require_mutation_plan_id(&self, operation: Operation, plan_id: &str) -> Result<()> {
+        if self.mutation_plan_id(operation)? != plan_id {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the status receipt names another mutation plan",
+            ));
+        }
+        Ok(())
+    }
+
+    fn mutation_plan_id(&self, operation: Operation) -> Result<&str> {
+        match operation {
+            Operation::IosShrink => Ok(&self.require_plan()?.plan_id),
+            Operation::LinuxApply => Ok(&self.require_ticket()?.recovery_plan_id),
+            _ => Err(refused("this phase has no mutation plan")),
+        }
+    }
+
+    fn require_ticket(&self) -> Result<&TicketBinding> {
+        let ticket = self
+            .journal
+            .ticket
+            .as_ref()
+            .ok_or_else(|| refused("the allocated Linux recovery ticket is not bound"))?;
+        validate_ticket(ticket)?;
+        Ok(ticket)
+    }
+
+    fn advance_outcome(&mut self) {
+        if self
+            .journal
+            .phases
+            .iter()
+            .all(|phase| phase.state == PhaseState::Completed)
+        {
+            self.journal.outcome = RunOutcome::Completed;
+        } else {
+            self.journal.outcome = RunOutcome::Active;
+        }
+    }
+
+    #[cfg(test)]
+    fn fail_next_persist_at(&mut self, stage: PersistStage) {
+        self.persist_failure = Some(stage);
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        self.require_usable()?;
+        #[cfg(test)]
+        let fail_at = self.persist_failure.take();
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary =
+            self.directory
+                .join(format!(".journal.{}.{}.tmp", std::process::id(), sequence));
+        let result = (|| {
+            validate_journal(&self.journal)?;
+            let bytes = encode(&self.journal)?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err(Error::new(
+                    Code::TooLarge,
+                    "the resize journal exceeds its size limit",
+                ));
+            }
+            let target = self.directory.join(JOURNAL);
+            let mut file = create_private(&temporary)?;
+            file.write_all(&bytes).context(temporary.display())?;
+            file.sync_all().context(temporary.display())?;
+            #[cfg(test)]
+            inject_persist_failure(fail_at, PersistStage::TempFsync)?;
+            validate_private_file(&temporary, &file, bytes.len() as u64)?;
+            fs::rename(&temporary, &target).context(target.display())?;
+            #[cfg(test)]
+            inject_persist_failure(fail_at, PersistStage::Rename)?;
+            sync_dir(&self.directory)?;
+            #[cfg(test)]
+            inject_persist_failure(fail_at, PersistStage::DirectoryFsync)?;
+            let written = read_bounded(&target)?;
+            #[cfg(test)]
+            inject_persist_failure(fail_at, PersistStage::Readback)?;
+            let decoded = decode(&written)?;
+            if decoded != self.journal {
+                return Err(format_error("the durable resize journal changed"));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            self.poisoned = true;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+fn inject_persist_failure(fail_at: Option<PersistStage>, stage: PersistStage) -> Result<()> {
+    if fail_at == Some(stage) {
+        return Err(Error::new(
+            Code::Io,
+            format!("injected resize journal persistence failure after {stage:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Computes the driver's stable mutation ledger key from the qualified
+/// request fields. The target shape and canonical JSON match resize-hfs.
+pub fn mutation_ledger_key(
+    binding: &RunBinding,
+    operation: Operation,
+    plan_id: &str,
+) -> Result<String> {
+    validate_binding(binding)?;
+    require_sha(plan_id, "mutation plan ID")?;
+    let target_bytes = match operation {
+        Operation::IosShrink => json!(IOS_SHRINK_BYTES),
+        Operation::LinuxApply => Value::Null,
+        _ => return Err(refused("this phase has no mutation ledger key")),
+    };
+    let value = json!({
+        "protocol": 1,
+        "target": {
+            "ecid": binding.target.ecid,
+            "board": binding.target.board,
+            "product": binding.target.product,
+            "build": binding.target.ios_build,
+            "capacity_bytes": binding.target.capacity_bytes,
+        },
+        "operation": operation.as_str(),
+        "plan_id": plan_id,
+        "target_bytes": target_bytes,
+    });
+    Ok(hex_digest(&canonical_bytes(&value)?))
+}
+
+fn validate_journal(journal: &Journal) -> Result<()> {
+    validate_binding(&journal.binding)?;
+    if let Some(plan) = &journal.plan {
+        require_sha(&plan.plan_id, "plan ID")?;
+        require_sha(&plan.receipt_sha256, "plan receipt")?;
+    }
+    if let Some(ticket) = &journal.ticket {
+        validate_ticket(ticket)?;
+    }
+    if journal.phases.len() != OPERATIONS.len() {
+        return Err(format_error("the resize journal has another phase count"));
+    }
+    let mut found_current = false;
+    for (phase, expected) in journal.phases.iter().zip(OPERATIONS) {
+        if phase.operation != expected || phase.attempts.len() > MAX_ATTEMPTS {
+            return Err(format_error("the resize journal phases are invalid"));
+        }
+        if found_current && phase.state == PhaseState::Completed {
+            return Err(format_error(
+                "the resize journal completes phases out of order",
+            ));
+        }
+        if found_current
+            && (phase.state != PhaseState::Pending
+                || phase.approval.is_some()
+                || !phase.attempts.is_empty())
+        {
+            return Err(format_error(
+                "a later resize phase contains premature evidence",
+            ));
+        }
+        found_current |= phase.state != PhaseState::Completed;
+        if phase.approval.is_some() && !phase.operation.mutation() {
+            return Err(format_error("a read-only phase has a storage approval"));
+        }
+        if let Some(approval) = &phase.approval {
+            require_sha(&approval.request_sha256, "approved request")?;
+            require_sha(&approval.receipt_sha256, "approval receipt")?;
+        }
+        let expected_plan_id = if phase.operation.mutation() && !phase.attempts.is_empty() {
+            Some(match phase.operation {
+                Operation::IosShrink => {
+                    &journal
+                        .plan
+                        .as_ref()
+                        .ok_or_else(|| format_error("the iOS mutation has no HFS plan"))?
+                        .plan_id
+                }
+                Operation::LinuxApply => {
+                    &journal
+                        .ticket
+                        .as_ref()
+                        .ok_or_else(|| format_error("the Linux mutation has no recovery ticket"))?
+                        .recovery_plan_id
+                }
+                _ => unreachable!("only mutation phases reach this branch"),
+            })
+        } else {
+            None
+        };
+        let expected_ledger = expected_plan_id
+            .map(|plan_id| mutation_ledger_key(&journal.binding, phase.operation, plan_id))
+            .transpose()?;
+        let mut mutation_intents = std::collections::BTreeSet::new();
+        for (index, attempt) in phase.attempts.iter().enumerate() {
+            validate_dispatch(phase.operation, &attempt.dispatch)?;
+            if attempt.dispatch.ledger_key.as_deref() != expected_ledger.as_deref() {
+                return Err(format_error(
+                    "a saved mutation ledger differs from the qualified request",
+                ));
+            }
+            match (&attempt.approval, phase.operation.mutation()) {
+                (Some(approval), true) => {
+                    require_sha(&approval.request_sha256, "approved request")?;
+                    require_sha(&approval.receipt_sha256, "approval receipt")?;
+                    if approval.request_sha256 != attempt.dispatch.request_sha256
+                        || attempt.dispatch.intent_sha256.is_none()
+                    {
+                        return Err(format_error(
+                            "a mutation attempt differs from its approval or intent",
+                        ));
+                    }
+                }
+                (None, false) if attempt.dispatch.intent_sha256.is_none() => {}
+                _ => {
+                    return Err(format_error(
+                        "a resize attempt has the wrong approval or intent shape",
+                    ));
+                }
+            }
+            if let Some(intent) = attempt.dispatch.intent_sha256.as_deref() {
+                if !mutation_intents.insert(intent) {
+                    return Err(format_error(
+                        "a mutation dispatch intent appears more than once",
+                    ));
+                }
+            }
+            if let Some(terminal) = &attempt.terminal {
+                validate_terminal(phase.operation, terminal)?;
+                if terminal.identity != attempt.dispatch.identity {
+                    return Err(format_error(
+                        "a terminal identity differs from its dispatch",
+                    ));
+                }
+                if terminal.mutation.as_ref().is_some_and(|mutation| {
+                    attempt.dispatch.ledger_key.as_deref() != Some(mutation.ledger_key.as_str())
+                }) {
+                    return Err(format_error(
+                        "a terminal mutation ledger differs from its dispatch",
+                    ));
+                }
+            }
+            if let Some(status) = &attempt.status {
+                validate_recorded_status(
+                    phase.operation,
+                    status,
+                    expected_plan_id
+                        .ok_or_else(|| format_error("a mutation status has no selected plan"))?,
+                    &journal.binding.release,
+                )?;
+                if attempt
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.outcome == TerminalOutcome::Ok)
+                {
+                    return Err(format_error(
+                        "a completed mutation terminal also has a status resolution",
+                    ));
+                }
+                if attempt.dispatch.intent_sha256.as_deref()
+                    != Some(status.dispatch_intent_sha256.as_str())
+                    || attempt.dispatch.ledger_key.as_deref() != Some(status.ledger_key.as_str())
+                {
+                    return Err(format_error(
+                        "a saved status differs from its mutation attempt",
+                    ));
+                }
+                if let Some(terminal) = &attempt.terminal {
+                    let evidence = terminal
+                        .mutation
+                        .as_ref()
+                        .ok_or_else(|| format_error("a status terminal lacks mutation evidence"))?;
+                    if evidence.mutation_count != status.mutation_count
+                        || evidence.ledger_key != status.ledger_key
+                        || evidence.intent_receipt_sha256 != status.intent_receipt_sha256
+                        || evidence.terminal_receipt_sha256 != status.terminal_receipt_sha256
+                    {
+                        return Err(format_error(
+                            "a saved status differs from retained driver evidence",
+                        ));
+                    }
+                }
+            }
+            if index + 1 != phase.attempts.len() {
+                if phase.operation.mutation() {
+                    if attempt.status.as_ref().map(|status| status.state)
+                        != Some(RecordedMutationState::NotStarted)
+                    {
+                        return Err(format_error(
+                            "an earlier mutation attempt was not proved unstarted",
+                        ));
+                    }
+                } else if attempt
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.outcome != TerminalOutcome::NeedsAction)
+                {
+                    return Err(format_error(
+                        "an earlier read-only attempt has a terminal stop outcome",
+                    ));
+                }
+            }
+        }
+        validate_phase_state(phase)?;
+    }
+    let complete = journal
+        .phases
+        .iter()
+        .all(|phase| phase.state == PhaseState::Completed);
+    if (journal.outcome == RunOutcome::Completed) != complete {
+        return Err(format_error("the resize journal outcome is inconsistent"));
+    }
+    if journal.outcome == RunOutcome::InspectionRequired
+        && !journal
+            .phases
+            .iter()
+            .any(|phase| phase.state == PhaseState::InspectionRequired)
+    {
+        return Err(format_error("the resize journal has no inspection phase"));
+    }
+    if journal.outcome == RunOutcome::Failed
+        && !journal
+            .phases
+            .iter()
+            .any(|phase| phase.state == PhaseState::Failed)
+    {
+        return Err(format_error("the resize journal has no failed phase"));
+    }
+    if journal.outcome == RunOutcome::Active
+        && journal.phases.iter().any(|phase| {
+            matches!(
+                phase.state,
+                PhaseState::InspectionRequired | PhaseState::Failed
+            )
+        })
+    {
+        return Err(format_error(
+            "the active resize journal contains a stop state",
+        ));
+    }
+    let plan_needed = journal.phases[1].state == PhaseState::Completed
+        || journal.phases[2..]
+            .iter()
+            .any(|phase| phase.state != PhaseState::Pending || !phase.attempts.is_empty());
+    if plan_needed && journal.plan.is_none() {
+        return Err(format_error(
+            "the resize journal is missing its reviewed plan",
+        ));
+    }
+    let ticket_needed = journal.phases[3].state == PhaseState::Completed
+        || journal.phases[4..]
+            .iter()
+            .any(|phase| phase.state != PhaseState::Pending || !phase.attempts.is_empty());
+    if ticket_needed && journal.ticket.is_none() {
+        return Err(format_error(
+            "the resize journal is missing its allocated Linux ticket",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_phase_state(phase: &Phase) -> Result<()> {
+    let last = phase.attempts.last();
+    match phase.state {
+        PhaseState::Pending => {
+            if phase.approval.is_some() {
+                return Err(format_error("a pending mutation retains an approval"));
+            }
+            let valid_last = if phase.operation.mutation() {
+                last.is_none_or(|attempt| {
+                    attempt.status.as_ref().map(|status| status.state)
+                        == Some(RecordedMutationState::NotStarted)
+                })
+            } else {
+                last.is_none_or(|attempt| attempt.terminal.is_none())
+            };
+            if !valid_last {
+                return Err(format_error("the pending resize phase has terminal work"));
+            }
+        }
+        PhaseState::Approved => {
+            if !phase.operation.mutation()
+                || phase.approval.is_none()
+                || last.is_some_and(|attempt| {
+                    attempt.status.as_ref().map(|status| status.state)
+                        != Some(RecordedMutationState::NotStarted)
+                })
+            {
+                return Err(format_error("the approved resize phase is invalid"));
+            }
+        }
+        PhaseState::Running => {
+            if phase.operation.mutation() || last.is_none_or(|attempt| attempt.terminal.is_some()) {
+                return Err(format_error("the running resize phase is invalid"));
+            }
+        }
+        PhaseState::Dispatching => {
+            if !phase.operation.mutation()
+                || phase.approval.is_none()
+                || last.is_none_or(|attempt| {
+                    attempt.terminal.is_some()
+                        || attempt.status.is_some()
+                        || attempt.approval != phase.approval
+                })
+            {
+                return Err(format_error("the dispatching mutation is invalid"));
+            }
+        }
+        PhaseState::NeedsAction => {
+            if phase.operation.mutation()
+                || last.is_none_or(|attempt| {
+                    attempt
+                        .terminal
+                        .as_ref()
+                        .is_none_or(|terminal| terminal.outcome != TerminalOutcome::NeedsAction)
+                })
+            {
+                return Err(format_error("the action-waiting resize phase is invalid"));
+            }
+        }
+        PhaseState::Completed => {
+            if phase.approval.is_some()
+                || last.is_none_or(|attempt| {
+                    let terminal_ok = attempt
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.outcome == TerminalOutcome::Ok);
+                    let status_ok = attempt
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| status.state == RecordedMutationState::Completed);
+                    !terminal_ok && !status_ok
+                })
+            {
+                return Err(format_error("the completed resize phase lacks evidence"));
+            }
+        }
+        PhaseState::InspectionRequired => {
+            let valid = if phase.operation.mutation() {
+                phase.approval.is_some()
+                    && last.is_some_and(|attempt| {
+                        attempt.approval == phase.approval
+                            && !attempt
+                                .terminal
+                                .as_ref()
+                                .is_some_and(|terminal| terminal.outcome == TerminalOutcome::Ok)
+                            && attempt.status.as_ref().is_none_or(|status| {
+                                status.state == RecordedMutationState::InspectionRequired
+                            })
+                    })
+            } else {
+                phase.approval.is_none()
+                    && last.is_some_and(|attempt| {
+                        attempt.terminal.as_ref().is_some_and(|terminal| {
+                            terminal.outcome == TerminalOutcome::BlockedInspection
+                        })
+                    })
+            };
+            if !valid {
+                return Err(format_error("the inspection phase evidence is invalid"));
+            }
+        }
+        PhaseState::Failed => {
+            if phase.operation.mutation()
+                || phase.approval.is_some()
+                || last.is_none_or(|attempt| {
+                    attempt
+                        .terminal
+                        .as_ref()
+                        .is_none_or(|terminal| terminal.outcome != TerminalOutcome::Failed)
+                })
+            {
+                return Err(format_error("the failed resize phase lacks evidence"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_binding(binding: &RunBinding) -> Result<()> {
+    require_plain(&binding.run_id, 1, 128, "run ID")?;
+    require_plain(&binding.target.board, 1, 32, "board")?;
+    require_plain(&binding.target.hardware_model, 1, 32, "hardware model")?;
+    require_plain(&binding.target.product, 1, 32, "product")?;
+    require_plain(&binding.target.ios_build, 1, 32, "iOS build")?;
+    if !canonical_ecid(&binding.target.ecid) || binding.target.capacity_bytes == 0 {
+        return Err(format_error("the resize target identity is invalid"));
+    }
+    for (digest, name) in [
+        (&binding.release.index_sha256, "release index"),
+        (&binding.release.archive_sha256, "release archive"),
+        (&binding.release.manifest_sha256, "release manifest"),
+        (&binding.release.storage_fence_sha256, "storage fence"),
+    ] {
+        require_sha(digest, name)?;
+    }
+    for (revision, name) in [
+        (&binding.release.source_revision, "source revision"),
+        (&binding.release.driver_revision, "driver revision"),
+        (
+            &binding.release.orchard_recovery_revision,
+            "Orchard recovery revision",
+        ),
+    ] {
+        require_revision(revision, name)?;
+    }
+    validate_routes(&binding.routes)?;
+    if binding.routes.linux.orchard_revision != binding.release.orchard_recovery_revision
+        || binding.routes.linux.storage_fence.sha256 != binding.release.storage_fence_sha256
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the Linux recovery route differs from the pinned release",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_routes(routes: &RouteBinding) -> Result<()> {
+    require_route_text(&routes.native.name, 1, 64, "native route name")?;
+    require_route_text(
+        &routes.native.provider.repository,
+        1,
+        256,
+        "native provider repository",
+    )?;
+    require_revision(&routes.native.provider.revision, "native provider revision")?;
+    validate_content(&routes.native.provider.index, "native provider index")?;
+    validate_content(&routes.native.provider.archive, "native provider archive")?;
+    require_sha(
+        &routes.native.provider.manifest_sha256,
+        "native provider manifest",
+    )?;
+    validate_member(&routes.native.launcher, "native launcher")?;
+    validate_member(&routes.native.host_key, "native host key")?;
+    for (member, name) in [
+        (&routes.native.inputs.ios_kloader, "native iOS kloader"),
+        (&routes.native.inputs.ibss_raw, "native raw iBSS"),
+        (&routes.native.inputs.ibec_img3, "native iBEC IMG3"),
+        (&routes.native.inputs.ramdisk, "native ramdisk"),
+        (
+            &routes.native.inputs.devicetree_img3,
+            "native device tree IMG3",
+        ),
+        (
+            &routes.native.inputs.kernelcache_img3,
+            "native kernelcache IMG3",
+        ),
+        (
+            &routes.native.inputs.recovery_marker,
+            "native recovery marker",
+        ),
+    ] {
+        validate_member(member, name)?;
+    }
+    require_sha(&routes.native.boot_payload_sha256, "native boot payload")?;
+
+    require_route_text(&routes.linux.name, 1, 64, "Linux route name")?;
+    require_route_text(
+        &routes.linux.orchard_repository,
+        1,
+        256,
+        "Linux Orchard repository",
+    )?;
+    require_revision(&routes.linux.orchard_revision, "Linux Orchard revision")?;
+    for (content, name) in [
+        (&routes.linux.index, "Linux Orchard index"),
+        (&routes.linux.release, "Linux Orchard release"),
+        (&routes.linux.platform_layer, "Linux ARM platform layer"),
+        (&routes.linux.install_tools, "Linux install tools"),
+        (&routes.linux.m1n1, "Linux m1n1"),
+    ] {
+        validate_content(content, name)?;
+    }
+    validate_member(&routes.linux.devicetree, "Linux device tree")?;
+    validate_member(&routes.linux.storage_fence, "Linux storage fence")?;
+    if routes.linux.storage_fence.path.trim_start_matches('/') != "install/storage-fence" {
+        return Err(format_error(
+            "the Linux storage fence has another member path",
+        ));
+    }
+    require_sha(
+        &routes.linux.authorized_keys_sha256,
+        "Linux authorized keys",
+    )?;
+    require_sha(&routes.linux.boot_payload_sha256, "Linux boot payload")?;
+    Ok(())
+}
+
+fn validate_content(receipt: &ContentReceipt, name: &str) -> Result<()> {
+    require_route_text(&receipt.url, 1, 2048, name)?;
+    if receipt.bytes == 0 {
+        return Err(format_error(format!("the resize {name} is empty")));
+    }
+    require_sha(&receipt.sha256, name)
+}
+
+fn validate_member(receipt: &MemberReceipt, name: &str) -> Result<()> {
+    require_route_text(&receipt.path, 1, 256, name)?;
+    let normalized = receipt.path.trim_start_matches('/');
+    if normalized.is_empty()
+        || normalized.contains("//")
+        || normalized.contains('\\')
+        || normalized
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
+        || receipt.bytes == 0
+        || receipt.mode == 0
+        || receipt.mode & !0o777 != 0
+    {
+        return Err(format_error(format!("the resize {name} member is invalid")));
+    }
+    require_sha(&receipt.sha256, name)
+}
+
+fn require_route_text(value: &str, min: usize, max: usize, name: &str) -> Result<()> {
+    if !(min..=max).contains(&value.len())
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+    {
+        return Err(format_error(format!("the resize {name} is invalid")));
+    }
+    Ok(())
+}
+
+fn validate_dispatch(operation: Operation, dispatch: &DispatchBinding) -> Result<()> {
+    require_sha(&dispatch.request_sha256, "dispatch request")?;
+    if let Some(intent) = &dispatch.intent_sha256 {
+        require_sha(intent, "dispatch intent")?;
+    }
+    if let Some(ledger_key) = &dispatch.ledger_key {
+        require_sha(ledger_key, "mutation ledger key")?;
+    }
+    validate_identity(&dispatch.identity, operation.requires_boot_identity())?;
+    if operation.mutation() {
+        if dispatch.intent_sha256.is_none() || dispatch.ledger_key.is_none() {
+            return Err(format_error(
+                "the mutation dispatch lacks intent or ledger evidence",
+            ));
+        }
+    } else if dispatch.intent_sha256.is_some() || dispatch.ledger_key.is_some() {
+        return Err(format_error(
+            "a read-only dispatch carries mutation evidence",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ticket(ticket: &TicketBinding) -> Result<()> {
+    require_sha(&ticket.ticket_sha256, "recovery ticket")?;
+    require_sha(&ticket.layout_sha256, "recovery layout")?;
+    require_sha(&ticket.recovery_plan_id, "LwVM recovery plan ID")?;
+    if ticket.layout_class != "p105-allocated"
+        || ticket.space != "linux"
+        || !ticket.created_linux
+        || ticket.replace_following
+        || ticket.linux_bytes != 17_752_043_520
+        || ticket.mapped_chunks != 265
+    {
+        return Err(refused(
+            "the recovery ticket is not the P105 allocated Linux layout",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_terminal(operation: Operation, terminal: &TerminalBinding) -> Result<()> {
+    require_sha(&terminal.receipt_sha256, "terminal receipt")?;
+    validate_identity(&terminal.identity, operation.requires_boot_identity())?;
+    match (&terminal.mutation, operation.mutation()) {
+        (Some(evidence), true) => {
+            validate_driver_mutation(evidence)?;
+            if terminal.outcome == TerminalOutcome::Ok
+                && (evidence.mutation_count != 1
+                    || evidence.intent_receipt_sha256.is_none()
+                    || evidence.terminal_receipt_sha256.is_none())
+            {
+                return Err(format_error(
+                    "a completed mutation lacks durable driver receipts",
+                ));
+            }
+            Ok(())
+        }
+        (None, false) => Ok(()),
+        _ => Err(format_error(
+            "the terminal has the wrong mutation evidence shape",
+        )),
+    }
+}
+
+fn validate_driver_mutation(evidence: &DriverMutationEvidence) -> Result<()> {
+    require_sha(&evidence.ledger_key, "mutation ledger key")?;
+    require_optional_sha(&evidence.intent_receipt_sha256, "intent receipt")?;
+    require_optional_sha(&evidence.terminal_receipt_sha256, "terminal receipt")?;
+    match evidence.mutation_count {
+        0 if evidence.intent_receipt_sha256.is_none()
+            && evidence.terminal_receipt_sha256.is_none() =>
+        {
+            Ok(())
+        }
+        1 if evidence.intent_receipt_sha256.is_some() => Ok(()),
+        _ => Err(format_error("the terminal mutation count is invalid")),
+    }
+}
+
+fn validate_status_shape(
+    operation: Operation,
+    status: &MutationStatus,
+    release: &ReleaseBinding,
+) -> Result<()> {
+    require_sha(&status.dispatch_intent_sha256, "status dispatch intent")?;
+    require_sha(&status.observation_sha256, "status observation")?;
+    require_sha(&status.receipt_sha256, "status receipt")?;
+    require_sha(&status.ledger_key, "mutation ledger key")?;
+    require_optional_sha(&status.intent_receipt_sha256, "intent receipt")?;
+    require_optional_sha(&status.terminal_receipt_sha256, "terminal receipt")?;
+    require_optional_sha(&status.local_intent_sha256, "local intent")?;
+    let mut issues = status.issues.clone();
+    issues.sort();
+    issues.dedup();
+    if issues != status.issues {
+        return Err(format_error("the mutation status issues are not canonical"));
+    }
+    validate_status_evidence(
+        status.state.into(),
+        status.mutation_count,
+        &status.intent_receipt_sha256,
+        &status.terminal_receipt_sha256,
+        &status.local_intent_sha256,
+    )?;
+    validate_status_release(
+        operation,
+        &status.orchard_recovery_revision,
+        &status.storage_fence_sha256,
+        release,
+    )
+}
+
+fn validate_recorded_status(
+    operation: Operation,
+    status: &StatusBinding,
+    expected_plan_id: &str,
+    release: &ReleaseBinding,
+) -> Result<()> {
+    require_sha(&status.dispatch_intent_sha256, "resolved dispatch intent")?;
+    require_sha(&status.plan_id, "resolved mutation plan ID")?;
+    if status.plan_id != expected_plan_id {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the saved status names another mutation plan",
+        ));
+    }
+    require_sha(&status.status_request_sha256, "status request")?;
+    require_sha(
+        &status.status_terminal_receipt_sha256,
+        "status terminal receipt",
+    )?;
+    require_sha(&status.observation_sha256, "status observation")?;
+    require_optional_sha(&status.intent_receipt_sha256, "intent receipt")?;
+    require_optional_sha(&status.terminal_receipt_sha256, "terminal receipt")?;
+    require_optional_sha(&status.local_intent_sha256, "local intent")?;
+    require_sha(&status.ledger_key, "mutation ledger key")?;
+    require_sha(&status.receipt_sha256, "status receipt")?;
+    validate_status_evidence(
+        status.state,
+        status.mutation_count,
+        &status.intent_receipt_sha256,
+        &status.terminal_receipt_sha256,
+        &status.local_intent_sha256,
+    )?;
+    validate_status_release(
+        operation,
+        &status.orchard_recovery_revision,
+        &status.storage_fence_sha256,
+        release,
+    )
+}
+
+fn validate_status_evidence(
+    state: RecordedMutationState,
+    mutation_count: u32,
+    intent_receipt_sha256: &Option<String>,
+    terminal_receipt_sha256: &Option<String>,
+    local_intent_sha256: &Option<String>,
+) -> Result<()> {
+    match state {
+        RecordedMutationState::NotStarted
+            if mutation_count == 0
+                && intent_receipt_sha256.is_none()
+                && terminal_receipt_sha256.is_none()
+                && local_intent_sha256.is_none() =>
+        {
+            Ok(())
+        }
+        RecordedMutationState::Completed
+            if mutation_count == 1
+                && intent_receipt_sha256.is_some()
+                && terminal_receipt_sha256.is_some() =>
+        {
+            Ok(())
+        }
+        RecordedMutationState::InspectionRequired if mutation_count <= 1 => Ok(()),
+        _ => Err(format_error("the mutation status evidence is inconsistent")),
+    }
+}
+
+fn validate_status_release(
+    operation: Operation,
+    revision: &Option<String>,
+    fence: &Option<String>,
+    release: &ReleaseBinding,
+) -> Result<()> {
+    match operation {
+        Operation::IosShrink if revision.is_none() && fence.is_none() => Ok(()),
+        Operation::LinuxApply => {
+            let revision = revision
+                .as_deref()
+                .ok_or_else(|| format_error("the Linux status lacks a recovery revision"))?;
+            let fence = fence
+                .as_deref()
+                .ok_or_else(|| format_error("the Linux status lacks a storage fence"))?;
+            require_revision(revision, "status recovery revision")?;
+            require_sha(fence, "status storage fence")?;
+            if revision != release.orchard_recovery_revision
+                || fence != release.storage_fence_sha256
+            {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the Linux status differs from the pinned recovery release",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(format_error(
+            "the mutation status has the wrong recovery evidence",
+        )),
+    }
+}
+
+fn validate_identity(identity: &IdentityBinding, boot_required: bool) -> Result<()> {
+    require_sha(&identity.session_sha256, "session identity")?;
+    if let Some(boot) = &identity.boot_sha256 {
+        require_sha(boot, "boot identity")?;
+    }
+    if boot_required && identity.boot_sha256.is_none() {
+        return Err(format_error("the recovery phase lacks a boot identity"));
+    }
+    Ok(())
+}
+
+fn encode(journal: &Journal) -> Result<Vec<u8>> {
+    let mut value = serde_json::to_value(Stored {
+        kind: KIND.into(),
+        schema: SCHEMA,
+        journal: journal.clone(),
+        receipt_sha256: String::new(),
+    })
+    .map_err(|error| format_error(format!("cannot encode resize journal: {error}")))?;
+    value
+        .as_object_mut()
+        .expect("stored journal object")
+        .remove("receipt_sha256");
+    let receipt = hex_digest(&canonical_bytes(&value)?);
+    value
+        .as_object_mut()
+        .expect("stored journal object")
+        .insert("receipt_sha256".into(), Value::String(receipt));
+    canonical_bytes(&value)
+}
+
+fn decode(bytes: &[u8]) -> Result<Journal> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|error| format_error(format!("the resize journal is invalid JSON: {error}")))?;
+    if canonical_bytes(&value)?.as_slice() != bytes {
+        return Err(format_error("the resize journal is not canonical JSON"));
+    }
+    let mut body = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format_error("the resize journal is not an object"))?;
+    let receipt = body
+        .remove("receipt_sha256")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| format_error("the resize journal has no receipt"))?;
+    require_sha(&receipt, "journal receipt")?;
+    if receipt != hex_digest(&canonical_bytes(&Value::Object(body))?) {
+        return Err(format_error("the resize journal receipt is corrupt"));
+    }
+    let stored: Stored = serde_json::from_value(value)
+        .map_err(|error| format_error(format!("the resize journal fields are invalid: {error}")))?;
+    if stored.kind != KIND || stored.schema != SCHEMA {
+        return Err(format_error(
+            "the resize journal has another kind or schema",
+        ));
+    }
+    validate_journal(&stored.journal)?;
+    Ok(stored.journal)
+}
+
+fn canonical_bytes(value: &Value) -> Result<Vec<u8>> {
+    serde_json::to_vec(&canonical(value.clone()))
+        .map_err(|error| format_error(format!("cannot encode canonical JSON: {error}")))
+}
+
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
+        Value::Object(values) => {
+            let mut values: Vec<_> = values.into_iter().collect();
+            values.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            let mut ordered = serde_json::Map::new();
+            for (key, value) in values {
+                ordered.insert(key, canonical(value));
+            }
+            Value::Object(ordered)
+        }
+        value => value,
+    }
+}
+
+fn open_lock(directory: &Path, create: bool) -> Result<File> {
+    let path = directory.join(LOCK);
+    let file = if create {
+        let file = create_private(&path)?;
+        file.sync_all().context(path.display())?;
+        sync_dir(directory)?;
+        file
+    } else {
+        open_private(&path)?
+    };
+    validate_private_file(&path, &file, 0)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::new(
+            Code::Locked,
+            "another process holds the resize journal",
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(Error::from(error).context(path.display())),
+    }
+}
+
+fn create_private_directory(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).context(path.display())
+}
+
+fn create_private(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    private_options(&mut options, 0o600);
+    let file = options.open(path).context(path.display())?;
+    set_mode(path, 0o600)?;
+    Ok(file)
+}
+
+fn open_private(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    private_options(&mut options, 0);
+    options.open(path).context(path.display())
+}
+
+#[cfg(unix)]
+fn private_options(options: &mut OpenOptions, mode: u32) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options
+        .mode(mode)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+}
+
+#[cfg(not(unix))]
+fn private_options(_options: &mut OpenOptions, _mode: u32) {}
+
+fn validate_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context(path.display())?;
+    if !metadata.file_type().is_dir()
+        || metadata.file_type().is_symlink()
+        || !mode_is(&metadata, 0o700)
+        || !owned_by_current_user(&metadata)
+    {
+        return Err(format_error("the resize journal directory is not private"));
+    }
+    Ok(())
+}
+
+fn validate_private_file(path: &Path, file: &File, expected_len: u64) -> Result<()> {
+    let named = fs::symlink_metadata(path).context(path.display())?;
+    let opened = file.metadata().context(path.display())?;
+    if !named.file_type().is_file()
+        || named.file_type().is_symlink()
+        || !mode_is(&named, 0o600)
+        || !owned_by_current_user(&named)
+        || named.len() != expected_len
+        || !same_file(&named, &opened)
+        || links(&named) != 1
+    {
+        return Err(format_error("the resize journal file is not private"));
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    let file = open_private(path)?;
+    let length = file.metadata().context(path.display())?.len();
+    if length == 0 || length > MAX_BYTES {
+        return Err(Error::new(
+            Code::TooLarge,
+            "the resize journal has an invalid size",
+        ));
+    }
+    validate_private_file(path, &file, length)?;
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context(path.display())?;
+    if bytes.len() as u64 != length {
+        return Err(format_error("the resize journal changed while it was read"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn links(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink()
+}
+
+#[cfg(not(unix))]
+fn links(_metadata: &fs::Metadata) -> u64 {
+    1
+}
+
+#[cfg(unix)]
+fn owned_by_current_user(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_current_user(_metadata: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn mode_is(metadata: &fs::Metadata, expected: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o7777 == expected
+}
+
+#[cfg(not(unix))]
+fn mode_is(_metadata: &fs::Metadata, _expected: u32) -> bool {
+    true
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).context(path.display())?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .context(path.display())?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn require_plain(value: &str, min: usize, max: usize, name: &str) -> Result<()> {
+    if !(min..=max).contains(&value.len())
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b','))
+    {
+        return Err(format_error(format!("the resize {name} is invalid")));
+    }
+    Ok(())
+}
+
+fn require_sha(value: &str, name: &str) -> Result<()> {
+    if value.len() != 64 || !lower_hex(value) {
+        return Err(format_error(format!("the resize {name} digest is invalid")));
+    }
+    Ok(())
+}
+
+fn require_optional_sha(value: &Option<String>, name: &str) -> Result<()> {
+    if let Some(value) = value {
+        require_sha(value, name)?;
+    }
+    Ok(())
+}
+
+fn require_revision(value: &str, name: &str) -> Result<()> {
+    if value.len() != 40 || !lower_hex(value) {
+        return Err(format_error(format!("the resize {name} is invalid")));
+    }
+    Ok(())
+}
+
+fn lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn canonical_ecid(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("0x") else {
+        return false;
+    };
+    (8..=16).contains(&hex.len())
+        && lower_hex(hex)
+        && u64::from_str_radix(hex, 16).is_ok_and(|number| format!("0x{number:x}") == value)
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn format_error(message: impl Into<String>) -> Error {
+    Error::new(Code::Format, message)
+}
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::new(Code::Refused, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    fn content(name: &str, sha256: &str) -> ContentReceipt {
+        ContentReceipt {
+            url: format!("https://example.invalid/{name}"),
+            bytes: 4096,
+            sha256: sha256.into(),
+        }
+    }
+
+    fn member(path: &str, sha256: &str) -> MemberReceipt {
+        MemberReceipt {
+            path: path.into(),
+            bytes: 1024,
+            mode: if path.contains("launch") || path.ends_with("storage-fence") {
+                0o755
+            } else {
+                0o644
+            },
+            sha256: sha256.into(),
+        }
+    }
+
+    fn routes() -> RouteBinding {
+        RouteBinding {
+            native: NativeRouteBinding {
+                name: "p105-native-recovery".into(),
+                provider: ProviderBinding {
+                    repository: "example/native-provider".into(),
+                    revision: "d".repeat(40),
+                    index: content("native-index.json", A),
+                    archive: content("native-provider.tar.gz", B),
+                    manifest_sha256: C.into(),
+                },
+                launcher: member("bin/launch-native", A),
+                host_key: member("etc/ssh/ssh_host_ed25519_key.pub", B),
+                inputs: NativeInputsBinding {
+                    ios_kloader: member("inputs/kloader", A),
+                    ibss_raw: member("inputs/iBSS.raw", B),
+                    ibec_img3: member("inputs/iBEC.img3", C),
+                    ramdisk: member("inputs/ramdisk.dmg", D),
+                    devicetree_img3: member("inputs/devicetree.img3", A),
+                    kernelcache_img3: member("inputs/kernelcache.img3", B),
+                    recovery_marker: member("inputs/recovery-marker", C),
+                },
+                boot_payload_sha256: D.into(),
+            },
+            linux: LinuxRouteBinding {
+                name: "p105-linux-recovery".into(),
+                orchard_repository: "OrchardLinux/orchard".into(),
+                orchard_revision: "c".repeat(40),
+                index: content("orchard-index.toml", A),
+                release: content("orchard-release.toml", B),
+                platform_layer: content("platform-armv7.tar.gz", C),
+                install_tools: content("install-tools.tar.gz", D),
+                m1n1: content("m1n1-armv7.macho", A),
+                devicetree: member("boot/p105.dtb", B),
+                storage_fence: member("install/storage-fence", A),
+                authorized_keys_sha256: C.into(),
+                boot_payload_sha256: D.into(),
+            },
+        }
+    }
+
+    fn binding() -> RunBinding {
+        RunBinding {
+            run_id: "clean-p105-01".into(),
+            target: TargetBinding {
+                board: "p105".into(),
+                hardware_model: "p105ap".into(),
+                product: "iPad2,5".into(),
+                ios_build: "13G36".into(),
+                ecid: "0x1f5e41c7da8".into(),
+                capacity_bytes: 64_000_000_000,
+            },
+            release: ReleaseBinding {
+                index_sha256: A.into(),
+                archive_sha256: B.into(),
+                manifest_sha256: C.into(),
+                source_revision: "a".repeat(40),
+                driver_revision: "b".repeat(40),
+                orchard_recovery_revision: "c".repeat(40),
+                storage_fence_sha256: A.into(),
+            },
+            routes: routes(),
+        }
+    }
+
+    fn plan() -> PlanBinding {
+        PlanBinding {
+            plan_id: B.into(),
+            receipt_sha256: C.into(),
+        }
+    }
+
+    fn ticket() -> TicketBinding {
+        TicketBinding {
+            ticket_sha256: A.into(),
+            layout_sha256: B.into(),
+            recovery_plan_id: E.into(),
+            layout_class: "p105-allocated".into(),
+            space: "linux".into(),
+            created_linux: true,
+            replace_following: false,
+            linux_bytes: 17_752_043_520,
+            mapped_chunks: 265,
+        }
+    }
+
+    fn identity(operation: Operation) -> IdentityBinding {
+        IdentityBinding {
+            boot_sha256: operation.requires_boot_identity().then(|| A.into()),
+            session_sha256: B.into(),
+        }
+    }
+
+    fn dispatch(operation: Operation) -> DispatchBinding {
+        dispatch_with_intent(operation, C)
+    }
+
+    fn dispatch_with_intent(operation: Operation, intent: &str) -> DispatchBinding {
+        DispatchBinding {
+            request_sha256: A.into(),
+            intent_sha256: operation.mutation().then(|| intent.into()),
+            ledger_key: operation.mutation().then(|| {
+                mutation_ledger_key(&binding(), operation, mutation_plan(operation)).unwrap()
+            }),
+            identity: identity(operation),
+        }
+    }
+
+    fn terminal(operation: Operation, outcome: TerminalOutcome) -> TerminalBinding {
+        TerminalBinding {
+            receipt_sha256: C.into(),
+            outcome,
+            identity: identity(operation),
+            mutation: operation.mutation().then(|| DriverMutationEvidence {
+                mutation_count: 1,
+                ledger_key: mutation_ledger_key(&binding(), operation, mutation_plan(operation))
+                    .unwrap(),
+                intent_receipt_sha256: Some(B.into()),
+                terminal_receipt_sha256: Some(C.into()),
+            }),
+        }
+    }
+
+    fn mutation_plan(operation: Operation) -> &'static str {
+        match operation {
+            Operation::IosShrink => B,
+            Operation::LinuxApply => E,
+            _ => panic!("test operation has no mutation plan"),
+        }
+    }
+
+    fn approve(store: &mut Store, operation: Operation) {
+        store
+            .approve(
+                operation,
+                ApprovalBinding {
+                    request_sha256: A.into(),
+                    receipt_sha256: B.into(),
+                },
+            )
+            .unwrap();
+    }
+
+    fn complete(store: &mut Store, operation: Operation) {
+        if operation.mutation() {
+            approve(store, operation);
+        }
+        store.begin(operation, dispatch(operation)).unwrap();
+        if operation == Operation::IosPlan {
+            store.bind_plan(plan()).unwrap();
+        }
+        if operation == Operation::IosCollectTicket {
+            store.bind_ticket(ticket()).unwrap();
+        }
+        store
+            .finish(operation, terminal(operation, TerminalOutcome::Ok))
+            .unwrap();
+    }
+
+    fn status(state: MutationState, operation: &str) -> MutationStatus {
+        status_with_intent(state, operation, C)
+    }
+
+    fn status_with_intent(
+        state: MutationState,
+        operation: &str,
+        dispatch_intent: &str,
+    ) -> MutationStatus {
+        let completed = state == MutationState::Completed;
+        let mutation_count = u32::from(state != MutationState::NotStarted);
+        let operation_kind = match operation {
+            "ios-shrink" => Operation::IosShrink,
+            "linux-apply" => Operation::LinuxApply,
+            _ => panic!("unsupported test mutation"),
+        };
+        MutationStatus {
+            operation: operation.into(),
+            plan_id: mutation_plan(operation_kind).into(),
+            dispatch_intent_sha256: dispatch_intent.into(),
+            mutation_count,
+            state,
+            observation_sha256: A.into(),
+            intent_receipt_sha256: completed.then(|| B.into()),
+            terminal_receipt_sha256: completed.then(|| C.into()),
+            local_intent_sha256: None,
+            ledger_key: mutation_ledger_key(
+                &binding(),
+                operation_kind,
+                mutation_plan(operation_kind),
+            )
+            .unwrap(),
+            issues: Vec::new(),
+            orchard_recovery_revision: (operation_kind == Operation::LinuxApply)
+                .then(|| binding().release.orchard_recovery_revision),
+            storage_fence_sha256: (operation_kind == Operation::LinuxApply)
+                .then(|| binding().release.storage_fence_sha256),
+            receipt_sha256: C.into(),
+        }
+    }
+
+    fn resolution() -> StatusResolutionBinding {
+        StatusResolutionBinding {
+            status_request_sha256: B.into(),
+            status_terminal_receipt_sha256: C.into(),
+        }
+    }
+
+    #[test]
+    fn every_operation_boundary_survives_reopen() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        for (index, operation) in OPERATIONS.iter().copied().enumerate() {
+            complete(&mut store, operation);
+            drop(store);
+            store = Store::open(&directory, &expected).unwrap();
+            assert_eq!(
+                store
+                    .journal()
+                    .phases
+                    .iter()
+                    .filter(|phase| phase.state == PhaseState::Completed)
+                    .count(),
+                index + 1
+            );
+            assert_eq!(
+                store.journal().outcome,
+                if index + 1 == OPERATIONS.len() {
+                    RunOutcome::Completed
+                } else {
+                    RunOutcome::Active
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_at_each_dispatch_boundary_has_one_safe_resume_state() {
+        for (index, operation) in OPERATIONS.iter().copied().enumerate() {
+            let temporary = tempfile::tempdir().unwrap();
+            let directory = temporary.path().join("run");
+            let expected = binding();
+            let mut store = Store::create(&directory, expected.clone()).unwrap();
+            for prior in OPERATIONS[..index].iter().copied() {
+                complete(&mut store, prior);
+            }
+            if operation.mutation() {
+                approve(&mut store, operation);
+            }
+            store.begin(operation, dispatch(operation)).unwrap();
+            drop(store);
+
+            let mut reopened = Store::open(&directory, &expected).unwrap();
+            if operation.mutation() {
+                assert_eq!(reopened.journal().outcome, RunOutcome::InspectionRequired);
+                assert_eq!(
+                    reopened.current().unwrap().state,
+                    PhaseState::InspectionRequired
+                );
+                reopened
+                    .resolve_mutation(
+                        &status(MutationState::NotStarted, operation.as_str()),
+                        resolution(),
+                    )
+                    .unwrap();
+                assert_eq!(reopened.current().unwrap().state, PhaseState::Pending);
+                assert!(reopened.current().unwrap().approval.is_none());
+            } else {
+                assert_eq!(reopened.journal().outcome, RunOutcome::Active);
+                assert_eq!(reopened.current().unwrap().state, PhaseState::Pending);
+                assert_eq!(reopened.current().unwrap().attempts.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_mutation_requires_status_and_a_new_approval() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.journal().outcome, RunOutcome::InspectionRequired);
+        assert_eq!(
+            store.current().unwrap().state,
+            PhaseState::InspectionRequired
+        );
+        assert!(store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .is_err());
+        store
+            .resolve_mutation(
+                &status(MutationState::NotStarted, "ios-shrink"),
+                resolution(),
+            )
+            .unwrap();
+        assert_eq!(store.current().unwrap().state, PhaseState::Pending);
+        assert!(store.current().unwrap().approval.is_none());
+        assert!(store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .is_err());
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(
+                Operation::IosShrink,
+                dispatch_with_intent(Operation::IosShrink, D),
+            )
+            .unwrap();
+        store
+            .finish(
+                Operation::IosShrink,
+                terminal(Operation::IosShrink, TerminalOutcome::Ok),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn completed_mutation_status_advances_without_redispatch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        store
+            .resolve_mutation(
+                &status(MutationState::Completed, "ios-shrink"),
+                resolution(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.current().unwrap().operation,
+            Operation::IosCollectTicket
+        );
+        assert_eq!(store.journal().phases[2].attempts.len(), 1);
+    }
+
+    #[test]
+    fn inspection_status_never_reopens_the_dispatch_gate() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        store
+            .resolve_mutation(
+                &status(MutationState::InspectionRequired, "ios-shrink"),
+                resolution(),
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.journal().outcome, RunOutcome::InspectionRequired);
+    }
+
+    #[test]
+    fn status_is_bound_to_the_current_unique_dispatch_intent() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        store
+            .resolve_mutation(
+                &status(MutationState::NotStarted, "ios-shrink"),
+                resolution(),
+            )
+            .unwrap();
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(
+                Operation::IosShrink,
+                dispatch_with_intent(Operation::IosShrink, D),
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        assert!(store
+            .resolve_mutation(
+                &status(MutationState::NotStarted, "ios-shrink"),
+                resolution(),
+            )
+            .is_err());
+        store
+            .resolve_mutation(
+                &status_with_intent(MutationState::NotStarted, "ios-shrink", D),
+                resolution(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn one_attempt_accepts_only_one_status_resolution() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        let blocked = status(MutationState::InspectionRequired, "ios-shrink");
+        store.resolve_mutation(&blocked, resolution()).unwrap();
+        assert!(store.resolve_mutation(&blocked, resolution()).is_err());
+    }
+
+    #[test]
+    fn status_must_match_retained_driver_ledger_evidence() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let mut store = Store::create(&directory, binding()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        store
+            .finish(
+                Operation::IosShrink,
+                terminal(Operation::IosShrink, TerminalOutcome::BlockedInspection),
+            )
+            .unwrap();
+        let mut incomplete = status(MutationState::InspectionRequired, "ios-shrink");
+        assert!(store.resolve_mutation(&incomplete, resolution()).is_err());
+        incomplete.intent_receipt_sha256 = Some(B.into());
+        incomplete.terminal_receipt_sha256 = Some(C.into());
+        store.resolve_mutation(&incomplete, resolution()).unwrap();
+        let evidence = store.journal().phases[2].attempts[0]
+            .terminal
+            .as_ref()
+            .unwrap()
+            .mutation
+            .as_ref()
+            .unwrap();
+        assert_eq!(evidence.mutation_count, 1);
+        assert_eq!(
+            evidence.ledger_key,
+            mutation_ledger_key(&binding(), Operation::IosShrink, B).unwrap()
+        );
+        assert_eq!(evidence.intent_receipt_sha256.as_deref(), Some(B));
+        assert_eq!(evidence.terminal_receipt_sha256.as_deref(), Some(C));
+    }
+
+    #[test]
+    fn interrupted_read_only_attempt_is_retained_and_can_run_again() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        store
+            .begin(Operation::IosPrepare, dispatch(Operation::IosPrepare))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.current().unwrap().state, PhaseState::Pending);
+        assert_eq!(store.current().unwrap().attempts.len(), 1);
+        store
+            .begin(Operation::IosPrepare, dispatch(Operation::IosPrepare))
+            .unwrap();
+        assert_eq!(store.current().unwrap().attempts.len(), 2);
+    }
+
+    #[test]
+    fn plan_approval_and_phase_order_are_exact() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let mut store = Store::create(&directory, binding()).unwrap();
+        assert!(store
+            .begin(Operation::IosPlan, dispatch(Operation::IosPlan))
+            .is_err());
+        complete(&mut store, Operation::IosPrepare);
+        store
+            .begin(Operation::IosPlan, dispatch(Operation::IosPlan))
+            .unwrap();
+        assert!(store
+            .finish(
+                Operation::IosPlan,
+                terminal(Operation::IosPlan, TerminalOutcome::Ok),
+            )
+            .is_err());
+        store.bind_plan(plan()).unwrap();
+        store
+            .finish(
+                Operation::IosPlan,
+                terminal(Operation::IosPlan, TerminalOutcome::Ok),
+            )
+            .unwrap();
+        approve(&mut store, Operation::IosShrink);
+        let mut wrong = dispatch(Operation::IosShrink);
+        wrong.request_sha256 = B.into();
+        assert!(store.begin(Operation::IosShrink, wrong).is_err());
+    }
+
+    #[test]
+    fn needs_action_keeps_the_phase_current_with_bounded_attempts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let mut store = Store::create(&directory, binding()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        complete(&mut store, Operation::IosShrink);
+        store
+            .begin(
+                Operation::IosCollectTicket,
+                dispatch(Operation::IosCollectTicket),
+            )
+            .unwrap();
+        store
+            .finish(
+                Operation::IosCollectTicket,
+                terminal(Operation::IosCollectTicket, TerminalOutcome::NeedsAction),
+            )
+            .unwrap();
+        assert_eq!(store.current().unwrap().state, PhaseState::NeedsAction);
+        store
+            .begin(
+                Operation::IosCollectTicket,
+                dispatch(Operation::IosCollectTicket),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn released_space_ticket_never_reaches_table_mutation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let mut store = Store::create(&directory, binding()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        complete(&mut store, Operation::IosShrink);
+        store
+            .begin(
+                Operation::IosCollectTicket,
+                dispatch(Operation::IosCollectTicket),
+            )
+            .unwrap();
+        let mut released = ticket();
+        released.layout_class = "p105-released".into();
+        released.space = "free".into();
+        released.created_linux = false;
+        assert!(store.bind_ticket(released).is_err());
+        let mut short_map = ticket();
+        short_map.mapped_chunks = 264;
+        assert!(store.bind_ticket(short_map).is_err());
+        let mut changed_bytes = ticket();
+        changed_bytes.linux_bytes -= 4096;
+        assert!(store.bind_ticket(changed_bytes).is_err());
+        assert!(store
+            .finish(
+                Operation::IosCollectTicket,
+                terminal(Operation::IosCollectTicket, TerminalOutcome::Ok),
+            )
+            .is_err());
+        store.bind_ticket(ticket()).unwrap();
+        store
+            .finish(
+                Operation::IosCollectTicket,
+                terminal(Operation::IosCollectTicket, TerminalOutcome::Ok),
+            )
+            .unwrap();
+        complete(&mut store, Operation::NativeProve);
+        complete(&mut store, Operation::LinuxPreflight);
+        approve(&mut store, Operation::LinuxApply);
+        assert!(store
+            .begin(Operation::LinuxApply, dispatch(Operation::LinuxApply))
+            .is_ok());
+    }
+
+    #[test]
+    fn canonical_receipt_tamper_and_wrong_binding_are_rejected() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let store = Store::create(&directory, expected.clone()).unwrap();
+        drop(store);
+        let path = directory.join(JOURNAL);
+        let bytes = fs::read(&path).unwrap();
+        assert!(!bytes.ends_with(b"\n"));
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(canonical_bytes(&value).unwrap(), bytes);
+
+        let mut other = expected.clone();
+        other.target.ecid = "0x1f5e41c7da9".into();
+        assert_eq!(
+            Store::open(&directory, &other).unwrap_err().code,
+            Code::DeviceChanged
+        );
+
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["journal"]["binding"]["target"]["ecid"] = Value::String("0x1f5e41c7da9".into());
+        fs::write(&path, canonical_bytes(&value).unwrap()).unwrap();
+        assert!(Store::open(&directory, &expected).is_err());
+    }
+
+    #[test]
+    fn linked_and_permissive_files_are_rejected() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let store = Store::create(&directory, expected.clone()).unwrap();
+        drop(store);
+        let journal = directory.join(JOURNAL);
+        let linked = temporary.path().join("linked");
+        fs::hard_link(&journal, &linked).unwrap();
+        assert!(Store::open(&directory, &expected).is_err());
+        fs::remove_file(&linked).unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Store::open(&directory, &expected).is_err());
+    }
+
+    #[test]
+    fn recovery_and_install_terminals_require_boot_identity() {
+        let mut missing_boot = terminal(Operation::NativeProve, TerminalOutcome::Ok);
+        missing_boot.identity.boot_sha256 = None;
+        assert!(validate_terminal(Operation::NativeProve, &missing_boot).is_err());
+        assert!(validate_terminal(
+            Operation::IosPrepare,
+            &terminal(Operation::IosPrepare, TerminalOutcome::Ok)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn every_dispatch_has_a_session_and_recovery_dispatches_have_a_boot() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let mut store = Store::create(&directory, binding()).unwrap();
+        let mut missing_session = dispatch(Operation::IosPrepare);
+        missing_session.identity.session_sha256.clear();
+        assert!(store.begin(Operation::IosPrepare, missing_session).is_err());
+
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        complete(&mut store, Operation::IosShrink);
+        complete(&mut store, Operation::IosCollectTicket);
+        let mut missing_boot = dispatch(Operation::NativeProve);
+        missing_boot.identity.boot_sha256 = None;
+        assert!(store.begin(Operation::NativeProve, missing_boot).is_err());
+        store
+            .begin(Operation::NativeProve, dispatch(Operation::NativeProve))
+            .unwrap();
+        let mut wrong_boot = terminal(Operation::NativeProve, TerminalOutcome::Ok);
+        wrong_boot.identity.boot_sha256 = Some(D.into());
+        assert_eq!(
+            store
+                .finish(Operation::NativeProve, wrong_boot)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+    }
+
+    #[test]
+    fn persistence_failure_at_begin_poisons_the_live_handle() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(store
+            .begin(Operation::IosPrepare, dispatch(Operation::IosPrepare))
+            .is_err());
+        assert!(store
+            .begin(Operation::IosPrepare, dispatch(Operation::IosPrepare))
+            .is_err());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(store);
+        let store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.current().unwrap().state, PhaseState::Pending);
+        assert!(store.current().unwrap().attempts.is_empty());
+    }
+
+    #[test]
+    fn persistence_failure_after_mutation_terminal_reopens_for_inspection() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(store
+            .finish(
+                Operation::IosShrink,
+                terminal(Operation::IosShrink, TerminalOutcome::Ok),
+            )
+            .is_err());
+        assert!(store
+            .finish(
+                Operation::IosShrink,
+                terminal(Operation::IosShrink, TerminalOutcome::Ok),
+            )
+            .is_err());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(store);
+        let store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.journal().outcome, RunOutcome::InspectionRequired);
+        assert_eq!(
+            store.current().unwrap().state,
+            PhaseState::InspectionRequired
+        );
+    }
+
+    #[test]
+    fn mutation_ledger_keys_match_python_driver_vectors() {
+        assert_eq!(
+            mutation_ledger_key(&binding(), Operation::IosShrink, B).unwrap(),
+            "85cce1adc01c81b19fc78cc6cae827f285daaf4b6f0a6d19273870c093a6ce37"
+        );
+        assert_eq!(
+            mutation_ledger_key(&binding(), Operation::LinuxApply, E).unwrap(),
+            "0713eb269e79e9bfa9c5cb2631a004dd5a7207bc1cb1b5fc052fa9535fde25d0"
+        );
+    }
+
+    #[test]
+    fn successful_mutation_terminal_requires_one_mutation_and_both_receipts() {
+        let mut zero = terminal(Operation::IosShrink, TerminalOutcome::Ok);
+        zero.mutation = Some(DriverMutationEvidence {
+            mutation_count: 0,
+            ledger_key: mutation_ledger_key(&binding(), Operation::IosShrink, B).unwrap(),
+            intent_receipt_sha256: None,
+            terminal_receipt_sha256: None,
+        });
+        assert!(validate_terminal(Operation::IosShrink, &zero).is_err());
+
+        let mut missing_terminal = terminal(Operation::IosShrink, TerminalOutcome::Ok);
+        missing_terminal
+            .mutation
+            .as_mut()
+            .unwrap()
+            .terminal_receipt_sha256 = None;
+        assert!(validate_terminal(Operation::IosShrink, &missing_terminal).is_err());
+    }
+
+    #[test]
+    fn linux_status_count_and_release_pins_are_exact() {
+        let release = binding().release;
+        let complete = status_with_intent(MutationState::Completed, "linux-apply", C);
+        assert!(validate_status_shape(Operation::LinuxApply, &complete, &release).is_ok());
+
+        let mut zero = complete.clone();
+        zero.mutation_count = 0;
+        assert!(validate_status_shape(Operation::LinuxApply, &zero, &release).is_err());
+
+        let mut other_fence = complete;
+        other_fence.storage_fence_sha256 = Some(D.into());
+        assert!(validate_status_shape(Operation::LinuxApply, &other_fence, &release).is_err());
+    }
+
+    #[test]
+    fn linux_mutation_rejects_hfs_plan_and_swapped_ticket_identities() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        complete(&mut store, Operation::IosShrink);
+        store
+            .begin(
+                Operation::IosCollectTicket,
+                dispatch(Operation::IosCollectTicket),
+            )
+            .unwrap();
+        store.bind_ticket(ticket()).unwrap();
+        let mut swapped = ticket();
+        swapped.recovery_plan_id = D.into();
+        assert!(store.bind_ticket(swapped).is_err());
+        store
+            .finish(
+                Operation::IosCollectTicket,
+                terminal(Operation::IosCollectTicket, TerminalOutcome::Ok),
+            )
+            .unwrap();
+        complete(&mut store, Operation::NativeProve);
+        complete(&mut store, Operation::LinuxPreflight);
+        approve(&mut store, Operation::LinuxApply);
+
+        let mut wrong_ledger = dispatch(Operation::LinuxApply);
+        wrong_ledger.ledger_key =
+            Some(mutation_ledger_key(&binding(), Operation::LinuxApply, B).unwrap());
+        assert!(store.begin(Operation::LinuxApply, wrong_ledger).is_err());
+        store
+            .begin(Operation::LinuxApply, dispatch(Operation::LinuxApply))
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&directory, &expected).unwrap();
+        let mut wrong_status = status(MutationState::NotStarted, "linux-apply");
+        wrong_status.plan_id = B.into();
+        assert!(store.resolve_mutation(&wrong_status, resolution()).is_err());
+        store
+            .resolve_mutation(
+                &status(MutationState::NotStarted, "linux-apply"),
+                resolution(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn route_provenance_is_immutable_and_release_bound() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let store = Store::create(&directory, expected.clone()).unwrap();
+        drop(store);
+
+        let mut swapped = expected.clone();
+        let ibss = swapped.routes.native.inputs.ibss_raw.clone();
+        swapped.routes.native.inputs.ibss_raw = swapped.routes.native.inputs.ibec_img3.clone();
+        swapped.routes.native.inputs.ibec_img3 = ibss;
+        assert_eq!(
+            Store::open(&directory, &swapped).unwrap_err().code,
+            Code::DeviceChanged
+        );
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            let ibss =
+                value["journal"]["binding"]["routes"]["native"]["inputs"]["ibss_raw"].clone();
+            value["journal"]["binding"]["routes"]["native"]["inputs"]["ibss_raw"] =
+                value["journal"]["binding"]["routes"]["native"]["inputs"]["ibec_img3"].clone();
+            value["journal"]["binding"]["routes"]["native"]["inputs"]["ibec_img3"] = ibss;
+        });
+        assert_eq!(
+            Store::open(&directory, &expected).unwrap_err().code,
+            Code::DeviceChanged
+        );
+
+        let mut wrong_revision = binding();
+        wrong_revision.routes.linux.orchard_revision = "d".repeat(40);
+        assert!(Store::create(&temporary.path().join("revision"), wrong_revision).is_err());
+
+        let mut wrong_fence = binding();
+        wrong_fence.routes.linux.storage_fence.sha256 = D.into();
+        assert!(Store::create(&temporary.path().join("fence"), wrong_fence).is_err());
+
+        let mut unsafe_mode = binding();
+        unsafe_mode.routes.native.launcher.mode = 0o4755;
+        assert!(Store::create(&temporary.path().join("mode"), unsafe_mode).is_err());
+
+        let mut missing_provider = binding();
+        missing_provider.routes.native.provider.repository.clear();
+        assert!(Store::create(&temporary.path().join("provider"), missing_provider).is_err());
+    }
+
+    #[test]
+    fn persist_failures_at_each_begin_stage_have_safe_durable_states() {
+        for stage in [
+            PersistStage::TempFsync,
+            PersistStage::Rename,
+            PersistStage::DirectoryFsync,
+            PersistStage::Readback,
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let directory = temporary.path().join("run");
+            let expected = binding();
+            let mut store = Store::create(&directory, expected.clone()).unwrap();
+            complete(&mut store, Operation::IosPrepare);
+            complete(&mut store, Operation::IosPlan);
+            approve(&mut store, Operation::IosShrink);
+            store.fail_next_persist_at(stage);
+            assert!(store
+                .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+                .is_err());
+            assert!(store
+                .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+                .is_err());
+            drop(store);
+
+            let store = Store::open(&directory, &expected).unwrap();
+            if stage == PersistStage::TempFsync {
+                assert_eq!(store.current().unwrap().state, PhaseState::Approved);
+                assert_eq!(store.journal().outcome, RunOutcome::Active);
+            } else {
+                assert_eq!(
+                    store.current().unwrap().state,
+                    PhaseState::InspectionRequired
+                );
+                assert_eq!(store.journal().outcome, RunOutcome::InspectionRequired);
+            }
+        }
+    }
+
+    #[test]
+    fn persist_failures_at_each_finish_stage_never_redispatch_a_mutation() {
+        for stage in [
+            PersistStage::TempFsync,
+            PersistStage::Rename,
+            PersistStage::DirectoryFsync,
+            PersistStage::Readback,
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let directory = temporary.path().join("run");
+            let expected = binding();
+            let mut store = Store::create(&directory, expected.clone()).unwrap();
+            complete(&mut store, Operation::IosPrepare);
+            complete(&mut store, Operation::IosPlan);
+            approve(&mut store, Operation::IosShrink);
+            store
+                .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+                .unwrap();
+            store.fail_next_persist_at(stage);
+            assert!(store
+                .finish(
+                    Operation::IosShrink,
+                    terminal(Operation::IosShrink, TerminalOutcome::Ok),
+                )
+                .is_err());
+            assert!(store
+                .finish(
+                    Operation::IosShrink,
+                    terminal(Operation::IosShrink, TerminalOutcome::Ok),
+                )
+                .is_err());
+            drop(store);
+
+            let store = Store::open(&directory, &expected).unwrap();
+            if stage == PersistStage::TempFsync {
+                assert_eq!(
+                    store.current().unwrap().state,
+                    PhaseState::InspectionRequired
+                );
+            } else {
+                assert_eq!(
+                    store.current().unwrap().operation,
+                    Operation::IosCollectTicket
+                );
+                assert_eq!(store.journal().phases[2].state, PhaseState::Completed);
+            }
+        }
+    }
+
+    fn rewrite_outer_receipt(path: &Path, mutate: impl FnOnce(&mut Value)) {
+        let mut value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        mutate(&mut value);
+        let mut body = value.as_object().unwrap().clone();
+        body.remove("receipt_sha256");
+        value["receipt_sha256"] =
+            Value::String(hex_digest(&canonical_bytes(&Value::Object(body)).unwrap()));
+        fs::write(path, canonical_bytes(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recomputed_outer_receipt_cannot_hide_cross_field_tampering() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("identity");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        drop(store);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][0]["attempts"][0]["terminal"]["identity"]
+                ["session_sha256"] = Value::String(D.into());
+        });
+        assert!(Store::open(&directory, &expected).is_err());
+
+        let directory = temporary.path().join("ledger");
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        complete(&mut store, Operation::IosShrink);
+        drop(store);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][2]["attempts"][0]["dispatch"]["ledger_key"] =
+                Value::String(A.into());
+            value["journal"]["phases"][2]["attempts"][0]["terminal"]["mutation"]["ledger_key"] =
+                Value::String(A.into());
+        });
+        assert!(Store::open(&directory, &expected).is_err());
+
+        let directory = temporary.path().join("status");
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        store
+            .resolve_mutation(
+                &status(MutationState::Completed, "ios-shrink"),
+                resolution(),
+            )
+            .unwrap();
+        drop(store);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][2]["attempts"][0]["status"]["terminal_receipt_sha256"] =
+                Value::Null;
+        });
+        assert!(Store::open(&directory, &expected).is_err());
+
+        let directory = temporary.path().join("status-plan");
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        store
+            .resolve_mutation(
+                &status(MutationState::Completed, "ios-shrink"),
+                resolution(),
+            )
+            .unwrap();
+        drop(store);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][2]["attempts"][0]["status"]["plan_id"] =
+                Value::String(E.into());
+        });
+        assert!(Store::open(&directory, &expected).is_err());
+
+        let directory = temporary.path().join("phase");
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        complete(&mut store, Operation::IosShrink);
+        drop(store);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][2]["state"] = Value::String("pending".into());
+            value["journal"]["outcome"] = Value::String("active".into());
+        });
+        assert!(Store::open(&directory, &expected).is_err());
+    }
+}

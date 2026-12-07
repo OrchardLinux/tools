@@ -63,6 +63,8 @@ pub enum MutationState {
 pub struct MutationStatus {
     pub operation: String,
     pub plan_id: String,
+    pub dispatch_intent_sha256: String,
+    pub mutation_count: u32,
     pub state: MutationState,
     pub observation_sha256: String,
     pub intent_receipt_sha256: Option<String>,
@@ -122,6 +124,8 @@ struct MutationReceipt {
     schema: u32,
     operation: String,
     plan_id: String,
+    dispatch_intent_sha256: String,
+    mutation_count: u32,
     state: MutationState,
     observation_sha256: String,
     intent_receipt_sha256: Option<String>,
@@ -201,6 +205,7 @@ pub fn mutation_status(
             "the mutation status is bound to different work",
         ));
     }
+    require_sha(&receipt.dispatch_intent_sha256, "mutation dispatch intent")?;
     require_sha(&receipt.observation_sha256, "mutation observation")?;
     require_sha(&receipt.ledger_key, "mutation ledger key")?;
     for (value, name) in [
@@ -219,7 +224,8 @@ pub fn mutation_status(
         return Err(format_error("the mutation status issues are not canonical"));
     }
     if receipt.state == MutationState::NotStarted
-        && (receipt.intent_receipt_sha256.is_some()
+        && (receipt.mutation_count != 0
+            || receipt.intent_receipt_sha256.is_some()
             || receipt.terminal_receipt_sha256.is_some()
             || receipt.local_intent_sha256.is_some()
             || !receipt.issues.is_empty())
@@ -229,10 +235,17 @@ pub fn mutation_status(
         ));
     }
     if receipt.state == MutationState::Completed
-        && (receipt.intent_receipt_sha256.is_none() || receipt.terminal_receipt_sha256.is_none())
+        && (receipt.mutation_count != 1
+            || receipt.intent_receipt_sha256.is_none()
+            || receipt.terminal_receipt_sha256.is_none())
     {
         return Err(format_error(
             "the completed mutation receipt lacks durable evidence",
+        ));
+    }
+    if receipt.state == MutationState::InspectionRequired && receipt.mutation_count > 1 {
+        return Err(format_error(
+            "the inspection receipt has an invalid mutation count",
         ));
     }
     let expected_status = if receipt.state == MutationState::InspectionRequired {
@@ -282,6 +295,8 @@ pub fn mutation_status(
     Ok(MutationStatus {
         operation: receipt.operation,
         plan_id: receipt.plan_id,
+        dispatch_intent_sha256: receipt.dispatch_intent_sha256,
+        mutation_count: receipt.mutation_count,
         state: receipt.state,
         observation_sha256: receipt.observation_sha256,
         intent_receipt_sha256: receipt.intent_receipt_sha256,
@@ -570,6 +585,15 @@ fn validate_request(driver: &Driver, request: &Value, bytes: &[u8]) -> Result<()
             "the resize driver request lacks its protocol identity",
         ));
     }
+    if object.get("operation").and_then(Value::as_str) == Some("status") {
+        let intent = object
+            .get("dispatch_intent_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format_error("the resize driver status request lacks its dispatch intent")
+            })?;
+        require_sha(intent, "status dispatch intent")?;
+    }
     let target = object["target"]
         .as_object()
         .expect("validated target object");
@@ -760,6 +784,7 @@ mod tests {
 
     fn request() -> Value {
         json!({
+            "dispatch_intent_sha256": HASH,
             "environment": "ios",
             "operation": "status",
             "plan_id": PLAN,
@@ -785,11 +810,13 @@ mod tests {
 
     fn mutation(state: &str) -> Value {
         let mut value = json!({
+            "dispatch_intent_sha256": HASH,
             "intent_receipt_sha256": null,
             "issues": [],
             "kind": "resize-hfs.driver.mutation-status.v1",
             "ledger_key": HASH,
             "local_intent_sha256": null,
+            "mutation_count": if state == "not-started" { 0 } else { 1 },
             "observation_sha256": HASH,
             "operation": "ios-shrink",
             "plan_id": PLAN,
@@ -912,12 +939,11 @@ mod tests {
     #[test]
     fn completed_status_is_accepted() {
         let invocation = validated("completed");
-        assert_eq!(
-            mutation_status(&test_driver(), &invocation.terminal, "ios-shrink", PLAN)
-                .unwrap()
-                .state,
-            MutationState::Completed
-        );
+        let status =
+            mutation_status(&test_driver(), &invocation.terminal, "ios-shrink", PLAN).unwrap();
+        assert_eq!(status.state, MutationState::Completed);
+        assert_eq!(status.dispatch_intent_sha256, HASH);
+        assert_eq!(status.mutation_count, 1);
     }
 
     #[test]
@@ -992,11 +1018,38 @@ mod tests {
         assert!(mutation_status(&test_driver(), &invocation.terminal, "ios-shrink", PLAN).is_err());
     }
 
+    #[test]
+    fn completed_status_requires_one_recorded_mutation() {
+        let mut invocation = validated("completed");
+        let receipt = invocation.terminal.result.as_mut().unwrap()["mutationStatus"]
+            .as_object_mut()
+            .unwrap();
+        receipt.insert("mutation_count".into(), Value::from(0));
+        receipt.remove("receipt_sha256");
+        let digest = hex_digest(&canonical_bytes(&Value::Object(receipt.clone())).unwrap());
+        receipt.insert("receipt_sha256".into(), Value::String(digest));
+        assert!(mutation_status(&test_driver(), &invocation.terminal, "ios-shrink", PLAN).is_err());
+    }
+
+    #[test]
+    fn status_request_requires_a_dispatch_intent_before_spawn() {
+        let driver = test_driver();
+        let mut request = request();
+        request
+            .as_object_mut()
+            .unwrap()
+            .remove("dispatch_intent_sha256");
+        let bytes = canonical_bytes(&request).unwrap();
+        assert!(validate_request(&driver, &request, &bytes).is_err());
+    }
+
     fn linux_receipt(revision: &str, fence: &str) -> Value {
         with_receipt(json!({
+            "dispatch_intent_sha256": HASH,
             "intent_receipt_sha256": HASH, "issues": [],
             "kind": "resize-hfs.driver.mutation-status.v1", "ledger_key": HASH,
-            "local_intent_sha256": null, "observation_sha256": HASH,
+            "local_intent_sha256": null, "mutation_count": 1,
+            "observation_sha256": HASH,
             "operation": "linux-apply", "orchard_recovery_revision": revision,
             "plan_id": PLAN, "schema": 1, "state": "completed",
             "storage_fence_sha256": fence, "terminal_receipt_sha256": HASH
