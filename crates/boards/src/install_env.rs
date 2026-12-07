@@ -58,6 +58,15 @@ pub struct Device {
     pub disk_file: bool,
 }
 
+/// The architecture of the install system. The 32-bit recovery archive
+/// carries one extra guard that prevents its USB gadget from exposing the
+/// device's storage before the installer has fenced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    Arm,
+    Arm64,
+}
+
 fn gunzip(gz: &[u8], what: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(gz)
@@ -101,8 +110,8 @@ pub fn boot_files(layer: &[u8], devicetree: &str) -> Result<BootFiles> {
 }
 
 /// The add-on initramfs: the install tools under `/install`, with this
-/// device's ECID beside them.
-pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
+/// device's ECID beside them. ARM recovery also requires `storage-fence`.
+pub fn add_on(install_tools: &[u8], device: &Device, architecture: Architecture) -> Result<Vec<u8>> {
     let tar = gunzip(install_tools, "install-tools.tar.gz")?;
     let archive = tar::read(&tar).context("install-tools.tar.gz")?;
     let find = |name: &str| archive.files.iter().find(|f| f.path.trim_start_matches("./") == name).map(|f| f.data);
@@ -119,6 +128,11 @@ pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
             Error::new(Code::NotFound, format!("install-tools.tar.gz lacks {name}{what}"))
         })?;
         paths.push((format!("install/{name}"), mode, data));
+    }
+    if architecture == Architecture::Arm {
+        let data = find("storage-fence")
+            .ok_or_else(|| Error::new(Code::NotFound, "install-tools.tar.gz lacks storage-fence (the 32-bit recovery storage guard)"))?;
+        paths.push(("install/storage-fence".into(), 0o755, data));
     }
     if device.disk_file {
         let data = find("orchard-disk-usb").ok_or_else(|| {
@@ -262,6 +276,41 @@ mod tests {
         targz(&files)
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct CpioEntry {
+        mode: u32,
+        name: String,
+        data: Vec<u8>,
+    }
+
+    fn cpio_entries(archive: &[u8]) -> Vec<CpioEntry> {
+        let mut entries = Vec::new();
+        let mut at = 0;
+        loop {
+            let header = &archive[at..at + 110];
+            assert_eq!(&header[..6], b"070701");
+            let field = |n: usize| {
+                let hex = std::str::from_utf8(&header[6 + n * 8..14 + n * 8]).unwrap();
+                u32::from_str_radix(hex, 16).unwrap()
+            };
+            let (size, name_size) = (field(6) as usize, field(11) as usize);
+            let name_end = at + 110 + name_size;
+            let name = std::str::from_utf8(&archive[at + 110..name_end - 1]).unwrap();
+            let data_at = name_end.next_multiple_of(4);
+            let next = (data_at + size).next_multiple_of(4);
+            if name == "TRAILER!!!" {
+                assert_eq!(next, archive.len());
+                return entries;
+            }
+            entries.push(CpioEntry {
+                mode: field(1),
+                name: name.to_owned(),
+                data: archive[data_at..data_at + size].to_vec(),
+            });
+            at = next;
+        }
+    }
+
     fn device() -> Device {
         Device { ecid: 0x0011_2233_4455_6677, disk_file: false }
     }
@@ -282,7 +331,7 @@ mod tests {
 
     #[test]
     fn add_on_carries_the_tools_and_this_devices_data() {
-        let cpio = add_on(&tools(true), &device()).unwrap();
+        let cpio = add_on(&tools(true), &device(), Architecture::Arm64).unwrap();
         let text = String::from_utf8_lossy(&cpio);
         for name in [
             "install/run",
@@ -305,13 +354,37 @@ mod tests {
     }
 
     #[test]
+    fn arm_add_on_requires_and_installs_the_storage_fence() {
+        let mut names: Vec<(&str, &[u8])> = TOOLS.iter().map(|(name, _)| (*name, &b"X"[..])).collect();
+        let err = add_on(&targz(&names), &device(), Architecture::Arm).unwrap_err().to_string();
+        assert!(err.contains("storage-fence") && err.contains("32-bit recovery storage guard"), "{err}");
+
+        names.push(("storage-fence", b"fence bytes\n"));
+        let cpio = add_on(&targz(&names), &device(), Architecture::Arm).unwrap();
+        let entry = cpio_entries(&cpio)
+            .into_iter()
+            .find(|entry| entry.name == "install/storage-fence")
+            .expect("ARM recovery storage fence");
+        assert_eq!(entry.mode, 0o100755);
+        assert_eq!(entry.data, b"fence bytes\n");
+    }
+
+    #[test]
+    fn arm64_add_on_does_not_require_or_install_the_storage_fence() {
+        let mut names: Vec<(&str, &[u8])> = TOOLS.iter().map(|(name, _)| (*name, &b"X"[..])).collect();
+        names.push(("storage-fence", b"ARM only"));
+        let cpio = add_on(&targz(&names), &device(), Architecture::Arm64).unwrap();
+        assert!(cpio_entries(&cpio).iter().all(|entry| entry.name != "install/storage-fence"));
+    }
+
+    #[test]
     fn an_install_into_a_disk_file_carries_the_disk_program_and_says_so() {
         let disk = Device { disk_file: true, ..device() };
-        let err = add_on(&tools(true), &disk).unwrap_err().to_string();
+        let err = add_on(&tools(true), &disk, Architecture::Arm64).unwrap_err().to_string();
         assert!(err.contains("orchard-disk-usb"), "{err}");
         let names = ["run", "udhcpd.conf", "orchard-write", "dropbear", "resize2fs", "tune2fs", "orchard-install-usb", "install_device.py", "boot-entries", "orchard-disk-usb"];
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &b"X"[..])).collect();
-        let text = String::from_utf8_lossy(&add_on(&targz(&files), &disk).unwrap()).into_owned();
+        let text = String::from_utf8_lossy(&add_on(&targz(&files), &disk, Architecture::Arm64).unwrap()).into_owned();
         assert!(text.contains("install/orchard-disk-usb") && text.contains("install/disk"), "{text}");
     }
 
@@ -328,7 +401,7 @@ mod tests {
 
     #[test]
     fn an_older_release_without_the_install_hook_is_refused() {
-        let err = add_on(&tools(false), &device()).unwrap_err().to_string();
+        let err = add_on(&tools(false), &device(), Architecture::Arm64).unwrap_err().to_string();
         assert!(err.contains("predates the graphical installer"), "{err}");
     }
 

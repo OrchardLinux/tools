@@ -91,6 +91,16 @@ fn given_m1n1(executor: &Executor, ibss: bool) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn install_architecture(executor: &Executor, board: &str) -> Result<install_env::Architecture> {
+    let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
+    let board = catalog.board(board)?;
+    match catalog.chip(board.chip)?.architecture.as_str() {
+        "arm" => Ok(install_env::Architecture::Arm),
+        "" | "arm64" => Ok(install_env::Architecture::Arm64),
+        other => Err(Error::new(Code::Format, format!("{} has unknown architecture {other}", board.name))),
+    }
+}
+
 /// The install payload behind `m1n1`: its plain build for Pongo, its Mach-O
 /// build for a patched iBoot.
 fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<Vec<u8>> {
@@ -104,7 +114,8 @@ fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<V
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
     let tools = std::fs::read(executor.download(&rel.install_tools)?)?;
-    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
+    let architecture = install_architecture(executor, &device.board)?;
+    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() }, architecture)?;
     let logo = rel.logo.as_ref().map(|l| executor.download(l).and_then(|p| Ok(std::fs::read(p)?))).transpose()?;
     install_env::payload(m1n1, logo.as_deref(), &boot, &add_on)
 }
@@ -123,7 +134,8 @@ fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device)
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
     let tools = std::fs::read(executor.download(&rel.install_tools)?)?;
-    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
+    let architecture = install_architecture(executor, &device.board)?;
+    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() }, architecture)?;
     let mut initramfs = boot.initrd.clone();
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(&add_on);
@@ -966,6 +978,54 @@ mod palera1n_errors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn architecture_executor() -> (tempfile::TempDir, Executor) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("chips")).unwrap();
+        for (board, chip) in [("p105", 1), ("n51", 2)] {
+            let dir = root.path().join("devices").join(board);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("device.toml"),
+                format!(
+                    "[device]\nname = \"Test {board}\"\n[match.dfu]\nchip = {chip}\nboard = 1\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.path().join("chips/arm.toml"),
+            "cpid = 1\nname = \"A5\"\nsoc = \"s5l8942\"\narchitecture = \"arm\"\nimage_format = \"img3\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("chips/arm64.toml"),
+            "cpid = 2\nname = \"A7\"\nsoc = \"s5l8960\"\narchitecture = \"arm64\"\nimage_format = \"im4p\"\n",
+        )
+        .unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let executor = Executor::new(
+            Some(root.path()),
+            &root.path().join("cache"),
+            events,
+        );
+        (root, executor)
+    }
+
+    /// `payload_behind` and `install_bundle` both call this selector before
+    /// building their add-on, so each route takes the catalog architecture.
+    #[test]
+    fn both_install_payloads_select_the_catalog_architecture() {
+        let (_root, executor) = architecture_executor();
+        assert_eq!(
+            install_architecture(&executor, "p105").unwrap(),
+            install_env::Architecture::Arm
+        );
+        assert_eq!(
+            install_architecture(&executor, "n51").unwrap(),
+            install_env::Architecture::Arm64
+        );
+    }
 
     /// A tool played by the shell: `script` is what it does.
     fn tool(script: &str) -> crate::terminal::Terminal {

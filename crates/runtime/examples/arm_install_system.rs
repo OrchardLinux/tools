@@ -22,7 +22,12 @@ fn main() {
     let tree = executor.devicetree(board).unwrap();
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb")).unwrap();
     let tools = std::fs::read(executor.download(&rel.install_tools).unwrap()).unwrap();
-    let add_on = install_env::add_on(&tools, &install_env::Device { ecid: 0x1234, disk_file: false }).unwrap();
+    let add_on = install_env::add_on(
+        &tools,
+        &install_env::Device { ecid: 0x1234, disk_file: false },
+        install_env::Architecture::Arm,
+    )
+    .unwrap();
     println!("kernel {} bytes, initrd {}, tree {}, add-on {}", boot.kernel.len(), boot.initrd.len(), boot.tree.len(), add_on.len());
 
     let store = Store::open(Some(&cache)).unwrap();
