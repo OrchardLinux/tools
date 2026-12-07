@@ -84,6 +84,26 @@ pub struct Prepared {
     evidence: PayloadEvidence,
 }
 
+/// Every public Orchard release input needed by the P105 Linux route. The
+/// value is created before transaction keys exist, then consumed by
+/// [`bind_transaction`] without further release or network access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicRoute {
+    target: TargetBinding,
+    name: String,
+    orchard_repository: String,
+    orchard_revision: String,
+    index: ContentReceipt,
+    release: ContentReceipt,
+    platform_layer: ContentReceipt,
+    install_tools: ContentReceipt,
+    m1n1: ContentReceipt,
+    m1n1_revision: String,
+    m1n1_source_key: String,
+    devicetree: MemberReceipt,
+    storage_fence: MemberReceipt,
+}
+
 impl Prepared {
     pub fn evidence(&self) -> &PayloadEvidence {
         &self.evidence
@@ -174,24 +194,35 @@ pub fn bind(
     index: &Receipt,
     keys: &TransactionKeys,
 ) -> Result<LinuxRouteBinding> {
+    let public = resolve_public(executor, target, release_binding, index)?;
+    bind_transaction(&public, target, keys)
+}
+
+/// Resolves and authenticates every public release role before any
+/// transaction key or private materialization is admitted.
+pub fn resolve_public(
+    executor: &Executor,
+    target: &TargetBinding,
+    release_binding: &ReleaseBinding,
+    index: &Receipt,
+) -> Result<PublicRoute> {
     let store = Store::open(Some(executor.cache()))?;
     let record = loaders::resolve(&store)?;
     let loader = record
         .loaders
         .get("m1n1")
         .ok_or_else(|| format_error("the pinned Orchard build has no m1n1 source record"))?;
-    bind_with_loader(executor, target, release_binding, index, keys, loader)
+    resolve_public_with_loader(executor, target, release_binding, index, loader)
 }
 
-fn bind_with_loader(
+fn resolve_public_with_loader(
     executor: &Executor,
     target: &TargetBinding,
     release_binding: &ReleaseBinding,
     index: &Receipt,
-    keys: &TransactionKeys,
     loader: &loaders::Loader,
-) -> Result<LinuxRouteBinding> {
-    let target_ecid = qualified_target(target)?;
+) -> Result<PublicRoute> {
+    qualified_target(target)?;
     if !valid_revision(&release_binding.orchard_recovery_revision)
         || !valid_sha(&release_binding.storage_fence_sha256)
     {
@@ -255,17 +286,41 @@ fn bind_with_loader(
     }
 
     let boot = install_env::boot_files(&layer_bytes, DEVICETREE)?;
-    let add_on = install_env::p105_resize_add_on_evidence(
-        &tools_bytes,
-        &install_env::Device {
-            ecid: target_ecid,
-            disk_file: false,
-        },
-        &keys.linux_authorized_line,
-    )?;
-    if sha256(&add_on.storage_fence) != release_binding.storage_fence_sha256 {
+    let storage_fence = install_env::p105_resize_storage_fence(&tools_bytes)?;
+    if sha256(&storage_fence) != release_binding.storage_fence_sha256 {
         return Err(changed(
             "the released P105 storage fence differs from the resize release",
+        ));
+    }
+
+    Ok(PublicRoute {
+        target: target.clone(),
+        name: "p105-resize-linux".into(),
+        orchard_repository: "OrchardLinux/orchard".into(),
+        orchard_revision: release_binding.orchard_recovery_revision.clone(),
+        index,
+        release: release_receipt,
+        platform_layer,
+        install_tools,
+        m1n1,
+        m1n1_revision: revision.into(),
+        m1n1_source_key: loader.key.clone(),
+        devicetree: member_binding("boot/p105.dtb", 0o644, &boot.tree),
+        storage_fence: member_binding("install/storage-fence", 0o755, &storage_fence),
+    })
+}
+
+/// Joins a fully verified public route to this run's recovery key. The call
+/// performs no release resolution or network access.
+pub fn bind_transaction(
+    public: &PublicRoute,
+    target: &TargetBinding,
+    keys: &TransactionKeys,
+) -> Result<LinuxRouteBinding> {
+    qualified_target(target)?;
+    if public.target != *target {
+        return Err(changed(
+            "the P105 Linux public route belongs to a different target",
         ));
     }
     let key_blob_sha256 = transaction_key_blob_sha256(&keys.linux_authorized_line)?;
@@ -278,19 +333,19 @@ fn bind_with_loader(
     }
 
     let mut binding = LinuxRouteBinding {
-        name: "p105-resize-linux".into(),
-        orchard_repository: "OrchardLinux/orchard".into(),
-        orchard_revision: release_binding.orchard_recovery_revision.clone(),
-        index,
-        release: release_receipt,
-        platform_layer,
-        install_tools,
-        m1n1,
-        m1n1_revision: revision.into(),
-        m1n1_source_key: loader.key.clone(),
-        devicetree: member_binding("boot/p105.dtb", 0o644, &boot.tree),
-        storage_fence: member_binding("install/storage-fence", 0o755, &add_on.storage_fence),
-        authorized_keys: member_binding("install/authorized_keys", 0o600, &add_on.authorized_keys),
+        name: public.name.clone(),
+        orchard_repository: public.orchard_repository.clone(),
+        orchard_revision: public.orchard_revision.clone(),
+        index: public.index.clone(),
+        release: public.release.clone(),
+        platform_layer: public.platform_layer.clone(),
+        install_tools: public.install_tools.clone(),
+        m1n1: public.m1n1.clone(),
+        m1n1_revision: public.m1n1_revision.clone(),
+        m1n1_source_key: public.m1n1_source_key.clone(),
+        devicetree: public.devicetree.clone(),
+        storage_fence: public.storage_fence.clone(),
+        authorized_keys: member_binding("install/authorized_keys", 0o600, keys.linux_authorized_line.as_bytes()),
         authorized_key_blob_sha256: key_blob_sha256,
         boot_payload_sha256: String::new(),
     };
@@ -1411,12 +1466,11 @@ mod tests {
     #[test]
     fn missing_fence_and_key_are_rejected() {
         let without_fence = release_fixture(false, false);
-        let error = bind(
+        let error = resolve_public(
             &without_fence.executor,
             &without_fence.target,
             &without_fence.release,
             &without_fence.index,
-            &without_fence.keys,
         )
         .unwrap_err()
         .to_string();
@@ -1435,6 +1489,43 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("public key"), "{error}");
+    }
+
+    #[test]
+    fn public_release_gate_finishes_before_transaction_binding() {
+        let fixture = release_fixture(false, true);
+        let public = resolve_public(
+            &fixture.executor,
+            &fixture.target,
+            &fixture.release,
+            &fixture.index,
+        )
+        .unwrap();
+
+        fs::write(&fixture.release_path, b"changed after public verification").unwrap();
+        let binding = bind_transaction(&public, &fixture.target, &fixture.keys).unwrap();
+        assert_eq!(binding.release, public.release);
+        assert_eq!(binding.platform_layer, public.platform_layer);
+        assert_eq!(binding.install_tools, public.install_tools);
+        assert_eq!(binding.m1n1, public.m1n1);
+    }
+
+    #[test]
+    fn transaction_binding_rejects_a_target_swap() {
+        let fixture = release_fixture(false, true);
+        let public = resolve_public(
+            &fixture.executor,
+            &fixture.target,
+            &fixture.release,
+            &fixture.index,
+        )
+        .unwrap();
+        let mut changed_target = fixture.target.clone();
+        changed_target.ecid = "0x1".into();
+        let error = bind_transaction(&public, &changed_target, &fixture.keys)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("different target"), "{error}");
     }
 
     #[test]

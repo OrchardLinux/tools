@@ -134,6 +134,19 @@ pub fn p105_resize_add_on(
     Ok(p105_resize_add_on_evidence(install_tools, device, authorized_key)?.archive)
 }
 
+/// Verifies the complete ARM recovery tools archive and returns the exact
+/// storage guard it would place in a P105 add-on. This public-only gate lets
+/// a caller authenticate the release before it creates transaction keys.
+pub fn p105_resize_storage_fence(install_tools: &[u8]) -> Result<Vec<u8>> {
+    let built = build_add_on_with_key(
+        install_tools,
+        &Device { ecid: 0, disk_file: false },
+        Architecture::Arm,
+        None,
+    )?;
+    Ok(built.storage_fence.expect("ARM add-ons always carry the checked storage fence"))
+}
+
 /// Builds the P105 resize add-on and returns the exact guarded members beside
 /// it. Receipt checks therefore use bytes from the same archive parse as the
 /// packed add-on.
@@ -473,6 +486,7 @@ mod tests {
             .expect("ARM recovery storage fence");
         assert_eq!(entry.mode, 0o100755);
         assert_eq!(entry.data, b"fence bytes\n");
+        assert_eq!(p105_resize_storage_fence(&targz(&names)).unwrap(), b"fence bytes\n");
     }
 
     #[test]
