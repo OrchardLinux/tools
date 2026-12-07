@@ -218,6 +218,23 @@ const QUALIFIED_SOURCES: [Pin; 7] = [
     },
 ];
 
+/// The seven private local inputs accepted by the qualified P105 recipe.
+/// Callers still authenticate each file immediately before materialization.
+pub fn source_contract() -> BTreeMap<String, ContentReceipt> {
+    QUALIFIED_SOURCES
+        .iter()
+        .map(|pin| {
+            (
+                pin.role.to_owned(),
+                ContentReceipt {
+                    size: pin.size,
+                    sha256: pin.sha256.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// Validates both per-run keypairs. The client private key never enters this
 /// interface. The native-host private key remains in private run state.
 pub fn transaction_keys(
