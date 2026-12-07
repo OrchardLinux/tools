@@ -1536,6 +1536,15 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
             "inputs/ramdisk.dmg",
             "native ramdisk",
         ),
+    ] {
+        let mode = if path == "inputs/ramdisk.dmg" {
+            0o600
+        } else {
+            0o644
+        };
+        validate_typed_member(member, path, mode, name)?;
+    }
+    for (member, path, name) in [
         (
             &routes.native.inputs.devicetree_img3,
             "inputs/devicetree.img3",
@@ -2227,7 +2236,10 @@ mod tests {
                     ios_kloader: member("inputs/kloader", A),
                     ibss_raw: member("inputs/iBSS.raw", B),
                     ibec_raw: member("inputs/iBEC.raw", C),
-                    ramdisk: member("inputs/ramdisk.dmg", D),
+                    ramdisk: MemberReceipt {
+                        mode: 0o600,
+                        ..member("inputs/ramdisk.dmg", D)
+                    },
                     devicetree_img3: member("inputs/devicetree.img3", A),
                     kernelcache_img3: member("inputs/kernelcache.img3", B),
                     recovery_marker: member("inputs/recovery-marker", C),
@@ -3201,6 +3213,12 @@ mod tests {
         wrong_kloader_mode.routes.native.inputs.ios_kloader.mode = 0o644;
         assert!(
             Store::create(&temporary.path().join("kloader-mode"), wrong_kloader_mode,).is_err()
+        );
+
+        let mut wrong_ramdisk_mode = binding();
+        wrong_ramdisk_mode.routes.native.inputs.ramdisk.mode = 0o644;
+        assert!(
+            Store::create(&temporary.path().join("ramdisk-mode"), wrong_ramdisk_mode).is_err()
         );
 
         let mut wrong_fence_mode = binding();
