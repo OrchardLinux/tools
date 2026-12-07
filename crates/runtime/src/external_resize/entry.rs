@@ -473,8 +473,23 @@ impl Store {
         if entry.route == EntryRoute::Native {
             require_complete_inventory(entry)?;
         }
-        if entry.state == EntryState::InspectionRequired {
-            return Err(refused("the recovery entry requires inspection"));
+        match entry.state {
+            EntryState::HandoffRequired
+                if entry.handoff_sha256.as_deref() == Some(evidence_sha256) =>
+            {
+                return Ok(())
+            }
+            EntryState::HandoffRequired => {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the recovery handoff evidence changed",
+                ))
+            }
+            EntryState::Ready => return Err(refused("the recovery entry is already complete")),
+            EntryState::InspectionRequired => {
+                return Err(refused("the recovery entry requires inspection"))
+            }
+            EntryState::Preparing => {}
         }
         entry.state = EntryState::HandoffRequired;
         entry.handoff_sha256 = Some(evidence_sha256.into());
@@ -1995,6 +2010,15 @@ mod tests {
             .unwrap();
         drop(store);
         let mut store = Store::open_or_create(&run, &binding).unwrap();
+        store.handoff_required(handle, &handoff).unwrap();
+        assert_eq!(
+            store.handoff_required(handle, D).unwrap_err().code,
+            Code::DeviceChanged
+        );
+        assert_eq!(
+            store.record(handle).unwrap().recovery_observation.as_ref(),
+            Some(&recovery)
+        );
 
         let receipt = store.native_handoff(handle).unwrap();
         assert_eq!(receipt.launch_contract_sha256(), D);
