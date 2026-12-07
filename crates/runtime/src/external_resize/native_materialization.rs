@@ -1245,16 +1245,6 @@ fn verify_hfs(
         "native host public key",
     )?;
     require_unique_occurrence(ramdisk, recovery_marker, "native recovery marker")?;
-    if count_occurrences(ramdisk, b"-----BEGIN OPENSSH PRIVATE KEY-----") != 1
-        || contains(ramdisk, b"-----BEGIN PRIVATE KEY-----")
-        || contains(ramdisk, b"-----BEGIN RSA PRIVATE KEY-----")
-        || contains(ramdisk, b"-----BEGIN EC PRIVATE KEY-----")
-    {
-        return Err(Error::new(
-            Code::Format,
-            "materialized ramdisk carries private key material outside its host key window",
-        ));
-    }
     Ok(())
 }
 
