@@ -23,6 +23,27 @@ impl Inbound for FakeIn {
     }
 }
 
+struct QuietIn {
+    started: Option<Sender<()>>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Inbound for QuietIn {
+    fn read(&mut self, timeout: Duration) -> Result<Vec<u8>, Fault> {
+        if let Some(started) = self.started.take() {
+            let _ = started.send(());
+        }
+        std::thread::sleep(timeout);
+        Err(Fault::new(Kind::Timeout, "quiet"))
+    }
+}
+
+impl Drop for QuietIn {
+    fn drop(&mut self) {
+        self.dropped.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// How the fake behaves beyond the contract's happy path.
 #[derive(Clone, Copy, Default)]
 struct Script {
@@ -37,6 +58,8 @@ struct Seen {
     staged: Vec<(String, Vec<u8>)>,
     streamed: Vec<u8>,
     plan: Option<Value>,
+    data_frames: Vec<usize>,
+    writes: Vec<(u8, usize)>,
 }
 
 fn reply(to: &Sender<Vec<u8>>, kind: u8, body: &Value) {
@@ -51,6 +74,10 @@ fn reply(to: &Sender<Vec<u8>>, kind: u8, body: &Value) {
 }
 
 fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
+    fake_for_board(script, None)
+}
+
+fn fake_for_board(script: Script, board: Option<&str>) -> (Session, Arc<Mutex<Seen>>) {
     let (host_tx, dev_rx) = mpsc::channel::<Vec<u8>>();
     let (dev_tx, host_rx) = mpsc::channel::<Vec<u8>>();
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -60,6 +87,7 @@ fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
         // (is_stream, name, bytes left, collected)
         let mut transfer: Option<(bool, String, u64, Vec<u8>, String)> = None;
         while let Ok(bytes) = dev_rx.recv() {
+            record.lock().unwrap().writes.push((bytes.first().copied().unwrap_or(0), bytes.len()));
             buf.extend(bytes);
             while buf.len() >= 8 {
                 let len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
@@ -90,6 +118,7 @@ fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
                         reply(&dev_tx, 0x81, &json!({}));
                     }
                     0x06 => {
+                        record.lock().unwrap().data_frames.push(HEADER + payload.len());
                         let (is_stream, name, left, mut got, sha) = transfer.take().unwrap();
                         got.extend_from_slice(&payload);
                         let left = left - payload.len() as u64;
@@ -115,7 +144,7 @@ fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
             }
         }
     });
-    (Session::new(FakeOut(host_tx), FakeIn(host_rx)), seen)
+    (Session::new_for_board(FakeOut(host_tx), FakeIn(host_rx), board), seen)
 }
 
 fn ok() -> Script {
@@ -161,6 +190,37 @@ fn one_mib_data_message_uses_bounded_transfers() {
     assert!(writes.len() >= 8);
     assert!(writes.iter().all(|piece| piece.len() <= TRANSFER_MAX));
     assert_eq!(writes.concat(), frame(Type::Data, &data));
+}
+
+#[test]
+fn p105_transfers_keep_complete_data_frames_below_the_receiver_read() {
+    for board in ["p105", "p105ap"] {
+        let (mut session, seen) = fake_for_board(ok(), Some(board));
+        let data = vec![7; P105_DATA * 2 + 123];
+        session.put("x", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
+
+        let seen = seen.lock().unwrap();
+        let frames = &seen.data_frames;
+        assert_eq!(frames, &[HEADER + P105_DATA, HEADER + P105_DATA, HEADER + 123]);
+        assert!(frames.iter().all(|&len| len < 16 << 10), "{board}: {frames:?}");
+        let data_writes: Vec<usize> = seen
+            .writes
+            .iter()
+            .filter_map(|&(kind, len)| (kind == Type::Data as u8).then_some(len))
+            .collect();
+        assert_eq!(data_writes.as_slice(), frames.as_slice());
+        assert_eq!(session.stalled, P105_STALLED);
+    }
+}
+
+#[test]
+fn other_boards_keep_the_protocols_default_data_messages() {
+    let (mut session, seen) = fake_for_board(ok(), Some("j71b"));
+    let data = vec![9; MAX_PAYLOAD + 123];
+    session.put("x", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
+
+    assert_eq!(seen.lock().unwrap().data_frames.as_slice(), [HEADER + MAX_PAYLOAD, HEADER + 123]);
+    assert_eq!(session.stalled, STALLED);
 }
 
 #[test]
@@ -211,6 +271,56 @@ fn a_silent_device_counts_as_lost() {
     let err = s.info().unwrap_err();
     assert!(err.lost(), "{err}");
     assert!(started.elapsed() >= SILENCE);
+}
+
+#[test]
+fn slow_heartbeats_keep_a_delayed_answer_alive() {
+    let (host_tx, dev_rx) = mpsc::channel();
+    let (dev_tx, host_rx) = mpsc::channel();
+    let mut session = Session::new(FakeOut(host_tx), FakeIn(host_rx));
+    let device = std::thread::spawn(move || {
+        dev_rx.recv().unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(800));
+            reply(&dev_tx, 0x83, &json!({"event": "heartbeat", "phase": "ready"}));
+        }
+        reply(&dev_tx, 0x81, &json!({"protocol": 1, "ecid": "1a2b", "board": "p105",
+            "boot_id": "b", "phase": "ready", "staged": [], "stream": null, "record": null, "error": null}));
+    });
+
+    let started = Instant::now();
+    assert_eq!(session.info().unwrap().board, "p105");
+    assert!(started.elapsed() > SILENCE);
+    device.join().unwrap();
+}
+
+#[test]
+fn a_disconnected_reader_is_a_lost_session() {
+    let (host_tx, _dev_rx) = mpsc::channel();
+    let (dev_tx, host_rx) = mpsc::channel();
+    drop(dev_tx);
+    let mut session = Session::new(FakeOut(host_tx), FakeIn(host_rx));
+
+    let error = session.info().unwrap_err();
+    assert!(error.lost(), "{error}");
+    assert!(matches!(error, Failure::Usb(Error { kind: Kind::Disconnected, .. })));
+}
+
+#[test]
+fn dropping_a_session_stops_and_joins_its_reader() {
+    let (host_tx, _dev_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session = Session::new(
+        FakeOut(host_tx),
+        QuietIn { started: Some(started_tx), dropped: dropped.clone() },
+    );
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let started = Instant::now();
+    drop(session);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
 }
 
 #[test]
