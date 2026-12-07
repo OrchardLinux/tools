@@ -2070,7 +2070,15 @@ pub fn native_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
 
 /// Recomputes the authenticated P105 Linux recovery payload identity.
 pub fn linux_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
-    let linux = &binding.routes.linux;
+    linux_route_boot_payload_sha256(&binding.target, &binding.routes.linux)
+}
+
+/// Recomputes an authenticated P105 Linux route before it has been joined
+/// to the native route in a complete run binding.
+pub fn linux_route_boot_payload_sha256(
+    target: &TargetBinding,
+    linux: &LinuxRouteBinding,
+) -> Result<String> {
     let value = json!({
         "kind": "orchard.p105-resize-linux-boot-payload.v1",
         "schema": 1,
@@ -2082,7 +2090,7 @@ pub fn linux_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
             "repository": linux.orchard_repository,
             "revision": linux.orchard_revision,
         },
-        "target": binding.target,
+        "target": target,
         "client_public_key_blob_sha256": linux.authorized_key_blob_sha256,
         "artifacts": {
             "index": linux.index,
@@ -4274,6 +4282,42 @@ mod tests {
             missing_m1n1_revision,
         )
         .is_err());
+    }
+
+    #[test]
+    fn linux_route_digest_helper_matches_the_run_wrapper_and_binds_route_fields() {
+        let complete = binding();
+        let direct =
+            linux_route_boot_payload_sha256(&complete.target, &complete.routes.linux).unwrap();
+        assert_eq!(direct, linux_boot_payload_sha256(&complete).unwrap());
+
+        let mut route = complete.routes.linux.clone();
+        route.install_tools.sha256 = E.into();
+        assert_ne!(
+            direct,
+            linux_route_boot_payload_sha256(&complete.target, &route).unwrap()
+        );
+
+        let mut route = complete.routes.linux.clone();
+        route.authorized_keys.sha256 = E.into();
+        assert_ne!(
+            direct,
+            linux_route_boot_payload_sha256(&complete.target, &route).unwrap()
+        );
+
+        let mut target = complete.target.clone();
+        target.ecid = "0x1".into();
+        assert_ne!(
+            direct,
+            linux_route_boot_payload_sha256(&target, &complete.routes.linux).unwrap()
+        );
+
+        let mut route = complete.routes.linux.clone();
+        route.boot_payload_sha256 = D.into();
+        assert_eq!(
+            direct,
+            linux_route_boot_payload_sha256(&complete.target, &route).unwrap()
+        );
     }
 
     #[test]

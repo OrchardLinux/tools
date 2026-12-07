@@ -5,13 +5,18 @@
 //! the install receiver independently prove the target and boot UUID. Only
 //! then may the host learn the recovery Dropbear key.
 
-use super::journal::{self, ContentReceipt, MemberReceipt, RunBinding, TargetBinding};
+use super::journal::{
+    self, ContentReceipt, LinuxRouteBinding, MemberReceipt, ReleaseBinding, RunBinding,
+    TargetBinding,
+};
 use super::transaction_keys::TransactionKeys;
 use super::transport::SshTransport;
 use crate::exec::Executor;
 use base64::Engine;
+use orchard_boards::data::loaders;
 use orchard_boards::install_env::{self, BootFiles};
 use orchard_boards::release::{self, Receipt};
+use orchard_cache::store::Store;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_device::session::Session as DeviceSession;
 use orchard_usb::install::{Info, Phase};
@@ -29,6 +34,7 @@ const PRODUCT: &str = "iPad2,5";
 const IOS_BUILD: &str = "13G36";
 const CAPACITY_BYTES: u64 = 64_000_000_000;
 const DEVICETREE: &str = "s5l8942x-p105.dtb";
+const M1N1_ASSET: &str = "m1n1-armv7.macho";
 const OBSERVE_WAIT: Duration = Duration::from_secs(180);
 const OBSERVATIONS: usize = 1_200;
 const LINUX_WAIT: Duration = Duration::from_secs(180);
@@ -91,9 +97,9 @@ pub struct ObservedReceiver {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedReceiver {
-    pub ecid: String,
+    pub receiver_ecid: String,
     pub ecid_value: u64,
-    pub board: String,
+    pub receiver_board: String,
     pub boot_id: String,
     pub protocol: u64,
     pub phase: Phase,
@@ -109,8 +115,8 @@ struct SshAdmissionEvidence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
-    pub target_ecid: String,
-    pub target_board: String,
+    pub receiver_ecid: String,
+    pub receiver_board: String,
     pub boot_id: String,
     pub protocol: u64,
     pub phase: Phase,
@@ -129,6 +135,140 @@ trait RouteIo {
     fn resolve_interface(&mut self, device: &Device) -> Result<Option<String>>;
     fn admit_ssh(&mut self, receiver: &ValidatedReceiver) -> Result<SshAdmissionEvidence>;
     fn retry(&mut self, _remaining: Duration) {}
+}
+
+/// Resolves and authenticates every retained role needed by the P105 Linux
+/// route. The returned binding can be joined to the independently prepared
+/// native route before the journal is created.
+pub fn bind(
+    executor: &Executor,
+    target: &TargetBinding,
+    release_binding: &ReleaseBinding,
+    index: &Receipt,
+    keys: &TransactionKeys,
+) -> Result<LinuxRouteBinding> {
+    let store = Store::open(Some(executor.cache()))?;
+    let record = loaders::resolve(&store)?;
+    let loader = record
+        .loaders
+        .get("m1n1")
+        .ok_or_else(|| format_error("the pinned Orchard build has no m1n1 source record"))?;
+    bind_with_loader(executor, target, release_binding, index, keys, loader)
+}
+
+fn bind_with_loader(
+    executor: &Executor,
+    target: &TargetBinding,
+    release_binding: &ReleaseBinding,
+    index: &Receipt,
+    keys: &TransactionKeys,
+    loader: &loaders::Loader,
+) -> Result<LinuxRouteBinding> {
+    let target_ecid = qualified_target(target)?;
+    if !valid_revision(&release_binding.orchard_recovery_revision)
+        || !valid_sha(&release_binding.storage_fence_sha256)
+    {
+        return Err(format_error(
+            "the retained Orchard recovery release identity is invalid",
+        ));
+    }
+    let index = content_binding(index, "Orchard ARM index")?;
+    let index_bytes = read_receipt(executor, &index, "Orchard ARM index")?;
+    let selected = release::parse_index_arm(
+        text(&index_bytes, "Orchard ARM index")?,
+        release::base_of(&index.url),
+    )?;
+    let release_receipt = content_binding(&selected, "Orchard ARM release")?;
+    let release_bytes = read_receipt(executor, &release_receipt, "Orchard ARM release")?;
+    let released = release::parse_release(
+        text(&release_bytes, "Orchard ARM release")?,
+        release::base_of(&release_receipt.url),
+    )?;
+    let platform = released
+        .platform_for(BOARD)
+        .ok_or_else(|| format_error("the retained ARM release has no platform for p105"))?;
+    let platform_layer = content_binding(&platform.layer, "P105 platform layer")?;
+    let install_tools = content_binding(&released.install_tools, "P105 install tools")?;
+    let released_m1n1 = released
+        .m1n1
+        .as_ref()
+        .ok_or_else(|| format_error("the retained ARM release has no m1n1 loader"))?;
+    let m1n1 = content_binding(released_m1n1, "P105 m1n1")?;
+
+    let layer_bytes = read_receipt(executor, &platform_layer, "P105 platform layer")?;
+    let tools_bytes = read_receipt(executor, &install_tools, "P105 install tools")?;
+    let m1n1_bytes = read_receipt(executor, &m1n1, "P105 m1n1")?;
+    if !orchard_formats::m1n1::is_macho_arm(&m1n1_bytes) {
+        return Err(format_error(
+            "the retained P105 m1n1 is not a clean ARMv7 Mach-O loader",
+        ));
+    }
+
+    let revision = loader.revision.as_deref().ok_or_else(|| {
+        format_error("the pinned m1n1 source record has no full upstream revision")
+    })?;
+    let files: Vec<_> = loader
+        .files
+        .iter()
+        .filter(|file| file.asset == M1N1_ASSET)
+        .collect();
+    let [file] = files.as_slice() else {
+        return Err(format_error(format!(
+            "the pinned m1n1 source record needs exactly one {M1N1_ASSET}"
+        )));
+    };
+    if !valid_revision(revision)
+        || !valid_sha(&loader.key)
+        || !valid_sha(&file.sha256)
+        || file.sha256 != m1n1.sha256
+    {
+        return Err(changed(
+            "the released m1n1 differs from its pinned source provenance",
+        ));
+    }
+
+    let boot = install_env::boot_files(&layer_bytes, DEVICETREE)?;
+    let add_on = install_env::p105_resize_add_on_evidence(
+        &tools_bytes,
+        &install_env::Device {
+            ecid: target_ecid,
+            disk_file: false,
+        },
+        &keys.linux_authorized_line,
+    )?;
+    if sha256(&add_on.storage_fence) != release_binding.storage_fence_sha256 {
+        return Err(changed(
+            "the released P105 storage fence differs from the resize release",
+        ));
+    }
+    let key_blob_sha256 = transaction_key_blob_sha256(&keys.linux_authorized_line)?;
+    if sha256(keys.linux_authorized_line.as_bytes()) != keys.linux_authorized_sha256
+        || key_blob_sha256 != keys.client_public.blob_sha256
+    {
+        return Err(changed(
+            "the Linux recovery key differs from the transaction public key",
+        ));
+    }
+
+    let mut binding = LinuxRouteBinding {
+        name: "p105-resize-linux".into(),
+        orchard_repository: "OrchardLinux/orchard".into(),
+        orchard_revision: release_binding.orchard_recovery_revision.clone(),
+        index,
+        release: release_receipt,
+        platform_layer,
+        install_tools,
+        m1n1,
+        m1n1_revision: revision.into(),
+        m1n1_source_key: loader.key.clone(),
+        devicetree: member_binding("boot/p105.dtb", 0o644, &boot.tree),
+        storage_fence: member_binding("install/storage-fence", 0o755, &add_on.storage_fence),
+        authorized_keys: member_binding("install/authorized_keys", 0o600, &add_on.authorized_keys),
+        authorized_key_blob_sha256: key_blob_sha256,
+        boot_payload_sha256: String::new(),
+    };
+    binding.boot_payload_sha256 = journal::linux_route_boot_payload_sha256(target, &binding)?;
+    Ok(binding)
 }
 
 /// Recreates the P105 ARMv7 install image solely from retained release
@@ -345,18 +485,20 @@ fn validate_receiver_for_target(
     if info.board != HARDWARE_MODEL || device.identity.board.as_deref() != Some(HARDWARE_MODEL) {
         return Err(changed("the P105 receiver board identity changed"));
     }
-    let protocol_ecid = info
+    let expected_ecid = format!("{target_ecid:x}");
+    let receiver_ecid = info
         .ecid
         .as_deref()
+        .filter(|value| *value == expected_ecid)
         .and_then(parse_ecid)
-        .ok_or_else(|| format_error("the P105 receiver did not report an ECID"))?;
+        .ok_or_else(|| format_error("the P105 receiver did not report its canonical bare ECID"))?;
     let serial_ecid = device
         .identity
         .ecid
         .as_deref()
         .and_then(parse_ecid)
         .ok_or_else(|| format_error("the P105 USB serial did not report an ECID"))?;
-    if protocol_ecid != target_ecid || serial_ecid != target_ecid {
+    if receiver_ecid != target_ecid || serial_ecid != target_ecid {
         return Err(changed("the P105 receiver belongs to another ECID"));
     }
     if !orchard_usb::canonical_boot_id(&info.boot_id) {
@@ -382,9 +524,9 @@ fn validate_receiver_for_target(
         ));
     }
     Ok(ValidatedReceiver {
-        ecid: format!("0x{target_ecid:x}"),
+        receiver_ecid: format!("{target_ecid:x}"),
         ecid_value: target_ecid,
-        board: HARDWARE_MODEL.into(),
+        receiver_board: HARDWARE_MODEL.into(),
         boot_id: info.boot_id.clone(),
         protocol: info.protocol,
         phase: info.phase,
@@ -458,8 +600,8 @@ fn observe_and_admit_target(
                     ));
                 }
                 return Ok(Ready {
-                    target_ecid: receiver.ecid,
-                    target_board: receiver.board,
+                    receiver_ecid: receiver.receiver_ecid,
+                    receiver_board: receiver.receiver_board,
                     boot_id: receiver.boot_id,
                     protocol: receiver.protocol,
                     phase: receiver.phase,
@@ -532,8 +674,8 @@ fn validate_receiver_identity(
     // identity validator. Network resolution itself still follows identity.
     let receiver = validate_receiver_for_target(target, observed, "en0")?;
     Ok(ReceiverIdentity {
-        ecid: receiver.ecid,
-        board: receiver.board,
+        ecid: receiver.receiver_ecid,
+        board: receiver.receiver_board,
         boot_id: receiver.boot_id,
     })
 }
@@ -633,6 +775,25 @@ fn read_receipt(executor: &Executor, retained: &ContentReceipt, name: &str) -> R
         )));
     }
     Ok(bytes)
+}
+
+fn content_binding(receipt: &Receipt, name: &str) -> Result<ContentReceipt> {
+    let binding = ContentReceipt {
+        url: receipt.url.clone(),
+        bytes: receipt.bytes,
+        sha256: receipt.sha256.clone(),
+    };
+    require_content(&binding, name)?;
+    Ok(binding)
+}
+
+fn member_binding(path: &str, mode: u32, bytes: &[u8]) -> MemberReceipt {
+    MemberReceipt {
+        path: path.into(),
+        bytes: bytes.len() as u64,
+        mode,
+        sha256: sha256(bytes),
+    }
 }
 
 fn text<'a>(bytes: &'a [u8], name: &str) -> Result<&'a str> {
@@ -793,18 +954,39 @@ fn learned_host_key_blob_sha256(known_hosts: &[u8]) -> Result<String> {
             "the learned P105 host key is not one Ed25519 known-hosts entry",
         ));
     }
+    ed25519_blob_sha256(encoded, "the learned P105 host key")
+}
+
+fn transaction_key_blob_sha256(line: &str) -> Result<String> {
+    let line = line
+        .strip_suffix('\n')
+        .ok_or_else(|| format_error("the Linux recovery public key has no final newline"))?;
+    let mut fields = line.split(' ');
+    if fields.next() != Some("ssh-ed25519") {
+        return Err(format_error("the Linux recovery public key is not Ed25519"));
+    }
+    let encoded = fields.next().unwrap_or_default();
+    if encoded.is_empty() || fields.next().is_some() {
+        return Err(format_error(
+            "the Linux recovery public key is not one canonical key",
+        ));
+    }
+    ed25519_blob_sha256(encoded, "the Linux recovery public key")
+}
+
+fn ed25519_blob_sha256(encoded: &str, name: &str) -> Result<String> {
     let blob = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|_| format_error("the learned P105 host key blob is not base64"))?;
+        .map_err(|_| format_error(format!("{name} blob is not base64")))?;
     if blob.len() != 51
         || blob.get(0..4) != Some(11u32.to_be_bytes().as_slice())
         || blob.get(4..15) != Some(b"ssh-ed25519")
         || blob.get(15..19) != Some(32u32.to_be_bytes().as_slice())
         || base64::engine::general_purpose::STANDARD.encode(&blob) != encoded
     {
-        return Err(format_error(
-            "the learned P105 host key blob is not canonical Ed25519",
-        ));
+        return Err(format_error(format!(
+            "{name} blob is not canonical Ed25519"
+        )));
     }
     Ok(sha256(&blob))
 }
@@ -845,9 +1027,11 @@ fn format_error(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external_resize::transaction_keys::PublicKey;
     use std::collections::VecDeque;
     use std::io::Write;
     use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
 
     const ECID: u64 = 0x1f5e41c7da8;
     const BOOT_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -943,6 +1127,182 @@ mod tests {
         }
     }
 
+    struct ReleaseFixture {
+        _temporary: tempfile::TempDir,
+        executor: Executor,
+        target: TargetBinding,
+        release: ReleaseBinding,
+        index: Receipt,
+        keys: TransactionKeys,
+        release_path: PathBuf,
+    }
+
+    fn release_fixture(swapped_roles: bool, storage_fence: bool) -> ReleaseFixture {
+        let temporary = tempfile::tempdir().unwrap();
+        let release_path = temporary.path().join("release-armv7.toml");
+        let cache = temporary.path().join("cache");
+        fs::create_dir_all(cache.join("data")).unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let executor = Executor::new(None, &cache, events);
+
+        let mut tree = vec![0u8; 40];
+        tree[..4].copy_from_slice(&[0xd0, 0x0d, 0xfe, 0xed]);
+        tree[4..8].copy_from_slice(&40u32.to_be_bytes());
+        let layer = targz(&[
+            ("usr/lib/modules/6.1/vmlinuz", b"KERNEL"),
+            ("usr/lib/modules/6.1/initrd", b"INITRD"),
+            ("usr/lib/modules/6.1/dtb/s5l8942x-p105.dtb", tree.as_slice()),
+        ]);
+        let mut tool_names = vec![
+            "run",
+            "udhcpd.conf",
+            "orchard-write",
+            "dropbear",
+            "resize2fs",
+            "tune2fs",
+            "orchard-install-usb",
+            "install_device.py",
+            "boot-entries",
+        ];
+        if storage_fence {
+            tool_names.push("storage-fence");
+        }
+        let tools_files: Vec<(&str, &[u8])> = tool_names
+            .iter()
+            .map(|name| (*name, &b"tool bytes\n"[..]))
+            .collect();
+        let tools = targz(&tools_files);
+        let m1n1 = macho_arm();
+        let layer_receipt = write_receipt(temporary.path(), "layer.tar.gz", &layer);
+        let tools_receipt = write_receipt(temporary.path(), "install-tools.tar.gz", &tools);
+        let m1n1_receipt = write_receipt(temporary.path(), M1N1_ASSET, &m1n1);
+        let (platform_receipt, install_receipt) = match swapped_roles {
+            true => (&tools_receipt, &layer_receipt),
+            false => (&layer_receipt, &tools_receipt),
+        };
+        let release_text = format!(
+            "schema = 2\nkind = \"orchard.install\"\nname = \"Omarchy A\"\nversion = \"test\"\n\
+             [root]\n{}[root.map]\n{}[m1n1]\n{}[install_tools]\n{}\
+             [platforms.armv7]\nboards = [\"p105\"]\n[platforms.armv7.layer]\n{}",
+            receipt_toml(&layer_receipt),
+            receipt_toml(&layer_receipt),
+            receipt_toml(&m1n1_receipt),
+            receipt_toml(install_receipt),
+            receipt_toml(platform_receipt),
+        );
+        fs::write(&release_path, release_text.as_bytes()).unwrap();
+        let release_receipt = receipt_for_path(&release_path, release_text.as_bytes());
+        let index_path = temporary.path().join("index.toml");
+        let index_text = format!(
+            "schema = 2\nkind = \"orchard.index\"\n[releases.armv7]\n{}",
+            receipt_toml(&release_receipt),
+        );
+        fs::write(&index_path, index_text.as_bytes()).unwrap();
+        let index = receipt_for_path(&index_path, index_text.as_bytes());
+
+        let loader = loaders::Loader {
+            key: "b".repeat(64),
+            revision: Some("c".repeat(40)),
+            files: vec![loaders::File {
+                asset: M1N1_ASSET.into(),
+                sha256: m1n1_receipt.sha256.clone(),
+            }],
+        };
+        let record = loaders::Record {
+            release: "test-release".into(),
+            checked: 1,
+            loaders: std::collections::BTreeMap::from([("m1n1".into(), loader)]),
+        };
+        fs::write(
+            cache.join("data/loaders.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&11u32.to_be_bytes());
+        blob.extend_from_slice(b"ssh-ed25519");
+        blob.extend_from_slice(&32u32.to_be_bytes());
+        blob.extend_from_slice(&[7u8; 32]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+        let linux_authorized_line = format!("ssh-ed25519 {encoded}\n");
+        let public = PublicKey {
+            path: temporary.path().join("client.pub"),
+            line: format!("ssh-ed25519 {encoded} orchard-test\n"),
+            comment: "orchard-test".into(),
+            line_sha256: H.into(),
+            blob_sha256: sha256(&blob),
+        };
+        let keys = TransactionKeys {
+            run_id: "12345678-1234-4123-8123-123456789abc".into(),
+            directory: temporary.path().join("keys"),
+            client_private: temporary.path().join("client"),
+            client_public: public.clone(),
+            native_host_private: temporary.path().join("host"),
+            native_host_public: public,
+            native_host_ssh_key: format!("ssh-ed25519 {encoded}"),
+            linux_authorized_sha256: sha256(linux_authorized_line.as_bytes()),
+            linux_authorized_line,
+        };
+        let release = ReleaseBinding {
+            index_sha256: "1".repeat(64),
+            archive_sha256: "2".repeat(64),
+            manifest_sha256: "3".repeat(64),
+            source_revision: "4".repeat(40),
+            driver_revision: "5".repeat(40),
+            orchard_recovery_revision: "6".repeat(40),
+            storage_fence_sha256: sha256(b"tool bytes\n"),
+        };
+        ReleaseFixture {
+            _temporary: temporary,
+            executor,
+            target: target(),
+            release,
+            index,
+            keys,
+            release_path,
+        }
+    }
+
+    fn write_receipt(directory: &Path, name: &str, bytes: &[u8]) -> Receipt {
+        let path = directory.join(name);
+        fs::write(&path, bytes).unwrap();
+        receipt_for_path(&path, bytes)
+    }
+
+    fn receipt_for_path(path: &Path, bytes: &[u8]) -> Receipt {
+        Receipt {
+            url: format!("file://{}", path.display()),
+            bytes: bytes.len() as u64,
+            sha256: sha256(bytes),
+            expanded_bytes: None,
+        }
+    }
+
+    fn receipt_toml(receipt: &Receipt) -> String {
+        format!(
+            "url = {:?}\nbytes = {}\nsha256 = {:?}\n",
+            receipt.url, receipt.bytes, receipt.sha256
+        )
+    }
+
+    fn macho_arm() -> Vec<u8> {
+        let mut macho = vec![0xce, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 0];
+        macho.extend([0u8; 8]);
+        macho.extend(1u32.to_le_bytes());
+        macho.extend(56u32.to_le_bytes());
+        macho.extend(0u32.to_le_bytes());
+        macho.extend(1u32.to_le_bytes());
+        macho.extend(56u32.to_le_bytes());
+        macho.extend(b"__LAST\0\0\0\0\0\0\0\0\0\0");
+        macho.extend(0x8000u32.to_le_bytes());
+        macho.extend(0u32.to_le_bytes());
+        macho.extend(84u32.to_le_bytes());
+        macho.extend([0u8; 20]);
+        assert_eq!(macho.len(), 84);
+        macho
+    }
+
     struct TestIo {
         observations: VecDeque<Option<ObservedReceiver>>,
         interfaces: VecDeque<Option<String>>,
@@ -989,80 +1349,92 @@ mod tests {
 
     #[test]
     fn stale_index_release_is_rejected() {
-        let retained = content("release-a.toml", H);
-        let selected = Receipt {
-            url: "https://example.invalid/release-b.toml".into(),
-            bytes: retained.bytes,
-            sha256: retained.sha256.clone(),
-            expanded_bytes: None,
-        };
-        let error = require_receipt(&selected, &retained, "ARM release").unwrap_err();
-        assert!(error.to_string().contains("retained receipt"));
+        let fixture = release_fixture(false, true);
+        fs::write(&fixture.release_path, b"stale release bytes").unwrap();
+        let error = bind(
+            &fixture.executor,
+            &fixture.target,
+            &fixture.release,
+            &fixture.index,
+            &fixture.keys,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("differs from the release"),
+            "{error}"
+        );
     }
 
     #[test]
     fn swapped_release_roles_are_rejected() {
-        let layer = content("platform-armv7.tar.gz", H);
-        let tools = content("install-tools.tar.gz", &"b".repeat(64));
-        let published_layer = Receipt {
-            url: layer.url.clone(),
-            bytes: layer.bytes,
-            sha256: layer.sha256.clone(),
-            expanded_bytes: None,
-        };
-        let published_tools = Receipt {
-            url: tools.url.clone(),
-            bytes: tools.bytes,
-            sha256: tools.sha256.clone(),
-            expanded_bytes: None,
-        };
-        assert!(require_receipt(&published_layer, &tools, "platform layer").is_err());
-        assert!(require_receipt(&published_tools, &layer, "install tools").is_err());
+        let fixture = release_fixture(true, true);
+        let error = bind(
+            &fixture.executor,
+            &fixture.target,
+            &fixture.release,
+            &fixture.index,
+            &fixture.keys,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("platform layer"), "{error}");
     }
 
     #[test]
     fn missing_fence_and_key_are_rejected() {
-        let names = [
-            "run",
-            "udhcpd.conf",
-            "orchard-write",
-            "dropbear",
-            "resize2fs",
-            "tune2fs",
-            "orchard-install-usb",
-            "install_device.py",
-            "boot-entries",
-        ];
-        let files: Vec<(&str, &[u8])> = names.iter().map(|name| (*name, &b"X"[..])).collect();
-        let tools = targz(&files);
-        let device = install_env::Device {
-            ecid: ECID,
-            disk_file: false,
-        };
-        let key = format!("ssh-ed25519 {}\n", "A".repeat(68));
-        let error = install_env::p105_resize_add_on_evidence(&tools, &device, &key)
-            .unwrap_err()
-            .to_string();
+        let without_fence = release_fixture(false, false);
+        let error = bind(
+            &without_fence.executor,
+            &without_fence.target,
+            &without_fence.release,
+            &without_fence.index,
+            &without_fence.keys,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("storage-fence"), "{error}");
 
-        let missing_key = MemberReceipt {
-            bytes: 0,
-            ..member("install/authorized_keys", 0o600)
-        };
-        assert!(require_member(
-            &missing_key,
-            "install/authorized_keys",
-            0o600,
-            "authorized keys"
+        let mut without_key = release_fixture(false, true);
+        without_key.keys.linux_authorized_line.clear();
+        without_key.keys.linux_authorized_sha256 = sha256(b"");
+        let error = bind(
+            &without_key.executor,
+            &without_key.target,
+            &without_key.release,
+            &without_key.index,
+            &without_key.keys,
         )
-        .is_err());
-        let mut with_fence = files;
-        with_fence.push(("storage-fence", b"fence"));
-        assert!(
-            install_env::p105_resize_add_on_evidence(&targz(&with_fence), &device, "")
-                .unwrap_err()
-                .to_string()
-                .contains("public key")
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("public key"), "{error}");
+    }
+
+    #[test]
+    fn production_builder_returns_a_complete_receipt_bound_route() {
+        let fixture = release_fixture(false, true);
+        let binding = bind(
+            &fixture.executor,
+            &fixture.target,
+            &fixture.release,
+            &fixture.index,
+            &fixture.keys,
+        )
+        .unwrap();
+        assert_eq!(
+            binding.orchard_revision,
+            fixture.release.orchard_recovery_revision
+        );
+        assert_eq!(
+            binding.storage_fence.sha256,
+            fixture.release.storage_fence_sha256
+        );
+        assert_eq!(binding.devicetree.path, "boot/p105.dtb");
+        assert_eq!(binding.storage_fence.mode, 0o755);
+        assert_eq!(binding.authorized_keys.mode, 0o600);
+        assert_eq!(binding.m1n1_revision, "c".repeat(40));
+        assert_eq!(binding.m1n1_source_key, "b".repeat(64));
+        assert_eq!(
+            binding.boot_payload_sha256,
+            journal::linux_route_boot_payload_sha256(&fixture.target, &binding).unwrap()
         );
     }
 
@@ -1079,7 +1451,7 @@ mod tests {
             1,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("another ECID"), "{error}");
+        assert!(error.to_string().contains("ECID"), "{error}");
         assert_eq!(io.calls, ["observe"]);
     }
 
