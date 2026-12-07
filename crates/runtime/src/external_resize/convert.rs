@@ -1455,6 +1455,8 @@ mod tests {
     const PLAN_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const FINAL_R14_TICKET: &[u8] =
+        include_bytes!("fixtures/p105-r14-allocated-ticket.json");
 
     fn target() -> TargetBinding {
         TargetBinding {
@@ -2087,6 +2089,76 @@ mod tests {
         assert_eq!(ticket.verified.linux.virtual_end, 63_417_901_056);
         assert_eq!(ticket.verified.linux.physical_begin, 45_768_245_248);
         assert_eq!(ticket.verified.linux.bytes, 17_752_043_520);
+    }
+
+    #[test]
+    fn final_r14_fixture_and_physical_ticket_bytes_match_the_install_split() {
+        assert_eq!(
+            hex_digest(FINAL_R14_TICKET),
+            "67f122d7ec13865fad2a0617e181545c0d0e5a8c991dbade6f958dbf2fe7196a"
+        );
+        let document = parse_ticket(FINAL_R14_TICKET).unwrap();
+        validate_ticket_document(&document, &target()).unwrap();
+        let before = decode_exact::<{ lwvm::HEADER_BYTES }>(&document.before, "before").unwrap();
+        let after = decode_exact::<{ lwvm::HEADER_BYTES }>(&document.after, "after").unwrap();
+        assert_eq!(
+            hex_digest(&before),
+            "861512d636c6fdb784a39063fd5b4b23b7d9fe43fef7176d3a9bbf5a9cf18412"
+        );
+        assert_eq!(
+            hex_digest(&after),
+            "4688c7e2ca6584b733a379e80b456eda135a8eeae2ccd921fa4973b546671afc"
+        );
+
+        // R1.4's committed fixtures describe the LwVM-relative table. Its
+        // production ticket adds the five-sector physical disk prefix to
+        // every descriptor. Reversing that transform binds these retained
+        // bytes to the source fixture receipts.
+        let mut raw_before = before;
+        physical_to_r14_fixture(&mut raw_before, false);
+        assert_eq!(
+            hex_digest(&raw_before),
+            "9ecee816208974a09d0620e91f739c93d3e9ab5b174d5084d8b60851dc1ed4de"
+        );
+        let mut raw_after = after;
+        physical_to_r14_fixture(&mut raw_after, true);
+        assert_eq!(
+            hex_digest(&raw_after),
+            "790889eaf0b271c514c998a438abb633b822a9d9bb83024caa16b01f7d517915"
+        );
+
+        let linux_uuid = deterministic_linux_uuid(PLAN_ID, &target().ecid).unwrap();
+        assert_eq!(hex(&linux_uuid), "808427d3fd9d4cffba2b96700a18a61d");
+        let linux = verify_allocated_headers(&before, &after, &linux_uuid).unwrap();
+        assert_eq!(descriptor_geometry(&after, SYSTEM_DESCRIPTOR), (24_576, 2_716_184_576, 0));
+        assert_eq!(descriptor_geometry(&after, DATA_DESCRIPTOR), (2_716_184_576, 45_665_857_536, 0x3000000000000));
+        assert_eq!(descriptor_geometry(&after, LINUX_DESCRIPTOR), (45_665_857_536, 63_417_901_056, 0));
+        assert_eq!(linux.bytes, 17_752_043_520);
+
+        let boot_bytes = 512 << 20;
+        let root_bytes = linux.bytes - boot_bytes;
+        let boot_begin = linux.virtual_begin + root_bytes;
+        assert_eq!(root_bytes, 17_215_172_608);
+        assert_eq!(boot_begin, 62_881_030_144);
+        assert_eq!(linux.virtual_end - boot_begin, boot_bytes);
+    }
+
+    fn physical_to_r14_fixture(header: &mut [u8; lwvm::HEADER_BYTES], allocated: bool) {
+        let count = le32(header, 40) as usize;
+        for index in 0..count {
+            let descriptor = SYSTEM_DESCRIPTOR + index * 128;
+            let begin = le64(header, descriptor + 32) - 20_480;
+            let end = le64(header, descriptor + 40) - 20_480;
+            header[descriptor + 32..descriptor + 40].copy_from_slice(&begin.to_le_bytes());
+            header[descriptor + 40..descriptor + 48].copy_from_slice(&end.to_le_bytes());
+        }
+        if allocated {
+            header[LINUX_DESCRIPTOR + 16..LINUX_DESCRIPTOR + 32]
+                .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 4]);
+        }
+        header[44..48].fill(0);
+        let checksum = lwvm::checksum(header);
+        header[44..48].copy_from_slice(&checksum.to_le_bytes());
     }
 
     #[test]
