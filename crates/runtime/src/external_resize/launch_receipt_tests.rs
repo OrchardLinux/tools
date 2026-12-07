@@ -779,6 +779,33 @@ fn symlinks_hardlinks_and_non_private_directories_are_rejected() {
 }
 
 #[test]
+fn receipt_read_rejects_named_inode_replacement_and_post_open_hardlink() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("run");
+    let store = complete_store(&directory, "12345678-1234-4234-8234-123456789abc");
+    persist(&directory, store.journal(), &launch()).unwrap();
+    let receipt = directory.join(RECEIPT);
+    let replacement = directory.join("replacement.json");
+    let original = fs::read(&receipt).unwrap();
+
+    assert!(read_bounded_with(&receipt, || {
+        fs::rename(&receipt, directory.join("old.json")).unwrap();
+        fs::write(&replacement, &original).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&replacement, &receipt).unwrap();
+    })
+    .is_err());
+
+    fs::remove_file(&receipt).unwrap();
+    fs::rename(directory.join("old.json"), &receipt).unwrap();
+    let alias = directory.join("receipt-alias.json");
+    assert!(read_bounded_with(&receipt, || {
+        fs::hard_link(&receipt, &alias).unwrap();
+    })
+    .is_err());
+}
+
+#[test]
 fn persistence_failures_leave_absent_or_complete_evidence() {
     let temporary = tempfile::tempdir().unwrap();
 

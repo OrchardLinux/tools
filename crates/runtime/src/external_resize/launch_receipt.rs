@@ -801,7 +801,11 @@ fn validate_private_file(path: &Path, file: &File, expected_len: u64) -> Result<
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let file = open_private(path)?;
+    read_bounded_with(path, || {})
+}
+
+fn read_bounded_with(path: &Path, after_open: impl FnOnce()) -> Result<Vec<u8>> {
+    let mut file = open_private(path)?;
     let length = file.metadata().context(path.display())?.len();
     if length == 0 || length > MAX_BYTES {
         return Err(Error::new(
@@ -810,8 +814,10 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
         ));
     }
     validate_private_file(path, &file, length)?;
+    after_open();
     let mut bytes = Vec::with_capacity(length as usize);
-    file.take(MAX_BYTES + 1)
+    (&mut file)
+        .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .context(path.display())?;
     if bytes.len() as u64 != length {
@@ -819,6 +825,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
             "the autonomous launch receipt changed while it was read",
         ));
     }
+    validate_private_file(path, &file, length)?;
     Ok(bytes)
 }
 
