@@ -29,6 +29,13 @@ impl Store {
         Self::open_with_contract(root, native_materialization::source_contract())
     }
 
+    /// Opens a complete preprovisioned store without creating or changing
+    /// any directory. Production resize runs use this after public release
+    /// authentication so an incomplete private store remains untouched.
+    pub fn open_existing(root: &Path) -> Result<Store> {
+        Self::open_existing_with_contract(root, native_materialization::source_contract())
+    }
+
     fn open_with_contract(
         root: &Path,
         contract: BTreeMap<String, ContentReceipt>,
@@ -55,6 +62,32 @@ impl Store {
             contract,
         };
         store.validate_layout(false)?;
+        Ok(store)
+    }
+
+    fn open_existing_with_contract(
+        root: &Path,
+        contract: BTreeMap<String, ContentReceipt>,
+    ) -> Result<Store> {
+        validate_contract(&contract)?;
+        if !root.is_absolute() {
+            return Err(Error::new(
+                Code::InvalidInput,
+                "native source cache path is not absolute",
+            ));
+        }
+        require_private_directory(root, "native source cache")?;
+        let root = fs::canonicalize(root).context(root.display())?;
+        require_utf8_path(&root, "canonical native source cache")?;
+        require_private_directory(&root, "native source cache")?;
+        let objects = root.join(OBJECTS);
+        require_private_directory(&objects, "native source object directory")?;
+        let store = Store {
+            root,
+            objects,
+            contract,
+        };
+        store.validate_layout(true)?;
         Ok(store)
     }
 
@@ -324,6 +357,16 @@ fn require_private_directory(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn require_utf8_path(path: &Path, name: &str) -> Result<()> {
+    if path.to_str().is_none() {
+        return Err(Error::new(
+            Code::Refused,
+            format!("{name} path is not UTF-8"),
+        ));
+    }
+    Ok(())
+}
+
 fn sync_directory(path: &Path) -> Result<()> {
     fs::File::open(path)
         .and_then(|directory| directory.sync_all())
@@ -342,6 +385,7 @@ fn effective_uid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn private_directory() -> tempfile::TempDir {
@@ -452,6 +496,56 @@ mod tests {
         fs::remove_file(store.objects.join(".new-interrupted")).unwrap();
         fs::set_permissions(&store.objects, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(store.resolve().is_err());
+    }
+
+    #[test]
+    fn existing_only_open_requires_a_complete_store_without_changing_it() {
+        let temporary = private_directory();
+        let root = temporary.path().join("cache");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let expected = contract(&[("one", b"first")]);
+
+        assert!(Store::open_existing_with_contract(&root, expected.clone()).is_err());
+        assert!(!root.join(OBJECTS).exists());
+
+        let store = Store::open_with_contract(&root, expected.clone()).unwrap();
+        let one = source(temporary.path(), "one", b"first");
+        store.import("one", &one).unwrap();
+        let reopened = Store::open_existing_with_contract(&root, expected).unwrap();
+        assert_eq!(reopened.resolve().unwrap().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_only_open_rejects_a_non_utf8_canonical_root() {
+        let temporary = private_directory();
+        let parent = temporary
+            .path()
+            .join(std::ffi::OsString::from_vec(vec![b'n', 0xff]));
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = parent.join("cache");
+        let expected = contract(&[("one", b"first")]);
+        let store = Store::open_with_contract(&root, expected.clone()).unwrap();
+        let one = source(temporary.path(), "one", b"first");
+        store.import("one", &one).unwrap();
+
+        let alias = temporary.path().join("alias");
+        symlink(&parent, &alias).unwrap();
+        let error = Store::open_existing_with_contract(&alias.join("cache"), expected).unwrap_err();
+        assert_eq!(error.code, Code::Refused);
+    }
+
+    #[test]
+    fn canonical_source_paths_must_be_utf8() {
+        let path = PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff]));
+        assert_eq!(
+            require_utf8_path(&path, "canonical native source cache")
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
     }
 
     #[test]
