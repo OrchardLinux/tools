@@ -112,6 +112,36 @@ pub fn boot_files(layer: &[u8], devicetree: &str) -> Result<BootFiles> {
 /// The add-on initramfs: the install tools under `/install`, with this
 /// device's ECID beside them. ARM recovery also requires `storage-fence`.
 pub fn add_on(install_tools: &[u8], device: &Device, architecture: Architecture) -> Result<Vec<u8>> {
+    add_on_with_key(install_tools, device, architecture, None)
+}
+
+/// The P105 Linux resize recovery add-on. Its transaction public key is the
+/// only additional file; the private key remains in the host's private state.
+pub fn p105_resize_add_on(
+    install_tools: &[u8],
+    device: &Device,
+    authorized_key: &str,
+) -> Result<Vec<u8>> {
+    if device.disk_file {
+        return Err(Error::new(
+            Code::InvalidInput,
+            "P105 resize recovery cannot target a host disk file",
+        ));
+    }
+    add_on_with_key(
+        install_tools,
+        device,
+        Architecture::Arm,
+        Some(recovery_authorized_key(authorized_key)?),
+    )
+}
+
+fn add_on_with_key(
+    install_tools: &[u8],
+    device: &Device,
+    architecture: Architecture,
+    authorized_key: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let tar = gunzip(install_tools, "install-tools.tar.gz")?;
     let archive = tar::read(&tar).context("install-tools.tar.gz")?;
     let find = |name: &str| archive.files.iter().find(|f| f.path.trim_start_matches("./") == name).map(|f| f.data);
@@ -141,9 +171,9 @@ pub fn add_on(install_tools: &[u8], device: &Device, architecture: Architecture)
         paths.push(("install/orchard-disk-usb".into(), 0o755, data));
     }
     let ecid = format!("{:x}\n", device.ecid);
-    // Dropbear looks root up: every Orchard boot keeps SSH and serial for
-    // debugging, the install system too (no keys from here; it starts in the
-    // background with a generated host key and nothing waits for it).
+    // Dropbear looks root up. Every Orchard boot keeps SSH and serial for
+    // debugging. The install system starts in the background with a generated
+    // host key; ordinary install add-ons carry no authorized key.
     let mut nodes = vec![
         Node::Directory { path: "install", mode: 0o755 },
         Node::Directory { path: "root", mode: 0o700 },
@@ -152,10 +182,43 @@ pub fn add_on(install_tools: &[u8], device: &Device, architecture: Architecture)
     ];
     nodes.extend(paths.iter().map(|(p, mode, data)| Node::File { path: p, mode: *mode, data }));
     nodes.push(Node::File { path: "install/ecid", mode: 0o644, data: ecid.as_bytes() });
+    if let Some(key) = authorized_key {
+        nodes.push(Node::File {
+            path: "install/authorized_keys",
+            mode: 0o600,
+            data: key,
+        });
+    }
     if device.disk_file {
         nodes.push(Node::File { path: "install/disk", mode: 0o644, data: b"usb\n" });
     }
     Ok(cpio::write_nodes(&nodes)?)
+}
+
+fn recovery_authorized_key(key: &str) -> Result<&[u8]> {
+    let Some(line) = key.strip_suffix('\n') else {
+        return Err(Error::new(
+            Code::Format,
+            "the recovery SSH public key is not newline-terminated",
+        ));
+    };
+    let Some(data) = line.strip_prefix("ssh-ed25519 ") else {
+        return Err(Error::new(
+            Code::Format,
+            "the recovery SSH public key is not ed25519",
+        ));
+    };
+    if data.len() != 68
+        || !data
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte))
+    {
+        return Err(Error::new(
+            Code::Format,
+            "the recovery SSH public key has an invalid ed25519 blob",
+        ));
+    }
+    Ok(key.as_bytes())
 }
 
 /// The add-on that starts a system from a disk file on the computer
@@ -367,6 +430,62 @@ mod tests {
             .expect("ARM recovery storage fence");
         assert_eq!(entry.mode, 0o100755);
         assert_eq!(entry.data, b"fence bytes\n");
+    }
+
+    #[test]
+    fn p105_resize_add_on_carries_only_its_transaction_public_key() {
+        let mut names: Vec<(&str, &[u8])> =
+            TOOLS.iter().map(|(name, _)| (*name, &b"X"[..])).collect();
+        names.push(("storage-fence", b"fence bytes\n"));
+        let install_tools = targz(&names);
+        let ordinary = add_on(&install_tools, &device(), Architecture::Arm).unwrap();
+        assert!(cpio_entries(&ordinary)
+            .iter()
+            .all(|entry| entry.name != "install/authorized_keys"));
+
+        let key = format!("ssh-ed25519 {}\n", "A".repeat(68));
+        let recovery = p105_resize_add_on(&install_tools, &device(), &key).unwrap();
+        let entries = cpio_entries(&recovery);
+        let authorized = entries
+            .iter()
+            .find(|entry| entry.name == "install/authorized_keys")
+            .expect("transaction recovery key");
+        assert_eq!(authorized.mode, 0o100600);
+        assert_eq!(authorized.data, key.as_bytes());
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.name.contains("authorized_keys"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn p105_resize_add_on_requires_one_canonical_ed25519_line() {
+        let mut names: Vec<(&str, &[u8])> =
+            TOOLS.iter().map(|(name, _)| (*name, &b"X"[..])).collect();
+        names.push(("storage-fence", b"fence bytes\n"));
+        let install_tools = targz(&names);
+        for invalid in [
+            format!("ssh-ed25519 {}", "A".repeat(68)),
+            format!("ssh-rsa {}\n", "A".repeat(68)),
+            format!("ssh-ed25519 {} comment\n", "A".repeat(68)),
+            format!("ssh-ed25519 {}\n", "A".repeat(67)),
+            format!("ssh-ed25519 {}=\n", "A".repeat(67)),
+        ] {
+            assert!(
+                p105_resize_add_on(&install_tools, &device(), &invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+
+        let disk = Device {
+            ecid: device().ecid,
+            disk_file: true,
+        };
+        let key = format!("ssh-ed25519 {}\n", "A".repeat(68));
+        assert!(p105_resize_add_on(&install_tools, &disk, &key).is_err());
     }
 
     #[test]
