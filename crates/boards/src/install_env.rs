@@ -48,6 +48,15 @@ pub struct BootFiles {
     pub tree: Vec<u8>,
 }
 
+/// The P105-specific add-on and the two security-sensitive members copied
+/// into it. A retained recovery route checks these exact bytes before boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P105ResizeAddOn {
+    pub archive: Vec<u8>,
+    pub storage_fence: Vec<u8>,
+    pub authorized_keys: Vec<u8>,
+}
+
 /// What the add-on carries for this one device.
 #[derive(Debug, Clone, Copy)]
 pub struct Device {
@@ -122,18 +131,35 @@ pub fn p105_resize_add_on(
     device: &Device,
     authorized_key: &str,
 ) -> Result<Vec<u8>> {
+    Ok(p105_resize_add_on_evidence(install_tools, device, authorized_key)?.archive)
+}
+
+/// Builds the P105 resize add-on and returns the exact guarded members beside
+/// it. Receipt checks therefore use bytes from the same archive parse as the
+/// packed add-on.
+pub fn p105_resize_add_on_evidence(
+    install_tools: &[u8],
+    device: &Device,
+    authorized_key: &str,
+) -> Result<P105ResizeAddOn> {
     if device.disk_file {
         return Err(Error::new(
             Code::InvalidInput,
             "P105 resize recovery cannot target a host disk file",
         ));
     }
-    add_on_with_key(
+    let authorized_keys = recovery_authorized_key(authorized_key)?.to_vec();
+    let built = build_add_on_with_key(
         install_tools,
         device,
         Architecture::Arm,
-        Some(recovery_authorized_key(authorized_key)?),
-    )
+        Some(&authorized_keys),
+    )?;
+    Ok(P105ResizeAddOn {
+        archive: built.archive,
+        storage_fence: built.storage_fence.expect("ARM add-ons always carry the checked storage fence"),
+        authorized_keys,
+    })
 }
 
 fn add_on_with_key(
@@ -142,6 +168,20 @@ fn add_on_with_key(
     architecture: Architecture,
     authorized_key: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    Ok(build_add_on_with_key(install_tools, device, architecture, authorized_key)?.archive)
+}
+
+struct BuiltAddOn {
+    archive: Vec<u8>,
+    storage_fence: Option<Vec<u8>>,
+}
+
+fn build_add_on_with_key(
+    install_tools: &[u8],
+    device: &Device,
+    architecture: Architecture,
+    authorized_key: Option<&[u8]>,
+) -> Result<BuiltAddOn> {
     let tar = gunzip(install_tools, "install-tools.tar.gz")?;
     let archive = tar::read(&tar).context("install-tools.tar.gz")?;
     let find = |name: &str| archive.files.iter().find(|f| f.path.trim_start_matches("./") == name).map(|f| f.data);
@@ -159,11 +199,14 @@ fn add_on_with_key(
         })?;
         paths.push((format!("install/{name}"), mode, data));
     }
-    if architecture == Architecture::Arm {
+    let storage_fence = if architecture == Architecture::Arm {
         let data = find("storage-fence")
             .ok_or_else(|| Error::new(Code::NotFound, "install-tools.tar.gz lacks storage-fence (the 32-bit recovery storage guard)"))?;
         paths.push(("install/storage-fence".into(), 0o755, data));
-    }
+        Some(data.to_vec())
+    } else {
+        None
+    };
     if device.disk_file {
         let data = find("orchard-disk-usb").ok_or_else(|| {
             Error::new(Code::NotFound, "install-tools.tar.gz lacks orchard-disk-usb (the device side of an install into a disk file)")
@@ -192,7 +235,7 @@ fn add_on_with_key(
     if device.disk_file {
         nodes.push(Node::File { path: "install/disk", mode: 0o644, data: b"usb\n" });
     }
-    Ok(cpio::write_nodes(&nodes)?)
+    Ok(BuiltAddOn { archive: cpio::write_nodes(&nodes)?, storage_fence })
 }
 
 fn recovery_authorized_key(key: &str) -> Result<&[u8]> {
@@ -444,8 +487,11 @@ mod tests {
             .all(|entry| entry.name != "install/authorized_keys"));
 
         let key = format!("ssh-ed25519 {}\n", "A".repeat(68));
-        let recovery = p105_resize_add_on(&install_tools, &device(), &key).unwrap();
-        let entries = cpio_entries(&recovery);
+        let recovery = p105_resize_add_on_evidence(&install_tools, &device(), &key).unwrap();
+        assert_eq!(recovery.storage_fence, b"fence bytes\n");
+        assert_eq!(recovery.authorized_keys, key.as_bytes());
+        assert_eq!(p105_resize_add_on(&install_tools, &device(), &key).unwrap(), recovery.archive);
+        let entries = cpio_entries(&recovery.archive);
         let authorized = entries
             .iter()
             .find(|entry| entry.name == "install/authorized_keys")

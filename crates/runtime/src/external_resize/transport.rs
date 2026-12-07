@@ -1365,7 +1365,7 @@ fn recovery_alias(role: &str, ecid: u64, boot_id: &str) -> Result<String> {
             "the resize target has no ECID",
         ));
     }
-    if !valid_boot_id(boot_id) {
+    if !orchard_usb::canonical_boot_id(boot_id) {
         return Err(Error::new(
             Code::InvalidInput,
             "the recovery system has an invalid boot ID",
@@ -1375,14 +1375,6 @@ fn recovery_alias(role: &str, ecid: u64, boot_id: &str) -> Result<String> {
         "orchard-resize-{role}-{ecid:x}-{}",
         boot_id.replace('-', "")
     ))
-}
-
-fn valid_boot_id(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
-        })
 }
 
 fn validate_target(ecid: u64, udid: &str) -> Result<()> {

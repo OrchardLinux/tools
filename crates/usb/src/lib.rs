@@ -27,7 +27,7 @@ pub mod wsl;
 
 pub use discovery::{list, unavailable, Device, Discovery, Host};
 pub use error::{Error, Kind};
-pub use identity::{classify, Identity, Mode, System};
+pub use identity::{canonical_boot_id, classify, Identity, Mode, System};
 pub use network::{interface_name as network_interface_name, network_interfaces};
 pub use serial_port::serial_ports;
 pub use others::{apple_device, ecid_key, others, Target};

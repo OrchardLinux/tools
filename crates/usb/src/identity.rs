@@ -133,6 +133,11 @@ pub struct Identity {
     /// The board an Orchard system names in its serial (`BOARD:j71b`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<String>,
+    /// The canonical boot UUID an Orchard recovery system names in its
+    /// serial (`BOOT:<uuid>`). The install receiver reports the same value
+    /// independently before the host admits its SSH service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     /// An Orchard system's id for the unit it runs on: 12 hex digits made
     /// from the unit's serial number, which itself is never shown.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,12 +201,31 @@ impl Identity {
                 "SRTG" => id.iboot = Some(value),
                 "PWND" => id.pwned = Some(value),
                 "BOARD" => id.board = Some(value),
+                "BOOT" if canonical_boot_id(&value) => id.boot_id = Some(value),
                 "ID" if value.len() == 12 && value.bytes().all(|b| b.is_ascii_hexdigit()) => id.unit = Some(value),
                 _ => {}
             }
         }
         id
     }
+}
+
+/// A lowercase RFC 4122 version-4 UUID, as Linux reports through
+/// `/proc/sys/kernel/random/boot_id`.
+pub fn canonical_boot_id(value: &str) -> bool {
+    if value.len() != 36
+        || value.as_bytes().get(8) != Some(&b'-')
+        || value.as_bytes().get(13) != Some(&b'-')
+        || value.as_bytes().get(18) != Some(&b'-')
+        || value.as_bytes().get(23) != Some(&b'-')
+        || value.as_bytes().get(14) != Some(&b'4')
+        || !matches!(value.as_bytes().get(19), Some(b'8' | b'9' | b'a' | b'b'))
+    {
+        return false;
+    }
+    value.bytes().enumerate().all(|(index, byte)| {
+        matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+    })
 }
 
 #[cfg(test)]
@@ -239,6 +263,20 @@ mod tests {
         assert_eq!(classify_with_serial(0x05ac, 0x1014, Some("BOARD:j71b")), None);
         assert_eq!(classify_with_serial(0x05ac, 0x1014, None), None);
         assert_eq!(classify_with_serial(0x05ac, 0x4145, Some("BOARD:j71b ID:0123456789ab")), installed);
+    }
+
+    #[test]
+    fn orchard_boot_ids_are_retained_only_when_canonical() {
+        let parsed = Identity::parse("ECID:1F5E41C7DA8 BOOT:11111111-1111-4111-8111-111111111111 BOARD:p105ap");
+        assert_eq!(parsed.boot_id.as_deref(), Some("11111111-1111-4111-8111-111111111111"));
+        for invalid in [
+            "11111111-1111-1111-8111-111111111111",
+            "11111111-1111-4111-7111-111111111111",
+            "11111111-1111-4111-8111-11111111111g",
+            "11111111111141118111111111111111",
+        ] {
+            assert_eq!(Identity::parse(&format!("BOOT:{invalid} BOARD:p105ap")).boot_id, None, "{invalid}");
+        }
     }
 
     #[test]
