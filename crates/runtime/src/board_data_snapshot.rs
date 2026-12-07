@@ -9,6 +9,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::Mutex;
 
 const DIRECTORY: &str = "board-data";
 const MANIFEST: &str = ".orchard-board-data.json";
@@ -18,9 +20,12 @@ const BUFFER: usize = 128 << 10;
 const MAX_FILE_BYTES: u64 = 32 << 20;
 const MAX_TOTAL_BYTES: u64 = 256 << 20;
 const MAX_MANIFEST_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_FILES: usize = 16_384;
 const REQUIRED_DIRECTORIES: &[&str] = &["chips", "devices", "platforms"];
 const OPTIONAL_FILES: &[&str] = &["boot-paths.toml", "features.toml", "routes.toml"];
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static FAIL_PARENT_SYNC: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// The public identity of the input used to create a board-data snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +218,7 @@ fn freeze(
                 receipt: manifest.receipt,
             };
             snapshot.require_unchanged()?;
+            sync_publication_parent(run_directory)?;
             return Ok(snapshot);
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -235,7 +241,7 @@ fn freeze(
         )?;
         sync_tree(&staging)?;
         fs::rename(&staging, &destination).context(destination.display())?;
-        sync_directory(run_directory)?;
+        sync_publication_parent(run_directory)?;
         let snapshot = Snapshot {
             root: destination,
             source,
@@ -269,7 +275,7 @@ fn receipt(source: SourceReceipt, files: &[FileReceipt]) -> Result<Receipt> {
             .checked_add(file.bytes)
             .ok_or_else(|| Error::new(Code::TooLarge, "board-data size overflow"))
     })?;
-    if files.is_empty() || total_bytes > MAX_TOTAL_BYTES {
+    if files.is_empty() || files.len() > MAX_FILES || total_bytes > MAX_TOTAL_BYTES {
         return Err(Error::new(
             Code::TooLarge,
             "board-data snapshot has an invalid total size",
@@ -324,14 +330,25 @@ fn create_staging(parent: &Path) -> Result<PathBuf> {
 }
 
 fn copy_source(source: &Path, destination: &Path) -> Result<()> {
+    let mut file_count = 0usize;
     for name in REQUIRED_DIRECTORIES {
-        copy_directory(&source.join(name), &destination.join(name), Path::new(name))?;
+        copy_directory(
+            &source.join(name),
+            &destination.join(name),
+            Path::new(name),
+            &mut file_count,
+        )?;
     }
     for name in OPTIONAL_FILES {
         let from = source.join(name);
         match fs::symlink_metadata(&from) {
             Ok(_) => {
-                copy_file(&from, &destination.join(name), Path::new(name))?;
+                copy_file(
+                    &from,
+                    &destination.join(name),
+                    Path::new(name),
+                    &mut file_count,
+                )?;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(Error::from(error).context(from.display())),
@@ -340,7 +357,12 @@ fn copy_source(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_directory(source: &Path, destination: &Path, relative: &Path) -> Result<()> {
+fn copy_directory(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    file_count: &mut usize,
+) -> Result<()> {
     let before = source_directory_metadata(source, relative)?;
     DirBuilder::new()
         .mode(0o700)
@@ -352,9 +374,9 @@ fn copy_directory(source: &Path, destination: &Path, relative: &Path) -> Result<
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(&path).context(path.display())?;
         if metadata.file_type().is_dir() {
-            copy_directory(&path, &destination.join(&name), &child_relative)?;
+            copy_directory(&path, &destination.join(&name), &child_relative, file_count)?;
         } else if metadata.file_type().is_file() {
-            copy_file(&path, &destination.join(&name), &child_relative)?;
+            copy_file(&path, &destination.join(&name), &child_relative, file_count)?;
         } else {
             return Err(unsafe_entry(&child_relative));
         }
@@ -363,7 +385,21 @@ fn copy_directory(source: &Path, destination: &Path, relative: &Path) -> Result<
     Ok(())
 }
 
-fn copy_file(source: &Path, destination: &Path, relative: &Path) -> Result<()> {
+fn copy_file(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    file_count: &mut usize,
+) -> Result<()> {
+    *file_count = file_count
+        .checked_add(1)
+        .ok_or_else(|| Error::new(Code::TooLarge, "board-data member count overflow"))?;
+    if *file_count > MAX_FILES {
+        return Err(Error::new(
+            Code::TooLarge,
+            "board-data contains too many files",
+        ));
+    }
     let before = fs::symlink_metadata(source).context(source.display())?;
     require_source_file(&before, relative)?;
     let mut input = OpenOptions::new()
@@ -448,7 +484,7 @@ fn scan_frozen_files(root: &Path, require_manifest: bool) -> Result<Vec<FileRece
     for name in OPTIONAL_FILES {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => files.push(read_frozen_file(&path, Path::new(name))?),
+            Ok(_) => push_file(&mut files, read_frozen_file(&path, Path::new(name))?)?,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(Error::from(error).context(path.display())),
         }
@@ -477,12 +513,23 @@ fn scan_frozen_directory(
         if metadata.file_type().is_dir() {
             scan_frozen_directory(&path, &child_relative, files)?;
         } else if metadata.file_type().is_file() {
-            files.push(read_frozen_file(&path, &child_relative)?);
+            push_file(files, read_frozen_file(&path, &child_relative)?)?;
         } else {
             return Err(unsafe_entry(&child_relative));
         }
     }
     require_same_metadata(&before, &fs::symlink_metadata(directory)?, relative)
+}
+
+fn push_file(files: &mut Vec<FileReceipt>, receipt: FileReceipt) -> Result<()> {
+    if files.len() >= MAX_FILES {
+        return Err(Error::new(
+            Code::TooLarge,
+            "board-data contains too many files",
+        ));
+    }
+    files.push(receipt);
+    Ok(())
 }
 
 fn read_frozen_file(path: &Path, relative: &Path) -> Result<FileReceipt> {
@@ -822,6 +869,21 @@ fn sync_directory(path: &Path) -> Result<()> {
         .context(path.display())
 }
 
+fn sync_publication_parent(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    {
+        let mut fail = FAIL_PARENT_SYNC.lock().expect("parent sync fault lock");
+        if fail.as_deref() == Some(path) {
+            *fail = None;
+            return Err(Error::new(
+                Code::Io,
+                "injected board-data parent sync failure",
+            ));
+        }
+    }
+    sync_directory(path)
+}
+
 #[cfg(test)]
 fn write_fixture_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -1035,6 +1097,93 @@ mod tests {
         let linked = run.join("manifest-link");
         fs::hard_link(&manifest, &linked).unwrap();
         assert!(snapshot.require_unchanged().is_err());
+    }
+
+    #[test]
+    fn frozen_member_metadata_and_directory_substitution_are_refused() {
+        let temporary = private_directory();
+        let source = source(temporary.path());
+        let run = temporary.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot = freeze_explicit(&source, &run).unwrap();
+        let frozen = snapshot.root().join("devices/p105/device.toml");
+
+        fs::set_permissions(&frozen, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(snapshot.require_unchanged().is_err());
+        fs::set_permissions(&frozen, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = run.join("device-link");
+        fs::hard_link(&frozen, &link).unwrap();
+        assert!(snapshot.require_unchanged().is_err());
+        fs::remove_file(&link).unwrap();
+
+        fs::remove_file(&frozen).unwrap();
+        symlink(source.join("devices/p105/device.toml"), &frozen).unwrap();
+        assert!(snapshot.require_unchanged().is_err());
+        fs::remove_file(&frozen).unwrap();
+        fs::copy(source.join("devices/p105/device.toml"), &frozen).unwrap();
+        fs::set_permissions(&frozen, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::remove_dir_all(snapshot.root().join("platforms")).unwrap();
+        symlink(source.join("platforms"), snapshot.root().join("platforms")).unwrap();
+        assert!(snapshot.require_unchanged().is_err());
+    }
+
+    #[test]
+    fn same_size_archive_mutation_is_detected() {
+        let temporary = private_directory();
+        let run = temporary.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut bytes = archive();
+        let digest = hex(&Sha256::digest(&bytes));
+        let archive = temporary.path().join("board-data.tar.gz");
+        fs::write(&archive, &bytes).unwrap();
+        let snapshot = freeze_archive(&archive, bytes.len() as u64, &digest, &run).unwrap();
+
+        bytes[0] ^= 1;
+        fs::write(&archive, bytes).unwrap();
+        assert_eq!(
+            snapshot.require_unchanged().unwrap_err().code,
+            Code::DeviceChanged
+        );
+    }
+
+    #[test]
+    fn file_count_is_bounded_before_manifest_encoding() {
+        let file = FileReceipt {
+            path: "devices/p105/device.toml".into(),
+            bytes: 0,
+            sha256: "0".repeat(64),
+        };
+        let files = vec![file; MAX_FILES + 1];
+        assert_eq!(
+            receipt(
+                SourceReceipt::Explicit {
+                    inventory_sha256: "0".repeat(64),
+                },
+                &files,
+            )
+            .unwrap_err()
+            .code,
+            Code::TooLarge
+        );
+    }
+
+    #[test]
+    fn rename_before_parent_sync_reopens_and_finishes_publication() {
+        let temporary = private_directory();
+        let source = source(temporary.path());
+        let run = temporary.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        *FAIL_PARENT_SYNC.lock().unwrap() = Some(run.clone());
+
+        assert_eq!(freeze_explicit(&source, &run).unwrap_err().code, Code::Io);
+        assert!(run.join(DIRECTORY).is_dir());
+        let reopened = freeze_explicit(&source, &run).unwrap();
+        reopened.require_unchanged().unwrap();
     }
 
     #[test]

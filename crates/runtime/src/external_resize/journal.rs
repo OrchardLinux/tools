@@ -1955,7 +1955,11 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
 
 fn validate_board_data_binding(binding: &BoardDataBinding) -> Result<()> {
     require_sha(&binding.inventory_sha256, "board-data inventory")?;
-    if binding.file_count == 0 || binding.total_bytes == 0 || binding.total_bytes > 256 << 20 {
+    if binding.file_count == 0
+        || binding.file_count > crate::board_data_snapshot::MAX_FILES as u64
+        || binding.total_bytes == 0
+        || binding.total_bytes > 256 << 20
+    {
         return Err(format_error("the board-data receipt has an invalid size"));
     }
     match &binding.source {
