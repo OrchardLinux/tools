@@ -408,6 +408,7 @@ fn resolve_for(
     let packed = read_pinned(&archive_path, &archive_pin)?;
     let tar = gunzip(&packed)?;
     let archive = orchard_formats::tar::read(&tar)?;
+    require_canonical_tar(&tar, &archive)?;
     let members = tar_members(&tar)?;
     let manifest_path = format!("{ROOT}/MANIFEST.json");
     let manifest_file = archive
@@ -449,6 +450,26 @@ fn resolve_for(
         launcher: verified.launcher,
         recipe: verified.recipe,
     })
+}
+
+fn require_canonical_tar(tar: &[u8], archive: &orchard_formats::tar::Archive<'_>) -> Result<()> {
+    let entries: Vec<_> = archive
+        .files
+        .iter()
+        .map(|file| orchard_formats::tar::Entry {
+            path: &file.path,
+            mode: file.mode,
+            data: file.data,
+        })
+        .collect();
+    let canonical = orchard_formats::tar::write(&entries)?;
+    if canonical != tar {
+        return Err(Error::new(
+            Code::Format,
+            "native provider tar is not in canonical recipe-bundle form",
+        ));
+    }
+    Ok(())
 }
 
 struct VerifiedMembers {
@@ -1435,6 +1456,12 @@ mod tests {
     fn no_json(_: &mut serde_json::Value) {}
     fn no_tar(_: &mut Vec<u8>) {}
 
+    fn fix_header_checksum(tar: &mut [u8], at: usize) {
+        tar[at + 148..at + 156].fill(b' ');
+        let sum: u32 = tar[at..at + 512].iter().map(|byte| u32::from(*byte)).sum();
+        tar[at + 148..at + 155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    }
+
     fn recipe_bytes() -> Vec<u8> {
         let source = |bytes: u64, sha256: &str| {
             serde_json::json!({
@@ -1835,9 +1862,7 @@ mod tests {
             no_json,
             |tar| {
                 tar[156] = b'2';
-                tar[148..156].fill(b' ');
-                let sum: u32 = tar[..512].iter().map(|byte| u32::from(*byte)).sum();
-                tar[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+                fix_header_checksum(tar, 0);
             },
             no_json,
         );
@@ -1856,6 +1881,31 @@ mod tests {
             no_json,
         );
         assert_eq!(traversal.resolve().unwrap_err().code, Code::Format);
+    }
+
+    #[test]
+    fn tar_padding_and_ignored_header_fields_must_be_canonical() {
+        let padding = fixture(
+            no_files,
+            no_json,
+            |tar| {
+                let size = tar_octal(&tar[124..136]).unwrap() as usize;
+                tar[512 + size] = b'K';
+            },
+            no_json,
+        );
+        assert_eq!(padding.resolve().unwrap_err().code, Code::Format);
+
+        let metadata = fixture(
+            no_files,
+            no_json,
+            |tar| {
+                tar[136..147].copy_from_slice(b"00000000001");
+                fix_header_checksum(tar, 0);
+            },
+            no_json,
+        );
+        assert_eq!(metadata.resolve().unwrap_err().code, Code::Format);
     }
 
     #[test]
