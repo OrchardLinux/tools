@@ -139,7 +139,12 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
             (None, Some(apple)) => {
                 let boot = orchard_boards::ramdisk::wrap(apple, pack::file(images, "im4m.der")?, program)?;
                 // The firmware iBoot loads on iOS goes along, as with m1n1.
-                let loaded = images.iter().filter_map(|(name, bytes)| Some((boot_firmware::loaded_name(name)?.to_owned(), bytes.clone()))).collect();
+                // What a restore's own manifest names where it names any;
+                // else the board data's, as with m1n1.
+                let loaded = match boot.firmware.is_empty() {
+                    false => boot.firmware.clone(),
+                    true => images.iter().filter_map(|(name, bytes)| Some((boot_firmware::loaded_name(name)?.to_owned(), bytes.clone()))).collect(),
+                };
                 // Where the chip loads only the iBSS, it goes again as the iBEC.
                 let ibec = match two_stage {
                     true => None,
@@ -157,8 +162,9 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         let images = firmware.finish(&store)?;
         if let Payload::AppleRamdisk(boot, loaded, ibec) = sent(&images)? {
             say(&format!(
-                "Prepared, nothing sent: device tree {} bytes, ramdisk {}, trust cache {}, kernel {}, {} firmware files, the iBSS again as iBEC: {}",
-                boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len(), loaded.len(),
+                "Prepared, nothing sent: device tree {} bytes, ramdisk {}, trust cache {}, kernel {}, firmware files {:?}, the iBSS names a ramdisk with a serial console: {}, the iBSS again as iBEC: {}",
+                boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len(), loaded.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+                pack::file(&images, "ibss.raw")?.windows(15).any(|w| w == b"rd=md0 serial=3"),
                 match &ibec { Some(ibec) => format!("{} bytes, restore boot arguments {}", ibec.len(), if ibec.windows(9).any(|w| w == b" wdt=-1\0\0") { "replaced" } else { "NOT found" }), None => "no (two stages)".to_owned() },
             ));
         }

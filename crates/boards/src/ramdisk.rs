@@ -49,6 +49,9 @@ pub struct RamdiskBoot {
     pub ramdisk: Vec<u8>,
     pub trustcache: Vec<u8>,
     pub kernelcache: Vec<u8>,
+    /// The firmware iBoot loads for the kernel in a restore (such as the
+    /// AOP's and SmartIO's), each under its own type, by component name.
+    pub firmware: Vec<(String, Vec<u8>)>,
 }
 
 /// The components as Apple ships them (IM4P), from the cache where they
@@ -112,6 +115,49 @@ fn fetch_from(
         store.put(&key, &bytes)?;
         out.push(bytes);
     }
+    // Then the firmware iBoot loads for the kernel in a restore, under
+    // one cache entry with their names (the list is the manifest's).
+    let key = Key::Origin(format!("ipsw {origin}, update firmware iBoot loads, board {:x}:{:x}", board.chip, board.board));
+    let packed = match store.get(&key)? {
+        Some(packed) => packed,
+        None => {
+            let mut opened = match firmware {
+                Some(opened) => opened,
+                None => (open.take().expect("opened once"))()?,
+            };
+            let identity = opened.manifest().update_identity_for(board.chip, board.board).map_err(Error::from).context(origin)?.clone();
+            let mut packed = Vec::new();
+            for name in identity.loaded_by_iboot.iter().filter(|name| COMPONENTS.iter().all(|(known, _)| known != name)) {
+                let Some(path) = identity.components.get(name) else { continue };
+                let bytes = opened.member(path, MAX_COMPONENT).context(path)?;
+                packed.extend((name.len() as u32).to_le_bytes());
+                packed.extend(name.as_bytes());
+                packed.extend((bytes.len() as u32).to_le_bytes());
+                packed.extend(bytes);
+            }
+            store.put(&key, &packed)?;
+            packed
+        }
+    };
+    out.push(packed);
+    Ok(out)
+}
+
+/// The firmware files of [`fetch`]'s last entry, by component name.
+fn unpack(packed: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let bad = || Error::new(Code::Format, "the cached firmware list is cut short");
+    let mut out = Vec::new();
+    let mut rest = packed;
+    let take = |rest: &mut &[u8]| -> Result<Vec<u8>> {
+        let len = u32::from_le_bytes(rest.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
+        let bytes = rest.get(4..4 + len).ok_or_else(bad)?.to_vec();
+        *rest = &rest[4 + len..];
+        Ok(bytes)
+    };
+    while !rest.is_empty() {
+        let name = String::from_utf8(take(&mut rest)?).map_err(|_| bad())?;
+        out.push((name, take(&mut rest)?));
+    }
     Ok(out)
 }
 
@@ -123,11 +169,10 @@ fn fetch_from(
 /// signed arm64 Mach-O), the ramdisk carries it in place of
 /// [`PROBE_IN_PLACE_OF`] and its trust cache lists it.
 pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result<RamdiskBoot> {
-    let [devicetree, ramdisk, trustcache, kernelcache] = fetched else {
-        return Err(Error::new(
-            Code::InvalidInput,
-            "expected four restore components",
-        ));
+    let (devicetree, ramdisk, trustcache, kernelcache, loaded) = match fetched {
+        [d, r, t, k] => (d, r, t, k, Vec::new()),
+        [d, r, t, k, packed] => (d, r, t, k, unpack(packed)?),
+        _ => return Err(Error::new(Code::InvalidInput, "expected four restore components")),
     };
     let plain = |name: &str, bytes: &[u8]| -> Result<Vec<u8>> {
         img4::decode(bytes, None, MAX_COMPONENT as usize).map_err(Error::from).context(name.to_owned())
@@ -145,7 +190,16 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
     let wrap = |(name, kind): (&str, &[u8; 4]), payload: &[u8]| -> Result<Vec<u8>> {
         img4::wrap(kind, payload, im4m).map_err(Error::from).context(name)
     };
+    // As the IPSW's own container types each (`siof`, `aopf`, …).
+    let firmware = loaded
+        .iter()
+        .map(|(name, im4p)| {
+            let kind = orchard_formats::im4p::kind(im4p).map_err(Error::from).context(name.clone())?;
+            Ok((name.clone(), img4::wrap(&kind, &plain(name, im4p)?, im4m).map_err(Error::from).context(name.clone())?))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(RamdiskBoot {
+        firmware,
         devicetree: wrap(COMPONENTS[0], &plain(COMPONENTS[0].0, devicetree)?)?,
         ramdisk: wrap(COMPONENTS[1], &disk)?,
         trustcache: wrap(COMPONENTS[2], &trusted)?,
@@ -162,7 +216,7 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
 /// No manifest goes with it, and no trust cache: that boot's kernel patcher
 /// has the kernel trust every program.
 pub fn raw(fetched: &[Vec<u8>], probe: Option<&Program>) -> Result<Vec<u8>> {
-    let [_, ramdisk, _, _] = fetched else {
+    let [_, ramdisk, _, _, ..] = fetched else {
         return Err(Error::new(Code::InvalidInput, "expected four restore components"));
     };
     disk(ramdisk, probe)
@@ -267,12 +321,29 @@ mod tests {
         let board = catalog.board(board.to_str().unwrap()).unwrap();
         let plan = crate::boot_firmware::Plan::new(&catalog, &board, Some("iboot")).unwrap();
         eprintln!("firmware: {}", plan.firmware().url);
+        // With ORCHARD_RAMDISK_CHECK_DUMP (a folder): the named members
+        // (ORCHARD_RAMDISK_CHECK_MEMBERS, comma-separated) as they are.
+        if let Some(dir) = std::env::var_os("ORCHARD_RAMDISK_CHECK_DUMP") {
+            let mut firmware = Firmware::open_ipsw(plan.firmware()).unwrap();
+            for member in std::env::var("ORCHARD_RAMDISK_CHECK_MEMBERS").unwrap_or_default().split(',').filter(|m| !m.is_empty()) {
+                let bytes = firmware.member(member, MAX_COMPONENT).unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(member.replace('/', "_")), bytes).unwrap();
+            }
+            return;
+        }
         let fetched = fetch(&store, &board, plan.firmware()).unwrap();
         let binary = std::fs::read(program).unwrap();
         let im4m = der::write(SEQUENCE, &der::write(IA5_STRING, b"IM4M"));
         let token = "0".repeat(64);
         let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[] })).unwrap();
         eprintln!("device tree {} bytes, ramdisk {}, trust cache {}, kernel {}", boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len());
+        for (name, image) in &boot.firmware {
+            eprintln!("iBoot loads {name}: {} bytes, type {}", image.len(), String::from_utf8_lossy(&orchard_formats::im4p::kind(&fetched_kind(&fetched, name)).unwrap()));
+        }
+    }
+
+    fn fetched_kind(fetched: &[Vec<u8>], name: &str) -> Vec<u8> {
+        unpack(&fetched[4]).unwrap().into_iter().find(|(n, _)| n == name).unwrap().1
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub struct Identity {
     pub behavior: String,
     /// Component name (`iBSS`, `DeviceTree`, `OS`, …) to its path in the archive.
     pub components: BTreeMap<String, String>,
+    /// The components iBoot loads for the kernel after its first stage
+    /// (`IsLoadedByiBoot` without `IsLoadedByiBootStage1`), by name.
+    pub loaded_by_iboot: Vec<String>,
 }
 
 impl Manifest {
@@ -120,7 +123,19 @@ fn identity(value: &Value) -> Result<Identity> {
             Some((name.clone(), path.to_owned()))
         })
         .collect();
+    let loaded_by_iboot = d
+        .get("Manifest")
+        .and_then(Value::as_dictionary)
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(_, c)| {
+            let flag = |key: &str| c.as_dictionary().and_then(|c| c.get("Info")?.as_dictionary()?.get(key)?.as_boolean()).unwrap_or(false);
+            flag("IsLoadedByiBoot") && !flag("IsLoadedByiBootStage1")
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
     Ok(Identity {
+        loaded_by_iboot,
         chip: hex(d, "ApChipID")?,
         board: hex(d, "ApBoardID")?,
         device_class: string(info, "DeviceClass")?,
