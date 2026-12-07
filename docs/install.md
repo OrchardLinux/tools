@@ -21,7 +21,10 @@ questions, and takes an option where a script cannot answer.
 
 A release index (`kind = "orchard.index"`) pins one release's manifest by
 size and SHA-256; a manifest (`kind = "orchard.install"`) pins every file of
-the release. Each file is checked before it is used.
+the release. Each file is checked before it is used. A single-architecture
+index pins its manifest in `[release]`. A combined index keeps the default
+there and pins the 32-bit root in `[releases.armv7]`; a 32-bit device requires
+that entry whenever the index has a `[releases]` table.
 
 ## What happens
 
