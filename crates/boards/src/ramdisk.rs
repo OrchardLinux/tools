@@ -324,7 +324,10 @@ mod tests {
         // With ORCHARD_RAMDISK_CHECK_DUMP (a folder): the named members
         // (ORCHARD_RAMDISK_CHECK_MEMBERS, comma-separated) as they are.
         if let Some(dir) = std::env::var_os("ORCHARD_RAMDISK_CHECK_DUMP") {
-            let mut firmware = Firmware::open_ipsw(plan.firmware()).unwrap();
+            let mut firmware = match std::env::var("ORCHARD_RAMDISK_CHECK_IPSW") {
+                Ok(url) => Firmware::open(&url).unwrap(),
+                Err(_) => Firmware::open_ipsw(plan.firmware()).unwrap(),
+            };
             for member in std::env::var("ORCHARD_RAMDISK_CHECK_MEMBERS").unwrap_or_default().split(',').filter(|m| !m.is_empty()) {
                 let bytes = firmware.member(member, MAX_COMPONENT).unwrap();
                 std::fs::write(std::path::Path::new(&dir).join(member.replace('/', "_")), bytes).unwrap();

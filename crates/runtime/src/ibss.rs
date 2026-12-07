@@ -391,6 +391,16 @@ fn apple_ramdisk(session: &mut Session<Host>, boot: &orchard_boards::ramdisk::Ra
         session.wait_again(Duration::from_secs(30))?;
         recovery = open_recovery(session, say)?;
     }
+    // Experimental (ORCHARD_RAMDISK_RECOVERY_HOOK, a shell command): run
+    // while iBoot waits in recovery mode and nothing of ours holds the
+    // device, such as a tool that reads the nonces iBoot shows there.
+    if let Some(hook) = std::env::var_os("ORCHARD_RAMDISK_RECOVERY_HOOK") {
+        drop(recovery);
+        say("Running the recovery-mode hook");
+        let status = std::process::Command::new("/bin/sh").arg("-c").arg(&hook).status();
+        say(&format!("The hook ended: {status:?}"));
+        recovery = open_recovery(session, say)?;
+    }
     say("Sending Apple's device tree");
     recovery.send(&boot.devicetree, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
     acknowledged(recovery.command("devicetree", session.timeout(Duration::from_secs(10))?).map_err(usb::error)?, "devicetree")?;
