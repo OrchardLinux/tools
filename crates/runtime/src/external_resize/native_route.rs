@@ -803,6 +803,7 @@ mod tests {
         let mut binding = RunBinding {
             run_id: RUN.into(),
             target: fixture.target.clone(),
+            board_data: crate::external_resize::journal::test_board_data_binding(),
             release: ReleaseBinding {
                 index_sha256: a.clone(),
                 archive_sha256: b.clone(),
