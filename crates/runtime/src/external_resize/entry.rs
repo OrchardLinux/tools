@@ -1815,6 +1815,7 @@ mod tests {
                 ecid: "0x1f5e41c7da8".into(),
                 capacity_bytes: 64_000_000_000,
             },
+            board_data: crate::external_resize::journal::test_board_data_binding(),
             release: ReleaseBinding {
                 index_sha256: A.into(),
                 archive_sha256: B.into(),

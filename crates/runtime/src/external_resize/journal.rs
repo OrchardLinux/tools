@@ -238,10 +238,63 @@ pub struct RouteBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BoardDataSourceBinding {
+    Explicit { inventory_sha256: String },
+    Archive { bytes: u64, sha256: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardDataBinding {
+    pub inventory_sha256: String,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub source: BoardDataSourceBinding,
+}
+
+impl From<&crate::board_data_snapshot::Receipt> for BoardDataBinding {
+    fn from(receipt: &crate::board_data_snapshot::Receipt) -> BoardDataBinding {
+        let source = match &receipt.source {
+            crate::board_data_snapshot::SourceReceipt::Explicit { inventory_sha256 } => {
+                BoardDataSourceBinding::Explicit {
+                    inventory_sha256: inventory_sha256.clone(),
+                }
+            }
+            crate::board_data_snapshot::SourceReceipt::Archive { bytes, sha256 } => {
+                BoardDataSourceBinding::Archive {
+                    bytes: *bytes,
+                    sha256: sha256.clone(),
+                }
+            }
+        };
+        BoardDataBinding {
+            inventory_sha256: receipt.inventory_sha256.clone(),
+            file_count: receipt.file_count,
+            total_bytes: receipt.total_bytes,
+            source,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_board_data_binding() -> BoardDataBinding {
+    BoardDataBinding {
+        inventory_sha256: "9".repeat(64),
+        file_count: 12,
+        total_bytes: 4096,
+        source: BoardDataSourceBinding::Explicit {
+            inventory_sha256: "9".repeat(64),
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunBinding {
     pub run_id: String,
     pub target: TargetBinding,
+    pub board_data: BoardDataBinding,
     pub release: ReleaseBinding,
     pub routes: RouteBinding,
 }
@@ -1869,6 +1922,7 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
         return Err(format_error("the resize run ID is not a canonical UUID"));
     }
     validate_target_binding(&binding.target)?;
+    validate_board_data_binding(&binding.board_data)?;
     for (digest, name) in [
         (&binding.release.index_sha256, "release index"),
         (&binding.release.archive_sha256, "release archive"),
@@ -1895,6 +1949,31 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
             Code::DeviceChanged,
             "the Linux recovery route differs from the pinned release",
         ));
+    }
+    Ok(())
+}
+
+fn validate_board_data_binding(binding: &BoardDataBinding) -> Result<()> {
+    require_sha(&binding.inventory_sha256, "board-data inventory")?;
+    if binding.file_count == 0 || binding.total_bytes == 0 || binding.total_bytes > 256 << 20 {
+        return Err(format_error("the board-data receipt has an invalid size"));
+    }
+    match &binding.source {
+        BoardDataSourceBinding::Explicit { inventory_sha256 } => {
+            require_sha(inventory_sha256, "explicit board-data inventory")?;
+            if inventory_sha256 != &binding.inventory_sha256 {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the explicit board-data source differs from its frozen inventory",
+                ));
+            }
+        }
+        BoardDataSourceBinding::Archive { bytes, sha256 } => {
+            require_sha(sha256, "board-data archive")?;
+            if *bytes == 0 || *bytes > 256 << 20 {
+                return Err(format_error("the board-data archive has an invalid size"));
+            }
+        }
     }
     Ok(())
 }
@@ -3236,6 +3315,7 @@ mod tests {
                 ecid: "0x1f5e41c7da8".into(),
                 capacity_bytes: 64_000_000_000,
             },
+            board_data: test_board_data_binding(),
             release: ReleaseBinding {
                 index_sha256: A.into(),
                 archive_sha256: B.into(),
@@ -4069,6 +4149,16 @@ mod tests {
             Code::DeviceChanged
         );
 
+        let mut other = expected.clone();
+        other.board_data.inventory_sha256 = "8".repeat(64);
+        other.board_data.source = BoardDataSourceBinding::Explicit {
+            inventory_sha256: "8".repeat(64),
+        };
+        assert_eq!(
+            Store::open(&directory, &other).unwrap_err().code,
+            Code::DeviceChanged
+        );
+
         let mut value: Value = serde_json::from_slice(&bytes).unwrap();
         value["journal"]["binding"]["target"]["ecid"] = Value::String("0x1f5e41c7da9".into());
         fs::write(&path, canonical_bytes(&value).unwrap()).unwrap();
@@ -4508,6 +4598,24 @@ mod tests {
         assert!(Store::create(
             &temporary.path().join("m1n1-revision"),
             missing_m1n1_revision,
+        )
+        .is_err());
+
+        let mut missing_board_data = binding();
+        missing_board_data.board_data.file_count = 0;
+        assert!(Store::create(
+            &temporary.path().join("board-data-count"),
+            missing_board_data,
+        )
+        .is_err());
+
+        let mut mismatched_board_data = binding();
+        mismatched_board_data.board_data.source = BoardDataSourceBinding::Explicit {
+            inventory_sha256: E.into(),
+        };
+        assert!(Store::create(
+            &temporary.path().join("board-data-source"),
+            mismatched_board_data,
         )
         .is_err());
     }
