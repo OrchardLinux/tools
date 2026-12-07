@@ -556,7 +556,7 @@ fn verify_with_pins(
     ramdisk_contract: RamdiskContract<'_>,
     require_qualified_ibec: bool,
 ) -> Result<Materialization> {
-    verify_request(provider, request, pins)?;
+    verify_request_with_pins(provider, request, pins)?;
     require_directory(output, 0o700, "native materialization root")?;
     let manifest_path = output.join("MANIFEST.json");
     let manifest_bytes = read_exact_file(
@@ -567,10 +567,10 @@ fn verify_with_pins(
         "native materialization manifest",
     )?;
     let manifest_sha256 = sha256(&manifest_bytes);
-    let manifest: OutputManifest = serde_json::from_slice(&manifest_bytes).map_err(|error| {
+    let manifest: OutputManifest = serde_json::from_slice(&manifest_bytes).map_err(|_| {
         Error::new(
             Code::Format,
-            format!("native materialization manifest is not valid JSON: {error}"),
+            "native materialization manifest is not valid canonical JSON",
         )
     })?;
     verify_output_header(&manifest, provider, request, ramdisk_contract)?;
@@ -723,7 +723,13 @@ fn require_member_bytes(member: &Member, bytes: &[u8], name: &str) -> Result<()>
     Ok(())
 }
 
-fn verify_request(provider: &Provider, request: &Request, pins: &[Pin]) -> Result<()> {
+/// Reauthenticates the canonical request and every retained local input before
+/// provider code is allowed to run.
+pub(super) fn verify_request(provider: &Provider, request: &Request) -> Result<()> {
+    verify_request_with_pins(provider, request, &QUALIFIED_SOURCES)
+}
+
+fn verify_request_with_pins(provider: &Provider, request: &Request, pins: &[Pin]) -> Result<()> {
     let reconstructed = request_with_pins(
         provider,
         &request.run_id,
@@ -843,10 +849,7 @@ struct VerifiedInventory {
     contents: BTreeMap<String, Vec<u8>>,
 }
 
-fn verify_output_inventory(
-    output: &Path,
-    files: &[OutputFile],
-) -> Result<VerifiedInventory> {
+fn verify_output_inventory(output: &Path, files: &[OutputFile]) -> Result<VerifiedInventory> {
     if files.len() != 8 {
         return Err(Error::new(
             Code::Format,
@@ -856,7 +859,7 @@ fn verify_output_inventory(
     let mut inventory = BTreeMap::new();
     let mut contents = BTreeMap::new();
     let mut expected_directories = BTreeSet::new();
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
         if !plain_relative_path(&file.path)
             || file.path == "MANIFEST.json"
             || !full_sha256(&file.sha256)
@@ -865,19 +868,16 @@ fn verify_output_inventory(
         {
             return Err(Error::new(
                 Code::Format,
-                format!(
-                    "native materialization has invalid metadata for {}",
-                    file.path
-                ),
+                format!("native materialization file entry {index} has invalid metadata"),
             ));
         }
-        let mode = parse_mode(&file.mode, &file.path)?;
+        let mode = parse_mode(&file.mode)?;
         let bytes = read_exact_file(
             &output.join(&file.path),
             mode,
             file.size,
             file.size,
-            &file.path,
+            "native materialization output file",
         )?;
         if sha256(&bytes) != file.sha256
             || contents.insert(file.path.clone(), bytes).is_some()
@@ -895,10 +895,7 @@ fn verify_output_inventory(
         {
             return Err(Error::new(
                 Code::Format,
-                format!(
-                    "native materialization differs from its receipt for {}",
-                    file.path
-                ),
+                format!("native materialization file entry {index} differs from its receipt"),
             ));
         }
         add_parents(&file.path, &mut expected_directories);
@@ -907,8 +904,10 @@ fn verify_output_inventory(
     let mut found_directories = BTreeSet::new();
     let mut pending = vec![(output.to_owned(), String::new())];
     while let Some((directory, prefix)) = pending.pop() {
-        for entry in fs::read_dir(&directory).context(directory.display())? {
-            let entry = entry.context(directory.display())?;
+        for entry in
+            fs::read_dir(&directory).context("inspect native materialization output directory")?
+        {
+            let entry = entry.context("read native materialization output entry")?;
             let name = entry
                 .file_name()
                 .into_string()
@@ -918,7 +917,8 @@ fn verify_output_inventory(
             } else {
                 format!("{prefix}/{name}")
             };
-            let metadata = fs::symlink_metadata(entry.path()).context(entry.path().display())?;
+            let metadata = fs::symlink_metadata(entry.path())
+                .context("inspect native materialization output entry")?;
             if metadata.file_type().is_symlink() {
                 return Err(Error::new(
                     Code::Format,
@@ -933,7 +933,7 @@ fn verify_output_inventory(
                 {
                     return Err(Error::new(
                         Code::Format,
-                        format!("native materialization has unsafe directory {relative}"),
+                        "native materialization has an unsafe output directory",
                     ));
                 }
                 pending.push((entry.path(), relative));
@@ -944,7 +944,7 @@ fn verify_output_inventory(
                 if !inventory.contains_key(&relative) || !found_files.insert(relative.clone()) {
                     return Err(Error::new(
                         Code::Format,
-                        format!("native materialization has unlisted file {relative}"),
+                        "native materialization has an unlisted output file",
                     ));
                 }
             } else {
@@ -1104,10 +1104,7 @@ fn verify_changed_ranges(
             _ => {
                 return Err(Error::new(
                     Code::Format,
-                    format!(
-                        "materialized ramdisk has unknown changed role {}",
-                        range.role
-                    ),
+                    "materialized ramdisk has an unknown changed role",
                 ));
             }
         };
@@ -1121,7 +1118,7 @@ fn verify_changed_ranges(
         {
             return Err(Error::new(
                 Code::Format,
-                format!("materialized ramdisk range {} is invalid", range.role),
+                "materialized ramdisk has an invalid changed range",
             ));
         }
         let start = usize::try_from(range.offset)
@@ -1148,10 +1145,7 @@ fn verify_changed_ranges(
         {
             return Err(Error::new(
                 Code::Format,
-                format!(
-                    "materialized ramdisk range {} does not describe its bytes",
-                    range.role
-                ),
+                "materialized ramdisk changed range does not describe its bytes",
             ));
         }
         previous_end = end;
@@ -1172,16 +1166,12 @@ fn verify_recovery_marker(base: &[u8], updated: &[u8], host_sha256: &str) -> Res
             "materialized recovery marker has invalid dimensions",
         ));
     }
-    let base_value: serde_json::Value = serde_json::from_slice(base).map_err(|error| {
+    let base_value: serde_json::Value = serde_json::from_slice(base)
+        .map_err(|_| Error::new(Code::Format, "base recovery marker is not valid JSON"))?;
+    let updated_value: serde_json::Value = serde_json::from_slice(updated).map_err(|_| {
         Error::new(
             Code::Format,
-            format!("base recovery marker is not valid JSON: {error}"),
-        )
-    })?;
-    let updated_value: serde_json::Value = serde_json::from_slice(updated).map_err(|error| {
-        Error::new(
-            Code::Format,
-            format!("materialized recovery marker is not valid JSON: {error}"),
+            "materialized recovery marker is not valid JSON",
         )
     })?;
     let old = base_value
@@ -1231,17 +1221,17 @@ fn verify_hfs(
     contract: RamdiskContract<'_>,
 ) -> Result<()> {
     let disk = ramdisk;
-    let mut volume = Volume::open(disk, contract.hfs_offset).map_err(|error| {
+    let mut volume = Volume::open(disk, contract.hfs_offset).map_err(|_| {
         Error::new(
             Code::Format,
-            format!("materialized ramdisk is not the qualified HFS image: {error}"),
+            "materialized ramdisk is not the qualified HFS image",
         )
     })?;
     let mut file = |path: &str, name: &str| {
-        let entry = volume.file_entry(path).map_err(|error| {
+        let entry = volume.file_entry(path).map_err(|_| {
             Error::new(
                 Code::Format,
-                format!("materialized ramdisk {name} cannot be read: {error}"),
+                format!("materialized ramdisk {name} cannot be read"),
             )
         })?;
         let HfsKind::File(data) = entry.kind else {
@@ -1365,12 +1355,8 @@ fn boot_payload_hash(provider: &Provider, request: &Request, inputs: &Inputs) ->
         "host_public_key_sha256": request.keys.host_public_sha256,
         "members": members,
     });
-    let bytes = serde_json::to_vec(&canonical(value)).map_err(|error| {
-        Error::new(
-            Code::Format,
-            format!("native boot payload cannot be encoded: {error}"),
-        )
-    })?;
+    let bytes = serde_json::to_vec(&canonical(value))
+        .map_err(|_| Error::new(Code::Format, "native boot payload cannot be encoded"))?;
     Ok(sha256(&bytes))
 }
 
@@ -1696,8 +1682,8 @@ fn read_exact_file(path: &Path, mode: u32, least: u64, most: u64, name: &str) ->
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .context(path.display())?;
-    let metadata = file.metadata().context(path.display())?;
+        .context(name)?;
+    let metadata = file.metadata().context(name)?;
     if !metadata.file_type().is_file()
         || metadata.file_type().is_symlink()
         || !owned_regular(&metadata)
@@ -1714,7 +1700,7 @@ fn read_exact_file(path: &Path, mode: u32, least: u64, most: u64, name: &str) ->
     file.by_ref()
         .take(most.saturating_add(1))
         .read_to_end(&mut bytes)
-        .context(path.display())?;
+        .context(name)?;
     if (bytes.len() as u64) < least || (bytes.len() as u64) > most {
         return Err(Error::new(
             Code::Format,
@@ -1739,17 +1725,17 @@ fn require_directory(path: &Path, mode: u32, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_mode(mode: &str, path: &str) -> Result<u32> {
+fn parse_mode(mode: &str) -> Result<u32> {
     let parsed = u32::from_str_radix(mode, 8).map_err(|_| {
         Error::new(
             Code::Format,
-            format!("native materialization has an invalid mode for {path}"),
+            "native materialization has an invalid file mode",
         )
     })?;
     if mode.len() != 4 || parsed > 0o777 || parsed & 0o022 != 0 {
         return Err(Error::new(
             Code::Format,
-            format!("native materialization has an unsafe mode for {path}"),
+            "native materialization has an unsafe file mode",
         ));
     }
     Ok(parsed)
@@ -2279,6 +2265,33 @@ mod tests {
         }
     }
 
+    fn private_sentinel(fixture: &Fixture) -> String {
+        let private = std::str::from_utf8(&fixture.request.keys.host_private_bytes).unwrap();
+        let fragment: String = private
+            .lines()
+            .nth(1)
+            .unwrap()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(24)
+            .collect();
+        assert_eq!(fragment.len(), 24);
+        format!("private-{fragment}")
+    }
+
+    fn assert_private_redacted(error: Error, sentinel: &str) {
+        let serialized = serde_json::to_string(&error).unwrap();
+        let digest = sha256(sentinel.as_bytes());
+        for rendered in [&error.message, &serialized] {
+            assert!(!rendered.contains(sentinel));
+            assert!(!rendered.contains(&digest));
+        }
+    }
+
+    fn write_manifest(path: &Path, value: &serde_json::Value) {
+        write_mode(path, &serde_json::to_vec_pretty(value).unwrap(), 0o600);
+    }
+
     #[test]
     fn request_binds_sources_target_and_both_public_fingerprints() {
         let fixture = fixture();
@@ -2367,6 +2380,37 @@ mod tests {
         ramdisk[fixture.client_offset as usize] ^= 1;
         write_mode(&fixture.output.join("inputs/ramdisk.dmg"), &ramdisk, 0o600);
         assert_eq!(fixture.verify().unwrap_err().code, Code::Format);
+    }
+
+    #[test]
+    fn provider_controlled_manifest_and_output_names_are_redacted() {
+        let fixture = fixture();
+        let sentinel = private_sentinel(&fixture);
+        let manifest_path = fixture.output.join("MANIFEST.json");
+        let original = fs::read(&manifest_path).unwrap();
+
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .insert(sentinel.clone(), serde_json::Value::Bool(true));
+        write_manifest(&manifest_path, &manifest);
+        assert_private_redacted(fixture.verify().unwrap_err(), &sentinel);
+
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        manifest["files"][0]["path"] = serde_json::Value::String(sentinel.clone());
+        write_manifest(&manifest_path, &manifest);
+        assert_private_redacted(fixture.verify().unwrap_err(), &sentinel);
+
+        let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        manifest["ramdisk"]["changed_ranges"][0]["role"] =
+            serde_json::Value::String(sentinel.clone());
+        write_manifest(&manifest_path, &manifest);
+        assert_private_redacted(fixture.verify().unwrap_err(), &sentinel);
+
+        write_mode(&manifest_path, &original, 0o600);
+        write_mode(&fixture.output.join(&sentinel), b"provider output", 0o600);
+        assert_private_redacted(fixture.verify().unwrap_err(), &sentinel);
     }
 
     #[test]

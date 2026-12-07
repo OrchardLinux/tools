@@ -3,7 +3,7 @@ use super::native_materialization::{self, Materialization, Request};
 use super::native_provider::{Member, Provider};
 use orchard_cache::{Code, Context, Error, Result};
 use sha2::{Digest, Sha256};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -23,7 +23,46 @@ const MAX_STDOUT: usize = 64 << 10;
 const MAX_STDERR: usize = 64 << 10;
 const POLL: Duration = Duration::from_millis(25);
 const PIPE_CLOSE_GRACE: Duration = Duration::from_millis(100);
-const PYTHON: &str = "/usr/bin/python3";
+const XCRUN: &str = "/usr/bin/xcrun";
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const SANDBOX_PROFILE: &str = r#"
+(version 1)
+(deny default)
+(import "system.sb")
+(deny network*)
+
+; Path traversal and realpath need metadata on ancestors. File contents and
+; directory enumeration remain confined by the file-read rules below.
+(allow file-read-metadata)
+
+(allow process-fork)
+(allow process-exec
+  (literal (param "PYBIN"))
+  (literal (param "PYAPP"))
+  (literal "/usr/bin/ssh-keygen"))
+
+(allow file-map-executable
+  (subpath (param "PYROOT")))
+
+(allow file-read* file-read-metadata file-test-existence
+  (subpath (param "PYANCESTOR")))
+
+(allow file-read* file-read-metadata file-test-existence
+  (literal (param "CLIENT"))
+  (literal (param "HOST"))
+  (literal (param "SOURCE0"))
+  (literal (param "SOURCE1"))
+  (literal (param "SOURCE2"))
+  (literal (param "SOURCE3"))
+  (literal (param "SOURCE4"))
+  (literal (param "SOURCE5"))
+  (literal (param "SOURCE6")))
+
+(allow file-read* file-read-metadata file-write* file-test-existence
+  (subpath (param "NATIVE")))
+"#;
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 /// The production deadline includes process exit and pipe drainage.
@@ -50,6 +89,18 @@ struct Captured {
     eof: bool,
 }
 
+struct Python {
+    executable: PathBuf,
+    framework: PathBuf,
+    developer: PathBuf,
+    app: PathBuf,
+}
+
+struct MaterializerSandbox {
+    python: Python,
+    definitions: Vec<OsString>,
+}
+
 /// Materializes or resumes one transaction under the caller's private run
 /// directory. Existing state must match the same request byte for byte.
 pub fn materialize(
@@ -67,6 +118,7 @@ fn materialize_with_timeout(
     timeout: Duration,
 ) -> Result<ResultReceipt> {
     require_private_directory(run_directory, "resize transaction directory")?;
+    native_materialization::verify_request(provider, request)?;
     let native = run_directory.join("native");
     ensure_private_directory(&native, "native materialization directory")?;
     require_inventory(&native)?;
@@ -100,8 +152,9 @@ fn materialize_with_timeout(
         Err(error) => return Err(Error::from(error).context(output_path.display())),
     }
 
+    let sandbox = MaterializerSandbox::new(request, &native)?;
     let arguments = invocation_arguments(&recipe, &request_path, &output_path)?;
-    let output = run_process(&materializer, &arguments, &provider.root, timeout)?;
+    let output = run_process(&sandbox, &materializer, &arguments, &native, timeout)?;
     stage_provider_member(
         provider,
         &provider.materializer,
@@ -110,6 +163,17 @@ fn materialize_with_timeout(
     )?;
     stage_provider_member(provider, &provider.recipe, &recipe, "recipe")?;
     persist_request(&request_path, &request.bytes)?;
+    require_materializer_success(&output)?;
+    let materialization = native_materialization::verify(provider, request, &output_path)?;
+    require_inventory(&native)?;
+    Ok(ResultReceipt {
+        request_path,
+        output_path,
+        materialization,
+    })
+}
+
+fn require_materializer_success(output: &ProcessOutput) -> Result<()> {
     std::str::from_utf8(&output.stderr).map_err(|_| {
         Error::new(
             Code::Format,
@@ -125,21 +189,10 @@ fn materialize_with_timeout(
     if !output.status.success() {
         return Err(Error::new(
             Code::Io,
-            format!(
-                "native materializer exited with {}; stderr bytes {}, sha256 {}",
-                output.status,
-                output.stderr.len(),
-                hex_sha256(&output.stderr)
-            ),
+            "native materializer exited unsuccessfully",
         ));
     }
-    let materialization = native_materialization::verify(provider, request, &output_path)?;
-    require_inventory(&native)?;
-    Ok(ResultReceipt {
-        request_path,
-        output_path,
-        materialization,
-    })
+    Ok(())
 }
 
 fn invocation_arguments(recipe: &Path, request: &Path, output: &Path) -> Result<Vec<OsString>> {
@@ -184,26 +237,238 @@ fn stage_provider_member(
         ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.read_to_end(&mut bytes).context(path.display())?;
-    if hex_sha256(&bytes) != member.sha256 {
+    (&mut file)
+        .take(member.bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context(path.display())?;
+    let after = file.metadata().context(path.display())?;
+    if bytes.len() as u64 != member.bytes
+        || after.len() != metadata.len()
+        || after.mode() != metadata.mode()
+        || after.uid() != metadata.uid()
+        || after.nlink() != metadata.nlink()
+        || hex_sha256(&bytes) != member.sha256
+    {
         return Err(Error::new(
             Code::Refused,
-            format!("native {name} digest no longer matches its provider receipt"),
+            format!("native {name} no longer matches its provider receipt"),
         ));
     }
     persist_exact(target, &bytes, member.mode, name)?;
     Ok(target.to_owned())
 }
 
+impl MaterializerSandbox {
+    fn new(request: &Request, native: &Path) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (request, native);
+            return Err(Error::new(
+                Code::Unsupported,
+                "P105 native materialization requires macOS Seatbelt",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let python = discover_python()?;
+            Self::from_paths(
+                python,
+                native,
+                &request.keys.client_public_path,
+                &request.keys.host_private_path,
+                request.sources.values().map(|source| source.path.as_path()),
+            )
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn from_paths<'a>(
+        python: Python,
+        native: &Path,
+        client: &Path,
+        host: &Path,
+        sources: impl Iterator<Item = &'a Path>,
+    ) -> Result<Self> {
+        let mut definitions = vec![
+            definition("PYROOT", &python.framework)?,
+            definition("PYANCESTOR", &python.developer)?,
+            definition("PYBIN", &python.executable)?,
+            definition("PYAPP", &python.app)?,
+            canonical_definition("CLIENT", client)?,
+            canonical_definition("HOST", host)?,
+            canonical_definition("NATIVE", native)?,
+        ];
+        let sources: Vec<_> = sources.collect();
+        if sources.len() != 7 {
+            return Err(Error::new(
+                Code::Format,
+                "native materialization does not have seven sandboxed sources",
+            ));
+        }
+        for (index, source) in sources.into_iter().enumerate() {
+            definitions.push(canonical_definition(&format!("SOURCE{index}"), source)?);
+        }
+        Ok(Self {
+            python,
+            definitions,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn discover_python() -> Result<Python> {
+    for path in [XCRUN, SANDBOX_EXEC, SSH_KEYGEN] {
+        require_root_executable(Path::new(path), path)?;
+    }
+    let mut command = Command::new(XCRUN);
+    command
+        .args(["--find", "python3"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_command(command, DISCOVERY_TIMEOUT, "locate system Python")?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(Error::new(
+            Code::Unsupported,
+            format!(
+                "xcrun could not select Python; status {}, stderr bytes {}, sha256 {}",
+                output.status,
+                output.stderr.len(),
+                hex_sha256(&output.stderr)
+            ),
+        ));
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|_| Error::new(Code::Format, "xcrun Python path is not UTF-8"))?;
+    let selected = stdout
+        .strip_suffix('\n')
+        .filter(|path| !path.is_empty() && !path.contains('\n'))
+        .ok_or_else(|| Error::new(Code::Format, "xcrun returned another Python path shape"))?;
+    let executable = fs::canonicalize(selected).context(selected)?;
+    require_root_executable(&executable, "selected Python")?;
+    let framework = executable
+        .ancestors()
+        .find(|path| path.file_name() == Some(OsStr::new("Python3.framework")))
+        .ok_or_else(|| {
+            Error::new(
+                Code::Unsupported,
+                "selected Python is not inside Python3.framework",
+            )
+        })?
+        .to_owned();
+    let developer = framework
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| Error::new(Code::Format, "selected Python has no developer root"))?
+        .to_owned();
+    if !qualified_developer(&developer) {
+        return Err(Error::new(
+            Code::Unsupported,
+            "selected Python is outside Xcode or Command Line Tools",
+        ));
+    }
+    let versions = framework.join("Versions");
+    let relative = executable
+        .strip_prefix(&versions)
+        .map_err(|_| Error::new(Code::Format, "selected Python has another framework layout"))?;
+    let mut components = relative.components();
+    let version = components
+        .next()
+        .ok_or_else(|| Error::new(Code::Format, "selected Python has no framework version"))?;
+    if components.next().map(|component| component.as_os_str()) != Some(OsStr::new("bin"))
+        || components.next().is_none()
+        || components.next().is_some()
+    {
+        return Err(Error::new(
+            Code::Format,
+            "selected Python has another framework executable path",
+        ));
+    }
+    let app = versions
+        .join(version.as_os_str())
+        .join("Resources/Python.app/Contents/MacOS/Python");
+    require_root_executable(&app, "selected Python app")?;
+    Ok(Python {
+        executable,
+        framework,
+        developer,
+        app,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn qualified_developer(path: &Path) -> bool {
+    if path == Path::new("/Library/Developer/CommandLineTools") {
+        return true;
+    }
+    let Some(contents) = path.parent() else {
+        return false;
+    };
+    let Some(application) = contents.parent() else {
+        return false;
+    };
+    path.file_name() == Some(OsStr::new("Developer"))
+        && contents.file_name() == Some(OsStr::new("Contents"))
+        && application.extension() == Some(OsStr::new("app"))
+        && application.parent() == Some(Path::new("/Applications"))
+}
+
+#[cfg(target_os = "macos")]
+fn require_root_executable(path: &Path, name: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context(path.display())?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != 0
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o022 != 0
+        || metadata.mode() & 0o111 == 0
+    {
+        return Err(Error::new(
+            Code::Refused,
+            format!("{name} is not a protected root-owned executable"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn definition(name: &str, path: &Path) -> Result<OsString> {
+    if !path.is_absolute() {
+        return Err(Error::new(
+            Code::Format,
+            format!("native sandbox path {name} is not absolute"),
+        ));
+    }
+    let mut value = OsString::from(name);
+    value.push("=");
+    value.push(path);
+    Ok(value)
+}
+
+#[cfg(target_os = "macos")]
+fn canonical_definition(name: &str, path: &Path) -> Result<OsString> {
+    let canonical = fs::canonicalize(path).context(path.display())?;
+    definition(name, &canonical)
+}
+
 fn run_process(
+    sandbox: &MaterializerSandbox,
     script: &Path,
     arguments: &[OsString],
     current_directory: &Path,
     timeout: Duration,
 ) -> Result<ProcessOutput> {
+    let command = materializer_command(sandbox, script, arguments, current_directory);
+    run_command(command, timeout, "native materializer")
+}
+
+fn run_command(mut command: Command, timeout: Duration, name: &str) -> Result<ProcessOutput> {
     let started = Instant::now();
     let deadline = started + timeout;
-    let mut command = materializer_command(script, arguments, current_directory);
     // SAFETY: setsid is async-signal-safe and touches no Rust state.
     unsafe {
         command.pre_exec(|| {
@@ -213,7 +478,7 @@ fn run_process(
             Ok(())
         });
     }
-    let mut child = command.spawn().context("start native materializer")?;
+    let mut child = command.spawn().context(format!("start {name}"))?;
     let pid = child.id() as i32;
     let stdout = child.stdout.take().expect("piped materializer stdout");
     let stderr = child.stderr.take().expect("piped materializer stderr");
@@ -234,7 +499,7 @@ fn run_process(
                 terminal.store(true, Ordering::Release);
                 let _ = stdout.join();
                 let _ = stderr.join();
-                return Err(Error::from(error).context("wait for native materializer"));
+                return Err(Error::from(error).context(format!("wait for {name}")));
             }
         }
         if started.elapsed() >= timeout {
@@ -276,12 +541,19 @@ fn run_process(
 }
 
 fn materializer_command(
+    sandbox: &MaterializerSandbox,
     script: &Path,
     arguments: &[OsString],
     current_directory: &Path,
 ) -> Command {
-    let mut command = Command::new(PYTHON);
+    let mut command = Command::new(SANDBOX_EXEC);
+    for definition in &sandbox.definitions {
+        command.arg("-D").arg(definition);
+    }
     command
+        .arg("-p")
+        .arg(SANDBOX_PROFILE)
+        .arg(&sandbox.python.executable)
         .arg("-I")
         .arg("-B")
         .arg(script)
@@ -388,7 +660,7 @@ fn require_inventory(native: &Path) -> Result<()> {
         {
             return Err(Error::new(
                 Code::Refused,
-                format!("native materialization state contains unexpected {name}"),
+                "native materialization state contains an unexpected member",
             ));
         }
         names.push(name);
@@ -608,6 +880,58 @@ mod tests {
         (directory, path)
     }
 
+    fn python_command(path: &Path) -> Command {
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .arg("-I")
+            .arg("-B")
+            .arg(path)
+            .current_dir(path.parent().unwrap())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run_python(path: &Path, timeout: Duration) -> Result<ProcessOutput> {
+        run_command(python_command(path), timeout, "test Python")
+    }
+
+    fn generated_private_sentinel() -> String {
+        let directory = private_directory();
+        let private = directory.path().join("native_host_ed25519");
+        let status = Command::new(SSH_KEYGEN)
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "orchard-p105-host-012345",
+                "-f",
+            ])
+            .arg(&private)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let private = fs::read_to_string(private).unwrap();
+        let fragment: String = private
+            .lines()
+            .nth(1)
+            .unwrap()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(24)
+            .collect();
+        assert_eq!(fragment.len(), 24);
+        format!("private-{fragment}")
+    }
+
     #[test]
     fn invocation_uses_the_frozen_recipe_request_and_output_order() {
         let args = invocation_arguments(
@@ -695,14 +1019,28 @@ mod tests {
     #[test]
     fn process_requires_empty_stdout_and_utf8_stderr() {
         let (_directory, path) = python_script("import sys\nsys.stdout.write('forbidden')");
-        let output =
-            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
+        let output = run_python(&path, Duration::from_secs(1)).unwrap();
         assert!(!output.stdout.is_empty());
 
         let (_directory, path) = python_script("import sys\nsys.stderr.buffer.write(b'\\xff')");
-        let output =
-            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
+        let output = run_python(&path, Duration::from_secs(1)).unwrap();
         assert!(std::str::from_utf8(&output.stderr).is_err());
+    }
+
+    #[test]
+    fn provider_stderr_and_its_digest_are_redacted() {
+        let sentinel = generated_private_sentinel();
+        let (_directory, path) = python_script(&format!(
+            "import sys\nsys.stderr.write({sentinel:?})\nsys.exit(9)"
+        ));
+        let output = run_python(&path, Duration::from_secs(1)).unwrap();
+        let error = require_materializer_success(&output).unwrap_err();
+        let serialized = serde_json::to_string(&error).unwrap();
+        let digest = hex_sha256(sentinel.as_bytes());
+        for rendered in [&error.message, &serialized] {
+            assert!(!rendered.contains(&sentinel));
+            assert!(!rendered.contains(&digest));
+        }
     }
 
     #[test]
@@ -711,8 +1049,7 @@ mod tests {
             "import os, time\nif os.fork() == 0:\n    time.sleep(10)\n    os._exit(0)\nos._exit(0)",
         );
         let started = Instant::now();
-        let output =
-            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
+        let output = run_python(&path, Duration::from_secs(1)).unwrap();
         assert!(output.status.success());
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -720,13 +1057,7 @@ mod tests {
     #[test]
     fn active_timeout_is_reported() {
         let (_directory, path) = python_script("import time\ntime.sleep(10)");
-        let error = run_process(
-            &path,
-            &[],
-            path.parent().unwrap(),
-            Duration::from_millis(100),
-        )
-        .unwrap_err();
+        let error = run_python(&path, Duration::from_millis(100)).unwrap_err();
         assert_eq!(error.code, Code::Timeout);
     }
 
@@ -736,8 +1067,7 @@ mod tests {
             "import os, time\nif os.fork() == 0:\n    os.setsid()\n    time.sleep(1)\n    os._exit(0)\nos._exit(0)",
         );
         let started = Instant::now();
-        let error =
-            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(2)).unwrap_err();
+        let error = run_python(&path, Duration::from_secs(2)).unwrap_err();
         assert_eq!(error.code, Code::Timeout);
         assert!(started.elapsed() < Duration::from_secs(1));
     }
@@ -760,16 +1090,30 @@ mod tests {
             "import os\nassert os.environ['PATH'] == '/usr/bin:/bin'\nassert 'PYTHONPATH' not in os.environ\nassert 'PYTHONHOME' not in os.environ\n",
         )
         .unwrap();
-        let output = run_process(&script, &[], directory.path(), Duration::from_secs(1)).unwrap();
+        let output = run_python(&script, Duration::from_secs(1)).unwrap();
         assert!(output.status.success());
         assert!(!imported.exists());
 
-        let command = materializer_command(&script, &[], directory.path());
-        assert_eq!(command.get_program(), PYTHON);
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["-I", "-B", script.to_str().unwrap()]
-        );
+        let sandbox = MaterializerSandbox {
+            python: Python {
+                executable: "/xcode/python3.9".into(),
+                framework: "/xcode/Python3.framework".into(),
+                developer: "/xcode".into(),
+                app: "/xcode/Python.app/Python".into(),
+            },
+            definitions: vec!["CLIENT=/private/client.pub".into()],
+        };
+        let command = materializer_command(&sandbox, &script, &[], directory.path());
+        assert_eq!(command.get_program(), SANDBOX_EXEC);
+        let arguments: Vec<_> = command.get_args().collect();
+        assert_eq!(arguments[0], "-D");
+        assert_eq!(arguments[1], "CLIENT=/private/client.pub");
+        assert_eq!(arguments[2], "-p");
+        assert_eq!(arguments[3], SANDBOX_PROFILE);
+        assert_eq!(arguments[4], "/xcode/python3.9");
+        assert_eq!(arguments[5], "-I");
+        assert_eq!(arguments[6], "-B");
+        assert_eq!(arguments[7], script.as_os_str());
         let environment: std::collections::BTreeMap<_, _> = command
             .get_envs()
             .map(|(key, value)| {
@@ -787,5 +1131,139 @@ mod tests {
                 ("PATH".into(), "/usr/bin:/bin".into()),
             ])
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_exposes_only_materializer_inputs_and_denies_network() {
+        let directory = private_directory();
+        let keys = directory.path().join("keys");
+        let sources = directory.path().join("sources");
+        let native = directory.path().join("native");
+        for path in [&keys, &sources, &native] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let client_private = keys.join("client_ed25519");
+        let host_private = keys.join("native_host_ed25519");
+        for (path, comment) in [
+            (&client_private, "orchard-p105-client-012345"),
+            (&host_private, "orchard-p105-host-012345"),
+        ] {
+            let status = Command::new(SSH_KEYGEN)
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let client_public = client_private.with_extension("pub");
+        let host_public = host_private.with_extension("pub");
+        let tcp_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let socket_path = keys.join("denied.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let mut source_paths = Vec::new();
+        for index in 0..7 {
+            let path = sources.join(format!("source-{index}"));
+            fs::write(&path, format!("source-{index}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            source_paths.push(path);
+        }
+        let output = native.join("sandbox-output");
+        let script = native.join("probe.py");
+        let source_literals = source_paths
+            .iter()
+            .map(|path| format!("{:?}", path.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            &script,
+            format!(
+                r#"import os, pathlib, socket, subprocess
+for path in [{source_literals}, {client_public:?}, {host_private:?}]:
+    pathlib.Path(path).read_bytes()
+subprocess.run(["/usr/bin/ssh-keygen", "-y", "-f", {host_private:?}], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+for denied in ({client_private:?}, {host_public:?}):
+    try:
+        pathlib.Path(denied).read_bytes()
+    except PermissionError:
+        pass
+    else:
+        raise RuntimeError("client private key was readable")
+try:
+    os.listdir({keys:?})
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("key directory was listable")
+try:
+    internet = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    internet.connect(("127.0.0.1", {tcp_port}))
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("internet socket connection was available")
+try:
+    unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    unix.connect({socket_path:?})
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("Unix socket connection was available")
+try:
+    subprocess.run(["/bin/echo", "forbidden"], check=True)
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("unlisted executable ran")
+pathlib.Path({output:?}).write_bytes(b"ready\n")
+"#,
+                client_public = client_public.to_string_lossy(),
+                host_private = host_private.to_string_lossy(),
+                client_private = client_private.to_string_lossy(),
+                host_public = host_public.to_string_lossy(),
+                tcp_port = tcp_port,
+                socket_path = socket_path.to_string_lossy(),
+                keys = keys.to_string_lossy(),
+                output = output.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = MaterializerSandbox::from_paths(
+            discover_python().unwrap(),
+            &native,
+            &client_public,
+            &host_private,
+            source_paths.iter().map(PathBuf::as_path),
+        )
+        .unwrap();
+        let completed =
+            run_process(&sandbox, &script, &[], &native, Duration::from_secs(10)).unwrap();
+        assert!(
+            completed.status.success(),
+            "sandbox probe failed: {}",
+            String::from_utf8_lossy(&completed.stderr)
+        );
+        assert!(completed.stdout.is_empty());
+        assert_eq!(fs::read(output).unwrap(), b"ready\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn python_discovery_accepts_only_the_canonical_developer_roots() {
+        assert!(qualified_developer(Path::new(
+            "/Applications/Xcode.app/Contents/Developer"
+        )));
+        assert!(qualified_developer(Path::new(
+            "/Library/Developer/CommandLineTools"
+        )));
+        assert!(!qualified_developer(Path::new(
+            "/Users/example/Applications/Xcode.app/Contents/Developer"
+        )));
+        assert!(!qualified_developer(Path::new(
+            "/Applications/Xcode.app/Developer"
+        )));
     }
 }
