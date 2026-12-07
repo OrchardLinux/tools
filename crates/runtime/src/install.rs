@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A wall-clock stamp for timing lines (HH:MM:SS.mmm, UTC), so the
 /// installer's and the app's lines line up.
@@ -36,6 +37,16 @@ const STAGING: &str = "/run/orchard";
 const LAYER: &str = "platform.tar.gz";
 const FIRMWARE: &str = "firmware.tar.gz";
 const SECRETS: &str = "secrets.json";
+/// P105's FunctionFS OUT side loses framing after an idle account screen.
+const P105_KEEPALIVE: Duration = Duration::from_secs(1);
+
+fn idle_keepalive(board: Option<&str>) -> Option<Duration> {
+    matches!(board, Some("p105" | "p105ap")).then_some(P105_KEEPALIVE)
+}
+
+fn same_enumeration(current: &orchard_usb::Device, next: &orchard_usb::Device) -> bool {
+    current.location == next.location && current.system == next.system && current.identity.ecid == next.identity.ecid
+}
 
 pub enum Job {
     /// The install system of `device` showed up: open it and report.
@@ -121,7 +132,30 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
 
 impl Worker {
     fn run(mut self, jobs: Receiver<Job>) {
-        for job in jobs {
+        loop {
+            let keepalive = self
+                .session
+                .as_ref()
+                .and_then(|_| idle_keepalive(self.device.as_ref().map(|device| device.board.as_str())));
+            let job = match keepalive {
+                Some(every) => match jobs.recv_timeout(every) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // A read-only request keeps both directions active.
+                        if let Some(session) = self.session.as_mut() {
+                            if let Err(error) = session.info() {
+                                self.report_failure(Fail::Proto(error));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                None => match jobs.recv() {
+                    Ok(job) => job,
+                    Err(_) => break,
+                },
+            };
             let result = match job {
                 Job::Open { usb, device } => self.open(&usb, device),
                 Job::Prepare => {
@@ -256,6 +290,11 @@ impl Worker {
 
     /// Opens the session and reports by the device's phase.
     fn open(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<(), Fail> {
+        // Selecting the receiver interface starts a new protocol session. A
+        // repeated Attached event for this enumeration keeps its live owner.
+        if self.session.is_some() && self.usb.as_ref().is_some_and(|current| same_enumeration(current, usb)) {
+            return Ok(());
+        }
         let info = self.connect(usb, device)?;
         if info.phase == Phase::Ready {
             return self.inspect();
@@ -649,6 +688,40 @@ impl std::fmt::Display for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install_usb(location: &str, ecid: &str) -> orchard_usb::Device {
+        orchard_usb::Device {
+            mode: orchard_usb::Mode::Linux,
+            system: Some(orchard_usb::System::Install),
+            location: location.into(),
+            product: None,
+            identity: orchard_usb::Identity { ecid: Some(ecid.into()), board: Some("p105".into()), ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn a_duplicate_attached_enumeration_keeps_the_open_session() {
+        let current = install_usb("port-1", "1a2b");
+        assert!(same_enumeration(&current, &current.clone()));
+
+        let mut changed = current.clone();
+        changed.location = "port-2".into();
+        assert!(!same_enumeration(&current, &changed));
+        changed = current.clone();
+        changed.system = Some(orchard_usb::System::Ram);
+        assert!(!same_enumeration(&current, &changed));
+        changed = current.clone();
+        changed.identity.ecid = Some("3c4d".into());
+        assert!(!same_enumeration(&current, &changed));
+    }
+
+    #[test]
+    fn idle_keepalive_is_only_for_p105() {
+        assert_eq!(idle_keepalive(Some("p105")), Some(P105_KEEPALIVE));
+        assert_eq!(idle_keepalive(Some("p105ap")), Some(P105_KEEPALIVE));
+        assert_eq!(idle_keepalive(Some("j71b")), None);
+        assert_eq!(idle_keepalive(None), None);
+    }
 
     #[test]
     fn flow_layout_counts_linux_and_boot_as_omarchys_and_the_rest_as_ipados() {
