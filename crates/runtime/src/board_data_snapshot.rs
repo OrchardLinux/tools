@@ -192,20 +192,31 @@ fn freeze(
     populate: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Snapshot> {
     let destination = run_directory.join(DIRECTORY);
-    if destination.exists() {
-        let manifest = read_and_verify_manifest(&destination)?;
-        if manifest.receipt.source != source_receipt {
-            return Err(changed(
-                "the retained board-data snapshot names another source",
-            ));
+    require_no_stale_staging(run_directory)?;
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_dir() {
+                return Err(Error::new(
+                    Code::Refused,
+                    "the retained board-data snapshot is not a directory",
+                ));
+            }
+            let manifest = read_and_verify_manifest(&destination)?;
+            if manifest.receipt.source != source_receipt {
+                return Err(changed(
+                    "the retained board-data snapshot names another source",
+                ));
+            }
+            let snapshot = Snapshot {
+                root: destination,
+                source,
+                receipt: manifest.receipt,
+            };
+            snapshot.require_unchanged()?;
+            return Ok(snapshot);
         }
-        let snapshot = Snapshot {
-            root: destination,
-            source,
-            receipt: manifest.receipt,
-        };
-        snapshot.require_unchanged()?;
-        return Ok(snapshot);
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::from(error).context(destination.display())),
     }
 
     let staging = create_staging(run_directory)?;
@@ -237,6 +248,19 @@ fn freeze(
         let _ = fs::remove_dir_all(&staging);
     }
     result
+}
+
+fn require_no_stale_staging(run_directory: &Path) -> Result<()> {
+    let prefix = format!(".{DIRECTORY}.new-");
+    for (name, _) in directory_entries(run_directory, Path::new("."))? {
+        if name.starts_with(&prefix) {
+            return Err(Error::new(
+                Code::Refused,
+                "an interrupted board-data publication needs inspection",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn receipt(source: SourceReceipt, files: &[FileReceipt]) -> Result<Receipt> {
@@ -1011,5 +1035,29 @@ mod tests {
         let linked = run.join("manifest-link");
         fs::hard_link(&manifest, &linked).unwrap();
         assert!(snapshot.require_unchanged().is_err());
+    }
+
+    #[test]
+    fn interrupted_publication_and_dangling_destination_fail_closed() {
+        let temporary = private_directory();
+        let source = source(temporary.path());
+        let run = temporary.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let stale = run.join(".board-data.new-123-0");
+        fs::create_dir(&stale).unwrap();
+
+        assert_eq!(
+            freeze_explicit(&source, &run).unwrap_err().code,
+            Code::Refused
+        );
+        assert!(!run.join(DIRECTORY).exists());
+        fs::remove_dir(&stale).unwrap();
+
+        symlink(run.join("missing"), run.join(DIRECTORY)).unwrap();
+        assert_eq!(
+            freeze_explicit(&source, &run).unwrap_err().code,
+            Code::Refused
+        );
     }
 }
