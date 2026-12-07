@@ -5,6 +5,7 @@
 //! the install receiver independently prove the target and boot UUID. Only
 //! then may the host learn the recovery Dropbear key.
 
+use super::entry::{self, LinuxSessionEvidence, ProvedIdentity};
 use super::journal::{
     self, ContentReceipt, LinuxRouteBinding, MemberReceipt, ReleaseBinding, RunBinding,
     TargetBinding,
@@ -125,6 +126,32 @@ pub struct Ready {
     pub host_key_blob_sha256: String,
     pub ssh_config_sha256: String,
     pub payload: PayloadEvidence,
+}
+
+impl Ready {
+    /// Exact receiver, packed payload and post-admission transport facts used
+    /// by the one canonical Linux identity derivation.
+    pub fn identity_evidence(&self) -> LinuxSessionEvidence {
+        LinuxSessionEvidence {
+            boot_id: self.boot_id.clone(),
+            receiver_protocol: self.protocol,
+            receiver_board: self.receiver_board.clone(),
+            receiver_ecid: self.receiver_ecid.clone(),
+            interface: self.usb_interface.clone(),
+            retained_boot_payload_sha256: self.payload.retained_boot_payload_sha256.clone(),
+            boot_payload_sha256: self.payload.boot_payload_sha256.clone(),
+            host_key_blob_sha256: self.host_key_blob_sha256.clone(),
+            ssh_config_sha256: self.ssh_config_sha256.clone(),
+        }
+    }
+}
+
+/// A receiver which has been reproved after SSH admission and reduced to the
+/// canonical durable identity accepted by the entry ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entered {
+    pub ready: Ready,
+    pub proof: ProvedIdentity,
 }
 
 /// Injectable boundary around receiver discovery, USB network lookup and SSH
@@ -648,7 +675,7 @@ pub fn enter_and_admit(
     prepared: &Prepared,
     records: &Path,
     orchard_program: &Path,
-) -> Result<Ready> {
+) -> Result<Entered> {
     enter_kdfu(executor, session, binding, prepared)?;
     session.wait_for(Mode::Linux, LINUX_WAIT)?;
     let mut io = LiveRouteIo {
@@ -657,7 +684,9 @@ pub fn enter_and_admit(
         orchard_program,
         identity: &keys.client_private,
     };
-    observe_and_admit_with(binding, prepared, &mut io)
+    let ready = observe_and_admit_with(binding, prepared, &mut io)?;
+    let proof = entry::linux_identity(binding, &ready.identity_evidence())?;
+    Ok(Entered { ready, proof })
 }
 
 struct ReceiverIdentity {
@@ -1491,6 +1520,20 @@ mod tests {
         .unwrap();
         assert_eq!(ready.boot_id, BOOT_A);
         assert_eq!(ready.usb_interface, "en7");
+        assert_eq!(
+            ready.identity_evidence(),
+            LinuxSessionEvidence {
+                boot_id: BOOT_A.into(),
+                receiver_protocol: 1,
+                receiver_board: HARDWARE_MODEL.into(),
+                receiver_ecid: format!("{ECID:x}"),
+                interface: "en7".into(),
+                retained_boot_payload_sha256: H.into(),
+                boot_payload_sha256: H.into(),
+                host_key_blob_sha256: "b".repeat(64),
+                ssh_config_sha256: "c".repeat(64),
+            }
+        );
         assert_eq!(
             io.calls,
             [
