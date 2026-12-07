@@ -403,6 +403,34 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
         Ok(InstallBridge::Ready(guard))
     }
 
+    /// Reopens a durably completed Orchard install for installed-system
+    /// qualification. This path reauthenticates the protected ticket and
+    /// retains the exact recovery identity from phase nine without entering
+    /// recovery or dispatching the install again.
+    pub fn into_completed_install_guard(mut self) -> Result<InstallGuard> {
+        if self.store.journal().outcome != RunOutcome::Completed {
+            return Err(Error::new(
+                Code::Refused,
+                "the resize journal has no completed Orchard install",
+            ));
+        }
+        let identity = completed_install_identity(self.store.journal())?;
+        let ticket = self
+            .reopen_ticket()?
+            .ok_or_else(|| format_error("the completed Orchard install has no verified ticket"))?;
+        let binding = self.store.journal().ticket.clone().ok_or_else(|| {
+            format_error("the completed Orchard install has no durable ticket binding")
+        })?;
+        InstallGuard::new(
+            self.store,
+            CollectedTicket {
+                binding,
+                verified: ticket,
+            },
+            identity,
+        )
+    }
+
     fn driver_operation(&mut self, operation: Operation) -> Result<Option<Progress>> {
         let ticket = self.reopen_ticket()?;
         let session =
@@ -867,6 +895,28 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
             .map(|terminal| &terminal.identity)
             .ok_or_else(|| format_error("the Linux preflight has no terminal identity"))
     }
+}
+
+fn completed_install_identity(journal: &journal::Journal) -> Result<IdentityBinding> {
+    let phase = journal
+        .phases
+        .iter()
+        .find(|phase| phase.operation == Operation::OrchardInstall)
+        .ok_or_else(|| format_error("the completed journal has no Orchard install phase"))?;
+    if phase.state != PhaseState::Completed {
+        return Err(format_error("the Orchard install phase is not complete"));
+    }
+    let terminal = phase
+        .attempts
+        .last()
+        .and_then(|attempt| attempt.terminal.as_ref())
+        .ok_or_else(|| format_error("the completed Orchard install has no terminal evidence"))?;
+    if terminal.outcome != TerminalOutcome::Ok {
+        return Err(format_error(
+            "the completed Orchard install terminal did not succeed",
+        ));
+    }
+    Ok(terminal.identity.clone())
 }
 
 fn ticket_path(ticket: Option<&VerifiedP105Ticket>) -> Result<PathBuf> {
@@ -1731,6 +1781,40 @@ mod tests {
                 "linux-apply",
                 "ios-verify",
             ]
+        );
+    }
+
+    #[test]
+    fn completed_install_reopens_for_qualification_without_replay() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(coordinator.run().unwrap(), Progress::Completed);
+        let guard = coordinator.into_completed_install_guard().unwrap();
+        assert!(guard.completed().unwrap());
+        assert_eq!(guard.journal().unwrap().outcome, RunOutcome::Completed);
+    }
+
+    #[test]
+    fn completed_install_guard_refuses_an_active_install_boundary() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(
+            coordinator.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        assert_eq!(
+            coordinator.into_completed_install_guard().unwrap_err().code,
+            Code::Refused
         );
     }
 
