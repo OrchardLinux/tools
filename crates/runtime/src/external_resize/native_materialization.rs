@@ -1176,97 +1176,83 @@ fn verify_hfs(
             format!("materialized ramdisk is not the qualified HFS image: {error}"),
         )
     })?;
-    let entries = volume.entries().map_err(|error| {
-        Error::new(
-            Code::Format,
-            format!("materialized ramdisk catalog cannot be read: {error}"),
-        )
-    })?;
-    if entries.len() > 32_768 {
+    let mut file = |path: &str, name: &str| {
+        let entry = volume.entry(path).map_err(|error| {
+            Error::new(
+                Code::Format,
+                format!("materialized ramdisk {name} cannot be read: {error}"),
+            )
+        })?;
+        let HfsKind::File(data) = entry.kind else {
+            return Err(Error::new(
+                Code::Format,
+                format!("materialized ramdisk {name} is not a file"),
+            ));
+        };
+        Ok((entry.meta, data))
+    };
+    let (client_meta, client) = file(CLIENT_DESTINATION, "authorized_keys")?;
+    require_hfs_meta(&client_meta, 0o600, "authorized_keys")?;
+    if client != request.keys.client_public_line.as_bytes() {
         return Err(Error::new(
-            Code::TooLarge,
-            "materialized ramdisk has too many HFS entries",
+            Code::Format,
+            "materialized authorized_keys differs from the client public key",
         ));
     }
-    let mut client = false;
-    let mut host_private = false;
-    let mut host_public = false;
-    let mut marker = false;
-    for entry in entries {
-        let HfsKind::File(data) = entry.kind else {
-            continue;
-        };
-        let private_marker = contains(&data, b"-----BEGIN OPENSSH PRIVATE KEY-----")
-            || contains(&data, b"-----BEGIN PRIVATE KEY-----")
-            || contains(&data, b"-----BEGIN RSA PRIVATE KEY-----")
-            || contains(&data, b"-----BEGIN EC PRIVATE KEY-----")
-            || contains(&data, b"openssh-key-v1\0");
-        match entry.path.as_str() {
-            CLIENT_DESTINATION => {
-                require_hfs_meta(&entry.meta, 0o600, "authorized_keys")?;
-                if data != request.keys.client_public_line.as_bytes() {
-                    return Err(Error::new(
-                        Code::Format,
-                        "materialized authorized_keys differs from the client public key",
-                    ));
-                }
-                client = true;
-            }
-            HOST_PRIVATE_DESTINATION => {
-                require_hfs_meta(&entry.meta, 0o600, "native host private key")?;
-                if data != request.keys.host_private_bytes || !private_marker || data.len() != 419 {
-                    return Err(Error::new(
-                        Code::Format,
-                        "materialized native host private key differs from private run state",
-                    ));
-                }
-                host_private = true;
-            }
-            HOST_PUBLIC_DESTINATION => {
-                require_hfs_meta(&entry.meta, 0o644, "native host public key")?;
-                if data != request.keys.host_public_line.as_bytes() || data.len() != 106 {
-                    return Err(Error::new(
-                        Code::Format,
-                        "materialized native host public key differs from its keypair",
-                    ));
-                }
-                host_public = true;
-            }
-            RECOVERY_MARKER_DESTINATION => {
-                require_hfs_meta(&entry.meta, 0o444, "native recovery marker")?;
-                if data != recovery_marker {
-                    return Err(Error::new(
-                        Code::Format,
-                        "materialized HFS recovery marker differs from its output member",
-                    ));
-                }
-                marker = true;
-            }
-            _ if private_marker => {
-                return Err(Error::new(
-                    Code::Format,
-                    format!(
-                        "materialized ramdisk carries another private key at {}",
-                        entry.path
-                    ),
-                ));
-            }
-            _ if contains(&data, request.keys.client_public_line.as_bytes()) => {
-                return Err(Error::new(
-                    Code::Format,
-                    format!(
-                        "materialized ramdisk repeats the client key at {}",
-                        entry.path
-                    ),
-                ));
-            }
-            _ => {}
-        }
-    }
-    if !(client && host_private && host_public && marker) {
+    let (host_private_meta, host_private) = file(HOST_PRIVATE_DESTINATION, "host private key")?;
+    require_hfs_meta(&host_private_meta, 0o600, "native host private key")?;
+    if host_private != request.keys.host_private_bytes
+        || !contains(&host_private, b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        || host_private.len() != 419
+    {
         return Err(Error::new(
             Code::Format,
-            "materialized ramdisk lacks a transaction key or recovery marker",
+            "materialized native host private key differs from private run state",
+        ));
+    }
+    let (host_public_meta, host_public) = file(HOST_PUBLIC_DESTINATION, "host public key")?;
+    require_hfs_meta(&host_public_meta, 0o644, "native host public key")?;
+    if host_public != request.keys.host_public_line.as_bytes() || host_public.len() != 106 {
+        return Err(Error::new(
+            Code::Format,
+            "materialized native host public key differs from its keypair",
+        ));
+    }
+    let (marker_meta, marker) = file(RECOVERY_MARKER_DESTINATION, "recovery marker")?;
+    require_hfs_meta(&marker_meta, 0o444, "native recovery marker")?;
+    if marker != recovery_marker {
+        return Err(Error::new(
+            Code::Format,
+            "materialized HFS recovery marker differs from its output member",
+        ));
+    }
+
+    // The fixed-range proof above established that these are the only mutable
+    // windows. Whole-container counts bind each one to exactly one HFS file.
+    require_unique_occurrence(
+        ramdisk,
+        &request.keys.host_private_bytes,
+        "native host private key",
+    )?;
+    require_unique_occurrence(
+        ramdisk,
+        request.keys.client_public_line.as_bytes(),
+        "client public key",
+    )?;
+    require_unique_occurrence(
+        ramdisk,
+        request.keys.host_public_line.as_bytes(),
+        "native host public key",
+    )?;
+    require_unique_occurrence(ramdisk, recovery_marker, "native recovery marker")?;
+    if count_occurrences(ramdisk, b"-----BEGIN OPENSSH PRIVATE KEY-----") != 1
+        || contains(ramdisk, b"-----BEGIN PRIVATE KEY-----")
+        || contains(ramdisk, b"-----BEGIN RSA PRIVATE KEY-----")
+        || contains(ramdisk, b"-----BEGIN EC PRIVATE KEY-----")
+    {
+        return Err(Error::new(
+            Code::Format,
+            "materialized ramdisk carries private key material outside its host key window",
         ));
     }
     Ok(())
@@ -1708,6 +1694,26 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|window| window == needle)
+}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
+fn require_unique_occurrence(haystack: &[u8], needle: &[u8], name: &str) -> Result<()> {
+    if count_occurrences(haystack, needle) != 1 {
+        return Err(Error::new(
+            Code::Format,
+            format!("materialized ramdisk does not carry exactly one {name}"),
+        ));
+    }
+    Ok(())
 }
 
 fn full_sha256(digest: &str) -> bool {
@@ -2351,6 +2357,13 @@ mod tests {
             0o600,
         );
         assert_eq!(fixture.verify().unwrap_err().code, Code::Format);
+    }
+
+    #[test]
+    fn transaction_material_must_occupy_one_container_window() {
+        require_unique_occurrence(b"prefix-key-suffix", b"key", "test key").unwrap();
+        assert!(require_unique_occurrence(b"key-and-key", b"key", "test key").is_err());
+        assert!(require_unique_occurrence(b"no key", b"", "test key").is_err());
     }
 
     #[test]
