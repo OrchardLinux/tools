@@ -49,6 +49,26 @@ pub struct Invocation {
     pub diagnostics: String,
 }
 
+/// One request after canonical encoding and all host-side admission checks.
+/// Its digest is the exact value a coordinator approves and journals before
+/// the same bytes cross the process boundary.
+#[derive(Debug, Clone)]
+pub struct PreparedInvocation {
+    request: Value,
+    bytes: Vec<u8>,
+    binding: RequestBinding,
+}
+
+impl PreparedInvocation {
+    pub fn request_sha256(&self) -> &str {
+        &self.binding.request_sha256
+    }
+
+    pub fn request(&self) -> &Value {
+        &self.request
+    }
+}
+
 /// The three states a mutation status receipt may authorize Orchard to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -165,6 +185,7 @@ struct ProcessOutput {
     stderr: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
 struct RequestBinding {
     request_sha256: String,
     ticket_sha256: Option<String>,
@@ -173,6 +194,12 @@ struct RequestBinding {
 
 /// Runs one canonical request through an authenticated driver bundle.
 pub fn invoke(driver: &Driver, request: &Value, timeout: Duration) -> Result<Invocation> {
+    invoke_prepared(driver, prepare(driver, request)?, timeout)
+}
+
+/// Freezes the canonical bytes and content-addressed request inputs before a
+/// coordinator asks for approval or publishes dispatch intent.
+pub fn prepare(driver: &Driver, request: &Value) -> Result<PreparedInvocation> {
     if driver.protocol != PROTOCOL {
         return Err(format_error(
             "the resize driver uses an unsupported protocol",
@@ -181,8 +208,27 @@ pub fn invoke(driver: &Driver, request: &Value, timeout: Duration) -> Result<Inv
     let request_bytes = canonical_bytes(request)?;
     validate_request(driver, request, &request_bytes)?;
     let binding = bind_request(driver, request)?;
-    let output = run_process(driver, &request_bytes, timeout)?;
-    validate_output(request, &binding, output)
+    Ok(PreparedInvocation {
+        request: request.clone(),
+        bytes: request_bytes,
+        binding,
+    })
+}
+
+/// Invokes exactly one previously prepared request. No file-backed ticket or
+/// SSH receipt is rebound after journal approval.
+pub fn invoke_prepared(
+    driver: &Driver,
+    prepared: PreparedInvocation,
+    timeout: Duration,
+) -> Result<Invocation> {
+    if driver.protocol != PROTOCOL {
+        return Err(format_error(
+            "the resize driver uses an unsupported protocol",
+        ));
+    }
+    let output = run_process(driver, &prepared.bytes, timeout)?;
+    validate_output(&prepared.request, &prepared.binding, output)
 }
 
 /// Extracts and verifies the mutation status bound to the expected operation
@@ -1457,9 +1503,19 @@ mod tests {
             "ssh_config_sha256".into(),
             Value::String(hex_digest(b"Host p105\n  HostName localhost\n")),
         );
+        let prepared = prepare(&driver, &request).unwrap();
         assert_eq!(
             binding.request_sha256,
             hex_digest(&canonical_bytes(&Value::Object(expected)).unwrap())
+        );
+        assert_eq!(prepared.request_sha256(), binding.request_sha256);
+        assert_eq!(prepared.request(), &request);
+
+        std::fs::write(&config, b"Host changed\n  HostName localhost\n").unwrap();
+        assert_eq!(prepared.request_sha256(), binding.request_sha256);
+        assert_ne!(
+            prepare(&driver, &request).unwrap().request_sha256(),
+            binding.request_sha256
         );
 
         request["operation"] = Value::String("ios-prepare".into());
