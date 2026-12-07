@@ -180,6 +180,8 @@ pub struct LinuxRouteBinding {
     pub platform_layer: ContentReceipt,
     pub install_tools: ContentReceipt,
     pub m1n1: ContentReceipt,
+    pub m1n1_revision: String,
+    pub m1n1_source_key: String,
     pub devicetree: MemberReceipt,
     pub storage_fence: MemberReceipt,
     pub authorized_keys_sha256: String,
@@ -1437,6 +1439,8 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
     ] {
         validate_content(content, name)?;
     }
+    require_revision(&routes.linux.m1n1_revision, "Linux m1n1 revision")?;
+    require_sha(&routes.linux.m1n1_source_key, "Linux m1n1 source key")?;
     validate_member(&routes.linux.devicetree, "Linux device tree")?;
     validate_member(&routes.linux.storage_fence, "Linux storage fence")?;
     if routes.linux.storage_fence.path.trim_start_matches('/') != "install/storage-fence" {
@@ -2079,6 +2083,8 @@ mod tests {
                 platform_layer: content("platform-armv7.tar.gz", C),
                 install_tools: content("install-tools.tar.gz", D),
                 m1n1: content("m1n1-armv7.macho", A),
+                m1n1_revision: "e".repeat(40),
+                m1n1_source_key: E.into(),
                 devicetree: member("boot/p105.dtb", B),
                 storage_fence: member("install/storage-fence", A),
                 authorized_keys_sha256: C.into(),
@@ -2912,6 +2918,20 @@ mod tests {
             Code::DeviceChanged
         );
 
+        let revision_directory = temporary.path().join("m1n1-route-swap");
+        let store = Store::create(&revision_directory, expected.clone()).unwrap();
+        drop(store);
+        rewrite_outer_receipt(&revision_directory.join(JOURNAL), |value| {
+            value["journal"]["binding"]["routes"]["linux"]["m1n1_revision"] =
+                Value::String("d".repeat(40));
+        });
+        assert_eq!(
+            Store::open(&revision_directory, &expected)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+
         let mut wrong_revision = binding();
         wrong_revision.routes.linux.orchard_revision = "d".repeat(40);
         assert!(Store::create(&temporary.path().join("revision"), wrong_revision).is_err());
@@ -2927,6 +2947,20 @@ mod tests {
         let mut missing_provider = binding();
         missing_provider.routes.native.provider.repository.clear();
         assert!(Store::create(&temporary.path().join("provider"), missing_provider).is_err());
+
+        let mut missing_m1n1_source = binding();
+        missing_m1n1_source.routes.linux.m1n1_source_key.clear();
+        assert!(
+            Store::create(&temporary.path().join("m1n1-source"), missing_m1n1_source,).is_err()
+        );
+
+        let mut missing_m1n1_revision = binding();
+        missing_m1n1_revision.routes.linux.m1n1_revision.clear();
+        assert!(Store::create(
+            &temporary.path().join("m1n1-revision"),
+            missing_m1n1_revision,
+        )
+        .is_err());
     }
 
     #[test]
