@@ -45,6 +45,8 @@ pub fn said(bytes: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qualification {
     pub boot_id: String,
+    pub kernel_boot_id: String,
+    pub ready_boot_id: String,
     pub ready_sha256: String,
     pub shell_pid: u32,
     pub shell_uid: u32,
@@ -55,6 +57,7 @@ pub struct Qualification {
     pub linux_bytes: u64,
     pub initrd_bytes: u64,
     pub devicetree_bytes: u64,
+    pub chosen: BTreeMap<String, String>,
     pub root_device: String,
     pub root_filesystem: String,
     pub boot_device: String,
@@ -341,6 +344,8 @@ fn validate_session(
     }
     Ok(Qualification {
         boot_id: ready_line_boot_id.to_owned(),
+        kernel_boot_id: evidence.kernel_boot_id,
+        ready_boot_id: evidence.ready.boot_id,
         ready_sha256: evidence.ready.sha256,
         shell_pid: evidence.ready.shell_pid,
         shell_uid: evidence.ready.shell_uid,
@@ -351,6 +356,7 @@ fn validate_session(
         linux_bytes,
         initrd_bytes,
         devicetree_bytes,
+        chosen: evidence.chosen,
         root_device: root.source.clone(),
         root_filesystem: root.fstype.clone(),
         boot_device: boot.source.clone(),

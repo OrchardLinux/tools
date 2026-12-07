@@ -4,6 +4,7 @@ pub mod coordinator;
 pub mod convert;
 pub mod entry;
 pub mod journal;
+pub mod launch_receipt;
 pub mod native_materialization;
 pub mod native_materializer;
 pub mod native_provider;

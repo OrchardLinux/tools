@@ -1323,7 +1323,7 @@ pub fn mutation_ledger_key(
     Ok(hex_digest(&canonical_bytes(&value)?))
 }
 
-fn validate_journal(journal: &Journal) -> Result<()> {
+pub(super) fn validate_journal(journal: &Journal) -> Result<()> {
     validate_binding(&journal.binding)?;
     if let Some(plan) = &journal.plan {
         require_sha(&plan.plan_id, "plan ID")?;

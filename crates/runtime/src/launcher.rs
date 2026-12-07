@@ -199,8 +199,12 @@ mod tests {
         LaunchReceipt {
             board: "p105".into(),
             unit: "001122aabbcc".into(),
+            installed_location: "0x2110000".into(),
+            installed_product: Some("Orchard Linux".into()),
             ready_path: "/run/omarchy-session/ready.json".into(),
             boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
+            kernel_boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
+            ready_boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
             ready_sha256: "c".repeat(64),
             shell_pid: 321,
             shell_uid: 1000,
@@ -211,6 +215,14 @@ mod tests {
             linux_bytes: 100,
             initrd_bytes: 200,
             devicetree_bytes: 300,
+            chosen: [
+                ("orchard,m1n1-bls-entry".into(), "omarchy-a".into()),
+                ("orchard,m1n1-sftl-map-runs".into(), "42".into()),
+                ("orchard,m1n1-linux-bytes".into(), "100".into()),
+                ("orchard,m1n1-initrd-bytes".into(), "200".into()),
+                ("orchard,m1n1-devicetree-bytes".into(), "300".into()),
+            ]
+            .into(),
             root_device: "/dev/applesftl0p3".into(),
             root_filesystem: "ext4".into(),
             boot_device: "/dev/applesftl0p4".into(),
