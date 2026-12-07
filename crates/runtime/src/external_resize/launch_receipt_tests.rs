@@ -481,6 +481,7 @@ fn install_guard_persists_beside_its_locked_completed_journal() {
     let temporary = tempfile::tempdir().unwrap();
     let directory = temporary.path().join("run");
     let store = complete_store(&directory, "12345678-1234-4234-8234-123456789abc");
+    let expected_completion = store.completed_run_receipt().unwrap();
     let expected_route = store.journal().binding.routes.linux.clone();
     let guard = InstallGuard::new(
         store,
@@ -488,6 +489,7 @@ fn install_guard_persists_beside_its_locked_completed_journal() {
         identity(Operation::OrchardInstall),
     )
     .unwrap();
+    assert_eq!(guard.completed_run_receipt().unwrap(), expected_completion);
     assert_eq!(guard.retained_linux_route().unwrap(), expected_route);
 
     let journal = guard.journal().unwrap();

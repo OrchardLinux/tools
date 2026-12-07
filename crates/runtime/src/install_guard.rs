@@ -2,9 +2,9 @@
 
 use crate::external_resize::convert::{self, CollectedTicket};
 use crate::external_resize::journal::{
-    Attempt, DispatchBinding, IdentityBinding, InstallLayoutBinding, Journal, LinuxRouteBinding,
-    Operation, Phase, PhaseState, RunOutcome, Store, TargetBinding, TerminalBinding,
-    TerminalOutcome,
+    Attempt, CompletedRunReceipt, DispatchBinding, IdentityBinding, InstallLayoutBinding, Journal,
+    LinuxRouteBinding, Operation, Phase, PhaseState, RunOutcome, Store, TargetBinding,
+    TerminalBinding, TerminalOutcome,
 };
 use crate::external_resize::launch_receipt::{self, QualificationReceipt};
 use crate::install_plan_digest::Guard as DigestGuard;
@@ -359,6 +359,25 @@ impl InstallGuard {
             Err(refused(
                 "the guarded Orchard install has no completed receiver evidence",
             ))
+        }
+    }
+
+    /// Issues the directory-bound capability which permits the target run
+    /// registry to retain this completed install for autonomous qualification.
+    pub fn completed_run_receipt(&self) -> Result<CompletedRunReceipt> {
+        let state = self.lock()?;
+        require_unpoisoned(&state)?;
+        if !state.journal.completed() || !state.durable_complete {
+            return Err(refused(
+                "the guarded Orchard install has no completed receiver evidence",
+            ));
+        }
+        match &state.journal {
+            JournalBackend::Store(store) => store.completed_run_receipt(),
+            #[cfg(test)]
+            JournalBackend::Test(_) => Err(refused(
+                "the in-memory install journal cannot complete a run registry",
+            )),
         }
     }
 
@@ -1052,6 +1071,7 @@ mod tests {
             "{repeated}"
         );
         assert!(guard.require_complete().is_err());
+        assert!(guard.completed_run_receipt().is_err());
     }
 
     #[test]
@@ -1106,6 +1126,18 @@ mod tests {
         };
         let guard = InstallGuard::test(ticket(), target(), identity(), journal);
         guard.require_complete().unwrap();
+        assert_eq!(
+            guard.completed_run_receipt().unwrap_err().code,
+            Code::Refused
+        );
+    }
+
+    #[test]
+    fn an_active_install_cannot_complete_a_run_registry() {
+        assert_eq!(
+            guard().completed_run_receipt().unwrap_err().code,
+            Code::Refused
+        );
     }
 
     #[test]
