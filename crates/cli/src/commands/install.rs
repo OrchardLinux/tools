@@ -62,8 +62,26 @@ pub struct InstallArgs {
         long,
         value_enum,
         value_name = "MODE",
-        conflicts_with_all = ["split", "no_split", "disk", "demo"],
-        requires_all = ["device", "ecid"]
+        conflicts_with_all = [
+            "split",
+            "no_split",
+            "disk",
+            "demo",
+            "remove_snapshot",
+            "boot",
+            "busy_cpu",
+            "access",
+            "ios",
+            "apple_id",
+            "apple_password_file",
+            "palera1n_version",
+            "port_reset",
+            "ibss",
+            "autogo",
+            "m1n1",
+            "kernel"
+        ],
+        requires_all = ["device", "ecid", "launch"]
     )]
     pub resize: Option<ResizeMode>,
     /// iPadOS 12 to 14: remove its system snapshot without asking (restarting
@@ -2831,11 +2849,66 @@ mod tests {
         assert!(args.kernel.is_none());
 
         assert!(install_args(&["omarchy-a", "--resize", "auto", "--device", "p105"]).is_none());
+        assert!(install_args(&[
+            "omarchy-a",
+            "--resize",
+            "auto",
+            "--ecid",
+            "1",
+            "--device",
+            "p105",
+        ])
+        .is_none());
         assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--split"]).is_none());
         assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--no-split"]).is_none());
         assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--disk"]).is_none());
         assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--demo"]).is_none());
         assert!(install_args(&["omarchy-a", "--resize", "manual", "--ecid", "1", "--device", "p105"]).is_none());
+
+        for override_flag in [
+            "--remove-snapshot",
+            "--busy-cpu",
+            "--ibss",
+            "--autogo",
+        ] {
+            assert!(install_args(&[
+                "omarchy-a",
+                "--resize",
+                "auto",
+                "--ecid",
+                "1",
+                "--device",
+                "p105",
+                "--launch",
+                override_flag,
+            ])
+            .is_none());
+        }
+        for (flag, value) in [
+            ("--boot", "ibss"),
+            ("--access", "palera1n"),
+            ("--ios", "9.3.5"),
+            ("--apple-id", "person@example.invalid"),
+            ("--apple-password-file", "secret"),
+            ("--palera1n-version", "3"),
+            ("--port-reset", "1"),
+            ("--m1n1", "m1n1.macho"),
+            ("--kernel", "linux"),
+        ] {
+            assert!(install_args(&[
+                "omarchy-a",
+                "--resize",
+                "auto",
+                "--ecid",
+                "1",
+                "--device",
+                "p105",
+                "--launch",
+                flag,
+                value,
+            ])
+            .is_none());
+        }
     }
 
     #[test]
