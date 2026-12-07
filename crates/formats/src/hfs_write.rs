@@ -488,7 +488,7 @@ mod tests {
             assert_eq!(b, w, "{}", w.path);
         }
         assert_eq!(volume.read("many/file-299").unwrap(), vec![299u16 as u8; 5299]);
-        assert_eq!(volume.entry("/bin/tool").unwrap(), want[2]);
+        assert_eq!(volume.file_entry("/bin/tool").unwrap(), want[2]);
     }
 
     #[test]

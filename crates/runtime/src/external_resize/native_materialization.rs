@@ -7,8 +7,9 @@ use orchard_formats::hfs::{Kind as HfsKind, Volume};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -558,48 +559,66 @@ fn verify_with_pins(
     verify_output_header(&manifest, provider, request, ramdisk_contract)?;
     let inventory = verify_output_inventory(output, &manifest.files)?;
     let host_key = required_member(
-        &inventory,
+        &inventory.members,
         "etc/ssh/ssh_host_ed25519_key.pub",
         0o644,
         "native host public key",
     )?;
     let inputs = Inputs {
-        ios_kloader: required_member(&inventory, "inputs/kloader", 0o755, "native iOS kloader")?,
-        ibss_raw: required_member(&inventory, "inputs/iBSS.raw", 0o644, "native raw iBSS")?,
-        ibec_raw: required_member(&inventory, "inputs/iBEC.raw", 0o644, "native raw iBEC")?,
+        ios_kloader: required_member(
+            &inventory.members,
+            "inputs/kloader",
+            0o755,
+            "native iOS kloader",
+        )?,
+        ibss_raw: required_member(
+            &inventory.members,
+            "inputs/iBSS.raw",
+            0o644,
+            "native raw iBSS",
+        )?,
+        ibec_raw: required_member(
+            &inventory.members,
+            "inputs/iBEC.raw",
+            0o644,
+            "native raw iBEC",
+        )?,
         ramdisk: required_member(
-            &inventory,
+            &inventory.members,
             "inputs/ramdisk.dmg",
             0o600,
             "native private ramdisk",
         )?,
         devicetree_img3: required_member(
-            &inventory,
+            &inventory.members,
             "inputs/devicetree.img3",
             0o644,
             "native device tree",
         )?,
         kernelcache_img3: required_member(
-            &inventory,
+            &inventory.members,
             "inputs/kernelcache.img3",
             0o644,
             "native kernelcache",
         )?,
         recovery_marker: required_member(
-            &inventory,
+            &inventory.members,
             "inputs/recovery-marker",
             0o644,
             "native recovery marker",
         )?,
     };
-    if inventory.len() != 8 {
+    if inventory.members.len() != 8 || inventory.contents.len() != 8 {
         return Err(Error::new(
             Code::Format,
             "native materialization contains files outside its canonical inventory",
         ));
     }
     verify_fixed_members(&inputs, pins, require_qualified_ibec)?;
-    let host_bytes = fs::read(output.join(&host_key.path)).context(&host_key.path)?;
+    let host_bytes = inventory
+        .contents
+        .get(&host_key.path)
+        .expect("verified inventory has host key bytes");
     if host_bytes != request.keys.host_public_line.as_bytes()
         || host_key.bytes != 106
         || host_key.sha256 != request.keys.host_public_sha256
@@ -609,10 +628,14 @@ fn verify_with_pins(
             "materialized host public key differs from the transaction key",
         ));
     }
-    let ramdisk_bytes =
-        fs::read(output.join(&inputs.ramdisk.path)).context(&inputs.ramdisk.path)?;
-    let recovery_marker_bytes = fs::read(output.join(&inputs.recovery_marker.path))
-        .context(&inputs.recovery_marker.path)?;
+    let ramdisk_bytes = inventory
+        .contents
+        .get(&inputs.ramdisk.path)
+        .expect("verified inventory has ramdisk bytes");
+    let recovery_marker_bytes = inventory
+        .contents
+        .get(&inputs.recovery_marker.path)
+        .expect("verified inventory has recovery marker bytes");
     require_member_bytes(&inputs.ramdisk, &ramdisk_bytes, "native private ramdisk")?;
     require_member_bytes(
         &inputs.recovery_marker,
@@ -623,8 +646,14 @@ fn verify_with_pins(
         .sources
         .get("base_ramdisk")
         .ok_or_else(|| Error::new(Code::Format, "materialization request has no base ramdisk"))?;
-    let base_bytes = fs::read(&base.path).context(base.path.display())?;
-    if base_bytes.len() as u64 != base.size || sha256(&base_bytes) != base.sha256 {
+    let base_bytes = read_exact_file(
+        &base.path,
+        0o600,
+        base.size,
+        base.size,
+        "native base ramdisk",
+    )?;
+    if sha256(&base_bytes) != base.sha256 {
         return Err(Error::new(
             Code::Format,
             "native base ramdisk changed while materialization was verified",
@@ -633,14 +662,14 @@ fn verify_with_pins(
     verify_changed_ranges(
         &manifest.ramdisk,
         &base_bytes,
-        &ramdisk_bytes,
-        &recovery_marker_bytes,
+        ramdisk_bytes,
+        recovery_marker_bytes,
         request,
         ramdisk_contract,
     )?;
     verify_hfs(
-        &ramdisk_bytes,
-        &recovery_marker_bytes,
+        ramdisk_bytes,
+        recovery_marker_bytes,
         request,
         ramdisk_contract,
     )?;
@@ -792,10 +821,15 @@ fn verify_output_header(
     Ok(())
 }
 
+struct VerifiedInventory {
+    members: BTreeMap<String, Member>,
+    contents: BTreeMap<String, Vec<u8>>,
+}
+
 fn verify_output_inventory(
     output: &Path,
     files: &[OutputFile],
-) -> Result<BTreeMap<String, Member>> {
+) -> Result<VerifiedInventory> {
     if files.len() != 8 {
         return Err(Error::new(
             Code::Format,
@@ -803,6 +837,7 @@ fn verify_output_inventory(
         ));
     }
     let mut inventory = BTreeMap::new();
+    let mut contents = BTreeMap::new();
     let mut expected_directories = BTreeSet::new();
     for file in files {
         if !plain_relative_path(&file.path)
@@ -828,6 +863,7 @@ fn verify_output_inventory(
             &file.path,
         )?;
         if sha256(&bytes) != file.sha256
+            || contents.insert(file.path.clone(), bytes).is_some()
             || inventory
                 .insert(
                     file.path.clone(),
@@ -910,7 +946,10 @@ fn verify_output_inventory(
             "native materialization inventory is incomplete",
         ));
     }
-    Ok(inventory)
+    Ok(VerifiedInventory {
+        members: inventory,
+        contents,
+    })
 }
 
 fn required_member(
@@ -995,9 +1034,14 @@ fn verify_changed_ranges(
             "materialization request has no recovery marker source",
         )
     })?;
-    let base_marker = fs::read(&marker_source.path).context(marker_source.path.display())?;
-    if base_marker.len() as u64 != marker_source.size
-        || recovery_marker.len() != base_marker.len()
+    let base_marker = read_exact_file(
+        &marker_source.path,
+        0o600,
+        marker_source.size,
+        marker_source.size,
+        "native recovery marker source",
+    )?;
+    if recovery_marker.len() != base_marker.len()
         || sha256(&base_marker) != contract.recovery_marker_before_sha256
     {
         return Err(Error::new(
@@ -1177,7 +1221,7 @@ fn verify_hfs(
         )
     })?;
     let mut file = |path: &str, name: &str| {
-        let entry = volume.entry(path).map_err(|error| {
+        let entry = volume.file_entry(path).map_err(|error| {
             Error::new(
                 Code::Format,
                 format!("materialized ramdisk {name} cannot be read: {error}"),
@@ -1498,7 +1542,12 @@ fn read_key_file(path: &Path, size: usize, private: bool, name: &str) -> Result<
             format!("{name} path is not absolute"),
         ));
     }
-    let metadata = fs::symlink_metadata(path).context(path.display())?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context(path.display())?;
+    let metadata = file.metadata().context(path.display())?;
     if !metadata.file_type().is_file()
         || metadata.file_type().is_symlink()
         || !owned_regular(&metadata)
@@ -1511,14 +1560,26 @@ fn read_key_file(path: &Path, size: usize, private: bool, name: &str) -> Result<
             format!("{name} has unsafe type, size, or mode"),
         ));
     }
-    fs::read(path).context(path.display())
+    let mut bytes = Vec::with_capacity(size);
+    file.read_to_end(&mut bytes).context(path.display())?;
+    if bytes.len() != size {
+        return Err(Error::new(
+            Code::Format,
+            format!("{name} changed size while it was read"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn derive_public_key(private: &Path) -> Result<String> {
-    let mut command = Command::new("ssh-keygen");
+    let mut command = Command::new("/usr/bin/ssh-keygen");
     command
         .args(["-y", "-f"])
         .arg(private)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1614,7 +1675,12 @@ fn utf8_absolute(path: &Path, name: &str) -> Result<String> {
 }
 
 fn read_exact_file(path: &Path, mode: u32, least: u64, most: u64, name: &str) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path).context(path.display())?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context(path.display())?;
+    let metadata = file.metadata().context(path.display())?;
     if !metadata.file_type().is_file()
         || metadata.file_type().is_symlink()
         || !owned_regular(&metadata)
@@ -1627,7 +1693,18 @@ fn read_exact_file(path: &Path, mode: u32, least: u64, most: u64, name: &str) ->
             format!("{name} has unsafe type, size, or mode"),
         ));
     }
-    fs::read(path).context(path.display())
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.by_ref()
+        .take(most.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context(path.display())?;
+    if (bytes.len() as u64) < least || (bytes.len() as u64) > most {
+        return Err(Error::new(
+            Code::Format,
+            format!("{name} changed size while it was read"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn require_directory(path: &Path, mode: u32, name: &str) -> Result<()> {

@@ -349,7 +349,7 @@ impl<D: Disk> Volume<D> {
     /// One catalog entry at `path`, including its metadata and contents.
     /// This targeted lookup does not depend on unrelated reserved or hard-link
     /// records elsewhere in the catalog.
-    pub fn entry(&mut self, path: &str) -> Result<Entry> {
+    pub fn file_entry(&mut self, path: &str) -> Result<Entry> {
         let record = self.lookup(path)?;
         let mut meta = Meta::parse(&record)?;
         let kind = self.kind(&record, &meta)?;
