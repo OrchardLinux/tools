@@ -228,14 +228,12 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     Ok(handle)
 }
 
-/// Starts the driver on its own thread. Fails before starting when the
-/// board data can't be had (no `--data`, no network and nothing cached).
+/// Prepares the driver's channel and executor. Board data is opened at
+/// [`PreparedDriver::start`] after any coordinator has frozen its source.
 pub fn prepare(options: Options) -> Result<PreparedDriver> {
     crate::flags::log_active();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
-    open_prepared_catalog(&executor)?;
-    executor.check_boot()?;
     Ok(PreparedDriver {
         state: Some(PreparedState {
             options,
@@ -257,7 +255,10 @@ fn start_prepared(state: PreparedState, observer: impl Observer) -> Result<Handl
         receiver: rx,
         executor,
     } = state;
+    executor.require_frozen_board_data_if_present()?;
     let catalog = open_prepared_catalog(&executor)?;
+    executor.check_boot()?;
+    executor.require_frozen_board_data_if_present()?;
     let handle = Handle { events: tx.clone(), executor: executor.clone(), install_guard: options.install_guard.clone() };
     let install_guard = options.install_guard.clone();
     let driver = Driver {
@@ -1011,6 +1012,12 @@ mod prepared_tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    struct TestObserver;
+
+    impl Observer for TestObserver {
+        fn changed(&mut self, _flow: &Flow) {}
+    }
+
     fn fixture() -> (tempfile::TempDir, Options, PathBuf, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
@@ -1112,6 +1119,24 @@ mod prepared_tests {
         let state = prepared.take_state().unwrap();
         let catalog = open_prepared_catalog(&state.executor).unwrap();
         assert_eq!(catalog.root(), snapshot.root());
+    }
+
+    #[test]
+    fn prepared_driver_refuses_frozen_data_drift_before_jobs_start() {
+        let (root, options, _index, _cache) = fixture();
+        let prepared = prepare(options).unwrap();
+        let executor = prepared.executor();
+        let run = root.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot = executor.freeze_board_data(&run).unwrap();
+        fs::write(snapshot.root().join("devices/test/device.toml"), b"changed").unwrap();
+
+        let error = match prepared.start(TestObserver) {
+            Ok(_) => panic!("a prepared driver started with changed board data"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, Code::DeviceChanged);
     }
 }
 

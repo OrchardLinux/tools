@@ -539,6 +539,33 @@ impl Executor {
     /// Published data is unpacked from its verified archive, bypassing the
     /// mutable shared extraction cache.
     pub fn freeze_board_data(&self, run_directory: &Path) -> Result<crate::board_data_snapshot::Snapshot> {
+        let receipt = match &self.explicit_data {
+            Some(_) => None,
+            None => Some(self.board_data_receipt()?),
+        };
+        self.freeze_board_data_with_receipt(run_directory, receipt)
+    }
+
+    /// Freezes the board data selected by an exact retained release view.
+    /// P105 callers pass the ARMv7 snapshot so a combined index cannot fall
+    /// back to its default architecture's board data.
+    pub fn freeze_board_data_for_release(&self, release: &ReleaseSnapshot, run_directory: &Path) -> Result<crate::board_data_snapshot::Snapshot> {
+        let retained = self.release.lock().expect("release lock").as_ref() == Some(release)
+            || self.release_arm.lock().expect("arm release lock").as_ref() == Some(release);
+        if !retained {
+            return Err(Error::new(Code::DeviceChanged, "the board-data release snapshot is not retained by this executor"));
+        }
+        let receipt = match &self.explicit_data {
+            Some(_) => None,
+            None => Some(match &release.release.board_data {
+                Some(receipt) => receipt.clone(),
+                None => self.orchard_tools()?.board_data,
+            }),
+        };
+        self.freeze_board_data_with_receipt(run_directory, receipt)
+    }
+
+    fn freeze_board_data_with_receipt(&self, run_directory: &Path, receipt: Option<Receipt>) -> Result<crate::board_data_snapshot::Snapshot> {
         let expected_root = run_directory.join("board-data");
         let mut held = self.board_data_snapshot.lock().expect("board data snapshot lock");
         if let Some(snapshot) = held.as_ref() {
@@ -549,12 +576,21 @@ impl Executor {
             if self.data.lock().expect("data lock").as_ref() != Some(&expected_root) {
                 return Err(Error::new(Code::DeviceChanged, "the executor's frozen board-data path changed"));
             }
+            if let Some(receipt) = &receipt {
+                let expected = crate::board_data_snapshot::SourceReceipt::Archive {
+                    bytes: receipt.bytes,
+                    sha256: receipt.sha256.clone(),
+                };
+                if snapshot.receipt().source != expected {
+                    return Err(Error::new(Code::DeviceChanged, "the frozen board data names another release archive"));
+                }
+            }
             return Ok(snapshot.clone());
         }
         let snapshot = match &self.explicit_data {
             Some(source) => crate::board_data_snapshot::freeze_explicit(source, run_directory)?,
             None => {
-                let receipt = self.board_data_receipt()?;
+                let receipt = receipt.ok_or_else(|| Error::new(Code::NotFound, "the board-data release receipt is missing"))?;
                 let archive = self.download(&receipt)?;
                 crate::board_data_snapshot::freeze_archive(&archive, receipt.bytes, &receipt.sha256, run_directory)?
             }
@@ -572,6 +608,18 @@ impl Executor {
         if snapshot.receipt() != expected {
             return Err(Error::new(Code::DeviceChanged, "the prepared board-data receipt changed"));
         }
+        if self.data.lock().expect("data lock").as_ref().map(PathBuf::as_path) != Some(snapshot.root()) {
+            return Err(Error::new(Code::DeviceChanged, "the executor's frozen board-data path changed"));
+        }
+        snapshot.require_unchanged()
+    }
+
+    /// Reauthenticates a frozen tree when this executor has one. Ordinary
+    /// launch and install flows without a coordinator retain their existing
+    /// board-data behavior.
+    pub fn require_frozen_board_data_if_present(&self) -> Result<()> {
+        let held = self.board_data_snapshot.lock().expect("board data snapshot lock");
+        let Some(snapshot) = held.as_ref() else { return Ok(()) };
         if self.data.lock().expect("data lock").as_ref().map(PathBuf::as_path) != Some(snapshot.root()) {
             return Err(Error::new(Code::DeviceChanged, "the executor's frozen board-data path changed"));
         }
@@ -662,6 +710,12 @@ impl Executor {
     /// for `board`. Repeated calls return the first resolved snapshot.
     pub fn release_snapshot_for(&self, board: &str) -> Result<ReleaseSnapshot> {
         self.load_release_snapshot(self.is_arm(board))
+    }
+
+    /// The retained 32-bit release view for a board whose architecture has
+    /// already been fixed by a target-bound coordinator.
+    pub fn release_snapshot_arm(&self) -> Result<ReleaseSnapshot> {
+        self.load_release_snapshot(true)
     }
 
     /// Whether a board's chip is one of the 32-bit ones.
@@ -825,12 +879,15 @@ pub fn unpack_board_data(archive: &[u8], dir: &Path) -> Result<()> {
     let mut tar = Vec::new();
     flate2::read::GzDecoder::new(archive).take(256 << 20).read_to_end(&mut tar)?;
     let files = orchard_formats::tar::read(&tar)?.files;
-    let mut kept = 0;
+    let mut kept = 0usize;
     for file in files {
         let path = file.path.trim_start_matches("./");
         let plain = !path.is_empty() && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
         if !plain || !BOARD_DATA.iter().any(|k| path == k.trim_end_matches('/') || path.starts_with(k)) {
             continue;
+        }
+        if kept >= crate::board_data_snapshot::MAX_FILES {
+            return Err(Error::new(Code::TooLarge, "board-data archive contains too many files"));
         }
         let target = dir.join(path);
         std::fs::create_dir_all(target.parent().unwrap())?;
@@ -1142,6 +1199,60 @@ mod tests {
             b"qualified"
         );
         snapshot.require_unchanged().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p105_freeze_uses_the_retained_armv7_release_board_data() {
+        let dir = std::env::temp_dir().join(format!("arm-board-data-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let board_data = |name: &str| {
+            let archive = gz(&[
+                Entry { path: "devices/p105/device.toml", mode: 0o644, data: name.as_bytes() },
+                Entry { path: "chips/s5l8942x.toml", mode: 0o644, data: b"chip" },
+                Entry { path: "platforms/apple-armv7.toml", mode: 0o644, data: b"platform" },
+            ]);
+            let path = dir.join(format!("{name}-board-data.tar.gz"));
+            std::fs::write(&path, &archive).unwrap();
+            Receipt { url: format!("file://{}", path.display()), bytes: archive.len() as u64, sha256: hex(&Sha256::digest(&archive)), expanded_bytes: None }
+        };
+        let default_data = board_data("default");
+        let arm_data = board_data("armv7");
+        let asset = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        let receipt_text = |receipt: &Receipt| format!("url = \"{}\"\nbytes = {}\nsha256 = \"{}\"\n", receipt.url, receipt.bytes, receipt.sha256);
+        let release = |name: &str, board_data: &Receipt| {
+            let manifest = format!(
+                "schema = 2\nkind = \"orchard.install\"\nname = \"{name}\"\nversion = \"1\"\n[root]\n{}[root.map]\n{}[install_tools]\n{}[board_data]\n{}[platforms.armv7]\nboards = [\"p105\"]\n[platforms.armv7.layer]\n{}",
+                asset("root"), asset("map"), asset("tools"), receipt_text(board_data), asset("layer")
+            );
+            let path = dir.join(format!("{name}.toml"));
+            std::fs::write(&path, &manifest).unwrap();
+            Receipt { url: format!("file://{}", path.display()), bytes: manifest.len() as u64, sha256: hex(&Sha256::digest(manifest.as_bytes())), expanded_bytes: None }
+        };
+        let default_release = release("Default", &default_data);
+        let arm_release = release("Armv7", &arm_data);
+        let index = format!(
+            "schema = 2\nkind = \"orchard.index\"\n[release]\n{}[releases.armv7]\n{}",
+            receipt_text(&default_release), receipt_text(&arm_release)
+        );
+        let index_path = dir.join("index.toml");
+        std::fs::write(&index_path, index).unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let executor = Executor::new(None, &dir.join("cache"), events)
+            .with_index(&format!("file://{}", index_path.display()));
+        assert_eq!(executor.load_release_snapshot(false).unwrap().release.name, "Default");
+        let arm = executor.release_snapshot_arm().unwrap();
+        assert_eq!(arm.release.name, "Armv7");
+        let run = dir.join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let snapshot = executor.freeze_board_data_for_release(&arm, &run).unwrap();
+        assert_eq!(
+            std::fs::read(snapshot.root().join("devices/p105/device.toml")).unwrap(),
+            b"armv7"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
