@@ -18,9 +18,15 @@ The boot ROM's DFU protocol.
 | `dfu reset` | resets the device's USB port |
 
 On a device running Orchard Linux (a RAM payload or an installed system),
-`dfu enter` shows the full button steps for its model and waits: Linux cannot
-restart into DFU mode, and the boot ROM only enters it from the buttons.
-`orchard run` guides there too.
+`dfu enter` restarts it into recovery mode and guides it on from there, as
+from iOS. The boot ROM only enters DFU mode from the buttons, but iBoot stops
+in recovery mode when its `auto-boot` setting is off: Orchard sets it off in
+the NVRAM on the device's storage (as root: the payload's serial console, or
+`sudo -n` over the system's SSH) and restarts it. It writes only an 8 KiB
+namespace that holds one whole, checked NVRAM bank, and switches auto-boot on
+again once the device is in recovery mode. Where it can't (no SSH access,
+sudo asks for a password, the kernel refuses the write), nothing changed and
+it shows the full button steps instead. `orchard run` guides there too.
 
 ## recovery
 

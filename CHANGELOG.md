@@ -11,11 +11,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
-- `orchard dfu enter` now guides a device running Orchard Linux (a RAM
-  payload or an installed system) into DFU mode: it shows the model's button
-  steps and waits there, instead of ending at "Linux is running". Linux
-  cannot enter DFU mode by itself, so the full button hold is still needed.
-  `orchard run` guides the same way.
+- `orchard dfu enter` now takes a device running Orchard Linux (a RAM
+  payload or an installed system) into DFU mode, instead of ending at "Linux
+  is running": it restarts the device into recovery mode and guides it on
+  from there with the short button steps, as from iOS. Where it can't
+  restart it (an installed system that this computer can't sign in to, or
+  whose sudo asks for a password), it shows the full button steps. `orchard
+  run` does the same.
 
 ## [0.3.23] - 2026-12-07
 

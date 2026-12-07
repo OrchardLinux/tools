@@ -680,6 +680,9 @@ pub enum Effect {
     RestartFromRecovery(DeviceId),
     /// Send a device running iOS into recovery mode.
     EnterRecovery(DeviceId),
+    /// Restart a device running Orchard Linux (a RAM payload or an installed
+    /// system) into recovery mode: iBoot's auto-boot off, then a restart.
+    RestartLinuxIntoRecovery(DeviceId),
     /// Sign the helper app and install it on the device running iOS.
     InstallHelper(DeviceId),
     /// The same, also where a copy that is still good should be there: the
@@ -2130,6 +2133,8 @@ fn to_dfu(device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect
     let id = device.id.clone();
     let effects = match at {
         Some(UsbMode::Normal) => vec![Effect::EnterRecovery(id)],
+        // Only `orchard dfu enter` goes on from Linux (rules::found).
+        Some(UsbMode::Installed) => vec![Effect::RestartLinuxIntoRecovery(id)],
         _ => Vec::new(),
     };
     (dfu_round(device, why, at), effects)

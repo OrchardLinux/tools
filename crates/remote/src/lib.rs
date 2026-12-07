@@ -19,6 +19,7 @@
 //! interface ([`proxy`]).
 pub mod access;
 pub mod proxy;
+pub mod recovery;
 pub mod serial;
 pub mod ssh;
 

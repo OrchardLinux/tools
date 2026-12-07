@@ -1225,14 +1225,34 @@ impl Shared {
             self.trust_said = false;
             self.stuck_said = false;
         }
+        // Orchard Linux (`orchard dfu enter`): Orchard restarts it into
+        // recovery mode. Where that didn't work nothing changed on it, and
+        // the buttons restart it straight into DFU mode.
+        let from_linux = seen == Some(UsbMode::Installed);
+        if let Some(problem) = flow.enter_problem.as_deref().filter(|_| from_linux && !self.trust_said) {
+            self.trust_said = true;
+            out.term.live(None);
+            out.event(json!({"event": "needs", "action": "buttons", "device": device.name, "why": problem}));
+            out.warn(format!("Orchard couldn't restart it into recovery mode: {problem}"));
+            dfu_block(
+                out,
+                orchard_flow::for_device("Put your iPad in DFU mode"),
+                Some("Linux can't enter DFU mode by itself; the buttons do the restart."),
+                device.sequence,
+                Some(&device.name),
+                wait,
+            );
+            self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: true };
+            return;
+        }
         // Locked, or not trusted yet: the installer keeps asking meanwhile.
-        if flow.enter_problem.is_some() && !self.trust_said {
+        if flow.enter_problem.is_some() && !from_linux && !self.trust_said {
             self.trust_said = true;
             out.event(json!({"event": "needs", "action": "unlock"}));
             out.warn(orchard_flow::for_device("Unlock your iPad and tap Trust, so the installer can restart it."));
         }
         // Where the installer can't restart the device, the person does.
-        if run.is_none() && seen.is_some_and(orchard_flow::rules::user_restarts) && !self.stuck_said {
+        if run.is_none() && !from_linux && seen.is_some_and(orchard_flow::rules::user_restarts) && !self.stuck_said {
             self.stuck_said = true;
             let steps = orchard_flow::restart_steps(device.sequence);
             out.event(json!({"event": "needs", "action": "restart", "device": device.name, "steps": steps}));
@@ -2759,6 +2779,34 @@ mod tests {
     }
 
     #[test]
+    fn dfu_enter_from_linux_restarts_it_and_shows_the_buttons_where_that_fails() {
+        use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "dfu", "enter"]).unwrap();
+        let mut shared = Shared::new(App::Launcher, 0, &cli.global);
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default() };
+        let round = Flow {
+            state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false },
+            ..Flow::new()
+        };
+        shared.dfu_again(&mut out, &round, &device, Again::Install, "", 0, true);
+        let shown = screen.take();
+        // Orchard restarts it: no "restart it normally" for Linux.
+        assert!(!shown.contains("Restart your"), "{shown:?}");
+        let failed = Flow { enter_problem: Some("sudo on the device asks for a password".into()), ..round };
+        shared.dfu_again(&mut out, &failed, &device, Again::Install, "", 0, false);
+        let shown = screen.take();
+        assert!(shown.contains("couldn't restart it into recovery mode: sudo on the device asks for a password"), "{shown:?}");
+        assert!(shown.contains("Hold Home and Power together"), "{shown:?}");
+        assert!(!shown.contains("Trust"), "{shown:?}");
+        assert!(shared.waiting.dfu);
+        // Said once.
+        shared.dfu_again(&mut out, &failed, &device, Again::Install, "", 0, false);
+        assert!(!screen.take().contains("couldn't restart"));
+    }
+
+    #[test]
     fn a_layer_built_here_is_installed_from_its_file() {
         let layer = orchard_build::layer::Layer {
             platform: "apple-a12".into(),
@@ -2928,11 +2976,12 @@ mod tests {
             routes: Routes::default(),
         };
         let options = FlowOptions { stop_in_dfu: true, ..Default::default() };
-        let view = found(App::Launcher, &options, &device, UsbMode::Installed, false);
+        // The install system: Orchard doesn't restart it, the buttons do.
+        let view = found(App::Launcher, &options, &device, UsbMode::Install, false);
         assert_eq!(view.next, Next::LinuxSteps);
         let screen = Screen::default();
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
-        assert!(found_stop(&mut out, &device, UsbMode::Installed, &view, 30).is_none());
+        assert!(found_stop(&mut out, &device, UsbMode::Install, &view, 30).is_none());
         let shown = screen.take();
         assert!(shown.contains("DFU mode"), "{shown:?}");
         assert!(shown.contains("Hold Home and Power together"), "{shown:?}");
