@@ -105,9 +105,19 @@ fn behind_arm(macho: &[u8], payload: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// A clean 32-bit Mach-O build with m1n1's autonomous storage boot request
+/// behind it. With no kernel or device tree in the payload, m1n1 starts the
+/// default Boot Loader Specification entry from main storage.
+pub fn autoboot_arm(macho: &[u8]) -> Result<Vec<u8>> {
+    if !is_macho_arm(macho) {
+        return Err(Error("not m1n1's 32-bit Mach-O build"));
+    }
+    behind_arm(macho, &[b"autoboot=1\n"])
+}
+
 /// What a 32-bit iBEC starts with `bootx`: an IMG3 of type `krnl` holding
 /// `macho` in Apple's LZSS container, unencrypted and unsigned. `macho` is
-/// the 32-bit build as it is, or as [`pack`] left it.
+/// the 32-bit build as it is, or as [`pack`] or [`autoboot_arm`] left it.
 pub fn kernel_image_arm(macho: &[u8]) -> Result<Vec<u8>> {
     if !is_macho_arm(macho) {
         return Err(Error("not m1n1's 32-bit Mach-O build"));
@@ -287,6 +297,41 @@ mod tests {
         let (plain, _) = crate::lzss::decompress(&crate::img3::Image::parse(&alone).unwrap().decode(None).unwrap(), 1 << 20).unwrap();
         assert_eq!(plain.len(), macho.len() + 8);
         assert!(kernel_image_arm(&MACHO_ARM64).is_err());
+    }
+
+    #[test]
+    fn the_32_bit_loader_can_autoboot_from_storage() {
+        let macho = macho_arm();
+        let image = autoboot_arm(&macho).unwrap();
+        let payload = [b"autoboot=1\n".as_slice(), &[0; 8]].concat();
+
+        assert_eq!(&image[macho.len()..], payload);
+        assert_eq!(word(&image, 28 + 28).unwrap() as usize, PAGE);
+        assert_eq!(word(&image, 28 + 36).unwrap() as usize, payload.len());
+
+        let wrapped = kernel_image_arm(&image).unwrap();
+        assert_eq!(&wrapped[..4], b"3gmI");
+        assert_eq!(&wrapped[16..20], b"lnrk");
+        let parsed = crate::img3::Image::parse(&wrapped).unwrap();
+        let (plain, _) = crate::lzss::decompress(&parsed.decode(None).unwrap(), 1 << 20).unwrap();
+        assert_eq!(plain, image);
+    }
+
+    #[test]
+    fn autoboot_needs_a_clean_32_bit_loader() {
+        let image = autoboot_arm(&macho_arm()).unwrap();
+        assert!(
+            autoboot_arm(&image).is_err(),
+            "an image can only be packed once"
+        );
+        assert!(
+            autoboot_arm(&MACHO_ARM64).is_err(),
+            "a 64-bit Mach-O is another format"
+        );
+        assert!(
+            autoboot_arm(b"M1N1").is_err(),
+            "a plain build is another format"
+        );
     }
 
     /// The smallest header `check_dtb` accepts, padded to `size` bytes.
