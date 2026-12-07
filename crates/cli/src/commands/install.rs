@@ -1506,6 +1506,47 @@ fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>
     Ok((index, password, pin))
 }
 
+fn validate_automatic_resize_target(
+    global: &Global,
+    args: &InstallArgs,
+) -> Result<(), (String, String)> {
+    if args.resize != Some(ResizeMode::Auto) {
+        return Ok(());
+    }
+    let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
+    if args.device.as_deref() != Some("p105") {
+        return wrong(
+            "--resize auto currently supports --device p105",
+            "automatic resize device is not p105",
+        );
+    }
+    let Some(ecid) = global.device.ecid.as_deref() else {
+        return wrong(
+            "--resize auto needs the device's canonical --ecid 0x...",
+            "automatic resize has no ECID",
+        );
+    };
+    let Some(hex) = ecid.strip_prefix("0x") else {
+        return wrong(
+            "--resize auto needs the device's canonical --ecid 0x...",
+            "automatic resize ECID is not canonical",
+        );
+    };
+    let Some(value) = u64::from_str_radix(hex, 16).ok().filter(|value| *value != 0) else {
+        return wrong(
+            "--resize auto needs the device's canonical --ecid 0x...",
+            "automatic resize ECID is invalid",
+        );
+    };
+    if format!("0x{value:x}") != ecid {
+        return wrong(
+            "--resize auto needs the device's canonical lowercase --ecid 0x...",
+            "automatic resize ECID is not canonical",
+        );
+    }
+    Ok(())
+}
+
 /// A layer built on this computer, as the platform the runtime installs.
 fn local_platform(layer: &orchard_build::layer::Layer) -> Platform {
     Platform {
@@ -1521,7 +1562,7 @@ fn local_platform(layer: &orchard_build::layer::Layer) -> Platform {
 }
 
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
-    let answers = answers(args);
+    let answers = validate_automatic_resize_target(global, args).and_then(|()| answers(args));
     // A kernel of the person's own is built before the terminal is taken
     // over: the recipes print to stderr as they do for `build`, and stdout
     // stays the events'.
@@ -2815,12 +2856,17 @@ fn not_pwned(out: &mut Out) -> ExitCode {
 mod tests {
     use super::*;
 
-    fn install_args(given: &[&str]) -> Option<InstallArgs> {
+    fn install_cli(given: &[&str]) -> Option<(Global, InstallArgs)> {
         use clap::Parser;
-        match crate::args::Cli::try_parse_from([&["orchard", "install"], given].concat()).map(|cli| cli.command) {
-            Ok(crate::args::Command::Install(args)) => Some(args),
+        let cli = crate::args::Cli::try_parse_from([&["orchard", "install"], given].concat()).ok()?;
+        match cli.command {
+            crate::args::Command::Install(args) => Some((cli.global, args)),
             _ => None,
         }
+    }
+
+    fn install_args(given: &[&str]) -> Option<InstallArgs> {
+        install_cli(given).map(|(_, args)| args)
     }
 
     #[test]
@@ -2915,6 +2961,37 @@ mod tests {
             ])
             .is_none());
         }
+    }
+
+    #[test]
+    fn automatic_external_resize_requires_canonical_p105_identity() {
+        let valid = [
+            "omarchy-a",
+            "--device",
+            "p105",
+            "--ecid",
+            "0x1f5e41c7da8",
+            "--resize",
+            "auto",
+            "--launch",
+        ];
+        let (global, args) = install_cli(&valid).unwrap();
+        validate_automatic_resize_target(&global, &args).unwrap();
+
+        for ecid in ["1f5e41c7da8", "0x01f5e41c7da8", "0x1F5E41C7DA8", "0x0"] {
+            let mut changed = valid;
+            changed[4] = ecid;
+            let (global, args) = install_cli(&changed).unwrap();
+            assert!(validate_automatic_resize_target(&global, &args).is_err());
+        }
+
+        let mut changed = valid;
+        changed[2] = "n841";
+        let (global, args) = install_cli(&changed).unwrap();
+        assert!(validate_automatic_resize_target(&global, &args).is_err());
+
+        let (global, args) = install_cli(&["omarchy-a", "--ecid", "ABC"]).unwrap();
+        validate_automatic_resize_target(&global, &args).unwrap();
     }
 
     #[test]
