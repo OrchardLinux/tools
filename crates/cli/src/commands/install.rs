@@ -34,6 +34,11 @@ enum Exit {
 }
 
 #[derive(clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("device-source")
+        .args(["kernel", "resize"])
+        .multiple(true)
+))]
 pub struct InstallArgs {
     /// The distribution: its name on OrchardLinux, the URL of its release index or
     /// of one release's manifest, or such a file; in a distribution checkout
@@ -50,6 +55,16 @@ pub struct InstallArgs {
     /// Don't resize and don't ask: the system goes into the existing split
     #[arg(long, conflicts_with = "split")]
     pub no_split: bool,
+    /// Prepare the device's storage with its external resize driver before
+    /// installation. P105 supports the automatic end-to-end policy.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        conflicts_with_all = ["split", "no_split", "disk", "demo"],
+        requires_all = ["device", "ecid"]
+    )]
+    pub resize: Option<ResizeMode>,
     /// iPadOS 12 to 14: remove its system snapshot without asking (restarting
     /// first where iPadOS runs from it); asked when not given
     #[arg(long)]
@@ -131,12 +146,19 @@ pub struct InstallArgs {
     pub kernel: Option<PathBuf>,
     /// With --kernel: the board the kernel is built for (default: the
     /// device attached in DFU mode)
-    #[arg(long, value_name = "BOARD", requires = "kernel")]
+    #[arg(long, value_name = "BOARD", requires = "device-source")]
     pub device: Option<String>,
     /// After installation, qualify a fresh autonomous start from DFU and
     /// wait for the installed identity and release ready record
     #[arg(long, conflicts_with = "disk")]
     pub launch: bool,
+}
+
+/// A storage preparation policy selected before the ordinary installer owns
+/// the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ResizeMode {
+    Auto,
 }
 
 /// How the tools that start a device from DFU mode are run.
@@ -2779,6 +2801,32 @@ mod tests {
         // The board is the kernel's; a scripted device installs no kernel.
         assert!(install_args(&["omarchy-a", "--device", "n841"]).is_none());
         assert!(install_args(&["omarchy-a", "--kernel", "linux", "--demo"]).is_none());
+    }
+
+    #[test]
+    fn automatic_external_resize_requires_one_target_and_excludes_legacy_storage_modes() {
+        let args = install_args(&[
+            "omarchy-a",
+            "--device",
+            "p105",
+            "--ecid",
+            "0x1f5e41c7da8",
+            "--resize",
+            "auto",
+            "--launch",
+        ])
+        .unwrap();
+        assert_eq!(args.resize, Some(ResizeMode::Auto));
+        assert_eq!(args.device.as_deref(), Some("p105"));
+        assert!(args.launch);
+        assert!(args.kernel.is_none());
+
+        assert!(install_args(&["omarchy-a", "--resize", "auto", "--device", "p105"]).is_none());
+        assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--split"]).is_none());
+        assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--no-split"]).is_none());
+        assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--disk"]).is_none());
+        assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--demo"]).is_none());
+        assert!(install_args(&["omarchy-a", "--resize", "manual", "--ecid", "1", "--device", "p105"]).is_none());
     }
 
     /// What the terminal was given, shared with the test.
