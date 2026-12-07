@@ -34,7 +34,7 @@ if [ "${1:-}" = "--simulator" ] || [ "${1:-}" = "--check-layout" ]; then
   [ "$1" = "--check-layout" ] || exit 0
   exec ./check-layout.sh "$app" org.orchardlinux.companion
 fi
-RESIZE_APFS_COMMIT=a465d2bca5569808f444971e19a4a6df745eb158
+RESIZE_APFS_COMMIT=46a501aa0315b777def21f73ea48a48cec852cc7
 resize=${RESIZE_APFS:-$PWD/../../worktrees/resize-shared-access}
 [ -d "$resize" ] || { echo "No resize-apfs checkout at $resize (set RESIZE_APFS)" >&2; exit 1; }
 resize=$(cd "$resize" && pwd)
