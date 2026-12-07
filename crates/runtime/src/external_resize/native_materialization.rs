@@ -1233,7 +1233,7 @@ fn verify_hfs(
                 host_public = true;
             }
             RECOVERY_MARKER_DESTINATION => {
-                require_hfs_meta(&entry.meta, 0o600, "native recovery marker")?;
+                require_hfs_meta(&entry.meta, 0o444, "native recovery marker")?;
                 if data != recovery_marker {
                     return Err(Error::new(
                         Code::Format,
@@ -1943,7 +1943,7 @@ mod tests {
                 host_private_template.clone(),
             ),
             file(HOST_PUBLIC_DESTINATION, 0o644, host_public_template.clone()),
-            file(RECOVERY_MARKER_DESTINATION, 0o600, base_marker.clone()),
+            file(RECOVERY_MARKER_DESTINATION, 0o444, base_marker.clone()),
         ];
         let volume = hfs_write::write(
             &entries,
