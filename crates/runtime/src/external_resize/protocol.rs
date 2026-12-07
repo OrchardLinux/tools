@@ -349,6 +349,16 @@ pub fn mutation_status(
                     "the definitive Linux mutation receipt lacks updater evidence",
                 ));
             }
+            let qualified = [
+                receipt.update_request_sha256.is_some(),
+                receipt.update_capabilities_sha256.is_some(),
+                receipt.update_provider.is_some(),
+            ];
+            if qualified.iter().any(|value| *value) && qualified.iter().any(|value| !*value) {
+                return Err(format_error(
+                    "the Linux mutation receipt has partial updater evidence",
+                ));
+            }
             if let Some(provider) = &receipt.update_provider {
                 validate_update_provider(provider)?;
             }
@@ -1256,6 +1266,15 @@ mod tests {
         assert!(status.update_capabilities_sha256.is_none());
         assert!(status.update_provider.is_none());
 
+        receipt["update_request_sha256"] = Value::String(HASH.into());
+        let body = receipt.as_object_mut().unwrap();
+        body.remove("receipt_sha256");
+        let digest = hex_digest(&canonical_bytes(&Value::Object(body.clone())).unwrap());
+        body.insert("receipt_sha256".into(), Value::String(digest));
+        invocation.terminal.result.as_mut().unwrap()["mutationStatus"] = receipt.clone();
+        assert!(mutation_status(&driver, &invocation.terminal, "linux-apply", PLAN).is_err());
+
+        receipt["update_request_sha256"] = Value::Null;
         receipt.as_object_mut().unwrap().remove("update_provider");
         let body = receipt.as_object_mut().unwrap();
         body.remove("receipt_sha256");

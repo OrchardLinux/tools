@@ -7,7 +7,7 @@
 //! requires a fresh, authenticated driver status receipt before work can
 //! continue.
 
-use super::protocol::{MutationState, MutationStatus};
+use super::protocol::{MutationState, MutationStatus, UpdateProvider};
 use orchard_cache::{Code, Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -317,6 +317,9 @@ pub struct StatusBinding {
     pub ledger_key: String,
     pub orchard_recovery_revision: Option<String>,
     pub storage_fence_sha256: Option<String>,
+    pub update_request_sha256: Option<String>,
+    pub update_capabilities_sha256: Option<String>,
+    pub update_provider: Option<UpdateProvider>,
     pub receipt_sha256: String,
 }
 
@@ -855,6 +858,9 @@ impl Store {
             ledger_key: status.ledger_key.clone(),
             orchard_recovery_revision: status.orchard_recovery_revision.clone(),
             storage_fence_sha256: status.storage_fence_sha256.clone(),
+            update_request_sha256: status.update_request_sha256.clone(),
+            update_capabilities_sha256: status.update_capabilities_sha256.clone(),
+            update_provider: status.update_provider.clone(),
             receipt_sha256: status.receipt_sha256.clone(),
         });
         match status.state {
@@ -1769,6 +1775,13 @@ fn validate_status_shape(
         &status.orchard_recovery_revision,
         &status.storage_fence_sha256,
         release,
+    )?;
+    validate_status_updater(
+        operation,
+        status.state.into(),
+        &status.update_request_sha256,
+        &status.update_capabilities_sha256,
+        &status.update_provider,
     )
 }
 
@@ -1809,7 +1822,68 @@ fn validate_recorded_status(
         &status.orchard_recovery_revision,
         &status.storage_fence_sha256,
         release,
+    )?;
+    validate_status_updater(
+        operation,
+        status.state,
+        &status.update_request_sha256,
+        &status.update_capabilities_sha256,
+        &status.update_provider,
     )
+}
+
+fn validate_status_updater(
+    operation: Operation,
+    state: RecordedMutationState,
+    request: &Option<String>,
+    capabilities: &Option<String>,
+    provider: &Option<UpdateProvider>,
+) -> Result<()> {
+    match operation {
+        Operation::IosShrink
+            if request.is_none() && capabilities.is_none() && provider.is_none() =>
+        {
+            Ok(())
+        }
+        Operation::LinuxApply => {
+            require_optional_sha(request, "Linux update request")?;
+            require_optional_sha(capabilities, "Linux update capabilities")?;
+            let present = [
+                request.is_some(),
+                capabilities.is_some(),
+                provider.is_some(),
+            ];
+            if present.iter().any(|value| *value) && present.iter().any(|value| !*value) {
+                return Err(format_error(
+                    "the Linux status has partial updater evidence",
+                ));
+            }
+            if state != RecordedMutationState::InspectionRequired
+                && present.iter().any(|value| !*value)
+            {
+                return Err(format_error(
+                    "the definitive Linux status lacks updater evidence",
+                ));
+            }
+            if let Some(provider) = provider {
+                let valid_dev = provider.dev.split_once(':').is_some_and(|(major, minor)| {
+                    !major.is_empty()
+                        && !minor.is_empty()
+                        && major.bytes().all(|byte| byte.is_ascii_digit())
+                        && minor.bytes().all(|byte| byte.is_ascii_digit())
+                });
+                if provider.name != "applesftl0" || !valid_dev {
+                    return Err(format_error(
+                        "the Linux status names another update provider",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format_error(
+            "the mutation status has the wrong updater evidence",
+        )),
+    }
 }
 
 fn validate_status_evidence(
@@ -3024,6 +3098,14 @@ mod tests {
         let mut other_fence = complete;
         other_fence.storage_fence_sha256 = Some(D.into());
         assert!(validate_status_shape(Operation::LinuxApply, &other_fence, &release).is_err());
+
+        let mut partial = status_with_intent(MutationState::InspectionRequired, "linux-apply", C);
+        partial.update_provider = None;
+        assert!(validate_status_shape(Operation::LinuxApply, &partial, &release).is_err());
+
+        partial.update_request_sha256 = None;
+        partial.update_capabilities_sha256 = None;
+        assert!(validate_status_shape(Operation::LinuxApply, &partial, &release).is_ok());
     }
 
     #[test]
@@ -3074,6 +3156,33 @@ mod tests {
                 resolution(),
             )
             .unwrap();
+        let saved = store.journal().phases[6].attempts[0]
+            .status
+            .as_ref()
+            .unwrap();
+        assert_eq!(saved.update_request_sha256.as_deref(), Some(A));
+        assert_eq!(saved.update_capabilities_sha256.as_deref(), Some(B));
+        assert_eq!(saved.update_provider.as_ref().unwrap().name, "applesftl0");
+        drop(store);
+
+        let reopened = Store::open(&directory, &expected).unwrap();
+        assert_eq!(
+            reopened.journal().phases[6].attempts[0]
+                .status
+                .as_ref()
+                .unwrap()
+                .update_provider
+                .as_ref()
+                .unwrap()
+                .dev,
+            "8:0"
+        );
+        drop(reopened);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][6]["attempts"][0]["status"]["update_provider"]["name"] =
+                Value::String("another-device".into());
+        });
+        assert!(Store::open(&directory, &expected).is_err());
     }
 
     #[test]
