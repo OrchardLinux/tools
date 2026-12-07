@@ -1415,6 +1415,7 @@ mod tests {
                 size: index.len() as u64,
                 sha256: sha256(&index),
             }),
+            native_provider_index: None,
         };
         let (events, _received) = std::sync::mpsc::channel();
         let executor = Executor::new(None, &temporary.path().join("cache"), events);
@@ -1693,6 +1694,7 @@ mod tests {
                 size: index.len() as u64,
                 sha256: sha256(&index),
             }),
+            native_provider_index: None,
         };
         let (events, _received) = std::sync::mpsc::channel();
         let executor = Executor::new(None, &temporary.path().join("cache"), events);

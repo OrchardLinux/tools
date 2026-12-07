@@ -1,5 +1,6 @@
 //! External filesystem-resize drivers selected and authenticated by board data.
 pub mod artifact;
 pub mod journal;
+pub mod native_provider;
 pub mod protocol;
 pub mod transport;

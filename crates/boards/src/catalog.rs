@@ -57,6 +57,8 @@ pub struct Resize {
     pub routes: Option<ResizeRoutes>,
     #[serde(default)]
     pub driver_index: Option<ResizeDriverIndex>,
+    #[serde(default)]
+    pub native_provider_index: Option<ResizeDriverIndex>,
 }
 
 /// The two recovery systems an external resize driver uses around its table
@@ -113,15 +115,19 @@ impl Resize {
                 return Err(Error::new(Code::Format, "resize recovery routes must be different lowercase names"));
             }
         }
-        if let Some(index) = &mut self.driver_index {
+        for (name, index) in [
+            ("driver", &mut self.driver_index),
+            ("native provider", &mut self.native_provider_index),
+        ] {
+            let Some(index) = index else { continue };
             if !(index.url.starts_with("https://") || index.url.starts_with("file://")) {
-                return Err(Error::new(Code::Format, "resize driver index URL must use HTTPS or file://"));
+                return Err(Error::new(Code::Format, format!("resize {name} index URL must use HTTPS or file://")));
             }
             if index.size == 0 {
-                return Err(Error::new(Code::Format, "resize driver index has zero bytes"));
+                return Err(Error::new(Code::Format, format!("resize {name} index has zero bytes")));
             }
             if index.sha256.len() != 64 || !index.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(Error::new(Code::Format, "resize driver index sha256 is not 64 hex digits"));
+                return Err(Error::new(Code::Format, format!("resize {name} index sha256 is not 64 hex digits")));
             }
             index.sha256.make_ascii_lowercase();
         }
@@ -1230,7 +1236,9 @@ mod tests {
             "builds = [\"13G36\"]\nprotocol = 1\n\
              [resize.routes]\nnative = \"p105-resize-native\"\nlinux = \"p105-resize-linux\"\n\
              [resize.driver_index]\nurl = \"file:///tmp/driver-index.json\"\nbytes = 91\n\
-             sha256 = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"",
+             sha256 = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n\
+             [resize.native_provider_index]\nurl = \"https://example.test/native-index.json\"\nbytes = 123\n\
+             sha256 = \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"",
         ).unwrap().resize.unwrap();
         assert_eq!(resize.filesystem, "hfs");
         assert_eq!(resize.tool, "resize-hfs");
@@ -1241,6 +1249,9 @@ mod tests {
         let index = resize.driver_index.unwrap();
         assert_eq!(index.size, 91);
         assert_eq!(index.sha256, "a".repeat(64));
+        let native = resize.native_provider_index.unwrap();
+        assert_eq!(native.size, 123);
+        assert_eq!(native.sha256, "b".repeat(64));
     }
 
     #[test]
@@ -1249,6 +1260,7 @@ mod tests {
         assert_eq!(resize.protocol, 1);
         assert!(resize.routes.is_none());
         assert!(resize.driver_index.is_none());
+        assert!(resize.native_provider_index.is_none());
     }
 
     #[test]
@@ -1263,6 +1275,9 @@ mod tests {
             ("builds = [\"13G36\"]\n[resize.driver_index]\nurl = \"http://example.test/index\"\nbytes = 1\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", Code::Format),
             ("builds = [\"13G36\"]\n[resize.driver_index]\nurl = \"file:///tmp/index\"\nbytes = 0\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", Code::Format),
             ("builds = [\"13G36\"]\n[resize.driver_index]\nurl = \"file:///tmp/index\"\nbytes = 1\nsha256 = \"bad\"", Code::Format),
+            ("builds = [\"13G36\"]\n[resize.native_provider_index]\nurl = \"http://example.test/index\"\nbytes = 1\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", Code::Format),
+            ("builds = [\"13G36\"]\n[resize.native_provider_index]\nurl = \"file:///tmp/index\"\nbytes = 0\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", Code::Format),
+            ("builds = [\"13G36\"]\n[resize.native_provider_index]\nurl = \"file:///tmp/index\"\nbytes = 1\nsha256 = \"bad\"", Code::Format),
         ];
         for (tail, code) in cases {
             assert_eq!(resize_board(tail).unwrap_err().code, code, "{tail}");
