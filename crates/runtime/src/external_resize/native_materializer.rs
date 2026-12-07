@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 const REQUEST_FILE: &str = "materialize-request.json";
 const OUTPUT_DIRECTORY: &str = "materialized";
+const MATERIALIZER_COPY: &str = "materialize-native";
+const RECIPE_COPY: &str = "p105-13G36.json";
 const MAX_STDOUT: usize = 64 << 10;
 const MAX_STDERR: usize = 64 << 10;
 const POLL: Duration = Duration::from_millis(25);
@@ -71,6 +73,18 @@ fn materialize_with_timeout(
 
     let request_path = native.join(REQUEST_FILE);
     persist_request(&request_path, &request.bytes)?;
+    let materializer = stage_provider_member(
+        provider,
+        &provider.materializer,
+        &native.join(MATERIALIZER_COPY),
+        "materializer",
+    )?;
+    let recipe = stage_provider_member(
+        provider,
+        &provider.recipe,
+        &native.join(RECIPE_COPY),
+        "recipe",
+    )?;
     let output_path = native.join(OUTPUT_DIRECTORY);
     match fs::symlink_metadata(&output_path) {
         Ok(_) => {
@@ -86,12 +100,15 @@ fn materialize_with_timeout(
         Err(error) => return Err(Error::from(error).context(output_path.display())),
     }
 
-    let materializer = provider_member(provider, &provider.materializer, "materializer")?;
-    let recipe = provider_member(provider, &provider.recipe, "recipe")?;
     let arguments = invocation_arguments(&recipe, &request_path, &output_path)?;
     let output = run_process(&materializer, &arguments, &provider.root, timeout)?;
-    provider_member(provider, &provider.materializer, "materializer")?;
-    provider_member(provider, &provider.recipe, "recipe")?;
+    stage_provider_member(
+        provider,
+        &provider.materializer,
+        &materializer,
+        "materializer",
+    )?;
+    stage_provider_member(provider, &provider.recipe, &recipe, "recipe")?;
     persist_request(&request_path, &request.bytes)?;
     std::str::from_utf8(&output.stderr).map_err(|_| {
         Error::new(
@@ -136,7 +153,12 @@ fn invocation_arguments(recipe: &Path, request: &Path, output: &Path) -> Result<
     ])
 }
 
-fn provider_member(provider: &Provider, member: &Member, name: &str) -> Result<PathBuf> {
+fn stage_provider_member(
+    provider: &Provider,
+    member: &Member,
+    target: &Path,
+    name: &str,
+) -> Result<PathBuf> {
     let path = provider.root.join(&member.path);
     if !path.is_absolute() {
         return Err(Error::new(
@@ -169,7 +191,8 @@ fn provider_member(provider: &Provider, member: &Member, name: &str) -> Result<P
             format!("native {name} digest no longer matches its provider receipt"),
         ));
     }
-    Ok(path)
+    persist_exact(target, &bytes, member.mode, name)?;
+    Ok(target.to_owned())
 }
 
 fn run_process(
@@ -358,7 +381,11 @@ fn require_inventory(native: &Path) -> Result<()> {
                 "native materialization state has a non-UTF-8 member",
             )
         })?;
-        if name != REQUEST_FILE && name != OUTPUT_DIRECTORY {
+        if name != REQUEST_FILE
+            && name != OUTPUT_DIRECTORY
+            && name != MATERIALIZER_COPY
+            && name != RECIPE_COPY
+        {
             return Err(Error::new(
                 Code::Refused,
                 format!("native materialization state contains unexpected {name}"),
@@ -368,7 +395,7 @@ fn require_inventory(native: &Path) -> Result<()> {
     }
     names.sort();
     names.dedup();
-    if names.len() > 2 {
+    if names.len() > 4 {
         return Err(Error::new(
             Code::Refused,
             "native materialization state repeats a canonical member",
@@ -378,14 +405,18 @@ fn require_inventory(native: &Path) -> Result<()> {
 }
 
 fn persist_request(path: &Path, bytes: &[u8]) -> Result<()> {
+    persist_exact(path, bytes, 0o600, "native materialization request")
+}
+
+fn persist_exact(path: &Path, bytes: &[u8], mode: u32, name: &str) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            require_private_file(path, &metadata, bytes.len() as u64)?;
-            let existing = read_nofollow(path, bytes.len() as u64)?;
+            require_file(path, &metadata, bytes.len() as u64, mode, name)?;
+            let existing = read_nofollow(path, bytes.len() as u64, mode, name)?;
             if existing != bytes {
                 return Err(Error::new(
                     Code::Refused,
-                    "existing native materialization request differs from this transaction",
+                    format!("existing {name} differs from its authenticated bytes"),
                 ));
             }
             return Ok(());
@@ -395,15 +426,16 @@ fn persist_request(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 
     let sequence = TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(
-        ".{REQUEST_FILE}.new-{}-{sequence}",
-        std::process::id()
-    ));
+    let leaf = path
+        .file_name()
+        .and_then(|leaf| leaf.to_str())
+        .ok_or_else(|| Error::new(Code::Format, format!("{name} path has no UTF-8 name")))?;
+    let temporary = path.with_file_name(format!(".{leaf}.new-{}-{sequence}", std::process::id()));
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(mode)
             .open(&temporary)
             .context(temporary.display())?;
         file.write_all(bytes).context(temporary.display())?;
@@ -412,7 +444,7 @@ fn persist_request(path: &Path, bytes: &[u8]) -> Result<()> {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 fs::remove_file(&temporary).context(temporary.display())?;
-                return persist_request(path, bytes);
+                return persist_exact(path, bytes, mode, name);
             }
             Err(error) => return Err(Error::from(error).context(path.display())),
         }
@@ -425,29 +457,35 @@ fn persist_request(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-fn read_nofollow(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+fn read_nofollow(path: &Path, maximum: u64, mode: u32, name: &str) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .context(path.display())?;
     let metadata = file.metadata().context(path.display())?;
-    require_private_file(path, &metadata, maximum)?;
+    require_file(path, &metadata, maximum, mode, name)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.read_to_end(&mut bytes).context(path.display())?;
     Ok(bytes)
 }
 
-fn require_private_file(path: &Path, metadata: &fs::Metadata, size: u64) -> Result<()> {
+fn require_file(
+    path: &Path,
+    metadata: &fs::Metadata,
+    size: u64,
+    mode: u32,
+    name: &str,
+) -> Result<()> {
     if !metadata.file_type().is_file()
         || metadata.uid() != effective_uid()
         || metadata.nlink() != 1
-        || metadata.mode() & 0o7777 != 0o600
+        || metadata.mode() & 0o7777 != mode
         || metadata.len() != size
     {
         return Err(Error::new(
             Code::Refused,
-            format!("{} is not the protected transaction file", path.display()),
+            format!("{} is not the protected {name}", path.display()),
         ));
     }
     Ok(())
@@ -639,12 +677,19 @@ mod tests {
             member("bin/materialize-native", 0o755, b"materializer"),
             member("recipe/p105-13G36.json", 0o644, b"recipe"),
         );
+        let staged = directory.path().join("staged-materializer");
         assert_eq!(
-            provider_member(&provider, &provider.materializer, "materializer").unwrap(),
-            materializer_path
+            stage_provider_member(&provider, &provider.materializer, &staged, "materializer")
+                .unwrap(),
+            staged
         );
+        assert_eq!(fs::read(&staged).unwrap(), b"materializer");
+        assert_eq!(fs::metadata(&staged).unwrap().mode() & 0o7777, 0o755);
         fs::write(&materializer_path, b"materialize!").unwrap();
-        assert!(provider_member(&provider, &provider.materializer, "materializer").is_err());
+        assert!(
+            stage_provider_member(&provider, &provider.materializer, &staged, "materializer")
+                .is_err()
+        );
     }
 
     #[test]
