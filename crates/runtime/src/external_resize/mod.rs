@@ -2,6 +2,7 @@
 pub mod artifact;
 pub mod coordinator;
 pub mod convert;
+pub mod entry;
 pub mod journal;
 pub mod native_materialization;
 pub mod native_materializer;

@@ -385,6 +385,12 @@ pub struct TerminalBinding {
     pub mutation: Option<DriverMutationEvidence>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryInspectionBinding {
+    pub receipt_sha256: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PhaseState {
@@ -471,6 +477,8 @@ pub struct Phase {
     pub state: PhaseState,
     pub approval: Option<ApprovalBinding>,
     pub attempts: Vec<Attempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_inspection: Option<EntryInspectionBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +554,7 @@ impl Store {
                     state: PhaseState::Pending,
                     approval: None,
                     attempts: Vec::new(),
+                    entry_inspection: None,
                 })
                 .collect(),
             outcome: RunOutcome::Active,
@@ -847,6 +856,76 @@ impl Store {
         self.persist()
     }
 
+    /// Stops the current phase before driver dispatch when recovery entry has
+    /// an outcome which cannot be replayed safely. The route-entry ledger
+    /// receipt binds the exact one-shot call and its retained evidence.
+    pub fn block_entry(
+        &mut self,
+        operation: Operation,
+        inspection: EntryInspectionBinding,
+    ) -> Result<()> {
+        self.require_usable()?;
+        require_sha(&inspection.receipt_sha256, "entry inspection receipt")?;
+        self.require_active()?;
+        let phase = self.current_required_mut(operation)?;
+        let allowed = if operation.mutation() {
+            matches!(phase.state, PhaseState::Pending | PhaseState::Approved)
+                && phase.attempts.last().is_none_or(|attempt| {
+                    attempt.status.as_ref().map(|status| status.state)
+                        == Some(RecordedMutationState::NotStarted)
+                })
+        } else {
+            matches!(phase.state, PhaseState::Pending | PhaseState::NeedsAction)
+                && phase.attempts.last().is_none_or(|attempt| {
+                    attempt
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.outcome == TerminalOutcome::NeedsAction)
+                })
+        };
+        if !allowed {
+            return Err(refused(
+                "the current phase has work which entry inspection cannot replace",
+            ));
+        }
+        phase.entry_inspection = Some(inspection);
+        phase.state = PhaseState::InspectionRequired;
+        self.journal.outcome = RunOutcome::InspectionRequired;
+        self.persist()
+    }
+
+    /// Attaches route-entry uncertainty to a mutation which was already
+    /// stopped for status inspection. Once attached, the phase cannot return
+    /// to dispatch through a later status response.
+    pub fn attach_entry_inspection(
+        &mut self,
+        operation: Operation,
+        inspection: EntryInspectionBinding,
+    ) -> Result<()> {
+        self.require_usable()?;
+        require_sha(&inspection.receipt_sha256, "entry inspection receipt")?;
+        if self.journal.outcome != RunOutcome::InspectionRequired || !operation.mutation() {
+            return Err(refused(
+                "entry inspection cannot attach to this resize phase",
+            ));
+        }
+        let phase = self.current_required_mut(operation)?;
+        if phase.state != PhaseState::InspectionRequired {
+            return Err(refused("the mutation is not awaiting inspection"));
+        }
+        match &phase.entry_inspection {
+            Some(existing) if existing == &inspection => return Ok(()),
+            Some(_) => {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the retained entry inspection receipt changed",
+                ))
+            }
+            None => phase.entry_inspection = Some(inspection),
+        }
+        self.persist()
+    }
+
     /// Records the authenticated terminal receipt and advances the sequence
     /// only for a completed operation.
     pub fn finish(&mut self, operation: Operation, terminal: TerminalBinding) -> Result<()> {
@@ -956,6 +1035,11 @@ impl Store {
         let phase = self.current_required_mut(operation)?;
         if phase.state != PhaseState::InspectionRequired {
             return Err(refused("the mutation is not awaiting inspection"));
+        }
+        if phase.entry_inspection.is_some() {
+            return Err(refused(
+                "the mutation recovery entry requires manual inspection",
+            ));
         }
         let attempt = phase
             .attempts
@@ -1282,7 +1366,8 @@ fn validate_journal(journal: &Journal) -> Result<()> {
         if found_current
             && (phase.state != PhaseState::Pending
                 || phase.approval.is_some()
-                || !phase.attempts.is_empty())
+                || !phase.attempts.is_empty()
+                || phase.entry_inspection.is_some())
         {
             return Err(format_error(
                 "a later resize phase contains premature evidence",
@@ -1295,6 +1380,11 @@ fn validate_journal(journal: &Journal) -> Result<()> {
         if let Some(approval) = &phase.approval {
             require_sha(&approval.request_sha256, "approved request")?;
             require_sha(&approval.receipt_sha256, "approval receipt")?;
+        }
+        if phase.state != PhaseState::InspectionRequired && phase.entry_inspection.is_some() {
+            return Err(format_error(
+                "entry inspection evidence is attached to an active phase",
+            ));
         }
         let expected_plan_id = if phase.operation.mutation() && !phase.attempts.is_empty() {
             Some(match phase.operation {
@@ -1520,8 +1610,9 @@ fn validate_journal(journal: &Journal) -> Result<()> {
             "the resize journal is missing its allocated Linux ticket",
         ));
     }
-    let install_needed =
-        journal.phases[8].state != PhaseState::Pending || !journal.phases[8].attempts.is_empty();
+    let install_needed = journal.phases[8].entry_inspection.is_none()
+        && (journal.phases[8].state != PhaseState::Pending
+            || !journal.phases[8].attempts.is_empty());
     if install_needed && journal.install_layout.is_none() {
         return Err(format_error(
             "the resize journal is missing its exact P105 install layout",
@@ -1616,7 +1707,7 @@ fn validate_phase_state(phase: &Phase) -> Result<()> {
             }
         }
         PhaseState::InspectionRequired => {
-            let valid = if phase.operation.mutation() {
+            let existing_valid = if phase.operation.mutation() {
                 phase.approval.is_some()
                     && last.is_some_and(|attempt| {
                         attempt.approval == phase.approval
@@ -1635,6 +1726,29 @@ fn validate_phase_state(phase: &Phase) -> Result<()> {
                             terminal.outcome == TerminalOutcome::BlockedInspection
                         })
                     })
+            };
+            let entry_receipt_valid = phase.entry_inspection.as_ref().is_some_and(|inspection| {
+                require_sha(&inspection.receipt_sha256, "entry inspection receipt").is_ok()
+            });
+            let entry_only_valid = entry_receipt_valid
+                && if phase.operation.mutation() {
+                    phase.attempts.last().is_none_or(|attempt| {
+                        attempt.status.as_ref().map(|status| status.state)
+                            == Some(RecordedMutationState::NotStarted)
+                    })
+                } else {
+                    phase.approval.is_none()
+                        && phase.attempts.last().is_none_or(|attempt| {
+                            attempt.terminal.as_ref().is_some_and(|terminal| {
+                                terminal.outcome == TerminalOutcome::NeedsAction
+                            })
+                        })
+                };
+            let valid = if phase.entry_inspection.is_some() {
+                entry_only_valid
+                    || (phase.operation.mutation() && entry_receipt_valid && existing_valid)
+            } else {
+                existing_valid
             };
             if !valid {
                 return Err(format_error("the inspection phase evidence is invalid"));
@@ -2798,7 +2912,7 @@ fn lower_hex(value: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn canonical_ecid(value: &str) -> bool {
+pub(crate) fn canonical_ecid(value: &str) -> bool {
     let Some(hex) = value.strip_prefix("0x") else {
         return false;
     };
@@ -4370,6 +4484,170 @@ mod tests {
                 assert_eq!(store.journal().phases[2].state, PhaseState::Completed);
             }
         }
+    }
+
+    #[test]
+    fn entry_inspection_is_durable_for_read_only_and_mutation_phases() {
+        let temporary = tempfile::tempdir().unwrap();
+        let expected = binding();
+        let read_only = temporary.path().join("read-only");
+        let mut store = Store::create(&read_only, expected.clone()).unwrap();
+        store
+            .block_entry(
+                Operation::IosPrepare,
+                EntryInspectionBinding {
+                    receipt_sha256: A.into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.journal().outcome, RunOutcome::InspectionRequired);
+        drop(store);
+        let reopened = Store::open(&read_only, &expected).unwrap();
+        assert_eq!(
+            reopened.current().unwrap().state,
+            PhaseState::InspectionRequired
+        );
+        assert_eq!(
+            reopened.current().unwrap().entry_inspection,
+            Some(EntryInspectionBinding {
+                receipt_sha256: A.into(),
+            })
+        );
+
+        for approved in [false, true] {
+            let directory = temporary.path().join(format!("mutation-{approved}"));
+            let mut store = Store::create(&directory, expected.clone()).unwrap();
+            complete(&mut store, Operation::IosPrepare);
+            complete(&mut store, Operation::IosPlan);
+            if approved {
+                approve(&mut store, Operation::IosShrink);
+            }
+            store
+                .block_entry(
+                    Operation::IosShrink,
+                    EntryInspectionBinding {
+                        receipt_sha256: B.into(),
+                    },
+                )
+                .unwrap();
+            drop(store);
+            let reopened = Store::open(&directory, &expected).unwrap();
+            assert_eq!(
+                reopened.current().unwrap().state,
+                PhaseState::InspectionRequired
+            );
+        }
+
+        let install = temporary.path().join("install");
+        let mut store = Store::create(&install, expected.clone()).unwrap();
+        complete_until_install(&mut store);
+        store
+            .block_entry(
+                Operation::OrchardInstall,
+                EntryInspectionBinding {
+                    receipt_sha256: C.into(),
+                },
+            )
+            .unwrap();
+        assert!(store.journal().install_layout.is_none());
+        drop(store);
+        assert_eq!(
+            Store::open(&install, &expected)
+                .unwrap()
+                .current()
+                .unwrap()
+                .state,
+            PhaseState::InspectionRequired
+        );
+    }
+
+    #[test]
+    fn entry_inspection_rejects_the_wrong_phase_and_malformed_receipt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        assert_eq!(
+            store
+                .block_entry(
+                    Operation::IosPlan,
+                    EntryInspectionBinding {
+                        receipt_sha256: A.into(),
+                    },
+                )
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
+        store
+            .block_entry(
+                Operation::IosPrepare,
+                EntryInspectionBinding {
+                    receipt_sha256: A.into(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][0]["entry_inspection"]["receipt_sha256"] =
+                Value::String("changed".into());
+        });
+        assert!(Store::open(&directory, &expected).is_err());
+    }
+
+    #[test]
+    fn mutation_status_cannot_clear_attached_entry_inspection() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete(&mut store, Operation::IosPrepare);
+        complete(&mut store, Operation::IosPlan);
+        approve(&mut store, Operation::IosShrink);
+        store
+            .begin(Operation::IosShrink, dispatch(Operation::IosShrink))
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&directory, &expected).unwrap();
+        store
+            .attach_entry_inspection(
+                Operation::IosShrink,
+                EntryInspectionBinding {
+                    receipt_sha256: A.into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_mutation(
+                    &status(MutationState::NotStarted, "ios-shrink"),
+                    resolution(),
+                )
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
+        drop(store);
+        let mut reopened = Store::open(&directory, &expected).unwrap();
+        assert_eq!(
+            reopened.current().unwrap().entry_inspection,
+            Some(EntryInspectionBinding {
+                receipt_sha256: A.into(),
+            })
+        );
+        assert_eq!(
+            reopened
+                .attach_entry_inspection(
+                    Operation::IosShrink,
+                    EntryInspectionBinding {
+                        receipt_sha256: B.into(),
+                    },
+                )
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
     }
 
     fn rewrite_outer_receipt(path: &Path, mutate: impl FnOnce(&mut Value)) {

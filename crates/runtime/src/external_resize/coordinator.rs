@@ -10,9 +10,9 @@ use super::convert::{
     self, CollectedTicket, DriverRequest, RequestContext, Ssh, StatusTarget, VerifiedP105Ticket,
 };
 use super::journal::{
-    self, ApprovalBinding, DispatchBinding, IdentityBinding, InstallLayoutBinding, Operation,
-    PhaseState, PlanBinding, RunBinding, RunOutcome, StatusResolutionBinding, Store,
-    TerminalBinding, TerminalOutcome, TicketBinding,
+    self, ApprovalBinding, DispatchBinding, EntryInspectionBinding, IdentityBinding,
+    InstallLayoutBinding, Operation, PhaseState, PlanBinding, RunBinding, RunOutcome,
+    StatusResolutionBinding, Store, TerminalBinding, TerminalOutcome, TicketBinding,
 };
 use super::protocol::{Invocation, MutationState, MutationStatus, PreparedInvocation, Terminal};
 use orchard_cache::{Code, Error, Result};
@@ -39,6 +39,7 @@ pub struct Session {
 pub enum Entry {
     Ready(Session),
     HandoffRequired { route: String },
+    InspectionRequired { receipt_sha256: String },
 }
 
 /// One approval prompt with the exact prepared request and affected geometry.
@@ -260,6 +261,13 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
                 }
                 RunOutcome::InspectionRequired => {
                     let operation = self.current_operation()?;
+                    if self
+                        .store
+                        .current()
+                        .is_some_and(|phase| phase.entry_inspection.is_some())
+                    {
+                        return Ok(Progress::InspectionRequired { operation });
+                    }
                     if matches!(operation, Operation::IosShrink | Operation::LinuxApply) {
                         match self.resolve_mutation(operation)? {
                             Some(progress) => return Ok(progress),
@@ -295,6 +303,11 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
                 Entry::Ready(session) => session,
                 Entry::HandoffRequired { route } => {
                     return Ok(Some(Progress::HandoffRequired { operation, route }))
+                }
+                Entry::InspectionRequired { receipt_sha256 } => {
+                    self.store
+                        .block_entry(operation, EntryInspectionBinding { receipt_sha256 })?;
+                    return Ok(Some(Progress::InspectionRequired { operation }));
                 }
             };
 
@@ -484,6 +497,13 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
                 Entry::HandoffRequired { route } => {
                     return Ok(Some(Progress::HandoffRequired { operation, route }))
                 }
+                Entry::InspectionRequired { receipt_sha256 } => {
+                    self.store.attach_entry_inspection(
+                        operation,
+                        EntryInspectionBinding { receipt_sha256 },
+                    )?;
+                    return Ok(Some(Progress::InspectionRequired { operation }));
+                }
             };
         let target = match operation {
             Operation::IosShrink => StatusTarget::IosShrink { ssh: session.ssh },
@@ -545,6 +565,11 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
                 Entry::Ready(session) => session,
                 Entry::HandoffRequired { route } => {
                     return Ok(Some(Progress::HandoffRequired { operation, route }))
+                }
+                Entry::InspectionRequired { receipt_sha256 } => {
+                    self.store
+                        .block_entry(operation, EntryInspectionBinding { receipt_sha256 })?;
+                    return Ok(Some(Progress::InspectionRequired { operation }));
                 }
             };
         let ticket_binding = self
@@ -1165,6 +1190,7 @@ mod tests {
         approve: bool,
         corrupt_reopen: bool,
         handoff_once: Option<Operation>,
+        inspection_once: Option<Operation>,
         linux_apply_boot: Option<String>,
         install_plan_sha256: String,
         install_layout_sha256: String,
@@ -1180,6 +1206,7 @@ mod tests {
                 approve: true,
                 corrupt_reopen: false,
                 handoff_once: None,
+                inspection_once: None,
                 linux_apply_boot: None,
                 install_plan_sha256: A.into(),
                 install_layout_sha256: A.into(),
@@ -1223,6 +1250,12 @@ mod tests {
             _ticket: Option<&VerifiedP105Ticket>,
         ) -> Result<Entry> {
             self.entered.push(operation);
+            if self.inspection_once == Some(operation) {
+                self.inspection_once = None;
+                return Ok(Entry::InspectionRequired {
+                    receipt_sha256: E.into(),
+                });
+            }
             if self.handoff_once == Some(operation) {
                 self.handoff_once = None;
                 return Ok(Entry::HandoffRequired {
@@ -1767,6 +1800,49 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_status_entry_stays_blocked_across_retry_and_reopen() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let mut driver_io = FakeDriver::new(binding.clone());
+        driver_io.interrupt_once = Some("ios-shrink".into());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert!(coordinator.run().is_err());
+        let (store, mut backend, mut driver_io) = coordinator.into_parts();
+        drop(store);
+
+        let store = Store::open(&temporary.path().join("run"), &binding).unwrap();
+        backend.inspection_once = Some(Operation::IosShrink);
+        driver_io.status_state = MutationState::NotStarted;
+        let context = RequestContext {
+            run_id: binding.run_id.clone(),
+            target: binding.target.clone(),
+            records_directory: temporary.path().join("records"),
+        };
+        let mut resumed = Coordinator::new(&driver, context, store, backend, driver_io).unwrap();
+        assert_eq!(
+            resumed.run().unwrap(),
+            Progress::InspectionRequired {
+                operation: Operation::IosShrink,
+            }
+        );
+        let entered = resumed.backend_mut().entered.len();
+        assert_eq!(
+            resumed.run().unwrap(),
+            Progress::InspectionRequired {
+                operation: Operation::IosShrink,
+            }
+        );
+        assert_eq!(resumed.backend_mut().entered.len(), entered);
+        let (store, _, _) = resumed.into_parts();
+        drop(store);
+
+        let store = Store::open(&temporary.path().join("run"), &binding).unwrap();
+        assert!(store.current().unwrap().entry_inspection.is_some());
+    }
+
+    #[test]
     fn not_started_status_requires_a_new_approval_and_intent() {
         let temporary = tempfile::tempdir().unwrap();
         let binding = binding();
@@ -1864,6 +1940,62 @@ mod tests {
             PhaseState::Pending
         );
         assert_eq!(coordinator.run().unwrap(), Progress::Completed);
+    }
+
+    #[test]
+    fn uncertain_entry_stops_before_driver_dispatch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.inspection_once = Some(Operation::NativeProve);
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(
+            coordinator.run().unwrap(),
+            Progress::InspectionRequired {
+                operation: Operation::NativeProve,
+            }
+        );
+        assert_eq!(
+            coordinator
+                .journal()
+                .phases
+                .iter()
+                .find(|phase| phase.state != PhaseState::Completed)
+                .unwrap()
+                .state,
+            PhaseState::InspectionRequired
+        );
+        let entered = coordinator.backend_mut().entered.len();
+        assert_eq!(
+            coordinator.run().unwrap(),
+            Progress::InspectionRequired {
+                operation: Operation::NativeProve,
+            }
+        );
+        assert_eq!(coordinator.backend_mut().entered.len(), entered);
+        assert_eq!(
+            coordinator.driver_io_mut().invoked,
+            vec![
+                "ios-prepare",
+                "ios-plan",
+                "ios-shrink",
+                "ios-collect-ticket",
+            ]
+        );
+        let (store, _, _) = coordinator.into_parts();
+        drop(store);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut reopened = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(
+            reopened.run().unwrap(),
+            Progress::InspectionRequired {
+                operation: Operation::NativeProve,
+            }
+        );
+        assert!(reopened.backend_mut().entered.is_empty());
     }
 
     #[test]
