@@ -7,6 +7,8 @@ use crate::external_resize::journal::{
     NativeMaterializationBinding, NativePublicKeyBinding, NativeRouteBinding, Operation,
     PlanBinding, ProviderBinding, ReleaseBinding, RouteBinding, RunBinding, Store, TicketBinding,
 };
+use crate::external_resize::qualification::{QualificationRun, State as QualificationState};
+use crate::external_resize::run_discovery::{self, RunDisposition, RunPurpose};
 use crate::install_guard::InstallGuard;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -496,6 +498,88 @@ fn install_guard_persists_beside_its_locked_completed_journal() {
     let persisted = guard.persist_autonomous_launch(&launch()).unwrap();
     assert_eq!(open(&directory, &journal).unwrap(), persisted);
     assert!(directory.join(RECEIPT).is_file());
+}
+
+#[test]
+fn completed_run_restarts_into_v2_qualification_without_phase_replay() {
+    let temporary = tempfile::tempdir().unwrap();
+    let state = temporary.path().join("state");
+    let target = binding("12345678-1234-4234-8234-123456789abc").target;
+    let lease =
+        run_discovery::open_or_create(&state, &target, RunPurpose::InstallAndQualify).unwrap();
+    assert_eq!(lease.disposition(), RunDisposition::New);
+    let run_id = lease.run_id().to_owned();
+    let journal_directory = lease.journal_directory().to_owned();
+    let store = complete_store(&journal_directory, &run_id);
+    let before = store.journal().clone();
+    let attempts: Vec<_> = before
+        .phases
+        .iter()
+        .map(|phase| phase.attempts.len())
+        .collect();
+    assert_eq!(attempts, vec![1; journal::OPERATIONS.len()]);
+    let guard = InstallGuard::new(
+        store,
+        collected_ticket(&journal_directory),
+        identity(Operation::OrchardInstall),
+    )
+    .unwrap();
+    let qualified = QualificationRun::retain(lease, guard).unwrap();
+    assert_eq!(qualified.run_id(), run_id);
+    assert_eq!(qualified.directory().file_name().unwrap(), run_id.as_str());
+    assert_eq!(
+        qualified.state().unwrap(),
+        QualificationState::LaunchRequired(before.binding.routes.linux)
+    );
+
+    let first = qualified.record(&launch()).unwrap();
+    assert_eq!(first.schema, 2);
+    assert_eq!(first.autoboot.chosen.len(), 7);
+    assert!(!first.proxy_opened);
+    assert_eq!(
+        qualified.state().unwrap(),
+        QualificationState::Qualified(first.clone())
+    );
+    drop(qualified);
+
+    let lease =
+        run_discovery::open_or_create(&state, &target, RunPurpose::InstallAndQualify).unwrap();
+    assert_eq!(lease.disposition(), RunDisposition::ResumeQualification);
+    let expected = binding(&run_id);
+    let store = Store::open(lease.journal_directory(), &expected).unwrap();
+    assert_eq!(
+        store
+            .journal()
+            .phases
+            .iter()
+            .map(|phase| phase.attempts.len())
+            .collect::<Vec<_>>(),
+        attempts
+    );
+    let guard = InstallGuard::new(
+        store,
+        collected_ticket(lease.journal_directory()),
+        identity(Operation::OrchardInstall),
+    )
+    .unwrap();
+    let resumed = QualificationRun::retain(lease, guard).unwrap();
+    assert_eq!(
+        resumed.state().unwrap(),
+        QualificationState::Qualified(first.clone())
+    );
+    let equal_retry = resumed.record(&launch()).unwrap();
+    assert_eq!(equal_retry, first);
+    assert_eq!(
+        resumed
+            .install_guard()
+            .journal()
+            .unwrap()
+            .phases
+            .iter()
+            .map(|phase| phase.attempts.len())
+            .collect::<Vec<_>>(),
+        attempts
+    );
 }
 
 #[test]

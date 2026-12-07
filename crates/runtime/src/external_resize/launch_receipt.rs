@@ -192,6 +192,29 @@ pub fn open(directory: &Path, expected_journal: &Journal) -> Result<Qualificatio
     Ok(receipt)
 }
 
+/// Reopens the stored launch receipt when qualification already completed.
+///
+/// Absence is the only state which permits another autonomous launch. A
+/// present file is authenticated against the completed journal before it is
+/// returned.
+pub fn open_optional(
+    directory: &Path,
+    expected_journal: &Journal,
+) -> Result<Option<QualificationReceipt>> {
+    validate_directory(directory)?;
+    let _lock = open_lock(directory)?;
+    let path = directory.join(RECEIPT);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let receipt = decode(&read_bounded(&path)?)?;
+            match_journal(&receipt, expected_journal)?;
+            Ok(Some(receipt))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::from(error).context(path.display())),
+    }
+}
+
 fn build(journal: &Journal, launch: &LaunchReceipt) -> Result<QualificationReceipt> {
     let (install_terminal, layout) = completed_install(journal)?;
     validate_launch(journal, layout, launch)?;

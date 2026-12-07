@@ -426,6 +426,28 @@ impl InstallGuard {
         }
     }
 
+    /// Reopens the autonomous qualification receipt when a prior process
+    /// durably recorded it. `None` means this completed run still needs its
+    /// installed launch.
+    pub fn autonomous_launch_receipt(&self) -> Result<Option<QualificationReceipt>> {
+        let state = self.lock()?;
+        require_unpoisoned(&state)?;
+        if !state.journal.completed() || !state.durable_complete {
+            return Err(refused(
+                "the guarded Orchard install has no completed receiver evidence",
+            ));
+        }
+        match &state.journal {
+            JournalBackend::Store(store) => {
+                launch_receipt::open_optional(store.directory(), store.journal())
+            }
+            #[cfg(test)]
+            JournalBackend::Test(_) => Err(refused(
+                "the in-memory install journal has no durable run directory",
+            )),
+        }
+    }
+
     /// A copy for diagnostics and tests; the live Store lock stays held.
     pub fn journal(&self) -> Result<Journal> {
         Ok(self.lock()?.journal.snapshot())
