@@ -151,7 +151,7 @@ pub struct ProviderBinding {
 pub struct NativeInputsBinding {
     pub ios_kloader: MemberReceipt,
     pub ibss_raw: MemberReceipt,
-    pub ibec_img3: MemberReceipt,
+    pub ibec_raw: MemberReceipt,
     pub ramdisk: MemberReceipt,
     pub devicetree_img3: MemberReceipt,
     pub kernelcache_img3: MemberReceipt,
@@ -1527,9 +1527,9 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
             "native raw iBSS",
         ),
         (
-            &routes.native.inputs.ibec_img3,
-            "inputs/iBEC.img3",
-            "native iBEC IMG3",
+            &routes.native.inputs.ibec_raw,
+            "inputs/iBEC.raw",
+            "native raw iBEC",
         ),
         (
             &routes.native.inputs.ramdisk,
@@ -2226,7 +2226,7 @@ mod tests {
                 inputs: NativeInputsBinding {
                     ios_kloader: member("inputs/kloader", A),
                     ibss_raw: member("inputs/iBSS.raw", B),
-                    ibec_img3: member("inputs/iBEC.img3", C),
+                    ibec_raw: member("inputs/iBEC.raw", C),
                     ramdisk: member("inputs/ramdisk.dmg", D),
                     devicetree_img3: member("inputs/devicetree.img3", A),
                     kernelcache_img3: member("inputs/kernelcache.img3", B),
@@ -3132,8 +3132,8 @@ mod tests {
         let mut role_swapped = binding();
         let ibss = role_swapped.routes.native.inputs.ibss_raw.clone();
         role_swapped.routes.native.inputs.ibss_raw =
-            role_swapped.routes.native.inputs.ibec_img3.clone();
-        role_swapped.routes.native.inputs.ibec_img3 = ibss;
+            role_swapped.routes.native.inputs.ibec_raw.clone();
+        role_swapped.routes.native.inputs.ibec_raw = ibss;
         assert!(Store::create(&temporary.path().join("role-swap"), role_swapped).is_err());
 
         let store = Store::create(&directory, expected.clone()).unwrap();
@@ -3141,8 +3141,8 @@ mod tests {
 
         let mut swapped = expected.clone();
         let ibss = swapped.routes.native.inputs.ibss_raw.clone();
-        swapped.routes.native.inputs.ibss_raw = swapped.routes.native.inputs.ibec_img3.clone();
-        swapped.routes.native.inputs.ibec_img3 = ibss;
+        swapped.routes.native.inputs.ibss_raw = swapped.routes.native.inputs.ibec_raw.clone();
+        swapped.routes.native.inputs.ibec_raw = ibss;
         assert_eq!(
             Store::open(&directory, &swapped).unwrap_err().code,
             Code::Format
@@ -3151,8 +3151,8 @@ mod tests {
             let ibss =
                 value["journal"]["binding"]["routes"]["native"]["inputs"]["ibss_raw"].clone();
             value["journal"]["binding"]["routes"]["native"]["inputs"]["ibss_raw"] =
-                value["journal"]["binding"]["routes"]["native"]["inputs"]["ibec_img3"].clone();
-            value["journal"]["binding"]["routes"]["native"]["inputs"]["ibec_img3"] = ibss;
+                value["journal"]["binding"]["routes"]["native"]["inputs"]["ibec_raw"].clone();
+            value["journal"]["binding"]["routes"]["native"]["inputs"]["ibec_raw"] = ibss;
         });
         assert_eq!(
             Store::open(&directory, &expected).unwrap_err().code,
