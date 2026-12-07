@@ -311,12 +311,15 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
 
             let operation = self.current_operation()?;
             if operation == Operation::OrchardInstall {
+                let phase = self
+                    .store
+                    .current()
+                    .ok_or_else(|| format_error("the active journal has no install phase"))?;
+                if !phase.attempts.is_empty() {
+                    return Ok(Progress::InspectionRequired { operation });
+                }
                 if !install_here {
-                    let phase = self
-                        .store
-                        .current()
-                        .ok_or_else(|| format_error("the active journal has no install phase"))?;
-                    return Ok(if phase.state == PhaseState::Pending && phase.attempts.is_empty() {
+                    return Ok(if phase.state == PhaseState::Pending {
                         Progress::ReadyForInstall
                     } else {
                         Progress::InspectionRequired { operation }
@@ -2000,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_orchard_install_reuses_only_the_exact_layout() {
+    fn interrupted_orchard_install_never_redispatches() {
         let temporary = tempfile::tempdir().unwrap();
         let binding = binding();
         let driver = driver(&binding);
@@ -2026,23 +2029,14 @@ mod tests {
         let mut resumed = setup(&temporary, &binding, &driver, backend, driver_io);
         assert_eq!(resumed.journal().phases[8].state, PhaseState::Pending);
         assert_eq!(resumed.journal().phases[8].attempts.len(), 1);
-        assert_eq!(resumed.run().unwrap(), Progress::Completed);
-        assert_eq!(resumed.journal().phases[8].attempts.len(), 2);
-
-        let changed = tempfile::tempdir().unwrap();
-        let mut backend = FakeBackend::new(&changed.path().join("records"));
-        backend.interrupt_install_once = true;
-        let driver_io = FakeDriver::new(binding.clone());
-        let mut coordinator = setup(&changed, &binding, &driver, backend, driver_io);
-        assert!(coordinator.run().is_err());
-        let (store, mut backend, driver_io) = coordinator.into_parts();
-        drop(store);
-        backend.install_plan_sha256 = B.into();
-        backend.install_layout_sha256 = B.into();
-        let mut resumed = setup(&changed, &binding, &driver, backend, driver_io);
-        let error = resumed.run().unwrap_err();
-        assert_eq!(error.code, Code::DeviceChanged);
+        assert_eq!(
+            resumed.run().unwrap(),
+            Progress::InspectionRequired {
+                operation: Operation::OrchardInstall,
+            }
+        );
         assert_eq!(resumed.journal().phases[8].attempts.len(), 1);
+        assert_eq!(resumed.backend.entered.len(), 9);
     }
 
     #[test]
