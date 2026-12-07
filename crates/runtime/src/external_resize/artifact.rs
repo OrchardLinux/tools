@@ -314,7 +314,7 @@ fn resolve_for(
         .join("external-resize/drivers")
         .join(&archive_pin.sha256);
     let entrypoint = Path::new(ROOT).join(&manifest.driver.entrypoint);
-    extract(&archive, &destination, &archive_pin.sha256, &entrypoint)?;
+    extract(&archive, &destination, &archive_pin.sha256)?;
     Ok(Driver {
         root: destination.join(ROOT),
         entrypoint: destination.join(entrypoint),
@@ -705,31 +705,49 @@ fn extract(
     archive: &orchard_formats::tar::Archive<'_>,
     destination: &Path,
     archive_sha256: &str,
-    entrypoint: &Path,
 ) -> Result<()> {
-    if complete(destination, archive_sha256, entrypoint) {
+    if complete(archive, destination, archive_sha256) {
         return Ok(());
     }
-    fs::create_dir_all(destination.parent().unwrap()).context(destination.display())?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| Error::new(Code::Format, "resize driver cache has no parent"))?;
+    fs::create_dir_all(parent).context(parent.display())?;
+    sync_dir(parent)?;
     if destination.exists() {
         remove_narrow(destination)?;
+        sync_dir(parent)?;
     }
-    let partial = destination.parent().unwrap().join(format!(
-        ".{}.{}.partial",
-        archive_sha256,
-        std::process::id()
-    ));
+    let partial = partial_path(destination, archive_sha256);
     if partial.exists() {
         remove_narrow(&partial)?;
+        sync_dir(parent)?;
     }
     fs::create_dir(&partial).context(partial.display())?;
+    set_mode(&partial, 0o755)?;
+    sync_dir(&partial)?;
+    sync_dir(parent)?;
     let result = (|| {
+        let (_, directories) = expected_inventory(archive);
+        let mut directories: Vec<_> = directories.into_iter().collect();
+        directories.sort_by_key(|path| (path.matches('/').count(), path.clone()));
+        for directory in &directories {
+            let path = partial.join(directory);
+            fs::create_dir(&path).context(path.display())?;
+            set_mode(&path, 0o755)?;
+            sync_dir(&path)?;
+        }
         for file in &archive.files {
             let target = partial.join(&file.path);
             let parent = target
                 .parent()
                 .ok_or_else(|| Error::new(Code::Format, "resize driver file has no parent"))?;
-            fs::create_dir_all(parent).context(parent.display())?;
+            if !parent.is_dir() {
+                return Err(Error::new(
+                    Code::Format,
+                    "resize driver file has no extracted parent",
+                ));
+            }
             let mut output = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -738,18 +756,42 @@ fn extract(
             output.write_all(file.data).context(target.display())?;
             output.sync_all().context(target.display())?;
             set_mode(&target, file.mode)?;
+            // Persist the chmod as well as the bytes before the completion
+            // marker can be made durable.
+            output.sync_all().context(target.display())?;
+        }
+        // Persist each directory after its children. The marker is written
+        // last, so it cannot describe file names or metadata that existed
+        // only in memory.
+        directories
+            .sort_by_key(|path| (std::cmp::Reverse(path.matches('/').count()), path.clone()));
+        for directory in &directories {
+            sync_dir(&partial.join(directory))?;
         }
         let marker = partial.join(COMPLETE);
-        fs::write(&marker, archive_sha256).context(marker.display())?;
-        fs::File::open(&marker)?.sync_all()?;
+        let mut output = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&marker)
+            .context(marker.display())?;
+        output
+            .write_all(archive_sha256.as_bytes())
+            .context(marker.display())?;
+        set_mode(&marker, 0o644)?;
+        output.sync_all().context(marker.display())?;
+        sync_dir(&partial)?;
         fs::rename(&partial, destination).context(destination.display())?;
+        sync_dir(parent)?;
         Ok(())
     })();
     if let Err(error) = result {
         let _ = fs::remove_dir_all(&partial);
+        let _ = sync_dir(parent);
         return Err(error);
     }
-    if !complete(destination, archive_sha256, entrypoint) {
+    if !complete(archive, destination, archive_sha256) {
+        remove_narrow(destination)?;
+        sync_dir(parent)?;
         return Err(Error::new(
             Code::Format,
             "extracted resize driver is incomplete",
@@ -758,19 +800,129 @@ fn extract(
     Ok(())
 }
 
-fn complete(destination: &Path, archive_sha256: &str, entrypoint: &Path) -> bool {
-    let real_dir = |path: &Path| {
-        fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink())
+fn partial_path(destination: &Path, archive_sha256: &str) -> PathBuf {
+    destination.parent().unwrap_or(destination).join(format!(
+        ".{}.{}.partial",
+        archive_sha256,
+        std::process::id()
+    ))
+}
+
+fn expected_inventory<'a>(
+    archive: &'a orchard_formats::tar::Archive<'a>,
+) -> (
+    BTreeMap<String, &'a orchard_formats::tar::File<'a>>,
+    BTreeSet<String>,
+) {
+    let mut files = BTreeMap::new();
+    let mut directories = BTreeSet::new();
+    for file in &archive.files {
+        files.insert(file.path.clone(), file);
+        add_parents(&file.path, &mut directories);
+    }
+    (files, directories)
+}
+
+/// A cache hit receives the archive's full verification again. Every entry
+/// must be a real regular file or directory with the exact bytes and mode;
+/// any damaged, missing, linked, or added entry makes the cache disposable.
+fn complete(
+    archive: &orchard_formats::tar::Archive<'_>,
+    destination: &Path,
+    archive_sha256: &str,
+) -> bool {
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+            metadata
+        }
+        _ => return false,
     };
-    let real_file = |path: &Path| {
-        fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
-    };
-    real_dir(destination)
-        && real_dir(&destination.join(ROOT))
-        && real_file(&destination.join(entrypoint))
-        && fs::read_to_string(destination.join(COMPLETE)).is_ok_and(|value| value == archive_sha256)
+    if !mode_is(&metadata, 0o755) {
+        return false;
+    }
+    let (expected_files, expected_directories) = expected_inventory(archive);
+    let mut found_files = BTreeSet::new();
+    let mut found_directories = BTreeSet::new();
+    let mut marker = false;
+    let mut pending = vec![(destination.to_owned(), String::new())];
+    while let Some((directory, prefix)) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(_) => return false,
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => return false,
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            let relative = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(_) => return false,
+            };
+            let kind = metadata.file_type();
+            if kind.is_symlink() {
+                return false;
+            }
+            if kind.is_dir() {
+                if !expected_directories.contains(&relative)
+                    || !found_directories.insert(relative.clone())
+                    || !mode_is(&metadata, 0o755)
+                {
+                    return false;
+                }
+                pending.push((entry.path(), relative));
+                continue;
+            }
+            if !kind.is_file() {
+                return false;
+            }
+            if relative == COMPLETE {
+                if marker
+                    || !mode_is(&metadata, 0o644)
+                    || fs::read(entry.path()).ok().as_deref() != Some(archive_sha256.as_bytes())
+                {
+                    return false;
+                }
+                marker = true;
+                continue;
+            }
+            let Some(expected) = expected_files.get(&relative) else {
+                return false;
+            };
+            if !found_files.insert(relative)
+                || metadata.len() != expected.data.len() as u64
+                || !mode_is(&metadata, expected.mode)
+                || fs::read(entry.path())
+                    .ok()
+                    .is_none_or(|bytes| sha256(&bytes) != sha256(expected.data))
+            {
+                return false;
+            }
+        }
+    }
+    marker
+        && found_files == expected_files.keys().cloned().collect()
+        && found_directories == expected_directories
+}
+
+#[cfg(unix)]
+fn mode_is(metadata: &fs::Metadata, expected: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o7777 == expected
+}
+
+#[cfg(not(unix))]
+fn mode_is(_metadata: &fs::Metadata, _expected: u32) -> bool {
+    true
 }
 
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
@@ -781,6 +933,16 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     }
     #[cfg(not(unix))]
     let _ = (path, mode);
+    Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .context(path.display())?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -824,6 +986,13 @@ mod tests {
                 &self.executor,
                 &self.platform,
             )
+        }
+
+        fn destination(&self) -> PathBuf {
+            self.executor
+                .cache()
+                .join("external-resize/drivers")
+                .join(&self.archive_sha256)
         }
     }
 
@@ -950,6 +1119,102 @@ mod tests {
         assert_eq!(driver.target.product, "iPad2,5");
         assert_eq!(fs::read(&driver.entrypoint).unwrap(), b"#!/bin/sh\n");
         assert_eq!(fixture.resolve().unwrap().entrypoint, driver.entrypoint);
+    }
+
+    #[test]
+    fn changed_cache_files_and_manifest_are_reextracted() {
+        let fixture = fixture(|_| {}, |_| {}, &[]);
+        let driver = fixture.resolve().unwrap();
+        let manifest = driver.root.join("MANIFEST.json");
+        let original_manifest = fs::read(&manifest).unwrap();
+        fs::write(&driver.entrypoint, b"changed\n").unwrap();
+        fs::write(&manifest, b"{}\n").unwrap();
+
+        let repaired = fixture.resolve().unwrap();
+        assert_eq!(fs::read(&repaired.entrypoint).unwrap(), b"#!/bin/sh\n");
+        assert_eq!(
+            fs::read(repaired.root.join("MANIFEST.json")).unwrap(),
+            original_manifest
+        );
+    }
+
+    #[test]
+    fn a_missing_cache_file_is_reextracted() {
+        let fixture = fixture(|_| {}, |_| {}, &[]);
+        let driver = fixture.resolve().unwrap();
+        let helper = driver.root.join("host/orchard_driver.py");
+        fs::remove_file(&helper).unwrap();
+
+        fixture.resolve().unwrap();
+        assert_eq!(fs::read(helper).unwrap(), b"# driver\n");
+    }
+
+    #[test]
+    fn an_extra_cache_file_is_removed_by_reextraction() {
+        let fixture = fixture(|_| {}, |_| {}, &[]);
+        let driver = fixture.resolve().unwrap();
+        let extra = driver.root.join("extra");
+        fs::write(&extra, b"extra").unwrap();
+
+        fixture.resolve().unwrap();
+        assert!(!extra.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_symlink_is_replaced_with_the_manifest_file() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = fixture(|_| {}, |_| {}, &[]);
+        let driver = fixture.resolve().unwrap();
+        let helper = driver.root.join("host/orchard_driver.py");
+        fs::remove_file(&helper).unwrap();
+        symlink(&driver.entrypoint, &helper).unwrap();
+
+        fixture.resolve().unwrap();
+        assert!(!fs::symlink_metadata(&helper)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(helper).unwrap(), b"# driver\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_cache_mode_is_restored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = fixture(|_| {}, |_| {}, &[]);
+        let driver = fixture.resolve().unwrap();
+        fs::set_permissions(&driver.entrypoint, fs::Permissions::from_mode(0o644)).unwrap();
+
+        fixture.resolve().unwrap();
+        assert_eq!(
+            fs::metadata(driver.entrypoint)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn an_interrupted_partial_or_unmarked_destination_is_reextracted() {
+        let fixture = fixture(|_| {}, |_| {}, &[]);
+        let destination = fixture.destination();
+        let parent = destination.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let partial = partial_path(&destination, &fixture.archive_sha256);
+        fs::create_dir(&partial).unwrap();
+        fs::write(partial.join("unfinished"), b"partial").unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("unfinished"), b"destination").unwrap();
+
+        let driver = fixture.resolve().unwrap();
+        assert!(!partial.exists());
+        assert!(!destination.join("unfinished").exists());
+        assert_eq!(fs::read(driver.entrypoint).unwrap(), b"#!/bin/sh\n");
     }
 
     #[test]
