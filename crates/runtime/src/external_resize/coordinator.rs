@@ -10,9 +10,9 @@ use super::convert::{
     self, CollectedTicket, DriverRequest, RequestContext, Ssh, StatusTarget, VerifiedP105Ticket,
 };
 use super::journal::{
-    self, ApprovalBinding, DispatchBinding, IdentityBinding, Operation, PhaseState, PlanBinding,
-    RunBinding, RunOutcome, StatusResolutionBinding, Store, TerminalBinding, TerminalOutcome,
-    TicketBinding,
+    self, ApprovalBinding, DispatchBinding, IdentityBinding, InstallLayoutBinding, Operation,
+    PhaseState, PlanBinding, RunBinding, RunOutcome, StatusResolutionBinding, Store,
+    TerminalBinding, TerminalOutcome, TicketBinding,
 };
 use super::protocol::{Invocation, MutationState, MutationStatus, PreparedInvocation, Terminal};
 use orchard_cache::{Code, Error, Result};
@@ -62,7 +62,8 @@ pub enum ApprovalDecision {
 /// can be added to this boundary without changing the backend payload type.
 #[derive(Debug)]
 pub struct PreparedInstall<T> {
-    pub request_sha256: String,
+    pub plan_sha256: String,
+    pub layout: InstallLayoutBinding,
     pub payload: T,
 }
 
@@ -177,7 +178,7 @@ pub trait Backend {
     fn prepare_install(
         &mut self,
         binding: &RunBinding,
-        ticket: &VerifiedP105Ticket,
+        ticket: &CollectedTicket,
     ) -> Result<PreparedInstall<Self::Install>>;
 
     fn install(
@@ -546,20 +547,50 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
                     return Ok(Some(Progress::HandoffRequired { operation, route }))
                 }
             };
-        let prepared = self
+        let ticket_binding = self
+            .store
+            .journal()
+            .ticket
+            .clone()
+            .ok_or_else(|| format_error("the Orchard install has no durable ticket binding"))?;
+        let collected = CollectedTicket {
+            binding: ticket_binding,
+            verified: ticket,
+        };
+        let PreparedInstall {
+            plan_sha256,
+            layout,
+            payload,
+        } = self
             .backend
-            .prepare_install(&self.store.journal().binding, &ticket)?;
-        require_sha(&prepared.request_sha256, "Orchard install request")?;
+            .prepare_install(&self.store.journal().binding, &collected)?;
+        require_sha(&plan_sha256, "Orchard install Plan")?;
+        if plan_sha256 != layout.plan_sha256 {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the prepared Orchard install differs from its admitted Plan payload",
+            ));
+        }
+        match self.store.journal().install_layout.as_ref() {
+            Some(existing) if existing == &layout => {}
+            Some(_) => {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the prepared Orchard install differs from its retained layout",
+                ))
+            }
+            None => self.store.bind_install_layout(layout)?,
+        }
         self.store.begin(
             operation,
             DispatchBinding {
-                request_sha256: prepared.request_sha256,
+                request_sha256: plan_sha256,
                 intent_sha256: None,
                 ledger_key: None,
                 identity: session.identity.clone(),
             },
         )?;
-        let terminal = self.backend.install(prepared.payload, &session.identity)?;
+        let terminal = self.backend.install(payload, &session.identity)?;
         let outcome = terminal.outcome;
         self.store.finish(operation, terminal)?;
         Ok(progress_for_terminal(operation, outcome))
@@ -748,11 +779,19 @@ fn validate_reopened_ticket(
         || verified.ticket_sha256 != binding.ticket_sha256
         || verified.material_sha256 != binding.layout_sha256
         || verified.recovery_plan_id != binding.recovery_plan_id
+        || verified.resize_plan_id != binding.resize_plan_id
         || verified.resize_plan_id != plan.plan_id
-        || verified.linux.number != 3
+        || hex_digest(&Sha256::digest(verified.before_header)) != binding.before_header_sha256
+        || hex_digest(&Sha256::digest(verified.allocated_header)) != binding.allocated_header_sha256
+        || hex_digest(&Sha256::digest(verified.volume_identity)) != binding.volume_identity_sha256
+        || verified.linux.number as u32 != binding.linux_number
+        || verified.linux.partuuid != binding.linux_partuuid
+        || verified.linux.virtual_begin != binding.linux_virtual_begin
+        || verified.linux.virtual_end != binding.linux_virtual_end
+        || verified.linux.physical_begin != binding.linux_physical_begin
         || verified.linux.bytes != binding.linux_bytes
         || verified.linux.mapped_chunks != binding.mapped_chunks
-        || verified.linux.chunk_bytes != 64 << 20
+        || verified.linux.chunk_bytes != binding.chunk_bytes
     {
         return Err(Error::new(
             Code::DeviceChanged,
@@ -831,9 +870,9 @@ fn format_error(message: impl Into<String>) -> Error {
 mod tests {
     use super::super::artifact::Target;
     use super::super::journal::{
-        ContentReceipt, LinuxRouteBinding, MemberReceipt, NativeInputsBinding,
-        NativeMaterializationBinding, NativePublicKeyBinding, NativeRouteBinding, ProviderBinding,
-        ReleaseBinding, RouteBinding, TargetBinding,
+        ContentReceipt, InstallPartitionBinding, InstallTableBinding, LinuxRouteBinding,
+        MemberReceipt, NativeInputsBinding, NativeMaterializationBinding, NativePublicKeyBinding,
+        NativeRouteBinding, ProviderBinding, ReleaseBinding, RouteBinding, TargetBinding,
     };
     use super::super::protocol::UpdateProvider;
     use super::*;
@@ -1001,18 +1040,32 @@ mod tests {
     }
 
     fn ticket(root: &Path) -> CollectedTicket {
+        let before_header = [0; orchard_formats::lwvm::HEADER_BYTES];
+        let allocated_header = [0; orchard_formats::lwvm::HEADER_BYTES];
+        let volume_identity = [0; 12];
+        let begin = 45_665_857_536;
+        let partuuid = "11111111-2222-3333-4444-555555555555";
         let binding = TicketBinding {
             ticket_sha256: A.into(),
             layout_sha256: B.into(),
+            resize_plan_id: B.into(),
             recovery_plan_id: E.into(),
+            before_header_sha256: hex_digest(&Sha256::digest(before_header)),
+            allocated_header_sha256: hex_digest(&Sha256::digest(allocated_header)),
+            volume_identity_sha256: hex_digest(&Sha256::digest(volume_identity)),
             layout_class: "p105-allocated".into(),
             space: "linux".into(),
             created_linux: true,
             replace_following: false,
+            linux_number: 3,
+            linux_partuuid: partuuid.into(),
+            linux_virtual_begin: begin,
+            linux_virtual_end: begin + 17_752_043_520,
+            linux_physical_begin: 45_768_245_248,
+            chunk_bytes: 64 << 20,
             linux_bytes: 17_752_043_520,
             mapped_chunks: 265,
         };
-        let begin = 45_665_857_536;
         CollectedTicket {
             binding: binding.clone(),
             verified: VerifiedP105Ticket {
@@ -1021,12 +1074,12 @@ mod tests {
                 material_sha256: binding.layout_sha256,
                 recovery_plan_id: binding.recovery_plan_id,
                 resize_plan_id: B.into(),
-                before_header: [0; orchard_formats::lwvm::HEADER_BYTES],
-                allocated_header: [0; orchard_formats::lwvm::HEADER_BYTES],
-                volume_identity: [0; 12],
+                before_header,
+                allocated_header,
+                volume_identity,
                 linux: convert::LinuxGeometry {
                     number: 3,
-                    partuuid: "11111111-2222-3333-4444-555555555555".into(),
+                    partuuid: partuuid.into(),
                     virtual_begin: begin,
                     virtual_end: begin + 17_752_043_520,
                     physical_begin: 45_768_245_248,
@@ -1038,6 +1091,71 @@ mod tests {
         }
     }
 
+    fn install_layout(ticket: &TicketBinding) -> InstallLayoutBinding {
+        let root_bytes = 17_215_172_608;
+        let boot_bytes = 536_870_912;
+        let root_virtual_end = ticket.linux_virtual_begin + root_bytes;
+        let boot_physical_begin = ticket.linux_physical_begin
+            + root_bytes.div_ceil(ticket.chunk_bytes) * ticket.chunk_bytes;
+        InstallLayoutBinding {
+            installed_evidence: "p105-autonomous-v1".into(),
+            plan_sha256: A.into(),
+            hfs_plan_id: ticket.resize_plan_id.clone(),
+            recovery_plan_id: ticket.recovery_plan_id.clone(),
+            ticket_sha256: ticket.ticket_sha256.clone(),
+            ticket_layout_sha256: ticket.layout_sha256.clone(),
+            before_header_sha256: ticket.before_header_sha256.clone(),
+            allocated_header_sha256: ticket.allocated_header_sha256.clone(),
+            volume_identity_sha256: ticket.volume_identity_sha256.clone(),
+            root_split: true,
+            table: InstallTableBinding {
+                path: "/dev/applesftl0".into(),
+                kind: "lwvm".into(),
+                sector_bytes: 4096,
+                media_bytes: 64_000_000_000,
+                chunk_bytes: ticket.chunk_bytes,
+                inspected_header_sha256: ticket.allocated_header_sha256.clone(),
+                planned_header_sha256: C.into(),
+                inspected_entries: 3,
+                planned_entries: 4,
+            },
+            root: InstallPartitionBinding {
+                number: 3,
+                name: "Linux".into(),
+                kind: "0fc63daf-8483-4772-8e79-3d69d8477de4".into(),
+                partuuid: ticket.linux_partuuid.clone(),
+                virtual_begin: ticket.linux_virtual_begin,
+                virtual_end: root_virtual_end,
+                physical_begin: ticket.linux_physical_begin,
+                bytes: root_bytes,
+                start_blocks: ticket.linux_physical_begin / 4096,
+                blocks: root_bytes / 4096,
+                attributes: 0,
+                create: false,
+                filesystem: "ext4".into(),
+                filesystem_uuid: "22222222-2222-4222-8222-222222222222".into(),
+                label: "omarchy-a".into(),
+            },
+            boot: InstallPartitionBinding {
+                number: 4,
+                name: "Boot".into(),
+                kind: "bc13c2ff-59e6-4262-a352-b275fd6f7172".into(),
+                partuuid: "33333333-3333-4333-8333-333333333333".into(),
+                virtual_begin: root_virtual_end,
+                virtual_end: ticket.linux_virtual_end,
+                physical_begin: boot_physical_begin,
+                bytes: boot_bytes,
+                start_blocks: boot_physical_begin / 4096,
+                blocks: boot_bytes / 4096,
+                attributes: 0,
+                create: true,
+                filesystem: "vfat".into(),
+                filesystem_uuid: "A1B2C3D4".into(),
+                label: String::new(),
+            },
+        }
+    }
+
     #[derive(Debug)]
     struct FakeBackend {
         collected: CollectedTicket,
@@ -1045,6 +1163,10 @@ mod tests {
         corrupt_reopen: bool,
         handoff_once: Option<Operation>,
         linux_apply_boot: Option<String>,
+        install_plan_sha256: String,
+        install_layout_sha256: String,
+        tamper_install_ticket: bool,
+        interrupt_install_once: bool,
         entered: Vec<Operation>,
     }
 
@@ -1056,6 +1178,10 @@ mod tests {
                 corrupt_reopen: false,
                 handoff_once: None,
                 linux_apply_boot: None,
+                install_plan_sha256: A.into(),
+                install_layout_sha256: A.into(),
+                tamper_install_ticket: false,
+                interrupt_install_once: false,
                 entered: Vec::new(),
             }
         }
@@ -1156,10 +1282,16 @@ mod tests {
         fn prepare_install(
             &mut self,
             _binding: &RunBinding,
-            _ticket: &VerifiedP105Ticket,
+            ticket: &CollectedTicket,
         ) -> Result<PreparedInstall<Self::Install>> {
+            let mut layout = install_layout(&ticket.binding);
+            layout.plan_sha256 = self.install_layout_sha256.clone();
+            if self.tamper_install_ticket {
+                layout.ticket_sha256 = B.into();
+            }
             Ok(PreparedInstall {
-                request_sha256: A.into(),
+                plan_sha256: self.install_plan_sha256.clone(),
+                layout,
                 payload: (),
             })
         }
@@ -1169,6 +1301,10 @@ mod tests {
             _prepared: Self::Install,
             identity: &IdentityBinding,
         ) -> Result<TerminalBinding> {
+            if self.interrupt_install_once {
+                self.interrupt_install_once = false;
+                return Err(format_error("simulated interrupted Orchard install"));
+            }
             Ok(TerminalBinding {
                 receipt_sha256: C.into(),
                 outcome: TerminalOutcome::Ok,
@@ -1423,6 +1559,14 @@ mod tests {
             .phases
             .iter()
             .all(|phase| phase.state == PhaseState::Completed));
+        let layout = coordinator.journal().install_layout.as_ref().unwrap();
+        assert_eq!(layout.plan_sha256, A);
+        assert_eq!(
+            coordinator.journal().phases[8].attempts[0]
+                .dispatch
+                .request_sha256,
+            layout.plan_sha256
+        );
         let (_, backend, driver_io) = coordinator.into_parts();
         assert_eq!(backend.entered, journal::OPERATIONS);
         assert_eq!(
@@ -1438,6 +1582,77 @@ mod tests {
                 "ios-verify",
             ]
         );
+    }
+
+    #[test]
+    fn orchard_install_rejects_plan_digest_and_ticket_layout_swaps() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.install_plan_sha256 = B.into();
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        let error = coordinator.run().unwrap_err();
+        assert_eq!(error.code, Code::DeviceChanged);
+        assert!(coordinator.journal().install_layout.is_none());
+        assert!(coordinator.journal().phases[8].attempts.is_empty());
+
+        let other = tempfile::tempdir().unwrap();
+        let mut backend = FakeBackend::new(&other.path().join("records"));
+        backend.tamper_install_ticket = true;
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&other, &binding, &driver, backend, driver_io);
+        let error = coordinator.run().unwrap_err();
+        assert_eq!(error.code, Code::DeviceChanged);
+        assert!(coordinator.journal().install_layout.is_none());
+        assert!(coordinator.journal().phases[8].attempts.is_empty());
+    }
+
+    #[test]
+    fn interrupted_orchard_install_reuses_only_the_exact_layout() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.interrupt_install_once = true;
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert!(coordinator.run().is_err());
+        assert_eq!(coordinator.journal().phases[8].state, PhaseState::Running);
+        assert_eq!(coordinator.journal().phases[8].attempts.len(), 1);
+        assert_eq!(
+            coordinator
+                .journal()
+                .install_layout
+                .as_ref()
+                .unwrap()
+                .plan_sha256,
+            A
+        );
+        let (store, backend, driver_io) = coordinator.into_parts();
+        drop(store);
+
+        let mut resumed = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(resumed.journal().phases[8].state, PhaseState::Pending);
+        assert_eq!(resumed.journal().phases[8].attempts.len(), 1);
+        assert_eq!(resumed.run().unwrap(), Progress::Completed);
+        assert_eq!(resumed.journal().phases[8].attempts.len(), 2);
+
+        let changed = tempfile::tempdir().unwrap();
+        let mut backend = FakeBackend::new(&changed.path().join("records"));
+        backend.interrupt_install_once = true;
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&changed, &binding, &driver, backend, driver_io);
+        assert!(coordinator.run().is_err());
+        let (store, mut backend, driver_io) = coordinator.into_parts();
+        drop(store);
+        backend.install_plan_sha256 = B.into();
+        backend.install_layout_sha256 = B.into();
+        let mut resumed = setup(&changed, &binding, &driver, backend, driver_io);
+        let error = resumed.run().unwrap_err();
+        assert_eq!(error.code, Code::DeviceChanged);
+        assert_eq!(resumed.journal().phases[8].attempts.len(), 1);
     }
 
     #[test]

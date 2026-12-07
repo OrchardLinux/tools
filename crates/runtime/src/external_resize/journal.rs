@@ -686,17 +686,18 @@ impl Store {
         self.require_usable()?;
         validate_install_layout(&layout)?;
         validate_install_links(&layout, self.require_plan()?, self.require_ticket()?)?;
+        match &self.journal.install_layout {
+            Some(existing) if existing == &layout => return Ok(()),
+            Some(_) => return Err(refused("the Orchard install layout is already bound")),
+            None => {}
+        }
         let phase = self.current_required(Operation::OrchardInstall)?;
         if phase.state != PhaseState::Pending || !phase.attempts.is_empty() {
             return Err(refused(
                 "the Orchard install is not awaiting its exact layout",
             ));
         }
-        match &self.journal.install_layout {
-            Some(existing) if existing == &layout => return Ok(()),
-            Some(_) => return Err(refused("the Orchard install layout is already bound")),
-            None => self.journal.install_layout = Some(layout),
-        }
+        self.journal.install_layout = Some(layout);
         self.persist()
     }
 
@@ -3619,6 +3620,19 @@ mod tests {
                 dispatch(Operation::OrchardInstall),
             )
             .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.current().unwrap().state, PhaseState::Pending);
+        assert_eq!(store.current().unwrap().attempts.len(), 1);
+        store.bind_install_layout(install_layout()).unwrap();
+        store
+            .begin(
+                Operation::OrchardInstall,
+                dispatch(Operation::OrchardInstall),
+            )
+            .unwrap();
+        assert_eq!(store.current().unwrap().attempts.len(), 2);
     }
 
     #[test]
