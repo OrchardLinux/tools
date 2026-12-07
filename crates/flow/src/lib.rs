@@ -417,13 +417,15 @@ pub enum Again {
     Retry,
     /// Booting iPadOS with the overlay failed; retry from DFU.
     RetryPrepare,
+    /// After an install: qualify an autonomous start from DFU.
+    Launch,
 }
 
 impl Again {
     /// Whether the round ends in the install system (or, in the launcher,
     /// an installed system) rather than in iOS with the helper.
     pub fn installs(self) -> bool {
-        matches!(self, Again::Install | Again::Retry)
+        matches!(self, Again::Install | Again::Retry | Again::Launch)
     }
 }
 
@@ -497,11 +499,43 @@ pub enum State {
     NothingInstalled { device: Device },
 }
 
+/// Evidence from an autonomous installed launch. The runtime records the
+/// exact loader images and installed session accepted after the handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchReceipt {
+    pub board: String,
+    pub unit: String,
+    pub ready_path: String,
+    pub boot_id: String,
+    pub ready_sha256: String,
+    pub shell_pid: u32,
+    pub shell_uid: u32,
+    pub wayland_socket: String,
+    pub wayland_socket_uid: u32,
+    pub bls_entry: String,
+    pub sftl_map_runs: u32,
+    pub linux_bytes: u64,
+    pub initrd_bytes: u64,
+    pub devicetree_bytes: u64,
+    pub root_device: String,
+    pub root_filesystem: String,
+    pub boot_device: String,
+    pub boot_filesystem: String,
+    pub loader_release: String,
+    pub m1n1_source_key: String,
+    pub m1n1_artifact_sha256: String,
+    pub autoboot_macho_sha256: String,
+    pub final_img3_sha256: String,
+    pub proxy_opened: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     // User
     /// The launcher never starts an entry by itself (see `Flow::ask_entry`).
     AskEntry,
+    /// After an install, begin a fresh autonomous launch qualification.
+    LaunchInstalled,
     Continue,
     /// The installer's window shows Welcome first (the terminal doesn't).
     Welcome,
@@ -624,6 +658,9 @@ pub enum Event {
     Quit,
     /// The launcher: m1n1 took the entry and is starting it (the USB link may go).
     EntryStarted,
+    /// The loader autonomously started the installed default and its session
+    /// evidence was accepted after exact Linux identity.
+    AutonomousStarted(LaunchReceipt),
     /// A command to the device in recovery mode didn't go through, with why.
     RecoveryFailed(String),
     // The helper app (Dopamine, Amethyst)
@@ -748,6 +785,8 @@ pub struct Flow {
     /// The launcher asks which entry to start even when there is one: a
     /// command that only lists them, or that names the one to start.
     pub ask_entry: bool,
+    /// The last autonomous installed launch's pinned evidence.
+    pub launch_receipt: Option<LaunchReceipt>,
     /// The exploit's attempt under way (0 or 1: the first).
     pub start_attempt: u32,
     /// Why the last start didn't work (palera1n's words), for DFU mode again.
@@ -886,7 +925,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None }
+        Flow { ask_entry: false, launch_receipt: None, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1128,6 +1167,13 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.ask_entry = true;
             return (flow, out);
         }
+        Event::AutonomousStarted(receipt) if matches!(flow.state, State::Launching { .. }) => {
+            let State::Launching { device } = flow.state else { unreachable!() };
+            flow.state = State::Starting { device, title: system_name().into() };
+            flow.launch_receipt = Some(receipt);
+            flow.entry_started = true;
+            return (flow, out);
+        }
         Event::EntriesListed(entries)
             if flow.ask_entry && entries.len() == 1 && matches!(flow.state, State::Launching { .. }) =>
         {
@@ -1190,7 +1236,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         // apps; the launcher's start runs from Launching until m1n1 took the entry).
         Event::ChainFailed(ref reason)
             if matches!(flow.state, State::WaitingForIpados { .. } | State::CreateAccount { env: None, .. })
-                || (app == App::Launcher && matches!(flow.state, State::Launching { .. } | State::Starting { .. })) =>
+                || matches!(flow.state, State::Launching { .. })
+                || (app == App::Launcher && matches!(flow.state, State::Starting { .. })) =>
         {
             flow.start_problem = Some(reason.clone());
         }
@@ -1997,6 +2044,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::Installing { device, .. }, E::InstallFinished { ok: true }) => {
             (S::Starting { device, title: system_name().into() }, vec![Effect::Notify(format!("{} is installed.", system_name()))])
         }
+        (S::Starting { device, .. }, E::LaunchInstalled) if app == App::Installer => to_dfu(device, Again::Launch, ctx.at),
         (S::Installing { device, .. }, E::InstallFinished { ok: false }) => (S::InstallFailed { device }, none()),
         // The install system couldn't be opened or prepared: no endless wait
         // on the account form.
@@ -2035,6 +2083,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // A start that didn't work: the round again, with its reason.
         (S::WaitingForIpados { device, .. }, E::ChainFailed(_)) => to_dfu(device, Again::RetryPrepare, ctx.at),
         (S::CreateAccount { device, env: None, .. }, E::ChainFailed(_)) => to_dfu(device, Again::Retry, ctx.at),
+        (S::Launching { device }, E::ChainFailed(_)) if app == App::Installer => to_dfu(device, Again::Launch, ctx.at),
         (S::Launching { device } | S::Starting { device, .. }, E::ChainFailed(_)) if app == App::Launcher => to_dfu(device, Again::Retry, ctx.at),
         (state @ S::Starting { .. }, E::Continue) => (state, vec![Effect::Quit]),
         // Quitting from the temporary iPadOS restarts the iPad into normal iPadOS.
@@ -2141,7 +2190,7 @@ fn reached_dfu(app: App, ctx: &Ctx, device: Device, why: Again) -> (State, Vec<E
     if ctx.options.stop_in_dfu {
         return (State::Found { device, mode: UsbMode::Dfu, confirm_skip: false, restart: false }, Vec::new());
     }
-    if app == App::Launcher {
+    if app == App::Launcher || why == Again::Launch {
         return launch(device);
     }
     if why.installs() {

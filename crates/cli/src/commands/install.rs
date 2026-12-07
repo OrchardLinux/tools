@@ -133,6 +133,10 @@ pub struct InstallArgs {
     /// device attached in DFU mode)
     #[arg(long, value_name = "BOARD", requires = "kernel")]
     pub device: Option<String>,
+    /// After installation, qualify a fresh autonomous start from DFU and
+    /// wait for the installed identity and release ready record
+    #[arg(long, conflicts_with = "disk")]
+    pub launch: bool,
 }
 
 /// How the tools that start a device from DFU mode are run.
@@ -812,7 +816,7 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, autonomous_launch: bool, demo: bool) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -821,6 +825,7 @@ fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, b
     options.index = index;
     options.boot = boot.map(str::to_owned);
     options.m1n1 = m1n1.map(Path::to_owned);
+    options.autonomous_launch = autonomous_launch;
     options.platform = platform;
     options.disk_file = disk;
     // The board data and cache the person names, as every other command.
@@ -1240,6 +1245,10 @@ impl Shared {
                 orchard_flow::for_device("Put your iPad in DFU mode").to_owned(),
                 orchard_flow::for_device(&format!("The installer then starts your iPad and installs {name}.")).to_owned(),
             ),
+            Again::Launch => (
+                orchard_flow::for_device("Put your iPad in DFU mode").to_owned(),
+                orchard_flow::for_device(&format!("The installer then qualifies {name}'s autonomous start.")).to_owned(),
+            ),
             Again::Retry | Again::RetryPrepare => (
                 orchard_flow::for_device("Starting your iPad didn't work").to_owned(),
                 format!("Put it in DFU mode again. {} then tries again.", orchard_flow::app_name(self.app)),
@@ -1253,7 +1262,7 @@ impl Shared {
                 orchard_flow::for_device("Your iPad restarted while the storage was being split. In DFU mode the installer can check it.").to_owned(),
             ),
         };
-        if let Some(p) = flow.start_problem.as_deref().filter(|_| matches!(why, Again::Retry | Again::RetryPrepare)) {
+        if let Some(p) = flow.start_problem.as_deref().filter(|_| matches!(why, Again::Retry | Again::RetryPrepare | Again::Launch)) {
             out.muted(orchard_flow::for_device(p));
         }
         self.attempt_said = 1;
@@ -1507,7 +1516,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.launch, args.demo) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -1576,6 +1585,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut disk_said = false;
     // After the end block, while the started system may still say it is ready.
     let mut ready_wait: Option<Instant> = None;
+    // `--launch`: the first Starting begins the fresh qualification round;
+    // the second follows an autonomous loader boot and session evidence.
+    let mut launch_requested = false;
     // The newest flow the account's questions saw, not yet gone through here.
     let mut followed: Option<Flow> = None;
     loop {
@@ -2215,7 +2227,55 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 out.muted(&why);
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
             }
-            State::Starting { .. } => {
+            State::Starting { device, .. } => {
+                if args.launch && !launch_requested {
+                    match driver::autonomous_capability(&handle.executor, &device.board) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let why = format!(
+                                "{} does not support --launch; post-install qualification requires a 32-bit ARM IMG3 board using ibss",
+                                device.board
+                            );
+                            out.term.live(None);
+                            out.fail("The installed system cannot be qualified by this launch path");
+                            out.muted(&why);
+                            return finish(
+                                &mut out,
+                                Exit::Unsupported,
+                                "launch-unsupported",
+                                &why,
+                            );
+                        }
+                        Err(error) => {
+                            let why = error.to_string();
+                            out.term.live(None);
+                            out.fail("The autonomous launch path could not be resolved");
+                            out.muted(&why);
+                            return finish(
+                                &mut out,
+                                Exit::Failed,
+                                "launch-capability",
+                                &why,
+                            );
+                        }
+                    }
+                    launch_requested = true;
+                    out.term.live(None);
+                    out.event(json!({"event": "launch", "phase": "awaiting-dfu"}));
+                    out.term.blank();
+                    out.heading("Qualify autonomous start", None);
+                    out.sub(orchard_flow::for_device("Put your iPad in DFU mode when it is ready. The installer then starts the installed default from local storage."));
+                    send(Event::LaunchInstalled);
+                    continue;
+                }
+                if launch_requested {
+                    let Some(receipt) = flow.launch_receipt.as_ref().filter(|_| flow.entry_started) else { continue };
+                    out.term.live(None);
+                    out.event(launch_receipt_event(receipt));
+                    out.term.blank();
+                    out.term.line(vec![s("✓ ", GREEN), s(format!("{name} passed autonomous launch"), TITLE)]);
+                    return finish(&mut out, Exit::Done, "done", "");
+                }
                 let took = installed_at.map(|t| t.elapsed().as_secs_f64());
                 out.term.live(None);
                 out.event(json!({"event": "done", "installed_in": took, "ssh": ssh_chosen.then(|| flow.ssh_name.clone().unwrap_or_else(|| format!("{user}@{}", orchard_flow::USB_ADDRESS)))}));
@@ -2269,6 +2329,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
                 return finish(&mut out, Exit::Done, "done", "");
             }
+            State::Launching { .. } if launch_requested => shared.starting(&mut out, &flow, first),
             State::Launching { .. } | State::ChooseSystem { .. } | State::NothingInstalled { .. } => {}
         }
     }
@@ -2401,13 +2462,63 @@ fn secret_pair(out: &mut Out, label: &str, again: &str, flag: &str, given: Optio
     }
 }
 
+/// A plain launch requests autonomous start where the resolved board and
+/// route support it. Inspection, selection and chain overrides use the proxy.
+fn autonomous_launch(args: &LaunchArgs) -> bool {
+    !args.list
+        && args.entry.is_none()
+        && args.boot.is_none()
+        && args.short.route().is_none()
+        && args.m1n1.is_none()
+        && args.tool.palera1n_version.is_none()
+        && args.tool.port_reset.is_none()
+        && !args.busy_cpu
+        && !args.demo
+}
+
+fn launch_receipt_event(receipt: &orchard_flow::LaunchReceipt) -> Value {
+    json!({
+        "event": "autonomous-launch",
+        "board": receipt.board,
+        "unit": receipt.unit,
+        "ready": {
+            "path": receipt.ready_path,
+            "boot_id": receipt.boot_id,
+            "sha256": receipt.ready_sha256,
+            "shell_pid": receipt.shell_pid,
+            "shell_uid": receipt.shell_uid,
+            "wayland_socket": receipt.wayland_socket,
+            "wayland_socket_uid": receipt.wayland_socket_uid,
+        },
+        "chosen": {
+            "orchard,m1n1-bls-entry": receipt.bls_entry,
+            "orchard,m1n1-sftl-map-runs": receipt.sftl_map_runs,
+            "orchard,m1n1-linux-bytes": receipt.linux_bytes,
+            "orchard,m1n1-initrd-bytes": receipt.initrd_bytes,
+            "orchard,m1n1-devicetree-bytes": receipt.devicetree_bytes,
+        },
+        "mounts": {
+            "/": {"source": receipt.root_device, "fstype": receipt.root_filesystem},
+            "/boot": {"source": receipt.boot_device, "fstype": receipt.boot_filesystem},
+        },
+        "loader": {
+            "release": receipt.loader_release,
+            "m1n1_source_key": receipt.m1n1_source_key,
+            "m1n1_artifact_sha256": receipt.m1n1_artifact_sha256,
+            "autoboot_macho_sha256": receipt.autoboot_macho_sha256,
+            "final_img3_sha256": receipt.final_img3_sha256,
+        },
+        "proxy_opened": receipt.proxy_opened,
+    })
+}
+
 pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     if let Some(file) = &args.disk {
         return super::disk_launch::launch(global, args, file.as_deref());
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo) {
+    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, autonomous_launch(args), args.demo) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2546,6 +2657,9 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                 }
                 if flow.entry_started {
                     out.term.live(None);
+                    if let Some(receipt) = &flow.launch_receipt {
+                        out.event(launch_receipt_event(receipt));
+                    }
                     out.event(json!({"event": "done", "started": title}));
                     out.ok_note(format!("Starting {title}"), orchard_flow::for_device("it continues on your iPad"));
                     return finish(&mut out, Exit::Done, "done", "");
@@ -2567,7 +2681,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false, false) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2832,6 +2946,37 @@ mod tests {
         assert!(launch(&["--no-wait"]));
         assert!(!launch(&[]));
         assert_eq!(Exit::NeedsInput as u8, orchard_cache::Code::NeedsInput.exit_status());
+    }
+
+    #[test]
+    fn only_plain_launch_requests_the_autonomous_path() {
+        use clap::Parser;
+        let uses_autonomous = |given: &[&str]| {
+            let parsed = crate::args::Cli::try_parse_from([&["orchard", "launch"], given].concat()).unwrap();
+            let crate::args::Command::Launch(args) = parsed.command else { unreachable!() };
+            autonomous_launch(&args)
+        };
+        assert!(uses_autonomous(&[]));
+        for diagnostic in [
+            vec!["--list"],
+            vec!["--entry", "omarchy"],
+            vec!["--boot", "ibss"],
+            vec!["--ibss"],
+            vec!["--m1n1", "/tmp/m1n1-armv7.macho"],
+            vec!["--palera1n-version", "3"],
+            vec!["--busy-cpu"],
+            vec!["--demo"],
+        ] {
+            assert!(!uses_autonomous(&diagnostic), "{diagnostic:?}");
+        }
+    }
+
+    #[test]
+    fn install_launch_requests_post_install_qualification() {
+        let args = install_args(&["omarchy-a", "--launch"]).unwrap();
+        assert!(args.launch);
+        use clap::Parser;
+        assert!(crate::args::Cli::try_parse_from(["orchard", "install", "omarchy-a", "--launch", "--disk"]).is_err());
     }
 
     #[test]

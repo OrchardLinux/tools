@@ -5,6 +5,7 @@
 //! opened or sent. Effects are carried out by executors added one at a time.
 pub mod access_checkra1n;
 pub mod access_dopamine;
+pub mod autonomous_launch;
 pub mod autogo;
 pub mod busy;
 pub mod chain;

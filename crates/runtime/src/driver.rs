@@ -37,6 +37,9 @@ pub struct Options {
     pub pongo: Option<PathBuf>,
     /// An m1n1 for the launcher to start instead of the published one.
     pub m1n1: Option<PathBuf>,
+    /// Start a qualified ARM installed default through loader autoboot.
+    /// Listing, explicit selection and ordinary arm64 launch retain the proxy.
+    pub autonomous_launch: bool,
     /// A platform whose layer is a file on this computer, installed in
     /// place of the release's own (a kernel built here).
     pub platform: Option<orchard_boards::release::Platform>,
@@ -67,6 +70,7 @@ impl Options {
             pongo: None,
             boot: None,
             m1n1: None,
+            autonomous_launch: false,
             platform: None,
             disk_file: None,
             only: None,
@@ -168,6 +172,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         only: options.only.clone(),
         jobs: installing::spawn(executor.clone(), tx.clone()),
         launcher_jobs: crate::launcher::spawn(executor.clone(), tx.clone()),
+        autonomous_launch: options.autonomous_launch,
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
         app_options: orchard_flow::Options::default(),
@@ -235,6 +240,7 @@ struct Driver<O: Observer> {
     events: Sender<Event>,
     jobs: Sender<Job>,
     launcher_jobs: Sender<crate::launcher::Job>,
+    autonomous_launch: bool,
     companion_jobs: Sender<CompanionJob>,
     /// The UDID each device had while it ran iOS, for what is asked of it there.
     udids: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
@@ -246,6 +252,62 @@ struct Driver<O: Observer> {
     /// The session of checkra1n's helper, until it is taken off again.
     checkra1n: std::sync::Arc<std::sync::Mutex<Option<crate::access_checkra1n::Companion>>>,
     observer: O,
+}
+
+/// Whether `board` has the exact loader-only launch path. A valid arm64
+/// board returns false so its ordinary proxy launch stays unchanged. A
+/// 32-bit board with incomplete data or another route fails closed.
+pub fn autonomous_capability(executor: &Executor, board: &str) -> Result<bool> {
+    let catalog = Catalog::open(&executor.data()?)?;
+    let found = catalog.board(board)?;
+    let chip = catalog.chip(found.chip)?;
+    if chip.architecture == "arm64" {
+        return Ok(false);
+    }
+    if chip.architecture != "arm" || chip.image_format != "img3" {
+        return Err(orchard_cache::Error::new(
+            orchard_cache::Code::Unsupported,
+            format!(
+                "{board} has architecture {:?} and image format {:?}; autonomous launch requires 32-bit ARM IMG3",
+                chip.architecture, chip.image_format
+            ),
+        ));
+    }
+    let route = executor.boot_route(board)?;
+    if route.name != "ibss" {
+        return Err(orchard_cache::Error::new(
+            orchard_cache::Code::Unsupported,
+            format!(
+                "{board} resolves the {} boot route; autonomous launch requires ibss",
+                route.name
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+fn launcher_job(
+    app: App,
+    autonomous_requested: bool,
+    ask_entry: bool,
+    capability: impl FnOnce() -> std::result::Result<bool, String>,
+    device: orchard_flow::Device,
+) -> std::result::Result<crate::launcher::Job, String> {
+    if !autonomous_requested || ask_entry {
+        return Ok(crate::launcher::Job::List(device));
+    }
+    match capability() {
+        Ok(true) => Ok(crate::launcher::Job::Autonomous(device)),
+        Ok(false) if app == App::Launcher => Ok(crate::launcher::Job::List(device)),
+        Ok(false) => Err(format!(
+            "{} does not support post-install autonomous launch; --launch requires a 32-bit ARM IMG3 board using ibss",
+            device.board
+        )),
+        Err(error) => Err(format!(
+            "could not resolve autonomous launch for {}: {error}",
+            device.board
+        )),
+    }
 }
 
 impl<O: Observer> Driver<O> {
@@ -331,7 +393,20 @@ impl<O: Observer> Driver<O> {
                 Effect::ListEntries(_) => {
                     self.choose(&next, true);
                     if let Some(device) = next.state.device() {
-                        drop(self.launcher_jobs.send(crate::launcher::Job::List(device.clone())));
+                        let job = launcher_job(
+                            self.app,
+                            self.autonomous_launch,
+                            next.ask_entry,
+                            || {
+                                autonomous_capability(&self.executor, &device.board)
+                                    .map_err(|error| error.to_string())
+                            },
+                            device.clone(),
+                        );
+                        match job {
+                            Ok(job) => drop(self.launcher_jobs.send(job)),
+                            Err(error) => drop(self.events.send(Event::ChainFailed(error))),
+                        }
                     }
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
@@ -777,4 +852,147 @@ fn listed_devices(
             orchard_flow::Other { name, mode: mode.into(), held_by: None }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use std::fs;
+
+    fn device(board: &str) -> orchard_flow::Device {
+        orchard_flow::Device {
+            id: orchard_flow::DeviceId("1".into()),
+            board: board.into(),
+            name: "iPad".into(),
+            model: orchard_flow::Model::IpadHome,
+            sequence: orchard_flow::Sequence::HomePower,
+            support: orchard_flow::Support::Supported,
+            os: orchard_flow::OsVersion::Unknown,
+            routes: Default::default(),
+        }
+    }
+
+    fn executor(
+        board: &str,
+        architecture: &str,
+        image_format: &str,
+        route: Option<&str>,
+    ) -> (tempfile::TempDir, Executor) {
+        let root = tempfile::tempdir().unwrap();
+        let device_dir = root.path().join("devices").join(board);
+        fs::create_dir_all(&device_dir).unwrap();
+        fs::create_dir_all(root.path().join("chips")).unwrap();
+        fs::write(
+            device_dir.join("device.toml"),
+            "[device]\nname = \"Test iPad\"\n[match.dfu]\nchip = 1\nboard = 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("chips/test.toml"),
+            format!(
+                "cpid = 1\nname = \"Test\"\nsoc = \"test\"\narchitecture = {architecture:?}\nimage_format = {image_format:?}\n"
+            ),
+        )
+        .unwrap();
+        if let Some(route) = route {
+            fs::write(
+                root.path().join("routes.toml"),
+                format!(
+                    "schema = 1\n[boot.{route}]\nends = \"m1n1\"\nfits = [{{ chips = [\"test\"] }}]\nsource = \"test\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let (events, _) = mpsc::channel();
+        let executor = Executor::new(Some(root.path()), &root.path().join("cache"), events);
+        (root, executor)
+    }
+
+    #[test]
+    fn plain_arm64_launch_still_lists_through_the_proxy() {
+        let (_root, executor) = executor("n51", "arm64", "im4p", Some("palera1n"));
+        let capability = autonomous_capability(&executor, "n51").unwrap();
+        assert!(!capability);
+        assert!(matches!(
+            launcher_job(
+                App::Launcher,
+                true,
+                false,
+                || Ok(capability),
+                device("n51")
+            )
+            .unwrap(),
+            crate::launcher::Job::List(_)
+        ));
+    }
+
+    #[test]
+    fn qualified_arm_ibss_launch_is_autonomous_until_entry_selection() {
+        let (_root, executor) = executor("p105", "arm", "img3", Some("ibss"));
+        assert!(matches!(
+            launcher_job(
+                App::Launcher,
+                true,
+                false,
+                || autonomous_capability(&executor, "p105").map_err(|error| error.to_string()),
+                device("p105")
+            )
+            .unwrap(),
+            crate::launcher::Job::Autonomous(_)
+        ));
+        assert!(matches!(
+            launcher_job(
+                App::Launcher,
+                true,
+                true,
+                || panic!("explicit selection must not resolve autonomous capability"),
+                device("p105")
+            )
+            .unwrap(),
+            crate::launcher::Job::List(_)
+        ));
+    }
+
+    #[test]
+    fn arm_capability_errors_fail_closed_before_the_proxy() {
+        let (_root, route_executor) = executor("p105", "arm", "img3", None);
+        let error = launcher_job(
+            App::Launcher,
+            true,
+            false,
+            || {
+                autonomous_capability(&route_executor, "p105")
+                    .map_err(|error| error.to_string())
+            },
+            device("p105"),
+        )
+        .unwrap_err();
+        assert!(error.contains("requires ibss"), "{error}");
+
+        let (root, executor) = executor("p105", "arm", "img3", Some("ibss"));
+        fs::remove_file(root.path().join("chips/test.toml")).unwrap();
+        let error = launcher_job(
+            App::Launcher,
+            true,
+            false,
+            || autonomous_capability(&executor, "p105").map_err(|error| error.to_string()),
+            device("p105"),
+        )
+        .unwrap_err();
+        assert!(error.contains("no chip"), "{error}");
+    }
+
+    #[test]
+    fn post_install_launch_refuses_arm64_instead_of_opening_the_proxy() {
+        let (_root, executor) = executor("n51", "arm64", "im4p", Some("palera1n"));
+        let error = launcher_job(
+            App::Installer,
+            true,
+            false,
+            || autonomous_capability(&executor, "n51").map_err(|error| error.to_string()),
+            device("n51"),
+        )
+        .unwrap_err();
+        assert!(error.contains("does not support post-install autonomous launch"), "{error}");
+    }
 }

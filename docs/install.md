@@ -60,6 +60,16 @@ that entry whenever the index has a `[releases]` table.
 6. **Writing.** The system is written and finished on the device, which then
    starts it.
 
+`--launch` adds a fresh launch qualification after writing. Once the device
+is in DFU mode again, orchard sends the pinned loader-only m1n1 image with
+`autoboot=1`, accepts the installed Linux identity, and waits for the
+release's ready record. The receipt records the loader source key, its verified
+artifact hash, the autoboot Mach-O and final IMG3 hashes, the boot ID, m1n1's
+chosen boot evidence, the validated desktop session, and the exact local root
+and boot mounts. The structured serial record is required; opening m1n1's
+proxy makes the qualification fail. `--launch` applies to local device storage
+and cannot be combined with `--disk`.
+
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.
 

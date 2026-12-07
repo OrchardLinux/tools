@@ -973,6 +973,35 @@ fn launching() -> State {
     run(App::Launcher, State::start(), vec![dfu(ipad6()), Event::Continue]).0
 }
 
+fn autonomous_receipt() -> LaunchReceipt {
+    LaunchReceipt {
+        board: "j71b".into(),
+        unit: "001122aabbcc".into(),
+        ready_path: "/run/omarchy-session/ready.json".into(),
+        boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
+        ready_sha256: "c".repeat(64),
+        shell_pid: 321,
+        shell_uid: 1000,
+        wayland_socket: "/run/user/1000/wayland-1".into(),
+        wayland_socket_uid: 1000,
+        bls_entry: "omarchy-a".into(),
+        sftl_map_runs: 42,
+        linux_bytes: 100,
+        initrd_bytes: 200,
+        devicetree_bytes: 300,
+        root_device: "/dev/applesftl0p3".into(),
+        root_filesystem: "ext4".into(),
+        boot_device: "/dev/applesftl0p4".into(),
+        boot_filesystem: "vfat".into(),
+        loader_release: "nightly-1".into(),
+        m1n1_source_key: "d".repeat(64),
+        m1n1_artifact_sha256: "a".repeat(64),
+        autoboot_macho_sha256: "b".repeat(64),
+        final_img3_sha256: "e".repeat(64),
+        proxy_opened: false,
+    }
+}
+
 #[test]
 fn launcher_starts_the_device_only_when_asked() {
     let (s, e) = update(App::Launcher, State::start(), dfu(ipad6()));
@@ -992,6 +1021,29 @@ fn launcher_starts_the_device_only_when_asked() {
     // A second press changes nothing.
     let (s, e) = update(App::Launcher, s, Event::Continue);
     assert!(matches!(s, State::Launching { .. }) && e.is_empty(), "{e:?}");
+}
+
+#[test]
+fn autonomous_launch_completes_without_listing_or_booting_an_entry() {
+    let mut flow = Flow::new();
+    flow.state = launching();
+    let receipt = autonomous_receipt();
+    let (flow, effects) = step(App::Launcher, flow, Event::AutonomousStarted(receipt.clone()));
+    assert!(matches!(flow.state, State::Starting { .. }));
+    assert!(flow.entry_started);
+    assert_eq!(flow.launch_receipt, Some(receipt));
+    assert!(effects.is_empty(), "{effects:?}");
+}
+
+#[test]
+fn post_install_launch_enters_a_distinct_dfu_round() {
+    let mut flow = Flow::new();
+    let device = ipad6();
+    flow.state = State::Starting { device: device.clone(), title: "Omarchy A".into() };
+    flow.at = Some((device.id.clone(), UsbMode::Installed));
+    let (flow, effects) = step(App::Installer, flow, Event::LaunchInstalled);
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Launch, .. }));
+    assert!(effects.iter().all(|effect| matches!(effect, Effect::Fetch(_))), "{effects:?}");
 }
 
 #[test]
