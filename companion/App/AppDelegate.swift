@@ -8,6 +8,7 @@ private func makeWindow(_ window: UIWindow) -> UIWindow {
     let env = ProcessInfo.processInfo.environment
     let controller = StatusController(gate: env["ORCHARD_COMPANION_GATE"].flatMap { gates[$0] } ?? .open)
     controller.restartsDevice = env["ORCHARD_COMPANION_RESTARTS"] != nil
+    controller.restartsScreen = env["ORCHARD_COMPANION_AMETHYST"] == nil
     #else
     let controller = StatusController()
     #endif
@@ -34,11 +35,15 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.environment["ORCHARD_LAYOUT_CHECK"] != nil {
-            LayoutCheck.start { [false, true].flatMap { restarts in
+            // Dopamine (the screen restarts), Amethyst's first run (the device restarts)
+            // and its later run (no restart before access, no notice).
+            let routes: [(name: String, device: Bool, screen: Bool)] = [("", false, true), (" (restarts)", true, false), (" (amethyst)", false, false)]
+            LayoutCheck.start { routes.flatMap { route in
                 StatusController.screens.flatMap { screen in
-                    LayoutCheck.problems(screen + (restarts ? " (restarts)" : "")) { _ in
+                    LayoutCheck.problems(screen + route.name) { _ in
                         let controller = StatusController(gate: .open) { nil }
-                        controller.restartsDevice = restarts
+                        controller.restartsDevice = route.device
+                        controller.restartsScreen = route.screen
                         controller.loadViewIfNeeded()
                         controller.show(screen)
                         return controller

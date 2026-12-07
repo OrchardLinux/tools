@@ -249,13 +249,20 @@ private final class ActionButton: UIButton {
     @objc private func tapped() { action() }
 }
 
-/// Some devices restart their screen once before access; nothing can open the app again
-/// then, and what that restart was for holds only about 20 seconds. In Amethyst (iOS 12
-/// and 13) the first run restarts the whole device instead, and the app is opened again
-/// by hand (`restartsDevice`, resize-apfs's same notice).
-private func reopenNotice(_ restartsDevice: Bool) -> UIView {
-    let line = restartsDevice ? "Your \(UIDevice.current.model) restarts once. Open Orchard Installer again when it’s back."
-                              : "If Orchard Installer doesn’t open again by itself, reopen it within 20 seconds."
+/// Some devices restart their screen once before access (Dopamine); nothing can open the
+/// app again then, and what that restart was for holds only about 20 seconds
+/// (`restartsScreen`). In Amethyst (iOS 12 and 13) the first run restarts the whole device
+/// instead, and the app is opened again by hand (`restartsDevice`, resize-apfs's same
+/// notice); its later run has no restart before access, and no notice.
+private func reopenNotice(restartsDevice: Bool, restartsScreen: Bool) -> UIView? {
+    let line: String
+    if restartsDevice {
+        line = "Your \(UIDevice.current.model) restarts once. Open Orchard Installer again when it’s back."
+    } else if restartsScreen {
+        line = "If Orchard Installer doesn’t open again by itself, reopen it within 20 seconds."
+    } else {
+        return nil
+    }
     let text = label(line, sans(16, semibold: true), .rule, lineSpacing: 4)
     text.numberOfLines = 0
     let content = row([icon("timer", 18), text], spacing: 14)
@@ -264,7 +271,7 @@ private func reopenNotice(_ restartsDevice: Bool) -> UIView {
 
 /// Storage access (the app inside Dopamine, 9.1 and 9.2): with Continue, then with the
 /// spinner while access is obtained.
-private func storageAccess(working: Bool, restartsDevice: Bool, proceed: @escaping () -> Void) -> UIView {
+private func storageAccess(working: Bool, notice: UIView?, proceed: @escaping () -> Void) -> UIView {
     let steps = UIStackView(arrangedSubviews: ["The screen restarts and open apps close", "Unlock the device when it is back",
                                                "Orchard Installer opens again by itself"].map {
         row([icon("arrow-right", 18), label($0, sans(16), .rule)], spacing: 14)
@@ -274,16 +281,16 @@ private func storageAccess(working: Bool, restartsDevice: Bool, proceed: @escapi
     steps.spacing = 12
     var views = [centered(working ? badge(.accent, 0.08, fixed(Spinner(), 40, 40)) : badge(.accent, 0.12, icon("hard-drive", 38))),
                  heading("Storage access", "Orchard Installer needs access to your device’s storage. This takes about a minute."),
-                 steps, reopenNotice(restartsDevice)]
+                 steps] + [notice].compactMap { $0 }
     if !working { views.append(centered(ActionButton("Continue", action: proceed))) }
     return column(views)
 }
 
 /// 9.3.
-private func accessFailed(restartsDevice: Bool, retry: @escaping () -> Void) -> UIView {
+private func accessFailed(notice: UIView?, retry: @escaping () -> Void) -> UIView {
     column([centered(badge(.red, 0.12, icon("x", 38))),
-            heading("Couldn’t get storage access", "Your storage was not changed."),
-            reopenNotice(restartsDevice), centered(ActionButton("Try again", action: retry))])
+            heading("Couldn’t get storage access", "Your storage was not changed.")]
+           + [notice].compactMap { $0 } + [centered(ActionButton("Try again", action: retry))])
 }
 
 /// Shows the screen for the helper's status, read every second. Inside the Dopamine app
@@ -301,6 +308,8 @@ final class StatusController: UIViewController {
     }
     /// The device restarts once while access is obtained (Amethyst's first run).
     var restartsDevice = false
+    /// The route restarts the screen before access (Dopamine); Amethyst doesn't.
+    var restartsScreen = true
     /// Continue and Try again on the Storage access page.
     var proceed: () -> Void = {}
     var retry: () -> Void = {}
@@ -429,10 +438,11 @@ final class StatusController: UIViewController {
         shown = screen
         screenView?.removeFromSuperview()
         let view: UIView
+        let notice = reopenNotice(restartsDevice: restartsDevice, restartsScreen: restartsScreen)
         switch screen {
-        case "access": view = storageAccess(working: false, restartsDevice: restartsDevice) { [weak self] in self?.proceed() }
-        case "access-working": view = storageAccess(working: true, restartsDevice: restartsDevice) {}
-        case "access-failed": view = accessFailed(restartsDevice: restartsDevice) { [weak self] in self?.retry() }
+        case "access": view = storageAccess(working: false, notice: notice) { [weak self] in self?.proceed() }
+        case "access-working": view = storageAccess(working: true, notice: notice) {}
+        case "access-failed": view = accessFailed(notice: notice) { [weak self] in self?.retry() }
         case "splitting": updateMinutes(); view = splitting(minutes: minutes)
         case "done": view = done()
         case "before": view = before(system: status?.system ?? "the system")
