@@ -175,13 +175,22 @@ impl PreparedDriver {
         self.state.as_ref().expect("prepared driver state").executor.clone()
     }
 
-    fn take_state(&mut self) -> Result<PreparedState> {
-        self.state.take().ok_or_else(|| {
-            Error::new(
+    /// Attaches the completed resize coordinator's install guard before the
+    /// USB flow starts. A prepared driver accepts one guard.
+    pub fn set_install_guard(&mut self, guard: InstallGuard) -> Result<()> {
+        let state = self.state.as_mut().ok_or_else(prepared_consumed)?;
+        if state.options.install_guard.is_some() {
+            return Err(Error::new(
                 Code::Refused,
-                "this prepared driver has already been started",
-            )
-        })
+                "this prepared driver already has an install guard",
+            ));
+        }
+        state.options.install_guard = Some(guard);
+        Ok(())
+    }
+
+    fn take_state(&mut self) -> Result<PreparedState> {
+        self.state.take().ok_or_else(prepared_consumed)
     }
 
     /// Starts the prepared driver on its own thread.
@@ -189,6 +198,13 @@ impl PreparedDriver {
         let state = self.take_state()?;
         Ok(start_prepared(state, observer))
     }
+}
+
+fn prepared_consumed() -> Error {
+    Error::new(
+        Code::Refused,
+        "this prepared driver has already been started",
+    )
 }
 
 impl Handle {
@@ -1051,6 +1067,30 @@ mod prepared_tests {
             Err(error) => error,
         };
         assert_eq!(error.code, Code::Refused);
+    }
+
+    #[test]
+    fn install_guard_can_be_attached_once_before_start() {
+        let (_root, options, _index, _cache) = fixture();
+        let mut prepared = prepare(options).unwrap();
+        let guard = InstallGuard::pending_for_test();
+        prepared.set_install_guard(guard.clone()).unwrap();
+        assert!(prepared
+            .state
+            .as_ref()
+            .unwrap()
+            .options
+            .install_guard
+            .is_some());
+        assert_eq!(
+            prepared.set_install_guard(guard.clone()).unwrap_err().code,
+            Code::Refused
+        );
+        drop(prepared.take_state().unwrap());
+        assert_eq!(
+            prepared.set_install_guard(guard).unwrap_err().code,
+            Code::Refused
+        );
     }
 }
 

@@ -160,6 +160,11 @@ impl InstallGuard {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_for_test() -> Self {
+        tests::guard()
+    }
+
     /// Takes the phase journal lock for the normal installer. The preceding
     /// eight resize operations must already be complete and the exact ticket
     /// must match the journal.
@@ -897,7 +902,7 @@ mod tests {
         }
     }
 
-    fn guard() -> InstallGuard {
+    pub(super) fn guard() -> InstallGuard {
         InstallGuard::test(ticket(), target(), identity(), TestJournal::pending())
     }
 
