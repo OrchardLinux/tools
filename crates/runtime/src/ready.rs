@@ -17,7 +17,8 @@ pub const LINE: &[u8] = b"ORCHARD READY";
 const READY_PREFIX: &str = "ORCHARD READY ";
 const SESSION_PREFIX: &str = "ORCHARD SESSION READY 1 ";
 const SESSION_KIND: &str = "orchard.session-ready.v1";
-const MAX_LINE: usize = 16 << 10;
+const MAX_SESSION_PAYLOAD: usize = 16 << 10;
+const MAX_SERIAL_LINE: usize = 16 << 10;
 const MAX_BLS_ENTRY: usize = 512;
 
 const BLS_ENTRY: &str = "orchard,m1n1-bls-entry";
@@ -201,7 +202,7 @@ fn validate_session(
                 "session evidence is not unpadded base64url",
             )
         })?;
-    if bytes.is_empty() || bytes.len() > MAX_LINE {
+    if bytes.is_empty() || bytes.len() > MAX_SESSION_PAYLOAD {
         return Err(QualificationError::new(
             QualificationClass::Evidence,
             "session evidence has an invalid size",
@@ -364,6 +365,10 @@ struct QualificationFrames {
 }
 
 impl QualificationFrames {
+    fn reopen(&mut self) {
+        self.pending.clear();
+    }
+
     fn push(
         &mut self,
         bytes: &[u8],
@@ -376,7 +381,7 @@ impl QualificationFrames {
             if raw.last() == Some(&b'\r') {
                 raw.pop();
             }
-            if raw.len() > MAX_LINE {
+            if raw.len() > MAX_SERIAL_LINE {
                 return Err(QualificationError::new(
                     QualificationClass::Evidence,
                     "a serial evidence line exceeds 16 KiB",
@@ -413,7 +418,7 @@ impl QualificationFrames {
                 return validate_session(encoded, boot_id, ready_path).map(Some);
             }
         }
-        if self.pending.len() > MAX_LINE {
+        if self.pending.len() > MAX_SERIAL_LINE {
             return Err(QualificationError::new(
                 QualificationClass::Evidence,
                 "an unterminated serial line exceeds 16 KiB",
@@ -546,6 +551,7 @@ pub fn wait_qualification(
                 continue;
             }
         };
+        frames.reopen();
         while Instant::now() < until {
             use orchard_remote::serial::Wire;
             let step = (Instant::now() + Duration::from_secs(2)).min(until);
@@ -673,6 +679,57 @@ mod tests {
             (321, 1000, 1000)
         );
         assert_eq!(qualified.wayland_socket, "/run/user/1000/wayland-1");
+    }
+
+    #[test]
+    fn reopening_discards_only_the_incomplete_serial_line() {
+        let mut parser = QualificationFrames::default();
+        parser.push(b"partial", READY_PATH).unwrap();
+        parser.reopen();
+        assert!(parser
+            .push(&frames(&evidence()), READY_PATH)
+            .unwrap()
+            .is_some());
+
+        let mut parser = QualificationFrames::default();
+        parser
+            .push(
+                format!("{READY_PREFIX}{BOOT}\r\npartial").as_bytes(),
+                READY_PATH,
+            )
+            .unwrap();
+        parser.reopen();
+        assert!(parser
+            .push(session(&evidence()).as_bytes(), READY_PATH)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn serial_line_limit_matches_the_producer() {
+        let mut exact = vec![b'x'; MAX_SERIAL_LINE];
+        exact.push(b'\n');
+        assert!(QualificationFrames::default()
+            .push(&exact, READY_PATH)
+            .unwrap()
+            .is_none());
+
+        let mut oversized = vec![b'x'; MAX_SERIAL_LINE + 1];
+        oversized.push(b'\n');
+        let error = QualificationFrames::default()
+            .push(&oversized, READY_PATH)
+            .unwrap_err();
+        assert_eq!(error.class, QualificationClass::Evidence);
+        assert_eq!(error.message, "a serial evidence line exceeds 16 KiB");
+    }
+
+    #[test]
+    fn oversized_incomplete_serial_line_is_refused() {
+        let error = QualificationFrames::default()
+            .push(&vec![b'x'; MAX_SERIAL_LINE + 1], READY_PATH)
+            .unwrap_err();
+        assert_eq!(error.class, QualificationClass::Evidence);
+        assert_eq!(error.message, "an unterminated serial line exceeds 16 KiB");
     }
 
     #[test]
