@@ -13,7 +13,6 @@ use orchard_device::select::Selector;
 use orchard_device::session::Session;
 use orchard_device::usb;
 use orchard_usb::{Host, Mode};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PALERA1N_SECONDS: u64 = 120;
@@ -323,14 +322,13 @@ fn shape(line: &str) -> String {
 /// window's Details. A line of a progress counter is told at most every
 /// two seconds. The tool is stopped when `watch.limit` is up, or when it
 /// asks a question nobody here can answer.
-pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path::PathBuf), watch: &Watch, say: &dyn Fn(&str)) -> Result<Followed> {
+pub(crate) fn run_followed(command: crate::terminal::Terminal, log: (std::fs::File, std::path::PathBuf), watch: &Watch, say: &dyn Fn(&str)) -> Result<Followed> {
     let (file, path) = log;
     let follow = Follow::start_with(path.clone(), watch.label.to_owned(), watch.clean);
     // Input only for the questions it is known to ask; without, the end
     // of its input answers any question at once.
-    let input = if watch.answers.is_empty() { Stdio::null() } else { Stdio::piped() };
-    let spawned = file.try_clone().and_then(|out| command.stdin(input).stdout(out).stderr(file).spawn());
-    let mut child = match spawned {
+    let input = if watch.answers.is_empty() { crate::terminal::Input::None } else { crate::terminal::Input::Answers };
+    let mut child = match command.spawn(file, input) {
         Ok(child) => child,
         Err(e) => {
             follow.finish();
@@ -348,7 +346,6 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
             last_told = Some((line.to_owned(), Instant::now()));
         }
     };
-    let mut input = child.stdin.take();
     // How much of the output stood when the last answer went in, and how
     // many answers went in: a question asked again and again is not
     // answered for ever.
@@ -374,15 +371,13 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
             Err(e) => break Err(e),
         }
         if Instant::now() > until {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.stop();
             break Ok(Ended::TimedOut);
         }
-        if let (Some(stdin), Some(answer)) = (input.as_mut(), (text.len() > answered_at && answered < 5).then(|| answer_for(watch.answers, &done, &rest)).flatten()) {
-            use std::io::Write;
+        if let Some(answer) = (!watch.answers.is_empty() && text.len() > answered_at && answered < 5).then(|| answer_for(watch.answers, &done, &rest)).flatten() {
             orchard_cache::runlog::line(watch.label, &format!("(orchard answers \"{}\" to: {rest})", answer.reply));
             tell(answer.note);
-            let _ = stdin.write_all(format!("{}\n", answer.reply).as_bytes()).and_then(|()| stdin.flush());
+            let _ = child.answer(answer.reply);
             (answered_at, answered) = (text.len(), answered + 1);
             std::thread::sleep(Duration::from_millis(100));
             continue;
@@ -392,14 +387,13 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
             if last != standing.0 {
                 standing = (last, Instant::now());
             } else if is_question(&last) && standing.1.elapsed() >= quiet {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.stop();
                 break Ok(Ended::Asked(last));
             }
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    drop(input);
+    drop(child);
     follow.finish();
     let ended = ended?;
     let (mut lines, rest) = split_lines(&read());
@@ -410,25 +404,6 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
         ended => ended,
     };
     Ok(Followed { ended, lines })
-}
-
-/// `program` with `args` in a pseudo-terminal (`script`), so it writes each
-/// line at once and can be followed while it runs.
-pub(crate) fn in_terminal(program: &std::path::Path, args: &[std::ffi::OsString]) -> Command {
-    if cfg!(target_os = "macos") {
-        let mut c = Command::new("/usr/bin/script");
-        c.arg("-q").arg("/dev/null").arg(program).args(args);
-        c
-    } else {
-        let line = std::iter::once(program.as_os_str().to_owned())
-            .chain(args.iter().cloned())
-            .map(|a| shell_quote(&a.to_string_lossy()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut c = Command::new("script");
-        c.args(["-q", "-e", "-c", &line, "/dev/null"]);
-        c
-    }
 }
 
 /// The Apple devices on USB right now, as the run log names them: each
@@ -521,9 +496,13 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     let follow = Follow::start(log_path.clone(), label.to_owned());
     let replug = control.filter(|_| !reset_off).map(|c| crate::replug::Watcher::start(log_path.clone(), c));
     let progress = Progress::start(log_path.clone(), executor.events(), replug.as_ref().map(|w| w.done.clone()));
-    // In a pseudo-terminal (`script`), so palera1n writes each line at once
-    // and its progress can be followed while it runs.
-    let mut command = in_terminal(palera1n, args);
+    // An earlier run's tool still running takes the device away at once.
+    for line in crate::leftovers::stop(&executor.cache().join("tools")) {
+        step(&line);
+    }
+    // In a pseudo-terminal, so palera1n writes each line at once and its
+    // progress can be followed while it runs.
+    let mut command = crate::terminal::command(palera1n, args);
     // --busy-cpu: the exploit tool on a core of its own, the others busy
     // until it ends.
     let busy = (from == Mode::Dfu).then(crate::busy::plan).flatten().map(|(core, others)| {
@@ -531,13 +510,9 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
         crate::busy::pin(&mut command, core);
         crate::busy::Busy::start(&others)
     });
-    let child = command
-        // palera1n 3 runs as a command only when told to (on macOS it is an app).
-        .env("RA1N_CLI", "1")
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn();
+    // palera1n 3 runs as a command only when told to (on macOS it is an app).
+    command.env("RA1N_CLI", "1");
+    let child = command.spawn(log, crate::terminal::Input::None);
     let finish = |replug: Option<crate::replug::Watcher>| {
         if let Some(busy) = busy {
             busy.finish();
@@ -569,8 +544,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
             Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() > deadline => {
                 step(&format!("{label} did not end within {seconds} s: ended by orchard"));
-                let _ = child.kill();
-                let _ = child.wait();
+                child.stop();
                 break Err(crate::usb_node::explain(name, &log_path, fail(format!("{name} did not finish"))));
             }
             // From DFU mode, iOS on USB means the device restarted normally:
@@ -580,16 +554,14 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
                 match now_in(session, Mode::Normal) {
                     Ok(true) => {
                         step(&format!("The device runs iOS again (it restarted normally): ending {label}"));
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        child.stop();
                         break Err(restarted(&log_path));
                     }
                     // Another device: palera1n mustn't go on with two on USB
                     // (it would take one running iOS to recovery).
                     Err(e) if e.to_string().contains(ANOTHER) => {
                         step(&format!("Another Apple device is on USB: ending {label}"));
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        child.stop();
                         break Err(e);
                     }
                     _ => {}
@@ -758,10 +730,6 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
         eprintln!("chain: exploit attempt {attempt} ({failed})");
         let _ = executor.events().send(orchard_flow::Event::StartAttempt(attempt));
     }
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// How long a start goes without the device, counted over the tool's
@@ -1000,10 +968,8 @@ mod tests {
     use super::*;
 
     /// A tool played by the shell: `script` is what it does.
-    fn tool(script: &str) -> Command {
-        let mut command = Command::new("sh");
-        command.args(["-c", script]);
-        command
+    fn tool(script: &str) -> crate::terminal::Terminal {
+        crate::terminal::command(std::path::Path::new("/bin/sh"), &["-c", script])
     }
 
     fn log(dir: &tempfile::TempDir) -> (std::fs::File, std::path::PathBuf) {
@@ -1020,7 +986,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let said = std::cell::RefCell::new(Vec::new());
         let ran = run_followed(
-            &mut tool("echo 'Logging in'; echo 'Error: no device' >&2; printf '\\033[32mdone\\033[0m'"),
+            tool("echo 'Logging in'; echo 'Error: no device' >&2; printf '\\033[32mdone\\033[0m'"),
             log(&dir),
             &watch(Duration::from_secs(20), Some(Duration::from_secs(5))),
             &|line| said.borrow_mut().push(line.to_owned()),
@@ -1035,7 +1001,7 @@ mod tests {
     fn a_progress_counter_is_told_once_not_every_step() {
         let dir = tempfile::tempdir().unwrap();
         let said = std::cell::RefCell::new(Vec::new());
-        run_followed(&mut tool("for i in 1 2 3 4 5; do printf 'Installing %s%%\\r' $i; done; echo; echo Installed"), log(&dir), &watch(Duration::from_secs(20), None), &|line| {
+        run_followed(tool("for i in 1 2 3 4 5; do printf 'Installing %s%%\\r' $i; done; echo; echo Installed"), log(&dir), &watch(Duration::from_secs(20), None), &|line| {
             said.borrow_mut().push(line.to_owned())
         })
         .unwrap();
@@ -1046,7 +1012,7 @@ mod tests {
     fn the_time_limit_stops_the_tool_and_keeps_its_last_lines() {
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
-        let ran = run_followed(&mut tool("echo 'Installing'; echo 'Waiting for the device'; exec sleep 60"), log(&dir), &watch(Duration::from_secs(1), None), &|_| {}).unwrap();
+        let ran = run_followed(tool("echo 'Installing'; echo 'Waiting for the device'; exec sleep 60"), log(&dir), &watch(Duration::from_secs(1), None), &|_| {}).unwrap();
         assert!(matches!(ran.ended, Ended::TimedOut), "{:?}", ran.ended);
         assert!(started.elapsed() < Duration::from_secs(10), "stopped at once, not after the sleep");
         assert_eq!(ran.last(1), "Waiting for the device");
@@ -1056,7 +1022,7 @@ mod tests {
     fn a_question_nobody_answers_ends_the_tool_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let ran = run_followed(
-            &mut tool("echo 'Installing'; printf 'Revoke the old certificate? '; exec sleep 60"),
+            tool("echo 'Installing'; printf 'Revoke the old certificate? '; exec sleep 60"),
             log(&dir),
             &watch(Duration::from_secs(30), Some(Duration::from_millis(300))),
             &|_| {},
@@ -1074,7 +1040,7 @@ mod tests {
     fn a_question_the_tool_cancels_by_itself_is_surfaced() {
         let dir = tempfile::tempdir().unwrap();
         let ran = run_followed(
-            &mut tool("echo 'Installing'; printf 'A certificate exists already. Revoke it? [y/n] '; read a; echo 'Cancelled.'; exit 1"),
+            tool("echo 'Installing'; printf 'A certificate exists already. Revoke it? [y/n] '; read a; echo 'Cancelled.'; exit 1"),
             log(&dir),
             &watch(Duration::from_secs(20), Some(Duration::from_secs(5))),
             &|_| {},

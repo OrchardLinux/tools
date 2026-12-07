@@ -17,6 +17,51 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   cannot enter DFU mode by itself, so the full button hold is still needed.
   `orchard run` guides the same way.
 
+## [0.3.23] - 2026-12-07
+
+### Command line
+
+- Firmware recipes can take one file out of a ZIP archive inside the IPSW
+  (`zip-member@1`), for the iPhone 6s and 6s Plus modem's boot loader in
+  the baseband bundle.
+
+### Installer and launcher
+
+- Save log, on the screen after a failed step, now opens the folder the
+  logs are really written to (`~/Library/Caches/orchard/logs` on a Mac,
+  `~/.cache/orchard/logs` on Linux). It opened an empty temporary folder.
+
+## [0.3.22] - 2026-12-07
+
+### Installer and launcher
+
+- On Linux, a device in DFU mode no longer drops off USB within seconds
+  while the installer or launcher starts it. A checkra1n or palera1n from
+  an earlier attempt was left running when the window was closed or a start
+  was stopped, and took every device that entered DFU mode. Now every tool
+  they start ends with the start or the window, and one left running by an
+  older version is stopped before the next start (the run log says so).
+- On Fedora 42 and later, starting palera1n no longer fails with "No such
+  file or directory": it no longer needs the `script` program, which those
+  systems don't install by default.
+
+## [0.3.21] - 2026-12-07
+
+### Command line
+
+- `orchard` and the installer are about 26 MB smaller per architecture (`orchard-macos` from 68 MB to about 16 MB): the iPad companion inside them is now compressed, so `orchard update` on macOS works again from v0.3.20 and earlier.
+
+### Installer and launcher
+
+- On iPads and iPhones with iOS 12 to 14, removing the system snapshot
+  (orig-fs) to make room is no longer refused because the storage was read
+  while iOS was writing to it. When it is refused, the message says why:
+  iOS runs from it, boots from it, would revert to it, or its details could
+  not be read. The device's log lists every snapshot it found.
+- On iOS 12 and 13 (the Amethyst route) the Storage access pages no longer
+  tell you to reopen Orchard Installer within 20 seconds: that applies only
+  where the screen restarts before access, which Amethyst never does.
+
 ## [0.3.20] - 2026-12-05
 
 ### Installer and launcher

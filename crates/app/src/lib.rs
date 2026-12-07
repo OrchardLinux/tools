@@ -998,8 +998,13 @@ fn options(app: Kind) -> Options {
     // Device actions (palera1n, splitting, installing): always in a release
     // build; a debug build only with --live.
     options.live = args.iter().any(|a| a == "--live") || !cfg!(debug_assertions);
+    let _ = LOGS.set(options.cache.join("logs"));
     options
 }
+
+/// The logs folder in orchard's cache (Save log opens it): where this run's
+/// log, the tools' logs and the companion's log are written.
+pub static LOGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// The installer's stamp, for installing the launcher afterwards.
 pub static STAMP: std::sync::OnceLock<Option<orchard_runtime::stamp::Stamp>> = std::sync::OnceLock::new();

@@ -37,6 +37,9 @@ and the iOS version it runs, by `routes.toml` in the board data.
 `--access ROUTE` names one; `--palera1n`, `--checkra1n`, `--dopamine` and
 `--amethyst` are its short forms. palera1n is taken when none is named.
 
+A device that is **jailbroken already** needs none of them, and no computer:
+its package manager installs Resize APFS ([Already jailbroken](#already-jailbroken)).
+
 ### checkra1n
 
 On iOS 12 to 14 nothing can be put into the start itself, so the app is
@@ -109,6 +112,25 @@ mini 2 and 3 included, from any computer.
 Before a shrink, Resize APFS offers to remove the `orig-fs` snapshot that
 first restart sets aside: iOS can't shrink while it is there. A free Apple
 ID signs the app for 7 days; run the command again when it stops opening.
+
+## Already jailbroken
+
+A device with a jailbreak and its package manager (Cydia, Sileo, Zebra) gets
+Resize APFS as a package, with that jailbreak's own access: no second
+jailbreak, and nothing of the one there is removed. Amethyst, for one,
+doesn't run next to another jailbreak.
+
+1. In the package manager, add the source
+   `https://github.com/OrchardLinux/packages/releases/download/repo-ios/`
+   (OrchardLinux/packages, "iOS").
+2. Install Resize APFS, and open it from the Home Screen.
+
+iOS 12 to 14 gets the package that installs into the system
+(`iphoneos-arm`: unc0ver, Chimera, Odyssey, checkra1n); iOS 15 and later the
+rootless one under `/var/jb` (`iphoneos-arm64`: Dopamine, palera1n). Both
+come with each Resize APFS release from 0.6.0 on. To install afterwards,
+`orchard install` without resizing (`--no-split`), or Skip at "make room" in
+the installer app ([install.md](install.md)).
 
 ## Options
 

@@ -25,6 +25,7 @@ plist.workspace = true
 ureq.workspace = true
 rustls.workspace = true
 getrandom = "0.3"
+ruzstd = "0.8"
 
 # sha2 0.10 only builds its ARMv8 SHA-2 instruction backend with `asm` (x86
 # SHA-NI is detected at runtime without it). Features unify across the build,
@@ -34,6 +35,7 @@ sha2 = { workspace = true, features = ["asm"] }
 
 [build-dependencies]
 orchard-formats.workspace = true
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

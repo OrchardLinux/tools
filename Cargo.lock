@@ -3814,7 +3814,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orchard-boards"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "cc",
  "crc32fast",
@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-build"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "flate2",
  "libc",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-cache"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "libc",
  "orchard-formats",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-cli"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "clap",
  "libc",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-device"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "libc",
  "orchard-boards",
@@ -3901,11 +3901,11 @@ dependencies = [
 
 [[package]]
 name = "orchard-flow"
-version = "0.3.20"
+version = "0.3.23"
 
 [[package]]
 name = "orchard-formats"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "aes",
  "bzip2",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-inapp"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -3936,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-installer-app"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "gpui",
  "orchard-boards",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-remote"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "libc",
  "orchard-cache",
@@ -3962,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-runtime"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -3977,17 +3977,19 @@ dependencies = [
  "orchard-version",
  "plist",
  "rustls",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "toml 0.8.23",
  "ureq",
+ "zstd",
 ]
 
 [[package]]
 name = "orchard-usb"
-version = "0.3.20"
+version = "0.3.23"
 dependencies = [
  "crc32fast",
  "libc",
@@ -4000,7 +4002,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-version"
-version = "0.3.20"
+version = "0.3.23"
 
 [[package]]
 name = "ordered-stream"
@@ -7631,6 +7633,34 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
 
 [[package]]
 name = "zune-core"

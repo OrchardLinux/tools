@@ -56,6 +56,9 @@ extension StorageAccess.Configuration {
             }
         }
         controller.restartsDevice = access.restartsDevice
+        // Amethyst's files are in the system's own root (jailbreakRoot ""), and it never
+        // restarts the screen before access; Dopamine (under /var/jb) can.
+        controller.restartsScreen = unsafeBitCast(bridge, to: AccessBridge.self).jailbreakRoot?() != ""
         controller.proceed = { begin(.confirmed) }
         controller.retry = { begin(.retry) }
         let window = companionWindow(UIWindow(frame: UIScreen.main.bounds), controller)

@@ -1251,7 +1251,7 @@ fn install_failed(reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
         .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)))
 }
 
-/// Opens the installer's logs folder (the design's "Save log").
+/// Opens the logs folder in orchard's cache (the design's "Save log").
 fn save_log(cx: &mut Context<Installer>) -> impl IntoElement {
     let button = div()
         .id("save-log")
@@ -1265,7 +1265,8 @@ fn save_log(cx: &mut Context<Installer>) -> impl IntoElement {
         .cursor_pointer()
         .child("Save log");
     pressable(button, |s| s.border_color(c(BLUE)), cx, |_, _, cx| {
-        let logs = std::env::temp_dir().join("orchard-installer-cache").join("logs");
+        let Some(logs) = crate::LOGS.get() else { return };
+        let _ = std::fs::create_dir_all(logs);
         cx.open_url(&format!("file://{}", logs.display()));
     })
 }
