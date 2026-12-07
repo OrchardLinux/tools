@@ -813,10 +813,10 @@ pub fn root_image_percent() -> Option<u8> {
 }
 
 /// The parts of a board data archive that are board data.
-const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml", "routes.toml"];
+const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml", "boot-paths.toml", "routes.toml"];
 /// Marks an unpacked copy as whole. Its name changes with what is kept, so
 /// a copy from before `routes.toml` was kept is unpacked again.
-pub const BOARD_DATA_COMPLETE: &str = ".complete-2";
+pub const BOARD_DATA_COMPLETE: &str = ".complete-3";
 
 /// Unpacks a board data archive (tar.gz) into `dir`: only board data, only
 /// plain relative paths.
@@ -1048,6 +1048,7 @@ mod tests {
             Entry { path: "devices/j71b/device.toml", mode: 0o644, data: b"x" },
             Entry { path: "./chips/t8010.toml", mode: 0o644, data: b"y" },
             Entry { path: "features.toml", mode: 0o644, data: b"z" },
+            Entry { path: "boot-paths.toml", mode: 0o644, data: b"b" },
             Entry { path: "routes.toml", mode: 0o644, data: b"r" },
             Entry { path: "src/orchard/cli.py", mode: 0o644, data: b"no" },
             Entry { path: "devices/../../escape", mode: 0o644, data: b"no" },
@@ -1056,6 +1057,7 @@ mod tests {
         assert!(dir.join("devices/j71b/device.toml").is_file());
         assert!(dir.join("chips/t8010.toml").is_file());
         assert!(dir.join("features.toml").is_file());
+        assert!(dir.join("boot-paths.toml").is_file());
         assert!(dir.join("routes.toml").is_file(), "the routes decide which helpers and starts a device has");
         assert!(!dir.join("src").exists());
         assert!(!dir.parent().unwrap().join("escape").exists());
