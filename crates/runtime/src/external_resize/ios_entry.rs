@@ -1555,7 +1555,9 @@ fn persist_receipt(records: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let target = records.join(name);
     match fs::symlink_metadata(&target) {
         Ok(_) => {
+            recover_linked_receipt(records, name, &target, bytes)?;
             if read_private_receipt_file(&target)? == bytes {
+                File::open(records)?.sync_all().context(records.display())?;
                 return Ok(());
             }
             return Err(changed(format!("the durable {name} changed")));
@@ -1582,6 +1584,7 @@ fn persist_receipt(records: &Path, name: &str, bytes: &[u8]) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 fs::remove_file(&temporary).context(temporary.display())?;
                 if read_private_receipt_file(&target)? == bytes {
+                    File::open(records)?.sync_all().context(records.display())?;
                     return Ok(());
                 }
                 return Err(changed(format!("the durable {name} changed")));
@@ -1599,6 +1602,78 @@ fn persist_receipt(records: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn recover_linked_receipt(records: &Path, name: &str, target: &Path, bytes: &[u8]) -> Result<()> {
+    let named = fs::symlink_metadata(target).context(target.display())?;
+    if named.nlink() == 1 {
+        return Ok(());
+    }
+    if !named.file_type().is_file()
+        || named.uid() != effective_uid()
+        || named.mode() & 0o7777 != 0o600
+        || named.nlink() != 2
+        || named.len() != bytes.len() as u64
+    {
+        return Err(changed("the durable Linux kDFU receipt metadata changed"));
+    }
+    let prefix = format!(".{name}.");
+    let mut linked = None;
+    for entry in fs::read_dir(records).context(records.display())? {
+        let entry = entry.context(records.display())?;
+        let file_name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| changed("the Linux kDFU receipt directory has a non-UTF-8 member"))?;
+        let Some(sequence) = file_name
+            .strip_prefix(&prefix)
+            .and_then(|value| value.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let Some((pid, counter)) = sequence.split_once('.') else {
+            continue;
+        };
+        if pid.is_empty()
+            || counter.is_empty()
+            || !pid.bytes().all(|byte| byte.is_ascii_digit())
+            || !counter.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).context(path.display())?;
+        if metadata.file_type().is_file()
+            && metadata.dev() == named.dev()
+            && metadata.ino() == named.ino()
+        {
+            if linked.replace(path).is_some() {
+                return Err(changed(
+                    "the durable Linux kDFU receipt has multiple temporary links",
+                ));
+            }
+        }
+    }
+    let linked = linked
+        .ok_or_else(|| changed("the durable Linux kDFU receipt has an unexplained extra link"))?;
+    let mut file = open_no_follow(target)?;
+    let opened = file.metadata().context(target.display())?;
+    if opened.dev() != named.dev() || opened.ino() != named.ino() {
+        return Err(changed(
+            "the durable Linux kDFU receipt changed while recovering",
+        ));
+    }
+    let mut observed = Vec::with_capacity(bytes.len());
+    (&mut file)
+        .take(MAX_RECEIPT + 1)
+        .read_to_end(&mut observed)
+        .context(target.display())?;
+    if observed != bytes {
+        return Err(changed(format!("the durable {name} changed")));
+    }
+    fs::remove_file(&linked).context(linked.display())?;
+    File::open(records)?.sync_all().context(records.display())?;
+    Ok(())
 }
 
 fn read_receipt(records: &Path, name: &str) -> Result<Vec<u8>> {
@@ -2923,6 +2998,32 @@ mod tests {
         assert_eq!(
             store.record(handle).unwrap().state,
             entry::EntryState::InspectionRequired
+        );
+    }
+
+    #[test]
+    fn receipt_retry_repairs_the_exact_interrupted_publication_link() {
+        let (_temporary, run) = private_run();
+        let name = "linux-kdfu-linux-preflight-observation.json";
+        let bytes = b"exact receipt bytes";
+        let temporary = run.join(format!(".{name}.123.4.tmp"));
+        let target = run.join(name);
+        fs::write(&temporary, bytes).unwrap();
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&temporary, &target).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().nlink(), 2);
+
+        persist_receipt(&run, name, bytes).unwrap();
+
+        assert!(!temporary.exists());
+        assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+
+        let unexplained = run.join("unexplained-link");
+        fs::hard_link(&target, &unexplained).unwrap();
+        assert_eq!(
+            persist_receipt(&run, name, bytes).unwrap_err().code,
+            Code::DeviceChanged
         );
     }
 
