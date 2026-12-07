@@ -380,6 +380,11 @@ fn chosen() -> BTreeMap<String, String> {
         (LINUX_BYTES.into(), "8388608".into()),
         (INITRD_BYTES.into(), "16777216".into()),
         (DEVICETREE_BYTES.into(), "65536".into()),
+        (BLS_ENTRY_PATH.into(), "/loader/entries/omarchy-a.conf".into()),
+        (
+            KERNEL_COMMAND_LINE.into(),
+            "root=PARTUUID=11111111-1111-4111-8111-111111111111 rw".into(),
+        ),
     ])
 }
 
@@ -393,7 +398,9 @@ fn launch() -> LaunchReceipt {
         boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
         kernel_boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
         ready_boot_id: "12345678-1234-4abc-8def-123456789abc".into(),
-        ready_sha256: C.into(),
+        ready_sha256: "af1cb028ededf9b44f53504733ed65055b0c4d6de29bf09e2b3f99c08073d840".into(),
+        ready_size: 110,
+        ready_raw_base64: "eyJib290X2lkIjoiMTIzNDU2NzgtMTIzNC00YWJjLThkZWYtMTIzNDU2Nzg5YWJjIiwic2hlbGxfcGlkIjozMjEsIndheWxhbmRfc29ja2V0IjoiL3J1bi91c2VyLzEwMDAvd2F5bGFuZC0xIn0=".into(),
         shell_pid: 321,
         shell_uid: 1000,
         wayland_socket: "/run/user/1000/wayland-1".into(),
@@ -403,11 +410,15 @@ fn launch() -> LaunchReceipt {
         linux_bytes: 8_388_608,
         initrd_bytes: 16_777_216,
         devicetree_bytes: 65_536,
+        bls_entry_path: "/loader/entries/omarchy-a.conf".into(),
+        kernel_command_line: "root=PARTUUID=11111111-1111-4111-8111-111111111111 rw".into(),
         chosen: chosen(),
         root_device: "/dev/applesftl0p3".into(),
         root_filesystem: "ext4".into(),
+        root_filesystem_uuid: "22222222-2222-4222-8222-222222222222".into(),
         boot_device: "/dev/applesftl0p4".into(),
         boot_filesystem: "vfat".into(),
+        boot_partuuid: "33333333-3333-4333-8333-333333333333".into(),
         loader_release: "nightly-1".into(),
         m1n1_revision: "e".repeat(40),
         m1n1_source_key: E.into(),
@@ -429,6 +440,8 @@ fn persists_private_complete_autonomous_evidence_and_reopens_it() {
 
     assert_eq!(first, second);
     assert_eq!(first, reopened);
+    assert_eq!(first.kind, "orchard.autonomous-launch-qualification.v2");
+    assert_eq!(first.schema, 2);
     assert_eq!(first.installed_usb.system, "installed");
     assert_eq!(
         first.readiness.serial_boot_id,
@@ -449,6 +462,9 @@ fn persists_private_complete_autonomous_evidence_and_reopens_it() {
         "33333333-3333-4333-8333-333333333333"
     );
     assert_eq!(first.autoboot.chosen, chosen());
+    assert_eq!(first.readiness.size, 110);
+    assert_eq!(first.autoboot.bls_path, "/loader/entries/omarchy-a.conf");
+    assert!(first.autoboot.kernel_command_line.contains("root=PARTUUID="));
     assert!(!first.proxy_opened);
 
     let metadata = fs::symlink_metadata(directory.join(RECEIPT)).unwrap();
@@ -501,9 +517,29 @@ fn refuses_proxy_boot_id_chosen_loader_and_mount_drift() {
     raw_chosen.chosen.insert(MAP_RUNS.into(), "43".into());
     assert!(persist(&directory, store.journal(), &raw_chosen).is_err());
 
+    let mut ready_bytes = launch();
+    ready_bytes.ready_size += 1;
+    assert!(persist(&directory, store.journal(), &ready_bytes).is_err());
+
+    let mut path = launch();
+    path.bls_entry_path = "/loader/entries/recovery.conf".into();
+    assert!(persist(&directory, store.journal(), &path).is_err());
+
+    let mut command = launch();
+    command.kernel_command_line.push_str(" debug");
+    assert!(persist(&directory, store.journal(), &command).is_err());
+
     let mut mount = launch();
     mount.root_filesystem = "vfat".into();
     assert!(persist(&directory, store.journal(), &mount).is_err());
+
+    let mut root_uuid = launch();
+    root_uuid.root_filesystem_uuid = "44444444-4444-4444-8444-444444444444".into();
+    assert!(persist(&directory, store.journal(), &root_uuid).is_err());
+
+    let mut boot_partuuid = launch();
+    boot_partuuid.boot_partuuid = "44444444-4444-4444-8444-444444444444".into();
+    assert!(persist(&directory, store.journal(), &boot_partuuid).is_err());
 
     let mut loader = launch();
     loader.m1n1_artifact_sha256 = D.into();

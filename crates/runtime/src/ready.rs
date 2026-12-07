@@ -7,6 +7,7 @@
 use base64::Engine;
 use orchard_flow::Event;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::mpsc::Sender;
@@ -15,17 +16,23 @@ use std::time::{Duration, Instant};
 /// What an installed system writes once its distribution is ready.
 pub const LINE: &[u8] = b"ORCHARD READY";
 const READY_PREFIX: &str = "ORCHARD READY ";
-const SESSION_PREFIX: &str = "ORCHARD SESSION READY 1 ";
-const SESSION_KIND: &str = "orchard.session-ready.v1";
-const MAX_SESSION_PAYLOAD: usize = 16 << 10;
+const SESSION_PREFIX: &str = "ORCHARD SESSION READY 2 ";
+const SESSION_KIND: &str = "orchard.session-ready.v2";
 const MAX_SERIAL_LINE: usize = 16 << 10;
 const MAX_BLS_ENTRY: usize = 512;
+const MAX_BLS_ENTRY_PATH: usize = 512;
+const MAX_KERNEL_COMMAND_LINE: usize = 1023;
+const MAX_READY_RECORD: usize = 4096;
+const MAX_WAYLAND_SOCKET: usize = 108;
+const MAX_SESSION_PAYLOAD: usize = ((MAX_SERIAL_LINE - SESSION_PREFIX.len()) / 4) * 3;
 
 const BLS_ENTRY: &str = "orchard,m1n1-bls-entry";
 const MAP_RUNS: &str = "orchard,m1n1-sftl-map-runs";
 const LINUX_BYTES: &str = "orchard,m1n1-linux-bytes";
 const INITRD_BYTES: &str = "orchard,m1n1-initrd-bytes";
 const DEVICETREE_BYTES: &str = "orchard,m1n1-devicetree-bytes";
+const BLS_ENTRY_PATH: &str = "orchard,m1n1-bls-entry-path";
+const KERNEL_COMMAND_LINE: &str = "orchard,m1n1-kernel-command-line";
 
 /// How long the installer listens after the install: ORCHARD_READY_SECONDS,
 /// else 180 (as long as the installer before it waited); 0: not at all.
@@ -48,6 +55,8 @@ pub struct Qualification {
     pub kernel_boot_id: String,
     pub ready_boot_id: String,
     pub ready_sha256: String,
+    pub ready_size: u64,
+    pub ready_raw_base64: String,
     pub shell_pid: u32,
     pub shell_uid: u32,
     pub wayland_socket: String,
@@ -57,11 +66,15 @@ pub struct Qualification {
     pub linux_bytes: u64,
     pub initrd_bytes: u64,
     pub devicetree_bytes: u64,
+    pub bls_entry_path: String,
+    pub kernel_command_line: String,
     pub chosen: BTreeMap<String, String>,
     pub root_device: String,
     pub root_filesystem: String,
+    pub root_filesystem_uuid: String,
     pub boot_device: String,
     pub boot_filesystem: String,
+    pub boot_partuuid: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,9 +124,11 @@ struct SessionEvidence {
 struct ReadyEvidence {
     path: String,
     boot_id: String,
+    raw_base64: String,
     sha256: String,
     shell_pid: u32,
     shell_uid: u32,
+    size: u64,
     wayland_socket: String,
     wayland_socket_uid: u32,
 }
@@ -123,6 +138,16 @@ struct ReadyEvidence {
 struct MountEvidence {
     source: String,
     fstype: String,
+    filesystem_uuid: Option<String>,
+    partuuid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadyRecord {
+    boot_id: String,
+    shell_pid: u32,
+    wayland_socket: String,
 }
 
 fn uuid(value: &str) -> bool {
@@ -138,6 +163,25 @@ fn sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn printable(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(char::is_control)
+}
+
+fn valid_bls_path(value: &str) -> bool {
+    let Some(relative) = value.strip_prefix("/loader/entries/") else {
+        return false;
+    };
+    value.len() <= MAX_BLS_ENTRY_PATH
+        && printable(value)
+        && relative.len() > ".conf".len()
+        && !relative.contains('/')
+        && relative.ends_with(".conf")
+}
+
+fn valid_kernel_command_line(value: &str) -> bool {
+    value.len() <= MAX_KERNEL_COMMAND_LINE && !value.contains('\0')
 }
 
 fn positive<T>(value: &str, name: &str) -> Result<T, QualificationError>
@@ -192,11 +236,23 @@ fn canonical(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+fn exact_keys(value: &serde_json::Value, expected: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
+    })
+}
+
 fn validate_session(
     encoded: &str,
     ready_line_boot_id: &str,
     ready_path: &str,
 ) -> Result<Qualification, QualificationError> {
+    if encoded.is_empty() || encoded.len() > MAX_SERIAL_LINE - SESSION_PREFIX.len() {
+        return Err(QualificationError::new(
+            QualificationClass::Evidence,
+            "session evidence has an invalid encoded size",
+        ));
+    }
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| {
@@ -205,10 +261,13 @@ fn validate_session(
                 "session evidence is not unpadded base64url",
             )
         })?;
-    if bytes.is_empty() || bytes.len() > MAX_SESSION_PAYLOAD {
+    if bytes.is_empty()
+        || bytes.len() > MAX_SESSION_PAYLOAD
+        || base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes) != encoded
+    {
         return Err(QualificationError::new(
             QualificationClass::Evidence,
-            "session evidence has an invalid size",
+            "session evidence has an invalid size or encoding",
         ));
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
@@ -223,13 +282,44 @@ fn validate_session(
             "session evidence JSON is not canonical",
         ));
     }
+    if !exact_keys(
+        &value,
+        &["chosen", "kernel_boot_id", "kind", "mounts", "ready", "schema"],
+    ) || !exact_keys(
+        &value["ready"],
+        &[
+            "boot_id",
+            "path",
+            "raw_base64",
+            "sha256",
+            "shell_pid",
+            "shell_uid",
+            "size",
+            "wayland_socket",
+            "wayland_socket_uid",
+        ],
+    ) || !exact_keys(&value["mounts"], &["/", "/boot"])
+        || !exact_keys(
+            &value["mounts"]["/"],
+            &["filesystem_uuid", "fstype", "source"],
+        )
+        || !exact_keys(
+            &value["mounts"]["/boot"],
+            &["fstype", "partuuid", "source"],
+        )
+    {
+        return Err(QualificationError::new(
+            QualificationClass::Evidence,
+            "session evidence has the wrong object shape",
+        ));
+    }
     let evidence: SessionEvidence = serde_json::from_value(value).map_err(|error| {
         QualificationError::new(
             QualificationClass::Evidence,
             format!("session evidence has the wrong fields: {error}"),
         )
     })?;
-    if evidence.kind != SESSION_KIND || evidence.schema != 1 {
+    if evidence.kind != SESSION_KIND || evidence.schema != 2 {
         return Err(QualificationError::new(
             QualificationClass::Evidence,
             "session evidence has an unsupported kind or schema",
@@ -266,11 +356,60 @@ fn validate_session(
             "the ready record hash is not lowercase SHA-256",
         ));
     }
-    if evidence.ready.shell_pid == 0
+    let ready_raw = base64::engine::general_purpose::STANDARD
+        .decode(&evidence.ready.raw_base64)
+        .map_err(|_| {
+            QualificationError::new(
+                QualificationClass::Evidence,
+                "the ready record is not canonical padded base64",
+            )
+        })?;
+    if ready_raw.is_empty()
+        || ready_raw.len() > MAX_READY_RECORD
+        || evidence.ready.size != ready_raw.len() as u64
+        || base64::engine::general_purpose::STANDARD.encode(&ready_raw)
+            != evidence.ready.raw_base64
+    {
+        return Err(QualificationError::new(
+            QualificationClass::Evidence,
+            "the ready record size or base64 is invalid",
+        ));
+    }
+    let ready_digest = format!("{:x}", Sha256::digest(&ready_raw));
+    if ready_digest != evidence.ready.sha256 {
+        return Err(QualificationError::new(
+            QualificationClass::Evidence,
+            "the ready record bytes do not match their SHA-256",
+        ));
+    }
+    let ready_record: ReadyRecord = serde_json::from_slice(&ready_raw).map_err(|error| {
+        QualificationError::new(
+            QualificationClass::Evidence,
+            format!("the ready record has the wrong fields: {error}"),
+        )
+    })?;
+    if ready_record.boot_id != evidence.ready.boot_id
+        || ready_record.shell_pid != evidence.ready.shell_pid
+        || ready_record.wayland_socket != evidence.ready.wayland_socket
+    {
+        return Err(QualificationError::new(
+            QualificationClass::Evidence,
+            "the ready record bytes conflict with the session evidence",
+        ));
+    }
+    let socket_prefix = format!("/run/user/{}/", evidence.ready.shell_uid);
+    if evidence.ready.shell_pid <= 1
         || evidence.ready.shell_uid == 0
         || evidence.ready.wayland_socket_uid != evidence.ready.shell_uid
         || evidence.ready.wayland_socket.is_empty()
-        || evidence.ready.wayland_socket.len() > 4096
+        || evidence.ready.wayland_socket.len() > MAX_WAYLAND_SOCKET
+        || !evidence.ready.wayland_socket.starts_with(&socket_prefix)
+        || evidence.ready.wayland_socket.contains("//")
+        || evidence.ready.wayland_socket.contains("/./")
+        || evidence.ready.wayland_socket.contains("/../")
+        || evidence.ready.wayland_socket.ends_with('/')
+        || evidence.ready.wayland_socket.ends_with("/.")
+        || evidence.ready.wayland_socket.ends_with("/..")
         || evidence.ready.wayland_socket.chars().any(char::is_control)
     {
         return Err(QualificationError::new(
@@ -284,6 +423,8 @@ fn validate_session(
         LINUX_BYTES,
         INITRD_BYTES,
         DEVICETREE_BYTES,
+        BLS_ENTRY_PATH,
+        KERNEL_COMMAND_LINE,
     ];
     if evidence.chosen.len() != expected.len()
         || expected
@@ -292,14 +433,11 @@ fn validate_session(
     {
         return Err(QualificationError::new(
             QualificationClass::Evidence,
-            "session evidence does not contain exactly the five m1n1 chosen properties",
+            "session evidence does not contain exactly the seven m1n1 chosen properties",
         ));
     }
     let bls_entry = chosen(&evidence.chosen, BLS_ENTRY)?.to_owned();
-    if bls_entry.is_empty()
-        || bls_entry.len() > MAX_BLS_ENTRY
-        || bls_entry.chars().any(char::is_control)
-    {
+    if bls_entry.len() > MAX_BLS_ENTRY || !printable(&bls_entry) {
         return Err(QualificationError::new(
             QualificationClass::Evidence,
             "the m1n1 BLS entry is invalid",
@@ -312,6 +450,20 @@ fn validate_session(
         chosen(&evidence.chosen, DEVICETREE_BYTES)?,
         DEVICETREE_BYTES,
     )?;
+    let bls_entry_path = chosen(&evidence.chosen, BLS_ENTRY_PATH)?.to_owned();
+    if !valid_bls_path(&bls_entry_path) {
+        return Err(QualificationError::new(
+            QualificationClass::Evidence,
+            "the m1n1 BLS entry path is invalid",
+        ));
+    }
+    let kernel_command_line = chosen(&evidence.chosen, KERNEL_COMMAND_LINE)?.to_owned();
+    if !valid_kernel_command_line(&kernel_command_line) {
+        return Err(QualificationError::new(
+            QualificationClass::Evidence,
+            "the m1n1 kernel command line is invalid",
+        ));
+    }
 
     if evidence.mounts.len() != 2
         || !evidence.mounts.contains_key("/")
@@ -324,21 +476,31 @@ fn validate_session(
     }
     let root = &evidence.mounts["/"];
     let boot = &evidence.mounts["/boot"];
-    if root.source != "/dev/applesftl0p3" || root.fstype != "ext4" {
+    let root_filesystem_uuid = root.filesystem_uuid.as_deref().unwrap_or("");
+    if root.source != "/dev/applesftl0p3"
+        || root.fstype != "ext4"
+        || !uuid(root_filesystem_uuid)
+        || root.partuuid.is_some()
+    {
         return Err(QualificationError::new(
             QualificationClass::Storage,
             format!(
-                "root is {} {}, expected /dev/applesftl0p3 ext4",
-                root.source, root.fstype
+                "root is {} {} with an invalid observed UUID, expected /dev/applesftl0p3 ext4",
+                root.source, root.fstype,
             ),
         ));
     }
-    if boot.source != "/dev/applesftl0p4" || boot.fstype != "vfat" {
+    let boot_partuuid = boot.partuuid.as_deref().unwrap_or("");
+    if boot.source != "/dev/applesftl0p4"
+        || boot.fstype != "vfat"
+        || !uuid(boot_partuuid)
+        || boot.filesystem_uuid.is_some()
+    {
         return Err(QualificationError::new(
             QualificationClass::Storage,
             format!(
-                "/boot is {} {}, expected /dev/applesftl0p4 vfat",
-                boot.source, boot.fstype
+                "/boot is {} {} with an invalid observed PARTUUID, expected /dev/applesftl0p4 vfat",
+                boot.source, boot.fstype,
             ),
         ));
     }
@@ -347,6 +509,8 @@ fn validate_session(
         kernel_boot_id: evidence.kernel_boot_id,
         ready_boot_id: evidence.ready.boot_id,
         ready_sha256: evidence.ready.sha256,
+        ready_size: evidence.ready.size,
+        ready_raw_base64: evidence.ready.raw_base64,
         shell_pid: evidence.ready.shell_pid,
         shell_uid: evidence.ready.shell_uid,
         wayland_socket: evidence.ready.wayland_socket,
@@ -356,11 +520,15 @@ fn validate_session(
         linux_bytes,
         initrd_bytes,
         devicetree_bytes,
+        bls_entry_path,
+        kernel_command_line,
         chosen: evidence.chosen,
         root_device: root.source.clone(),
         root_filesystem: root.fstype.clone(),
+        root_filesystem_uuid: root_filesystem_uuid.to_owned(),
         boot_device: boot.source.clone(),
         boot_filesystem: boot.fstype.clone(),
+        boot_partuuid: boot_partuuid.to_owned(),
     })
 }
 
@@ -607,37 +775,53 @@ pub fn watch(board: String, unit: Option<String>, events: Sender<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use serde_json::{json, Value};
 
     const BOOT: &str = "12345678-1234-4abc-8def-123456789abc";
     const READY_PATH: &str = "/run/omarchy-session/ready.json";
+    const ROOT_UUID: &str = "22222222-2222-4222-8222-222222222222";
+    const BOOT_PARTUUID: &str = "33333333-3333-4333-8333-333333333333";
+
+    fn ready_raw() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "boot_id": BOOT,
+            "shell_pid": 321,
+            "wayland_socket": "/run/user/1000/wayland-1"
+        }))
+        .unwrap()
+    }
 
     fn evidence() -> Value {
+        let raw = ready_raw();
         json!({
             "chosen": {
                 BLS_ENTRY: "omarchy-a",
+                BLS_ENTRY_PATH: "/loader/entries/omarchy-a.conf",
                 DEVICETREE_BYTES: "9876",
                 INITRD_BYTES: "4567",
+                KERNEL_COMMAND_LINE: "root=PARTUUID=11111111-1111-4111-8111-111111111111 rw",
                 LINUX_BYTES: "12345678",
                 MAP_RUNS: "42"
             },
             "kernel_boot_id": BOOT,
             "kind": SESSION_KIND,
             "mounts": {
-                "/": {"fstype": "ext4", "source": "/dev/applesftl0p3"},
-                "/boot": {"fstype": "vfat", "source": "/dev/applesftl0p4"}
+                "/": {"filesystem_uuid": ROOT_UUID, "fstype": "ext4", "source": "/dev/applesftl0p3"},
+                "/boot": {"fstype": "vfat", "partuuid": BOOT_PARTUUID, "source": "/dev/applesftl0p4"}
             },
             "ready": {
                 "boot_id": BOOT,
                 "path": READY_PATH,
-                "sha256": "a".repeat(64),
+                "raw_base64": STANDARD.encode(&raw),
+                "sha256": format!("{:x}", Sha256::digest(&raw)),
                 "shell_pid": 321,
                 "shell_uid": 1000,
+                "size": raw.len(),
                 "wayland_socket": "/run/user/1000/wayland-1",
                 "wayland_socket_uid": 1000
             },
-            "schema": 1
+            "schema": 2
         })
     }
 
@@ -685,6 +869,13 @@ mod tests {
             (321, 1000, 1000)
         );
         assert_eq!(qualified.wayland_socket, "/run/user/1000/wayland-1");
+        assert_eq!(qualified.ready_size, ready_raw().len() as u64);
+        assert_eq!(qualified.root_filesystem_uuid, ROOT_UUID);
+        assert_eq!(qualified.boot_partuuid, BOOT_PARTUUID);
+        assert_eq!(
+            qualified.bls_entry_path,
+            "/loader/entries/omarchy-a.conf"
+        );
     }
 
     #[test]
@@ -754,7 +945,7 @@ mod tests {
             .push(format!("{READY_PREFIX}{BOOT}\n").as_bytes(), READY_PATH)
             .unwrap();
         let error = parser
-            .push(b"ORCHARD SESSION READY 1 not+url\n", READY_PATH)
+            .push(b"ORCHARD SESSION READY 2 not+url\n", READY_PATH)
             .unwrap_err();
         assert_eq!(error.class, QualificationClass::Evidence);
 
@@ -768,6 +959,32 @@ mod tests {
             parser.push(line.as_bytes(), READY_PATH).unwrap_err().class,
             QualificationClass::Evidence
         );
+
+        let canonical = String::from_utf8(serde_json::to_vec(&evidence()).unwrap()).unwrap();
+        let chosen = serde_json::to_string(&evidence()["chosen"]).unwrap();
+        let duplicate_top = canonical.replacen(
+            "{\"chosen\":",
+            &format!("{{\"chosen\":{chosen},\"chosen\":"),
+            1,
+        );
+        let duplicate_nested = canonical.replacen(
+            &format!("\"boot_id\":\"{BOOT}\""),
+            &format!("\"boot_id\":\"{BOOT}\",\"boot_id\":\"{BOOT}\""),
+            1,
+        );
+        for duplicate in [duplicate_top, duplicate_nested] {
+            let line = format!(
+                "{READY_PREFIX}{BOOT}\n{SESSION_PREFIX}{}\n",
+                URL_SAFE_NO_PAD.encode(duplicate)
+            );
+            assert_eq!(
+                QualificationFrames::default()
+                    .push(line.as_bytes(), READY_PATH)
+                    .unwrap_err()
+                    .class,
+                QualificationClass::Evidence
+            );
+        }
 
         let value = evidence();
         let reordered = format!(
@@ -797,6 +1014,18 @@ mod tests {
         let mut parser = QualificationFrames::default();
         let error = parser.push(&frames(&changed), READY_PATH).unwrap_err();
         assert_eq!(error.class, QualificationClass::BootIdentity);
+    }
+
+    #[test]
+    fn legacy_session_v1_is_not_p105_qualification() {
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&evidence()).unwrap());
+        let wire = format!(
+            "{READY_PREFIX}{BOOT}\nORCHARD SESSION READY 1 {encoded}\n"
+        );
+        assert!(QualificationFrames::default()
+            .push(wire.as_bytes(), READY_PATH)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -834,6 +1063,42 @@ mod tests {
                 QualificationClass::Storage
             );
         }
+        for (mount, field, value) in [
+            ("/", "filesystem_uuid", "A1B2C3D4"),
+            ("/boot", "partuuid", "A1B2C3D4"),
+        ] {
+            let mut changed = evidence();
+            changed["mounts"][mount][field] = json!(value);
+            assert_eq!(
+                QualificationFrames::default()
+                    .push(&frames(&changed), READY_PATH)
+                    .unwrap_err()
+                    .class,
+                QualificationClass::Storage
+            );
+        }
+
+        let mut extra = evidence();
+        extra["mounts"]["/"]["partuuid"] = json!(BOOT_PARTUUID);
+        assert_eq!(
+            QualificationFrames::default()
+                .push(&frames(&extra), READY_PATH)
+                .unwrap_err()
+                .class,
+            QualificationClass::Evidence
+        );
+
+        for (mount, field) in [("/", "partuuid"), ("/boot", "filesystem_uuid")] {
+            let mut null_extra = evidence();
+            null_extra["mounts"][mount][field] = Value::Null;
+            assert_eq!(
+                QualificationFrames::default()
+                    .push(&frames(&null_extra), READY_PATH)
+                    .unwrap_err()
+                    .class,
+                QualificationClass::Evidence
+            );
+        }
     }
 
     #[test]
@@ -850,6 +1115,100 @@ mod tests {
             let mut parser = QualificationFrames::default();
             assert_eq!(
                 parser
+                    .push(&frames(&changed), READY_PATH)
+                    .unwrap_err()
+                    .class,
+                QualificationClass::Evidence
+            );
+        }
+    }
+
+    #[test]
+    fn ready_record_bytes_size_hash_and_fields_are_bound() {
+        for field in ["raw_base64", "size", "sha256"] {
+            let mut changed = evidence();
+            changed["ready"][field] = match field {
+                "raw_base64" => json!(STANDARD.encode(b"{}")),
+                "size" => json!(1),
+                _ => json!("a".repeat(64)),
+            };
+            assert_eq!(
+                QualificationFrames::default()
+                    .push(&frames(&changed), READY_PATH)
+                    .unwrap_err()
+                    .class,
+                QualificationClass::Evidence
+            );
+        }
+
+        let mut unpadded = evidence();
+        unpadded["ready"]["raw_base64"] = json!(STANDARD.encode(ready_raw()).trim_end_matches('='));
+        assert_eq!(
+            QualificationFrames::default()
+                .push(&frames(&unpadded), READY_PATH)
+                .unwrap_err()
+                .class,
+            QualificationClass::Evidence
+        );
+
+        let changed_raw = serde_json::to_vec(&json!({
+            "boot_id": BOOT,
+            "shell_pid": 322,
+            "wayland_socket": "/run/user/1000/wayland-1"
+        }))
+        .unwrap();
+        let mut conflict = evidence();
+        conflict["ready"]["raw_base64"] = json!(STANDARD.encode(&changed_raw));
+        conflict["ready"]["size"] = json!(changed_raw.len());
+        conflict["ready"]["sha256"] = json!(format!("{:x}", Sha256::digest(&changed_raw)));
+        assert_eq!(
+            QualificationFrames::default()
+                .push(&frames(&conflict), READY_PATH)
+                .unwrap_err()
+                .class,
+            QualificationClass::Evidence
+        );
+
+        let duplicate_raw = format!(
+            "{{\"boot_id\":\"{BOOT}\",\"boot_id\":\"{BOOT}\",\"shell_pid\":321,\"wayland_socket\":\"/run/user/1000/wayland-1\"}}"
+        )
+        .into_bytes();
+        let mut duplicate = evidence();
+        duplicate["ready"]["raw_base64"] = json!(STANDARD.encode(&duplicate_raw));
+        duplicate["ready"]["size"] = json!(duplicate_raw.len());
+        duplicate["ready"]["sha256"] =
+            json!(format!("{:x}", Sha256::digest(&duplicate_raw)));
+        assert_eq!(
+            QualificationFrames::default()
+                .push(&frames(&duplicate), READY_PATH)
+                .unwrap_err()
+                .class,
+            QualificationClass::Evidence
+        );
+    }
+
+    #[test]
+    fn selected_bls_path_and_kernel_command_line_are_bounded() {
+        let command = format!("root=x\t{}", "x".repeat(MAX_KERNEL_COMMAND_LINE - 7));
+        assert_eq!(command.len(), MAX_KERNEL_COMMAND_LINE);
+        let mut exact = evidence();
+        exact["chosen"][KERNEL_COMMAND_LINE] = json!(command);
+        assert!(QualificationFrames::default()
+            .push(&frames(&exact), READY_PATH)
+            .unwrap()
+            .is_some());
+
+        for (name, value) in [
+            (KERNEL_COMMAND_LINE, "x".repeat(MAX_KERNEL_COMMAND_LINE + 1)),
+            (KERNEL_COMMAND_LINE, "root=x\0rw".into()),
+            (BLS_ENTRY_PATH, "/loader/entries/sub/entry.conf".into()),
+            (BLS_ENTRY_PATH, "/loader/entries/.conf".into()),
+            (BLS_ENTRY_PATH, "x".repeat(MAX_BLS_ENTRY_PATH + 1)),
+        ] {
+            let mut changed = evidence();
+            changed["chosen"][name] = json!(value);
+            assert_eq!(
+                QualificationFrames::default()
                     .push(&frames(&changed), READY_PATH)
                     .unwrap_err()
                     .class,

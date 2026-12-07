@@ -9,6 +9,7 @@ use super::journal::{
     self, InstallLayoutBinding, Journal, LinuxRouteBinding, Operation, PhaseState, RunOutcome,
     TargetBinding, TerminalBinding, TerminalOutcome,
 };
+use base64::Engine;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_flow::LaunchReceipt;
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const KIND: &str = "orchard.autonomous-launch-qualification.v1";
-const SCHEMA: u32 = 1;
+const KIND: &str = "orchard.autonomous-launch-qualification.v2";
+const SCHEMA: u32 = 2;
 const RECEIPT: &str = "autonomous-launch.json";
 const LOCK: &str = "autonomous-launch.lock";
 const MAX_BYTES: u64 = 256 << 10;
@@ -30,6 +31,8 @@ const MAP_RUNS: &str = "orchard,m1n1-sftl-map-runs";
 const LINUX_BYTES: &str = "orchard,m1n1-linux-bytes";
 const INITRD_BYTES: &str = "orchard,m1n1-initrd-bytes";
 const DEVICETREE_BYTES: &str = "orchard,m1n1-devicetree-bytes";
+const BLS_ENTRY_PATH: &str = "orchard,m1n1-bls-entry-path";
+const KERNEL_COMMAND_LINE: &str = "orchard,m1n1-kernel-command-line";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The installed USB device accepted before readiness was inspected.
@@ -53,10 +56,20 @@ pub struct ReadinessEvidence {
     pub serial_boot_id: String,
     pub kernel_boot_id: String,
     pub ready_boot_id: String,
+    pub size: u64,
+    pub raw_base64: String,
     pub shell_pid: u32,
     pub shell_uid: u32,
     pub wayland_socket: String,
     pub wayland_socket_uid: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadyRecord {
+    boot_id: String,
+    shell_pid: u32,
+    wayland_socket: String,
 }
 
 /// One mounted partition from the installed system.
@@ -88,6 +101,8 @@ pub struct AutobootEvidence {
     pub zimage_bytes: u64,
     pub dtb_bytes: u64,
     pub initrd_bytes: u64,
+    pub bls_path: String,
+    pub kernel_command_line: String,
 }
 
 /// Exact m1n1 input and the loader-only image transferred for this launch.
@@ -203,14 +218,28 @@ fn build(journal: &Journal, launch: &LaunchReceipt) -> Result<QualificationRecei
             serial_boot_id: launch.boot_id.clone(),
             kernel_boot_id: launch.kernel_boot_id.clone(),
             ready_boot_id: launch.ready_boot_id.clone(),
+            size: launch.ready_size,
+            raw_base64: launch.ready_raw_base64.clone(),
             shell_pid: launch.shell_pid,
             shell_uid: launch.shell_uid,
             wayland_socket: launch.wayland_socket.clone(),
             wayland_socket_uid: launch.wayland_socket_uid,
         },
         mounts: MountedFilesystems {
-            root: mount(&layout.root, &launch.root_device, &launch.root_filesystem),
-            boot: mount(&layout.boot, &launch.boot_device, &launch.boot_filesystem),
+            root: mount(
+                &layout.root,
+                &launch.root_device,
+                &launch.root_filesystem,
+                &layout.root.partuuid,
+                &launch.root_filesystem_uuid,
+            ),
+            boot: mount(
+                &layout.boot,
+                &launch.boot_device,
+                &launch.boot_filesystem,
+                &launch.boot_partuuid,
+                &layout.boot.filesystem_uuid,
+            ),
         },
         autoboot: AutobootEvidence {
             chosen: launch.chosen.clone(),
@@ -219,6 +248,8 @@ fn build(journal: &Journal, launch: &LaunchReceipt) -> Result<QualificationRecei
             zimage_bytes: launch.linux_bytes,
             dtb_bytes: launch.devicetree_bytes,
             initrd_bytes: launch.initrd_bytes,
+            bls_path: launch.bls_entry_path.clone(),
+            kernel_command_line: launch.kernel_command_line.clone(),
         },
         loader: LoaderEvidence {
             release: launch.loader_release.clone(),
@@ -241,13 +272,15 @@ fn mount(
     partition: &journal::InstallPartitionBinding,
     device: &str,
     filesystem: &str,
+    partuuid: &str,
+    filesystem_uuid: &str,
 ) -> MountedPartition {
     MountedPartition {
         number: partition.number,
         device: device.into(),
         filesystem: filesystem.into(),
-        partuuid: partition.partuuid.clone(),
-        filesystem_uuid: partition.filesystem_uuid.clone(),
+        partuuid: partuuid.into(),
+        filesystem_uuid: filesystem_uuid.into(),
     }
 }
 
@@ -309,6 +342,13 @@ fn validate_launch(
     if launch.bls_entry != layout.entry_id {
         return Err(device_changed(
             "m1n1 selected a BLS entry outside the completed install",
+        ));
+    }
+    if launch.root_filesystem_uuid != layout.root.filesystem_uuid
+        || launch.boot_partuuid != layout.boot.partuuid
+    {
+        return Err(device_changed(
+            "the installed storage identities differ from the completed install layout",
         ));
     }
     require_mount(&layout.root, &launch.root_device, &launch.root_filesystem)?;
@@ -397,17 +437,36 @@ fn validate_receipt(receipt: &QualificationReceipt) -> Result<()> {
     require_lower_hex(&receipt.installed_usb.unit, 12, "installed USB unit")?;
     require_absolute(&receipt.readiness.path, "ready path")?;
     require_sha(&receipt.readiness.sha256, "ready.json")?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&receipt.readiness.raw_base64)
+        .map_err(|_| format_error("the autonomous launch ready record is not base64"))?;
+    if raw.is_empty()
+        || raw.len() > 4096
+        || receipt.readiness.size != raw.len() as u64
+        || base64::engine::general_purpose::STANDARD.encode(&raw)
+            != receipt.readiness.raw_base64
+        || format!("{:x}", Sha256::digest(&raw)) != receipt.readiness.sha256
+    {
+        return Err(format_error(
+            "the autonomous launch ready record bytes are invalid",
+        ));
+    }
+    let ready: ReadyRecord = serde_json::from_slice(&raw)
+        .map_err(|_| format_error("the autonomous launch ready record fields are invalid"))?;
     require_uuid(&receipt.readiness.serial_boot_id, "serial boot ID")?;
     require_uuid(&receipt.readiness.kernel_boot_id, "kernel boot ID")?;
     require_uuid(&receipt.readiness.ready_boot_id, "ready record boot ID")?;
     if receipt.readiness.serial_boot_id != receipt.readiness.kernel_boot_id
         || receipt.readiness.serial_boot_id != receipt.readiness.ready_boot_id
+        || receipt.readiness.serial_boot_id != ready.boot_id
+        || receipt.readiness.shell_pid != ready.shell_pid
+        || receipt.readiness.wayland_socket != ready.wayland_socket
     {
         return Err(format_error(
             "the autonomous launch receipt names different Linux boots",
         ));
     }
-    if receipt.readiness.shell_pid == 0
+    if receipt.readiness.shell_pid <= 1
         || receipt.readiness.shell_uid == 0
         || receipt.readiness.wayland_socket_uid == 0
     {
@@ -415,13 +474,18 @@ fn validate_receipt(receipt: &QualificationReceipt) -> Result<()> {
             "the autonomous launch receipt has invalid desktop ownership",
         ));
     }
-    require_absolute(&receipt.readiness.wayland_socket, "Wayland socket")?;
+    require_wayland_socket(
+        &receipt.readiness.wayland_socket,
+        receipt.readiness.shell_uid,
+    )?;
     if receipt.readiness.shell_uid != receipt.readiness.wayland_socket_uid {
         return Err(format_error(
             "the autonomous launch receipt has different desktop owners",
         ));
     }
-    require_text(&receipt.autoboot.bls_id, 1, 128, "BLS entry")?;
+    require_text(&receipt.autoboot.bls_id, 1, 512, "BLS entry")?;
+    require_bls_path(&receipt.autoboot.bls_path)?;
+    require_kernel_command_line(&receipt.autoboot.kernel_command_line)?;
     if receipt.autoboot.sftl_map_runs == 0
         || receipt.autoboot.zimage_bytes == 0
         || receipt.autoboot.dtb_bytes == 0
@@ -445,6 +509,11 @@ fn validate_receipt(receipt: &QualificationReceipt) -> Result<()> {
         (
             DEVICETREE_BYTES.into(),
             receipt.autoboot.dtb_bytes.to_string(),
+        ),
+        (BLS_ENTRY_PATH.into(), receipt.autoboot.bls_path.clone()),
+        (
+            KERNEL_COMMAND_LINE.into(),
+            receipt.autoboot.kernel_command_line.clone(),
         ),
     ]);
     if receipt.autoboot.chosen != expected_chosen {
@@ -801,6 +870,48 @@ fn require_text(value: &str, min: usize, max: usize, name: &str) -> Result<()> {
         return Err(format_error(format!(
             "the autonomous launch {name} is invalid"
         )));
+    }
+    Ok(())
+}
+
+fn require_bls_path(value: &str) -> Result<()> {
+    let relative = value.strip_prefix("/loader/entries/").unwrap_or("");
+    if value.len() > 512
+        || value.chars().any(char::is_control)
+        || relative.len() <= ".conf".len()
+        || relative.contains('/')
+        || !relative.ends_with(".conf")
+    {
+        return Err(format_error(
+            "the autonomous launch BLS entry path is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn require_wayland_socket(value: &str, uid: u32) -> Result<()> {
+    require_text(value, 1, 108, "Wayland socket")?;
+    let prefix = format!("/run/user/{uid}/");
+    if !value.starts_with(&prefix)
+        || value.contains("//")
+        || value.contains("/./")
+        || value.contains("/../")
+        || value.ends_with('/')
+        || value.ends_with("/.")
+        || value.ends_with("/..")
+    {
+        return Err(format_error(
+            "the autonomous launch Wayland socket is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn require_kernel_command_line(value: &str) -> Result<()> {
+    if value.len() > 1023 || value.contains('\0') {
+        return Err(format_error(
+            "the autonomous launch kernel command line is invalid",
+        ));
     }
     Ok(())
 }

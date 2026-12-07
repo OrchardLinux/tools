@@ -2533,7 +2533,11 @@ fn launch_receipt_event(receipt: &orchard_flow::LaunchReceipt) -> Value {
         "ready": {
             "path": receipt.ready_path,
             "boot_id": receipt.boot_id,
+            "kernel_boot_id": receipt.kernel_boot_id,
+            "ready_boot_id": receipt.ready_boot_id,
             "sha256": receipt.ready_sha256,
+            "size": receipt.ready_size,
+            "raw_base64": receipt.ready_raw_base64,
             "shell_pid": receipt.shell_pid,
             "shell_uid": receipt.shell_uid,
             "wayland_socket": receipt.wayland_socket,
@@ -2545,10 +2549,12 @@ fn launch_receipt_event(receipt: &orchard_flow::LaunchReceipt) -> Value {
             "orchard,m1n1-linux-bytes": receipt.linux_bytes,
             "orchard,m1n1-initrd-bytes": receipt.initrd_bytes,
             "orchard,m1n1-devicetree-bytes": receipt.devicetree_bytes,
+            "orchard,m1n1-bls-entry-path": receipt.bls_entry_path,
+            "orchard,m1n1-kernel-command-line": receipt.kernel_command_line,
         },
         "mounts": {
-            "/": {"source": receipt.root_device, "fstype": receipt.root_filesystem},
-            "/boot": {"source": receipt.boot_device, "fstype": receipt.boot_filesystem},
+            "/": {"source": receipt.root_device, "fstype": receipt.root_filesystem, "filesystem_uuid": receipt.root_filesystem_uuid},
+            "/boot": {"source": receipt.boot_device, "fstype": receipt.boot_filesystem, "partuuid": receipt.boot_partuuid},
         },
         "loader": {
             "release": receipt.loader_release,
