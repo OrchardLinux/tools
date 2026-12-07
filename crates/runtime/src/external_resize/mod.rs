@@ -13,5 +13,6 @@ pub mod native_sources;
 pub mod p105_linux_route;
 pub mod policy;
 pub mod protocol;
+pub mod run_discovery;
 pub mod transaction_keys;
 pub mod transport;

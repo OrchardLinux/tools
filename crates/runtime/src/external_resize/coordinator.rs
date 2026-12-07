@@ -213,7 +213,7 @@ pub trait Backend {
 /// through [`Store::open`], including provider and target comparison.
 pub fn open_or_create(directory: &Path, binding: RunBinding) -> Result<Store> {
     match fs::symlink_metadata(directory) {
-        Ok(_) => Store::open(directory, &binding),
+        Ok(_) => Store::open_or_initialize(directory, binding),
         Err(error) if error.kind() == ErrorKind::NotFound => Store::create(directory, binding),
         Err(error) => Err(Error::from(error).context(directory.display())),
     }
@@ -1010,6 +1010,7 @@ mod tests {
         NativeRouteBinding, ProviderBinding, ReleaseBinding, RouteBinding, TargetBinding,
     };
     use super::super::protocol::UpdateProvider;
+    use super::super::run_discovery::{self, RunDisposition, RunPurpose};
     use super::*;
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -2380,5 +2381,57 @@ mod tests {
 
         let values: BTreeSet<_> = [A, B, C, D, E, F].into_iter().collect();
         assert_eq!(values.len(), 6);
+    }
+
+    #[test]
+    fn discovered_run_creates_and_reopens_its_journal_child() {
+        let temporary = tempfile::tempdir().unwrap();
+        let state = temporary.path().join("state");
+        let mut expected = binding();
+        let lease = run_discovery::open_or_create(
+            &state,
+            &expected.target,
+            RunPurpose::InstallAndQualify,
+        )
+        .unwrap();
+        assert_eq!(lease.disposition(), RunDisposition::New);
+        assert!(!lease.journal_directory().exists());
+        let mut directory = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(lease.journal_directory()).unwrap();
+        expected.run_id = lease.run_id().to_owned();
+        let suffix: String = expected
+            .run_id
+            .bytes()
+            .filter(|byte| *byte != b'-')
+            .take(6)
+            .map(char::from)
+            .collect();
+        expected.routes.native.materialization.client_public.comment =
+            format!("orchard-p105-client-{suffix}");
+        expected.routes.native.materialization.host_public.comment =
+            format!("orchard-p105-host-{suffix}");
+        expected.routes.native.boot_payload_sha256 =
+            journal::native_boot_payload_sha256(&expected).unwrap();
+        expected.routes.linux.boot_payload_sha256 =
+            journal::linux_boot_payload_sha256(&expected).unwrap();
+        let store = open_or_create(lease.journal_directory(), expected.clone()).unwrap();
+        assert_eq!(store.journal().binding, expected);
+        drop(store);
+        drop(lease);
+
+        let lease = run_discovery::open_or_create(
+            &state,
+            &expected.target,
+            RunPurpose::InstallAndQualify,
+        )
+        .unwrap();
+        assert_eq!(lease.disposition(), RunDisposition::ResumeInstall);
+        let store = open_or_create(lease.journal_directory(), expected.clone()).unwrap();
+        assert_eq!(store.journal().binding, expected);
     }
 }

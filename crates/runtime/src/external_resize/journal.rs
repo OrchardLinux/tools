@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +36,13 @@ const P105_BOOT_BYTES: u64 = 512 << 20;
 const LINUX_DATA_TYPE: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 const XBOOTLDR_TYPE: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JournalDirectoryState {
+    Empty,
+    LockOnly,
+    Published,
+}
 
 /// The complete clean-resize sequence. Installed launch starts only after
 /// this journal reaches [`RunOutcome::Completed`].
@@ -514,6 +521,31 @@ pub struct Store {
     persist_failure: Option<PersistStage>,
 }
 
+/// A capability issued only by a journal which durably completed every
+/// resize and install phase. Run discovery uses it to retain the same run for
+/// installed-system qualification without trusting a caller-supplied state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedRunReceipt {
+    pub(crate) run_id: String,
+    pub(crate) target: TargetBinding,
+    pub(crate) journal_directory: PathBuf,
+}
+
+#[cfg(test)]
+impl CompletedRunReceipt {
+    pub(crate) fn for_test(
+        run_id: String,
+        target: TargetBinding,
+        journal_directory: PathBuf,
+    ) -> Self {
+        Self {
+            run_id,
+            target,
+            journal_directory,
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PersistStage {
@@ -542,6 +574,36 @@ impl Store {
         sync_dir(parent)?;
         validate_directory(directory)?;
         let lock = open_lock(directory, true)?;
+        Self::initialize_locked(directory, binding, lock)
+    }
+
+    /// Opens a published journal or completes its one safe initialization
+    /// prefix. A crash may leave only the private directory, or that
+    /// directory plus its zero-length lock. Every other unpublished shape is
+    /// retained for inspection.
+    pub fn open_or_initialize(directory: &Path, binding: RunBinding) -> Result<Self> {
+        validate_binding(&binding)?;
+        validate_directory(directory)?;
+        match journal_directory_state(directory)? {
+            JournalDirectoryState::Published => Self::open(directory, &binding),
+            JournalDirectoryState::Empty | JournalDirectoryState::LockOnly => {
+                let lock = open_or_create_lock(directory)?;
+                match journal_directory_state(directory)? {
+                    JournalDirectoryState::LockOnly => {
+                        Self::initialize_locked(directory, binding, lock)
+                    }
+                    JournalDirectoryState::Published => {
+                        Self::open_locked(directory, &binding, lock)
+                    }
+                    JournalDirectoryState::Empty => Err(format_error(
+                        "the resize journal lock disappeared during initialization",
+                    )),
+                }
+            }
+        }
+    }
+
+    fn initialize_locked(directory: &Path, binding: RunBinding, lock: File) -> Result<Self> {
         let journal = Journal {
             binding,
             plan: None,
@@ -580,6 +642,10 @@ impl Store {
         validate_binding(expected)?;
         validate_directory(directory)?;
         let lock = open_lock(directory, false)?;
+        Self::open_locked(directory, expected, lock)
+    }
+
+    fn open_locked(directory: &Path, expected: &RunBinding, lock: File) -> Result<Self> {
         let bytes = read_bounded(&directory.join(JOURNAL))?;
         let mut journal = decode(&bytes)?;
         if &journal.binding != expected {
@@ -628,6 +694,22 @@ impl Store {
             .phases
             .iter()
             .find(|phase| phase.state != PhaseState::Completed)
+    }
+
+    /// Seals the target core of a durably completed run. The receipt carries
+    /// no release data; reopening the run still compares the full
+    /// [`RunBinding`] through [`Store::open`].
+    pub fn completed_run_receipt(&self) -> Result<CompletedRunReceipt> {
+        self.require_usable()?;
+        if self.journal.outcome != RunOutcome::Completed {
+            return Err(refused("the resize and install run is not complete"));
+        }
+        validate_journal(&self.journal)?;
+        Ok(CompletedRunReceipt {
+            run_id: self.journal.binding.run_id.clone(),
+            target: self.journal.binding.target.clone(),
+            journal_directory: self.directory.clone(),
+        })
     }
 
     /// Binds the reviewed plan produced by `ios-plan`. It can be recorded
@@ -1781,23 +1863,7 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
     if !canonical_uuid(&binding.run_id) {
         return Err(format_error("the resize run ID is not a canonical UUID"));
     }
-    require_plain(&binding.target.board, 1, 32, "board")?;
-    require_plain(&binding.target.hardware_model, 1, 32, "hardware model")?;
-    require_plain(&binding.target.product, 1, 32, "product")?;
-    require_plain(&binding.target.ios_build, 1, 32, "iOS build")?;
-    if !canonical_ecid(&binding.target.ecid) || binding.target.capacity_bytes == 0 {
-        return Err(format_error("the resize target identity is invalid"));
-    }
-    if binding.target.board != "p105"
-        || binding.target.hardware_model != "p105ap"
-        || binding.target.product != "iPad2,5"
-        || binding.target.ios_build != "13G36"
-        || binding.target.capacity_bytes != 64_000_000_000
-    {
-        return Err(format_error(
-            "the resize target is not the qualified P105 configuration",
-        ));
-    }
+    validate_target_binding(&binding.target)?;
     for (digest, name) in [
         (&binding.release.index_sha256, "release index"),
         (&binding.release.archive_sha256, "release archive"),
@@ -1823,6 +1889,27 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
         return Err(Error::new(
             Code::DeviceChanged,
             "the Linux recovery route differs from the pinned release",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_target_binding(target: &TargetBinding) -> Result<()> {
+    require_plain(&target.board, 1, 32, "board")?;
+    require_plain(&target.hardware_model, 1, 32, "hardware model")?;
+    require_plain(&target.product, 1, 32, "product")?;
+    require_plain(&target.ios_build, 1, 32, "iOS build")?;
+    if !canonical_ecid(&target.ecid) || target.capacity_bytes == 0 {
+        return Err(format_error("the resize target identity is invalid"));
+    }
+    if target.board != "p105"
+        || target.hardware_model != "p105ap"
+        || target.product != "iPad2,5"
+        || target.ios_build != "13G36"
+        || target.capacity_bytes != 64_000_000_000
+    {
+        return Err(format_error(
+            "the resize target is not the qualified P105 configuration",
         ));
     }
     Ok(())
@@ -2722,6 +2809,31 @@ fn canonical(value: Value) -> Value {
     }
 }
 
+fn journal_directory_state(directory: &Path) -> Result<JournalDirectoryState> {
+    let mut lock = false;
+    let mut journal = false;
+    for entry in fs::read_dir(directory).context(directory.display())? {
+        let entry = entry.context(directory.display())?;
+        match entry.file_name().to_str() {
+            Some(LOCK) if !lock => lock = true,
+            Some(JOURNAL) if !journal => journal = true,
+            _ => {
+                return Err(format_error(
+                    "the unpublished resize journal directory requires inspection",
+                ))
+            }
+        }
+    }
+    match (lock, journal) {
+        (false, false) => Ok(JournalDirectoryState::Empty),
+        (true, false) => Ok(JournalDirectoryState::LockOnly),
+        (true, true) => Ok(JournalDirectoryState::Published),
+        (false, true) => Err(format_error(
+            "the published resize journal has no durable lock",
+        )),
+    }
+}
+
 fn open_lock(directory: &Path, create: bool) -> Result<File> {
     let path = directory.join(LOCK);
     let file = if create {
@@ -2732,7 +2844,26 @@ fn open_lock(directory: &Path, create: bool) -> Result<File> {
     } else {
         open_private(&path)?
     };
-    validate_private_file(&path, &file, 0)?;
+    lock_file(&path, file)
+}
+
+fn open_or_create_lock(directory: &Path) -> Result<File> {
+    let path = directory.join(LOCK);
+    let (file, created) = match create_private_io(&path) {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => (open_private(&path)?, false),
+        Err(error) => return Err(Error::from(error).context(path.display())),
+    };
+    if created {
+        set_mode(&path, 0o600)?;
+        file.sync_all().context(path.display())?;
+        sync_dir(directory)?;
+    }
+    lock_file(&path, file)
+}
+
+fn lock_file(path: &Path, file: File) -> Result<File> {
+    validate_private_file(path, &file, 0)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(Error::new(
@@ -2754,12 +2885,16 @@ fn create_private_directory(path: &Path) -> Result<()> {
 }
 
 fn create_private(path: &Path) -> Result<File> {
+    let file = create_private_io(path).context(path.display())?;
+    set_mode(path, 0o600)?;
+    Ok(file)
+}
+
+fn create_private_io(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     private_options(&mut options, 0o600);
-    let file = options.open(path).context(path.display())?;
-    set_mode(path, 0o600)?;
-    Ok(file)
+    options.open(path)
 }
 
 fn open_private(path: &Path) -> Result<File> {
@@ -3336,6 +3471,74 @@ mod tests {
         StatusResolutionBinding {
             status_request_sha256: B.into(),
             status_terminal_receipt_sha256: C.into(),
+        }
+    }
+
+    #[test]
+    fn active_journal_cannot_issue_completed_run_receipt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::create(&temporary.path().join("run"), binding()).unwrap();
+        assert_eq!(
+            store.completed_run_receipt().unwrap_err().code,
+            Code::Refused
+        );
+    }
+
+    #[test]
+    fn completed_journal_issues_directory_bound_run_receipt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        for operation in OPERATIONS {
+            complete(&mut store, operation);
+        }
+        let receipt = store.completed_run_receipt().unwrap();
+        assert_eq!(receipt.run_id, expected.run_id);
+        assert_eq!(receipt.target, expected.target);
+        assert_eq!(receipt.journal_directory, directory);
+    }
+
+    #[test]
+    fn empty_and_lock_only_journal_directories_finish_initialization() {
+        let temporary = tempfile::tempdir().unwrap();
+        for name in ["empty", "lock-only"] {
+            let directory = temporary.path().join(name);
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            if name == "lock-only" {
+                let lock = File::create(directory.join(LOCK)).unwrap();
+                lock.set_permissions(fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                lock.sync_all().unwrap();
+            }
+            let expected = binding();
+            let store = Store::open_or_initialize(&directory, expected.clone()).unwrap();
+            assert_eq!(store.journal().binding, expected);
+            drop(store);
+            let reopened = Store::open(&directory, &expected).unwrap();
+            assert_eq!(reopened.journal().binding, expected);
+            assert_eq!(reopened.journal().outcome, RunOutcome::Active);
+            assert_eq!(reopened.current().unwrap().operation, Operation::IosPrepare);
+        }
+    }
+
+    #[test]
+    fn every_other_unpublished_journal_shape_requires_inspection() {
+        let temporary = tempfile::tempdir().unwrap();
+        for (name, member) in [("extra", "unexpected"), ("journal-only", JOURNAL)] {
+            let directory = temporary.path().join(name);
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let file = File::create(directory.join(member)).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert_eq!(
+                Store::open_or_initialize(&directory, binding())
+                    .unwrap_err()
+                    .code,
+                Code::Format
+            );
         }
     }
 
