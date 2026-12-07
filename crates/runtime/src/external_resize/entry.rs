@@ -53,14 +53,6 @@ pub enum CallState {
 pub enum EntryAction {
     KloaderIbec,
     KloaderIbss,
-    SetBlue,
-    SendRamdisk,
-    CommitRamdisk,
-    SendDevicetree,
-    CommitDevicetree,
-    SendKernelcache,
-    DrainConsole,
-    Bootx,
     StartLinuxRecovery,
 }
 
@@ -342,6 +334,9 @@ impl Store {
         require_sha(evidence_sha256, "entry handoff evidence")?;
         let entry = self.entry_mut(handle)?;
         require_all_observed(entry)?;
+        if entry.route == EntryRoute::Native {
+            require_complete_inventory(entry)?;
+        }
         if entry.state == EntryState::InspectionRequired {
             return Err(refused("the recovery entry requires inspection"));
         }
@@ -371,6 +366,7 @@ impl Store {
             ));
         }
         let entry = self.entry_mut(handle)?;
+        require_complete_inventory(entry)?;
         require_all_observed(entry)?;
         if entry.state == EntryState::InspectionRequired {
             return Err(refused("the recovery entry requires inspection"));
@@ -390,6 +386,13 @@ impl Store {
                 ))
             }
             None => {}
+        }
+        if entry.route == EntryRoute::Native
+            && (entry.state != EntryState::HandoffRequired || entry.handoff_sha256.is_none())
+        {
+            return Err(refused(
+                "the native recovery handoff has not been observed",
+            ));
         }
         entry.state = EntryState::Ready;
         entry.handoff_sha256 = None;
@@ -861,6 +864,11 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
                     "entry handoff evidence",
                 )?;
                 require_all_observed(entry)?;
+                if entry.route == EntryRoute::Native && !has_complete_inventory(entry) {
+                    return Err(format_error(
+                        "the native recovery handoff lacks its entry call",
+                    ));
+                }
             }
             EntryState::Ready
                 if entry.handoff_sha256.is_none()
@@ -875,6 +883,11 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
                     return Err(Error::new(
                         Code::DeviceChanged,
                         "the retained recovery identity changed",
+                    ));
+                }
+                if !has_complete_inventory(entry) {
+                    return Err(format_error(
+                        "the ready recovery entry lacks its call inventory",
                     ));
                 }
                 require_all_observed(entry)?;
@@ -925,6 +938,23 @@ fn require_all_observed(entry: &EntryRecord) -> Result<()> {
     Ok(())
 }
 
+fn has_complete_inventory(entry: &EntryRecord) -> bool {
+    let inventory = action_inventory(entry.operation);
+    entry.calls.len() == inventory.len()
+        && entry
+            .calls
+            .iter()
+            .map(|call| call.action)
+            .eq(inventory.iter().copied())
+}
+
+fn require_complete_inventory(entry: &EntryRecord) -> Result<()> {
+    if !has_complete_inventory(entry) {
+        return Err(refused("the recovery entry call inventory is incomplete"));
+    }
+    Ok(())
+}
+
 fn require_action(entry: &EntryRecord, action: EntryAction) -> Result<()> {
     let inventory = action_inventory(entry.operation);
     if entry.calls.iter().any(|call| call.action == action) {
@@ -938,17 +968,7 @@ fn require_action(entry: &EntryRecord, action: EntryAction) -> Result<()> {
 
 fn action_inventory(operation: Operation) -> &'static [EntryAction] {
     match operation {
-        Operation::NativeProve => &[
-            EntryAction::KloaderIbec,
-            EntryAction::SetBlue,
-            EntryAction::SendRamdisk,
-            EntryAction::CommitRamdisk,
-            EntryAction::SendDevicetree,
-            EntryAction::CommitDevicetree,
-            EntryAction::SendKernelcache,
-            EntryAction::DrainConsole,
-            EntryAction::Bootx,
-        ],
+        Operation::NativeProve => &[EntryAction::KloaderIbec],
         Operation::LinuxPreflight | Operation::LinuxApply | Operation::OrchardInstall => {
             &[EntryAction::KloaderIbss, EntryAction::StartLinuxRecovery]
         }
@@ -1357,6 +1377,39 @@ mod tests {
         (temporary, run)
     }
 
+    fn native_proof(binding: &RunBinding) -> ProvedIdentity {
+        native_identity(
+            binding,
+            &NativeSessionEvidence {
+                run_id: binding.run_id.clone(),
+                endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
+                boot_payload_sha256: A.into(),
+                dispatcher_receipt_sha256: D.into(),
+                host_key_blob_sha256: B.into(),
+                ssh_config_sha256: C.into(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn linux_proof(binding: &RunBinding) -> ProvedIdentity {
+        linux_identity(
+            binding,
+            &LinuxSessionEvidence {
+                boot_id: "12345678-1234-4234-8234-123456789abc".into(),
+                receiver_protocol: 1,
+                receiver_board: "p105ap".into(),
+                receiver_ecid: "1f5e41c7da8".into(),
+                interface: "en7".into(),
+                retained_boot_payload_sha256: D.into(),
+                boot_payload_sha256: A.into(),
+                host_key_blob_sha256: B.into(),
+                ssh_config_sha256: C.into(),
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
     fn an_interrupted_device_call_requires_inspection_on_reopen() {
         let (_temporary, run) = directory();
@@ -1607,14 +1660,14 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_actions_are_typed_and_ordered() {
+    fn native_entry_owns_only_the_direct_kloader_call() {
         let (_temporary, run) = directory();
         let binding = binding();
         let mut store = Store::open_or_create(&run, &binding).unwrap();
         let native = store.start(Operation::NativeProve).unwrap();
         assert_eq!(
             store
-                .begin_call(native, EntryAction::SetBlue, A)
+                .begin_call(native, EntryAction::KloaderIbss, A)
                 .unwrap_err()
                 .code,
             Code::Format
@@ -1630,14 +1683,177 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .begin_call(native, EntryAction::SendRamdisk, C)
+                .begin_call(native, EntryAction::StartLinuxRecovery, C)
                 .unwrap_err()
                 .code,
             Code::Format
         );
         assert_eq!(
-            store.begin_call(native, EntryAction::SetBlue, C).unwrap(),
+            store
+                .begin_call(native, EntryAction::KloaderIbss, C)
+                .unwrap_err()
+                .code,
+            Code::Format
+        );
+        assert_eq!(
+            store
+                .begin_call(native, EntryAction::KloaderIbec, A)
+                .unwrap(),
+            CallDisposition::AlreadyObserved {
+                evidence_sha256: B.into()
+            }
+        );
+        assert_eq!(store.record(native).unwrap().calls.len(), 1);
+    }
+
+    #[test]
+    fn native_handoff_survives_reopen_before_final_readiness() {
+        let (_temporary, run) = directory();
+        let binding = binding();
+        let proof = native_proof(&binding);
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let native = store.start(Operation::NativeProve).unwrap();
+
+        assert_eq!(
+            store.ready(native, proof.clone()).unwrap_err().code,
+            Code::Refused
+        );
+        assert_eq!(
+            store
+                .begin_call(native, EntryAction::KloaderIbec, A)
+                .unwrap(),
             CallDisposition::Dispatch
+        );
+        store
+            .observe_call(native, EntryAction::KloaderIbec, B)
+            .unwrap();
+        assert_eq!(
+            store.ready(native, proof.clone()).unwrap_err().code,
+            Code::Refused
+        );
+        store.handoff_required(native, C).unwrap();
+        drop(store);
+
+        let mut reopened = Store::open_or_create(&run, &binding).unwrap();
+        let record = reopened.record(native).unwrap();
+        assert_eq!(record.state, EntryState::HandoffRequired);
+        assert_eq!(record.handoff_sha256.as_deref(), Some(C));
+        assert_eq!(record.calls.len(), 1);
+        assert_eq!(record.calls[0].action, EntryAction::KloaderIbec);
+        assert_eq!(record.calls[0].request_sha256, A);
+        assert_eq!(record.calls[0].evidence_sha256.as_deref(), Some(B));
+        assert_eq!(
+            reopened
+                .begin_call(native, EntryAction::KloaderIbec, A)
+                .unwrap(),
+            CallDisposition::AlreadyObserved {
+                evidence_sha256: B.into()
+            }
+        );
+        assert_eq!(reopened.record(native).unwrap().calls.len(), 1);
+        reopened.ready(native, proof).unwrap();
+        drop(reopened);
+
+        let ready = Store::open_or_create(&run, &binding).unwrap();
+        assert_eq!(ready.record(native).unwrap().state, EntryState::Ready);
+    }
+
+    #[test]
+    fn native_handoff_reopen_rejects_a_missing_kloader_record() {
+        let (_temporary, run) = directory();
+        let binding = binding();
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let native = store.start(Operation::NativeProve).unwrap();
+        store
+            .begin_call(native, EntryAction::KloaderIbec, A)
+            .unwrap();
+        store
+            .observe_call(native, EntryAction::KloaderIbec, B)
+            .unwrap();
+        store.handoff_required(native, C).unwrap();
+        drop(store);
+
+        rewrite(&run, |stored| stored.entries[0].calls.clear());
+        assert_eq!(
+            Store::open_or_create(&run, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Format
+        );
+    }
+
+    #[test]
+    fn ready_entries_require_the_complete_route_inventory_on_reopen() {
+        let (_temporary, native_run) = directory();
+        let binding = binding();
+        let mut native_store = Store::open_or_create(&native_run, &binding).unwrap();
+        let native = native_store.start(Operation::NativeProve).unwrap();
+        native_store
+            .begin_call(native, EntryAction::KloaderIbec, A)
+            .unwrap();
+        native_store
+            .observe_call(native, EntryAction::KloaderIbec, B)
+            .unwrap();
+        native_store.handoff_required(native, C).unwrap();
+        native_store
+            .ready(native, native_proof(&binding))
+            .unwrap();
+        drop(native_store);
+        rewrite(&native_run, |stored| stored.entries[0].calls.clear());
+        assert_eq!(
+            Store::open_or_create(&native_run, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Format
+        );
+
+        let (_temporary, linux_run) = directory();
+        let mut linux_store = Store::open_or_create(&linux_run, &binding).unwrap();
+        let linux = linux_store.start(Operation::LinuxPreflight).unwrap();
+        let proof = linux_proof(&binding);
+        assert_eq!(
+            linux_store
+                .ready(linux, proof.clone())
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
+        linux_store
+            .begin_call(linux, EntryAction::KloaderIbss, A)
+            .unwrap();
+        linux_store
+            .observe_call(linux, EntryAction::KloaderIbss, B)
+            .unwrap();
+        assert_eq!(
+            linux_store
+                .ready(linux, proof.clone())
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
+        linux_store
+            .begin_call(linux, EntryAction::StartLinuxRecovery, C)
+            .unwrap();
+        linux_store
+            .observe_call(linux, EntryAction::StartLinuxRecovery, D)
+            .unwrap();
+        linux_store.ready(linux, proof).unwrap();
+        drop(linux_store);
+
+        let reopened = Store::open_or_create(&linux_run, &binding).unwrap();
+        assert_eq!(reopened.record(linux).unwrap().calls.len(), 2);
+        drop(reopened);
+        rewrite(&linux_run, |stored| {
+            stored.entries[0].calls.pop();
+        });
+        assert_eq!(
+            Store::open_or_create(&linux_run, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Format
         );
     }
 
