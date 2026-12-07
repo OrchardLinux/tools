@@ -12,6 +12,7 @@ pub mod native_materializer;
 pub mod native_provider;
 pub mod native_route;
 pub mod native_sources;
+pub mod native_transport;
 pub mod p105_linux_route;
 pub mod policy;
 pub mod protocol;
