@@ -525,6 +525,21 @@ fn refuses_proxy_boot_id_chosen_loader_and_mount_drift() {
     path.bls_entry_path = "/loader/entries/recovery.conf".into();
     assert!(persist(&directory, store.journal(), &path).is_err());
 
+    let mut nonprintable_id = launch();
+    nonprintable_id.bls_entry = "omarchy\u{200b}-a".into();
+    nonprintable_id
+        .chosen
+        .insert(BLS_ENTRY.into(), nonprintable_id.bls_entry.clone());
+    assert!(persist(&directory, store.journal(), &nonprintable_id).is_err());
+
+    let mut nonprintable_path = launch();
+    nonprintable_path.bls_entry_path = "/loader/entries/omarchy\u{2028}-a.conf".into();
+    nonprintable_path.chosen.insert(
+        BLS_ENTRY_PATH.into(),
+        nonprintable_path.bls_entry_path.clone(),
+    );
+    assert!(persist(&directory, store.journal(), &nonprintable_path).is_err());
+
     let mut command = launch();
     command.kernel_command_line.push_str(" debug");
     assert!(persist(&directory, store.journal(), &command).is_err());

@@ -166,7 +166,13 @@ fn sha256(value: &str) -> bool {
 }
 
 fn printable(value: &str) -> bool {
-    !value.is_empty() && !value.chars().any(char::is_control)
+    !value.is_empty() && value.chars().all(bls_character)
+}
+
+fn bls_character(character: char) -> bool {
+    character == ' '
+        || character.is_ascii_graphic()
+        || (!character.is_ascii() && character.is_alphanumeric())
 }
 
 fn valid_bls_path(value: &str) -> bool {
@@ -1207,8 +1213,10 @@ mod tests {
         for (name, value) in [
             (KERNEL_COMMAND_LINE, "x".repeat(MAX_KERNEL_COMMAND_LINE + 1)),
             (KERNEL_COMMAND_LINE, "root=x\0rw".into()),
+            (BLS_ENTRY, "omarchy\u{200b}-a".into()),
             (BLS_ENTRY_PATH, "/loader/entries/sub/entry.conf".into()),
             (BLS_ENTRY_PATH, "/loader/entries/.conf".into()),
+            (BLS_ENTRY_PATH, "/loader/entries/omarchy\u{2028}-a.conf".into()),
             (BLS_ENTRY_PATH, "x".repeat(MAX_BLS_ENTRY_PATH + 1)),
         ] {
             let mut changed = evidence();

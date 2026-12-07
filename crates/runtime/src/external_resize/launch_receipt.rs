@@ -483,7 +483,7 @@ fn validate_receipt(receipt: &QualificationReceipt) -> Result<()> {
             "the autonomous launch receipt has different desktop owners",
         ));
     }
-    require_text(&receipt.autoboot.bls_id, 1, 512, "BLS entry")?;
+    require_printable_text(&receipt.autoboot.bls_id, 1, 512, "BLS entry")?;
     require_bls_path(&receipt.autoboot.bls_path)?;
     require_kernel_command_line(&receipt.autoboot.kernel_command_line)?;
     if receipt.autoboot.sftl_map_runs == 0
@@ -874,10 +874,25 @@ fn require_text(value: &str, min: usize, max: usize, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn bls_character(character: char) -> bool {
+    character == ' '
+        || character.is_ascii_graphic()
+        || (!character.is_ascii() && character.is_alphanumeric())
+}
+
+fn require_printable_text(value: &str, min: usize, max: usize, name: &str) -> Result<()> {
+    if !(min..=max).contains(&value.len()) || !value.chars().all(bls_character) {
+        return Err(format_error(format!(
+            "the autonomous launch {name} is invalid"
+        )));
+    }
+    Ok(())
+}
+
 fn require_bls_path(value: &str) -> Result<()> {
     let relative = value.strip_prefix("/loader/entries/").unwrap_or("");
     if value.len() > 512
-        || value.chars().any(char::is_control)
+        || !value.chars().all(bls_character)
         || relative.len() <= ".conf".len()
         || relative.contains('/')
         || !relative.ends_with(".conf")
