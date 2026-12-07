@@ -169,6 +169,11 @@ Mode: the steps are trusting the Apple ID and opening the app. The first
 time, the device restarts once: open Orchard Installer again when it is back
 and tap Continue again.
 
+A device that is **jailbroken already** can resize with its own jailbreak
+instead: install Resize APFS from its package manager, make room there
+([resize.md](resize.md#already-jailbroken)), then install with `--no-split`
+(Skip at "make room" in the installer app).
+
 ## DFU mode
 
 - **In a terminal**: orchard restarts the device into recovery mode, and a
