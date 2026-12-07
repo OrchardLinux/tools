@@ -184,7 +184,7 @@ pub struct LinuxRouteBinding {
     pub m1n1_source_key: String,
     pub devicetree: MemberReceipt,
     pub storage_fence: MemberReceipt,
-    pub authorized_keys_sha256: String,
+    pub authorized_keys: MemberReceipt,
     pub boot_payload_sha256: String,
 }
 
@@ -576,6 +576,14 @@ impl Store {
         if operation.requires_ticket() {
             self.require_ticket()?;
         }
+        if operation == Operation::LinuxApply
+            && self.linux_preflight_identity()? != &dispatch.identity
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the Linux mutation identity differs from its completed preflight",
+            ));
+        }
         let expected_ledger = if operation.mutation() {
             let plan_id = self.mutation_plan_id(operation)?.to_owned();
             Some(mutation_ledger_key(
@@ -634,6 +642,55 @@ impl Store {
         let approval = phase.approval.clone();
         phase.attempts.push(Attempt {
             approval,
+            dispatch,
+            terminal: None,
+            status: None,
+        });
+        self.persist()
+    }
+
+    /// Starts a new Linux preflight after the recovery boot or session
+    /// identity changes. Any approval for the prior identity is discarded.
+    /// The new dispatch is journaled before the caller invokes the driver.
+    pub fn repeat_linux_preflight(&mut self, dispatch: DispatchBinding) -> Result<()> {
+        self.require_usable()?;
+        validate_dispatch(Operation::LinuxPreflight, &dispatch)?;
+        self.require_active()?;
+        self.require_plan()?;
+        self.require_ticket()?;
+        self.current_required(Operation::LinuxApply)?;
+
+        let preflight_index = self
+            .journal
+            .phases
+            .iter()
+            .position(|phase| phase.operation == Operation::LinuxPreflight)
+            .expect("the fixed journal has a Linux preflight");
+        let apply_index = self
+            .journal
+            .phases
+            .iter()
+            .position(|phase| phase.operation == Operation::LinuxApply)
+            .expect("the fixed journal has a Linux mutation");
+        let preflight = &self.journal.phases[preflight_index];
+        let apply = &self.journal.phases[apply_index];
+        if preflight.state != PhaseState::Completed
+            || preflight.attempts.len() >= MAX_ATTEMPTS
+            || !matches!(apply.state, PhaseState::Pending | PhaseState::Approved)
+            || !apply.attempts.is_empty()
+        {
+            return Err(refused(
+                "the Linux preflight cannot be repeated from the current state",
+            ));
+        }
+
+        let apply = &mut self.journal.phases[apply_index];
+        apply.approval = None;
+        apply.state = PhaseState::Pending;
+        let preflight = &mut self.journal.phases[preflight_index];
+        preflight.state = PhaseState::Running;
+        preflight.attempts.push(Attempt {
+            approval: None,
             dispatch,
             terminal: None,
             status: None,
@@ -877,6 +934,25 @@ impl Store {
             Operation::LinuxApply => Ok(&self.require_ticket()?.recovery_plan_id),
             _ => Err(refused("this phase has no mutation plan")),
         }
+    }
+
+    fn linux_preflight_identity(&self) -> Result<&IdentityBinding> {
+        let phase = self
+            .journal
+            .phases
+            .iter()
+            .find(|phase| phase.operation == Operation::LinuxPreflight)
+            .expect("the fixed journal has a Linux preflight");
+        if phase.state != PhaseState::Completed {
+            return Err(refused("the Linux preflight is not complete"));
+        }
+        phase
+            .attempts
+            .last()
+            .and_then(|attempt| attempt.terminal.as_ref())
+            .filter(|terminal| terminal.outcome == TerminalOutcome::Ok)
+            .map(|terminal| &terminal.identity)
+            .ok_or_else(|| format_error("the Linux preflight lacks completed identity evidence"))
     }
 
     fn require_ticket(&self) -> Result<&TicketBinding> {
@@ -1157,11 +1233,11 @@ fn validate_journal(journal: &Journal) -> Result<()> {
                             "an earlier mutation attempt was not proved unstarted",
                         ));
                     }
-                } else if attempt
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|terminal| terminal.outcome != TerminalOutcome::NeedsAction)
-                {
+                } else if attempt.terminal.as_ref().is_some_and(|terminal| {
+                    terminal.outcome != TerminalOutcome::NeedsAction
+                        && !(phase.operation == Operation::LinuxPreflight
+                            && terminal.outcome == TerminalOutcome::Ok)
+                }) {
                     return Err(format_error(
                         "an earlier read-only attempt has a terminal stop outcome",
                     ));
@@ -1169,6 +1245,31 @@ fn validate_journal(journal: &Journal) -> Result<()> {
             }
         }
         validate_phase_state(phase)?;
+    }
+    let linux_preflight = &journal.phases[5];
+    let linux_apply = &journal.phases[6];
+    if !linux_apply.attempts.is_empty() {
+        let identity = linux_preflight
+            .attempts
+            .last()
+            .and_then(|attempt| attempt.terminal.as_ref())
+            .filter(|terminal| {
+                linux_preflight.state == PhaseState::Completed
+                    && terminal.outcome == TerminalOutcome::Ok
+            })
+            .map(|terminal| &terminal.identity)
+            .ok_or_else(|| {
+                format_error("the Linux mutation has no completed preflight identity")
+            })?;
+        if linux_apply
+            .attempts
+            .iter()
+            .any(|attempt| &attempt.dispatch.identity != identity)
+        {
+            return Err(format_error(
+                "a saved Linux mutation identity differs from its completed preflight",
+            ));
+        }
     }
     let complete = journal
         .phases
@@ -1385,6 +1486,9 @@ fn validate_binding(binding: &RunBinding) -> Result<()> {
 
 fn validate_routes(routes: &RouteBinding) -> Result<()> {
     require_route_text(&routes.native.name, 1, 64, "native route name")?;
+    if routes.native.name != "p105-resize-native" {
+        return Err(format_error("the native resize route name is invalid"));
+    }
     require_route_text(
         &routes.native.provider.repository,
         1,
@@ -1398,37 +1502,73 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
         &routes.native.provider.manifest_sha256,
         "native provider manifest",
     )?;
-    validate_member(&routes.native.launcher, "native launcher")?;
-    validate_member(&routes.native.host_key, "native host key")?;
-    for (member, name) in [
-        (&routes.native.inputs.ios_kloader, "native iOS kloader"),
-        (&routes.native.inputs.ibss_raw, "native raw iBSS"),
-        (&routes.native.inputs.ibec_img3, "native iBEC IMG3"),
-        (&routes.native.inputs.ramdisk, "native ramdisk"),
+    validate_typed_member(
+        &routes.native.launcher,
+        "bin/launch-native",
+        0o755,
+        "native launcher",
+    )?;
+    validate_typed_member(
+        &routes.native.host_key,
+        "etc/ssh/ssh_host_ed25519_key.pub",
+        0o644,
+        "native host key",
+    )?;
+    validate_typed_member(
+        &routes.native.inputs.ios_kloader,
+        "inputs/kloader",
+        0o755,
+        "native iOS kloader",
+    )?;
+    for (member, path, name) in [
+        (
+            &routes.native.inputs.ibss_raw,
+            "inputs/iBSS.raw",
+            "native raw iBSS",
+        ),
+        (
+            &routes.native.inputs.ibec_img3,
+            "inputs/iBEC.img3",
+            "native iBEC IMG3",
+        ),
+        (
+            &routes.native.inputs.ramdisk,
+            "inputs/ramdisk.dmg",
+            "native ramdisk",
+        ),
         (
             &routes.native.inputs.devicetree_img3,
+            "inputs/devicetree.img3",
             "native device tree IMG3",
         ),
         (
             &routes.native.inputs.kernelcache_img3,
+            "inputs/kernelcache.img3",
             "native kernelcache IMG3",
         ),
         (
             &routes.native.inputs.recovery_marker,
+            "inputs/recovery-marker",
             "native recovery marker",
         ),
     ] {
-        validate_member(member, name)?;
+        validate_typed_member(member, path, 0o644, name)?;
     }
     require_sha(&routes.native.boot_payload_sha256, "native boot payload")?;
 
     require_route_text(&routes.linux.name, 1, 64, "Linux route name")?;
+    if routes.linux.name != "p105-resize-linux" {
+        return Err(format_error("the Linux resize route name is invalid"));
+    }
     require_route_text(
         &routes.linux.orchard_repository,
         1,
         256,
         "Linux Orchard repository",
     )?;
+    if routes.linux.orchard_repository != "OrchardLinux/orchard" {
+        return Err(format_error("the Linux Orchard repository is invalid"));
+    }
     require_revision(&routes.linux.orchard_revision, "Linux Orchard revision")?;
     for (content, name) in [
         (&routes.linux.index, "Linux Orchard index"),
@@ -1441,15 +1581,22 @@ fn validate_routes(routes: &RouteBinding) -> Result<()> {
     }
     require_revision(&routes.linux.m1n1_revision, "Linux m1n1 revision")?;
     require_sha(&routes.linux.m1n1_source_key, "Linux m1n1 source key")?;
-    validate_member(&routes.linux.devicetree, "Linux device tree")?;
-    validate_member(&routes.linux.storage_fence, "Linux storage fence")?;
-    if routes.linux.storage_fence.path.trim_start_matches('/') != "install/storage-fence" {
-        return Err(format_error(
-            "the Linux storage fence has another member path",
-        ));
-    }
-    require_sha(
-        &routes.linux.authorized_keys_sha256,
+    validate_typed_member(
+        &routes.linux.devicetree,
+        "boot/p105.dtb",
+        0o644,
+        "Linux device tree",
+    )?;
+    validate_typed_member(
+        &routes.linux.storage_fence,
+        "install/storage-fence",
+        0o755,
+        "Linux storage fence",
+    )?;
+    validate_typed_member(
+        &routes.linux.authorized_keys,
+        "install/authorized_keys",
+        0o600,
         "Linux authorized keys",
     )?;
     require_sha(&routes.linux.boot_payload_sha256, "Linux boot payload")?;
@@ -1480,6 +1627,16 @@ fn validate_member(receipt: &MemberReceipt, name: &str) -> Result<()> {
         return Err(format_error(format!("the resize {name} member is invalid")));
     }
     require_sha(&receipt.sha256, name)
+}
+
+fn validate_typed_member(receipt: &MemberReceipt, path: &str, mode: u32, name: &str) -> Result<()> {
+    validate_member(receipt, name)?;
+    if receipt.path != path || receipt.mode != mode {
+        return Err(format_error(format!(
+            "the resize {name} member path or mode is invalid"
+        )));
+    }
+    Ok(())
 }
 
 fn require_route_text(value: &str, min: usize, max: usize, name: &str) -> Result<()> {
@@ -2041,7 +2198,10 @@ mod tests {
         MemberReceipt {
             path: path.into(),
             bytes: 1024,
-            mode: if path.contains("launch") || path.ends_with("storage-fence") {
+            mode: if path.contains("launch")
+                || path.ends_with("storage-fence")
+                || path.ends_with("kloader")
+            {
                 0o755
             } else {
                 0o644
@@ -2053,7 +2213,7 @@ mod tests {
     fn routes() -> RouteBinding {
         RouteBinding {
             native: NativeRouteBinding {
-                name: "p105-native-recovery".into(),
+                name: "p105-resize-native".into(),
                 provider: ProviderBinding {
                     repository: "example/native-provider".into(),
                     revision: "d".repeat(40),
@@ -2075,7 +2235,7 @@ mod tests {
                 boot_payload_sha256: D.into(),
             },
             linux: LinuxRouteBinding {
-                name: "p105-linux-recovery".into(),
+                name: "p105-resize-linux".into(),
                 orchard_repository: "OrchardLinux/orchard".into(),
                 orchard_revision: "c".repeat(40),
                 index: content("orchard-index.toml", A),
@@ -2087,7 +2247,12 @@ mod tests {
                 m1n1_source_key: E.into(),
                 devicetree: member("boot/p105.dtb", B),
                 storage_fence: member("install/storage-fence", A),
-                authorized_keys_sha256: C.into(),
+                authorized_keys: MemberReceipt {
+                    path: "install/authorized_keys".into(),
+                    bytes: 81,
+                    mode: 0o600,
+                    sha256: C.into(),
+                },
                 boot_payload_sha256: D.into(),
             },
         }
@@ -2900,10 +3065,77 @@ mod tests {
     }
 
     #[test]
+    fn linux_mutation_requires_latest_preflight_identity_and_can_repeat_preflight() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        for operation in OPERATIONS[..6].iter().copied() {
+            complete(&mut store, operation);
+        }
+        approve(&mut store, Operation::LinuxApply);
+
+        let mut changed_apply = dispatch(Operation::LinuxApply);
+        changed_apply.identity.boot_sha256 = Some(D.into());
+        changed_apply.identity.session_sha256 = C.into();
+        assert_eq!(
+            store
+                .begin(Operation::LinuxApply, changed_apply.clone())
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+
+        let mut changed_preflight = dispatch(Operation::LinuxPreflight);
+        changed_preflight.identity = changed_apply.identity.clone();
+        store
+            .repeat_linux_preflight(changed_preflight.clone())
+            .unwrap();
+        assert_eq!(
+            store.current().unwrap().operation,
+            Operation::LinuxPreflight
+        );
+        assert!(store.journal().phases[6].approval.is_none());
+        drop(store);
+        let mut store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.current().unwrap().state, PhaseState::Pending);
+        store
+            .begin(Operation::LinuxPreflight, changed_preflight.clone())
+            .unwrap();
+        let mut completed = terminal(Operation::LinuxPreflight, TerminalOutcome::Ok);
+        completed.identity = changed_preflight.identity;
+        store.finish(Operation::LinuxPreflight, completed).unwrap();
+
+        approve(&mut store, Operation::LinuxApply);
+        store.begin(Operation::LinuxApply, changed_apply).unwrap();
+        drop(store);
+        let store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.journal().outcome, RunOutcome::InspectionRequired);
+        assert_eq!(
+            store.current().unwrap().state,
+            PhaseState::InspectionRequired
+        );
+        drop(store);
+        rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
+            value["journal"]["phases"][6]["attempts"][0]["dispatch"]["identity"]
+                ["session_sha256"] = Value::String(B.into());
+        });
+        assert!(Store::open(&directory, &expected).is_err());
+    }
+
+    #[test]
     fn route_provenance_is_immutable_and_release_bound() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = temporary.path().join("run");
         let expected = binding();
+
+        let mut role_swapped = binding();
+        let ibss = role_swapped.routes.native.inputs.ibss_raw.clone();
+        role_swapped.routes.native.inputs.ibss_raw =
+            role_swapped.routes.native.inputs.ibec_img3.clone();
+        role_swapped.routes.native.inputs.ibec_img3 = ibss;
+        assert!(Store::create(&temporary.path().join("role-swap"), role_swapped).is_err());
+
         let store = Store::create(&directory, expected.clone()).unwrap();
         drop(store);
 
@@ -2913,7 +3145,7 @@ mod tests {
         swapped.routes.native.inputs.ibec_img3 = ibss;
         assert_eq!(
             Store::open(&directory, &swapped).unwrap_err().code,
-            Code::DeviceChanged
+            Code::Format
         );
         rewrite_outer_receipt(&directory.join(JOURNAL), |value| {
             let ibss =
@@ -2924,7 +3156,7 @@ mod tests {
         });
         assert_eq!(
             Store::open(&directory, &expected).unwrap_err().code,
-            Code::DeviceChanged
+            Code::Format
         );
 
         let revision_directory = temporary.path().join("m1n1-route-swap");
@@ -2952,6 +3184,44 @@ mod tests {
         let mut unsafe_mode = binding();
         unsafe_mode.routes.native.launcher.mode = 0o4755;
         assert!(Store::create(&temporary.path().join("mode"), unsafe_mode).is_err());
+
+        let mut wrong_name = binding();
+        wrong_name.routes.native.name = "p105-native-recovery".into();
+        assert!(Store::create(&temporary.path().join("native-name"), wrong_name).is_err());
+
+        let mut wrong_name = binding();
+        wrong_name.routes.linux.name = "p105-linux-recovery".into();
+        assert!(Store::create(&temporary.path().join("linux-name"), wrong_name).is_err());
+
+        let mut wrong_repository = binding();
+        wrong_repository.routes.linux.orchard_repository = "example/orchard".into();
+        assert!(Store::create(&temporary.path().join("repository"), wrong_repository).is_err());
+
+        let mut wrong_kloader_mode = binding();
+        wrong_kloader_mode.routes.native.inputs.ios_kloader.mode = 0o644;
+        assert!(
+            Store::create(&temporary.path().join("kloader-mode"), wrong_kloader_mode,).is_err()
+        );
+
+        let mut wrong_fence_mode = binding();
+        wrong_fence_mode.routes.linux.storage_fence.mode = 0o644;
+        assert!(Store::create(&temporary.path().join("fence-mode"), wrong_fence_mode).is_err());
+
+        let mut wrong_key_mode = binding();
+        wrong_key_mode.routes.linux.authorized_keys.mode = 0o644;
+        assert!(Store::create(&temporary.path().join("key-mode"), wrong_key_mode).is_err());
+
+        let mut wrong_key_path = binding();
+        wrong_key_path.routes.linux.authorized_keys.path = "etc/orchard/authorized_keys".into();
+        assert!(Store::create(&temporary.path().join("key-path"), wrong_key_path).is_err());
+
+        let mut wrong_fence_path = binding();
+        wrong_fence_path.routes.linux.storage_fence.path = "storage-fence".into();
+        assert!(Store::create(&temporary.path().join("fence-path"), wrong_fence_path).is_err());
+
+        let mut absolute_dtb_path = binding();
+        absolute_dtb_path.routes.linux.devicetree.path = "/boot/p105.dtb".into();
+        assert!(Store::create(&temporary.path().join("absolute-dtb"), absolute_dtb_path).is_err());
 
         let mut missing_provider = binding();
         missing_provider.routes.native.provider.repository.clear();
