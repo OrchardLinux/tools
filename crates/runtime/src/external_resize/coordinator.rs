@@ -15,6 +15,7 @@ use super::journal::{
     StatusResolutionBinding, Store, TerminalBinding, TerminalOutcome, TicketBinding,
 };
 use super::protocol::{Invocation, MutationState, MutationStatus, PreparedInvocation, Terminal};
+use crate::install_guard::InstallGuard;
 use orchard_cache::{Code, Error, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -72,6 +73,9 @@ pub struct PreparedInstall<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     Completed,
+    /// The resize and verification phases are durable. The normal guarded
+    /// installer owns the remaining OrchardInstall phase.
+    ReadyForInstall,
     HandoffRequired {
         operation: Operation,
         route: String,
@@ -89,6 +93,19 @@ pub enum Progress {
     },
     Failed {
         operation: Operation,
+    },
+}
+
+/// Result of transferring the final journal phase to the normal installer.
+///
+/// A handoff consumes this coordinator. The journal stays pending and a later
+/// process reopens the same bound run before it tries the recovery entry again.
+#[derive(Debug)]
+pub enum InstallBridge {
+    Ready(InstallGuard),
+    HandoffRequired {
+        operation: Operation,
+        route: String,
     },
 }
 
@@ -251,6 +268,16 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
 
     /// Runs until the journal completes or reaches one explicit external stop.
     pub fn run(&mut self) -> Result<Progress> {
+        self.run_inner(true)
+    }
+
+    /// Runs the eight resize and verification phases, leaving OrchardInstall
+    /// pending for the normal receiver flow and its InstallGuard.
+    pub fn run_until_install(&mut self) -> Result<Progress> {
+        self.run_inner(false)
+    }
+
+    fn run_inner(&mut self, install_here: bool) -> Result<Progress> {
         loop {
             match self.store.journal().outcome {
                 RunOutcome::Completed => return Ok(Progress::Completed),
@@ -281,6 +308,17 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
 
             let operation = self.current_operation()?;
             if operation == Operation::OrchardInstall {
+                if !install_here {
+                    let phase = self
+                        .store
+                        .current()
+                        .ok_or_else(|| format_error("the active journal has no install phase"))?;
+                    return Ok(if phase.state == PhaseState::Pending && phase.attempts.is_empty() {
+                        Progress::ReadyForInstall
+                    } else {
+                        Progress::InspectionRequired { operation }
+                    });
+                }
                 match self.orchard_install()? {
                     Some(progress) => return Ok(progress),
                     None => continue,
@@ -291,6 +329,63 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
                 None => continue,
             }
         }
+    }
+
+    /// Enters the exact install recovery and transfers the locked journal to
+    /// the normal installer. Phase nine remains undispatched until the guard
+    /// admits the receiver's Plan bytes.
+    pub fn into_install_guard(mut self) -> Result<InstallBridge> {
+        if self.store.journal().outcome != RunOutcome::Active {
+            return Err(Error::new(
+                Code::Refused,
+                "the resize journal is not awaiting the guarded Orchard install",
+            ));
+        }
+        let phase = self
+            .store
+            .current()
+            .ok_or_else(|| format_error("the active journal has no install phase"))?;
+        if phase.operation != Operation::OrchardInstall
+            || phase.state != PhaseState::Pending
+            || !phase.attempts.is_empty()
+        {
+            return Err(Error::new(
+                Code::Refused,
+                "the Orchard install phase is not at its guarded boundary",
+            ));
+        }
+
+        let ticket = self
+            .reopen_ticket()?
+            .ok_or_else(|| format_error("the Orchard install has no verified ticket"))?;
+        let session = match self.backend.enter(
+            Operation::OrchardInstall,
+            &self.store.journal().binding,
+            Some(&ticket),
+        )? {
+            Entry::Ready(session) => session,
+            Entry::HandoffRequired { route } => {
+                return Ok(InstallBridge::HandoffRequired {
+                    operation: Operation::OrchardInstall,
+                    route,
+                })
+            }
+        };
+        let binding = self
+            .store
+            .journal()
+            .ticket
+            .clone()
+            .ok_or_else(|| format_error("the Orchard install has no durable ticket binding"))?;
+        let guard = InstallGuard::new(
+            self.store,
+            CollectedTicket {
+                binding,
+                verified: ticket,
+            },
+            session.identity,
+        )?;
+        Ok(InstallBridge::Ready(guard))
     }
 
     fn driver_operation(&mut self, operation: Operation) -> Result<Option<Progress>> {
@@ -1261,7 +1356,9 @@ mod tests {
                 return Ok(Entry::HandoffRequired {
                     route: match operation {
                         Operation::NativeProve => "p105-resize-native",
-                        Operation::LinuxPreflight | Operation::LinuxApply => "p105-resize-linux",
+                        Operation::LinuxPreflight
+                        | Operation::LinuxApply
+                        | Operation::OrchardInstall => "p105-resize-linux",
                         _ => "ios",
                     }
                     .into(),
@@ -1618,6 +1715,219 @@ mod tests {
                 "ios-verify",
             ]
         );
+    }
+
+    #[test]
+    fn run_until_install_completes_eight_operations_and_stops() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(
+            coordinator.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        assert_eq!(coordinator.journal().outcome, RunOutcome::Active);
+        assert!(coordinator.journal().phases[..8]
+            .iter()
+            .all(|phase| phase.state == PhaseState::Completed));
+        let install = &coordinator.journal().phases[8];
+        assert_eq!(install.operation, Operation::OrchardInstall);
+        assert_eq!(install.state, PhaseState::Pending);
+        assert!(install.attempts.is_empty());
+        assert!(coordinator.journal().install_layout.is_none());
+
+        let (_, backend, driver_io) = coordinator.into_parts();
+        assert_eq!(backend.entered.as_slice(), &journal::OPERATIONS[..8]);
+        assert_eq!(
+            driver_io.invoked,
+            [
+                "ios-prepare",
+                "ios-plan",
+                "ios-shrink",
+                "ios-collect-ticket",
+                "native-prove",
+                "linux-preflight",
+                "linux-apply",
+                "ios-verify",
+            ]
+        );
+    }
+
+    #[test]
+    fn install_bridge_enters_recovery_and_returns_the_pending_guard() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(
+            coordinator.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        let guard = match coordinator.into_install_guard().unwrap() {
+            InstallBridge::Ready(guard) => guard,
+            InstallBridge::HandoffRequired { route, .. } => {
+                panic!("unexpected install handoff through {route}")
+            }
+        };
+        assert!(!guard.completed().unwrap());
+        let journal = guard.journal().unwrap();
+        assert!(journal.plan.is_some());
+        assert!(journal.ticket.is_some());
+        assert!(journal.install_layout.is_none());
+        assert_eq!(journal.outcome, RunOutcome::Active);
+        assert_eq!(journal.phases[8].state, PhaseState::Pending);
+        assert!(journal.phases[8].attempts.is_empty());
+    }
+
+    #[test]
+    fn reopening_the_install_boundary_does_not_repeat_resize_work() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(
+            coordinator.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        let (store, backend, driver_io) = coordinator.into_parts();
+        drop(store);
+
+        let mut reopened = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(
+            reopened.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        assert_eq!(reopened.backend.entered.as_slice(), &journal::OPERATIONS[..8]);
+        assert_eq!(reopened.driver_io.invoked.len(), 8);
+        assert!(reopened.journal().phases[8].attempts.is_empty());
+        assert!(matches!(
+            reopened.into_install_guard().unwrap(),
+            InstallBridge::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn install_recovery_handoff_is_a_durable_pending_stop() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.handoff_once = Some(Operation::OrchardInstall);
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(
+            coordinator.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        assert!(matches!(
+            coordinator.into_install_guard().unwrap(),
+            InstallBridge::HandoffRequired {
+                operation: Operation::OrchardInstall,
+                ref route,
+            } if route == "p105-resize-linux"
+        ));
+
+        let store = Store::open(&temporary.path().join("run"), &binding).unwrap();
+        assert_eq!(store.journal().outcome, RunOutcome::Active);
+        assert_eq!(store.journal().phases[8].state, PhaseState::Pending);
+        assert!(store.journal().phases[8].attempts.is_empty());
+        drop(store);
+
+        let backend = FakeBackend::new(&temporary.path().join("records"));
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut reopened = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(
+            reopened.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        assert!(matches!(
+            reopened.into_install_guard().unwrap(),
+            InstallBridge::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn persistence_failure_before_verify_dispatch_reopens_safely() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.handoff_once = Some(Operation::IosVerify);
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(
+            coordinator.run_until_install().unwrap(),
+            Progress::HandoffRequired {
+                operation: Operation::IosVerify,
+                route: "ios".into(),
+            }
+        );
+        coordinator.store.fail_next_persist_for_test();
+        let error = coordinator.run_until_install().unwrap_err();
+        assert_eq!(error.code, Code::Io);
+        let (store, backend, driver_io) = coordinator.into_parts();
+        drop(store);
+
+        let mut reopened = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(reopened.journal().phases[7].state, PhaseState::Pending);
+        assert!(reopened.journal().phases[7].attempts.is_empty());
+        assert_eq!(
+            reopened.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        assert_eq!(
+            reopened
+                .driver_io
+                .invoked
+                .iter()
+                .filter(|operation| operation.as_str() == "ios-verify")
+                .count(),
+            1
+        );
+        assert!(reopened.journal().phases[8].attempts.is_empty());
+    }
+
+    #[test]
+    fn reopened_incomplete_phase_nine_requires_inspection_without_redispatch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.interrupt_install_once = true;
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert!(coordinator.run().is_err());
+        assert_eq!(coordinator.journal().phases[8].state, PhaseState::Running);
+        assert_eq!(coordinator.journal().phases[8].attempts.len(), 1);
+        let (store, backend, driver_io) = coordinator.into_parts();
+        drop(store);
+
+        let mut reopened = setup(&temporary, &binding, &driver, backend, driver_io);
+        assert_eq!(reopened.journal().phases[8].state, PhaseState::Pending);
+        assert_eq!(reopened.journal().phases[8].attempts.len(), 1);
+        assert_eq!(
+            reopened.run_until_install().unwrap(),
+            Progress::InspectionRequired {
+                operation: Operation::OrchardInstall,
+            }
+        );
+        assert_eq!(reopened.backend.entered.len(), 9);
+        assert_eq!(reopened.driver_io.invoked.len(), 8);
+        let error = reopened.into_install_guard().unwrap_err();
+        assert_eq!(error.code, Code::Refused);
     }
 
     #[test]

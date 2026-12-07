@@ -1230,6 +1230,11 @@ impl Store {
         self.persist_failure = Some(stage);
     }
 
+    #[cfg(test)]
+    pub(super) fn fail_next_persist_for_test(&mut self) {
+        self.fail_next_persist_at(PersistStage::TempFsync);
+    }
+
     fn persist(&mut self) -> Result<()> {
         self.require_usable()?;
         #[cfg(test)]
