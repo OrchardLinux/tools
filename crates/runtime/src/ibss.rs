@@ -133,6 +133,16 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
             })
         }
     };
+    // Experimental (ORCHARD_RAMDISK_KERNEL_IM4P, a file): that kernel
+    // container in place of the firmware's own.
+    let apple = match (apple, std::env::var_os("ORCHARD_RAMDISK_KERNEL_IM4P")) {
+        (Some(mut components), Some(path)) => {
+            components[3] = std::fs::read(&path).map_err(|e| fail(format!("{}: {e}", path.to_string_lossy())))?;
+            say("Taking the kernel from ORCHARD_RAMDISK_KERNEL_IM4P");
+            Some(components)
+        }
+        (apple, _) => apple,
+    };
     let sent = |images: &boot_firmware::Images| -> Result<Payload> {
         match (&m1n1, &apple) {
             (Some(m1n1), _) => Ok(Payload::M1n1(pack::restore(&chip, images, m1n1, &stub)?)),
