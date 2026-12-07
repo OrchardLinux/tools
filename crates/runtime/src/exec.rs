@@ -85,6 +85,9 @@ pub struct Executor {
     explicit_data: Option<PathBuf>,
     /// The board data in use, once resolved.
     data: Arc<Mutex<Option<PathBuf>>>,
+    /// The immutable run-local board data, once the resize coordinator has
+    /// frozen the source selected by these options.
+    board_data_snapshot: Arc<Mutex<Option<crate::board_data_snapshot::Snapshot>>>,
     /// Where finished files go, named by their SHA-256.
     cache: PathBuf,
     events: Sender<Event>,
@@ -134,7 +137,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: String::new(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), board_data_snapshot: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: String::new(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -522,25 +525,73 @@ impl Executor {
         let dir = match &self.explicit_data {
             Some(dir) => dir.clone(),
             None => {
-                let built_on = match self.index.is_empty() {
-                    true => None,
-                    false => self.release()?.board_data,
-                };
-                let receipt = match built_on {
-                    Some(receipt) => receipt,
-                    None => {
-                        if !self.index.is_empty() {
-                            eprintln!("board data: the release names no orchard release it was built on; using orchard's newest");
-                        }
-                        self.orchard_tools()?.board_data
-                    }
-                };
+                let receipt = self.board_data_receipt()?;
                 eprintln!("board data: {}", receipt.url);
                 self.board_data(&receipt)?
             }
         };
         *slot = Some(dir.clone());
         Ok(dir)
+    }
+
+    /// Copies the selected board data into this run's private directory and
+    /// switches every clone of this executor to the authenticated snapshot.
+    /// Published data is unpacked from its verified archive, bypassing the
+    /// mutable shared extraction cache.
+    pub fn freeze_board_data(&self, run_directory: &Path) -> Result<crate::board_data_snapshot::Snapshot> {
+        let expected_root = run_directory.join("board-data");
+        let mut held = self.board_data_snapshot.lock().expect("board data snapshot lock");
+        if let Some(snapshot) = held.as_ref() {
+            if snapshot.root() != expected_root {
+                return Err(Error::new(Code::Refused, "this executor is already bound to another run's board data"));
+            }
+            snapshot.require_unchanged()?;
+            if self.data.lock().expect("data lock").as_ref() != Some(&expected_root) {
+                return Err(Error::new(Code::DeviceChanged, "the executor's frozen board-data path changed"));
+            }
+            return Ok(snapshot.clone());
+        }
+        let snapshot = match &self.explicit_data {
+            Some(source) => crate::board_data_snapshot::freeze_explicit(source, run_directory)?,
+            None => {
+                let receipt = self.board_data_receipt()?;
+                let archive = self.download(&receipt)?;
+                crate::board_data_snapshot::freeze_archive(&archive, receipt.bytes, &receipt.sha256, run_directory)?
+            }
+        };
+        snapshot.require_unchanged()?;
+        *self.data.lock().expect("data lock") = Some(snapshot.root().to_owned());
+        *held = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Reauthenticates the source and frozen tree retained by a prepared run.
+    pub fn require_frozen_board_data(&self, expected: &crate::board_data_snapshot::Receipt) -> Result<()> {
+        let held = self.board_data_snapshot.lock().expect("board data snapshot lock");
+        let snapshot = held.as_ref().ok_or_else(|| Error::new(Code::NotFound, "this executor has no frozen board data"))?;
+        if snapshot.receipt() != expected {
+            return Err(Error::new(Code::DeviceChanged, "the prepared board-data receipt changed"));
+        }
+        if self.data.lock().expect("data lock").as_ref().map(PathBuf::as_path) != Some(snapshot.root()) {
+            return Err(Error::new(Code::DeviceChanged, "the executor's frozen board-data path changed"));
+        }
+        snapshot.require_unchanged()
+    }
+
+    fn board_data_receipt(&self) -> Result<Receipt> {
+        let built_on = match self.index.is_empty() {
+            true => None,
+            false => self.release()?.board_data,
+        };
+        match built_on {
+            Some(receipt) => Ok(receipt),
+            None => {
+                if !self.index.is_empty() {
+                    eprintln!("board data: the release names no orchard release it was built on; using orchard's newest");
+                }
+                Ok(self.orchard_tools()?.board_data)
+            }
+        }
     }
 
     /// The release's board data, unpacked under its hash (once).
@@ -824,6 +875,7 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use orchard_formats::tar::{write, Entry};
+    use std::os::unix::fs::PermissionsExt;
 
     fn gz(entries: &[Entry]) -> Vec<u8> {
         let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -1010,6 +1062,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let empty = gz(&[Entry { path: "README.md", mode: 0o644, data: b"" }]);
         assert!(unpack_board_data(&empty, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_executor_clone_uses_and_reauthenticates_one_frozen_data_tree() {
+        let dir = std::env::temp_dir().join(format!("frozen-board-data-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = dir.join("source");
+        std::fs::create_dir_all(source.join("devices/p105")).unwrap();
+        std::fs::create_dir_all(source.join("chips")).unwrap();
+        std::fs::create_dir_all(source.join("platforms")).unwrap();
+        std::fs::write(source.join("devices/p105/device.toml"), b"device").unwrap();
+        std::fs::write(source.join("chips/s5l8942x.toml"), b"chip").unwrap();
+        std::fs::write(source.join("platforms/apple-armv7.toml"), b"platform").unwrap();
+        let run = dir.join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let executor = Executor::new(Some(&source), &dir.join("cache"), events);
+        let clone = executor.clone();
+
+        let snapshot = executor.freeze_board_data(&run).unwrap();
+        assert_eq!(executor.data().unwrap(), snapshot.root());
+        assert_eq!(clone.data().unwrap(), snapshot.root());
+        executor.require_frozen_board_data(snapshot.receipt()).unwrap();
+        assert_eq!(
+            clone.freeze_board_data(&dir.join("another-run")).unwrap_err().code,
+            Code::Refused
+        );
+
+        std::fs::write(source.join("devices/p105/device.toml"), b"changed").unwrap();
+        assert_eq!(
+            executor.require_frozen_board_data(snapshot.receipt()).unwrap_err().code,
+            Code::DeviceChanged
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frozen_release_comes_from_the_verified_archive() {
+        let dir = std::env::temp_dir().join(format!("frozen-board-archive-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = gz(&[
+            Entry { path: "devices/p105/device.toml", mode: 0o644, data: b"qualified" },
+            Entry { path: "chips/s5l8942x.toml", mode: 0o644, data: b"chip" },
+            Entry { path: "platforms/apple-armv7.toml", mode: 0o644, data: b"platform" },
+        ]);
+        let archive_path = dir.join("board-data.tar.gz");
+        std::fs::write(&archive_path, &archive).unwrap();
+        let receipt = Receipt {
+            url: format!("file://{}", archive_path.display()),
+            bytes: archive.len() as u64,
+            sha256: hex(&Sha256::digest(&archive)),
+            expanded_bytes: None,
+        };
+        let cache = dir.join("cache");
+        let stale = cache.join("board-data").join(&receipt.sha256);
+        std::fs::create_dir_all(stale.join("devices/p105")).unwrap();
+        std::fs::write(stale.join("devices/p105/device.toml"), b"stale").unwrap();
+        std::fs::write(stale.join(BOARD_DATA_COMPLETE), &receipt.sha256).unwrap();
+        let run = dir.join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let executor = Executor::new(None, &cache, events);
+        *executor.tools.lock().unwrap() = Some(crate::orchard_tools::Tools {
+            pongo: receipt.clone(),
+            m1n1: receipt.clone(),
+            board_data: receipt,
+        });
+
+        let snapshot = executor.freeze_board_data(&run).unwrap();
+        assert_eq!(
+            std::fs::read(snapshot.root().join("devices/p105/device.toml")).unwrap(),
+            b"qualified"
+        );
+        snapshot.require_unchanged().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
