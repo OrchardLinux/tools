@@ -8,11 +8,13 @@
 //! terminal JSON.
 
 use super::journal::{
-    DriverMutationEvidence, IdentityBinding, Operation, PlanBinding, TargetBinding,
-    TerminalBinding, TerminalOutcome, TicketBinding,
+    DriverMutationEvidence, IdentityBinding, InstallLayoutBinding, InstallPartitionBinding,
+    InstallTableBinding, Operation, PlanBinding, TargetBinding, TerminalBinding, TerminalOutcome,
+    TicketBinding,
 };
 use super::protocol::Terminal;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use orchard_boards::install_plan::{self, Layout};
 use orchard_cache::{Code, Error, Result};
 use orchard_formats::lwvm;
 use serde::{Deserialize, Serialize};
@@ -149,6 +151,41 @@ pub struct VerifiedP105Ticket {
 pub struct CollectedTicket {
     pub binding: TicketBinding,
     pub verified: VerifiedP105Ticket,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallDiskPlan {
+    path: String,
+    sector: u64,
+    table: String,
+    table_sha256: String,
+    header: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRootPlan {
+    number: u32,
+    start: u64,
+    blocks: u64,
+    partuuid: String,
+    create: bool,
+    split: bool,
+    fs_uuid: String,
+    fs: String,
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallBootPlan {
+    number: u32,
+    start: u64,
+    blocks: u64,
+    partuuid: String,
+    create: bool,
+    fs_uuid: String,
 }
 
 /// Builds the exact field set accepted by the final Resize HFS protocol.
@@ -446,11 +483,21 @@ pub fn collected_ticket(
     let binding = TicketBinding {
         ticket_sha256: ticket_sha256.clone(),
         layout_sha256: material_sha256.clone(),
+        resize_plan_id: reviewed_plan_id.into(),
         recovery_plan_id: recovery_plan_id.clone(),
+        before_header_sha256: hex_digest(&before_header),
+        allocated_header_sha256: hex_digest(&allocated_header),
+        volume_identity_sha256: hex_digest(&volume_identity),
         layout_class: "p105-allocated".into(),
         space: document.space,
         created_linux: true,
         replace_following: document.replace_following,
+        linux_number: linux.number as u32,
+        linux_partuuid: linux.partuuid.clone(),
+        linux_virtual_begin: linux.virtual_begin,
+        linux_virtual_end: linux.virtual_end,
+        linux_physical_begin: linux.physical_begin,
+        chunk_bytes: linux.chunk_bytes,
         linux_bytes: linux.bytes,
         mapped_chunks: linux.mapped_chunks,
     };
@@ -468,6 +515,335 @@ pub fn collected_ticket(
             linux,
         },
     })
+}
+
+/// Admits the exact count-three to count-four P105 install layout and binds it
+/// to the raw Plan payload bytes which the recovery receiver will consume.
+/// The caller must retain and send those same bytes.
+pub fn admit_p105_install_layout(
+    ticket: &CollectedTicket,
+    target: &TargetBinding,
+    layout: &Layout,
+    plan_payload: &[u8],
+) -> Result<InstallLayoutBinding> {
+    validate_target(target)?;
+    validate_collected_ticket(ticket, target)?;
+    validate_live_install_layout(ticket, layout)?;
+    if plan_payload.is_empty() || plan_payload.len() > 4 << 20 {
+        return Err(format_error(
+            "the Orchard install Plan payload size is invalid",
+        ));
+    }
+    let plan: Value = serde_json::from_slice(plan_payload).map_err(|error| {
+        format_error(format!("the Orchard install Plan is invalid JSON: {error}"))
+    })?;
+    let object = plan
+        .as_object()
+        .ok_or_else(|| format_error("the Orchard install Plan is not an object"))?;
+    if object.get("version").and_then(Value::as_u64) != Some(install_plan::PLAN_VERSION)
+        || object.get("remove").is_none_or(|value| !value.is_null())
+        || object.get("installed_evidence").and_then(Value::as_str) != Some("p105-autonomous-v1")
+    {
+        return Err(format_error(
+            "the Orchard install Plan lacks the qualified P105 policy",
+        ));
+    }
+    let disk: InstallDiskPlan = plan_member(object, "disk")?;
+    let root: InstallRootPlan = plan_member(object, "root")?;
+    let boot: InstallBootPlan = plan_member(object, "boot")?;
+    let inspected_sha256 = hex_digest(&ticket.verified.allocated_header);
+    if disk.path != "/dev/applesftl0"
+        || disk.sector != BLOCK_BYTES
+        || disk.table != "lwvm"
+        || disk.table_sha256 != inspected_sha256
+        || disk.table_sha256 != layout.disk.table_sha256
+    {
+        return Err(format_error(
+            "the Orchard install Plan names another LwVM table",
+        ));
+    }
+    let planned_header = decode_hex_header(&disk.header)?;
+    let boot_uuid = parse_uuid(&boot.partuuid, "XBOOTLDR partition identity")?;
+    let split = lwvm::split_linux_tail(
+        &ticket.verified.allocated_header,
+        &ticket.verified.allocated_header,
+        ticket.verified.linux.number,
+        &uuid_text(&boot_uuid),
+        install_plan::LWVM_BOOT_BYTES,
+        install_plan::MIN_ROOT_BYTES,
+    )
+    .map_err(|error| format_error(format!("the P105 install split is invalid: {error}")))?;
+    if planned_header.as_slice() != split.header.as_slice() {
+        return Err(format_error(
+            "the Orchard install Plan header differs from the exact P105 split",
+        ));
+    }
+    let [root_extent] = split.root.extents.as_slice() else {
+        return Err(format_error("the P105 root is not physically contiguous"));
+    };
+    let [boot_extent] = split.boot.extents.as_slice() else {
+        return Err(format_error(
+            "the P105 XBOOTLDR is not physically contiguous",
+        ));
+    };
+    if root.number != split.root.number as u32
+        || root.start != root_extent.physical / BLOCK_BYTES
+        || root.blocks != split.root.bytes / BLOCK_BYTES
+        || root.partuuid != split.root.partuuid
+        || root.create
+        || !root.split
+        || root.fs != "ext4"
+        || !canonical_uuid(&root.fs_uuid)
+        || root.label.is_empty()
+        || root.label.len() > 16
+    {
+        return Err(format_error("the Orchard install Plan has another root p3"));
+    }
+    if boot.number != split.boot.number as u32
+        || boot.start != boot_extent.physical / BLOCK_BYTES
+        || boot.blocks != split.boot.bytes / BLOCK_BYTES
+        || boot.partuuid != split.boot.partuuid
+        || !boot.create
+        || !canonical_fat_uuid(&boot.fs_uuid)
+    {
+        return Err(format_error(
+            "the Orchard install Plan has another XBOOTLDR p4",
+        ));
+    }
+    let planned = lwvm::parse(&planned_header, &planned_header, Some(CAPACITY_BYTES))
+        .map_err(|error| format_error(format!("the planned P105 table is invalid: {error}")))?;
+    if planned.partitions.len() != 4 {
+        return Err(format_error(
+            "the Orchard install Plan does not produce a count-four LwVM table",
+        ));
+    }
+
+    Ok(InstallLayoutBinding {
+        installed_evidence: "p105-autonomous-v1".into(),
+        plan_sha256: hex_digest(plan_payload),
+        hfs_plan_id: ticket.verified.resize_plan_id.clone(),
+        recovery_plan_id: ticket.verified.recovery_plan_id.clone(),
+        ticket_sha256: ticket.verified.ticket_sha256.clone(),
+        ticket_layout_sha256: ticket.verified.material_sha256.clone(),
+        before_header_sha256: hex_digest(&ticket.verified.before_header),
+        allocated_header_sha256: inspected_sha256.clone(),
+        volume_identity_sha256: hex_digest(&ticket.verified.volume_identity),
+        root_split: true,
+        table: InstallTableBinding {
+            path: disk.path,
+            kind: disk.table,
+            sector_bytes: disk.sector,
+            media_bytes: CAPACITY_BYTES,
+            chunk_bytes: ticket.verified.linux.chunk_bytes,
+            inspected_header_sha256: inspected_sha256,
+            planned_header_sha256: hex_digest(&planned_header),
+            inspected_entries: 3,
+            planned_entries: 4,
+        },
+        root: InstallPartitionBinding {
+            number: split.root.number as u32,
+            name: split.root.name,
+            kind: split.root.kind,
+            partuuid: split.root.partuuid,
+            virtual_begin: split.root.begin,
+            virtual_end: split.root.end,
+            physical_begin: root_extent.physical,
+            bytes: split.root.bytes,
+            start_blocks: root.start,
+            blocks: root.blocks,
+            attributes: split.root.attributes,
+            create: root.create,
+            filesystem: root.fs,
+            filesystem_uuid: root.fs_uuid,
+            label: root.label,
+        },
+        boot: InstallPartitionBinding {
+            number: split.boot.number as u32,
+            name: split.boot.name,
+            kind: split.boot.kind,
+            partuuid: split.boot.partuuid,
+            virtual_begin: split.boot.begin,
+            virtual_end: split.boot.end,
+            physical_begin: boot_extent.physical,
+            bytes: split.boot.bytes,
+            start_blocks: boot.start,
+            blocks: boot.blocks,
+            attributes: split.boot.attributes,
+            create: boot.create,
+            filesystem: "vfat".into(),
+            filesystem_uuid: boot.fs_uuid,
+            label: String::new(),
+        },
+    })
+}
+
+fn validate_collected_ticket(ticket: &CollectedTicket, target: &TargetBinding) -> Result<()> {
+    let verified = &ticket.verified;
+    let binding = &ticket.binding;
+    let linux_uuid = deterministic_linux_uuid(&verified.resize_plan_id, &target.ecid)?;
+    let linux = verify_allocated_headers(
+        &verified.before_header,
+        &verified.allocated_header,
+        &linux_uuid,
+    )?;
+    let recovery_id = recovery_plan_id(
+        &verified.before_header,
+        &verified.allocated_header,
+        &verified.volume_identity,
+        DATA_TARGET_BYTES,
+        DATA_TARGET_BYTES,
+    );
+    if linux != verified.linux
+        || recovery_id != verified.recovery_plan_id
+        || binding.ticket_sha256 != verified.ticket_sha256
+        || binding.layout_sha256 != verified.material_sha256
+        || binding.resize_plan_id != verified.resize_plan_id
+        || binding.recovery_plan_id != verified.recovery_plan_id
+        || binding.before_header_sha256 != hex_digest(&verified.before_header)
+        || binding.allocated_header_sha256 != hex_digest(&verified.allocated_header)
+        || binding.volume_identity_sha256 != hex_digest(&verified.volume_identity)
+        || binding.linux_number != verified.linux.number as u32
+        || binding.linux_partuuid != verified.linux.partuuid
+        || binding.linux_virtual_begin != verified.linux.virtual_begin
+        || binding.linux_virtual_end != verified.linux.virtual_end
+        || binding.linux_physical_begin != verified.linux.physical_begin
+        || binding.chunk_bytes != verified.linux.chunk_bytes
+        || binding.linux_bytes != verified.linux.bytes
+        || binding.mapped_chunks != verified.linux.mapped_chunks
+    {
+        return Err(format_error(
+            "the install ticket differs from its verified P105 material",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_live_install_layout(ticket: &CollectedTicket, layout: &Layout) -> Result<()> {
+    if layout.disk.path != "/dev/applesftl0"
+        || layout.disk.sector != BLOCK_BYTES
+        || layout.disk.bytes != CAPACITY_BYTES
+        || layout.disk.table.as_deref() != Some("lwvm")
+        || layout.disk.entries != Some(3)
+        || layout.disk.chunk_bytes != Some(CHUNK_BYTES)
+        || layout.disk.table_sha256 != hex_digest(&ticket.verified.allocated_header)
+        || layout.disk.header.as_deref() != Some(ticket.verified.allocated_header.as_slice())
+    {
+        return Err(format_error(
+            "the live install table differs from the allocated P105 ticket",
+        ));
+    }
+    let snapshot = lwvm::parse(
+        &ticket.verified.allocated_header,
+        &ticket.verified.allocated_header,
+        Some(CAPACITY_BYTES),
+    )
+    .map_err(|error| format_error(format!("the allocated P105 table is invalid: {error}")))?;
+    if layout.partitions.len() != snapshot.partitions.len() {
+        return Err(format_error("the live P105 partition count is invalid"));
+    }
+    for source in &snapshot.partitions {
+        let [extent] = source.extents.as_slice() else {
+            return Err(format_error("a live P105 partition is not contiguous"));
+        };
+        let Some(partition) = layout
+            .partitions
+            .iter()
+            .find(|partition| partition.number == source.number as u64)
+        else {
+            return Err(format_error("the live P105 layout omits a partition"));
+        };
+        if partition.start != extent.physical / BLOCK_BYTES
+            || partition.blocks != source.bytes / BLOCK_BYTES
+            || partition.name != source.name
+            || partition.kind != source.kind
+            || partition.partuuid != source.partuuid
+            || partition.attributes != source.attributes
+        {
+            return Err(format_error(
+                "a live P105 partition differs from its allocated header",
+            ));
+        }
+    }
+    let target = install_plan::choose(layout)?;
+    if target.start != ticket.verified.linux.physical_begin / BLOCK_BYTES
+        || target.blocks != ticket.verified.linux.bytes / BLOCK_BYTES
+        || target.creates_boot
+        || !matches!(
+            &target.kind,
+            install_plan::Kind::Replace(partition)
+                if partition.number == 3 && partition.partuuid == ticket.verified.linux.partuuid
+        )
+    {
+        return Err(format_error(
+            "the installer did not select the allocated P105 Linux p3",
+        ));
+    }
+    Ok(())
+}
+
+fn plan_member<T: for<'de> Deserialize<'de>>(
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<T> {
+    serde_json::from_value(
+        object
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format_error(format!("the Orchard install Plan has no {name}")))?,
+    )
+    .map_err(|error| {
+        format_error(format!(
+            "the Orchard install Plan {name} is invalid: {error}"
+        ))
+    })
+}
+
+fn decode_hex_header(value: &str) -> Result<[u8; lwvm::HEADER_BYTES]> {
+    if value.len() != lwvm::HEADER_BYTES * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(format_error(
+            "the Orchard install Plan header is not canonical hex",
+        ));
+    }
+    let mut header = [0u8; lwvm::HEADER_BYTES];
+    for (index, byte) in header.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| format_error("the Orchard install Plan header is invalid"))?;
+    }
+    if header
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        != value
+    {
+        return Err(format_error(
+            "the Orchard install Plan header is not lowercase hex",
+        ));
+    }
+    Ok(header)
+}
+
+fn parse_uuid(value: &str, name: &str) -> Result<[u8; 16]> {
+    if !canonical_uuid(value) {
+        return Err(format_error(format!("the {name} is not a canonical UUID")));
+    }
+    let hex: String = value
+        .chars()
+        .filter(|character| *character != '-')
+        .collect();
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+            .map_err(|_| format_error(format!("the {name} is invalid")))?;
+    }
+    Ok(bytes)
+}
+
+fn canonical_fat_uuid(value: &str) -> bool {
+    value.len() == 8
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
 }
 
 fn operation_name(operation: &DriverRequest) -> &'static str {
@@ -1455,12 +1831,9 @@ mod tests {
     const PLAN_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    const FINAL_R14_TICKET: &[u8] =
-        include_bytes!("fixtures/p105-r14-allocated-ticket.json");
-    const FINAL_R14_BEFORE_LWVM: &[u8] =
-        include_bytes!("fixtures/p105-r14-before-lwvm.b64");
-    const FINAL_R14_ALLOCATED_LWVM: &[u8] =
-        include_bytes!("fixtures/p105-r14-allocated-lwvm.b64");
+    const FINAL_R14_TICKET: &[u8] = include_bytes!("fixtures/p105-r14-allocated-ticket.json");
+    const FINAL_R14_BEFORE_LWVM: &[u8] = include_bytes!("fixtures/p105-r14-before-lwvm.b64");
+    const FINAL_R14_ALLOCATED_LWVM: &[u8] = include_bytes!("fixtures/p105-r14-allocated-lwvm.b64");
 
     fn target() -> TargetBinding {
         TargetBinding {
@@ -1990,6 +2363,69 @@ mod tests {
         bytes
     }
 
+    fn install_plan_fixture(ticket: &CollectedTicket) -> (Layout, Vec<u8>) {
+        let snapshot = lwvm::parse(
+            &ticket.verified.allocated_header,
+            &ticket.verified.allocated_header,
+            Some(CAPACITY_BYTES),
+        )
+        .unwrap();
+        let kernel: Vec<Value> = snapshot
+            .partitions
+            .iter()
+            .map(|partition| {
+                let extent = &partition.extents[0];
+                json!({
+                    "number": partition.number,
+                    "start": extent.physical / 512,
+                    "sectors": partition.bytes / 512,
+                    "fs": null,
+                    "fs_uuid": null,
+                    "label": null,
+                })
+            })
+            .collect();
+        let inspect = json!({
+            "disk": {
+                "path": "/dev/applesftl0",
+                "sector": BLOCK_BYTES,
+                "bytes": CAPACITY_BYTES,
+                "table": "lwvm",
+                "table_sha256": hex_digest(&ticket.verified.allocated_header),
+                "chunk_bytes": CHUNK_BYTES,
+                "header": ticket.verified.allocated_header.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            },
+            "kernel": kernel,
+        });
+        let layout = Layout::from_inspect(&inspect).unwrap();
+        let target = install_plan::choose(&layout).unwrap();
+        let mut ids = [
+            "33333333-3333-4333-8333-333333333333",
+            "44444444-4444-4444-8444-444444444444",
+            "22222222-2222-4222-8222-222222222222",
+        ]
+        .into_iter();
+        let mut plan = install_plan::plan(
+            &layout,
+            &target,
+            install_plan::Sizes {
+                image_expanded: 1 << 30,
+                layer_expanded: 1 << 20,
+            },
+            json!({"bytes": 1}),
+            json!({"path": "/run/orchard/layer"}),
+            install_plan::entry("Omarchy A", None, "s5l8942x-p105"),
+            None,
+            None,
+            &mut || ids.next().unwrap().into(),
+        )
+        .unwrap();
+        plan["installed_evidence"] = Value::String("p105-autonomous-v1".into());
+        (layout, serde_json::to_vec(&plan).unwrap())
+    }
+
     fn p105_before() -> [u8; lwvm::HEADER_BYTES] {
         let mut header = [0u8; lwvm::HEADER_BYTES];
         header[..16].copy_from_slice(&lwvm::MAGIC);
@@ -2190,13 +2626,7 @@ mod tests {
                     45_768_245_248,
                     17_215_172_608,
                 ),
-                (
-                    4,
-                    62_881_030_144,
-                    536_870_912,
-                    63_015_223_296,
-                    536_870_912,
-                ),
+                (4, 62_881_030_144, 536_870_912, 63_015_223_296, 536_870_912,),
             ]
         );
     }
@@ -2225,6 +2655,60 @@ mod tests {
         let checksum = lwvm::checksum(&header);
         header[44..48].copy_from_slice(&checksum.to_le_bytes());
         header
+    }
+
+    #[test]
+    fn p105_install_layout_binds_the_exact_root_tail_split() {
+        let fixture = Fixture::valid();
+        let ticket = fixture.check().unwrap();
+        let (layout, payload) = install_plan_fixture(&ticket);
+        let admitted = admit_p105_install_layout(&ticket, &target(), &layout, &payload).unwrap();
+        assert_eq!(admitted.plan_sha256, hex_digest(&payload));
+        assert_eq!(admitted.table.inspected_entries, 3);
+        assert_eq!(admitted.table.planned_entries, 4);
+        assert_eq!(admitted.root.number, 3);
+        assert_eq!(admitted.root.bytes, 17_215_172_608);
+        assert_eq!(admitted.root.virtual_begin, 45_665_857_536);
+        assert_eq!(admitted.root.virtual_end, 62_881_030_144);
+        assert_eq!(admitted.boot.number, 4);
+        assert_eq!(admitted.boot.bytes, 536_870_912);
+        assert_eq!(admitted.boot.physical_begin, 63_015_223_296);
+        assert_eq!(admitted.boot.virtual_end, 63_417_901_056);
+    }
+
+    #[test]
+    fn p105_install_layout_rejects_policy_geometry_and_ticket_swaps() {
+        let fixture = Fixture::valid();
+        let ticket = fixture.check().unwrap();
+        let (layout, payload) = install_plan_fixture(&ticket);
+
+        let mut plan: Value = serde_json::from_slice(&payload).unwrap();
+        plan.as_object_mut().unwrap().remove("installed_evidence");
+        assert!(admit_p105_install_layout(
+            &ticket,
+            &target(),
+            &layout,
+            &serde_json::to_vec(&plan).unwrap()
+        )
+        .is_err());
+
+        let mut plan: Value = serde_json::from_slice(&payload).unwrap();
+        plan["root"]["blocks"] = json!(plan["root"]["blocks"].as_u64().unwrap() - 1);
+        assert!(admit_p105_install_layout(
+            &ticket,
+            &target(),
+            &layout,
+            &serde_json::to_vec(&plan).unwrap()
+        )
+        .is_err());
+
+        let mut changed_layout = layout.clone();
+        changed_layout.disk.table_sha256 = A.into();
+        assert!(admit_p105_install_layout(&ticket, &target(), &changed_layout, &payload).is_err());
+
+        let mut changed_ticket = ticket.clone();
+        changed_ticket.binding.linux_partuuid = "55555555-5555-4555-8555-555555555555".into();
+        assert!(admit_p105_install_layout(&changed_ticket, &target(), &layout, &payload).is_err());
     }
 
     #[test]

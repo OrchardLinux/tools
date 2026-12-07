@@ -24,6 +24,17 @@ const LOCK: &str = "journal.lock";
 const MAX_BYTES: u64 = 128 << 10;
 const MAX_ATTEMPTS: usize = 16;
 const IOS_SHRINK_BYTES: u64 = 40 << 30;
+const P105_SECTOR_BYTES: u64 = 4096;
+const P105_MEDIA_BYTES: u64 = 64_000_000_000;
+const P105_CHUNK_BYTES: u64 = 64 << 20;
+const P105_LINUX_VIRTUAL_BEGIN: u64 = 45_665_857_536;
+const P105_LINUX_VIRTUAL_END: u64 = 63_417_901_056;
+const P105_LINUX_PHYSICAL_BEGIN: u64 = 45_768_245_248;
+const P105_LINUX_BYTES: u64 = 17_752_043_520;
+const P105_ROOT_BYTES: u64 = P105_LINUX_BYTES - P105_BOOT_BYTES;
+const P105_BOOT_BYTES: u64 = 512 << 20;
+const LINUX_DATA_TYPE: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+const XBOOTLDR_TYPE: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The complete clean-resize sequence. Installed launch starts only after
@@ -243,13 +254,82 @@ pub struct PlanBinding {
 pub struct TicketBinding {
     pub ticket_sha256: String,
     pub layout_sha256: String,
+    pub resize_plan_id: String,
     pub recovery_plan_id: String,
+    pub before_header_sha256: String,
+    pub allocated_header_sha256: String,
+    pub volume_identity_sha256: String,
     pub layout_class: String,
     pub space: String,
     pub created_linux: bool,
     pub replace_following: bool,
+    pub linux_number: u32,
+    pub linux_partuuid: String,
+    pub linux_virtual_begin: u64,
+    pub linux_virtual_end: u64,
+    pub linux_physical_begin: u64,
+    pub chunk_bytes: u64,
     pub linux_bytes: u64,
     pub mapped_chunks: u32,
+}
+
+/// The live LwVM table which the guarded install inspected and the exact
+/// count-four table which its Plan payload asks the recovery receiver to
+/// publish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallTableBinding {
+    pub path: String,
+    pub kind: String,
+    pub sector_bytes: u64,
+    pub media_bytes: u64,
+    pub chunk_bytes: u64,
+    pub inspected_header_sha256: String,
+    pub planned_header_sha256: String,
+    pub inspected_entries: u32,
+    pub planned_entries: u32,
+}
+
+/// One partition in the exact P105 root-tail split. Both its LwVM virtual
+/// range and the contiguous physical range exposed by the kernel are bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallPartitionBinding {
+    pub number: u32,
+    pub name: String,
+    pub kind: String,
+    pub partuuid: String,
+    pub virtual_begin: u64,
+    pub virtual_end: u64,
+    pub physical_begin: u64,
+    pub bytes: u64,
+    pub start_blocks: u64,
+    pub blocks: u64,
+    pub attributes: u64,
+    pub create: bool,
+    pub filesystem: String,
+    pub filesystem_uuid: String,
+    pub label: String,
+}
+
+/// Durable admission for the P105 Orchard install. It binds the exact raw
+/// Plan payload, its source recovery ticket, and the resulting p3/p4 split.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallLayoutBinding {
+    pub installed_evidence: String,
+    pub plan_sha256: String,
+    pub hfs_plan_id: String,
+    pub recovery_plan_id: String,
+    pub ticket_sha256: String,
+    pub ticket_layout_sha256: String,
+    pub before_header_sha256: String,
+    pub allocated_header_sha256: String,
+    pub volume_identity_sha256: String,
+    pub root_split: bool,
+    pub table: InstallTableBinding,
+    pub root: InstallPartitionBinding,
+    pub boot: InstallPartitionBinding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +476,8 @@ pub struct Journal {
     pub binding: RunBinding,
     pub plan: Option<PlanBinding>,
     pub ticket: Option<TicketBinding>,
+    #[serde(default)]
+    pub install_layout: Option<InstallLayoutBinding>,
     pub phases: Vec<Phase>,
     pub outcome: RunOutcome,
 }
@@ -452,6 +534,7 @@ impl Store {
             binding,
             plan: None,
             ticket: None,
+            install_layout: None,
             phases: OPERATIONS
                 .iter()
                 .copied()
@@ -578,6 +661,12 @@ impl Store {
     pub fn bind_ticket(&mut self, ticket: TicketBinding) -> Result<()> {
         self.require_usable()?;
         validate_ticket(&ticket)?;
+        if self.require_plan()?.plan_id != ticket.resize_plan_id {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the recovery ticket belongs to another HFS resize plan",
+            ));
+        }
         let phase = self.current_required(Operation::IosCollectTicket)?;
         if !matches!(phase.state, PhaseState::Running | PhaseState::NeedsAction) {
             return Err(refused("the recovery ticket collection is not active"));
@@ -586,6 +675,27 @@ impl Store {
             Some(existing) if existing == &ticket => return Ok(()),
             Some(_) => return Err(refused("the recovery ticket is already bound")),
             None => self.journal.ticket = Some(ticket),
+        }
+        self.persist()
+    }
+
+    /// Freezes the exact P105 p3/p4 layout before the Orchard install Plan is
+    /// dispatched. The binding can be replayed verbatim after a reconnect and
+    /// cannot be replaced with another table or set of partition identities.
+    pub fn bind_install_layout(&mut self, layout: InstallLayoutBinding) -> Result<()> {
+        self.require_usable()?;
+        validate_install_layout(&layout)?;
+        validate_install_links(&layout, self.require_plan()?, self.require_ticket()?)?;
+        let phase = self.current_required(Operation::OrchardInstall)?;
+        if phase.state != PhaseState::Pending || !phase.attempts.is_empty() {
+            return Err(refused(
+                "the Orchard install is not awaiting its exact layout",
+            ));
+        }
+        match &self.journal.install_layout {
+            Some(existing) if existing == &layout => return Ok(()),
+            Some(_) => return Err(refused("the Orchard install layout is already bound")),
+            None => self.journal.install_layout = Some(layout),
         }
         self.persist()
     }
@@ -601,6 +711,15 @@ impl Store {
         }
         if operation.requires_ticket() {
             self.require_ticket()?;
+        }
+        if operation == Operation::OrchardInstall {
+            let layout = self.require_install_layout()?;
+            if dispatch.request_sha256 != layout.plan_sha256 {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the Orchard install dispatch differs from its admitted Plan payload",
+                ));
+            }
         }
         if operation == Operation::LinuxApply
             && self.linux_preflight_identity()? != &dispatch.identity
@@ -994,6 +1113,17 @@ impl Store {
         Ok(ticket)
     }
 
+    fn require_install_layout(&self) -> Result<&InstallLayoutBinding> {
+        let layout = self
+            .journal
+            .install_layout
+            .as_ref()
+            .ok_or_else(|| refused("the exact P105 install layout is not bound"))?;
+        validate_install_layout(layout)?;
+        validate_install_links(layout, self.require_plan()?, self.require_ticket()?)?;
+        Ok(layout)
+    }
+
     fn advance_outcome(&mut self) {
         if self
             .journal
@@ -1108,6 +1238,29 @@ fn validate_journal(journal: &Journal) -> Result<()> {
     }
     if let Some(ticket) = &journal.ticket {
         validate_ticket(ticket)?;
+        if journal
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.plan_id != ticket.resize_plan_id)
+        {
+            return Err(format_error(
+                "the saved recovery ticket belongs to another HFS resize plan",
+            ));
+        }
+    }
+    if let Some(layout) = &journal.install_layout {
+        validate_install_layout(layout)?;
+        validate_install_links(
+            layout,
+            journal
+                .plan
+                .as_ref()
+                .ok_or_else(|| format_error("the install layout has no HFS plan"))?,
+            journal
+                .ticket
+                .as_ref()
+                .ok_or_else(|| format_error("the install layout has no recovery ticket"))?,
+        )?;
     }
     if journal.phases.len() != OPERATIONS.len() {
         return Err(format_error("the resize journal has another phase count"));
@@ -1166,6 +1319,16 @@ fn validate_journal(journal: &Journal) -> Result<()> {
         let mut mutation_intents = std::collections::BTreeSet::new();
         for (index, attempt) in phase.attempts.iter().enumerate() {
             validate_dispatch(phase.operation, &attempt.dispatch)?;
+            if phase.operation == Operation::OrchardInstall
+                && journal
+                    .install_layout
+                    .as_ref()
+                    .is_none_or(|layout| attempt.dispatch.request_sha256 != layout.plan_sha256)
+            {
+                return Err(format_error(
+                    "a saved Orchard install dispatch differs from its admitted Plan payload",
+                ));
+            }
             if attempt.dispatch.ledger_key.as_deref() != expected_ledger.as_deref() {
                 return Err(format_error(
                     "a saved mutation ledger differs from the qualified request",
@@ -1351,6 +1514,22 @@ fn validate_journal(journal: &Journal) -> Result<()> {
     if ticket_needed && journal.ticket.is_none() {
         return Err(format_error(
             "the resize journal is missing its allocated Linux ticket",
+        ));
+    }
+    let install_needed =
+        journal.phases[8].state != PhaseState::Pending || !journal.phases[8].attempts.is_empty();
+    if install_needed && journal.install_layout.is_none() {
+        return Err(format_error(
+            "the resize journal is missing its exact P105 install layout",
+        ));
+    }
+    if journal.install_layout.is_some()
+        && journal.phases[..8]
+            .iter()
+            .any(|phase| phase.state != PhaseState::Completed)
+    {
+        return Err(format_error(
+            "the P105 install layout was bound before its prerequisite phases",
         ));
     }
     Ok(())
@@ -1905,12 +2084,22 @@ fn validate_dispatch(operation: Operation, dispatch: &DispatchBinding) -> Result
 fn validate_ticket(ticket: &TicketBinding) -> Result<()> {
     require_sha(&ticket.ticket_sha256, "recovery ticket")?;
     require_sha(&ticket.layout_sha256, "recovery layout")?;
+    require_sha(&ticket.resize_plan_id, "HFS resize plan ID")?;
     require_sha(&ticket.recovery_plan_id, "LwVM recovery plan ID")?;
+    require_sha(&ticket.before_header_sha256, "recovery preimage header")?;
+    require_sha(&ticket.allocated_header_sha256, "allocated recovery header")?;
+    require_sha(&ticket.volume_identity_sha256, "HFS volume identity")?;
     if ticket.layout_class != "p105-allocated"
         || ticket.space != "linux"
         || !ticket.created_linux
         || ticket.replace_following
-        || ticket.linux_bytes != 17_752_043_520
+        || ticket.linux_number != 3
+        || !canonical_uuid(&ticket.linux_partuuid)
+        || ticket.linux_virtual_begin != P105_LINUX_VIRTUAL_BEGIN
+        || ticket.linux_virtual_end != P105_LINUX_VIRTUAL_END
+        || ticket.linux_physical_begin != P105_LINUX_PHYSICAL_BEGIN
+        || ticket.chunk_bytes != P105_CHUNK_BYTES
+        || ticket.linux_bytes != P105_LINUX_BYTES
         || ticket.mapped_chunks != 265
     {
         return Err(refused(
@@ -1918,6 +2107,149 @@ fn validate_ticket(ticket: &TicketBinding) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn validate_install_layout(layout: &InstallLayoutBinding) -> Result<()> {
+    for (digest, name) in [
+        (&layout.plan_sha256, "Orchard Plan payload"),
+        (&layout.hfs_plan_id, "install HFS plan"),
+        (&layout.recovery_plan_id, "install recovery plan"),
+        (&layout.ticket_sha256, "install recovery ticket"),
+        (&layout.ticket_layout_sha256, "install ticket layout"),
+        (&layout.before_header_sha256, "install preimage header"),
+        (&layout.allocated_header_sha256, "install allocated header"),
+        (
+            &layout.volume_identity_sha256,
+            "install HFS volume identity",
+        ),
+        (
+            &layout.table.inspected_header_sha256,
+            "inspected LwVM header",
+        ),
+        (&layout.table.planned_header_sha256, "planned LwVM header"),
+    ] {
+        require_sha(digest, name)?;
+    }
+    if layout.installed_evidence != "p105-autonomous-v1" || !layout.root_split {
+        return Err(format_error(
+            "the P105 install lacks its autonomous split evidence profile",
+        ));
+    }
+    if layout.table.path != "/dev/applesftl0"
+        || layout.table.kind != "lwvm"
+        || layout.table.sector_bytes != P105_SECTOR_BYTES
+        || layout.table.media_bytes != P105_MEDIA_BYTES
+        || layout.table.chunk_bytes != P105_CHUNK_BYTES
+        || layout.table.inspected_header_sha256 != layout.allocated_header_sha256
+        || layout.table.inspected_entries != 3
+        || layout.table.planned_entries != 4
+    {
+        return Err(format_error("the P105 install table identity is invalid"));
+    }
+
+    validate_install_partition(&layout.root, false)?;
+    validate_install_partition(&layout.boot, true)?;
+    let root_virtual_end = P105_LINUX_VIRTUAL_BEGIN
+        .checked_add(P105_ROOT_BYTES)
+        .ok_or_else(|| format_error("the P105 root virtual range overflows"))?;
+    let root_chunks = P105_ROOT_BYTES.div_ceil(P105_CHUNK_BYTES);
+    let boot_physical_begin = P105_LINUX_PHYSICAL_BEGIN
+        .checked_add(root_chunks * P105_CHUNK_BYTES)
+        .ok_or_else(|| format_error("the P105 boot physical range overflows"))?;
+    if layout.root.number != 3
+        || layout.root.name != "Linux"
+        || layout.root.kind != LINUX_DATA_TYPE
+        || layout.root.virtual_begin != P105_LINUX_VIRTUAL_BEGIN
+        || layout.root.virtual_end != root_virtual_end
+        || layout.root.physical_begin != P105_LINUX_PHYSICAL_BEGIN
+        || layout.root.bytes != P105_ROOT_BYTES
+        || layout.root.start_blocks != P105_LINUX_PHYSICAL_BEGIN / P105_SECTOR_BYTES
+        || layout.root.blocks != P105_ROOT_BYTES / P105_SECTOR_BYTES
+        || layout.root.attributes != 0
+        || layout.root.create
+        || layout.root.filesystem != "ext4"
+        || layout.root.label.is_empty()
+        || layout.root.label.len() > 16
+        || !canonical_uuid(&layout.root.partuuid)
+        || !canonical_uuid(&layout.root.filesystem_uuid)
+    {
+        return Err(format_error("the P105 root p3 binding is invalid"));
+    }
+    if layout.boot.number != 4
+        || layout.boot.name != "Boot"
+        || layout.boot.kind != XBOOTLDR_TYPE
+        || layout.boot.virtual_begin != root_virtual_end
+        || layout.boot.virtual_end != P105_LINUX_VIRTUAL_END
+        || layout.boot.physical_begin != boot_physical_begin
+        || layout.boot.bytes != P105_BOOT_BYTES
+        || layout.boot.start_blocks != boot_physical_begin / P105_SECTOR_BYTES
+        || layout.boot.blocks != P105_BOOT_BYTES / P105_SECTOR_BYTES
+        || layout.boot.attributes != 0
+        || !layout.boot.create
+        || layout.boot.filesystem != "vfat"
+        || !layout.boot.label.is_empty()
+        || !canonical_uuid(&layout.boot.partuuid)
+        || !canonical_fat_uuid(&layout.boot.filesystem_uuid)
+        || layout.boot.partuuid == layout.root.partuuid
+    {
+        return Err(format_error("the P105 XBOOTLDR p4 binding is invalid"));
+    }
+    Ok(())
+}
+
+fn validate_install_partition(partition: &InstallPartitionBinding, boot: bool) -> Result<()> {
+    if partition.virtual_begin >= partition.virtual_end
+        || partition.bytes != partition.virtual_end - partition.virtual_begin
+        || partition.start_blocks.checked_mul(P105_SECTOR_BYTES) != Some(partition.physical_begin)
+        || partition.blocks.checked_mul(P105_SECTOR_BYTES) != Some(partition.bytes)
+        || partition
+            .physical_begin
+            .checked_add(partition.bytes)
+            .is_none()
+    {
+        return Err(format_error(if boot {
+            "the P105 boot partition geometry is invalid"
+        } else {
+            "the P105 root partition geometry is invalid"
+        }));
+    }
+    Ok(())
+}
+
+fn validate_install_links(
+    layout: &InstallLayoutBinding,
+    plan: &PlanBinding,
+    ticket: &TicketBinding,
+) -> Result<()> {
+    if layout.hfs_plan_id != plan.plan_id
+        || layout.hfs_plan_id != ticket.resize_plan_id
+        || layout.recovery_plan_id != ticket.recovery_plan_id
+        || layout.ticket_sha256 != ticket.ticket_sha256
+        || layout.ticket_layout_sha256 != ticket.layout_sha256
+        || layout.before_header_sha256 != ticket.before_header_sha256
+        || layout.allocated_header_sha256 != ticket.allocated_header_sha256
+        || layout.volume_identity_sha256 != ticket.volume_identity_sha256
+        || layout.root.number != ticket.linux_number
+        || layout.root.partuuid != ticket.linux_partuuid
+        || layout.root.virtual_begin != ticket.linux_virtual_begin
+        || layout.boot.virtual_end != ticket.linux_virtual_end
+        || layout.root.physical_begin != ticket.linux_physical_begin
+        || layout.table.chunk_bytes != ticket.chunk_bytes
+        || layout.root.bytes.checked_add(layout.boot.bytes) != Some(ticket.linux_bytes)
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the P105 install layout differs from its allocated recovery ticket",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_fat_uuid(value: &str) -> bool {
+    value.len() == 8
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
 }
 
 fn validate_terminal(operation: Operation, terminal: &TerminalBinding) -> Result<()> {
@@ -2634,13 +2966,86 @@ mod tests {
         TicketBinding {
             ticket_sha256: A.into(),
             layout_sha256: B.into(),
+            resize_plan_id: B.into(),
             recovery_plan_id: E.into(),
+            before_header_sha256: C.into(),
+            allocated_header_sha256: D.into(),
+            volume_identity_sha256: E.into(),
             layout_class: "p105-allocated".into(),
             space: "linux".into(),
             created_linux: true,
             replace_following: false,
+            linux_number: 3,
+            linux_partuuid: "11111111-1111-4111-8111-111111111111".into(),
+            linux_virtual_begin: P105_LINUX_VIRTUAL_BEGIN,
+            linux_virtual_end: P105_LINUX_VIRTUAL_END,
+            linux_physical_begin: P105_LINUX_PHYSICAL_BEGIN,
+            chunk_bytes: P105_CHUNK_BYTES,
             linux_bytes: 17_752_043_520,
             mapped_chunks: 265,
+        }
+    }
+
+    fn install_layout() -> InstallLayoutBinding {
+        let root_virtual_end = P105_LINUX_VIRTUAL_BEGIN + P105_ROOT_BYTES;
+        let boot_physical_begin = P105_LINUX_PHYSICAL_BEGIN
+            + P105_ROOT_BYTES.div_ceil(P105_CHUNK_BYTES) * P105_CHUNK_BYTES;
+        InstallLayoutBinding {
+            installed_evidence: "p105-autonomous-v1".into(),
+            plan_sha256: A.into(),
+            hfs_plan_id: B.into(),
+            recovery_plan_id: E.into(),
+            ticket_sha256: A.into(),
+            ticket_layout_sha256: B.into(),
+            before_header_sha256: C.into(),
+            allocated_header_sha256: D.into(),
+            volume_identity_sha256: E.into(),
+            root_split: true,
+            table: InstallTableBinding {
+                path: "/dev/applesftl0".into(),
+                kind: "lwvm".into(),
+                sector_bytes: P105_SECTOR_BYTES,
+                media_bytes: P105_MEDIA_BYTES,
+                chunk_bytes: P105_CHUNK_BYTES,
+                inspected_header_sha256: D.into(),
+                planned_header_sha256: C.into(),
+                inspected_entries: 3,
+                planned_entries: 4,
+            },
+            root: InstallPartitionBinding {
+                number: 3,
+                name: "Linux".into(),
+                kind: LINUX_DATA_TYPE.into(),
+                partuuid: "11111111-1111-4111-8111-111111111111".into(),
+                virtual_begin: P105_LINUX_VIRTUAL_BEGIN,
+                virtual_end: root_virtual_end,
+                physical_begin: P105_LINUX_PHYSICAL_BEGIN,
+                bytes: P105_ROOT_BYTES,
+                start_blocks: P105_LINUX_PHYSICAL_BEGIN / P105_SECTOR_BYTES,
+                blocks: P105_ROOT_BYTES / P105_SECTOR_BYTES,
+                attributes: 0,
+                create: false,
+                filesystem: "ext4".into(),
+                filesystem_uuid: "22222222-2222-4222-8222-222222222222".into(),
+                label: "omarchy-a".into(),
+            },
+            boot: InstallPartitionBinding {
+                number: 4,
+                name: "Boot".into(),
+                kind: XBOOTLDR_TYPE.into(),
+                partuuid: "33333333-3333-4333-8333-333333333333".into(),
+                virtual_begin: root_virtual_end,
+                virtual_end: P105_LINUX_VIRTUAL_END,
+                physical_begin: boot_physical_begin,
+                bytes: P105_BOOT_BYTES,
+                start_blocks: boot_physical_begin / P105_SECTOR_BYTES,
+                blocks: P105_BOOT_BYTES / P105_SECTOR_BYTES,
+                attributes: 0,
+                create: true,
+                filesystem: "vfat".into(),
+                filesystem_uuid: "A1B2C3D4".into(),
+                label: String::new(),
+            },
         }
     }
 
@@ -2705,6 +3110,9 @@ mod tests {
         if operation.mutation() {
             approve(store, operation);
         }
+        if operation == Operation::OrchardInstall {
+            store.bind_install_layout(install_layout()).unwrap();
+        }
         store.begin(operation, dispatch(operation)).unwrap();
         if operation == Operation::IosPlan {
             store.bind_plan(plan()).unwrap();
@@ -2715,6 +3123,12 @@ mod tests {
         store
             .finish(operation, terminal(operation, TerminalOutcome::Ok))
             .unwrap();
+    }
+
+    fn complete_until_install(store: &mut Store) {
+        for operation in OPERATIONS[..8].iter().copied() {
+            complete(store, operation);
+        }
     }
 
     fn status(state: MutationState, operation: &str) -> MutationStatus {
@@ -2755,8 +3169,7 @@ mod tests {
             storage_fence_sha256: (operation_kind == Operation::LinuxApply)
                 .then(|| binding().release.storage_fence_sha256),
             update_request_sha256: (operation_kind == Operation::LinuxApply).then(|| A.into()),
-            update_capabilities_sha256: (operation_kind == Operation::LinuxApply)
-                .then(|| B.into()),
+            update_capabilities_sha256: (operation_kind == Operation::LinuxApply).then(|| B.into()),
             update_provider: (operation_kind == Operation::LinuxApply).then(|| {
                 super::super::protocol::UpdateProvider {
                     name: "applesftl0".into(),
@@ -2816,6 +3229,9 @@ mod tests {
             }
             if operation.mutation() {
                 approve(&mut store, operation);
+            }
+            if operation == Operation::OrchardInstall {
+                store.bind_install_layout(install_layout()).unwrap();
             }
             store.begin(operation, dispatch(operation)).unwrap();
             drop(store);
@@ -3167,6 +3583,87 @@ mod tests {
         assert!(store
             .begin(Operation::LinuxApply, dispatch(Operation::LinuxApply))
             .is_ok());
+    }
+
+    #[test]
+    fn orchard_install_requires_and_reopens_the_exact_layout() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("run");
+        let expected = binding();
+        let mut store = Store::create(&directory, expected.clone()).unwrap();
+        complete_until_install(&mut store);
+        assert!(store
+            .begin(
+                Operation::OrchardInstall,
+                dispatch(Operation::OrchardInstall)
+            )
+            .is_err());
+        store.bind_install_layout(install_layout()).unwrap();
+        store.bind_install_layout(install_layout()).unwrap();
+        let mut wrong = dispatch(Operation::OrchardInstall);
+        wrong.request_sha256 = D.into();
+        assert_eq!(
+            store
+                .begin(Operation::OrchardInstall, wrong)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+        drop(store);
+
+        let mut store = Store::open(&directory, &expected).unwrap();
+        assert_eq!(store.journal().install_layout, Some(install_layout()));
+        store
+            .begin(
+                Operation::OrchardInstall,
+                dispatch(Operation::OrchardInstall),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn install_layout_reopen_rejects_tamper_swap_and_missing_fields() {
+        fn bound(path: &Path, expected: &RunBinding) {
+            let mut store = Store::create(path, expected.clone()).unwrap();
+            complete_until_install(&mut store);
+            store.bind_install_layout(install_layout()).unwrap();
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let expected = binding();
+
+        let geometry = temporary.path().join("geometry");
+        bound(&geometry, &expected);
+        rewrite_outer_receipt(&geometry.join(JOURNAL), |value| {
+            value["journal"]["install_layout"]["root"]["blocks"] =
+                json!(P105_ROOT_BYTES / P105_SECTOR_BYTES - 1);
+        });
+        assert!(Store::open(&geometry, &expected).is_err());
+
+        let swapped = temporary.path().join("swapped");
+        bound(&swapped, &expected);
+        rewrite_outer_receipt(&swapped.join(JOURNAL), |value| {
+            value["journal"]["install_layout"]["root"]["partuuid"] =
+                Value::String("55555555-5555-4555-8555-555555555555".into());
+        });
+        assert!(Store::open(&swapped, &expected).is_err());
+
+        let plan = temporary.path().join("plan");
+        bound(&plan, &expected);
+        rewrite_outer_receipt(&plan.join(JOURNAL), |value| {
+            value["journal"]["install_layout"]["hfs_plan_id"] = Value::String(D.into());
+        });
+        assert!(Store::open(&plan, &expected).is_err());
+
+        let missing = temporary.path().join("missing");
+        bound(&missing, &expected);
+        rewrite_outer_receipt(&missing.join(JOURNAL), |value| {
+            value["journal"]["install_layout"]["boot"]
+                .as_object_mut()
+                .unwrap()
+                .remove("partuuid");
+        });
+        assert!(Store::open(&missing, &expected).is_err());
     }
 
     #[test]
@@ -3593,9 +4090,7 @@ mod tests {
 
         let mut wrong_ramdisk_mode = binding();
         wrong_ramdisk_mode.routes.native.inputs.ramdisk.mode = 0o644;
-        assert!(
-            Store::create(&temporary.path().join("ramdisk-mode"), wrong_ramdisk_mode).is_err()
-        );
+        assert!(Store::create(&temporary.path().join("ramdisk-mode"), wrong_ramdisk_mode).is_err());
 
         let mut wrong_fence_mode = binding();
         wrong_fence_mode.routes.linux.storage_fence.mode = 0o644;
