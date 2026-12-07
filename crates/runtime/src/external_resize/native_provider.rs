@@ -43,8 +43,8 @@ pub struct Provider {
     pub root: PathBuf,
     pub route: String,
     pub platform: String,
-    pub index_sha256: String,
-    pub archive_sha256: String,
+    pub index: Receipt,
+    pub archive: Receipt,
     pub manifest_sha256: String,
     pub source_repository: String,
     pub source_revision: String,
@@ -229,6 +229,89 @@ struct ManifestFile {
     sha256: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recipe {
+    kind: String,
+    schema: u32,
+    target: ManifestTarget,
+    sources: RecipeSources,
+    keys: RecipeKeys,
+    materialization: RecipeMaterialization,
+    output: RecipeOutput,
+    #[serde(default)]
+    support_files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeSources {
+    ios_kloader: RecipeSource,
+    ibss_raw: RecipeSource,
+    ibec_raw: RecipeSource,
+    base_ramdisk: RecipeSource,
+    devicetree_img3: RecipeSource,
+    kernelcache_img3: RecipeSource,
+    recovery_marker: RecipeSource,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeSource {
+    #[serde(rename = "bytes")]
+    size: u64,
+    sha256: String,
+    provenance_receipt_sha256: String,
+    cache: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeKeys {
+    client_public: RecipePublicKey,
+    native_host: RecipeHostKey,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipePublicKey {
+    algorithm: String,
+    #[serde(rename = "bytes")]
+    size: u64,
+    comment_prefix: String,
+    comment_hex_digits: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeHostKey {
+    algorithm: String,
+    private_format: String,
+    private_bytes: u64,
+    public_bytes: u64,
+    comment_prefix: String,
+    comment_hex_digits: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeMaterialization {
+    request_kind: String,
+    output_kind: String,
+    client_public_path_field: String,
+    native_host_private_path_field: String,
+    network: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeOutput {
+    root_mode: String,
+    manifest_mode: String,
+    ramdisk_mode: String,
+    hfs_base_offset: u64,
+}
+
 /// Resolves the native provider for `board`. A missing publication pin is a
 /// release-state error and occurs before any device operation.
 pub fn resolve(board: &Board, executor: &Executor) -> Result<Provider> {
@@ -284,8 +367,9 @@ fn resolve_for(
     platform: &str,
 ) -> Result<Provider> {
     let index_pin = Pin::from(index_pin).check("native provider index", MAX_INDEX)?;
-    let index_path = executor.download(&index_pin.receipt())?;
-    let index_bytes = read_exact(&index_path, index_pin.size)?;
+    let index_receipt = index_pin.receipt();
+    let index_path = executor.download(&index_receipt)?;
+    let index_bytes = read_pinned(&index_path, &index_pin)?;
     let mut index: Index = serde_json::from_slice(&index_bytes).map_err(|error| {
         Error::new(
             Code::Format,
@@ -319,8 +403,9 @@ fn resolve_for(
         )
     })?;
     let archive_pin = Pin::from(archive_pin).check("native provider archive", MAX_ARCHIVE)?;
-    let archive_path = executor.download(&archive_pin.receipt())?;
-    let packed = read_exact(&archive_path, archive_pin.size)?;
+    let archive_receipt = archive_pin.receipt();
+    let archive_path = executor.download(&archive_receipt)?;
+    let packed = read_pinned(&archive_path, &archive_pin)?;
     let tar = gunzip(&packed)?;
     let archive = orchard_formats::tar::read(&tar)?;
     let members = tar_members(&tar)?;
@@ -355,8 +440,8 @@ fn resolve_for(
         root: destination.join(ROOT),
         route: ROUTE.into(),
         platform: platform.into(),
-        index_sha256: index_pin.sha256,
-        archive_sha256: archive_pin.sha256,
+        index: index_receipt,
+        archive: archive_receipt,
         manifest_sha256,
         source_repository: manifest.source.repository,
         source_revision: manifest.source.revision,
@@ -581,62 +666,18 @@ fn verify_manifest(
         .get(format!("{ROOT}/{}", recipe.path).as_str())
         .expect("verified recipe inventory")
         .data;
-    let recipe_json: serde_json::Value = serde_json::from_slice(recipe_bytes).map_err(|error| {
+    let recipe_contract: Recipe = serde_json::from_slice(recipe_bytes).map_err(|error| {
         Error::new(
             Code::Format,
             format!("native provider recipe is not valid JSON: {error}"),
         )
     })?;
-    if !recipe_json.is_object() {
-        return Err(Error::new(
-            Code::Format,
-            "native provider recipe is not a JSON object",
-        ));
-    }
-    if recipe_json.get("kind").and_then(serde_json::Value::as_str)
-        != Some("resize-hfs.native-recipe.v1")
-        || recipe_json
-            .get("schema")
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-    {
-        return Err(Error::new(
-            Code::Format,
-            "native provider recipe has another kind or schema",
-        ));
-    }
-    let support_files = recipe_json
-        .get("support_files")
-        .map(|value| {
-            value
-                .as_array()
-                .ok_or_else(|| {
-                    Error::new(
-                        Code::Format,
-                        "native provider recipe support_files is not an array",
-                    )
-                })?
-                .iter()
-                .map(|value| {
-                    value.as_str().map(str::to_owned).ok_or_else(|| {
-                        Error::new(
-                            Code::Format,
-                            "native provider recipe has a non-string support file",
-                        )
-                    })
-                })
-                .collect::<Result<BTreeSet<_>>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
+    verify_recipe(&recipe_contract, &manifest.target)?;
+    let support_files: BTreeSet<_> = recipe_contract.support_files.iter().cloned().collect();
     if support_files
         .iter()
         .any(|path| !plain_relative_path(path) || !path.starts_with("recipe/"))
-        || support_files.len()
-            != recipe_json
-                .get("support_files")
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, Vec::len)
+        || support_files.len() != recipe_contract.support_files.len()
     {
         return Err(Error::new(
             Code::Format,
@@ -665,6 +706,114 @@ fn verify_manifest(
         launcher,
         recipe,
     })
+}
+
+fn verify_recipe(recipe: &Recipe, target: &ManifestTarget) -> Result<()> {
+    if recipe.kind != "resize-hfs.native-recipe.v1"
+        || recipe.schema != 1
+        || recipe.target.board != target.board
+        || recipe.target.hardware_model != target.hardware_model
+        || recipe.target.product != target.product
+        || recipe.target.ios_build != target.ios_build
+        || recipe.target.capacity_bytes != target.capacity_bytes
+    {
+        return Err(Error::new(
+            Code::Format,
+            "native provider recipe kind, schema, or target is unqualified",
+        ));
+    }
+    let sources = [
+        (
+            "ios_kloader",
+            &recipe.sources.ios_kloader,
+            52_064,
+            "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132",
+        ),
+        (
+            "ibss_raw",
+            &recipe.sources.ibss_raw,
+            77_824,
+            "e3003f7a7f42443e65aba517518941a13b0bf1a6a9f8a1af3a7570e1d4d03d21",
+        ),
+        (
+            "ibec_raw",
+            &recipe.sources.ibec_raw,
+            282_624,
+            "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9",
+        ),
+        (
+            "base_ramdisk",
+            &recipe.sources.base_ramdisk,
+            33_554_524,
+            "2d9be7ee2010ccb517e9fa1b71060091d7cb7ebfae3ec69b4f2d28bab77f44e9",
+        ),
+        (
+            "devicetree_img3",
+            &recipe.sources.devicetree_img3,
+            79_984,
+            "28a95dec44e4307399b8dcd0064b154ed2a4adc89cea4d4034d830dcb99215f4",
+        ),
+        (
+            "kernelcache_img3",
+            &recipe.sources.kernelcache_img3,
+            10_730_204,
+            "e9dd002ab8b74c97af619e6ceee608649823d9a62579a2ce4b4031abf2d8d6d2",
+        ),
+        (
+            "recovery_marker",
+            &recipe.sources.recovery_marker,
+            2_472,
+            "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3",
+        ),
+    ];
+    for (role, source, size, digest) in sources {
+        if source.size != size
+            || source.sha256 != digest
+            || source.cache != "private-content-addressed"
+            || !full_sha256(&source.provenance_receipt_sha256)
+        {
+            return Err(Error::new(
+                Code::Format,
+                format!("native provider recipe source {role} is unqualified"),
+            ));
+        }
+    }
+    let client = &recipe.keys.client_public;
+    let host = &recipe.keys.native_host;
+    if client.algorithm != "ssh-ed25519"
+        || client.size != 108
+        || client.comment_prefix != "orchard-p105-client-"
+        || client.comment_hex_digits != 6
+        || host.algorithm != "ssh-ed25519"
+        || host.private_format != "openssh"
+        || host.private_bytes != 419
+        || host.public_bytes != 106
+        || host.comment_prefix != "orchard-p105-host-"
+        || host.comment_hex_digits != 6
+    {
+        return Err(Error::new(
+            Code::Format,
+            "native provider recipe key contract is unqualified",
+        ));
+    }
+    let materialization = &recipe.materialization;
+    let output = &recipe.output;
+    if materialization.request_kind != "resize-hfs.native-materialize-request.v1"
+        || materialization.output_kind != "resize-hfs.native-materialization.v1"
+        || materialization.client_public_path_field != "client_public_key_path"
+        || materialization.native_host_private_path_field != "native_host_private_key_path"
+        || materialization.network != "forbidden"
+        || output.root_mode != "0700"
+        || output.manifest_mode != "0600"
+        || output.ramdisk_mode != "0600"
+        || output.hfs_base_offset != 64
+    {
+        return Err(Error::new(
+            Code::Format,
+            "native provider recipe materialization contract is unqualified",
+        ));
+    }
+    Ok(())
 }
 
 fn named_member(
@@ -725,7 +874,10 @@ fn reject_public_secret_or_firmware(path: &str, bytes: &[u8]) -> Result<()> {
             | "e9dd002ab8b74c97af619e6ceee608649823d9a62579a2ce4b4031abf2d8d6d2"
             | "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3"
     );
-    let required_binary = matches!(path, "bin/materialize-native" | "bin/launch-native");
+    let required_binary = matches!(path, "bin/materialize-native" | "bin/launch-native")
+        && bytes.starts_with(b"#!")
+        && std::str::from_utf8(bytes).is_ok()
+        && bytes.len() <= 2 << 20;
     let recipe_support =
         path.starts_with("recipe/") && std::str::from_utf8(bytes).is_ok() && bytes.len() <= 2 << 20;
     if private_name
@@ -749,12 +901,12 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-fn read_exact(file: &Path, expected: u64) -> Result<Vec<u8>> {
+fn read_pinned(file: &Path, pin: &Pin) -> Result<Vec<u8>> {
     let bytes = fs::read(file).context(file.display())?;
-    if bytes.len() as u64 != expected {
+    if bytes.len() as u64 != pin.size || sha256(&bytes) != pin.sha256 {
         return Err(Error::new(
             Code::Format,
-            "pinned native provider changed while it was read",
+            "pinned native provider bytes do not match their receipt",
         )
         .context(file.display()));
     }
@@ -762,10 +914,28 @@ fn read_exact(file: &Path, expected: u64) -> Result<Vec<u8>> {
 }
 
 fn gunzip(packed: &[u8]) -> Result<Vec<u8>> {
+    if packed.len() < 18
+        || packed[..3] != [0x1f, 0x8b, 8]
+        || packed[3] != 0
+        || packed[4..8] != [0, 0, 0, 0]
+    {
+        return Err(Error::new(
+            Code::Format,
+            "native provider gzip header is not canonical",
+        ));
+    }
     let mut unpacked = Vec::new();
-    flate2::read::GzDecoder::new(packed)
+    let mut decoder = flate2::bufread::GzDecoder::new(packed);
+    decoder
+        .by_ref()
         .take(MAX_UNPACKED + 1)
         .read_to_end(&mut unpacked)?;
+    if !decoder.into_inner().is_empty() {
+        return Err(Error::new(
+            Code::Format,
+            "native provider gzip has trailing bytes or another member",
+        ));
+    }
     if unpacked.len() as u64 > MAX_UNPACKED {
         return Err(Error::new(
             Code::TooLarge,
@@ -1245,6 +1415,7 @@ mod tests {
         policy: Resize,
         platform: String,
         archive_sha256: String,
+        archive_bytes: usize,
     }
 
     impl Fixture {
@@ -1263,6 +1434,68 @@ mod tests {
     fn no_files(_: &mut Vec<OwnedFile>) {}
     fn no_json(_: &mut serde_json::Value) {}
     fn no_tar(_: &mut Vec<u8>) {}
+
+    fn recipe_bytes() -> Vec<u8> {
+        let source = |bytes: u64, sha256: &str| {
+            serde_json::json!({
+                "bytes": bytes,
+                "sha256": sha256,
+                "provenance_receipt_sha256": "b".repeat(64),
+                "cache": "private-content-addressed",
+            })
+        };
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "kind": "resize-hfs.native-recipe.v1",
+            "schema": 1,
+            "target": {
+                "board": "p105",
+                "hardware_model": "p105ap",
+                "product": "iPad2,5",
+                "ios_build": "13G36",
+                "capacity_bytes": 64_000_000_000u64,
+            },
+            "sources": {
+                "ios_kloader": source(52_064, "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132"),
+                "ibss_raw": source(77_824, "e3003f7a7f42443e65aba517518941a13b0bf1a6a9f8a1af3a7570e1d4d03d21"),
+                "ibec_raw": source(282_624, "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9"),
+                "base_ramdisk": source(33_554_524, "2d9be7ee2010ccb517e9fa1b71060091d7cb7ebfae3ec69b4f2d28bab77f44e9"),
+                "devicetree_img3": source(79_984, "28a95dec44e4307399b8dcd0064b154ed2a4adc89cea4d4034d830dcb99215f4"),
+                "kernelcache_img3": source(10_730_204, "e9dd002ab8b74c97af619e6ceee608649823d9a62579a2ce4b4031abf2d8d6d2"),
+                "recovery_marker": source(2_472, "19c49e2f6ad6d6adac31bfddc360a52522c87db686c1acb97959c706969e26c3"),
+            },
+            "keys": {
+                "client_public": {
+                    "algorithm": "ssh-ed25519",
+                    "bytes": 108,
+                    "comment_prefix": "orchard-p105-client-",
+                    "comment_hex_digits": 6,
+                },
+                "native_host": {
+                    "algorithm": "ssh-ed25519",
+                    "private_format": "openssh",
+                    "private_bytes": 419,
+                    "public_bytes": 106,
+                    "comment_prefix": "orchard-p105-host-",
+                    "comment_hex_digits": 6,
+                },
+            },
+            "materialization": {
+                "request_kind": "resize-hfs.native-materialize-request.v1",
+                "output_kind": "resize-hfs.native-materialization.v1",
+                "client_public_path_field": "client_public_key_path",
+                "native_host_private_path_field": "native_host_private_key_path",
+                "network": "forbidden",
+            },
+            "output": {
+                "root_mode": "0700",
+                "manifest_mode": "0600",
+                "ramdisk_mode": "0600",
+                "hfs_base_offset": 64,
+            },
+            "support_files": [],
+        }))
+        .unwrap()
+    }
 
     fn fixture(
         edit_files: impl FnOnce(&mut Vec<OwnedFile>),
@@ -1287,7 +1520,7 @@ mod tests {
             OwnedFile {
                 path: "recipe/p105-13G36.json".into(),
                 mode: 0o644,
-                data: br#"{"kind":"resize-hfs.native-recipe.v1","schema":1}"#.to_vec(),
+                data: recipe_bytes(),
             },
         ];
         edit_files(&mut files);
@@ -1407,6 +1640,7 @@ mod tests {
             policy,
             platform,
             archive_sha256,
+            archive_bytes: archive.len(),
         }
     }
 
@@ -1415,7 +1649,9 @@ mod tests {
         let fixture = fixture(no_files, no_json, no_tar, no_json);
         let provider = fixture.resolve().unwrap();
         assert_eq!(provider.route, ROUTE);
-        assert_eq!(provider.archive_sha256, fixture.archive_sha256);
+        assert_eq!(provider.archive.sha256, fixture.archive_sha256);
+        assert!(provider.index.url.starts_with("file:///"));
+        assert!(provider.index.bytes > 0);
         assert_eq!(provider.source_repository, "example/native-provider");
         assert_eq!(provider.materializer.path, "bin/materialize-native");
         assert_eq!(provider.launcher.path, "bin/launch-native");
@@ -1503,6 +1739,93 @@ mod tests {
             no_json,
         );
         assert_eq!(firmware.resolve().unwrap_err().code, Code::Format);
+
+        let opaque = fixture(
+            |files| {
+                files
+                    .iter_mut()
+                    .find(|file| file.path == "bin/launch-native")
+                    .unwrap()
+                    .data = vec![0, 0xff, 0x12];
+            },
+            no_json,
+            no_tar,
+            no_json,
+        );
+        assert_eq!(opaque.resolve().unwrap_err().code, Code::Format);
+    }
+
+    #[test]
+    fn recipe_sources_and_key_inputs_are_frozen() {
+        let edits: [fn(&mut serde_json::Value); 4] = [
+            |value| value["sources"]["ibec_raw"]["bytes"] = 282_623.into(),
+            |value| value["sources"]["base_ramdisk"]["sha256"] = "c".repeat(64).into(),
+            |value| value["keys"]["client_public"]["bytes"] = 107.into(),
+            |value| value["materialization"]["native_host_private_path_field"] = "key".into(),
+        ];
+        for edit in edits {
+            let fixture = fixture(
+                |files| {
+                    let recipe = files
+                        .iter_mut()
+                        .find(|file| file.path == "recipe/p105-13G36.json")
+                        .unwrap();
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&recipe.data).unwrap();
+                    edit(&mut value);
+                    recipe.data = serde_json::to_vec_pretty(&value).unwrap();
+                },
+                no_json,
+                no_tar,
+                no_json,
+            );
+            assert_eq!(fixture.resolve().unwrap_err().code, Code::Format);
+        }
+    }
+
+    #[test]
+    fn pinned_bytes_are_rehashed_immediately_before_use() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("same-size");
+        fs::write(&path, b"changed").unwrap();
+        let pin = Pin {
+            url: format!("file://{}", path.display()),
+            size: 7,
+            sha256: sha256(b"original"),
+        };
+        assert_eq!(read_pinned(&path, &pin).unwrap_err().code, Code::Format);
+
+        let fixture = fixture(no_files, no_json, no_tar, |index| {
+            let providers = index["providers"].as_object_mut().unwrap();
+            let (_, pin) = providers.iter_mut().next().unwrap();
+            pin["url"] = "https://example.test/native-provider.tar.gz".into();
+        });
+        let cache = fixture.executor.cache().join("files");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join(&fixture.archive_sha256),
+            vec![0; fixture.archive_bytes],
+        )
+        .unwrap();
+        assert_eq!(fixture.resolve().unwrap_err().code, Code::Format);
+    }
+
+    #[test]
+    fn gzip_members_and_trailing_bytes_are_rejected() {
+        let encode = |bytes: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        };
+        let one = encode(b"first");
+        assert_eq!(gunzip(&one).unwrap(), b"first");
+        let mut joined = one.clone();
+        joined.extend(encode(b"second"));
+        assert_eq!(gunzip(&joined).unwrap_err().code, Code::Format);
+        let mut trailing = one;
+        trailing.extend(b"private trailing bytes");
+        assert_eq!(gunzip(&trailing).unwrap_err().code, Code::Format);
     }
 
     #[test]
