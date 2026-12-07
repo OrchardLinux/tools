@@ -7,10 +7,12 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const REQUEST_FILE: &str = "materialize-request.json";
@@ -18,6 +20,8 @@ const OUTPUT_DIRECTORY: &str = "materialized";
 const MAX_STDOUT: usize = 64 << 10;
 const MAX_STDERR: usize = 64 << 10;
 const POLL: Duration = Duration::from_millis(25);
+const PIPE_CLOSE_GRACE: Duration = Duration::from_millis(100);
+const PYTHON: &str = "/usr/bin/python3";
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 /// The production deadline includes process exit and pipe drainage.
@@ -36,6 +40,12 @@ struct ProcessOutput {
     status: ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+}
+
+struct Captured {
+    bytes: Vec<u8>,
+    overflow: bool,
+    eof: bool,
 }
 
 /// Materializes or resumes one transaction under the caller's private run
@@ -163,19 +173,14 @@ fn provider_member(provider: &Provider, member: &Member, name: &str) -> Result<P
 }
 
 fn run_process(
-    program: &Path,
+    script: &Path,
     arguments: &[OsString],
     current_directory: &Path,
     timeout: Duration,
 ) -> Result<ProcessOutput> {
     let started = Instant::now();
-    let mut command = Command::new(program);
-    command
-        .args(arguments)
-        .current_dir(current_directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let deadline = started + timeout;
+    let mut command = materializer_command(script, arguments, current_directory);
     // SAFETY: setsid is async-signal-safe and touches no Rust state.
     unsafe {
         command.pre_exec(|| {
@@ -189,8 +194,13 @@ fn run_process(
     let pid = child.id() as i32;
     let stdout = child.stdout.take().expect("piped materializer stdout");
     let stderr = child.stderr.take().expect("piped materializer stderr");
-    let stdout = std::thread::spawn(move || bounded_read(stdout, MAX_STDOUT));
-    let stderr = std::thread::spawn(move || bounded_read(stderr, MAX_STDERR));
+    let terminal = Arc::new(AtomicBool::new(false));
+    let stdout_terminal = Arc::clone(&terminal);
+    let stderr_terminal = Arc::clone(&terminal);
+    let stdout =
+        std::thread::spawn(move || bounded_read(stdout, MAX_STDOUT, deadline, stdout_terminal));
+    let stderr =
+        std::thread::spawn(move || bounded_read(stderr, MAX_STDERR, deadline, stderr_terminal));
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -198,6 +208,7 @@ fn run_process(
             Ok(None) => {}
             Err(error) => {
                 stop_group(pid, &mut child);
+                terminal.store(true, Ordering::Release);
                 let _ = stdout.join();
                 let _ = stderr.join();
                 return Err(Error::from(error).context("wait for native materializer"));
@@ -212,6 +223,7 @@ fn run_process(
     // A helper may retain either pipe after the direct child exits. End the
     // isolated group before joining readers on every terminal path.
     stop_group(pid, &mut child);
+    terminal.store(true, Ordering::Release);
     let stdout = stdout
         .join()
         .map_err(|_| Error::new(Code::Io, "native materializer stdout reader failed"))??;
@@ -221,34 +233,110 @@ fn run_process(
     if timed_out {
         return Err(Error::new(Code::Timeout, "native materializer timed out"));
     }
+    if !stdout.eof || !stderr.eof {
+        return Err(Error::new(
+            Code::Timeout,
+            "native materializer descendant kept an output pipe open",
+        ));
+    }
+    if stdout.overflow || stderr.overflow {
+        return Err(Error::new(
+            Code::TooLarge,
+            "native materializer output exceeded its limit",
+        ));
+    }
     Ok(ProcessOutput {
         status: status.expect("completed materializer has an exit status"),
-        stdout,
-        stderr,
+        stdout: stdout.bytes,
+        stderr: stderr.bytes,
     })
 }
 
-fn bounded_read(mut input: impl Read, limit: usize) -> Result<Vec<u8>> {
+fn materializer_command(
+    script: &Path,
+    arguments: &[OsString],
+    current_directory: &Path,
+) -> Command {
+    let mut command = Command::new(PYTHON);
+    command
+        .arg("-I")
+        .arg("-B")
+        .arg(script)
+        .args(arguments)
+        .current_dir(current_directory)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn bounded_read(
+    mut input: impl Read + AsRawFd,
+    limit: usize,
+    deadline: Instant,
+    terminal: Arc<AtomicBool>,
+) -> Result<Captured> {
+    set_nonblocking(input.as_raw_fd())?;
     let mut kept = Vec::new();
     let mut buffer = [0u8; 8192];
     let mut overflow = false;
+    let mut terminal_seen = None;
     loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(Captured {
+                bytes: kept,
+                overflow,
+                eof: false,
+            });
         }
-        let room = limit.saturating_sub(kept.len());
-        kept.extend_from_slice(&buffer[..count.min(room)]);
-        overflow |= count > room;
+        if terminal.load(Ordering::Acquire) {
+            let seen = terminal_seen.get_or_insert(now);
+            if now.duration_since(*seen) >= PIPE_CLOSE_GRACE {
+                return Ok(Captured {
+                    bytes: kept,
+                    overflow,
+                    eof: false,
+                });
+            }
+        }
+        match input.read(&mut buffer) {
+            Ok(0) => {
+                return Ok(Captured {
+                    bytes: kept,
+                    overflow,
+                    eof: true,
+                });
+            }
+            Ok(count) => {
+                let room = limit.saturating_sub(kept.len());
+                kept.extend_from_slice(&buffer[..count.min(room)]);
+                overflow |= count > room;
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(POLL.min(deadline.saturating_duration_since(now)));
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    if overflow {
-        Err(Error::new(
-            Code::TooLarge,
-            "native materializer output exceeded its limit",
-        ))
-    } else {
-        Ok(kept)
+}
+
+fn set_nonblocking(descriptor: i32) -> Result<()> {
+    // SAFETY: fcntl is called for the live pipe descriptor owned by the reader.
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: F_SETFL changes only the status flags on the same live descriptor.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 fn stop_group(pid: i32, child: &mut std::process::Child) {
@@ -474,10 +562,10 @@ mod tests {
         directory
     }
 
-    fn script(source: &str) -> (tempfile::TempDir, PathBuf) {
+    fn python_script(source: &str) -> (tempfile::TempDir, PathBuf) {
         let directory = private_directory();
         let path = directory.path().join("materializer");
-        fs::write(&path, format!("#!/bin/sh\n{source}\n")).unwrap();
+        fs::write(&path, format!("#!/usr/bin/env python3\n{source}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         (directory, path)
     }
@@ -561,12 +649,12 @@ mod tests {
 
     #[test]
     fn process_requires_empty_stdout_and_utf8_stderr() {
-        let (_directory, path) = script("printf forbidden");
+        let (_directory, path) = python_script("import sys\nsys.stdout.write('forbidden')");
         let output =
             run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
         assert!(!output.stdout.is_empty());
 
-        let (_directory, path) = script("printf '\\377' >&2");
+        let (_directory, path) = python_script("import sys\nsys.stderr.buffer.write(b'\\xff')");
         let output =
             run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
         assert!(std::str::from_utf8(&output.stderr).is_err());
@@ -574,22 +662,19 @@ mod tests {
 
     #[test]
     fn timeout_stops_a_descendant_holding_the_output_pipe() {
-        let (_directory, path) = script("( while :; do sleep 1; done ) &\nexit 0");
+        let (_directory, path) = python_script(
+            "import os, time\nif os.fork() == 0:\n    time.sleep(10)\n    os._exit(0)\nos._exit(0)",
+        );
         let started = Instant::now();
-        let output = run_process(
-            &path,
-            &[],
-            path.parent().unwrap(),
-            Duration::from_millis(100),
-        )
-        .unwrap();
+        let output =
+            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
         assert!(output.status.success());
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn active_timeout_is_reported() {
-        let (_directory, path) = script("while :; do sleep 1; done");
+        let (_directory, path) = python_script("import time\ntime.sleep(10)");
         let error = run_process(
             &path,
             &[],
@@ -598,5 +683,64 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, Code::Timeout);
+    }
+
+    #[test]
+    fn an_escaped_session_cannot_hold_pipe_join_past_the_deadline() {
+        let (_directory, path) = python_script(
+            "import os, time\nif os.fork() == 0:\n    os.setsid()\n    time.sleep(1)\n    os._exit(0)\nos._exit(0)",
+        );
+        let started = Instant::now();
+        let error =
+            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.code, Code::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn materializer_uses_isolated_python_and_fixed_environment() {
+        let directory = private_directory();
+        let imported = directory.path().join("sitecustomize-loaded");
+        fs::write(
+            directory.path().join("sitecustomize.py"),
+            format!(
+                "from pathlib import Path\nPath({:?}).write_text('loaded')\n",
+                imported.display().to_string()
+            ),
+        )
+        .unwrap();
+        let script = directory.path().join("materializer");
+        fs::write(
+            &script,
+            "import os\nassert os.environ['PATH'] == '/usr/bin:/bin'\nassert 'PYTHONPATH' not in os.environ\nassert 'PYTHONHOME' not in os.environ\n",
+        )
+        .unwrap();
+        let output = run_process(&script, &[], directory.path(), Duration::from_secs(1)).unwrap();
+        assert!(output.status.success());
+        assert!(!imported.exists());
+
+        let command = materializer_command(&script, &[], directory.path());
+        assert_eq!(command.get_program(), PYTHON);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-I", "-B", script.to_str().unwrap()]
+        );
+        let environment: std::collections::BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.unwrap().to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            environment,
+            std::collections::BTreeMap::from([
+                ("LANG".into(), "C".into()),
+                ("LC_ALL".into(), "C".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ])
+        );
     }
 }
