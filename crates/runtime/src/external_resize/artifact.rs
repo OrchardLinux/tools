@@ -34,6 +34,11 @@ pub struct Driver {
     pub source_repository: String,
     pub source_revision: String,
     pub driver_revision: String,
+    pub driver_topics: [String; 4],
+    pub ios_package_sha256: String,
+    pub ios_worker_sha256: String,
+    pub orchard_recovery_revision: String,
+    pub storage_fence_sha256: String,
     pub target: Target,
 }
 
@@ -137,9 +142,137 @@ struct Manifest {
     source: ManifestSource,
     attestation: serde_json::Value,
     target: Target,
-    requirements: serde_json::Value,
-    artifacts: serde_json::Value,
+    requirements: ManifestRequirements,
+    artifacts: ManifestArtifacts,
     files: Vec<ManifestFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestArtifacts {
+    ios_package: ManifestIosPackage,
+    linux_worker: ManifestArtifact,
+    qualified_data_cli: ManifestArtifact,
+    qualified_mounted_reader: ManifestArtifact,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestIosPackage {
+    package_version: String,
+    path: String,
+    sha256: String,
+    worker_command: String,
+    identity_command: String,
+    worker_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestArtifact {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestRequirements {
+    driver_topics: DriverTopics,
+    recovery_identity: RecoveryIdentity,
+    recovery_storage_fence: RecoveryStorageFence,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DriverTopics {
+    #[serde(rename = "R1.1")]
+    r1_1: String,
+    #[serde(rename = "R1.2")]
+    r1_2: String,
+    #[serde(rename = "R1.3")]
+    r1_3: String,
+    #[serde(rename = "R1.4")]
+    r1_4: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryIdentity {
+    boot_id: RecoveryBootId,
+    bundle_role: String,
+    ecid: RecoveryEcid,
+    exact_keys: Vec<String>,
+    kind: String,
+    mode: String,
+    owner_uid: u32,
+    p105_source: RecoveryP105Source,
+    profile: String,
+    provider: RecoveryProvider,
+    publication: String,
+    record: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryBootId {
+    binding: String,
+    format: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryEcid {
+    binding: String,
+    maximum: u64,
+    minimum: u64,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryP105Source {
+    forbidden_mode_bits: String,
+    format: String,
+    link_count: u32,
+    owner_uid: u32,
+    path: String,
+    selection: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryProvider {
+    repository: String,
+    qualified_revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryStorageFence {
+    kind: String,
+    provider: RecoveryProvider,
+    source_path: String,
+    deployed_path: String,
+    sha256: String,
+    owner_uid: u32,
+    mode: String,
+    link_count: u32,
+    maximum_bytes: u64,
+    marker: RecoveryMarker,
+    publication: String,
+    bundle_role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryMarker {
+    path: String,
+    sha256: String,
+    bytes: u64,
+    owner_uid: u32,
+    mode: String,
+    link_count: u32,
 }
 
 #[derive(Deserialize)]
@@ -329,6 +462,20 @@ fn resolve_for(
         source_repository: manifest.source.repository,
         source_revision: manifest.source.revision,
         driver_revision: manifest.source.driver_revision,
+        driver_topics: [
+            manifest.requirements.driver_topics.r1_1,
+            manifest.requirements.driver_topics.r1_2,
+            manifest.requirements.driver_topics.r1_3,
+            manifest.requirements.driver_topics.r1_4,
+        ],
+        ios_package_sha256: manifest.artifacts.ios_package.sha256,
+        ios_worker_sha256: manifest.artifacts.ios_package.worker_sha256,
+        orchard_recovery_revision: manifest
+            .requirements
+            .recovery_identity
+            .provider
+            .qualified_revision,
+        storage_fence_sha256: manifest.requirements.recovery_storage_fence.sha256,
         target: manifest.target,
     })
 }
@@ -548,13 +695,75 @@ fn verify_manifest(
             "resize driver target geometry is invalid",
         ));
     }
-    if !manifest.attestation.is_object()
-        || !manifest.requirements.is_object()
-        || !manifest.artifacts.is_object()
-    {
+    if !manifest.attestation.is_object() {
         return Err(Error::new(
             Code::Format,
             "resize driver manifest metadata is not an object",
+        ));
+    }
+    let identity = &manifest.requirements.recovery_identity;
+    let fence = &manifest.requirements.recovery_storage_fence;
+    let topics = &manifest.requirements.driver_topics;
+    let topic_pins = [&topics.r1_1, &topics.r1_2, &topics.r1_3, &topics.r1_4];
+    if topic_pins.iter().any(|pin| !full_revision(pin))
+        || topic_pins.iter().collect::<BTreeSet<_>>().len() != topic_pins.len()
+        || topics.r1_4 != manifest.source.driver_revision
+    {
+        return Err(Error::new(
+            Code::Format,
+            "resize driver topic pins are invalid",
+        ));
+    }
+    if identity.kind != "orchard.recovery-identity.v1"
+        || identity.record != "/run/orchard/identity.json"
+        || identity.exact_keys != ["profile", "ecid", "boot_id"]
+        || identity.profile != "p105ap"
+        || identity.owner_uid != 0
+        || identity.mode != "0600"
+        || identity.publication != "before-usb-gadget-bind"
+        || identity.bundle_role != "consumer"
+        || identity.boot_id.binding != "current-boot"
+        || identity.boot_id.format != "canonical-uuid"
+        || identity.ecid.binding != "tools-dfu-selected-unit"
+        || identity.ecid.minimum != 1
+        || identity.ecid.maximum != u64::MAX
+        || identity.ecid.kind != "integer"
+        || identity.p105_source.forbidden_mode_bits != "0022"
+        || identity.p105_source.format != "lowercase-hex-newline"
+        || identity.p105_source.link_count != 1
+        || identity.p105_source.owner_uid != 0
+        || identity.p105_source.path != "/install/ecid"
+        || identity.p105_source.selection != "orchard-tools-dfu-ecid"
+        || identity.provider.repository != "OrchardLinux/orchard"
+        || !full_revision(&identity.provider.qualified_revision)
+    {
+        return Err(Error::new(
+            Code::Format,
+            "resize driver recovery identity contract is invalid",
+        ));
+    }
+    if fence.kind != "orchard.recovery-storage-fence.v1"
+        || fence.provider.repository != "OrchardLinux/orchard"
+        || fence.provider.qualified_revision != identity.provider.qualified_revision
+        || fence.source_path != "runtime/recovery/storage-fence"
+        || fence.deployed_path != "/install/storage-fence"
+        || !full_sha256(&fence.sha256)
+        || fence.owner_uid != 0
+        || fence.mode != "0755"
+        || fence.link_count != 1
+        || fence.maximum_bytes != 65_536
+        || fence.marker.path != "/run/orchard/storage-ready"
+        || fence.marker.sha256 != "ed1a545bb85e55816bbf9566b028b2a0bc456b88f49f6f266c0401048824194b"
+        || fence.marker.bytes != 6
+        || fence.marker.owner_uid != 0
+        || fence.marker.mode != "0644"
+        || fence.marker.link_count != 1
+        || fence.publication != "before-recovery-transport"
+        || fence.bundle_role != "consumer"
+    {
+        return Err(Error::new(
+            Code::Format,
+            "resize driver recovery storage fence contract is invalid",
         ));
     }
     if manifest.files.is_empty() || manifest.files.len() > MAX_FILES {
@@ -673,6 +882,48 @@ fn verify_manifest(
             "resize driver entrypoint is missing or not executable",
         ));
     }
+    if manifest.artifacts.ios_package.package_version != "0.1"
+        || manifest.artifacts.ios_package.worker_command != "session start-bound"
+        || manifest.artifacts.ios_package.identity_command != "identity-bound"
+    {
+        return Err(Error::new(
+            Code::Format,
+            "resize driver iOS package metadata is unqualified",
+        ));
+    }
+    let artifacts = [
+        (
+            &manifest.artifacts.ios_package.path,
+            &manifest.artifacts.ios_package.sha256,
+        ),
+        (
+            &manifest.artifacts.linux_worker.path,
+            &manifest.artifacts.linux_worker.sha256,
+        ),
+        (
+            &manifest.artifacts.qualified_data_cli.path,
+            &manifest.artifacts.qualified_data_cli.sha256,
+        ),
+        (
+            &manifest.artifacts.qualified_mounted_reader.path,
+            &manifest.artifacts.qualified_mounted_reader.sha256,
+        ),
+    ];
+    for (path, digest) in artifacts {
+        let listed = manifest.files.iter().find(|file| &file.path == path);
+        if listed.is_none_or(|file| &file.sha256 != digest) {
+            return Err(Error::new(
+                Code::Format,
+                format!("resize driver artifact {path} differs from its file inventory"),
+            ));
+        }
+    }
+    if !full_sha256(&manifest.artifacts.ios_package.worker_sha256) {
+        return Err(Error::new(
+            Code::Format,
+            "resize driver iOS worker hash is invalid",
+        ));
+    }
     for member in members {
         match member.kind {
             MemberKind::File if !expected_files.contains(&member.path) => {
@@ -701,6 +952,13 @@ fn verify_manifest(
 fn full_revision(revision: &str) -> bool {
     revision.len() == 40
         && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn full_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
@@ -1047,8 +1305,54 @@ mod tests {
                 "ios_build": "13G36", "capacity_bytes": 64_000_000_000u64,
                 "data_target_bytes": 40u64 << 30,
             },
-            "requirements": {},
-            "artifacts": {},
+            "requirements": {
+                "driver_topics": {
+                    "R1.1": "1".repeat(40), "R1.2": "2".repeat(40),
+                    "R1.3": "3".repeat(40), "R1.4": "b".repeat(40),
+                },
+                "recovery_identity": {
+                    "boot_id": {"binding": "current-boot", "format": "canonical-uuid"},
+                    "bundle_role": "consumer",
+                    "ecid": {
+                        "binding": "tools-dfu-selected-unit", "maximum": u64::MAX,
+                        "minimum": 1, "type": "integer",
+                    },
+                    "exact_keys": ["profile", "ecid", "boot_id"],
+                    "kind": "orchard.recovery-identity.v1", "mode": "0600", "owner_uid": 0,
+                    "p105_source": {
+                        "forbidden_mode_bits": "0022", "format": "lowercase-hex-newline",
+                        "link_count": 1, "owner_uid": 0, "path": "/install/ecid",
+                        "selection": "orchard-tools-dfu-ecid",
+                    },
+                    "profile": "p105ap",
+                    "provider": {"repository": "OrchardLinux/orchard", "qualified_revision": "d".repeat(40)},
+                    "publication": "before-usb-gadget-bind", "record": "/run/orchard/identity.json",
+                },
+                "recovery_storage_fence": {
+                    "kind": "orchard.recovery-storage-fence.v1",
+                    "provider": {"repository": "OrchardLinux/orchard", "qualified_revision": "d".repeat(40)},
+                    "source_path": "runtime/recovery/storage-fence",
+                    "deployed_path": "/install/storage-fence", "sha256": "e".repeat(64),
+                    "owner_uid": 0, "mode": "0755", "link_count": 1, "maximum_bytes": 65536,
+                    "marker": {
+                        "path": "/run/orchard/storage-ready",
+                        "sha256": "ed1a545bb85e55816bbf9566b028b2a0bc456b88f49f6f266c0401048824194b",
+                        "bytes": 6, "owner_uid": 0, "mode": "0644", "link_count": 1,
+                    },
+                    "publication": "before-recovery-transport", "bundle_role": "consumer",
+                },
+            },
+            "artifacts": {
+                "ios_package": {
+                    "package_version": "0.1", "path": "host/orchard_driver.py",
+                    "sha256": sha256(b"# driver\n"), "worker_command": "session start-bound",
+                    "identity_command": "identity-bound",
+                    "worker_sha256": "c".repeat(64),
+                },
+                "linux_worker": {"path": "host/orchard_driver.py", "sha256": sha256(b"# driver\n")},
+                "qualified_data_cli": {"path": "driver/resize-hfs", "sha256": sha256(b"#!/bin/sh\n")},
+                "qualified_mounted_reader": {"path": "host/orchard_driver.py", "sha256": sha256(b"# driver\n")},
+            },
             "files": listed,
         });
         edit_manifest(&mut manifest);
@@ -1133,6 +1437,17 @@ mod tests {
         assert_eq!(driver.source_repository, "shaynelegault/resize-hfs");
         assert_eq!(driver.source_revision, "a".repeat(40));
         assert_eq!(driver.driver_revision, "b".repeat(40));
+        assert_eq!(
+            driver.driver_topics,
+            [
+                "1".repeat(40),
+                "2".repeat(40),
+                "3".repeat(40),
+                "b".repeat(40)
+            ]
+        );
+        assert_eq!(driver.orchard_recovery_revision, "d".repeat(40));
+        assert_eq!(driver.storage_fence_sha256, "e".repeat(64));
         assert_eq!(driver.target.product, "iPad2,5");
         assert_eq!(fs::read(&driver.entrypoint).unwrap(), b"#!/bin/sh\n");
         assert_eq!(fixture.resolve().unwrap().entrypoint, driver.entrypoint);
@@ -1297,6 +1612,39 @@ mod tests {
             &[],
         );
         assert_eq!(wrong_hash.resolve().unwrap_err().code, Code::Format);
+
+        let different_recovery_revisions = fixture(
+            |manifest| {
+                manifest["requirements"]["recovery_storage_fence"]["provider"]
+                    ["qualified_revision"] = "f".repeat(40).into()
+            },
+            |_| {},
+            &[],
+        );
+        assert_eq!(
+            different_recovery_revisions.resolve().unwrap_err().code,
+            Code::Format
+        );
+
+        let wrong_package_identity = fixture(
+            |manifest| manifest["artifacts"]["ios_package"]["identity_command"] = "other".into(),
+            |_| {},
+            &[],
+        );
+        assert_eq!(
+            wrong_package_identity.resolve().unwrap_err().code,
+            Code::Format
+        );
+
+        let wrong_driver_topics = fixture(
+            |manifest| manifest["requirements"]["driver_topics"]["R1.4"] = "3".repeat(40).into(),
+            |_| {},
+            &[],
+        );
+        assert_eq!(
+            wrong_driver_topics.resolve().unwrap_err().code,
+            Code::Format
+        );
     }
 
     /// Release acceptance uses the exact produced archive instead of a
