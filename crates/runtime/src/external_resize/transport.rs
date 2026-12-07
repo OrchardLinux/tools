@@ -397,9 +397,35 @@ impl SshTransport {
     pub fn admit_with(&self, runner: &mut impl SshRunner) -> Result<Admission> {
         match self.kind {
             Kind::Ios => self.admit_ios(runner),
-            Kind::RecoveryPinned => self.admit_pinned_recovery(runner),
+            Kind::RecoveryPinned => self.admit_pinned_recovery(runner, COMMAND_TIMEOUT),
             Kind::RecoveryLearnAfterIdentity => self.admit_learning_recovery(runner),
         }
+    }
+
+    /// Admits a provider-pinned native recovery endpoint within the caller's
+    /// remaining deadline. Other SSH roles keep their own admission flows.
+    pub fn admit_pinned(&self, timeout: Duration) -> Result<Admission> {
+        self.admit_pinned_with(timeout, &mut ProcessRunner)
+    }
+
+    pub fn admit_pinned_with(
+        &self,
+        timeout: Duration,
+        runner: &mut impl SshRunner,
+    ) -> Result<Admission> {
+        if self.kind != Kind::RecoveryPinned {
+            return Err(Error::new(
+                Code::Refused,
+                "this SSH transport is not a provider-pinned recovery endpoint",
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(Error::new(
+                Code::InvalidInput,
+                "the pinned recovery SSH deadline is zero",
+            ));
+        }
+        self.admit_pinned_recovery(runner, timeout)
     }
 
     /// Reopens the protected SSH records and returns only public digests.
@@ -731,13 +757,17 @@ impl SshTransport {
         Ok(Admission::Opened)
     }
 
-    fn admit_pinned_recovery(&self, runner: &mut impl SshRunner) -> Result<Admission> {
+    fn admit_pinned_recovery(
+        &self,
+        runner: &mut impl SshRunner,
+        timeout: Duration,
+    ) -> Result<Admission> {
         require_known_host(&self.known_hosts, &self.alias)?;
         if !checked_run(
             runner,
             &self.probe(false),
             false,
-            COMMAND_TIMEOUT,
+            timeout,
             "probe pinned recovery SSH",
         )? {
             return Err(Error::new(
@@ -2119,6 +2149,25 @@ mod tests {
         assert!(!fake.calls[0]
             .argv
             .contains(&"StrictHostKeyChecking=accept-new".into()));
+
+        let mut bounded = Fake {
+            answers: vec![CommandOutcome::Success],
+            ..Fake::default()
+        };
+        assert_eq!(
+            transport
+                .admit_pinned_with(Duration::from_secs(7), &mut bounded)
+                .unwrap(),
+            Admission::Pinned
+        );
+        assert_eq!(bounded.calls[0].timeout, Duration::from_secs(7));
+        assert_eq!(
+            transport
+                .admit_pinned_with(Duration::ZERO, &mut bounded)
+                .unwrap_err()
+                .code,
+            Code::InvalidInput
+        );
     }
 
     #[test]
