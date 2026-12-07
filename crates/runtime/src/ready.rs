@@ -591,6 +591,12 @@ impl QualificationFrames {
                 })?;
                 return validate_session(encoded, boot_id, ready_path).map(Some);
             }
+            if line.starts_with("ORCHARD SESSION READY ") {
+                return Err(QualificationError::new(
+                    QualificationClass::Evidence,
+                    "the installed system emitted an unsupported session evidence version",
+                ));
+            }
         }
         if self.pending.len() > MAX_SERIAL_LINE {
             return Err(QualificationError::new(
@@ -1022,10 +1028,10 @@ mod tests {
         let wire = format!(
             "{READY_PREFIX}{BOOT}\nORCHARD SESSION READY 1 {encoded}\n"
         );
-        assert!(QualificationFrames::default()
+        let error = QualificationFrames::default()
             .push(wire.as_bytes(), READY_PATH)
-            .unwrap()
-            .is_none());
+            .unwrap_err();
+        assert_eq!(error.class, QualificationClass::Evidence);
     }
 
     #[test]
