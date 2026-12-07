@@ -107,6 +107,9 @@ pub enum InstallBridge {
         operation: Operation,
         route: String,
     },
+    InspectionRequired {
+        operation: Operation,
+    },
 }
 
 /// The real implementation calls [`super::protocol::prepare`], retains the
@@ -369,6 +372,15 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
                     operation: Operation::OrchardInstall,
                     route,
                 })
+            }
+            Entry::InspectionRequired { receipt_sha256 } => {
+                self.store.block_entry(
+                    Operation::OrchardInstall,
+                    EntryInspectionBinding { receipt_sha256 },
+                )?;
+                return Ok(InstallBridge::InspectionRequired {
+                    operation: Operation::OrchardInstall,
+                });
             }
         };
         let binding = self
@@ -1775,6 +1787,9 @@ mod tests {
             InstallBridge::HandoffRequired { route, .. } => {
                 panic!("unexpected install handoff through {route}")
             }
+            InstallBridge::InspectionRequired { .. } => {
+                panic!("unexpected uncertain install entry")
+            }
         };
         assert!(!guard.completed().unwrap());
         let journal = guard.journal().unwrap();
@@ -1855,6 +1870,35 @@ mod tests {
             reopened.into_install_guard().unwrap(),
             InstallBridge::Ready(_)
         ));
+    }
+
+    #[test]
+    fn uncertain_install_entry_is_durable_before_guard_transfer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.inspection_once = Some(Operation::OrchardInstall);
+        let driver_io = FakeDriver::new(binding.clone());
+        let mut coordinator = setup(&temporary, &binding, &driver, backend, driver_io);
+
+        assert_eq!(
+            coordinator.run_until_install().unwrap(),
+            Progress::ReadyForInstall
+        );
+        assert!(matches!(
+            coordinator.into_install_guard().unwrap(),
+            InstallBridge::InspectionRequired {
+                operation: Operation::OrchardInstall,
+            }
+        ));
+
+        let reopened = Store::open(&temporary.path().join("run"), &binding).unwrap();
+        assert_eq!(reopened.journal().outcome, RunOutcome::InspectionRequired);
+        let phase = reopened.current().unwrap();
+        assert_eq!(phase.operation, Operation::OrchardInstall);
+        assert!(phase.entry_inspection.is_some());
+        assert!(phase.attempts.is_empty());
     }
 
     #[test]
