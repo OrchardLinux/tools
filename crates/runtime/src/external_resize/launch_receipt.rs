@@ -144,7 +144,17 @@ pub fn persist(
                     "the autonomous launch receipt contains different evidence",
                 ));
             }
-            Ok(stored)
+            // A prior caller can fail after publishing the complete inode but
+            // before syncing the directory. An equal retry closes that
+            // durability window and then proves the named file stayed equal.
+            sync_dir(directory)?;
+            let durable = decode(&read_bounded(&path)?)?;
+            if durable != expected {
+                return Err(device_changed(
+                    "the autonomous launch receipt changed during durability repair",
+                ));
+            }
+            Ok(durable)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             persist_new(directory, &path, &expected)?;
@@ -397,9 +407,12 @@ fn validate_receipt(receipt: &QualificationReceipt) -> Result<()> {
             "the autonomous launch receipt names different Linux boots",
         ));
     }
-    if receipt.readiness.shell_pid == 0 {
+    if receipt.readiness.shell_pid == 0
+        || receipt.readiness.shell_uid == 0
+        || receipt.readiness.wayland_socket_uid == 0
+    {
         return Err(format_error(
-            "the autonomous launch receipt has no desktop shell PID",
+            "the autonomous launch receipt has invalid desktop ownership",
         ));
     }
     require_absolute(&receipt.readiness.wayland_socket, "Wayland socket")?;

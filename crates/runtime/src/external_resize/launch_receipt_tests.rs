@@ -545,6 +545,12 @@ fn reopen_rejects_journal_route_proxy_boot_and_mount_swaps() {
             value.mounts.root.filesystem = "vfat".into();
             value
         },
+        {
+            let mut value = original.clone();
+            value.readiness.shell_uid = 0;
+            value.readiness.wayland_socket_uid = 0;
+            value
+        },
     ] {
         let mut sealed = changed;
         sealed.receipt_sha256 = receipt_digest(&sealed).unwrap();
@@ -624,7 +630,8 @@ fn persistence_failures_leave_absent_or_complete_evidence() {
     )
     .is_err());
     assert_eq!(
-        open(&published_directory, published_store.journal()).unwrap(),
+        persist(&published_directory, published_store.journal(), &launch()).unwrap(),
         published_receipt
     );
+    assert_eq!(open(&published_directory, published_store.journal()).unwrap(), published_receipt);
 }
