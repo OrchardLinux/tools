@@ -7,7 +7,7 @@
 use crate::discovery::location;
 use crate::error::{Fault, Kind};
 use crate::{Device, Mode};
-use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, Out, Recipient};
+use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
 use nusb::MaybeFuture;
 use std::time::{Duration, Instant};
 
@@ -45,9 +45,32 @@ pub(crate) trait Usb {
     ) -> Result<Vec<u8>, Fault>;
     /// Sends all of `data` on the protocol's bulk OUT endpoint.
     fn bulk_out(&mut self, data: &[u8], timeout: Duration) -> Result<(), Fault>;
+    /// Claims another interface for one bounded bulk IN transfer, restoring
+    /// its output alternate setting and releasing it before returning.
+    fn bulk_in_once(
+        &mut self,
+        interface: u8,
+        input_alt: u8,
+        output_alt: u8,
+        endpoint: u8,
+        maximum: usize,
+        timeout: Duration,
+    ) -> Result<BulkInResult, Fault>;
     /// Resets the device's port. The device enumerates again afterwards, so
     /// this handle is of no further use.
     fn reset(&mut self) -> Result<(), Fault>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkInOutcome {
+    Complete,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BulkInResult {
+    pub data: Vec<u8>,
+    pub outcome: BulkInOutcome,
 }
 
 pub(crate) trait Serial {
@@ -198,6 +221,59 @@ impl Usb for Port {
         Ok(())
     }
 
+    fn bulk_in_once(
+        &mut self,
+        interface_number: u8,
+        input_alt: u8,
+        output_alt: u8,
+        endpoint_address: u8,
+        maximum: usize,
+        timeout: Duration,
+    ) -> Result<BulkInResult, Fault> {
+        if endpoint_address & 0x80 == 0 {
+            return Err(Fault::invalid(
+                "a bulk IN endpoint has its direction bit set",
+            ));
+        }
+        if maximum == 0 || maximum > u32::MAX as usize {
+            return Err(Fault::invalid(
+                "the bulk IN maximum is 1 through 4294967295 bytes",
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(Fault::invalid("the bulk IN timeout is greater than zero"));
+        }
+
+        let interface = self
+            .device
+            .detach_and_claim_interface(interface_number)
+            .wait()?;
+        if let Err(error) = interface.set_alt_setting(input_alt).wait() {
+            let _ = interface.release().wait();
+            return Err(error.into());
+        }
+
+        let transfer = (|| {
+            let mut endpoint = interface.endpoint::<Bulk, In>(endpoint_address)?;
+            let completion = endpoint.transfer_blocking(Buffer::new(maximum), timeout);
+            let outcome = match completion.status {
+                Ok(()) => BulkInOutcome::Complete,
+                Err(nusb::transfer::TransferError::Cancelled) => BulkInOutcome::TimedOut,
+                Err(error) => return Err(Fault::from(error)),
+            };
+            Ok(BulkInResult {
+                data: completion.buffer.into_vec(),
+                outcome,
+            })
+        })();
+
+        let restored = interface.set_alt_setting(output_alt).wait();
+        let released = interface.release().wait();
+        restored.map_err(Fault::from)?;
+        released.map_err(Fault::from)?;
+        transfer
+    }
+
     fn reset(&mut self) -> Result<(), Fault> {
         self.bulk = None;
         match self.device.reset().wait() {
@@ -223,6 +299,14 @@ pub(crate) mod fake {
         Out(Request, Vec<u8>),
         In(Request, u16),
         Bulk(Vec<u8>),
+        BulkInOnce {
+            interface: u8,
+            input_alt: u8,
+            output_alt: u8,
+            endpoint: u8,
+            maximum: usize,
+            timeout: Duration,
+        },
         Reset,
     }
 
@@ -284,6 +368,30 @@ pub(crate) mod fake {
         fn bulk_out(&mut self, data: &[u8], _: Duration) -> Result<(), Fault> {
             self.log.borrow_mut().push(Op::Bulk(data.to_vec()));
             Ok(())
+        }
+
+        fn bulk_in_once(
+            &mut self,
+            interface: u8,
+            input_alt: u8,
+            output_alt: u8,
+            endpoint: u8,
+            maximum: usize,
+            timeout: Duration,
+        ) -> Result<BulkInResult, Fault> {
+            self.log.borrow_mut().push(Op::BulkInOnce {
+                interface,
+                input_alt,
+                output_alt,
+                endpoint,
+                maximum,
+                timeout,
+            });
+            self.transfer()?;
+            Ok(BulkInResult {
+                data: Vec::new(),
+                outcome: BulkInOutcome::TimedOut,
+            })
         }
 
         fn reset(&mut self) -> Result<(), Fault> {

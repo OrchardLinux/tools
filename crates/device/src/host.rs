@@ -9,7 +9,7 @@ use orchard_cache::store::Store;
 use orchard_usb::dfu::{Dfu, Pwned, Status};
 use orchard_usb::m1n1::Proxy;
 use orchard_usb::pongo::{Output, Pongo};
-use orchard_usb::recovery::Recovery;
+use orchard_usb::recovery::{ConsoleDrainRequest, ConsoleDrainResult, Recovery};
 use orchard_usb::{Device, Discovery, Error, Sent};
 use std::time::Duration;
 
@@ -103,6 +103,7 @@ pub trait RecoveryMode {
     fn send(&mut self, image: &[u8], timeout: Duration) -> Result<(), Error>;
     fn command(&mut self, command: &str, timeout: Duration) -> Result<Sent, Error>;
     fn getenv(&mut self, name: &str, timeout: Duration) -> Result<String, Error>;
+    fn drain_console(&mut self, request: ConsoleDrainRequest) -> Result<ConsoleDrainResult, Error>;
 }
 
 impl RecoveryMode for Recovery {
@@ -114,6 +115,9 @@ impl RecoveryMode for Recovery {
     }
     fn getenv(&mut self, name: &str, timeout: Duration) -> Result<String, Error> {
         Recovery::getenv(self, name, timeout)
+    }
+    fn drain_console(&mut self, request: ConsoleDrainRequest) -> Result<ConsoleDrainResult, Error> {
+        Recovery::drain_console(self, request)
     }
 }
 
@@ -281,7 +285,10 @@ mod tests {
     fn gaster_abort_default_on_linux_only_and_never_over_a_set_value() {
         assert_eq!(abort_default(true), None);
         let linux = abort_default(false);
-        assert_eq!(linux, cfg!(target_os = "linux").then_some(("ORCHARD_GASTER_ABORT_MAX", "0")));
+        assert_eq!(
+            linux,
+            cfg!(target_os = "linux").then_some(("ORCHARD_GASTER_ABORT_MAX", "0"))
+        );
         assert!(left_dfu("gaster: tool exited with exit status: 3"));
     }
 }

@@ -5,7 +5,7 @@
 //! strings in vendor control requests; iBoot answers `getenv` on the
 //! matching IN request.
 use crate::error::{During, Fault};
-use crate::wire::{Deadline, Port, Request, Target, Usb};
+use crate::wire::{BulkInOutcome, Deadline, Port, Request, Target, Usb};
 use crate::{Device, Error, Mode, Sent};
 use std::time::Duration;
 
@@ -15,6 +15,31 @@ const TRANSFER: usize = 0x8000;
 /// A device in recovery mode.
 pub struct Recovery {
     usb: Box<dyn Usb>,
+}
+
+/// One bounded read of iBoot's auxiliary console interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleDrainRequest {
+    pub interface: u8,
+    pub input_alt: u8,
+    pub output_alt: u8,
+    pub bulk_in_endpoint: u8,
+    pub bytes_maximum: usize,
+    pub timeout: Duration,
+}
+
+/// How the bounded console transfer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleDrainOutcome {
+    Complete,
+    TimedOut,
+}
+
+/// Bytes observed during a bounded console transfer and its terminal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleDrainResult {
+    pub data: Vec<u8>,
+    pub outcome: ConsoleDrainOutcome,
 }
 
 fn vendor(target: Target, request: u8) -> Request {
@@ -68,6 +93,42 @@ impl Recovery {
     pub fn getenv(&mut self, name: &str, timeout: Duration) -> Result<String, Error> {
         self.read_variable(name, &Deadline::after(timeout))
             .during("recovery getenv")
+    }
+
+    /// Selects the console input alternate setting, reads once, restores the
+    /// output setting, and explicitly releases the interface.
+    pub fn drain_console(
+        &mut self,
+        request: ConsoleDrainRequest,
+    ) -> Result<ConsoleDrainResult, Error> {
+        if request.bulk_in_endpoint & 0x80 == 0 {
+            return Err(Fault::invalid("a console endpoint must be bulk IN")
+                .during("recovery console drain"));
+        }
+        if request.bytes_maximum == 0 || request.timeout.is_zero() {
+            return Err(
+                Fault::invalid("a console drain needs a positive byte limit and timeout")
+                    .during("recovery console drain"),
+            );
+        }
+        let result = self
+            .usb
+            .bulk_in_once(
+                request.interface,
+                request.input_alt,
+                request.output_alt,
+                request.bulk_in_endpoint,
+                request.bytes_maximum,
+                request.timeout,
+            )
+            .during("recovery console drain")?;
+        Ok(ConsoleDrainResult {
+            data: result.data,
+            outcome: match result.outcome {
+                BulkInOutcome::Complete => ConsoleDrainOutcome::Complete,
+                BulkInOutcome::TimedOut => ConsoleDrainOutcome::TimedOut,
+            },
+        })
     }
 
     fn send_image(&mut self, image: &[u8], deadline: &Deadline) -> Result<(), Fault> {
@@ -226,5 +287,70 @@ mod tests {
             ]
         );
         assert_eq!(r.getenv("a b", LONG).unwrap_err().kind, Kind::Invalid);
+    }
+
+    #[test]
+    fn bounded_console_drain_uses_exact_interface_and_endpoint() {
+        let (mut r, log) = recovery(FakeUsb::default());
+        let request = ConsoleDrainRequest {
+            interface: 1,
+            input_alt: 1,
+            output_alt: 0,
+            bulk_in_endpoint: 0x81,
+            bytes_maximum: 4096,
+            timeout: Duration::from_millis(250),
+        };
+        assert_eq!(
+            r.drain_console(request).unwrap(),
+            ConsoleDrainResult {
+                data: Vec::new(),
+                outcome: ConsoleDrainOutcome::TimedOut,
+            }
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec![Op::BulkInOnce {
+                interface: 1,
+                input_alt: 1,
+                output_alt: 0,
+                endpoint: 0x81,
+                maximum: 4096,
+                timeout: Duration::from_millis(250),
+            }]
+        );
+    }
+
+    #[test]
+    fn invalid_console_drain_sends_nothing() {
+        let (mut r, log) = recovery(FakeUsb::default());
+        for request in [
+            ConsoleDrainRequest {
+                interface: 1,
+                input_alt: 1,
+                output_alt: 0,
+                bulk_in_endpoint: 1,
+                bytes_maximum: 4096,
+                timeout: Duration::from_millis(250),
+            },
+            ConsoleDrainRequest {
+                interface: 1,
+                input_alt: 1,
+                output_alt: 0,
+                bulk_in_endpoint: 0x81,
+                bytes_maximum: 0,
+                timeout: Duration::from_millis(250),
+            },
+            ConsoleDrainRequest {
+                interface: 1,
+                input_alt: 1,
+                output_alt: 0,
+                bulk_in_endpoint: 0x81,
+                bytes_maximum: 4096,
+                timeout: Duration::ZERO,
+            },
+        ] {
+            assert_eq!(r.drain_console(request).unwrap_err().kind, Kind::Invalid);
+        }
+        assert!(log.borrow().is_empty());
     }
 }
