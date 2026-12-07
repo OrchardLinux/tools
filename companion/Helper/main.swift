@@ -259,6 +259,9 @@ final class Server: @unchecked Sendable {
         let source = DeviceSource(path: "/dev/disk0", fixtureSectorSize: nil, writesEnabled: true)
         engine = try DeviceEngine(source: source, directory: URL(fileURLWithPath: journalDirectory),
                                   executable: URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path)
+        // Each system snapshot check, with what it read (every snapshot's markers and
+        // parse notes): a refused removal can be diagnosed from this log alone.
+        engine.log = { log($0) }
     }
 
     func run() throws {
