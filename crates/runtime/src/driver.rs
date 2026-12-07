@@ -329,13 +329,16 @@ fn launcher_job(
     }
 }
 
-fn gate_guarded_launch(event: Event, complete: impl FnOnce() -> Result<()>) -> Event {
+fn gate_guarded_launch(
+    event: Event,
+    complete: impl FnOnce() -> Result<()>,
+) -> std::result::Result<Event, String> {
     if event != Event::LaunchInstalled {
-        return event;
+        return Ok(event);
     }
     match complete() {
-        Ok(()) => Event::LaunchInstalled,
-        Err(error) => Event::ChainFailed(error.to_string()),
+        Ok(()) => Ok(Event::LaunchInstalled),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -367,7 +370,14 @@ impl<O: Observer> Driver<O> {
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         let event = match &self.install_guard {
-            Some(guard) => gate_guarded_launch(event, || guard.require_complete()),
+            Some(guard) => match gate_guarded_launch(event, || guard.require_complete()) {
+                Ok(event) => event,
+                Err(error) => {
+                    self.observer.problem(&format!("failed: {error}"));
+                    self.observer.changed(&flow);
+                    return flow;
+                }
+            },
             None => event,
         };
         // Failures carry their reason only in the event: keep it.
@@ -1030,17 +1040,21 @@ mod launch_tests {
     }
 
     #[test]
-    fn guarded_post_install_launch_requires_durable_completion() {
+    fn guarded_starting_launch_returns_before_the_flow_step() {
         let blocked = gate_guarded_launch(Event::LaunchInstalled, || {
             Err(orchard_cache::Error::new(
                 orchard_cache::Code::Refused,
                 "the install journal is incomplete",
             ))
-        });
-        assert!(matches!(blocked, Event::ChainFailed(reason) if reason.contains("incomplete")));
-        assert_eq!(gate_guarded_launch(Event::LaunchInstalled, || Ok(())), Event::LaunchInstalled);
+        })
+        .unwrap_err();
+        assert!(blocked.contains("incomplete"), "{blocked}");
         assert_eq!(
-            gate_guarded_launch(Event::Continue, || panic!("other events do not inspect the journal")),
+            gate_guarded_launch(Event::LaunchInstalled, || Ok(())).unwrap(),
+            Event::LaunchInstalled
+        );
+        assert_eq!(
+            gate_guarded_launch(Event::Continue, || panic!("other events do not inspect the journal")).unwrap(),
             Event::Continue
         );
     }

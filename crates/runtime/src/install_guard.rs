@@ -2,10 +2,10 @@
 
 use crate::external_resize::convert::{self, CollectedTicket};
 use crate::external_resize::journal::{
-    DispatchBinding, IdentityBinding, InstallLayoutBinding, Journal, Operation, Phase, PhaseState,
-    RunOutcome, Store, TargetBinding, TerminalBinding, TerminalOutcome,
+    Attempt, DispatchBinding, IdentityBinding, InstallLayoutBinding, Journal, Operation, Phase,
+    PhaseState, RunOutcome, Store, TargetBinding, TerminalBinding, TerminalOutcome,
 };
-use crate::install_plan_digest::{Guard as DigestGuard, State as DigestState};
+use crate::install_plan_digest::Guard as DigestGuard;
 use orchard_boards::install_plan::Layout;
 use orchard_cache::{Code, Error, Result};
 use orchard_usb::install::{Info, Phase as ReceiverPhase, Session};
@@ -29,6 +29,7 @@ struct State {
     digest: Option<DigestGuard>,
     payload: Option<Vec<u8>>,
     durable_complete: bool,
+    finish_failed: bool,
 }
 
 #[derive(Debug)]
@@ -47,6 +48,7 @@ struct TestJournal {
     terminal: Option<TerminalBinding>,
     outcome: RunOutcome,
     starts: usize,
+    finish_failure: bool,
 }
 
 #[cfg(test)]
@@ -59,6 +61,7 @@ impl TestJournal {
             terminal: None,
             outcome: RunOutcome::Active,
             starts: 0,
+            finish_failure: false,
         }
     }
 
@@ -117,6 +120,12 @@ impl TestJournal {
         self.terminal = Some(terminal);
         self.state = PhaseState::Completed;
         self.outcome = RunOutcome::Completed;
+        if self.finish_failure {
+            return Err(Error::new(
+                Code::Io,
+                "simulated failure after the terminal journal mutation",
+            ));
+        }
         Ok(())
     }
 }
@@ -143,6 +152,7 @@ impl InstallGuard {
                 digest,
                 payload: None,
                 durable_complete,
+                finish_failed: false,
             })),
         }
     }
@@ -167,6 +177,9 @@ impl InstallGuard {
             ));
         }
         validate_identity(&identity)?;
+        if journal.outcome == RunOutcome::Completed {
+            validate_completed_identity(phase, &identity)?;
+        }
         let digest = journal
             .install_layout
             .as_ref()
@@ -183,6 +196,7 @@ impl InstallGuard {
                 digest,
                 payload: None,
                 durable_complete,
+                finish_failed: false,
             })),
         })
     }
@@ -217,6 +231,7 @@ impl InstallGuard {
         A: FnOnce(&CollectedTicket, &TargetBinding, &Layout, &[u8]) -> Result<InstallLayoutBinding>,
     {
         let mut state = self.lock()?;
+        require_unpoisoned(&state)?;
         validate(&state.ticket, &state.target, layout)?;
         if let Some(payload) = &state.payload {
             return Ok(payload.clone());
@@ -245,6 +260,7 @@ impl InstallGuard {
     /// restores the journal's running phase before completion can be accepted.
     pub fn observe_info(&self, info: &Info) -> Result<()> {
         let mut state = self.lock()?;
+        require_unpoisoned(&state)?;
         if state.digest.is_none() {
             if let Some(layout) = state.journal.layout() {
                 state.digest = Some(DigestGuard::from_sha256(&layout.plan_sha256)?);
@@ -302,6 +318,7 @@ impl InstallGuard {
     /// OrchardInstall before the flow is allowed to report success.
     pub fn observe_done(&self, plan_sha256: Option<&str>, record: &Value) -> Result<()> {
         let mut state = self.lock()?;
+        require_unpoisoned(&state)?;
         let layout = state
             .journal
             .layout()
@@ -322,12 +339,8 @@ impl InstallGuard {
     /// completion.
     pub fn completed(&self) -> Result<bool> {
         let state = self.lock()?;
-        Ok(state.journal.completed()
-            && (state.durable_complete
-                || state
-                    .digest
-                    .as_ref()
-                    .is_some_and(|digest| digest.state() == DigestState::Complete)))
+        require_unpoisoned(&state)?;
+        Ok(state.journal.completed() && state.durable_complete)
     }
 
     /// Fails closed when post-install launch is requested before completion.
@@ -457,6 +470,7 @@ impl JournalBackend {
 }
 
 fn complete(state: &mut State, plan_sha256: Option<&str>, record: &Value) -> Result<()> {
+    require_unpoisoned(state)?;
     let plan_sha256 =
         plan_sha256.ok_or_else(|| format_error("the completed install has no Plan digest"))?;
     let layout = state
@@ -470,9 +484,22 @@ fn complete(state: &mut State, plan_sha256: Option<&str>, record: &Value) -> Res
         identity: state.identity.clone(),
         mutation: None,
     };
-    state.journal.finish(terminal)?;
+    if let Err(error) = state.journal.finish(terminal) {
+        state.finish_failed = true;
+        return Err(error);
+    }
     state.durable_complete = true;
     Ok(())
+}
+
+fn require_unpoisoned(state: &State) -> Result<()> {
+    if state.finish_failed {
+        Err(refused(
+            "the Orchard install journal finish failed; reopen its durable state",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn completion_receipt(
@@ -581,6 +608,35 @@ fn install_phase(journal: &Journal) -> Result<&Phase> {
         .iter()
         .find(|phase| phase.operation == Operation::OrchardInstall)
         .ok_or_else(|| format_error("the resize journal has no Orchard install phase"))
+}
+
+fn completed_attempt(phase: &Phase) -> Result<&Attempt> {
+    if phase.operation != Operation::OrchardInstall || phase.state != PhaseState::Completed {
+        return Err(format_error(
+            "the completed resize journal lacks a completed Orchard install",
+        ));
+    }
+    let attempt = phase
+        .attempts
+        .last()
+        .ok_or_else(|| format_error("the completed Orchard install has no dispatch"))?;
+    if attempt.terminal.is_none() {
+        return Err(format_error(
+            "the completed Orchard install has no terminal evidence",
+        ));
+    }
+    Ok(attempt)
+}
+
+fn validate_completed_identity(phase: &Phase, identity: &IdentityBinding) -> Result<()> {
+    let attempt = completed_attempt(phase)?;
+    let terminal = attempt.terminal.as_ref().expect("checked above");
+    if attempt.dispatch.identity != *identity || terminal.identity != *identity {
+        return Err(changed(
+            "the completed Orchard install belongs to another recovery identity",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_identity(identity: &IdentityBinding) -> Result<()> {
@@ -919,6 +975,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_terminal_persistence_never_opens_the_launch_gate() {
+        let (guard, payload) = prepared();
+        {
+            let mut state = guard.lock().unwrap();
+            let JournalBackend::Test(journal) = &mut state.journal else {
+                panic!("test guard uses the in-memory journal")
+            };
+            journal.finish_failure = true;
+        }
+        let digest = hex(&Sha256::digest(&payload));
+        let error = guard.observe_done(Some(&digest), &record()).unwrap_err();
+        assert!(error.to_string().contains("simulated failure"), "{error}");
+        {
+            let state = guard.lock().unwrap();
+            assert!(state.journal.completed());
+            assert!(!state.durable_complete);
+            assert!(state.finish_failed);
+        }
+        let repeated = guard.observe_done(Some(&digest), &record()).unwrap_err();
+        assert!(
+            repeated.to_string().contains("reopen its durable state"),
+            "{repeated}"
+        );
+        assert!(guard.require_complete().is_err());
+    }
+
+    #[test]
     fn completion_record_shape_and_release_evidence_are_strict() {
         let rejected = |record: Value| {
             let (guard, payload) = prepared();
@@ -966,8 +1049,46 @@ mod tests {
             terminal: None,
             outcome: RunOutcome::Completed,
             starts: 1,
+            finish_failure: false,
         };
         let guard = InstallGuard::test(ticket(), target(), identity(), journal);
         guard.require_complete().unwrap();
+    }
+
+    #[test]
+    fn a_completed_journal_reopens_only_for_its_final_identity() {
+        let expected = identity();
+        let terminal = TerminalBinding {
+            receipt_sha256: A.into(),
+            outcome: TerminalOutcome::Ok,
+            identity: expected.clone(),
+            mutation: None,
+        };
+        let phase = Phase {
+            operation: Operation::OrchardInstall,
+            state: PhaseState::Completed,
+            approval: None,
+            attempts: vec![Attempt {
+                approval: None,
+                dispatch: DispatchBinding {
+                    request_sha256: B.into(),
+                    intent_sha256: None,
+                    ledger_key: None,
+                    identity: expected.clone(),
+                },
+                terminal: Some(terminal),
+                status: None,
+            }],
+        };
+        validate_completed_identity(&phase, &expected).unwrap();
+        let swapped = IdentityBinding {
+            boot_sha256: Some(C.into()),
+            session_sha256: D.into(),
+        };
+        let error = validate_completed_identity(&phase, &swapped).unwrap_err();
+        assert!(
+            error.to_string().contains("another recovery identity"),
+            "{error}"
+        );
     }
 }
