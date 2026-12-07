@@ -5,4 +5,5 @@ pub mod native_materialization;
 pub mod native_materializer;
 pub mod native_provider;
 pub mod protocol;
+pub mod transaction_keys;
 pub mod transport;
