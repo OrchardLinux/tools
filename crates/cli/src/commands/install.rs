@@ -11,6 +11,7 @@ use orchard_flow::recovery::{self, Phase, Run};
 use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMode, MIN_OMARCHY_GB};
 use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
+use orchard_runtime::install_guard::InstallGuard;
 use orchard_runtime::release::{Platform, Receipt};
 use serde_json::{json, Value};
 use std::io::BufRead;
@@ -838,7 +839,7 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, autonomous_launch: bool, demo: bool) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, autonomous_launch: bool, install_guard: Option<InstallGuard>, demo: bool) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -848,6 +849,7 @@ fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, b
     options.boot = boot.map(str::to_owned);
     options.m1n1 = m1n1.map(Path::to_owned);
     options.autonomous_launch = autonomous_launch;
+    attach_install_guard(&mut options.install_guard, install_guard);
     options.platform = platform;
     options.disk_file = disk;
     // The board data and cache the person names, as every other command.
@@ -863,6 +865,13 @@ fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, b
     options.live = true;
     let started = if demo { driver::start_demo(options, Relay(tx)) } else { driver::start(options, Relay(tx)) };
     started.map(|h| (h, rx)).map_err(|e| e.to_string())
+}
+
+/// Moves the locked resize journal into the driver options. Keeping this
+/// assignment at the CLI boundary lets the coordinator transfer its only
+/// guard handle without cloning or rebuilding its evidence.
+fn attach_install_guard<T>(slot: &mut Option<T>, install_guard: Option<T>) {
+    *slot = install_guard;
 }
 
 /// Ends the run: the last event and the exit status.
@@ -1538,7 +1547,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.launch, args.demo) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.launch, None, args.demo) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2541,7 +2550,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, autonomous_launch(args), args.demo) {
+    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, autonomous_launch(args), None, args.demo) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2704,7 +2713,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false, false) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false, None, false) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2827,6 +2836,15 @@ mod tests {
         assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--disk"]).is_none());
         assert!(install_args(&["omarchy-a", "--resize", "auto", "--ecid", "1", "--device", "p105", "--demo"]).is_none());
         assert!(install_args(&["omarchy-a", "--resize", "manual", "--ecid", "1", "--device", "p105"]).is_none());
+    }
+
+    #[test]
+    fn install_guard_is_moved_into_driver_options() {
+        struct GuardToken(u8);
+
+        let mut slot = None;
+        attach_install_guard(&mut slot, Some(GuardToken(7)));
+        assert_eq!(slot.take().unwrap().0, 7);
     }
 
     /// What the terminal was given, shared with the test.
