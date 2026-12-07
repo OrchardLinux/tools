@@ -2,6 +2,7 @@
 //! Bluetooth, touch, …), made from a board's firmware recipe. Install and
 //! RAM boot both use this.
 use crate::catalog::{self, Check, Output, Recipe};
+use crate::data::archive::Archive;
 use crate::data::firmware::Inputs;
 use crate::firmware_build::{write, Written};
 use orchard_cache::store::sha256;
@@ -42,6 +43,11 @@ enum Step {
     /// A gzip file, inflated: the A10 camera ISP's firmware is one in the
     /// system volume.
     Gunzip,
+    /// One member of a ZIP archive, checked against its CRC-32: the A9
+    /// iPhones' modem images are in the IPSW's `.bbfw` archive.
+    ZipMember {
+        member: String,
+    },
     /// An A9 camera set-file: the array H6ISP's selector pairs with this
     /// module's name, from the dyld cache file with H6ISP's code (the input)
     /// and the one with its data.
@@ -405,6 +411,7 @@ fn run(
                 .output(module.as_deref())?
                 .to_vec(),
             Step::Gunzip => gunzip(&data, MAX_FILE)?,
+            Step::ZipMember { member } => Archive::open(data)?.read(member, MAX_FILE)?,
         };
     }
     Ok(data)
@@ -686,6 +693,12 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
         ),
         "h4isp-from-services@1" => (Step::H4isp { module: None }, &[]),
         "gunzip@1" => (Step::Gunzip, &[]),
+        "zip-member@1" => (
+            Step::ZipMember {
+                member: string("member")?,
+            },
+            &["member"],
+        ),
         "isp-setfiles-from-dyld-cache@1" => {
             let module = string("module")?;
             isp_setfile::magic(&module)?;
@@ -1189,6 +1202,53 @@ mod tests {
         assert_eq!(
             std::fs::read(root.join("lib/firmware/apple/isp.bin")).unwrap(),
             b"isp firmware"
+        );
+    }
+
+    #[test]
+    fn the_zip_member_step_names_its_member() {
+        let recipe = recipe(&[("modem.bbfw", b"x")], vec![]);
+        let named = step("zip-member@1", Some("modem.bbfw"), &[("member", "sbl1.mbn")]);
+        assert_eq!(
+            parse(&named, &recipe).unwrap(),
+            Some(Step::ZipMember {
+                member: "sbl1.mbn".into()
+            })
+        );
+        assert!(parse(&step("zip-member@1", Some("modem.bbfw"), &[]), &recipe).is_err());
+    }
+
+    #[test]
+    fn builds_from_a_zip_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let bbfw = orchard_formats::zip::write(&[
+            ("tz.mbn".into(), b"trustzone".to_vec(), 0o644),
+            ("sbl1.mbn".into(), b"modem boot loader".to_vec(), 0o644),
+        ])
+        .unwrap();
+        store.put(&Key::Sha256(sha256(&bbfw)), &bbfw).unwrap();
+        let recipe = recipe(
+            &[("modem.bbfw", &bbfw)],
+            vec![output(
+                "lib/firmware/apple/mav13/sbl1.mbn",
+                b"modem boot loader",
+                vec![step(
+                    "zip-member@1",
+                    Some("modem.bbfw"),
+                    &[("member", "sbl1.mbn")],
+                )],
+            )],
+        );
+        let board = board(dir.path());
+        let root = dir.path().join("out");
+        Plan::new(&recipe)
+            .unwrap()
+            .build(&mut Inputs::new(&store, &board, &recipe), &root)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("lib/firmware/apple/mav13/sbl1.mbn")).unwrap(),
+            b"modem boot loader"
         );
     }
 

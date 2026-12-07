@@ -9,6 +9,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Firmware recipes can take one file out of a ZIP archive inside the IPSW
+  (`zip-member@1`), for the iPhone 6s and 6s Plus modem's boot loader in
+  the baseband bundle.
+
 ### Installer and launcher
 
 - Save log, on the screen after a failed step, now opens the folder the
