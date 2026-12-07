@@ -7,6 +7,20 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Installer and launcher
+
+- On Linux, a device in DFU mode no longer drops off USB within seconds
+  while the installer or launcher starts it. A checkra1n or palera1n from
+  an earlier attempt was left running when the window was closed or a start
+  was stopped, and took every device that entered DFU mode. Now every tool
+  they start ends with the start or the window, and one left running by an
+  older version is stopped before the next start (the run log says so).
+- On Fedora 42 and later, starting palera1n no longer fails with "No such
+  file or directory": it no longer needs the `script` program, which those
+  systems don't install by default.
+
 ## [0.3.21] - 2026-12-07
 
 ### Command line

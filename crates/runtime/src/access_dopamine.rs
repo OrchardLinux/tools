@@ -773,10 +773,10 @@ fn without_addresses(text: &str) -> String {
 /// the run log and, through `say`, in the window's Details; no input, so
 /// a question it asks ends it instead of waiting forever.
 fn xtool_run(executor: &Executor, xtool: &Path, args: &[std::ffi::OsString], limit: Duration, say: &dyn Fn(&str)) -> Result<crate::chain::Followed> {
-    let mut command = crate::chain::in_terminal(xtool, args);
+    let mut command = crate::terminal::command(xtool, args);
     xtool_env(&mut command);
     let watch = crate::chain::Watch { label: "xtool", limit, question: Some(XTOOL_QUESTION), clean: xtool_clean, answers: XTOOL_ANSWERS };
-    crate::chain::run_followed(&mut command, executor.log_file("xtool")?, &watch, say)
+    crate::chain::run_followed(command, executor.log_file("xtool")?, &watch, say)
 }
 
 /// What an xtool run that did not succeed comes to, with its last lines.
@@ -893,7 +893,7 @@ pub fn install_into(executor: &Executor, host: Host, access: &Access, signer: &S
         // Followed like xtool: its lines in the run log and the Details.
         let args: Vec<std::ffi::OsString> = ["devicectl", "device", "install", "app", "--device", udid].iter().map(Into::into).chain([app.as_os_str().to_owned()]).collect();
         let watch = crate::chain::Watch { label: "devicectl", limit: Duration::from_secs(600), question: Some(XTOOL_QUESTION), clean: crate::chain::plain, answers: &[] };
-        let ran = crate::chain::run_followed(&mut crate::chain::in_terminal(Path::new("/usr/bin/xcrun"), &args), executor.log_file("devicectl")?, &watch, say)?;
+        let ran = crate::chain::run_followed(crate::terminal::command(Path::new("/usr/bin/xcrun"), &args), executor.log_file("devicectl")?, &watch, say)?;
         match &ran.ended {
             crate::chain::Ended::Exited(status) if status.success() => Ok(()),
             ended => {
@@ -1210,10 +1210,9 @@ mod tests {
     fn mock_xtool(script: &str, say: &dyn Fn(&str)) -> crate::chain::Followed {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("xtool.log");
-        let mut command = Command::new("sh");
-        command.args(["-c", script]);
+        let command = crate::terminal::command(Path::new("/bin/sh"), &["-c", script]);
         let watch = crate::chain::Watch { label: "xtool", limit: Duration::from_secs(30), question: Some(Duration::from_millis(500)), clean: xtool_clean, answers: XTOOL_ANSWERS };
-        crate::chain::run_followed(&mut command, (std::fs::File::create(&path).unwrap(), path), &watch, say).unwrap()
+        crate::chain::run_followed(command, (std::fs::File::create(&path).unwrap(), path), &watch, say).unwrap()
     }
 
     const REVOKE: &str = "echo 'Installing to device: iPhone (udid: 0000)'; printf '\\n[Logging in] ...'; \

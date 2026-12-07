@@ -320,7 +320,11 @@ impl<O: Observer> Driver<O> {
                         let _ = rx.recv_timeout(Duration::from_secs(3));
                     }
                 }
-                Effect::Quit => self.observer.quit(),
+                Effect::Quit => {
+                    // Nothing it started outlives the window.
+                    crate::terminal::stop_all();
+                    self.observer.quit()
+                }
                 Effect::PrepareInstall => drop(self.jobs.send(Job::Prepare)),
                 Effect::StartInstall(account) => drop(self.jobs.send(Job::Start(account))),
                 Effect::RestartStream => drop(self.jobs.send(Job::Restart)),
