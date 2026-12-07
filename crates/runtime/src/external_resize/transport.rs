@@ -4,6 +4,7 @@
 //! the terminal and keeps only an OpenSSH control socket. Recovery transports
 //! use a copied transaction key. Their host key comes from the native payload
 //! provider or is learned after serial identity proves the Linux recovery boot.
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use orchard_cache::{Code, Context, Error, Result};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -42,6 +43,15 @@ pub struct SshTransport {
     pub config: PathBuf,
     pub known_hosts: PathBuf,
     kind: Kind,
+}
+
+/// Authenticated public evidence for one admitted SSH transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportEvidence {
+    pub alias: String,
+    pub config_sha256: String,
+    pub known_hosts_sha256: String,
+    pub host_key_blob_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,6 +400,26 @@ impl SshTransport {
             Kind::RecoveryPinned => self.admit_pinned_recovery(runner),
             Kind::RecoveryLearnAfterIdentity => self.admit_learning_recovery(runner),
         }
+    }
+
+    /// Reopens the protected SSH records and returns only public digests.
+    /// Callers use this after admission to bind a driver session to the exact
+    /// configuration and learned host key without retaining key text.
+    pub fn evidence(&self) -> Result<TransportEvidence> {
+        let config = read_private_file(&self.config, 64 << 10)?;
+        let known_hosts = read_private_file(&self.known_hosts, MAX_KNOWN_HOSTS_BYTES)?;
+        let blob = known_host_blob(&known_hosts, &self.alias)?.ok_or_else(|| {
+            Error::new(
+                Code::Refused,
+                "the SSH admission produced no pinned host key",
+            )
+        })?;
+        Ok(TransportEvidence {
+            alias: self.alias.clone(),
+            config_sha256: hex_sha256(&config),
+            known_hosts_sha256: hex_sha256(&known_hosts),
+            host_key_blob_sha256: hex_sha256(&blob),
+        })
     }
 
     /// Runs an ordinary remote command after admission. The same deadline
@@ -1624,16 +1654,25 @@ enum KnownHost {
 
 fn known_host(path: &Path, alias: &str) -> Result<KnownHost> {
     let bytes = read_private_file(path, MAX_KNOWN_HOSTS_BYTES)?;
-    let text = std::str::from_utf8(&bytes)
+    Ok(if known_host_blob(&bytes, alias)?.is_some() {
+        KnownHost::Pinned
+    } else {
+        KnownHost::Empty
+    })
+}
+
+fn known_host_blob(bytes: &[u8], alias: &str) -> Result<Option<Vec<u8>>> {
+    let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::new(Code::Format, "the SSH known-hosts file is not UTF-8"))?;
     if text.is_empty() {
-        return Ok(KnownHost::Empty);
+        return Ok(None);
     }
     let mut lines = text.lines();
     let mut words = lines.next().unwrap_or_default().split_whitespace();
     let named = words.next() == Some(alias);
     let valid_kind = matches!(words.next(), Some("ssh-ed25519" | "ssh-rsa"));
-    let valid_data = words.next().is_some_and(|data| {
+    let data = words.next();
+    let valid_data = data.is_some_and(|data| {
         (40..=2048).contains(&data.len())
             && data
                 .bytes()
@@ -1651,7 +1690,13 @@ fn known_host(path: &Path, alias: &str) -> Result<KnownHost> {
             "the SSH known-hosts file is not bound to this transaction alias",
         ));
     }
-    Ok(KnownHost::Pinned)
+    let blob = BASE64
+        .decode(data.expect("validated known-host key data"))
+        .map_err(|_| Error::new(Code::Format, "the SSH host-key blob is not valid base64"))?;
+    if blob.is_empty() {
+        return Err(Error::new(Code::Format, "the SSH host-key blob is empty"));
+    }
+    Ok(Some(blob))
 }
 
 fn require_known_host(path: &Path, alias: &str) -> Result<()> {
@@ -1912,6 +1957,36 @@ mod tests {
         assert_eq!(fake.calls.len(), 2);
         assert!(!fake.calls[0].interactive && !fake.calls[1].interactive);
         assert_eq!(fake.calls[1].argv.last().map(String::as_str), Some(":"));
+    }
+
+    #[test]
+    fn transport_evidence_binds_private_config_and_decoded_host_key() {
+        let (_directory, transport) = made();
+        pin(&transport);
+        let evidence = transport.evidence().unwrap();
+        let config = fs::read(&transport.config).unwrap();
+        let known_hosts = fs::read(&transport.known_hosts).unwrap();
+        let blob = BASE64.decode("A".repeat(68)).unwrap();
+        assert_eq!(evidence.alias, transport.alias);
+        assert_eq!(evidence.config_sha256, hex_sha256(&config));
+        assert_eq!(evidence.known_hosts_sha256, hex_sha256(&known_hosts));
+        assert_eq!(evidence.host_key_blob_sha256, hex_sha256(&blob));
+    }
+
+    #[test]
+    fn transport_evidence_rejects_an_empty_or_malformed_host_key() {
+        let (_directory, transport) = made();
+        assert_eq!(transport.evidence().unwrap_err().code, Code::Refused);
+        fs::write(
+            &transport.known_hosts,
+            format!("{} ssh-ed25519 {}\n", transport.alias, "!".repeat(68)),
+        )
+        .unwrap();
+        fs::set_permissions(&transport.known_hosts, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            transport.evidence().unwrap_err().code,
+            Code::Refused | Code::Format
+        ));
     }
 
     #[test]
