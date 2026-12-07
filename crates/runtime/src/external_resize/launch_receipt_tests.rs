@@ -53,6 +53,7 @@ fn routes() -> RouteBinding {
     RouteBinding {
         native: NativeRouteBinding {
             name: "p105-resize-native".into(),
+            launch_contract_sha256: E.into(),
             provider: ProviderBinding {
                 repository: "example/native-provider".into(),
                 revision: "d".repeat(40),
@@ -733,5 +734,8 @@ fn persistence_failures_leave_absent_or_complete_evidence() {
         persist(&published_directory, published_store.journal(), &launch()).unwrap(),
         published_receipt
     );
-    assert_eq!(open(&published_directory, published_store.journal()).unwrap(), published_receipt);
+    assert_eq!(
+        open(&published_directory, published_store.journal()).unwrap(),
+        published_receipt
+    );
 }

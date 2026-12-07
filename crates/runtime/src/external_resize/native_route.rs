@@ -234,6 +234,7 @@ fn route_binding(
     }
     Ok(NativeRouteBinding {
         name: provider.route.clone(),
+        launch_contract_sha256: provider.launch.sha256.clone(),
         provider: provider_receipt,
         materialization: NativeMaterializationBinding {
             request: request_receipt,
@@ -725,6 +726,7 @@ mod tests {
                 0o755,
                 &sha256(launcher),
             ),
+            launch: super::super::native_provider::test_launch_contract(),
             recipe: member(
                 "recipe/p105-13G36.json",
                 recipe.len() as u64,
