@@ -312,12 +312,7 @@ struct ManifestFile {
 /// Resolves the external driver for `board`. A board without a published
 /// driver index fails before any device operation can begin.
 pub fn resolve(board: &Board, executor: &Executor) -> Result<Driver> {
-    let policy = board.resize.as_ref().ok_or_else(|| {
-        Error::new(
-            Code::NotFound,
-            format!("{} has no external resize policy", board.name),
-        )
-    })?;
+    let policy = super::policy::resolve(board)?;
     let index = policy.driver_index.as_ref().ok_or_else(|| {
         Error::new(
             Code::NotFound,
@@ -328,7 +323,7 @@ pub fn resolve(board: &Board, executor: &Executor) -> Result<Driver> {
     resolve_for(
         &board.name,
         &board.products,
-        policy,
+        &policy,
         index,
         executor,
         &host_platform()?,

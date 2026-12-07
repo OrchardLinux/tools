@@ -315,12 +315,7 @@ struct RecipeOutput {
 /// Resolves the native provider for `board`. A missing publication pin is a
 /// release-state error and occurs before any device operation.
 pub fn resolve(board: &Board, executor: &Executor) -> Result<Provider> {
-    let policy = board.resize.as_ref().ok_or_else(|| {
-        Error::new(
-            Code::NotFound,
-            format!("{} has no external resize policy", board.name),
-        )
-    })?;
+    let policy = super::policy::resolve(board)?;
     let route = policy
         .routes
         .as_ref()
@@ -337,11 +332,11 @@ pub fn resolve(board: &Board, executor: &Executor) -> Result<Provider> {
             format!("{} native resize route is not qualified", board.name),
         ));
     }
-    let index = published_index(&board.name, policy)?;
+    let index = published_index(&board.name, &policy)?;
     resolve_for(
         &board.name,
         &board.products,
-        policy,
+        &policy,
         index,
         executor,
         &super::artifact::host_platform()?,

@@ -8,6 +8,7 @@ pub mod native_materializer;
 pub mod native_provider;
 pub mod native_route;
 pub mod native_sources;
+pub mod policy;
 pub mod protocol;
 pub mod transaction_keys;
 pub mod transport;
