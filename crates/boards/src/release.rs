@@ -149,15 +149,18 @@ pub fn parse_index(text: &str, base: &str) -> Result<Receipt> {
     receipt(table(&parse(text, "orchard.index")?, "release")?, base)
 }
 
-/// The manifest an index pins for the 32-bit boards (`[releases.armv7]`):
-/// a release has one root per architecture.
+/// The manifest an index pins for the 32-bit boards. A single-architecture
+/// index uses `[release]`; an index with a `[releases]` table must name its
+/// 32-bit root as `[releases.armv7]`.
 pub fn parse_index_arm(text: &str, base: &str) -> Result<Receipt> {
     let doc = parse(text, "orchard.index")?;
-    let row = doc
-        .get("releases")
-        .and_then(|r| r.get("armv7"))
-        .and_then(toml::Value::as_table)
-        .ok_or_else(|| format_error("this release has no system for the 32-bit boards"))?;
+    let row = match doc.get("releases") {
+        None => table(&doc, "release")?,
+        Some(releases) => releases
+            .get("armv7")
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| format_error("this release has no system for the 32-bit boards"))?,
+    };
     receipt(row, base)
 }
 
@@ -267,7 +270,27 @@ mod tests {
     fn index_pins_the_release_manifest() {
         let text = format!("\"schema\" = 2\n\"kind\" = \"orchard.index\"\n[release]\n{}", r("release.toml"));
         assert_eq!(parse_index(&text, "https://x/").unwrap().url, "https://example/release.toml");
+        assert_eq!(parse_index_arm(&text, "https://x/").unwrap().url, "https://example/release.toml");
         assert!(!is_release(&text) && is_release(&release()) && !is_release("not toml ["));
+    }
+
+    #[test]
+    fn a_combined_index_selects_armv7_and_requires_it() {
+        let combined = format!(
+            "\"schema\" = 2\n\"kind\" = \"orchard.index\"\n[release]\n{}[releases.armv7]\n{}",
+            r("arm64.toml"),
+            r("armv7.toml")
+        );
+        assert_eq!(parse_index(&combined, "https://x/").unwrap().url, "https://example/arm64.toml");
+        assert_eq!(parse_index_arm(&combined, "https://x/").unwrap().url, "https://example/armv7.toml");
+
+        let missing = format!(
+            "\"schema\" = 2\n\"kind\" = \"orchard.index\"\n[release]\n{}[releases.arm64]\n{}",
+            r("default.toml"),
+            r("arm64.toml")
+        );
+        let error = parse_index_arm(&missing, "https://x/").unwrap_err().to_string();
+        assert!(error.contains("no system for the 32-bit boards"), "{error}");
     }
 
     #[test]
