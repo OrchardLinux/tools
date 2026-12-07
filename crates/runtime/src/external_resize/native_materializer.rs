@@ -1,0 +1,602 @@
+//! Durable invocation of the verified P105 native recovery materializer.
+use super::native_materialization::{self, Materialization, Request};
+use super::native_provider::{Member, Provider};
+use orchard_cache::{Code, Context, Error, Result};
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const REQUEST_FILE: &str = "materialize-request.json";
+const OUTPUT_DIRECTORY: &str = "materialized";
+const MAX_STDOUT: usize = 64 << 10;
+const MAX_STDERR: usize = 64 << 10;
+const POLL: Duration = Duration::from_millis(25);
+static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// The production deadline includes process exit and pipe drainage.
+pub const MATERIALIZE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Authenticated private material from one recipe invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultReceipt {
+    pub request_path: PathBuf,
+    pub output_path: PathBuf,
+    pub materialization: Materialization,
+}
+
+#[derive(Debug)]
+struct ProcessOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Materializes or resumes one transaction under the caller's private run
+/// directory. Existing state must match the same request byte for byte.
+pub fn materialize(
+    provider: &Provider,
+    request: &Request,
+    run_directory: &Path,
+) -> Result<ResultReceipt> {
+    materialize_with_timeout(provider, request, run_directory, MATERIALIZE_TIMEOUT)
+}
+
+fn materialize_with_timeout(
+    provider: &Provider,
+    request: &Request,
+    run_directory: &Path,
+    timeout: Duration,
+) -> Result<ResultReceipt> {
+    require_private_directory(run_directory, "resize transaction directory")?;
+    let native = run_directory.join("native");
+    ensure_private_directory(&native, "native materialization directory")?;
+    require_inventory(&native)?;
+
+    let request_path = native.join(REQUEST_FILE);
+    persist_request(&request_path, &request.bytes)?;
+    let output_path = native.join(OUTPUT_DIRECTORY);
+    match fs::symlink_metadata(&output_path) {
+        Ok(_) => {
+            let materialization = native_materialization::verify(provider, request, &output_path)?;
+            require_inventory(&native)?;
+            return Ok(ResultReceipt {
+                request_path,
+                output_path,
+                materialization,
+            });
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::from(error).context(output_path.display())),
+    }
+
+    let materializer = provider_member(provider, &provider.materializer, "materializer")?;
+    let recipe = provider_member(provider, &provider.recipe, "recipe")?;
+    let arguments = invocation_arguments(&recipe, &request_path, &output_path)?;
+    let output = run_process(&materializer, &arguments, &provider.root, timeout)?;
+    provider_member(provider, &provider.materializer, "materializer")?;
+    provider_member(provider, &provider.recipe, "recipe")?;
+    persist_request(&request_path, &request.bytes)?;
+    std::str::from_utf8(&output.stderr).map_err(|_| {
+        Error::new(
+            Code::Format,
+            "native materializer stderr is not valid UTF-8",
+        )
+    })?;
+    if !output.stdout.is_empty() {
+        return Err(Error::new(
+            Code::Format,
+            "native materializer wrote to its reserved stdout",
+        ));
+    }
+    if !output.status.success() {
+        return Err(Error::new(
+            Code::Io,
+            format!(
+                "native materializer exited with {}; stderr bytes {}, sha256 {}",
+                output.status,
+                output.stderr.len(),
+                hex_sha256(&output.stderr)
+            ),
+        ));
+    }
+    let materialization = native_materialization::verify(provider, request, &output_path)?;
+    require_inventory(&native)?;
+    Ok(ResultReceipt {
+        request_path,
+        output_path,
+        materialization,
+    })
+}
+
+fn invocation_arguments(recipe: &Path, request: &Path, output: &Path) -> Result<Vec<OsString>> {
+    Ok(vec![
+        "--recipe".into(),
+        absolute_utf8(recipe, "native recipe")?.into(),
+        "--request".into(),
+        absolute_utf8(request, "native materialization request")?.into(),
+        "--output".into(),
+        absolute_utf8(output, "native materialization output")?.into(),
+    ])
+}
+
+fn provider_member(provider: &Provider, member: &Member, name: &str) -> Result<PathBuf> {
+    let path = provider.root.join(&member.path);
+    if !path.is_absolute() {
+        return Err(Error::new(
+            Code::Format,
+            format!("native {name} path is not absolute"),
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .context(path.display())?;
+    let metadata = file.metadata().context(path.display())?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != effective_uid()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != member.mode
+        || metadata.len() != member.bytes
+    {
+        return Err(Error::new(
+            Code::Refused,
+            format!("native {name} no longer matches its provider receipt"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes).context(path.display())?;
+    if hex_sha256(&bytes) != member.sha256 {
+        return Err(Error::new(
+            Code::Refused,
+            format!("native {name} digest no longer matches its provider receipt"),
+        ));
+    }
+    Ok(path)
+}
+
+fn run_process(
+    program: &Path,
+    arguments: &[OsString],
+    current_directory: &Path,
+    timeout: Duration,
+) -> Result<ProcessOutput> {
+    let started = Instant::now();
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .current_dir(current_directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: setsid is async-signal-safe and touches no Rust state.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().context("start native materializer")?;
+    let pid = child.id() as i32;
+    let stdout = child.stdout.take().expect("piped materializer stdout");
+    let stderr = child.stderr.take().expect("piped materializer stderr");
+    let stdout = std::thread::spawn(move || bounded_read(stdout, MAX_STDOUT));
+    let stderr = std::thread::spawn(move || bounded_read(stderr, MAX_STDERR));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(error) => {
+                stop_group(pid, &mut child);
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(Error::from(error).context("wait for native materializer"));
+            }
+        }
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            break None;
+        }
+        std::thread::sleep(POLL);
+    };
+    // A helper may retain either pipe after the direct child exits. End the
+    // isolated group before joining readers on every terminal path.
+    stop_group(pid, &mut child);
+    let stdout = stdout
+        .join()
+        .map_err(|_| Error::new(Code::Io, "native materializer stdout reader failed"))??;
+    let stderr = stderr
+        .join()
+        .map_err(|_| Error::new(Code::Io, "native materializer stderr reader failed"))??;
+    if timed_out {
+        return Err(Error::new(Code::Timeout, "native materializer timed out"));
+    }
+    Ok(ProcessOutput {
+        status: status.expect("completed materializer has an exit status"),
+        stdout,
+        stderr,
+    })
+}
+
+fn bounded_read(mut input: impl Read, limit: usize) -> Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut overflow = false;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(kept.len());
+        kept.extend_from_slice(&buffer[..count.min(room)]);
+        overflow |= count > room;
+    }
+    if overflow {
+        Err(Error::new(
+            Code::TooLarge,
+            "native materializer output exceeded its limit",
+        ))
+    } else {
+        Ok(kept)
+    }
+}
+
+fn stop_group(pid: i32, child: &mut std::process::Child) {
+    // SAFETY: killpg receives the process group created for this child.
+    unsafe {
+        libc::killpg(pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn require_inventory(native: &Path) -> Result<()> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(native).context(native.display())? {
+        let entry = entry.context(native.display())?;
+        let name = entry.file_name().into_string().map_err(|_| {
+            Error::new(
+                Code::Format,
+                "native materialization state has a non-UTF-8 member",
+            )
+        })?;
+        if name != REQUEST_FILE && name != OUTPUT_DIRECTORY {
+            return Err(Error::new(
+                Code::Refused,
+                format!("native materialization state contains unexpected {name}"),
+            ));
+        }
+        names.push(name);
+    }
+    names.sort();
+    names.dedup();
+    if names.len() > 2 {
+        return Err(Error::new(
+            Code::Refused,
+            "native materialization state repeats a canonical member",
+        ));
+    }
+    Ok(())
+}
+
+fn persist_request(path: &Path, bytes: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            require_private_file(path, &metadata, bytes.len() as u64)?;
+            let existing = read_nofollow(path, bytes.len() as u64)?;
+            if existing != bytes {
+                return Err(Error::new(
+                    Code::Refused,
+                    "existing native materialization request differs from this transaction",
+                ));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::from(error).context(path.display())),
+    }
+
+    let sequence = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!(
+        ".{REQUEST_FILE}.new-{}-{sequence}",
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .context(temporary.display())?;
+        file.write_all(bytes).context(temporary.display())?;
+        file.sync_all().context(temporary.display())?;
+        match fs::hard_link(&temporary, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                fs::remove_file(&temporary).context(temporary.display())?;
+                return persist_request(path, bytes);
+            }
+            Err(error) => return Err(Error::from(error).context(path.display())),
+        }
+        fs::remove_file(&temporary).context(temporary.display())?;
+        sync_directory(path.parent().expect("request has a parent"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn read_nofollow(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context(path.display())?;
+    let metadata = file.metadata().context(path.display())?;
+    require_private_file(path, &metadata, maximum)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes).context(path.display())?;
+    Ok(bytes)
+}
+
+fn require_private_file(path: &Path, metadata: &fs::Metadata, size: u64) -> Result<()> {
+    if !metadata.file_type().is_file()
+        || metadata.uid() != effective_uid()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.len() != size
+    {
+        return Err(Error::new(
+            Code::Refused,
+            format!("{} is not the protected transaction file", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_private_directory(path: &Path, name: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => require_private_directory(path, name),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let parent = path.parent().ok_or_else(|| {
+                Error::new(Code::Format, format!("{name} has no parent directory"))
+            })?;
+            require_private_directory(parent, "resize transaction directory")?;
+            match DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {
+                    sync_directory(parent)?;
+                    require_private_directory(path, name)
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    require_private_directory(path, name)
+                }
+                Err(error) => Err(Error::from(error).context(path.display())),
+            }
+        }
+        Err(error) => Err(Error::from(error).context(path.display())),
+    }
+}
+
+fn require_private_directory(path: &Path, name: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context(path.display())?;
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != effective_uid()
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(Error::new(
+            Code::Refused,
+            format!("{name} is not an owned mode-0700 directory"),
+        ));
+    }
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .context(path.display())
+}
+
+fn absolute_utf8<'a>(path: &'a Path, name: &str) -> Result<&'a str> {
+    if !path.is_absolute() {
+        return Err(Error::new(
+            Code::Format,
+            format!("{name} path is not absolute"),
+        ));
+    }
+    path.to_str()
+        .ok_or_else(|| Error::new(Code::Format, format!("{name} path is not UTF-8")))
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and does not dereference pointers.
+    unsafe { libc::geteuid() }
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchard_boards::release::Receipt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn member(path: &str, mode: u32, bytes: &[u8]) -> Member {
+        Member {
+            path: path.into(),
+            bytes: bytes.len() as u64,
+            mode,
+            sha256: hex_sha256(bytes),
+        }
+    }
+
+    fn provider(root: &Path, materializer: Member, recipe: Member) -> Provider {
+        let receipt = || Receipt {
+            url: "file:///provider".into(),
+            bytes: 1,
+            sha256: "a".repeat(64),
+            expanded_bytes: None,
+        };
+        Provider {
+            root: root.into(),
+            route: "p105-resize-native".into(),
+            platform: "darwin-arm64".into(),
+            index: receipt(),
+            archive: receipt(),
+            manifest_sha256: "b".repeat(64),
+            source_repository: "example/provider".into(),
+            source_revision: "c".repeat(40),
+            materializer,
+            launcher: member("bin/launch-native", 0o755, b"launcher"),
+            recipe,
+        }
+    }
+
+    fn private_directory() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        directory
+    }
+
+    fn script(source: &str) -> (tempfile::TempDir, PathBuf) {
+        let directory = private_directory();
+        let path = directory.path().join("materializer");
+        fs::write(&path, format!("#!/bin/sh\n{source}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        (directory, path)
+    }
+
+    #[test]
+    fn invocation_uses_the_frozen_recipe_request_and_output_order() {
+        let args = invocation_arguments(
+            Path::new("/provider/recipe/p105-13G36.json"),
+            Path::new("/private/run/native/materialize-request.json"),
+            Path::new("/private/run/native/materialized"),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "--recipe",
+                "/provider/recipe/p105-13G36.json",
+                "--request",
+                "/private/run/native/materialize-request.json",
+                "--output",
+                "/private/run/native/materialized",
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn request_is_durable_private_and_reused_only_when_exact() {
+        let directory = private_directory();
+        let path = directory.path().join(REQUEST_FILE);
+        persist_request(&path, b"request").unwrap();
+        persist_request(&path, b"request").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        assert!(persist_request(&path, b"changed").is_err());
+    }
+
+    #[test]
+    fn request_rejects_symlinks_modes_and_unexpected_state() {
+        let directory = private_directory();
+        let target = directory.path().join("target");
+        fs::write(&target, b"request").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let path = directory.path().join(REQUEST_FILE);
+        symlink(&target, &path).unwrap();
+        assert!(persist_request(&path, b"request").is_err());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&target, &path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(persist_request(&path, b"request").is_err());
+        fs::write(directory.path().join("extra"), b"x").unwrap();
+        assert!(require_inventory(directory.path()).is_err());
+    }
+
+    #[test]
+    fn provider_members_are_reauthenticated_at_use() {
+        let directory = private_directory();
+        let bin = directory.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let materializer_path = bin.join("materialize-native");
+        fs::write(&materializer_path, b"materializer").unwrap();
+        fs::set_permissions(&materializer_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let recipe_directory = directory.path().join("recipe");
+        fs::create_dir(&recipe_directory).unwrap();
+        let recipe_path = recipe_directory.join("p105-13G36.json");
+        fs::write(&recipe_path, b"recipe").unwrap();
+        fs::set_permissions(&recipe_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let provider = provider(
+            directory.path(),
+            member("bin/materialize-native", 0o755, b"materializer"),
+            member("recipe/p105-13G36.json", 0o644, b"recipe"),
+        );
+        assert_eq!(
+            provider_member(&provider, &provider.materializer, "materializer").unwrap(),
+            materializer_path
+        );
+        fs::write(&materializer_path, b"materialize!").unwrap();
+        assert!(provider_member(&provider, &provider.materializer, "materializer").is_err());
+    }
+
+    #[test]
+    fn process_requires_empty_stdout_and_utf8_stderr() {
+        let (_directory, path) = script("printf forbidden");
+        let output =
+            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
+        assert!(!output.stdout.is_empty());
+
+        let (_directory, path) = script("printf '\\377' >&2");
+        let output =
+            run_process(&path, &[], path.parent().unwrap(), Duration::from_secs(1)).unwrap();
+        assert!(std::str::from_utf8(&output.stderr).is_err());
+    }
+
+    #[test]
+    fn timeout_stops_a_descendant_holding_the_output_pipe() {
+        let (_directory, path) = script("( while :; do sleep 1; done ) &\nexit 0");
+        let started = Instant::now();
+        let output = run_process(
+            &path,
+            &[],
+            path.parent().unwrap(),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn active_timeout_is_reported() {
+        let (_directory, path) = script("while :; do sleep 1; done");
+        let error = run_process(
+            &path,
+            &[],
+            path.parent().unwrap(),
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::Timeout);
+    }
+}
