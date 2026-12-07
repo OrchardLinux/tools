@@ -1947,4 +1947,82 @@ mod tests {
         );
         assert_eq!(wrong_mode.resolve().unwrap_err().code, Code::Format);
     }
+
+    /// Cross-repository release acceptance with the exact native provider:
+    /// ORCHARD_RESIZE_NATIVE_PROVIDER_INDEX=/abs/index.json
+    /// ORCHARD_RESIZE_NATIVE_PROVIDER_INDEX_SHA256=<64 hex>
+    /// ORCHARD_RESIZE_NATIVE_PROVIDER_ARCHIVE=/abs/provider.tar.gz
+    /// ORCHARD_RESIZE_NATIVE_PROVIDER_SHA256=<64 hex> cargo test -p orchard-runtime
+    /// released_native_provider -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs an exact native provider index and archive receipts"]
+    fn released_native_provider_matches_the_resolver_contract() {
+        let index_path = fs::canonicalize(
+            std::env::var_os("ORCHARD_RESIZE_NATIVE_PROVIDER_INDEX")
+                .expect("ORCHARD_RESIZE_NATIVE_PROVIDER_INDEX"),
+        )
+        .unwrap();
+        let index = fs::read(&index_path).unwrap();
+        let expected_index = std::env::var("ORCHARD_RESIZE_NATIVE_PROVIDER_INDEX_SHA256")
+            .expect("ORCHARD_RESIZE_NATIVE_PROVIDER_INDEX_SHA256");
+        assert_eq!(sha256(&index), expected_index);
+
+        let archive_path = fs::canonicalize(
+            std::env::var_os("ORCHARD_RESIZE_NATIVE_PROVIDER_ARCHIVE")
+                .expect("ORCHARD_RESIZE_NATIVE_PROVIDER_ARCHIVE"),
+        )
+        .unwrap();
+        let archive = fs::read(&archive_path).unwrap();
+        let expected_archive = std::env::var("ORCHARD_RESIZE_NATIVE_PROVIDER_SHA256")
+            .expect("ORCHARD_RESIZE_NATIVE_PROVIDER_SHA256");
+        assert_eq!(sha256(&archive), expected_archive);
+
+        let policy = Resize {
+            filesystem: "hfs".into(),
+            tool: "resize-hfs".into(),
+            ticket_kind: "resize-hfs.recovery.v1".into(),
+            builds: vec!["13G36".into()],
+            protocol: 1,
+            routes: Some(ResizeRoutes {
+                native: ROUTE.into(),
+                linux: "p105-resize-linux".into(),
+            }),
+            driver_index: None,
+            native_provider_index: Some(ResizeDriverIndex {
+                url: format!("file://{}", index_path.display()),
+                size: index.len() as u64,
+                sha256: expected_index,
+            }),
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let (events, _received) = std::sync::mpsc::channel();
+        let executor = Executor::new(None, &temporary.path().join("cache"), events);
+        let platform = super::super::artifact::host_platform().unwrap();
+        let provider = resolve_for(
+            "p105",
+            &["iPad2,5".into()],
+            &policy,
+            policy.native_provider_index.as_ref().unwrap(),
+            &executor,
+            &platform,
+        )
+        .unwrap();
+        assert_eq!(provider.index.sha256, sha256(&index));
+        assert_eq!(provider.archive.sha256, expected_archive);
+        assert_eq!(provider.route, ROUTE);
+        assert_eq!(provider.platform, platform);
+        assert!(provider.path(&provider.materializer).is_file());
+        assert!(provider.path(&provider.launcher).is_file());
+        assert!(provider.path(&provider.recipe).is_file());
+        println!(
+            "index={} archive={} manifest={} source={} materializer={} launcher={} recipe={}",
+            provider.index.sha256,
+            provider.archive.sha256,
+            provider.manifest_sha256,
+            provider.source_revision,
+            provider.materializer.sha256,
+            provider.launcher.sha256,
+            provider.recipe.sha256,
+        );
+    }
 }
