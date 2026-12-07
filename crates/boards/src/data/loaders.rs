@@ -36,6 +36,9 @@ const MAX_LOADER: u64 = 64 << 20;
 pub struct Loader {
     /// The hash of what the loader is built from: its version.
     pub key: String,
+    /// The full upstream source commit, when the publishing build records it.
+    #[serde(default)]
+    pub revision: Option<String>,
     /// The loader's files, all built from that key.
     pub files: Vec<File>,
 }
@@ -78,6 +81,8 @@ struct KeysFile {
 struct Component {
     key: String,
     asset: String,
+    #[serde(default)]
+    revision: Option<String>,
     /// All files of the key, where there are more than `asset`.
     #[serde(default)]
     files: Vec<String>,
@@ -116,6 +121,17 @@ pub fn record(release: &str, sums: &str, keys: &[u8], checked: u64) -> Result<Re
         let Some(component) = file.shared.get(name) else {
             continue;
         };
+        if component.revision.as_deref().is_some_and(|revision| {
+            revision.len() != 40
+                || !revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
+            return Err(Error::new(
+                Code::Format,
+                format!("the build's {name} source revision is invalid"),
+            ));
+        }
         let assets = match component.files.is_empty() {
             true => std::slice::from_ref(&component.asset),
             false => component.files.as_slice(),
@@ -137,6 +153,7 @@ pub fn record(release: &str, sums: &str, keys: &[u8], checked: u64) -> Result<Re
             name.to_owned(),
             Loader {
                 key: component.key.clone(),
+                revision: component.revision.clone(),
                 files,
             },
         );
@@ -385,6 +402,7 @@ mod tests {
 
     const KEYS_FILE: &str = r#"{"schema": 1, "platforms": {}, "shared": {
         "m1n1": {"key": "aa11", "asset": "m1n1.bin",
+                 "revision": "1111111111111111111111111111111111111111",
                  "files": ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho"]},
         "pongo": {"key": "bb22", "asset": "pongo.bin"},
         "cascadia": {"key": "dd44", "asset": "cascadia-x1.bin"},
@@ -417,6 +435,7 @@ mod tests {
         // m1n1 is three files under one key.
         let m1n1 = &record.loaders["m1n1"];
         assert_eq!(m1n1.key, "aa11");
+        assert_eq!(m1n1.revision.as_deref(), Some("1111111111111111111111111111111111111111"));
         let assets: Vec<&str> = m1n1.files.iter().map(|f| f.asset.as_str()).collect();
         assert_eq!(
             assets,
@@ -497,6 +516,14 @@ mod tests {
         let keys = br#"{"schema": 1, "shared": {"m1n1": {"key": "k", "asset": "../m1n1.bin"}}}"#;
         let sums = format!(
             "{}  ./component-keys.json\n{}  ../m1n1.bin\n",
+            store::sha256(keys),
+            store::sha256(b"M1N1")
+        );
+        assert_eq!(record("n", &sums, keys, 0).unwrap_err().code, Code::Format);
+
+        let keys = br#"{"schema": 1, "shared": {"m1n1": {"key": "k", "asset": "m1n1.bin", "revision": "ABC"}}}"#;
+        let sums = format!(
+            "{}  ./component-keys.json\n{}  ./m1n1.bin\n",
             store::sha256(keys),
             store::sha256(b"M1N1")
         );

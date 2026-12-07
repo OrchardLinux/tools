@@ -178,6 +178,7 @@ fn identity_wait() -> Duration {
 
 struct Loader {
     release: String,
+    revision: String,
     source_key: String,
     artifact_sha256: String,
     autoboot_macho_sha256: String,
@@ -187,6 +188,13 @@ struct Loader {
 
 fn sha256(value: &str) -> bool {
     value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn git_revision(value: &str) -> bool {
+    value.len() == 40
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -213,10 +221,16 @@ fn loader(executor: &Executor) -> Result<Loader, Failure> {
         })?;
     let bytes = loaders::file(&store, &record, "m1n1", LOADER_ASSET)
         .map_err(|error| Failure::new(Class::Loader, error.to_string()))?;
-    if !sha256(&published.key) || !sha256(&file.sha256) {
+    let revision = published.revision.as_deref().ok_or_else(|| {
+        Failure::new(
+            Class::Loader,
+            "the pinned m1n1 source has no full upstream revision",
+        )
+    })?;
+    if !git_revision(revision) || !sha256(&published.key) || !sha256(&file.sha256) {
         return Err(Failure::new(
             Class::Loader,
-            "the pinned m1n1 source key or artifact digest is not lowercase SHA-256",
+            "the pinned m1n1 revision, source key, or artifact digest is invalid",
         ));
     }
     let artifact_sha256 = store::sha256(&bytes);
@@ -234,6 +248,7 @@ fn loader(executor: &Executor) -> Result<Loader, Failure> {
     let final_img3_sha256 = store::sha256(&final_img3);
     Ok(Loader {
         release: record.release,
+        revision: revision.to_owned(),
         source_key: published.key.clone(),
         artifact_sha256,
         autoboot_macho_sha256,
@@ -314,8 +329,9 @@ pub fn launch(executor: &Executor, device: &Device) -> Result<LaunchReceipt, Fai
         })?;
     let loader = loader(executor)?;
     eprintln!(
-        "autonomous-launch: m1n1 release={} source_key={} artifact_sha256={} autoboot_macho_sha256={} final_img3_sha256={}",
+        "autonomous-launch: m1n1 release={} revision={} source_key={} artifact_sha256={} autoboot_macho_sha256={} final_img3_sha256={}",
         loader.release,
+        loader.revision,
         loader.source_key,
         loader.artifact_sha256,
         loader.autoboot_macho_sha256,
@@ -378,6 +394,7 @@ pub fn launch(executor: &Executor, device: &Device) -> Result<LaunchReceipt, Fai
         boot_device: qualified.boot_device,
         boot_filesystem: qualified.boot_filesystem,
         loader_release: loader.release,
+        m1n1_revision: loader.revision,
         m1n1_source_key: loader.source_key,
         m1n1_artifact_sha256: loader.artifact_sha256,
         autoboot_macho_sha256: loader.autoboot_macho_sha256,
@@ -468,6 +485,9 @@ mod tests {
 
     #[test]
     fn recorded_source_keys_and_hashes_are_lowercase_sha256() {
+        assert!(git_revision(&"1".repeat(40)));
+        assert!(!git_revision(&"A".repeat(40)));
+        assert!(!git_revision(&"1".repeat(39)));
         assert!(sha256(&"a".repeat(64)));
         assert!(!sha256(&"A".repeat(64)));
         assert!(!sha256(&"a".repeat(63)));

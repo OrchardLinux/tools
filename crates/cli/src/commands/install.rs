@@ -2503,6 +2503,7 @@ fn launch_receipt_event(receipt: &orchard_flow::LaunchReceipt) -> Value {
         },
         "loader": {
             "release": receipt.loader_release,
+            "m1n1_revision": receipt.m1n1_revision,
             "m1n1_source_key": receipt.m1n1_source_key,
             "m1n1_artifact_sha256": receipt.m1n1_artifact_sha256,
             "autoboot_macho_sha256": receipt.autoboot_macho_sha256,

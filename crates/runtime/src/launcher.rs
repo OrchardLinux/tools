@@ -216,6 +216,7 @@ mod tests {
             boot_device: "/dev/applesftl0p4".into(),
             boot_filesystem: "vfat".into(),
             loader_release: "nightly-1".into(),
+            m1n1_revision: "1".repeat(40),
             m1n1_source_key: "d".repeat(64),
             m1n1_artifact_sha256: "a".repeat(64),
             autoboot_macho_sha256: "b".repeat(64),

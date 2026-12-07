@@ -522,6 +522,7 @@ pub struct LaunchReceipt {
     pub boot_device: String,
     pub boot_filesystem: String,
     pub loader_release: String,
+    pub m1n1_revision: String,
     pub m1n1_source_key: String,
     pub m1n1_artifact_sha256: String,
     pub autoboot_macho_sha256: String,
