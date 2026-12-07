@@ -8,6 +8,7 @@ description = "Runs the installer's flow: turns USB and work into flow events an
 
 [dependencies]
 orchard-version.workspace = true
+base64 = "0.22"
 libc = "0.2"
 orchard-flow = { path = "../flow" }
 orchard-usb.workspace = true
