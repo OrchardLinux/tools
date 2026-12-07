@@ -125,29 +125,29 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inputs {
-    pub ios_kloader: Member,
-    pub ibss_raw: Member,
-    pub ibec_raw: Member,
-    pub ramdisk: Member,
-    pub devicetree_img3: Member,
-    pub kernelcache_img3: Member,
-    pub recovery_marker: Member,
+    pub(crate) ios_kloader: Member,
+    pub(crate) ibss_raw: Member,
+    pub(crate) ibec_raw: Member,
+    pub(crate) ramdisk: Member,
+    pub(crate) devicetree_img3: Member,
+    pub(crate) kernelcache_img3: Member,
+    pub(crate) recovery_marker: Member,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Materialization {
-    pub root: PathBuf,
-    pub provider_index: orchard_boards::release::Receipt,
-    pub provider_archive: orchard_boards::release::Receipt,
-    pub manifest_sha256: String,
-    pub request_sha256: String,
-    pub client_public_sha256: String,
-    pub client_blob_sha256: String,
-    pub host_public_sha256: String,
-    pub host_public_blob_sha256: String,
-    pub host_key: Member,
-    pub inputs: Inputs,
-    pub boot_payload_sha256: String,
+    pub(crate) root: PathBuf,
+    pub(crate) provider_index: orchard_boards::release::Receipt,
+    pub(crate) provider_archive: orchard_boards::release::Receipt,
+    pub(crate) manifest_sha256: String,
+    pub(crate) request_sha256: String,
+    pub(crate) client_public_sha256: String,
+    pub(crate) client_blob_sha256: String,
+    pub(crate) host_public_sha256: String,
+    pub(crate) host_public_blob_sha256: String,
+    pub(crate) host_key: Member,
+    pub(crate) inputs: Inputs,
+    pub(crate) boot_payload_sha256: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -329,6 +329,7 @@ fn request_with_pins(
             index_sha256: provider.index.sha256.clone(),
             archive_sha256: provider.archive.sha256.clone(),
             manifest_sha256: provider.manifest_sha256.clone(),
+            launch_contract_sha256: provider.launch.sha256().into(),
             recipe_sha256: provider.recipe.sha256.clone(),
         },
         client_public_key_path: utf8_absolute(&keys.client_public_path, "client public key")?,
@@ -390,6 +391,7 @@ struct RequestProvider {
     index_sha256: String,
     archive_sha256: String,
     manifest_sha256: String,
+    launch_contract_sha256: String,
     recipe_sha256: String,
 }
 
@@ -449,6 +451,7 @@ struct OutputProvider {
     index_sha256: String,
     archive_sha256: String,
     manifest_sha256: String,
+    launch_contract_sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -768,6 +771,7 @@ fn verify_output_header(
         || manifest.provider.index_sha256 != provider.index.sha256
         || manifest.provider.archive_sha256 != provider.archive.sha256
         || manifest.provider.manifest_sha256 != provider.manifest_sha256
+        || manifest.provider.launch_contract_sha256 != provider.launch.sha256()
     {
         return Err(Error::new(
             Code::Format,
@@ -1309,7 +1313,11 @@ fn require_hfs_meta(meta: &orchard_formats::hfs::Meta, mode: u16, name: &str) ->
     Ok(())
 }
 
-fn boot_payload_hash(provider: &Provider, request: &Request, inputs: &Inputs) -> Result<String> {
+pub(crate) fn boot_payload_hash(
+    provider: &Provider,
+    request: &Request,
+    inputs: &Inputs,
+) -> Result<String> {
     let members = BTreeMap::from([
         ("devicetree_img3", &inputs.devicetree_img3),
         ("ibec_raw", &inputs.ibec_raw),
@@ -1343,6 +1351,7 @@ fn boot_payload_hash(provider: &Provider, request: &Request, inputs: &Inputs) ->
             "repository": provider.source_repository,
             "revision": provider.source_revision,
         },
+        "launch_contract_sha256": provider.launch.sha256(),
         "target": {
             "board": request.target.board,
             "hardware_model": request.target.hardware_model,
@@ -1915,6 +1924,7 @@ mod tests {
             source_revision: "d".repeat(40),
             materializer: member("bin/materialize-native", 0o755, b"materializer"),
             launcher: member("bin/launch-native", 0o755, b"launcher"),
+            launch: super::super::native_provider::test_launch_contract(),
             recipe: member("recipe/p105-13G36.json", 0o644, b"recipe"),
         }
     }
@@ -2172,6 +2182,7 @@ mod tests {
                 "index_sha256": provider.index.sha256,
                 "archive_sha256": provider.archive.sha256,
                 "manifest_sha256": provider.manifest_sha256,
+                "launch_contract_sha256": provider.launch.sha256(),
             },
             "request_sha256": request.sha256,
             "route": {"name": ROUTE, "protocol": 1},
@@ -2298,6 +2309,10 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&fixture.request.bytes).unwrap();
         assert_eq!(value["kind"], REQUEST_KIND);
         assert_eq!(value["target"]["ecid"], 0x1f5e41c7da8u64);
+        assert_eq!(
+            value["provider"]["launch_contract_sha256"],
+            fixture.provider.launch.sha256()
+        );
         assert_eq!(
             value["keys"]["client_public"]["sha256"],
             fixture.request.keys.client_public_sha256
@@ -2451,6 +2466,16 @@ mod tests {
             fixture.verify_request(&changed_bytes).unwrap_err().code,
             Code::Format
         );
+
+        let mut changed_launch = fixture.request.clone();
+        let mut value: serde_json::Value = serde_json::from_slice(&changed_launch.bytes).unwrap();
+        value["provider"]["launch_contract_sha256"] = serde_json::Value::String("f".repeat(64));
+        changed_launch.bytes = serde_json::to_vec(&value).unwrap();
+        changed_launch.sha256 = sha256(&changed_launch.bytes);
+        assert_eq!(
+            fixture.verify_request(&changed_launch).unwrap_err().code,
+            Code::Format
+        );
     }
 
     #[test]
@@ -2558,7 +2583,7 @@ mod tests {
         };
         assert_eq!(
             boot_payload_hash(&provider, &request, &inputs).unwrap(),
-            "37a45d1b1a4f7aec64229c58d24f014235cfa3220d6d1a308e4534d7c34c09d5"
+            "b3d722d97499d2fa697757186a498a2599ab20a5eaf9cfef48639399bfc7935c"
         );
     }
 

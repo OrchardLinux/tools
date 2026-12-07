@@ -18,8 +18,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const KIND: &str = "orchard.external-resize-entry-ledger.v1";
-const SCHEMA: u32 = 1;
+const KIND: &str = "orchard.external-resize-entry-ledger.v2";
+const SCHEMA: u32 = 2;
 const LEDGER: &str = "entry-ledger.json";
 const LOCK: &str = "entry-ledger.lock";
 const MAX_BYTES: u64 = 128 << 10;
@@ -327,8 +327,18 @@ impl Store {
             .as_ref()
             .ok_or_else(|| refused("the native recovery identity has not been observed"))?;
         validate_native_recovery(&self.binding, recovery)?;
-        if entry.state != EntryState::HandoffRequired
-            || entry.route != EntryRoute::Native
+        let entry_ledger_receipt_sha256 = match (&entry.state, &entry.identity_evidence) {
+            (EntryState::HandoffRequired, None) => self.stored.receipt_sha256.clone(),
+            (EntryState::Ready, Some(IdentityEvidence::Native(evidence))) => {
+                require_sha(
+                    &evidence.entry_handoff_ledger_receipt_sha256,
+                    "native entry handoff ledger receipt",
+                )?;
+                evidence.entry_handoff_ledger_receipt_sha256.clone()
+            }
+            _ => return Err(refused("the native recovery handoff is not ready")),
+        };
+        if entry.route != EntryRoute::Native
             || entry.operation != Operation::NativeProve
             || entry.boot_payload_sha256.as_deref()
                 != Some(self.binding.routes.native.boot_payload_sha256.as_str())
@@ -367,7 +377,7 @@ impl Store {
             launch_contract_sha256: self.binding.routes.native.launch_contract_sha256.clone(),
             boot_payload_sha256: self.binding.routes.native.boot_payload_sha256.clone(),
             entry_ledger_binding_sha256: self.stored.binding_sha256.clone(),
-            entry_ledger_receipt_sha256: self.stored.receipt_sha256.clone(),
+            entry_ledger_receipt_sha256,
             transition_request_sha256: request.sha256,
             transition_evidence_sha256: transition_evidence_sha256.into(),
             handoff_sha256,
@@ -504,6 +514,13 @@ impl Store {
     /// independently proved.
     pub fn ready(&mut self, handle: EntryHandle, proof: ProvedIdentity) -> Result<()> {
         self.require_usable()?;
+        let handoff_ledger_receipt = match &proof.evidence {
+            IdentityEvidence::Native(evidence) => {
+                Some(evidence.entry_handoff_ledger_receipt_sha256.clone())
+            }
+            _ => None,
+        };
+        let current_ledger_receipt = self.stored.receipt_sha256.clone();
         if evidence_route(&proof.evidence) != handle.route {
             return Err(Error::new(
                 Code::DeviceChanged,
@@ -550,8 +567,14 @@ impl Store {
         if entry.route == EntryRoute::Native
             && (entry.state != EntryState::HandoffRequired || entry.handoff_sha256.is_none())
         {
-            return Err(refused(
-                "the native recovery handoff has not been observed",
+            return Err(refused("the native recovery handoff has not been observed"));
+        }
+        if entry.route == EntryRoute::Native
+            && handoff_ledger_receipt.as_deref() != Some(current_ledger_receipt.as_str())
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the native session names another entry handoff ledger receipt",
             ));
         }
         entry.state = EntryState::Ready;
@@ -703,6 +726,8 @@ pub struct NativeRecoveryObservation {
     pub board_id: String,
     pub serial_number: String,
     pub transition_submitted_at_unix: i64,
+    #[serde(default)]
+    pub observation_started_at_unix: i64,
     pub recovery_observed_at_unix: i64,
     pub observation_timeout_seconds: u64,
 }
@@ -714,6 +739,8 @@ pub struct NativeSessionEvidence {
     pub endpoint_udid: String,
     pub boot_payload_sha256: String,
     pub dispatcher_receipt_sha256: String,
+    #[serde(default)]
+    pub entry_handoff_ledger_receipt_sha256: String,
     pub host_key_blob_sha256: String,
     pub ssh_config_sha256: String,
 }
@@ -1035,6 +1062,10 @@ fn native_identity_binding(
         &evidence.dispatcher_receipt_sha256,
         "native dispatcher receipt",
     )?;
+    require_sha(
+        &evidence.entry_handoff_ledger_receipt_sha256,
+        "native entry handoff ledger receipt",
+    )?;
     require_sha(&evidence.ssh_config_sha256, "native SSH config")?;
     let boot = json!({
         "boot_payload_sha256": evidence.boot_payload_sha256,
@@ -1048,9 +1079,10 @@ fn native_identity_binding(
         "boot_sha256": boot_sha256,
         "dispatcher_receipt_sha256": evidence.dispatcher_receipt_sha256,
         "endpoint_udid": evidence.endpoint_udid,
+        "entry_handoff_ledger_receipt_sha256": evidence.entry_handoff_ledger_receipt_sha256,
         "host_key_blob_sha256": evidence.host_key_blob_sha256,
-        "kind": "orchard.external-resize-native-session.v1",
-        "schema": 1,
+        "kind": "orchard.external-resize-native-session.v2",
+        "schema": 2,
         "ssh_config_sha256": evidence.ssh_config_sha256,
     });
     Ok(IdentityBinding {
@@ -1365,6 +1397,10 @@ fn validate_native_recovery(
     )
     .expect("validated P105 ECID");
     let location = observation.location.strip_prefix("0x");
+    let observed_within_window = observation
+        .recovery_observed_at_unix
+        .checked_sub(observation.observation_started_at_unix)
+        .is_some_and(|elapsed| elapsed <= observation.observation_timeout_seconds as i64);
     if observation.mode != "recovery"
         || observation.product != "Apple Mobile Device (Recovery Mode)"
         || observation.ecid != format!("{expected:016x}")
@@ -1383,10 +1419,10 @@ fn validate_native_recovery(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric())
         || observation.transition_submitted_at_unix <= 0
-        || observation.recovery_observed_at_unix < observation.transition_submitted_at_unix
+        || observation.observation_started_at_unix < observation.transition_submitted_at_unix
+        || observation.recovery_observed_at_unix < observation.observation_started_at_unix
         || observation.observation_timeout_seconds != 30
-        || observation.recovery_observed_at_unix - observation.transition_submitted_at_unix
-            > observation.observation_timeout_seconds as i64
+        || !observed_within_window
     {
         return Err(Error::new(
             Code::DeviceChanged,
@@ -1862,6 +1898,7 @@ mod tests {
                 endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
                 boot_payload_sha256: A.into(),
                 dispatcher_receipt_sha256: D.into(),
+                entry_handoff_ledger_receipt_sha256: A.into(),
                 host_key_blob_sha256: B.into(),
                 ssh_config_sha256: C.into(),
             },
@@ -2002,7 +2039,8 @@ mod tests {
             board_id: "0a".into(),
             serial_number: "F4KJQ5SNF195".into(),
             transition_submitted_at_unix: 1_800_000_000,
-            recovery_observed_at_unix: 1_800_000_019,
+            observation_started_at_unix: 1_800_003_600,
+            recovery_observed_at_unix: 1_800_003_619,
             observation_timeout_seconds: 30,
         };
         store
@@ -2042,22 +2080,87 @@ mod tests {
             receipt.entry_ledger_receipt_sha256(),
             store.receipt_sha256()
         );
-        let identity = native_identity(
-            &binding,
-            &NativeSessionEvidence {
-                run_id: binding.run_id.clone(),
-                endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
-                boot_payload_sha256: binding.routes.native.boot_payload_sha256.clone(),
-                dispatcher_receipt_sha256: B.into(),
-                host_key_blob_sha256: C.into(),
-                ssh_config_sha256: D.into(),
-            },
-        )
-        .unwrap();
+        let mut session = NativeSessionEvidence {
+            run_id: binding.run_id.clone(),
+            endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
+            boot_payload_sha256: binding.routes.native.boot_payload_sha256.clone(),
+            dispatcher_receipt_sha256: B.into(),
+            entry_handoff_ledger_receipt_sha256: A.into(),
+            host_key_blob_sha256: C.into(),
+            ssh_config_sha256: D.into(),
+        };
+        let changed_identity = native_identity(&binding, &session).unwrap();
+        assert_eq!(
+            store.ready(handle, changed_identity).unwrap_err().code,
+            Code::DeviceChanged
+        );
+        assert_eq!(
+            store.record(handle).unwrap().state,
+            EntryState::HandoffRequired
+        );
+        session.entry_handoff_ledger_receipt_sha256 = receipt.entry_ledger_receipt_sha256().into();
+        let identity = native_identity(&binding, &session).unwrap();
+        let handoff_ledger_receipt = store.receipt_sha256().to_owned();
         store.ready(handle, identity).unwrap();
+        assert_ne!(store.receipt_sha256(), handoff_ledger_receipt);
         let ready = store.record(handle).unwrap();
         assert_eq!(ready.state, EntryState::Ready);
         assert_eq!(ready.recovery_observation.as_ref(), Some(&recovery));
+        assert_eq!(store.native_handoff(handle).unwrap(), receipt);
+        drop(store);
+        let store = Store::open_or_create(&run, &binding).unwrap();
+        assert_eq!(store.native_handoff(handle).unwrap(), receipt);
+    }
+
+    #[test]
+    fn recovery_observation_window_starts_after_the_manual_reconnect() {
+        let binding = binding();
+        let observation = NativeRecoveryObservation {
+            mode: "recovery".into(),
+            product: "Apple Mobile Device (Recovery Mode)".into(),
+            ecid: "000001f5e41c7da8".into(),
+            location: "0x2110000".into(),
+            chip_id: "8942".into(),
+            board_id: "0a".into(),
+            serial_number: "F4KJQ5SNF195".into(),
+            transition_submitted_at_unix: 1_800_000_000,
+            observation_started_at_unix: 1_800_000_120,
+            recovery_observed_at_unix: 1_800_000_149,
+            observation_timeout_seconds: 30,
+        };
+        validate_native_recovery(&binding, &observation).unwrap();
+
+        let mut start_before_submission = observation.clone();
+        start_before_submission.observation_started_at_unix = 1_799_999_999;
+        assert_eq!(
+            validate_native_recovery(&binding, &start_before_submission)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+
+        let mut observed_before_start = observation.clone();
+        observed_before_start.recovery_observed_at_unix = 1_800_000_119;
+        assert_eq!(
+            validate_native_recovery(&binding, &observed_before_start)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+
+        let mut observed_late = observation.clone();
+        observed_late.recovery_observed_at_unix = 1_800_000_151;
+        assert_eq!(
+            validate_native_recovery(&binding, &observed_late)
+                .unwrap_err()
+                .code,
+            Code::DeviceChanged
+        );
+
+        assert_ne!(
+            recovery_inspection_sha256(&observation, "test").unwrap(),
+            recovery_inspection_sha256(&observed_late, "test").unwrap()
+        );
     }
 
     #[test]
@@ -2107,6 +2210,7 @@ mod tests {
             board_id: "0a".into(),
             serial_number: "F4KJQ5SNF195".into(),
             transition_submitted_at_unix: 1_800_000_000,
+            observation_started_at_unix: 1_800_000_010,
             recovery_observed_at_unix: 1_800_000_019,
             observation_timeout_seconds: 30,
         };
@@ -2239,6 +2343,7 @@ mod tests {
                 endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
                 boot_payload_sha256: A.into(),
                 dispatcher_receipt_sha256: D.into(),
+                entry_handoff_ledger_receipt_sha256: A.into(),
                 host_key_blob_sha256: B.into(),
                 ssh_config_sha256: C.into(),
             },
@@ -2250,7 +2355,7 @@ mod tests {
         );
         assert_eq!(
             native.binding().session_sha256,
-            "4e8c41e03998810ac08702de11d7bc318fc8df61665686299ba35362d4430e7f"
+            "89218d18f7111b4ab8b4e8d8e8c79ec6293860e07452c0e7c257581b5c8298ff"
         );
 
         let linux = linux_identity(
@@ -2313,6 +2418,7 @@ mod tests {
             endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
             boot_payload_sha256: A.into(),
             dispatcher_receipt_sha256: D.into(),
+            entry_handoff_ledger_receipt_sha256: A.into(),
             host_key_blob_sha256: B.into(),
             ssh_config_sha256: C.into(),
         };
@@ -2435,6 +2541,7 @@ mod tests {
                 endpoint_udid: "9aeaad99a945c43e3cf99559e862b83ddf2e452d".into(),
                 boot_payload_sha256: A.into(),
                 dispatcher_receipt_sha256: D.into(),
+                entry_handoff_ledger_receipt_sha256: A.into(),
                 host_key_blob_sha256: B.into(),
                 ssh_config_sha256: C.into(),
             },
@@ -2596,6 +2703,20 @@ mod tests {
         fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             Store::open_or_create(&receipt_run, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Format
+        );
+
+        let (_temporary, old_schema_run) = directory();
+        drop(Store::open_or_create(&old_schema_run, &binding).unwrap());
+        rewrite(&old_schema_run, |stored| {
+            stored.kind = "orchard.external-resize-entry-ledger.v1".into();
+            stored.schema = 1;
+        });
+        assert_eq!(
+            Store::open_or_create(&old_schema_run, &binding)
                 .err()
                 .unwrap()
                 .code,

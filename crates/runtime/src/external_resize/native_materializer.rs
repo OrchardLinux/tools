@@ -862,6 +862,7 @@ mod tests {
             source_revision: "c".repeat(40),
             materializer,
             launcher: member("bin/launch-native", 0o755, b"launcher"),
+            launch: super::super::native_provider::test_launch_contract(),
             recipe,
         }
     }

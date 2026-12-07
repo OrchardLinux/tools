@@ -4,18 +4,28 @@
 //! storage for [`CallIntent`] and [`CallReceipt`]. Once an intent exists, this
 //! module never repeats that call without a matching completion receipt.
 use super::entry::HandoffReceipt;
-use super::journal::MemberReceipt;
+use super::journal::{
+    native_route_boot_payload_sha256, MemberReceipt, NativeRouteBinding, TargetBinding,
+};
 use super::native_materialization::Materialization;
-use super::native_provider::{launch_description_sha256, LaunchContract, Member, NativeEndpoint};
+use super::native_provider::{
+    launch_description_sha256, LaunchContract, Member, NativeEndpoint, Provider,
+};
 use orchard_cache::{Code, Error, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fs::OpenOptions;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const READY_KIND: &str = "resize-hfs.native-launch-terminal.v2";
+const BOOT_RECEIPT_FILE: &str = "native-boot-receipt.json";
+const MAX_BOOT_RECEIPT_BYTES: u64 = 1 << 20;
+static BOOT_RECEIPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Identity that remains stable while the device changes USB modes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +271,71 @@ pub struct BootReceipt {
     pub keyed_endpoint_at_unix: i64,
     pub mounts: Vec<[String; 3]>,
     pub calls: Vec<CallReceipt>,
+    pub receipt_sha256: String,
+}
+
+impl BootReceipt {
+    pub fn sha256(&self) -> &str {
+        &self.receipt_sha256
+    }
+}
+
+/// Persists the exact completed native boot receipt in an existing owner-only
+/// run directory. Repeating this call succeeds only for identical evidence.
+pub fn persist_boot_receipt(
+    directory: &Path,
+    receipt: &BootReceipt,
+    provider: &Provider,
+    route: &NativeRouteBinding,
+    target: &TargetIdentity,
+    handoff: &HandoffReceipt,
+) -> Result<BootReceipt> {
+    validate_boot_receipt(receipt, provider, route, target, handoff)?;
+    validate_receipt_directory(directory)?;
+    let destination = directory.join(BOOT_RECEIPT_FILE);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => {
+            let stored = open_boot_receipt(directory, provider, route, target, handoff)?;
+            if stored != *receipt {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the native boot receipt contains different evidence",
+                ));
+            }
+            sync_receipt_directory(directory)?;
+            Ok(stored)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            persist_new_boot_receipt(directory, &destination, receipt)?;
+            let stored = open_boot_receipt(directory, provider, route, target, handoff)?;
+            if stored != *receipt {
+                return Err(Error::new(
+                    Code::DeviceChanged,
+                    "the durable native boot receipt changed",
+                ));
+            }
+            Ok(stored)
+        }
+        Err(_) => Err(Error::new(
+            Code::Io,
+            "the native boot receipt path cannot be inspected",
+        )),
+    }
+}
+
+/// Reopens and revalidates a durable native boot receipt against the retained
+/// provider, route, target, and sealed direct-iBEC handoff.
+pub fn open_boot_receipt(
+    directory: &Path,
+    provider: &Provider,
+    route: &NativeRouteBinding,
+    target: &TargetIdentity,
+    handoff: &HandoffReceipt,
+) -> Result<BootReceipt> {
+    validate_receipt_directory(directory)?;
+    let receipt = decode_boot_receipt(&read_boot_receipt(&directory.join(BOOT_RECEIPT_FILE))?)?;
+    validate_boot_receipt(&receipt, provider, route, target, handoff)?;
+    Ok(receipt)
 }
 
 enum Gate {
@@ -269,11 +344,19 @@ enum Gate {
     Inspection(Progress),
 }
 
+enum LedgerAudit {
+    Ready {
+        latest_completed_send: Option<NativeCall>,
+    },
+    Inspection(Progress),
+}
+
 /// Runs until native recovery is proven or one explicit stop is reached.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch<L, R, N>(
-    contract: &LaunchContract,
+    provider: &Provider,
     materialization: &Materialization,
+    route: &NativeRouteBinding,
     target: &TargetIdentity,
     handoff: &HandoffReceipt,
     confirmations: Confirmations,
@@ -286,7 +369,9 @@ where
     R: RecoveryTransport,
     N: NativeTransport,
 {
-    let (entry, recovery_identity) = validate_bindings(contract, materialization, target, handoff)?;
+    let contract = &provider.launch;
+    let (entry, recovery_identity) =
+        validate_bindings(provider, materialization, route, target, handoff)?;
     read_member(
         materialization,
         &materialization.inputs.ios_kloader,
@@ -297,9 +382,12 @@ where
         &materialization.inputs.ibec_raw,
         Phase::EntryProof,
     )?;
-    if let Some(progress) = audit_ledger(contract, materialization, ledger)? {
-        return Ok(progress);
-    }
+    let latest_completed_send = match audit_ledger(contract, materialization, ledger)? {
+        LedgerAudit::Ready {
+            latest_completed_send,
+        } => latest_completed_send,
+        LedgerAudit::Inspection(progress) => return Ok(progress),
+    };
 
     let bootx_intent = intent(contract, materialization, NativeCall::Bootx)?;
     match ledger.state(NativeCall::Bootx) {
@@ -341,14 +429,14 @@ where
         recovery,
         contract,
         "loadaddr",
-        &contract.description.recovery.preflight.loadaddr,
+        &contract.description().recovery.preflight.loadaddr,
         Phase::RecoveryPreflight,
     )?;
     require_getenv(
         recovery,
         contract,
         "ramdisk-size",
-        &contract.description.recovery.preflight.ramdisk_size,
+        &contract.description().recovery.preflight.ramdisk_size,
         Phase::RecoveryPreflight,
     )?;
 
@@ -379,6 +467,7 @@ where
         0,
         Phase::SendRamdisk,
         Phase::CommitRamdisk,
+        latest_completed_send == Some(NativeCall::SendRamdisk),
     )? {
         return Ok(progress);
     }
@@ -393,6 +482,7 @@ where
         1,
         Phase::SendDevicetree,
         Phase::CommitDevicetree,
+        latest_completed_send == Some(NativeCall::SendDevicetree),
     )? {
         return Ok(progress);
     }
@@ -407,6 +497,7 @@ where
         2,
         Phase::SendKernelcache,
         Phase::SendKernelcache,
+        latest_completed_send == Some(NativeCall::SendKernelcache),
     )? {
         return Ok(progress);
     }
@@ -414,16 +505,16 @@ where
     let drain_intent = intent(contract, materialization, NativeCall::DrainConsole)?;
     match gate(ledger, &drain_intent, Phase::DrainConsole)? {
         Gate::Invoke => {
-            let result = match recovery.drain_console(&contract.description.recovery.console_drain)
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    return Ok(inspection(
-                        Phase::DrainConsole,
-                        "the bounded console drain needs inspection",
-                    ))
-                }
-            };
+            let result =
+                match recovery.drain_console(&contract.description().recovery.console_drain) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Ok(inspection(
+                            Phase::DrainConsole,
+                            "the bounded console drain needs inspection",
+                        ))
+                    }
+                };
             if !result.data.is_empty()
                 || !matches!(result.bulk, BulkOutcome::Complete | BulkOutcome::TimedOut)
                 || !result.interface_in_ok
@@ -450,7 +541,7 @@ where
         recovery,
         contract,
         "loadaddr",
-        &contract.description.recovery.final_loadaddr,
+        &contract.description().recovery.final_loadaddr,
         Phase::Bootx,
     )?;
 
@@ -466,9 +557,9 @@ where
                 }
             };
             let timeout =
-                Duration::from_secs(contract.description.recovery.command_timeout_seconds);
+                Duration::from_secs(contract.description().recovery.command_timeout_seconds);
             let outcome =
-                match recovery.command(&contract.description.recovery.bootx.command, timeout) {
+                match recovery.command(&contract.description().recovery.bootx.command, timeout) {
                     Ok(CommandOutcome::Acknowledged) => CallOutcome::BootxAcknowledged,
                     Ok(CommandOutcome::TransportDisconnected) | Err(_) => {
                         CallOutcome::BootxTransportUnknown
@@ -512,10 +603,10 @@ fn prove_native_ready<L: Ledger, N: NativeTransport>(
     let bootx_at = bootx_receipt
         .dispatched_at_unix
         .ok_or_else(|| Error::new(Code::Format, "the bootx receipt has no dispatch time"))?;
-    let endpoint = expected_endpoint(target, &contract.description.native_endpoint);
+    let endpoint = expected_endpoint(target, &contract.description().native_endpoint);
     let observed = match native.observe_endpoint(Duration::from_secs(
         contract
-            .description
+            .description()
             .native_endpoint
             .observation_timeout_seconds,
     )) {
@@ -553,7 +644,7 @@ fn prove_native_ready<L: Ledger, N: NativeTransport>(
         &endpoint,
         &host_key,
         &marker,
-        Duration::from_secs(contract.description.native_endpoint.ssh_timeout_seconds),
+        Duration::from_secs(contract.description().native_endpoint.ssh_timeout_seconds),
     ) {
         Ok(proof) => proof,
         Err(_) => {
@@ -589,10 +680,10 @@ fn prove_native_ready<L: Ledger, N: NativeTransport>(
             ))
         }
     };
-    let receipt = BootReceipt {
+    let mut receipt = BootReceipt {
         kind: READY_KIND.into(),
         schema: 2,
-        launch_contract_sha256: contract.sha256.clone(),
+        launch_contract_sha256: contract.sha256().into(),
         boot_payload_sha256: materialization.boot_payload_sha256.clone(),
         entry: entry.clone(),
         recovery: recovery_identity,
@@ -604,7 +695,9 @@ fn prove_native_ready<L: Ledger, N: NativeTransport>(
         keyed_endpoint_at_unix: keyed_endpoint_at,
         mounts: proof.mounts,
         calls,
+        receipt_sha256: String::new(),
     };
+    receipt.receipt_sha256 = boot_receipt_digest(&receipt)?;
     Ok(Progress::Ready {
         endpoint,
         receipt: Box::new(receipt),
@@ -612,25 +705,27 @@ fn prove_native_ready<L: Ledger, N: NativeTransport>(
 }
 
 fn validate_bindings(
-    contract: &LaunchContract,
+    provider: &Provider,
     materialization: &Materialization,
+    route: &NativeRouteBinding,
     target: &TargetIdentity,
     handoff: &HandoffReceipt,
 ) -> Result<(EntryProof, UsbIdentity)> {
-    if contract.description.kind != "resize-hfs.native-launcher-description.v2"
-        || contract.description.schema != 2
-        || contract.description.automatic_retry
-        || contract.description.entry.transition_call_budget != 1
-        || contract.description.entry.manual_cable_reconnects != 1
-        || contract.description.entry.payload.role != "native-recovery-ibec"
-        || contract.description.recovery.bootx.call_budget != 1
-        || contract.description.native_endpoint.proof_clock != "host-unix-seconds"
-        || contract
-            .description
+    let contract = &provider.launch;
+    let description = contract.description();
+    if description.kind != "resize-hfs.native-launcher-description.v2"
+        || description.schema != 2
+        || description.automatic_retry
+        || description.entry.transition_call_budget != 1
+        || description.entry.manual_cable_reconnects != 1
+        || description.entry.payload.role != "native-recovery-ibec"
+        || description.recovery.bootx.call_budget != 1
+        || description.native_endpoint.proof_clock != "host-unix-seconds"
+        || description
             .native_endpoint
             .bootx_to_keyed_endpoint_seconds_maximum
             != 300
-        || !sha256_text(&contract.sha256)
+        || !sha256_text(contract.sha256())
         || !sha256_text(&materialization.boot_payload_sha256)
     {
         return Err(Error::new(
@@ -638,14 +733,15 @@ fn validate_bindings(
             "the provider launch contract is not dispatchable",
         ));
     }
-    if launch_description_sha256(&contract.description)? != contract.sha256 {
+    if launch_description_sha256(description)? != contract.sha256() {
         return Err(Error::new(
             Code::Format,
             "the provider launch contract digest differs from its description",
         ));
     }
     validate_target(target)?;
-    let members = &contract.description.input_members;
+    validate_materialization_route(provider, materialization, route, target)?;
+    let members = &description.input_members;
     if members.ios_kloader != materialization.inputs.ios_kloader.path
         || members.ibss_raw != materialization.inputs.ibss_raw.path
         || members.ibec_raw != materialization.inputs.ibec_raw.path
@@ -653,20 +749,17 @@ fn validate_bindings(
         || members.devicetree_img3 != materialization.inputs.devicetree_img3.path
         || members.kernelcache_img3 != materialization.inputs.kernelcache_img3.path
         || members.recovery_marker != materialization.inputs.recovery_marker.path
-        || contract.description.entry.kloader.member != materialization.inputs.ios_kloader.path
-        || contract.description.entry.kloader.size != materialization.inputs.ios_kloader.bytes
-        || contract.description.entry.kloader.sha256 != materialization.inputs.ios_kloader.sha256
-        || contract.description.entry.payload.member != materialization.inputs.ibec_raw.path
-        || contract.description.entry.payload.size != materialization.inputs.ibec_raw.bytes
-        || contract.description.entry.payload.sha256 != materialization.inputs.ibec_raw.sha256
-        || contract.description.native_endpoint.marker_member
-            != materialization.inputs.recovery_marker.path
-        || contract.description.recovery.loads.len() != 3
-        || contract.description.recovery.loads[0].member != materialization.inputs.ramdisk.path
-        || contract.description.recovery.loads[1].member
-            != materialization.inputs.devicetree_img3.path
-        || contract.description.recovery.loads[2].member
-            != materialization.inputs.kernelcache_img3.path
+        || description.entry.kloader.member != materialization.inputs.ios_kloader.path
+        || description.entry.kloader.size != materialization.inputs.ios_kloader.bytes
+        || description.entry.kloader.sha256 != materialization.inputs.ios_kloader.sha256
+        || description.entry.payload.member != materialization.inputs.ibec_raw.path
+        || description.entry.payload.size != materialization.inputs.ibec_raw.bytes
+        || description.entry.payload.sha256 != materialization.inputs.ibec_raw.sha256
+        || description.native_endpoint.marker_member != materialization.inputs.recovery_marker.path
+        || description.recovery.loads.len() != 3
+        || description.recovery.loads[0].member != materialization.inputs.ramdisk.path
+        || description.recovery.loads[1].member != materialization.inputs.devicetree_img3.path
+        || description.recovery.loads[2].member != materialization.inputs.kernelcache_img3.path
         || materialization.host_key.path != "etc/ssh/ssh_host_ed25519_key.pub"
     {
         return Err(Error::new(
@@ -674,7 +767,7 @@ fn validate_bindings(
             "the native materialization differs from the provider launch members",
         ));
     }
-    if handoff.launch_contract_sha256() != contract.sha256
+    if handoff.launch_contract_sha256() != contract.sha256()
         || handoff.boot_payload_sha256() != materialization.boot_payload_sha256
         || !sha256_text(handoff.entry_ledger_binding_sha256())
         || !sha256_text(handoff.entry_ledger_receipt_sha256())
@@ -683,7 +776,7 @@ fn validate_bindings(
         || !sha256_text(handoff.handoff_sha256())
         || handoff.kloader() != &MemberReceipt::from(&materialization.inputs.ios_kloader)
         || handoff.payload() != &MemberReceipt::from(&materialization.inputs.ibec_raw)
-        || handoff.payload_role() != contract.description.entry.payload.role
+        || handoff.payload_role() != description.entry.payload.role
         || handoff.transition_calls() != 1
     {
         return Err(Error::new(
@@ -708,22 +801,176 @@ fn validate_bindings(
             "the recovery handoff differs from the bound P105 target",
         ));
     }
-    Ok((
-        EntryProof {
-            launch_contract_sha256: handoff.launch_contract_sha256().into(),
-            boot_payload_sha256: handoff.boot_payload_sha256().into(),
-            entry_ledger_binding_sha256: handoff.entry_ledger_binding_sha256().into(),
-            entry_ledger_receipt_sha256: handoff.entry_ledger_receipt_sha256().into(),
-            transition_request_sha256: handoff.transition_request_sha256().into(),
-            transition_evidence_sha256: handoff.transition_evidence_sha256().into(),
-            handoff_sha256: handoff.handoff_sha256().into(),
-            kloader: handoff.kloader().clone(),
-            payload: handoff.payload().clone(),
-            payload_role: handoff.payload_role().into(),
-            transition_calls: handoff.transition_calls(),
-        },
-        recovery,
-    ))
+    Ok((sealed_entry_proof(handoff), recovery))
+}
+
+fn sealed_entry_proof(handoff: &HandoffReceipt) -> EntryProof {
+    EntryProof {
+        launch_contract_sha256: handoff.launch_contract_sha256().into(),
+        boot_payload_sha256: handoff.boot_payload_sha256().into(),
+        entry_ledger_binding_sha256: handoff.entry_ledger_binding_sha256().into(),
+        entry_ledger_receipt_sha256: handoff.entry_ledger_receipt_sha256().into(),
+        transition_request_sha256: handoff.transition_request_sha256().into(),
+        transition_evidence_sha256: handoff.transition_evidence_sha256().into(),
+        handoff_sha256: handoff.handoff_sha256().into(),
+        kloader: handoff.kloader().clone(),
+        payload: handoff.payload().clone(),
+        payload_role: handoff.payload_role().into(),
+        transition_calls: handoff.transition_calls(),
+    }
+}
+
+fn validate_materialization_route(
+    provider: &Provider,
+    materialization: &Materialization,
+    route: &NativeRouteBinding,
+    target: &TargetIdentity,
+) -> Result<()> {
+    let contract = &provider.launch;
+    let bound_target = bound_target(target)?;
+    let index = &materialization.provider_index;
+    let archive = &materialization.provider_archive;
+    let route_inputs = &route.inputs;
+    let material_inputs = &materialization.inputs;
+    if materialization.provider_index != provider.index
+        || materialization.provider_archive != provider.archive
+        || route.name != provider.route
+        || route.name != contract.description().route.name
+        || route.launch_contract_sha256 != contract.sha256()
+        || route.provider.repository != provider.source_repository
+        || route.provider.revision != provider.source_revision
+        || route.provider.manifest_sha256 != provider.manifest_sha256
+        || route.provider.index.url != index.url
+        || route.provider.index.bytes != index.bytes
+        || route.provider.index.sha256 != index.sha256
+        || route.provider.archive.url != archive.url
+        || route.provider.archive.bytes != archive.bytes
+        || route.provider.archive.sha256 != archive.sha256
+        || route.provider.materializer != MemberReceipt::from(&provider.materializer)
+        || route.provider.recipe != MemberReceipt::from(&provider.recipe)
+        || route.launcher != MemberReceipt::from(&provider.launcher)
+        || route.materialization.request.sha256 != materialization.request_sha256
+        || route.materialization.manifest.sha256 != materialization.manifest_sha256
+        || route.materialization.client_public.sha256 != materialization.client_public_sha256
+        || route.materialization.client_public.blob_sha256 != materialization.client_blob_sha256
+        || route.materialization.host_public.sha256 != materialization.host_public_sha256
+        || route.materialization.host_public.blob_sha256 != materialization.host_public_blob_sha256
+        || route.host_key != MemberReceipt::from(&materialization.host_key)
+        || route_inputs.ios_kloader != MemberReceipt::from(&material_inputs.ios_kloader)
+        || route_inputs.ibss_raw != MemberReceipt::from(&material_inputs.ibss_raw)
+        || route_inputs.ibec_raw != MemberReceipt::from(&material_inputs.ibec_raw)
+        || route_inputs.ramdisk != MemberReceipt::from(&material_inputs.ramdisk)
+        || route_inputs.devicetree_img3 != MemberReceipt::from(&material_inputs.devicetree_img3)
+        || route_inputs.kernelcache_img3 != MemberReceipt::from(&material_inputs.kernelcache_img3)
+        || route_inputs.recovery_marker != MemberReceipt::from(&material_inputs.recovery_marker)
+        || route.boot_payload_sha256 != materialization.boot_payload_sha256
+        || native_route_boot_payload_sha256(&bound_target, route)?
+            != materialization.boot_payload_sha256
+    {
+        return Err(Error::new(
+            Code::Format,
+            "the materialized native payload differs from its retained route",
+        ));
+    }
+    Ok(())
+}
+
+fn bound_target(target: &TargetIdentity) -> Result<TargetBinding> {
+    let target_ecid = u64::from_str_radix(&target.ecid, 16)
+        .map_err(|_| Error::new(Code::Format, "the native target ECID is invalid"))?;
+    Ok(TargetBinding {
+        board: "p105".into(),
+        hardware_model: "p105ap".into(),
+        product: "iPad2,5".into(),
+        ios_build: "13G36".into(),
+        ecid: format!("0x{target_ecid:x}"),
+        capacity_bytes: 64_000_000_000,
+    })
+}
+
+fn validate_boot_receipt(
+    receipt: &BootReceipt,
+    provider: &Provider,
+    route: &NativeRouteBinding,
+    target: &TargetIdentity,
+    handoff: &HandoffReceipt,
+) -> Result<()> {
+    validate_target(target)?;
+    let contract = &provider.launch;
+    let bound_target = bound_target(target)?;
+    let handoff_recovery = handoff.recovery();
+    let sealed_recovery = UsbIdentity {
+        mode: handoff_recovery.mode.clone(),
+        product: handoff_recovery.product.clone(),
+        ecid: Some(handoff_recovery.ecid.clone()),
+        location: handoff_recovery.location.clone(),
+        chip_id: Some(handoff_recovery.chip_id.clone()),
+        board_id: Some(handoff_recovery.board_id.clone()),
+        serial_number: Some(handoff_recovery.serial_number.clone()),
+        udid: None,
+    };
+    let expected_endpoint = expected_endpoint(target, &contract.description().native_endpoint);
+    if receipt.kind != READY_KIND
+        || receipt.schema != 2
+        || receipt.launch_contract_sha256 != contract.sha256()
+        || receipt.boot_payload_sha256 != route.boot_payload_sha256
+        || route.name != provider.route
+        || route.launch_contract_sha256 != contract.sha256()
+        || route.provider.repository != provider.source_repository
+        || route.provider.revision != provider.source_revision
+        || route.provider.manifest_sha256 != provider.manifest_sha256
+        || route.provider.index.url != provider.index.url
+        || route.provider.index.bytes != provider.index.bytes
+        || route.provider.index.sha256 != provider.index.sha256
+        || route.provider.archive.url != provider.archive.url
+        || route.provider.archive.bytes != provider.archive.bytes
+        || route.provider.archive.sha256 != provider.archive.sha256
+        || native_route_boot_payload_sha256(&bound_target, route)? != route.boot_payload_sha256
+        || receipt.entry != sealed_entry_proof(handoff)
+        || receipt.recovery != sealed_recovery
+        || receipt.recovery != expected_recovery(target, contract)
+        || receipt.endpoint != expected_endpoint
+        || receipt.host_key != route.host_key
+        || receipt.marker != route.inputs.recovery_marker
+        || receipt.mounts != contract.description().native_endpoint.mounts
+        || receipt.calls.len() != CALLS.len()
+    {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt differs from its retained launch",
+        ));
+    }
+    validate_native_observation_window(
+        contract,
+        receipt.bootx_at_unix,
+        receipt.native_observed_at_unix,
+    )?;
+    let deadline = native_deadline(contract, receipt.bootx_at_unix)?;
+    if receipt.keyed_endpoint_at_unix < receipt.native_observed_at_unix
+        || receipt.keyed_endpoint_at_unix > deadline
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the native boot receipt time window differs from this launch",
+        ));
+    }
+    for (index, call) in CALLS.into_iter().enumerate() {
+        let expected = route_intent(contract, route, call);
+        validate_receipt(&receipt.calls[index], &expected)?;
+    }
+    if receipt
+        .calls
+        .last()
+        .and_then(|call| call.dispatched_at_unix)
+        != Some(receipt.bootx_at_unix)
+        || receipt.receipt_sha256 != boot_receipt_digest(receipt)?
+    {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt digest or bootx binding is invalid",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_target(target: &TargetIdentity) -> Result<()> {
@@ -748,7 +995,7 @@ fn validate_target(target: &TargetIdentity) -> Result<()> {
 }
 
 fn expected_recovery(target: &TargetIdentity, contract: &LaunchContract) -> UsbIdentity {
-    let identity = &contract.description.entry.identity;
+    let identity = &contract.description().entry.identity;
     UsbIdentity {
         mode: identity.mode.clone(),
         product: identity.product.clone(),
@@ -789,7 +1036,7 @@ fn intent(
     materialization: &Materialization,
     call: NativeCall,
 ) -> Result<CallIntent> {
-    let recovery = &contract.description.recovery;
+    let recovery = &contract.description().recovery;
     let (member, command, timeout_milliseconds) = match call {
         NativeCall::SetBlue => (
             None,
@@ -829,7 +1076,7 @@ fn intent(
         ),
     };
     Ok(CallIntent {
-        launch_contract_sha256: contract.sha256.clone(),
+        launch_contract_sha256: contract.sha256().into(),
         boot_payload_sha256: materialization.boot_payload_sha256.clone(),
         call,
         call_budget: 1,
@@ -837,6 +1084,61 @@ fn intent(
         command,
         timeout_milliseconds,
     })
+}
+
+fn route_intent(
+    contract: &LaunchContract,
+    route: &NativeRouteBinding,
+    call: NativeCall,
+) -> CallIntent {
+    let recovery = &contract.description().recovery;
+    let (member, command, timeout_milliseconds) = match call {
+        NativeCall::SetBlue => (
+            None,
+            Some(recovery.preflight.color_command.clone()),
+            recovery.command_timeout_seconds * 1_000,
+        ),
+        NativeCall::SendRamdisk => (
+            Some(route.inputs.ramdisk.clone()),
+            None,
+            recovery.loads[0].send_timeout_seconds * 1_000,
+        ),
+        NativeCall::CommitRamdisk => (
+            None,
+            recovery.loads[0].command.clone(),
+            recovery.command_timeout_seconds * 1_000,
+        ),
+        NativeCall::SendDevicetree => (
+            Some(route.inputs.devicetree_img3.clone()),
+            None,
+            recovery.loads[1].send_timeout_seconds * 1_000,
+        ),
+        NativeCall::CommitDevicetree => (
+            None,
+            recovery.loads[1].command.clone(),
+            recovery.command_timeout_seconds * 1_000,
+        ),
+        NativeCall::SendKernelcache => (
+            Some(route.inputs.kernelcache_img3.clone()),
+            None,
+            recovery.loads[2].send_timeout_seconds * 1_000,
+        ),
+        NativeCall::DrainConsole => (None, None, recovery.console_drain.timeout_milliseconds),
+        NativeCall::Bootx => (
+            None,
+            Some(recovery.bootx.command.clone()),
+            recovery.command_timeout_seconds * 1_000,
+        ),
+    };
+    CallIntent {
+        launch_contract_sha256: contract.sha256().into(),
+        boot_payload_sha256: route.boot_payload_sha256.clone(),
+        call,
+        call_budget: 1,
+        member,
+        command,
+        timeout_milliseconds,
+    }
 }
 
 fn gate<L: Ledger>(ledger: &mut L, expected: &CallIntent, phase: Phase) -> Result<Gate> {
@@ -882,7 +1184,7 @@ fn audit_ledger<L: Ledger>(
     contract: &LaunchContract,
     materialization: &Materialization,
     ledger: &mut L,
-) -> Result<Option<Progress>> {
+) -> Result<LedgerAudit> {
     enum Frontier {
         CompletedPrefix,
         Intent,
@@ -890,12 +1192,13 @@ fn audit_ledger<L: Ledger>(
     }
 
     let mut frontier = Frontier::CompletedPrefix;
+    let mut latest_completed_send = None;
     for call in CALLS {
         let expected = intent(contract, materialization, call)?;
         let state = match ledger.state(call) {
             Ok(state) => state,
             Err(_) => {
-                return Ok(Some(inspection(
+                return Ok(LedgerAudit::Inspection(inspection(
                     Phase::Ledger,
                     "the native call ledger needs inspection",
                 )))
@@ -904,6 +1207,14 @@ fn audit_ledger<L: Ledger>(
         match (&frontier, state) {
             (Frontier::CompletedPrefix, CallState::Complete(receipt)) => {
                 validate_receipt(&receipt, &expected)?;
+                if matches!(
+                    call,
+                    NativeCall::SendRamdisk
+                        | NativeCall::SendDevicetree
+                        | NativeCall::SendKernelcache
+                ) {
+                    latest_completed_send = Some(call);
+                }
             }
             (Frontier::CompletedPrefix, CallState::Intent(found)) => {
                 if found != expected {
@@ -924,7 +1235,9 @@ fn audit_ledger<L: Ledger>(
             }
         }
     }
-    Ok(None)
+    Ok(LedgerAudit::Ready {
+        latest_completed_send,
+    })
 }
 
 fn validate_receipt(receipt: &CallReceipt, expected: &CallIntent) -> Result<()> {
@@ -1015,46 +1328,118 @@ fn run_load<L, R>(
     load_index: usize,
     send_phase: Phase,
     command_phase: Phase,
+    verify_completed_send: bool,
 ) -> Result<Option<Progress>>
 where
     L: Ledger,
     R: RecoveryTransport,
 {
+    let send_intent = intent(contract, materialization, send_call)?;
+    let send_was_complete = match ledger.state(send_call) {
+        Ok(CallState::Fresh) => false,
+        Ok(CallState::Intent(found)) => {
+            if found != send_intent {
+                return Err(Error::new(
+                    Code::Format,
+                    "a native call intent differs from this launch",
+                ));
+            }
+            return Ok(Some(inspection(
+                send_phase,
+                "a prior native call has an uncertain outcome",
+            )));
+        }
+        Ok(CallState::Complete(receipt)) => {
+            validate_receipt(&receipt, &send_intent)?;
+            true
+        }
+        Err(_) => {
+            return Ok(Some(inspection(
+                Phase::Ledger,
+                "the native call ledger needs inspection",
+            )))
+        }
+    };
+
+    if send_was_complete && !verify_completed_send {
+        let Some(call) = command_call else {
+            return Err(Error::new(
+                Code::Format,
+                "the native load resume frontier is invalid",
+            ));
+        };
+        let command_intent = intent(contract, materialization, call)?;
+        return match ledger.state(call) {
+            Ok(CallState::Complete(receipt)) => {
+                validate_receipt(&receipt, &command_intent)?;
+                Ok(None)
+            }
+            Ok(CallState::Fresh | CallState::Intent(_)) => Err(Error::new(
+                Code::Format,
+                "the native load resume frontier is invalid",
+            )),
+            Err(_) => Ok(Some(inspection(
+                Phase::Ledger,
+                "the native call ledger needs inspection",
+            ))),
+        };
+    }
+
     require_getenv(
         recovery,
         contract,
         "loadaddr",
-        &contract.description.recovery.preflight.loadaddr,
+        &contract.description().recovery.preflight.loadaddr,
         send_phase,
     )?;
-    let payload = read_member(materialization, member, send_phase)?;
-    let send_intent = intent(contract, materialization, send_call)?;
-    match gate(ledger, &send_intent, send_phase)? {
-        Gate::Invoke => {
-            if recovery
-                .send(
-                    &payload,
-                    Duration::from_millis(send_intent.timeout_milliseconds),
-                )
-                .is_err()
-            {
-                return Ok(Some(inspection(
-                    send_phase,
-                    "the recovery payload transfer needs inspection",
-                )));
-            }
-            let receipt = completed(send_intent, CallOutcome::Transferred, None);
-            if ledger.finish(&receipt).is_err() {
-                return Ok(Some(inspection(
-                    Phase::Ledger,
-                    "the payload completion receipt needs inspection",
-                )));
+
+    if !send_was_complete {
+        if let Some(call) = command_call {
+            match ledger.state(call) {
+                Ok(CallState::Fresh) => {}
+                Ok(CallState::Intent(_) | CallState::Complete(_)) => {
+                    return Err(Error::new(
+                        Code::Format,
+                        "the native load call order changed during dispatch",
+                    ))
+                }
+                Err(_) => {
+                    return Ok(Some(inspection(
+                        Phase::Ledger,
+                        "the native call ledger needs inspection",
+                    )))
+                }
             }
         }
-        Gate::Done(_) => {}
-        Gate::Inspection(progress) => return Ok(Some(progress)),
+        let payload = read_member(materialization, member, send_phase)?;
+        match gate(ledger, &send_intent, send_phase)? {
+            Gate::Invoke => {
+                if recovery
+                    .send(
+                        &payload,
+                        Duration::from_millis(send_intent.timeout_milliseconds),
+                    )
+                    .is_err()
+                {
+                    return Ok(Some(inspection(
+                        send_phase,
+                        "the recovery payload transfer needs inspection",
+                    )));
+                }
+                let receipt = completed(send_intent, CallOutcome::Transferred, None);
+                if ledger.finish(&receipt).is_err() {
+                    return Ok(Some(inspection(
+                        Phase::Ledger,
+                        "the payload completion receipt needs inspection",
+                    )));
+                }
+            }
+            Gate::Done(_) => {}
+            Gate::Inspection(progress) => return Ok(Some(progress)),
+        }
     }
-    let load = &contract.description.recovery.loads[load_index];
+
+    let load = &contract.description().recovery.loads[load_index];
     require_getenv(recovery, contract, "filesize", &load.filesize, send_phase)?;
     if let Some(call) = command_call {
         let command_intent = intent(contract, materialization, call)?;
@@ -1080,7 +1465,7 @@ fn require_getenv<R: RecoveryTransport>(
 ) -> Result<()> {
     let value = recovery.getenv(
         name,
-        Duration::from_secs(contract.description.recovery.getenv_timeout_seconds),
+        Duration::from_secs(contract.description().recovery.getenv_timeout_seconds),
     );
     match value {
         Ok(value) if value == expected => Ok(()),
@@ -1130,7 +1515,7 @@ fn validate_native_proof(
     let deadline = native_deadline(contract, bootx_at)?;
     if proof.marker_sha256 != materialization.inputs.recovery_marker.sha256
         || proof.host_key_sha256 != materialization.host_key.sha256
-        || proof.mounts != contract.description.native_endpoint.mounts
+        || proof.mounts != contract.description().native_endpoint.mounts
         || observed_at < bootx_at
         || keyed_endpoint_at < observed_at
         || keyed_endpoint_at > deadline
@@ -1161,7 +1546,7 @@ fn validate_native_observation_window(
 fn native_deadline(contract: &LaunchContract, bootx_at: i64) -> Result<i64> {
     let window = i64::try_from(
         contract
-            .description
+            .description()
             .native_endpoint
             .bootx_to_keyed_endpoint_seconds_maximum,
     )
@@ -1222,7 +1607,7 @@ where
         ));
     }
     let mut bytes = Vec::new();
-    file.by_ref()
+    Read::by_ref(&mut file)
         .take(member.bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| Error::new(Code::Io, "a native material member cannot be read"))?;
@@ -1256,6 +1641,221 @@ where
     Ok(bytes)
 }
 
+fn boot_receipt_digest(receipt: &BootReceipt) -> Result<String> {
+    let mut value = serde_json::to_value(receipt)
+        .map_err(|_| Error::new(Code::Format, "the native boot receipt cannot be encoded"))?;
+    value
+        .as_object_mut()
+        .expect("boot receipt is an object")
+        .remove("receipt_sha256");
+    let bytes = serde_json::to_vec(&canonical_value(value))
+        .map_err(|_| Error::new(Code::Format, "the native boot receipt cannot be encoded"))?;
+    Ok(sha256(&bytes))
+}
+
+fn encode_boot_receipt(receipt: &BootReceipt) -> Result<Vec<u8>> {
+    if receipt.receipt_sha256 != boot_receipt_digest(receipt)? {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt digest is invalid",
+        ));
+    }
+    serde_json::to_vec(&canonical_value(serde_json::to_value(receipt).map_err(
+        |_| Error::new(Code::Format, "the native boot receipt cannot be encoded"),
+    )?))
+    .map_err(|_| Error::new(Code::Format, "the native boot receipt cannot be encoded"))
+}
+
+fn decode_boot_receipt(bytes: &[u8]) -> Result<BootReceipt> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| Error::new(Code::Format, "the native boot receipt is invalid JSON"))?;
+    let canonical = serde_json::to_vec(&canonical_value(value.clone()))
+        .map_err(|_| Error::new(Code::Format, "the native boot receipt cannot be encoded"))?;
+    if canonical != bytes {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt is not canonical JSON",
+        ));
+    }
+    let receipt: BootReceipt = serde_json::from_value(value)
+        .map_err(|_| Error::new(Code::Format, "the native boot receipt fields are invalid"))?;
+    if receipt.receipt_sha256 != boot_receipt_digest(&receipt)? {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt digest is invalid",
+        ));
+    }
+    Ok(receipt)
+}
+
+fn canonical_value(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.into_iter().map(canonical_value).collect()),
+        Value::Object(values) => {
+            let mut values: Vec<_> = values.into_iter().collect();
+            values.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            let mut ordered = serde_json::Map::new();
+            for (key, value) in values {
+                ordered.insert(key, canonical_value(value));
+            }
+            Value::Object(ordered)
+        }
+        value => value,
+    }
+}
+
+fn validate_receipt_directory(directory: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(directory).map_err(|_| {
+        Error::new(
+            Code::Io,
+            "the native boot receipt directory cannot be inspected",
+        )
+    })?;
+    if !metadata.file_type().is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.mode() & 0o7777 != 0o700
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt directory is not owner-private",
+        ));
+    }
+    Ok(())
+}
+
+fn read_boot_receipt(path: &Path) -> Result<Vec<u8>> {
+    read_boot_receipt_inner(path, |_| {})
+}
+
+fn read_boot_receipt_inner<F>(path: &Path, before_named_check: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(&Path),
+{
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| Error::new(Code::Io, "the native boot receipt cannot be opened"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| Error::new(Code::Io, "the native boot receipt cannot be inspected"))?;
+    if !metadata.file_type().is_file()
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.len() == 0
+        || metadata.len() > MAX_BOOT_RECEIPT_BYTES
+    {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt file is unsafe",
+        ));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_BOOT_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::new(Code::Io, "the native boot receipt cannot be read"))?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt changed while it was read",
+        ));
+    }
+    before_named_check(path);
+    let named = fs::symlink_metadata(path)
+        .map_err(|_| Error::new(Code::Io, "the native boot receipt name cannot be rechecked"))?;
+    if !named.file_type().is_file()
+        || named.file_type().is_symlink()
+        || named.mode() & 0o7777 != 0o600
+        || named.uid() != unsafe { libc::geteuid() }
+        || named.nlink() != 1
+        || named.len() != metadata.len()
+        || named.dev() != metadata.dev()
+        || named.ino() != metadata.ino()
+    {
+        return Err(Error::new(
+            Code::Format,
+            "the native boot receipt name changed while it was read",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn persist_new_boot_receipt(
+    directory: &Path,
+    destination: &Path,
+    receipt: &BootReceipt,
+) -> Result<()> {
+    let bytes = encode_boot_receipt(receipt)?;
+    if bytes.len() as u64 > MAX_BOOT_RECEIPT_BYTES {
+        return Err(Error::new(
+            Code::TooLarge,
+            "the native boot receipt exceeds its size limit",
+        ));
+    }
+    let sequence = BOOT_RECEIPT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = directory.join(format!(
+        ".native-boot-receipt.{}.{}.tmp",
+        std::process::id(),
+        sequence
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&temporary)
+            .map_err(|_| Error::new(Code::Io, "the native boot receipt cannot be staged"))?;
+        file.write_all(&bytes)
+            .map_err(|_| Error::new(Code::Io, "the native boot receipt cannot be written"))?;
+        file.sync_all()
+            .map_err(|_| Error::new(Code::Io, "the native boot receipt cannot be synced"))?;
+        match fs::hard_link(&temporary, destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => {
+                return Err(Error::new(
+                    Code::Io,
+                    "the native boot receipt cannot be published",
+                ))
+            }
+        }
+        fs::remove_file(&temporary).map_err(|_| {
+            Error::new(
+                Code::Io,
+                "the native boot receipt staging file cannot be removed",
+            )
+        })?;
+        sync_receipt_directory(directory)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn sync_receipt_directory(directory: &Path) -> Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)
+        .map_err(|_| {
+            Error::new(
+                Code::Io,
+                "the native boot receipt directory cannot be opened",
+            )
+        })?;
+    file.sync_all().map_err(|_| {
+        Error::new(
+            Code::Io,
+            "the native boot receipt directory cannot be synced",
+        )
+    })
+}
+
 fn inspection(phase: Phase, reason: &'static str) -> Progress {
     Progress::InspectionRequired { phase, reason }
 }
@@ -1277,6 +1877,14 @@ fn sha256_text(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external_resize::entry::{
+        self, EntryAction, NativeRecoveryObservation, NativeSessionEvidence, Store as EntryStore,
+    };
+    use crate::external_resize::journal::{
+        linux_boot_payload_sha256, ContentReceipt, LinuxRouteBinding, NativeInputsBinding,
+        NativeMaterializationBinding, NativePublicKeyBinding, Operation, ProviderBinding,
+        ReleaseBinding, RouteBinding, RunBinding,
+    };
     use crate::external_resize::native_materialization::Inputs;
     use orchard_boards::release::Receipt;
     use std::cell::RefCell;
@@ -1290,8 +1898,9 @@ mod tests {
 
     struct Fixture {
         _temporary: tempfile::TempDir,
-        contract: LaunchContract,
+        provider: Provider,
         materialization: Materialization,
+        route: NativeRouteBinding,
         target: TargetIdentity,
         handoff: HandoffReceipt,
     }
@@ -1318,6 +1927,114 @@ mod tests {
         }
     }
 
+    fn journal_content(name: &str, digest: &str) -> ContentReceipt {
+        ContentReceipt {
+            url: format!("https://example.invalid/{name}"),
+            bytes: 4096,
+            sha256: digest.into(),
+        }
+    }
+
+    fn journal_member(path: &str, mode: u32, digest: &str) -> MemberReceipt {
+        MemberReceipt {
+            path: path.into(),
+            bytes: 1024,
+            mode,
+            sha256: digest.into(),
+        }
+    }
+
+    fn run_binding(fixture: &Fixture) -> RunBinding {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let d = "d".repeat(64);
+        let mut binding = RunBinding {
+            run_id: "01234567-89ab-cdef-8123-456789abcdef".into(),
+            target: TargetBinding {
+                board: "p105".into(),
+                hardware_model: "p105ap".into(),
+                product: "iPad2,5".into(),
+                ios_build: "13G36".into(),
+                ecid: "0x1f5e41c7da8".into(),
+                capacity_bytes: 64_000_000_000,
+            },
+            release: ReleaseBinding {
+                index_sha256: a.clone(),
+                archive_sha256: b.clone(),
+                manifest_sha256: c.clone(),
+                source_revision: "a".repeat(40),
+                driver_revision: "b".repeat(40),
+                orchard_recovery_revision: "c".repeat(40),
+                storage_fence_sha256: d.clone(),
+            },
+            routes: RouteBinding {
+                native: fixture.route.clone(),
+                linux: LinuxRouteBinding {
+                    name: "p105-resize-linux".into(),
+                    orchard_repository: "OrchardLinux/orchard".into(),
+                    orchard_revision: "c".repeat(40),
+                    index: journal_content("index.toml", &a),
+                    release: journal_content("release.toml", &b),
+                    platform_layer: journal_content("platform.tar.gz", &c),
+                    install_tools: journal_content("install-tools.tar.gz", &d),
+                    m1n1: journal_content("m1n1-armv7.macho", &a),
+                    m1n1_revision: "e".repeat(40),
+                    m1n1_source_key: b.clone(),
+                    devicetree: journal_member("boot/p105.dtb", 0o644, &c),
+                    storage_fence: journal_member("install/storage-fence", 0o755, &d),
+                    authorized_keys: journal_member("install/authorized_keys", 0o600, &a),
+                    authorized_key_blob_sha256: fixture
+                        .route
+                        .materialization
+                        .client_public
+                        .blob_sha256
+                        .clone(),
+                    boot_payload_sha256: String::new(),
+                },
+            },
+        };
+        binding.routes.linux.boot_payload_sha256 = linux_boot_payload_sha256(&binding).unwrap();
+        binding
+    }
+
+    fn qualify_entry_members(fixture: &mut Fixture) {
+        fixture.provider.launch = crate::external_resize::native_provider::test_launch_contract();
+        fixture.materialization.inputs.ios_kloader = Member {
+            path: "inputs/kloader".into(),
+            bytes: 52_064,
+            mode: 0o755,
+            sha256: "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132".into(),
+        };
+        fixture.materialization.inputs.ibec_raw = Member {
+            path: "inputs/iBEC.raw".into(),
+            bytes: 282_624,
+            mode: 0o644,
+            sha256: "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9".into(),
+        };
+        fixture.materialization.host_key.bytes = 106;
+        fixture.materialization.host_public_sha256 =
+            fixture.materialization.host_key.sha256.clone();
+        fixture.route.launch_contract_sha256 = fixture.provider.launch.sha256().into();
+        fixture.route.host_key = (&fixture.materialization.host_key).into();
+        fixture.route.materialization.host_public.bytes = 106;
+        fixture.route.materialization.host_public.sha256 =
+            fixture.materialization.host_public_sha256.clone();
+        fixture.route.inputs.ios_kloader = (&fixture.materialization.inputs.ios_kloader).into();
+        fixture.route.inputs.ibec_raw = (&fixture.materialization.inputs.ibec_raw).into();
+        let target = TargetBinding {
+            board: "p105".into(),
+            hardware_model: "p105ap".into(),
+            product: "iPad2,5".into(),
+            ios_build: "13G36".into(),
+            ecid: "0x1f5e41c7da8".into(),
+            capacity_bytes: 64_000_000_000,
+        };
+        fixture.route.boot_payload_sha256 =
+            native_route_boot_payload_sha256(&target, &fixture.route).unwrap();
+        fixture.materialization.boot_payload_sha256 = fixture.route.boot_payload_sha256.clone();
+    }
+
     fn fixture() -> Fixture {
         let temporary = tempfile::tempdir().unwrap();
         fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -1339,11 +2056,11 @@ mod tests {
             kernelcache_img3: member(&root, "inputs/kernelcache.img3", 0o644, b"kernelcache"),
             recovery_marker: member(&root, "inputs/recovery-marker", 0o644, b"recovery-marker"),
         };
-        let materialization = Materialization {
+        let mut materialization = Materialization {
             root,
             provider_index: receipt("index"),
             provider_archive: receipt("archive"),
-            manifest_sha256: "c".repeat(64),
+            manifest_sha256: "0".repeat(64),
             request_sha256: "d".repeat(64),
             client_public_sha256: "e".repeat(64),
             client_blob_sha256: "f".repeat(64),
@@ -1353,20 +2070,115 @@ mod tests {
             inputs,
             boot_payload_sha256: "b".repeat(64),
         };
-        let mut contract = crate::external_resize::native_provider::test_launch_contract();
-        contract.description.entry.kloader.size = materialization.inputs.ios_kloader.bytes;
-        contract.description.entry.kloader.sha256 =
-            materialization.inputs.ios_kloader.sha256.clone();
-        contract.description.entry.payload.size = materialization.inputs.ibec_raw.bytes;
-        contract.description.entry.payload.sha256 = materialization.inputs.ibec_raw.sha256.clone();
-        contract.sha256 = launch_description_sha256(&contract.description).unwrap();
+        let contract = crate::external_resize::native_provider::test_launch_contract_for_members(
+            &materialization.inputs.ios_kloader,
+            &materialization.inputs.ibec_raw,
+        );
+        let provider = Provider {
+            root: temporary.path().join("provider"),
+            route: "p105-resize-native".into(),
+            platform: "darwin-arm64".into(),
+            index: materialization.provider_index.clone(),
+            archive: materialization.provider_archive.clone(),
+            manifest_sha256: "c".repeat(64),
+            source_repository: "example/native-provider".into(),
+            source_revision: "d".repeat(40),
+            materializer: Member {
+                path: "bin/materialize-native".into(),
+                bytes: 1,
+                mode: 0o755,
+                sha256: "7".repeat(64),
+            },
+            launcher: Member {
+                path: "bin/launch-native".into(),
+                bytes: 1,
+                mode: 0o755,
+                sha256: "9".repeat(64),
+            },
+            launch: contract,
+            recipe: Member {
+                path: "recipe/p105-13G36.json".into(),
+                bytes: 1,
+                mode: 0o644,
+                sha256: "8".repeat(64),
+            },
+        };
         let target = TargetIdentity {
             ecid: "000001f5e41c7da8".into(),
             location: "0x2110000".into(),
             serial_number: "F4KJQ5SNF195".into(),
         };
+        let content = |receipt: &Receipt| ContentReceipt {
+            url: receipt.url.clone(),
+            bytes: receipt.bytes,
+            sha256: receipt.sha256.clone(),
+        };
+        let target_binding = TargetBinding {
+            board: "p105".into(),
+            hardware_model: "p105ap".into(),
+            product: "iPad2,5".into(),
+            ios_build: "13G36".into(),
+            ecid: "0x1f5e41c7da8".into(),
+            capacity_bytes: 64_000_000_000,
+        };
+        let mut route = NativeRouteBinding {
+            name: "p105-resize-native".into(),
+            provider: ProviderBinding {
+                repository: provider.source_repository.clone(),
+                revision: provider.source_revision.clone(),
+                index: content(&materialization.provider_index),
+                archive: content(&materialization.provider_archive),
+                manifest_sha256: provider.manifest_sha256.clone(),
+                materializer: (&provider.materializer).into(),
+                recipe: (&provider.recipe).into(),
+            },
+            launch_contract_sha256: provider.launch.sha256().into(),
+            materialization: NativeMaterializationBinding {
+                request: MemberReceipt {
+                    path: "native/materialize-request.json".into(),
+                    bytes: 1,
+                    mode: 0o600,
+                    sha256: materialization.request_sha256.clone(),
+                },
+                manifest: MemberReceipt {
+                    path: "native/materialized/MANIFEST.json".into(),
+                    bytes: 1,
+                    mode: 0o600,
+                    sha256: materialization.manifest_sha256.clone(),
+                },
+                client_public: NativePublicKeyBinding {
+                    algorithm: "ssh-ed25519".into(),
+                    bytes: 108,
+                    sha256: materialization.client_public_sha256.clone(),
+                    blob_sha256: materialization.client_blob_sha256.clone(),
+                    comment: "orchard-p105-client-012345".into(),
+                },
+                host_public: NativePublicKeyBinding {
+                    algorithm: "ssh-ed25519".into(),
+                    bytes: materialization.host_key.bytes,
+                    sha256: materialization.host_public_sha256.clone(),
+                    blob_sha256: materialization.host_public_blob_sha256.clone(),
+                    comment: "orchard-p105-host-012345".into(),
+                },
+            },
+            launcher: (&provider.launcher).into(),
+            host_key: (&materialization.host_key).into(),
+            inputs: NativeInputsBinding {
+                ios_kloader: (&materialization.inputs.ios_kloader).into(),
+                ibss_raw: (&materialization.inputs.ibss_raw).into(),
+                ibec_raw: (&materialization.inputs.ibec_raw).into(),
+                ramdisk: (&materialization.inputs.ramdisk).into(),
+                devicetree_img3: (&materialization.inputs.devicetree_img3).into(),
+                kernelcache_img3: (&materialization.inputs.kernelcache_img3).into(),
+                recovery_marker: (&materialization.inputs.recovery_marker).into(),
+            },
+            boot_payload_sha256: String::new(),
+        };
+        route.boot_payload_sha256 =
+            native_route_boot_payload_sha256(&target_binding, &route).unwrap();
+        materialization.boot_payload_sha256 = route.boot_payload_sha256.clone();
         let handoff = HandoffReceipt::test_receipt(
-            contract.sha256.clone(),
+            provider.launch.sha256().into(),
             materialization.boot_payload_sha256.clone(),
             "2".repeat(64),
             "3".repeat(64),
@@ -1386,14 +2198,16 @@ mod tests {
                 board_id: "0a".into(),
                 serial_number: target.serial_number.clone(),
                 transition_submitted_at_unix: 1_800_000_000,
+                observation_started_at_unix: 1_800_000_010,
                 recovery_observed_at_unix: 1_800_000_019,
                 observation_timeout_seconds: 30,
             },
         );
         Fixture {
             _temporary: temporary,
-            contract,
+            provider,
             materialization,
+            route,
             target,
             handoff,
         }
@@ -1461,6 +2275,7 @@ mod tests {
     struct FakeRecovery {
         events: Rc<RefCell<Vec<String>>>,
         sends: usize,
+        filesize_override: Option<String>,
         fail_command: Option<String>,
         uncertain_bootx: bool,
     }
@@ -1472,13 +2287,17 @@ mod tests {
             match name {
                 "loadaddr" => Ok("0x80000000".into()),
                 "ramdisk-size" => Ok("0x4000000".into()),
-                "filesize" => Ok(match self.sends {
-                    1 => "0x200005c",
-                    2 => "0x13870",
-                    3 => "0xa3badc",
-                    _ => return Err(Error::new(Code::Usb, PRIVATE_SENTINEL)),
-                }
-                .into()),
+                "filesize" => Ok(if let Some(value) = &self.filesize_override {
+                    value.clone()
+                } else {
+                    match self.sends {
+                        1 => "0x200005c",
+                        2 => "0x13870",
+                        3 => "0xa3badc",
+                        _ => return Err(Error::new(Code::Usb, PRIVATE_SENTINEL)),
+                    }
+                    .into()
+                }),
                 _ => Err(Error::new(Code::Usb, PRIVATE_SENTINEL)),
             }
         }
@@ -1577,13 +2396,14 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let endpoint = expected_endpoint(
             &fixture.target,
-            &fixture.contract.description.native_endpoint,
+            &fixture.provider.launch.description().native_endpoint,
         );
         (
             events.clone(),
             FakeRecovery {
                 events: events.clone(),
                 sends: 0,
+                filesize_override: None,
                 fail_command: None,
                 uncertain_bootx: false,
             },
@@ -1599,7 +2419,13 @@ mod tests {
                         .sha256
                         .clone(),
                     host_key_sha256: fixture.materialization.host_key.sha256.clone(),
-                    mounts: fixture.contract.description.native_endpoint.mounts.clone(),
+                    mounts: fixture
+                        .provider
+                        .launch
+                        .description()
+                        .native_endpoint
+                        .mounts
+                        .clone(),
                 },
             },
         )
@@ -1613,8 +2439,9 @@ mod tests {
         native: &mut FakeNative,
     ) -> Result<Progress> {
         dispatch(
-            &fixture.contract,
+            &fixture.provider,
             &fixture.materialization,
+            &fixture.route,
             &fixture.target,
             &fixture.handoff,
             confirmations,
@@ -1643,7 +2470,7 @@ mod tests {
         fixture: &Fixture,
         call: NativeCall,
     ) -> CallReceipt {
-        let call_intent = intent(&fixture.contract, &fixture.materialization, call).unwrap();
+        let call_intent = intent(&fixture.provider.launch, &fixture.materialization, call).unwrap();
         let outcome = match call {
             NativeCall::SendRamdisk | NativeCall::SendDevicetree | NativeCall::SendKernelcache => {
                 CallOutcome::Transferred
@@ -1660,6 +2487,147 @@ mod tests {
             .states
             .insert(call, CallState::Complete(receipt.clone()));
         receipt
+    }
+
+    fn qualified_boot_receipt(fixture: &Fixture, handoff: &HandoffReceipt) -> BootReceipt {
+        let calls = CALLS
+            .into_iter()
+            .map(|call| {
+                let outcome = match call {
+                    NativeCall::SendRamdisk
+                    | NativeCall::SendDevicetree
+                    | NativeCall::SendKernelcache => CallOutcome::Transferred,
+                    NativeCall::SetBlue
+                    | NativeCall::CommitRamdisk
+                    | NativeCall::CommitDevicetree => CallOutcome::Acknowledged,
+                    NativeCall::DrainConsole => CallOutcome::ConsoleEmpty,
+                    NativeCall::Bootx => CallOutcome::BootxAcknowledged,
+                };
+                completed(
+                    route_intent(&fixture.provider.launch, &fixture.route, call),
+                    outcome,
+                    (call == NativeCall::Bootx).then_some(1_000),
+                )
+            })
+            .collect();
+        let mut receipt = BootReceipt {
+            kind: READY_KIND.into(),
+            schema: 2,
+            launch_contract_sha256: fixture.provider.launch.sha256().into(),
+            boot_payload_sha256: fixture.route.boot_payload_sha256.clone(),
+            entry: sealed_entry_proof(handoff),
+            recovery: expected_recovery(&fixture.target, &fixture.provider.launch),
+            endpoint: expected_endpoint(
+                &fixture.target,
+                &fixture.provider.launch.description().native_endpoint,
+            ),
+            host_key: fixture.route.host_key.clone(),
+            marker: fixture.route.inputs.recovery_marker.clone(),
+            bootx_at_unix: 1_000,
+            native_observed_at_unix: 1_005,
+            keyed_endpoint_at_unix: 1_006,
+            mounts: fixture
+                .provider
+                .launch
+                .description()
+                .native_endpoint
+                .mounts
+                .clone(),
+            calls,
+            receipt_sha256: String::new(),
+        };
+        receipt.receipt_sha256 = boot_receipt_digest(&receipt).unwrap();
+        receipt
+    }
+
+    fn completed_load_number(prefix: usize) -> usize {
+        CALLS[..prefix]
+            .iter()
+            .rev()
+            .find_map(|call| match call {
+                NativeCall::SendRamdisk => Some(1),
+                NativeCall::SendDevicetree => Some(2),
+                NativeCall::SendKernelcache => Some(3),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn every_completed_prefix_resumes_from_its_live_recovery_frontier() {
+        for prefix in 0..=CALLS.len() {
+            let fixture = fixture();
+            let (events, mut recovery, mut native) = transports(&fixture);
+            recovery.sends = completed_load_number(prefix);
+            let mut ledger = MemoryLedger {
+                events: events.clone(),
+                ..MemoryLedger::default()
+            };
+            for call in CALLS.into_iter().take(prefix) {
+                seed_complete(&mut ledger, &fixture, call);
+            }
+
+            let progress = run(
+                &fixture,
+                Confirmations {
+                    blue_screen_visible: true,
+                },
+                &mut ledger,
+                &mut recovery,
+                &mut native,
+            )
+            .unwrap();
+            assert!(
+                matches!(progress, Progress::Ready { .. }),
+                "prefix {prefix}"
+            );
+
+            let events = events.borrow();
+            for call in CALLS.into_iter().take(prefix) {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| event == &format!("begin:{call:?}")),
+                    "prefix {prefix} replayed {call:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn completed_prefix_rejects_a_reset_recovery_load_state() {
+        for prefix in 2..CALLS.len() {
+            let fixture = fixture();
+            let (events, mut recovery, mut native) = transports(&fixture);
+            recovery.sends = completed_load_number(prefix);
+            recovery.filesize_override = Some("0x1".into());
+            let mut ledger = MemoryLedger {
+                events: events.clone(),
+                ..MemoryLedger::default()
+            };
+            for call in CALLS.into_iter().take(prefix) {
+                seed_complete(&mut ledger, &fixture, call);
+            }
+
+            let error = run(
+                &fixture,
+                Confirmations {
+                    blue_screen_visible: true,
+                },
+                &mut ledger,
+                &mut recovery,
+                &mut native,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, Code::DeviceChanged, "prefix {prefix}");
+            assert!(
+                !events
+                    .borrow()
+                    .iter()
+                    .any(|event| event.starts_with("begin:")),
+                "prefix {prefix} mutated its ledger after a recovery reset"
+            );
+        }
     }
 
     #[test]
@@ -1686,10 +2654,96 @@ mod tests {
         };
         assert_eq!(
             endpoint.udid,
-            fixture.contract.description.native_endpoint.udid
+            fixture.provider.launch.description().native_endpoint.udid
         );
         assert_eq!(receipt.calls.len(), CALLS.len());
         assert_eq!(receipt.entry.transition_calls, 1);
+        assert!(sha256_text(receipt.sha256()));
+        let receipt_directory = fixture
+            .materialization
+            .root
+            .parent()
+            .unwrap()
+            .join("boot-receipt");
+        fs::create_dir(&receipt_directory).unwrap();
+        fs::set_permissions(&receipt_directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let persisted = persist_boot_receipt(
+            &receipt_directory,
+            &receipt,
+            &fixture.provider,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+        )
+        .unwrap();
+        assert_eq!(persisted, *receipt);
+        assert_eq!(
+            open_boot_receipt(
+                &receipt_directory,
+                &fixture.provider,
+                &fixture.route,
+                &fixture.target,
+                &fixture.handoff,
+            )
+            .unwrap(),
+            *receipt
+        );
+        assert_eq!(
+            persist_boot_receipt(
+                &receipt_directory,
+                &receipt,
+                &fixture.provider,
+                &fixture.route,
+                &fixture.target,
+                &fixture.handoff,
+            )
+            .unwrap(),
+            *receipt
+        );
+        let receipt_path = receipt_directory.join(BOOT_RECEIPT_FILE);
+        let hardlink = receipt_directory.join("receipt-hardlink");
+        fs::hard_link(&receipt_path, &hardlink).unwrap();
+        assert_eq!(
+            open_boot_receipt(
+                &receipt_directory,
+                &fixture.provider,
+                &fixture.route,
+                &fixture.target,
+                &fixture.handoff,
+            )
+            .unwrap_err()
+            .code,
+            Code::Format
+        );
+        fs::remove_file(hardlink).unwrap();
+
+        let original = fs::read(&receipt_path).unwrap();
+        let held = receipt_directory.join("held-receipt");
+        let error = read_boot_receipt_inner(&receipt_path, |path| {
+            fs::rename(path, &held).unwrap();
+            fs::write(path, &original).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.code, Code::Format);
+        fs::remove_file(&receipt_path).unwrap();
+        fs::rename(held, &receipt_path).unwrap();
+
+        let mut changed = fs::read(&receipt_path).unwrap();
+        changed.push(b' ');
+        fs::write(&receipt_path, changed).unwrap();
+        assert_eq!(
+            open_boot_receipt(
+                &receipt_directory,
+                &fixture.provider,
+                &fixture.route,
+                &fixture.target,
+                &fixture.handoff,
+            )
+            .unwrap_err()
+            .code,
+            Code::Format
+        );
         let first_events = events.borrow().clone();
         assert!(!first_events.iter().any(|event| event == "send-ibec"));
         assert_eq!(
@@ -1727,7 +2781,7 @@ mod tests {
     #[test]
     fn entry_contract_matches_the_qualified_direct_ibec_evidence() {
         let contract = crate::external_resize::native_provider::test_launch_contract();
-        let entry = &contract.description.entry;
+        let entry = &contract.description().entry;
         assert_eq!(entry.transition_call_budget, 1);
         assert_eq!(entry.manual_cable_reconnects, 1);
         assert_eq!(entry.kloader.member, "inputs/kloader");
@@ -1742,7 +2796,7 @@ mod tests {
             "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9"
         );
         assert!(!contract
-            .description
+            .description()
             .operations
             .iter()
             .any(|operation| operation == "enter-kdfu" || operation == "send-ibec"));
@@ -1874,6 +2928,32 @@ mod tests {
     }
 
     #[test]
+    fn forged_generated_member_receipt_cannot_retain_the_bound_boot_digest() {
+        let mut fixture = fixture();
+        fixture.materialization.inputs.ramdisk = member(
+            &fixture.materialization.root,
+            "inputs/ramdisk.dmg",
+            0o600,
+            b"forged-ramdisk",
+        );
+        let (events, mut recovery, mut native) = transports(&fixture);
+        let mut ledger = MemoryLedger {
+            events: events.clone(),
+            ..MemoryLedger::default()
+        };
+        let error = run(
+            &fixture,
+            Confirmations::default(),
+            &mut ledger,
+            &mut recovery,
+            &mut native,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::Format);
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
     fn sealed_handoff_digest_tamper_stops_before_recovery_commands() {
         let mut fixture = fixture();
         let recovery_observation = fixture.handoff.recovery().clone();
@@ -1893,6 +2973,206 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, Code::Format);
         assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn store_issued_recovery_handoff_enters_the_dispatcher_boundary() {
+        let mut fixture = fixture();
+        qualify_entry_members(&mut fixture);
+        let binding = run_binding(&fixture);
+        let entry_directory = fixture
+            .materialization
+            .root
+            .parent()
+            .unwrap()
+            .join("entry-ledger");
+        fs::create_dir(&entry_directory).unwrap();
+        fs::set_permissions(&entry_directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = EntryStore::open_or_create(&entry_directory, &binding).unwrap();
+        let handle = store.start(Operation::NativeProve).unwrap();
+        let request = entry::native_kloader_request(&binding).unwrap();
+        assert_eq!(
+            store
+                .begin_call(handle, EntryAction::KloaderIbec, &request.sha256)
+                .unwrap(),
+            entry::CallDisposition::Dispatch
+        );
+        let transition_evidence = "a".repeat(64);
+        store
+            .observe_call(handle, EntryAction::KloaderIbec, &transition_evidence)
+            .unwrap();
+        store
+            .handoff_required(
+                handle,
+                &entry::native_handoff_sha256(&request, &transition_evidence).unwrap(),
+            )
+            .unwrap();
+        store
+            .observe_native_recovery(
+                handle,
+                NativeRecoveryObservation {
+                    mode: "recovery".into(),
+                    product: "Apple Mobile Device (Recovery Mode)".into(),
+                    ecid: fixture.target.ecid.clone(),
+                    location: fixture.target.location.clone(),
+                    chip_id: "8942".into(),
+                    board_id: "0a".into(),
+                    serial_number: fixture.target.serial_number.clone(),
+                    transition_submitted_at_unix: 1_800_000_000,
+                    observation_started_at_unix: 1_800_000_010,
+                    recovery_observed_at_unix: 1_800_000_019,
+                    observation_timeout_seconds: 30,
+                },
+            )
+            .unwrap();
+        fixture.handoff = store.native_handoff(handle).unwrap();
+
+        let (events, mut recovery, mut native) = transports(&fixture);
+        let mut ledger = MemoryLedger {
+            events: events.clone(),
+            ..MemoryLedger::default()
+        };
+        let error = run(
+            &fixture,
+            Confirmations::default(),
+            &mut ledger,
+            &mut recovery,
+            &mut native,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::Format);
+        assert_eq!(
+            error.message,
+            "a native material member changed before dispatch"
+        );
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn terminal_entry_reopens_the_persisted_boot_receipt_with_the_same_handoff() {
+        let mut fixture = fixture();
+        qualify_entry_members(&mut fixture);
+        let binding = run_binding(&fixture);
+        let run_directory = fixture
+            .materialization
+            .root
+            .parent()
+            .unwrap()
+            .join("terminal-reopen");
+        fs::create_dir(&run_directory).unwrap();
+        fs::set_permissions(&run_directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = EntryStore::open_or_create(&run_directory, &binding).unwrap();
+        let handle = store.start(Operation::NativeProve).unwrap();
+        let request = entry::native_kloader_request(&binding).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbec, &request.sha256)
+            .unwrap();
+        let transition_evidence = "a".repeat(64);
+        store
+            .observe_call(handle, EntryAction::KloaderIbec, &transition_evidence)
+            .unwrap();
+        store
+            .handoff_required(
+                handle,
+                &entry::native_handoff_sha256(&request, &transition_evidence).unwrap(),
+            )
+            .unwrap();
+        store
+            .observe_native_recovery(
+                handle,
+                NativeRecoveryObservation {
+                    mode: "recovery".into(),
+                    product: "Apple Mobile Device (Recovery Mode)".into(),
+                    ecid: fixture.target.ecid.clone(),
+                    location: fixture.target.location.clone(),
+                    chip_id: "8942".into(),
+                    board_id: "0a".into(),
+                    serial_number: fixture.target.serial_number.clone(),
+                    transition_submitted_at_unix: 1_800_000_000,
+                    observation_started_at_unix: 1_800_000_120,
+                    recovery_observed_at_unix: 1_800_000_149,
+                    observation_timeout_seconds: 30,
+                },
+            )
+            .unwrap();
+        let handoff = store.native_handoff(handle).unwrap();
+        let receipt = qualified_boot_receipt(&fixture, &handoff);
+        let receipt_directory = run_directory.join("native-boot");
+        fs::create_dir(&receipt_directory).unwrap();
+        fs::set_permissions(&receipt_directory, fs::Permissions::from_mode(0o700)).unwrap();
+        persist_boot_receipt(
+            &receipt_directory,
+            &receipt,
+            &fixture.provider,
+            &fixture.route,
+            &fixture.target,
+            &handoff,
+        )
+        .unwrap();
+        let reopened_receipt = open_boot_receipt(
+            &receipt_directory,
+            &fixture.provider,
+            &fixture.route,
+            &fixture.target,
+            &handoff,
+        )
+        .unwrap();
+        let identity = entry::native_identity(
+            &binding,
+            &NativeSessionEvidence {
+                run_id: binding.run_id.clone(),
+                endpoint_udid: fixture
+                    .provider
+                    .launch
+                    .description()
+                    .native_endpoint
+                    .udid
+                    .clone(),
+                boot_payload_sha256: fixture.route.boot_payload_sha256.clone(),
+                dispatcher_receipt_sha256: reopened_receipt.sha256().into(),
+                entry_handoff_ledger_receipt_sha256: handoff.entry_ledger_receipt_sha256().into(),
+                host_key_blob_sha256: fixture
+                    .route
+                    .materialization
+                    .host_public
+                    .blob_sha256
+                    .clone(),
+                ssh_config_sha256: "b".repeat(64),
+            },
+        )
+        .unwrap();
+        store.ready(handle, identity).unwrap();
+        drop(store);
+
+        let store = EntryStore::open_or_create(&run_directory, &binding).unwrap();
+        let terminal_handoff = store.native_handoff(handle).unwrap();
+        assert_eq!(terminal_handoff, handoff);
+        let terminal_receipt = open_boot_receipt(
+            &receipt_directory,
+            &fixture.provider,
+            &fixture.route,
+            &fixture.target,
+            &terminal_handoff,
+        )
+        .unwrap();
+        assert_eq!(terminal_receipt, receipt);
+        let entry::IdentityEvidence::Native(evidence) = store
+            .record(handle)
+            .unwrap()
+            .identity_evidence
+            .as_ref()
+            .unwrap()
+        else {
+            panic!("terminal entry did not retain native session evidence")
+        };
+        assert_eq!(
+            evidence.dispatcher_receipt_sha256,
+            terminal_receipt.sha256()
+        );
+        assert_eq!(
+            evidence.entry_handoff_ledger_receipt_sha256,
+            terminal_handoff.entry_ledger_receipt_sha256()
+        );
     }
 
     #[test]
@@ -1916,35 +3196,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, Code::DeviceChanged);
-        assert!(events.borrow().is_empty());
-    }
-
-    #[test]
-    fn launch_description_tamper_with_a_stale_digest_is_rejected() {
-        let mut fixture = fixture();
-        fixture
-            .contract
-            .description
-            .operations
-            .push("tampered-operation".into());
-        let (events, mut recovery, mut native) = transports(&fixture);
-        let mut ledger = MemoryLedger {
-            events: events.clone(),
-            ..MemoryLedger::default()
-        };
-        let error = run(
-            &fixture,
-            Confirmations::default(),
-            &mut ledger,
-            &mut recovery,
-            &mut native,
-        )
-        .unwrap_err();
-        assert_eq!(error.code, Code::Format);
-        assert_eq!(
-            error.message,
-            "the provider launch contract digest differs from its description"
-        );
         assert!(events.borrow().is_empty());
     }
 
@@ -2073,7 +3324,7 @@ mod tests {
             seed_complete(&mut ledger, &fixture, call);
         }
         let pending = intent(
-            &fixture.contract,
+            &fixture.provider.launch,
             &fixture.materialization,
             NativeCall::Bootx,
         )
@@ -2111,7 +3362,7 @@ mod tests {
             ..MemoryLedger::default()
         };
         let pending = intent(
-            &fixture.contract,
+            &fixture.provider.launch,
             &fixture.materialization,
             NativeCall::SetBlue,
         )

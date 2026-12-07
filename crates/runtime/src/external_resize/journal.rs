@@ -2140,7 +2140,15 @@ fn validate_native_public_key(
 /// Recomputes the canonical digest of every byte-bearing native boot role.
 /// Both materialization verification and journal reopen use this function.
 pub fn native_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
-    let native = &binding.routes.native;
+    native_route_boot_payload_sha256(&binding.target, &binding.routes.native)
+}
+
+/// Recomputes an authenticated P105 native route before it is joined to the
+/// Linux route in a complete run binding.
+pub fn native_route_boot_payload_sha256(
+    target: &TargetBinding,
+    native: &NativeRouteBinding,
+) -> Result<String> {
     let value = json!({
         "kind": "resize-hfs.native-boot-payload.v1",
         "schema": 1,
@@ -2155,7 +2163,7 @@ pub fn native_boot_payload_sha256(binding: &RunBinding) -> Result<String> {
             "revision": native.provider.revision,
         },
         "launch_contract_sha256": native.launch_contract_sha256,
-        "target": binding.target,
+        "target": target,
         "client_public_key_sha256": native.materialization.client_public.sha256,
         "host_public_key_sha256": native.materialization.host_public.sha256,
         "members": {

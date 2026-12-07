@@ -234,7 +234,7 @@ fn route_binding(
     }
     Ok(NativeRouteBinding {
         name: provider.route.clone(),
-        launch_contract_sha256: provider.launch.sha256.clone(),
+        launch_contract_sha256: provider.launch.sha256().into(),
         provider: provider_receipt,
         materialization: NativeMaterializationBinding {
             request: request_receipt,
@@ -634,6 +634,10 @@ fn changed(message: impl Into<String>) -> Error {
 mod tests {
     use super::super::native_materialization::{Inputs, Materialization, TransactionKeys};
     use super::*;
+    use crate::external_resize::journal::{
+        linux_boot_payload_sha256, native_route_boot_payload_sha256, LinuxRouteBinding,
+        ReleaseBinding, RouteBinding, RunBinding, Store,
+    };
     use orchard_boards::release::Receipt;
     use std::fs;
     use std::io::Write;
@@ -773,6 +777,66 @@ mod tests {
         member(path, bytes, mode, digest)
     }
 
+    fn journal_content(name: &str, digest: &str) -> ContentReceipt {
+        ContentReceipt {
+            url: format!("https://example.invalid/{name}"),
+            bytes: 4096,
+            sha256: digest.into(),
+        }
+    }
+
+    fn journal_member(path: &str, mode: u32, digest: &str) -> MemberReceipt {
+        MemberReceipt {
+            path: path.into(),
+            bytes: 1024,
+            mode,
+            sha256: digest.into(),
+        }
+    }
+
+    fn run_binding(fixture: &Fixture, native: NativeRouteBinding) -> RunBinding {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let d = "d".repeat(64);
+        let authorized_key_blob_sha256 = native.materialization.client_public.blob_sha256.clone();
+        let mut binding = RunBinding {
+            run_id: RUN.into(),
+            target: fixture.target.clone(),
+            release: ReleaseBinding {
+                index_sha256: a.clone(),
+                archive_sha256: b.clone(),
+                manifest_sha256: c.clone(),
+                source_revision: "a".repeat(40),
+                driver_revision: "b".repeat(40),
+                orchard_recovery_revision: "c".repeat(40),
+                storage_fence_sha256: d.clone(),
+            },
+            routes: RouteBinding {
+                native,
+                linux: LinuxRouteBinding {
+                    name: "p105-resize-linux".into(),
+                    orchard_repository: "OrchardLinux/orchard".into(),
+                    orchard_revision: "c".repeat(40),
+                    index: journal_content("index.toml", &a),
+                    release: journal_content("release.toml", &b),
+                    platform_layer: journal_content("platform.tar.gz", &c),
+                    install_tools: journal_content("install-tools.tar.gz", &d),
+                    m1n1: journal_content("m1n1-armv7.macho", &a),
+                    m1n1_revision: "e".repeat(40),
+                    m1n1_source_key: b.clone(),
+                    devicetree: journal_member("boot/p105.dtb", 0o644, &c),
+                    storage_fence: journal_member("install/storage-fence", 0o755, &d),
+                    authorized_keys: journal_member("install/authorized_keys", 0o600, &a),
+                    authorized_key_blob_sha256,
+                    boot_payload_sha256: String::new(),
+                },
+            },
+        };
+        binding.routes.linux.boot_payload_sha256 = linux_boot_payload_sha256(&binding).unwrap();
+        binding
+    }
+
     fn fake_materialize(
         provider: &Provider,
         request: &Request,
@@ -792,6 +856,17 @@ mod tests {
             write_mode(&output_path.join(MANIFEST), MANIFEST_BYTES, 0o600);
         }
         let host = &request.keys.host_public_line;
+        let inputs = Inputs {
+            ios_kloader: output_member("inputs/kloader", 1, 0o755, &"2".repeat(64)),
+            ibss_raw: output_member("inputs/iBSS.raw", 2, 0o644, &"3".repeat(64)),
+            ibec_raw: output_member("inputs/iBEC.raw", 282_624, 0o644, IBEC),
+            ramdisk: output_member("inputs/ramdisk.dmg", 3, 0o600, &"4".repeat(64)),
+            devicetree_img3: output_member("inputs/devicetree.img3", 4, 0o644, &"5".repeat(64)),
+            kernelcache_img3: output_member("inputs/kernelcache.img3", 5, 0o644, &"6".repeat(64)),
+            recovery_marker: output_member("inputs/recovery-marker", 6, 0o644, &"7".repeat(64)),
+        };
+        let boot_payload_sha256 =
+            native_materialization::boot_payload_hash(provider, request, &inputs)?;
         Ok(ResultReceipt {
             request_path,
             output_path: output_path.clone(),
@@ -811,31 +886,8 @@ mod tests {
                     0o644,
                     &request.keys.host_public_sha256,
                 ),
-                inputs: Inputs {
-                    ios_kloader: output_member("inputs/kloader", 1, 0o755, &"2".repeat(64)),
-                    ibss_raw: output_member("inputs/iBSS.raw", 2, 0o644, &"3".repeat(64)),
-                    ibec_raw: output_member("inputs/iBEC.raw", 282_624, 0o644, IBEC),
-                    ramdisk: output_member("inputs/ramdisk.dmg", 3, 0o600, &"4".repeat(64)),
-                    devicetree_img3: output_member(
-                        "inputs/devicetree.img3",
-                        4,
-                        0o644,
-                        &"5".repeat(64),
-                    ),
-                    kernelcache_img3: output_member(
-                        "inputs/kernelcache.img3",
-                        5,
-                        0o644,
-                        &"6".repeat(64),
-                    ),
-                    recovery_marker: output_member(
-                        "inputs/recovery-marker",
-                        6,
-                        0o644,
-                        &"7".repeat(64),
-                    ),
-                },
-                boot_payload_sha256: "8".repeat(64),
+                inputs,
+                boot_payload_sha256,
             },
         })
     }
@@ -889,7 +941,20 @@ mod tests {
         assert_eq!(binding.inputs.ibec_raw.bytes, 282_624);
         assert_eq!(binding.inputs.ibec_raw.sha256, IBEC);
         assert_eq!(binding.inputs.ramdisk.mode, 0o600);
-        assert_eq!(binding.boot_payload_sha256, "8".repeat(64));
+        assert_eq!(
+            binding.boot_payload_sha256,
+            native_route_boot_payload_sha256(&fixture.target, binding).unwrap()
+        );
+        assert_eq!(
+            binding.boot_payload_sha256,
+            prepared.materialization.materialization.boot_payload_sha256
+        );
+        let run_binding = run_binding(&fixture, binding.clone());
+        Store::create(
+            &fixture.run.parent().unwrap().join("journal-admission"),
+            run_binding,
+        )
+        .unwrap();
         let journal = serde_json::to_string(binding).unwrap();
         assert!(!journal.contains("native_host_ed25519"));
         assert!(!journal.contains("client_ed25519"));

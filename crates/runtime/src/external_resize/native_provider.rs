@@ -6,7 +6,7 @@ use crate::exec::Executor;
 use orchard_boards::catalog::{Board, Resize, ResizeDriverIndex};
 use orchard_boards::release::Receipt;
 use orchard_cache::{Code, Context, Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -34,6 +34,189 @@ pub struct Member {
     pub sha256: String,
 }
 
+/// The authenticated, provider-owned launch contract. Its digest covers the
+/// canonical launcher description carried inside the provider manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchContract {
+    description: LaunchDescription,
+    sha256: String,
+}
+
+impl LaunchContract {
+    pub fn description(&self) -> &LaunchDescription {
+        &self.description
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchDescription {
+    pub kind: String,
+    pub schema: u32,
+    pub route: LaunchRoute,
+    pub automatic_retry: bool,
+    pub device_dispatcher: String,
+    pub materialization_kind: String,
+    pub target: LaunchTarget,
+    pub input_members: LaunchInputMembers,
+    pub entry: LaunchEntry,
+    pub recovery: LaunchRecovery,
+    pub native_endpoint: NativeEndpoint,
+    pub operations: Vec<String>,
+    pub success_receipt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchRoute {
+    pub name: String,
+    pub protocol: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchTarget {
+    pub board: String,
+    pub hardware_model: String,
+    pub product: String,
+    pub ios_build: String,
+    pub capacity_bytes: u64,
+    pub ecid_policy: String,
+    pub location_policy: String,
+    pub chip_id: String,
+    pub board_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchInputMembers {
+    pub ios_kloader: String,
+    pub ibss_raw: String,
+    pub ibec_raw: String,
+    pub ramdisk: String,
+    pub devicetree_img3: String,
+    pub kernelcache_img3: String,
+    pub recovery_marker: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchEntry {
+    pub kloader: LaunchArtifact,
+    pub payload: LaunchPayload,
+    pub transition_call_budget: u32,
+    pub manual_cable_reconnects: u32,
+    pub observation_timeout_seconds: u64,
+    pub disconnect_outcome: String,
+    pub identity: UsbIdentityContract,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchArtifact {
+    pub member: String,
+    #[serde(rename = "bytes")]
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchPayload {
+    pub role: String,
+    pub member: String,
+    #[serde(rename = "bytes")]
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsbIdentityContract {
+    pub mode: String,
+    pub product: String,
+    pub ecid_policy: String,
+    pub location_policy: String,
+    pub chip_id: String,
+    pub board_id: String,
+    pub serial_number_policy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchRecovery {
+    pub getenv_timeout_seconds: u64,
+    pub command_timeout_seconds: u64,
+    pub preflight: LaunchPreflight,
+    pub loads: Vec<LaunchLoad>,
+    pub console_drain: ConsoleDrain,
+    pub final_loadaddr: String,
+    pub bootx: BootxContract,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchPreflight {
+    pub loadaddr: String,
+    pub ramdisk_size: String,
+    pub color_command: String,
+    pub color_reply: String,
+    pub owner_confirmation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchLoad {
+    pub role: String,
+    pub member: String,
+    pub send_timeout_seconds: u64,
+    pub filesize: String,
+    pub command: Option<String>,
+    pub command_reply: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleDrain {
+    pub interface: u8,
+    pub input_alt: u8,
+    pub output_alt: u8,
+    pub bulk_in_endpoint: u8,
+    pub bytes_maximum: u64,
+    pub timeout_milliseconds: u64,
+    pub required_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootxContract {
+    pub command: String,
+    pub call_budget: u32,
+    pub outcome_rule: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeEndpoint {
+    pub transport: String,
+    pub udid: String,
+    pub product: String,
+    pub port: u16,
+    pub location_policy: String,
+    pub observation_timeout_seconds: u64,
+    pub ssh_timeout_seconds: u64,
+    pub marker_member: String,
+    pub marker_path: String,
+    pub mounts_command: String,
+    pub proof_clock: String,
+    pub bootx_to_keyed_endpoint_seconds_maximum: u64,
+    pub mounts: Vec<[String; 3]>,
+}
+
 /// A verified public recipe provider extracted into the host cache. It holds
 /// no Apple firmware and no private key. A coordinator gives its client
 /// public key and native-host private key to the materializer through private
@@ -50,6 +233,7 @@ pub struct Provider {
     pub source_revision: String,
     pub materializer: Member,
     pub launcher: Member,
+    pub launch: LaunchContract,
     pub recipe: Member,
 }
 
@@ -177,6 +361,7 @@ struct ManifestMaterializer {
 struct ManifestLauncher {
     path: String,
     protocol: u32,
+    description: LaunchDescription,
 }
 
 #[derive(Deserialize)]
@@ -310,6 +495,242 @@ struct RecipeOutput {
     manifest_mode: String,
     ramdisk_mode: String,
     hfs_base_offset: u64,
+}
+
+fn qualified_launch_description() -> serde_json::Value {
+    serde_json::json!({
+        "kind": "resize-hfs.native-launcher-description.v2",
+        "schema": 2,
+        "route": {"name": "p105-resize-native", "protocol": 1},
+        "automatic_retry": false,
+        "device_dispatcher": "Orchard Tools coordinator",
+        "materialization_kind": "resize-hfs.native-materialization.v1",
+        "target": {
+            "board": "p105",
+            "hardware_model": "p105ap",
+            "product": "iPad2,5",
+            "ios_build": "13G36",
+            "capacity_bytes": 64_000_000_000u64,
+            "ecid_policy": "run-target",
+            "location_policy": "run-target",
+            "chip_id": "8942",
+            "board_id": "0a",
+        },
+        "input_members": {
+            "ios_kloader": "inputs/kloader",
+            "ibss_raw": "inputs/iBSS.raw",
+            "ibec_raw": "inputs/iBEC.raw",
+            "ramdisk": "inputs/ramdisk.dmg",
+            "devicetree_img3": "inputs/devicetree.img3",
+            "kernelcache_img3": "inputs/kernelcache.img3",
+            "recovery_marker": "inputs/recovery-marker",
+        },
+        "entry": {
+            "kloader": {
+                "member": "inputs/kloader",
+                "bytes": 52_064,
+                "sha256": "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132",
+            },
+            "payload": {
+                "role": "native-recovery-ibec",
+                "member": "inputs/iBEC.raw",
+                "bytes": 282_624,
+                "sha256": "9f55da1ab7203fe1199593465a5795b5f7a8cdf7d197117b5009239a489fc8a9",
+            },
+            "transition_call_budget": 1,
+            "manual_cable_reconnects": 1,
+            "observation_timeout_seconds": 30,
+            "disconnect_outcome": "submission-unknown-reconnect-then-observe-exact-recovery",
+            "identity": {
+                "mode": "recovery",
+                "product": "Apple Mobile Device (Recovery Mode)",
+                "ecid_policy": "run-target",
+                "location_policy": "run-target",
+                "chip_id": "8942",
+                "board_id": "0a",
+                "serial_number_policy": "run-target",
+            },
+        },
+        "recovery": {
+            "getenv_timeout_seconds": 30,
+            "command_timeout_seconds": 30,
+            "preflight": {
+                "loadaddr": "0x80000000",
+                "ramdisk_size": "0x4000000",
+                "color_command": "bgcolor 0 0 255",
+                "color_reply": "acknowledged",
+                "owner_confirmation": "blue-screen-visible",
+            },
+            "loads": [
+                {
+                    "role": "ramdisk",
+                    "member": "inputs/ramdisk.dmg",
+                    "send_timeout_seconds": 180,
+                    "filesize": "0x200005c",
+                    "command": "ramdisk",
+                    "command_reply": "acknowledged",
+                },
+                {
+                    "role": "devicetree",
+                    "member": "inputs/devicetree.img3",
+                    "send_timeout_seconds": 180,
+                    "filesize": "0x13870",
+                    "command": "devicetree",
+                    "command_reply": "acknowledged",
+                },
+                {
+                    "role": "kernelcache",
+                    "member": "inputs/kernelcache.img3",
+                    "send_timeout_seconds": 180,
+                    "filesize": "0xa3badc",
+                    "command": null,
+                    "command_reply": null,
+                },
+            ],
+            "console_drain": {
+                "interface": 1,
+                "input_alt": 1,
+                "output_alt": 0,
+                "bulk_in_endpoint": 129,
+                "bytes_maximum": 4096,
+                "timeout_milliseconds": 250,
+                "required_bytes": 0,
+            },
+            "final_loadaddr": "0x80000000",
+            "bootx": {
+                "command": "bootx",
+                "call_budget": 1,
+                "outcome_rule": "disconnect-is-unknown-no-replay",
+            },
+        },
+        "native_endpoint": {
+            "transport": "usbmux",
+            "udid": "9aeaad99a945c43e3cf99559e862b83ddf2e452d",
+            "product": "iPad",
+            "port": 22,
+            "location_policy": "run-target",
+            "observation_timeout_seconds": 30,
+            "ssh_timeout_seconds": 30,
+            "marker_member": "inputs/recovery-marker",
+            "marker_path": "/private/etc/p105-recovery-build.json",
+            "mounts_command": "/sbin/mount",
+            "proof_clock": "host-unix-seconds",
+            "bootx_to_keyed_endpoint_seconds_maximum": 300,
+            "mounts": [["/dev/md0", "/", "hfs"], ["devfs", "/dev", "devfs"]],
+        },
+        "operations": [
+            "stage-ios",
+            "submit-native-recovery-ibec",
+            "reconnect-cable",
+            "observe-recovery",
+            "set-blue",
+            "confirm-blue-screen",
+            "load-ramdisk",
+            "load-devicetree",
+            "load-kernelcache",
+            "prepare-bootx",
+            "bootx",
+            "verify-native",
+        ],
+        "success_receipt": "resize-hfs.native-launch-terminal.v2",
+    })
+}
+
+fn verify_launch_contract(
+    description: &LaunchDescription,
+    target: &ManifestTarget,
+) -> Result<LaunchContract> {
+    let actual = serde_json::to_value(description).map_err(|error| {
+        Error::new(
+            Code::Format,
+            format!("native provider launch description cannot be encoded: {error}"),
+        )
+    })?;
+    if actual != qualified_launch_description()
+        || description.target.board != target.board
+        || description.target.hardware_model != target.hardware_model
+        || description.target.product != target.product
+        || description.target.ios_build != target.ios_build
+        || description.target.capacity_bytes != target.capacity_bytes
+    {
+        return Err(Error::new(
+            Code::Format,
+            "native provider launch contract is unqualified",
+        ));
+    }
+    Ok(LaunchContract {
+        description: description.clone(),
+        sha256: launch_description_sha256(description)?,
+    })
+}
+
+pub(super) fn launch_description_sha256(description: &LaunchDescription) -> Result<String> {
+    let actual = serde_json::to_value(description).map_err(|error| {
+        Error::new(
+            Code::Format,
+            format!("native provider launch description cannot be encoded: {error}"),
+        )
+    })?;
+    let mut canonical = serde_json::to_vec(&canonical_json(actual)).map_err(|error| {
+        Error::new(
+            Code::Format,
+            format!("native provider launch description cannot be encoded: {error}"),
+        )
+    })?;
+    canonical.push(b'\n');
+    Ok(sha256(&canonical))
+}
+
+fn canonical_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(canonical_json).collect())
+        }
+        serde_json::Value::Object(values) => {
+            let mut values: Vec<_> = values.into_iter().collect();
+            values.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            let mut ordered = serde_json::Map::new();
+            for (key, value) in values {
+                ordered.insert(key, canonical_json(value));
+            }
+            serde_json::Value::Object(ordered)
+        }
+        value => value,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_launch_contract() -> LaunchContract {
+    let description = serde_json::from_value(qualified_launch_description()).unwrap();
+    verify_launch_contract(
+        &description,
+        &ManifestTarget {
+            board: "p105".into(),
+            hardware_model: "p105ap".into(),
+            product: "iPad2,5".into(),
+            ios_build: "13G36".into(),
+            capacity_bytes: 64_000_000_000,
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_launch_contract_for_members(
+    kloader: &Member,
+    payload: &Member,
+) -> LaunchContract {
+    let mut description: LaunchDescription =
+        serde_json::from_value(qualified_launch_description()).unwrap();
+    description.entry.kloader.size = kloader.bytes;
+    description.entry.kloader.sha256 = kloader.sha256.clone();
+    description.entry.payload.size = payload.bytes;
+    description.entry.payload.sha256 = payload.sha256.clone();
+    let sha256 = launch_description_sha256(&description).unwrap();
+    LaunchContract {
+        description,
+        sha256,
+    }
 }
 
 /// Resolves the native provider for `board`. A missing publication pin is a
@@ -451,6 +872,7 @@ fn resolve_for(
         source_revision: manifest.source.revision,
         materializer: verified.materializer,
         launcher: verified.launcher,
+        launch: verified.launch,
         recipe: verified.recipe,
     })
 }
@@ -478,6 +900,7 @@ fn require_canonical_tar(tar: &[u8], archive: &orchard_formats::tar::Archive<'_>
 struct VerifiedMembers {
     materializer: Member,
     launcher: Member,
+    launch: LaunchContract,
     recipe: Member,
 }
 
@@ -510,7 +933,7 @@ fn verify_manifest(
         || manifest.materializer.network != "forbidden"
         || manifest.materializer.source_policy != "local-cache-only"
         || manifest.launcher.path != "bin/launch-native"
-        || manifest.launcher.protocol != 1
+        || manifest.launcher.protocol != 2
         || manifest.recipe.path != "recipe/p105-13G36.json"
         || !full_sha256(&manifest.recipe.sha256)
         || manifest.security.distribution != "recipe-only"
@@ -522,6 +945,7 @@ fn verify_manifest(
             "native provider materializer contract is unqualified",
         ));
     }
+    let launch = verify_launch_contract(&manifest.launcher.description, &manifest.target)?;
     let described_platform = canonical_platform(&manifest.host.system, &manifest.host.machine)
         .ok_or_else(|| Error::new(Code::Format, "native provider manifest has an unknown host"))?;
     if manifest.host.platform != described_platform || manifest.host.platform != platform {
@@ -728,6 +1152,7 @@ fn verify_manifest(
     Ok(VerifiedMembers {
         materializer,
         launcher,
+        launch,
         recipe,
     })
 }
@@ -1593,7 +2018,11 @@ mod tests {
                 "network": "forbidden",
                 "source_policy": "local-cache-only",
             },
-            "launcher": {"path": "bin/launch-native", "protocol": 1},
+            "launcher": {
+                "path": "bin/launch-native",
+                "protocol": 2,
+                "description": qualified_launch_description(),
+            },
             "recipe": {"path": "recipe/p105-13G36.json", "sha256": recipe_sha256},
             "security": {
                 "distribution": "recipe-only",
@@ -1685,6 +2114,14 @@ mod tests {
         assert_eq!(provider.source_repository, "example/native-provider");
         assert_eq!(provider.materializer.path, "bin/materialize-native");
         assert_eq!(provider.launcher.path, "bin/launch-native");
+        assert_eq!(
+            provider.launch.description.native_endpoint.udid,
+            "9aeaad99a945c43e3cf99559e862b83ddf2e452d"
+        );
+        assert_eq!(
+            provider.launch.sha256,
+            "630e4be5c3722d66564a724e88bf4a90c9794cb1f3d012baad54156e126756f8"
+        );
         assert_eq!(provider.recipe.path, "recipe/p105-13G36.json");
         assert!(provider.path(&provider.materializer).is_file());
     }
@@ -1725,18 +2162,63 @@ mod tests {
 
     #[test]
     fn target_source_route_and_materializer_contracts_are_exact() {
-        let edits: [fn(&mut serde_json::Value); 5] = [
+        let edits: [fn(&mut serde_json::Value); 10] = [
             |value| value["target"]["ios_build"] = "13G35".into(),
             |value| value["source"]["revision"] = "A".repeat(40).into(),
             |value| value["route"]["name"] = "other".into(),
             |value| value["materializer"]["network"] = "allowed".into(),
             |value| value["security"]["client_private_key"] = "included".into(),
+            |value| {
+                value["launcher"]["description"]["native_endpoint"]["udid"] =
+                    "swapped-endpoint".into()
+            },
+            |value| {
+                value["launcher"]["description"]["recovery"]["loads"][1]["member"] =
+                    "inputs/kernelcache.img3".into()
+            },
+            |value| value["launcher"]["description"]["recovery"]["bootx"]["command"] = "go".into(),
+            |value| value["launcher"]["description"]["operations"][0] = "skip-entry".into(),
+            |value| {
+                value["launcher"]["description"]["native_endpoint"]["mounts"][0][0] =
+                    "/dev/disk0s1".into()
+            },
         ];
         for edit in edits {
             let error = fixture(no_files, edit, no_tar, no_json)
                 .resolve()
                 .unwrap_err();
             assert_eq!(error.code, Code::Format);
+        }
+    }
+
+    #[test]
+    fn recomputed_launch_digests_cannot_admit_provider_drift() {
+        let target = ManifestTarget {
+            board: "p105".into(),
+            hardware_model: "p105ap".into(),
+            product: "iPad2,5".into(),
+            ios_build: "13G36".into(),
+            capacity_bytes: 64_000_000_000,
+        };
+        let edits: [fn(&mut LaunchDescription); 4] = [
+            |description| description.recovery.bootx.command = "go".into(),
+            |description| description.native_endpoint.udid = "swapped-endpoint".into(),
+            |description| description.operations[0] = "skip-entry".into(),
+            |description| description.native_endpoint.mounts[0][0] = "/dev/disk0s1".into(),
+        ];
+        for edit in edits {
+            let mut description: LaunchDescription =
+                serde_json::from_value(qualified_launch_description()).unwrap();
+            let qualified_digest = launch_description_sha256(&description).unwrap();
+            edit(&mut description);
+            let recomputed_digest = launch_description_sha256(&description).unwrap();
+            assert_ne!(recomputed_digest, qualified_digest);
+            assert_eq!(
+                verify_launch_contract(&description, &target)
+                    .unwrap_err()
+                    .code,
+                Code::Format
+            );
         }
     }
 
