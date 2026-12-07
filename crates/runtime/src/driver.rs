@@ -10,7 +10,7 @@ use crate::install::{self as installing, Job};
 use crate::install_guard::InstallGuard;
 use crate::{records, usb_access, Watcher};
 use orchard_boards::catalog::Catalog;
-use orchard_cache::Result;
+use orchard_cache::{Code, Error, Result};
 use orchard_flow::{step, App, Effect, Event, Flow, UsbMode};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -151,6 +151,46 @@ pub struct Handle {
     install_guard: Option<InstallGuard>,
 }
 
+struct PreparedState {
+    options: Options,
+    events: Sender<Event>,
+    receiver: Receiver<Event>,
+    executor: Executor,
+    catalog: Catalog,
+}
+
+/// A driver whose release state and event channel are ready for work that
+/// must finish before the USB flow starts.
+///
+/// [`executor`](PreparedDriver::executor) returns a clone that shares the
+/// exact resolved release state with the driver. Starting consumes this
+/// value, so another driver cannot be started from the same channel.
+pub struct PreparedDriver {
+    state: Option<PreparedState>,
+}
+
+impl PreparedDriver {
+    /// The executor the driver will use, with shared release and cache state.
+    pub fn executor(&self) -> Executor {
+        self.state.as_ref().expect("prepared driver state").executor.clone()
+    }
+
+    fn take_state(&mut self) -> Result<PreparedState> {
+        self.state.take().ok_or_else(|| {
+            Error::new(
+                Code::Refused,
+                "this prepared driver has already been started",
+            )
+        })
+    }
+
+    /// Starts the prepared driver on its own thread.
+    pub fn start(mut self, observer: impl Observer) -> Result<Handle> {
+        let state = self.take_state()?;
+        Ok(start_prepared(state, observer))
+    }
+}
+
 impl Handle {
     /// Requires the guarded receiver and durable journal to have completed
     /// before a front end requests post-install launch.
@@ -175,12 +215,31 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
 
 /// Starts the driver on its own thread. Fails before starting when the
 /// board data can't be had (no `--data`, no network and nothing cached).
-pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
+pub fn prepare(options: Options) -> Result<PreparedDriver> {
     crate::flags::log_active();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
     let catalog = Catalog::open(&executor.data()?)?;
     executor.check_boot()?;
+    Ok(PreparedDriver {
+        state: Some(PreparedState {
+            options,
+            events: tx,
+            receiver: rx,
+            executor,
+            catalog,
+        }),
+    })
+}
+
+fn start_prepared(state: PreparedState, observer: impl Observer) -> Handle {
+    let PreparedState {
+        options,
+        events: tx,
+        receiver: rx,
+        executor,
+        catalog,
+    } = state;
     let handle = Handle { events: tx.clone(), executor: executor.clone(), install_guard: options.install_guard.clone() };
     let install_guard = options.install_guard.clone();
     let driver = Driver {
@@ -202,7 +261,13 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         observer,
     };
     std::thread::spawn(move || driver.run(catalog, rx));
-    Ok(handle)
+    handle
+}
+
+/// Starts the driver on its own thread. Fails before starting when the
+/// board data can't be had (no `--data`, no network and nothing cached).
+pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
+    prepare(options)?.start(observer)
 }
 
 /// What the sign-in screens say when Apple, or the way to it, said no.
@@ -920,6 +985,73 @@ fn listed_devices(
             orchard_flow::Other { name, mode: mode.into(), held_by: None }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+    use std::fs;
+
+    fn fixture() -> (tempfile::TempDir, Options, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let cache = root.path().join("cache");
+        fs::create_dir_all(data.join("devices")).unwrap();
+        let asset = |name: &str| {
+            format!(
+                "url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n",
+                "0".repeat(64)
+            )
+        };
+        let release = format!(
+            "schema = 2\nkind = \"orchard.install\"\nname = \"Prepared Release\"\nversion = \"1\"\n[root]\n{}[root.map]\n{}[install_tools]\n{}[platforms.test]\nboards = [\"test\"]\n[platforms.test.layer]\n{}",
+            asset("root"),
+            asset("map"),
+            asset("tools"),
+            asset("layer")
+        );
+        let index = root.path().join("release.toml");
+        fs::write(&index, release).unwrap();
+        let mut options = Options::new(App::Installer);
+        options.data = Some(data.clone());
+        options.index = Some(format!("file://{}", index.display()));
+        options.cache = cache.clone();
+        (root, options, index, cache)
+    }
+
+    #[test]
+    fn preparation_keeps_one_executor_channel_release_and_options() {
+        let (_root, options, index, cache) = fixture();
+        let expected_index = options.index.clone();
+        let mut prepared = prepare(options).unwrap();
+        let external = prepared.executor();
+        assert_eq!(external.cache(), cache);
+        assert_eq!(external.release().unwrap().name, "Prepared Release");
+        fs::write(index, "changed after coordinator resolution").unwrap();
+        external.events().send(Event::Started).unwrap();
+
+        let state = prepared.take_state().unwrap();
+        assert_eq!(state.options.index, expected_index);
+        assert_eq!(state.options.cache, cache);
+        assert_eq!(state.executor.cache(), cache);
+        assert_eq!(state.executor.release().unwrap().name, "Prepared Release");
+        assert!(matches!(
+            state.receiver.recv_timeout(Duration::from_secs(1)),
+            Ok(Event::Started)
+        ));
+    }
+
+    #[test]
+    fn prepared_state_can_be_consumed_once() {
+        let (_root, options, _index, _cache) = fixture();
+        let mut prepared = prepare(options).unwrap();
+        drop(prepared.take_state().unwrap());
+        let error = match prepared.take_state() {
+            Ok(_) => panic!("a prepared driver started twice"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, Code::Refused);
+    }
 }
 
 #[cfg(test)]
