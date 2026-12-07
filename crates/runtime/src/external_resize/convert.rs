@@ -431,19 +431,115 @@ pub fn collected_ticket(
             "the collected ticket path escaped its recovery-plan directory",
         ));
     }
+    let (verified, document) = open_verified_ticket(
+        records_directory,
+        &result.recovery_plan_id,
+        reviewed_plan_id,
+        &result.ticket_sha256,
+        &result.material_sha256,
+        target,
+    )?;
+
+    let binding = TicketBinding {
+        ticket_sha256: verified.ticket_sha256.clone(),
+        layout_sha256: verified.material_sha256.clone(),
+        resize_plan_id: reviewed_plan_id.into(),
+        recovery_plan_id: verified.recovery_plan_id.clone(),
+        before_header_sha256: hex_digest(&verified.before_header),
+        allocated_header_sha256: hex_digest(&verified.allocated_header),
+        volume_identity_sha256: hex_digest(&verified.volume_identity),
+        layout_class: "p105-allocated".into(),
+        space: document.space,
+        created_linux: true,
+        replace_following: document.replace_following,
+        linux_number: verified.linux.number as u32,
+        linux_partuuid: verified.linux.partuuid.clone(),
+        linux_virtual_begin: verified.linux.virtual_begin,
+        linux_virtual_end: verified.linux.virtual_end,
+        linux_physical_begin: verified.linux.physical_begin,
+        chunk_bytes: verified.linux.chunk_bytes,
+        linux_bytes: verified.linux.bytes,
+        mapped_chunks: verified.linux.mapped_chunks,
+    };
+    Ok(CollectedTicket { binding, verified })
+}
+
+/// Reopens the protected R1.4 ticket for a later recovery or install phase.
+/// The durable binding, reviewed HFS plan and ticket bytes must still name the
+/// same exact allocated P105 layout.
+pub fn reopen_ticket(
+    records_directory: &Path,
+    binding: &TicketBinding,
+    reviewed_plan: &PlanBinding,
+    target: &TargetBinding,
+) -> Result<VerifiedP105Ticket> {
+    validate_target(target)?;
+    require_sha(&reviewed_plan.plan_id, "reviewed iOS plan")?;
+    if binding.resize_plan_id != reviewed_plan.plan_id
+        || binding.layout_class != "p105-allocated"
+        || binding.space != "linux"
+        || !binding.created_linux
+        || binding.replace_following
+    {
+        return Err(format_error(
+            "the retained ticket is not the reviewed allocated P105 policy",
+        ));
+    }
+    let (verified, document) = open_verified_ticket(
+        records_directory,
+        &binding.recovery_plan_id,
+        &binding.resize_plan_id,
+        &binding.ticket_sha256,
+        &binding.layout_sha256,
+        target,
+    )?;
+    if document.space != binding.space || document.replace_following != binding.replace_following {
+        return Err(format_error(
+            "the protected ticket policy differs from its durable binding",
+        ));
+    }
+    validate_collected_ticket(
+        &CollectedTicket {
+            binding: binding.clone(),
+            verified: verified.clone(),
+        },
+        target,
+    )?;
+    Ok(verified)
+}
+
+fn open_verified_ticket(
+    records_directory: &Path,
+    expected_recovery_plan_id: &str,
+    resize_plan_id: &str,
+    expected_ticket_sha256: &str,
+    expected_material_sha256: &str,
+    target: &TargetBinding,
+) -> Result<(VerifiedP105Ticket, TicketDocument)> {
+    for (digest, name) in [
+        (expected_recovery_plan_id, "recovery plan"),
+        (resize_plan_id, "reviewed iOS plan"),
+        (expected_ticket_sha256, "recovery ticket"),
+        (expected_material_sha256, "ticket material"),
+    ] {
+        require_sha(digest, name)?;
+    }
+    let expected_path = records_directory
+        .join(expected_recovery_plan_id)
+        .join(TICKET_NAME);
     let records = open_absolute_directory(records_directory, "records directory")?;
     require_private_directory(&records, "records directory")?;
     let recovery = open_directory_at(
         &records,
-        OsStr::new(&result.recovery_plan_id),
+        OsStr::new(expected_recovery_plan_id),
         "recovery-plan directory",
     )?;
     require_private_directory(&recovery, "recovery-plan directory")?;
     let raw = read_private_ticket_at(&recovery)?;
     let ticket_sha256 = hex_digest(&raw);
-    if ticket_sha256 != result.ticket_sha256 {
+    if ticket_sha256 != expected_ticket_sha256 {
         return Err(format_error(
-            "the collected ticket bytes differ from the terminal digest",
+            "the protected ticket bytes differ from their durable digest",
         ));
     }
     let document = parse_ticket(&raw)?;
@@ -458,63 +554,41 @@ pub fn collected_ticket(
         document.filesystem_bytes,
         document.target_bytes,
     );
-    if recovery_plan_id != result.recovery_plan_id {
+    if recovery_plan_id != expected_recovery_plan_id {
         return Err(format_error(
-            "the collected ticket recovery plan ID is incorrect",
+            "the protected ticket recovery plan ID is incorrect",
         ));
     }
-    let linux_uuid = deterministic_linux_uuid(reviewed_plan_id, &target.ecid)?;
+    let linux_uuid = deterministic_linux_uuid(resize_plan_id, &target.ecid)?;
     let linux = verify_allocated_headers(&before_header, &allocated_header, &linux_uuid)?;
     let material_sha256 = material_sha256(
         &document,
         &before_header,
         &allocated_header,
         &volume_identity,
-        reviewed_plan_id,
+        resize_plan_id,
         target,
         linux.mapped_chunks,
     )?;
-    if material_sha256 != result.material_sha256 {
+    if material_sha256 != expected_material_sha256 {
         return Err(format_error(
-            "the collected ticket material differs from the terminal receipt",
+            "the protected ticket material differs from its durable receipt",
         ));
     }
-
-    let binding = TicketBinding {
-        ticket_sha256: ticket_sha256.clone(),
-        layout_sha256: material_sha256.clone(),
-        resize_plan_id: reviewed_plan_id.into(),
-        recovery_plan_id: recovery_plan_id.clone(),
-        before_header_sha256: hex_digest(&before_header),
-        allocated_header_sha256: hex_digest(&allocated_header),
-        volume_identity_sha256: hex_digest(&volume_identity),
-        layout_class: "p105-allocated".into(),
-        space: document.space,
-        created_linux: true,
-        replace_following: document.replace_following,
-        linux_number: linux.number as u32,
-        linux_partuuid: linux.partuuid.clone(),
-        linux_virtual_begin: linux.virtual_begin,
-        linux_virtual_end: linux.virtual_end,
-        linux_physical_begin: linux.physical_begin,
-        chunk_bytes: linux.chunk_bytes,
-        linux_bytes: linux.bytes,
-        mapped_chunks: linux.mapped_chunks,
-    };
-    Ok(CollectedTicket {
-        binding,
-        verified: VerifiedP105Ticket {
+    Ok((
+        VerifiedP105Ticket {
             path: expected_path,
             ticket_sha256,
             material_sha256,
             recovery_plan_id,
-            resize_plan_id: reviewed_plan_id.into(),
+            resize_plan_id: resize_plan_id.into(),
             before_header,
             allocated_header,
             volume_identity,
             linux,
         },
-    })
+        document,
+    ))
 }
 
 /// Admits the exact count-three to count-four P105 install layout and binds it
@@ -2557,6 +2631,59 @@ mod tests {
         assert_eq!(ticket.verified.linux.virtual_end, 63_417_901_056);
         assert_eq!(ticket.verified.linux.physical_begin, 45_768_245_248);
         assert_eq!(ticket.verified.linux.bytes, 17_752_043_520);
+    }
+
+    #[test]
+    fn protected_ticket_reopens_from_the_exact_durable_binding() {
+        let fixture = Fixture::valid();
+        let collected = fixture.check().unwrap();
+        let plan = PlanBinding {
+            plan_id: PLAN_ID.into(),
+            receipt_sha256: C.into(),
+        };
+
+        let reopened = reopen_ticket(&fixture.records, &collected.binding, &plan, &target())
+            .expect("reopen protected ticket");
+        assert_eq!(reopened, collected.verified);
+    }
+
+    #[test]
+    fn protected_ticket_reopen_rejects_binding_plan_and_file_drift() {
+        let mut fixture = Fixture::valid();
+        let collected = fixture.check().unwrap();
+        let plan = PlanBinding {
+            plan_id: PLAN_ID.into(),
+            receipt_sha256: C.into(),
+        };
+
+        let mut changed = collected.binding.clone();
+        changed.mapped_chunks -= 1;
+        assert!(reopen_ticket(&fixture.records, &changed, &plan, &target()).is_err());
+
+        let other_plan = PlanBinding {
+            plan_id: A.into(),
+            receipt_sha256: C.into(),
+        };
+        assert!(
+            reopen_ticket(&fixture.records, &collected.binding, &other_plan, &target()).is_err()
+        );
+
+        let mut document = fixture.document.clone();
+        document.space = "released".into();
+        fixture.replace_raw(&ticket_bytes(&document));
+        assert!(reopen_ticket(&fixture.records, &collected.binding, &plan, &target()).is_err());
+    }
+
+    #[test]
+    fn protected_ticket_reopen_rejects_unsafe_ticket_metadata() {
+        let fixture = Fixture::valid();
+        let collected = fixture.check().unwrap();
+        let plan = PlanBinding {
+            plan_id: PLAN_ID.into(),
+            receipt_sha256: C.into(),
+        };
+        fs::set_permissions(&fixture.ticket_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(reopen_ticket(&fixture.records, &collected.binding, &plan, &target()).is_err());
     }
 
     #[test]
