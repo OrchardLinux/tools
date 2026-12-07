@@ -11,8 +11,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +31,8 @@ const LINUX_AUTHORIZED_BYTES: usize = 81;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: usize = 64 << 10;
 const POLL: Duration = Duration::from_millis(10);
+const PIPE_CLOSE_GRACE: Duration = Duration::from_millis(100);
+const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicKey {
@@ -255,7 +260,7 @@ fn read_public(path: &Path, comment: &str, bytes: usize, name: &str) -> Result<P
 
 fn require_pair(private: &Path, public: &ParsedPublic, name: &str) -> Result<()> {
     let output = run(
-        "ssh-keygen",
+        SSH_KEYGEN,
         &["-y".into(), "-f".into(), private.as_os_str().to_owned()],
         COMMAND_TIMEOUT,
         &format!("verify {name} keypair"),
@@ -282,7 +287,7 @@ fn generate(path: &Path, comment: &str) -> Result<()> {
         .to_str()
         .ok_or_else(|| Error::new(Code::Unsupported, "the transaction key path is not UTF-8"))?;
     run(
-        "ssh-keygen",
+        SSH_KEYGEN,
         &[
             "-q".into(),
             "-t".into(),
@@ -316,6 +321,10 @@ fn run(
     let mut command = Command::new(program);
     command
         .args(arguments)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -340,11 +349,14 @@ fn run(
         )
     })?;
     let pid = child.id() as i32;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdout_reader = thread::spawn(move || read_capped(&mut stdout));
-    let stderr_reader = thread::spawn(move || read_capped(&mut stderr));
     let deadline = Instant::now() + timeout;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let terminal = Arc::new(AtomicBool::new(false));
+    let stdout_terminal = Arc::clone(&terminal);
+    let stderr_terminal = Arc::clone(&terminal);
+    let stdout_reader = thread::spawn(move || read_capped(stdout, deadline, stdout_terminal));
+    let stderr_reader = thread::spawn(move || read_capped(stderr, deadline, stderr_terminal));
     let mut timed_out = false;
     let mut wait_error = None;
     let status = loop {
@@ -362,6 +374,7 @@ fn run(
         }
     };
     stop_group(pid, &mut child);
+    terminal.store(true, Ordering::Release);
     let waited = child.wait().ok();
     let stdout = stdout_reader
         .join()
@@ -374,6 +387,12 @@ fn run(
     }
     if let Some(error) = wait_error {
         return Err(Error::from(error).context(format!("wait to {action}")));
+    }
+    if !stdout.eof || !stderr.eof {
+        return Err(Error::new(
+            Code::Timeout,
+            format!("{action} descendant kept an output pipe open"),
+        ));
     }
     if stdout.overflow || stderr.overflow {
         return Err(Error::new(
@@ -393,8 +412,9 @@ fn run(
         return Err(Error::new(
             Code::Io,
             format!(
-                "{action} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                "{action} failed; stderr bytes {}, sha256 {}",
+                output.stderr.len(),
+                sha256(&output.stderr)
             ),
         ));
     }
@@ -404,22 +424,71 @@ fn run(
 struct CappedOutput {
     bytes: Vec<u8>,
     overflow: bool,
+    eof: bool,
 }
 
-fn read_capped(reader: &mut impl Read) -> std::io::Result<CappedOutput> {
+fn read_capped(
+    mut reader: impl Read + AsRawFd,
+    deadline: Instant,
+    terminal: Arc<AtomicBool>,
+) -> std::io::Result<CappedOutput> {
+    set_nonblocking(reader.as_raw_fd())?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
     let mut overflow = false;
+    let mut terminal_seen = None;
     loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(CappedOutput {
+                bytes,
+                overflow,
+                eof: false,
+            });
         }
-        let keep = count.min(MAX_OUTPUT.saturating_sub(bytes.len()));
-        bytes.extend_from_slice(&buffer[..keep]);
-        overflow |= keep != count;
+        if terminal.load(Ordering::Acquire) {
+            let seen = terminal_seen.get_or_insert(now);
+            if now.duration_since(*seen) >= PIPE_CLOSE_GRACE {
+                return Ok(CappedOutput {
+                    bytes,
+                    overflow,
+                    eof: false,
+                });
+            }
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                return Ok(CappedOutput {
+                    bytes,
+                    overflow,
+                    eof: true,
+                });
+            }
+            Ok(count) => {
+                let keep = count.min(MAX_OUTPUT.saturating_sub(bytes.len()));
+                bytes.extend_from_slice(&buffer[..keep]);
+                overflow |= keep != count;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(POLL.min(deadline.saturating_duration_since(now)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
-    Ok(CappedOutput { bytes, overflow })
+}
+
+fn set_nonblocking(descriptor: i32) -> std::io::Result<()> {
+    // SAFETY: fcntl is called for the live pipe descriptor owned by the reader.
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFL changes only status flags on the same live descriptor.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn stop_group(pid: i32, child: &mut std::process::Child) {
@@ -712,7 +781,7 @@ mod tests {
     const RUN: &str = "12345678-1234-4234-8234-123456789abc";
 
     fn ssh_keygen_available() -> bool {
-        Command::new("ssh-keygen").arg("-?").output().is_ok()
+        Command::new(SSH_KEYGEN).arg("-?").output().is_ok()
     }
 
     fn parent() -> tempfile::TempDir {
@@ -891,5 +960,38 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, Code::TooLarge);
+    }
+
+    #[test]
+    fn escaped_session_cannot_hold_key_helper_pipes() {
+        let source = "import os, time\nif os.fork() == 0:\n    os.setsid()\n    time.sleep(1)\n    os._exit(0)\nos._exit(0)";
+        let started = Instant::now();
+        let error = run(
+            "/usr/bin/python3",
+            &["-I".into(), "-B".into(), "-c".into(), source.into()],
+            Duration::from_secs(2),
+            "test escaped process",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn key_helper_receives_only_fixed_environment() {
+        let output = run(
+            "/usr/bin/env",
+            &[],
+            Duration::from_secs(1),
+            "inspect helper environment",
+        )
+        .unwrap();
+        let mut lines: Vec<_> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        assert_eq!(lines, ["LANG=C", "LC_ALL=C", "PATH=/usr/bin:/bin"]);
     }
 }
