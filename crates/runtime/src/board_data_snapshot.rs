@@ -21,11 +21,53 @@ const MAX_FILE_BYTES: u64 = 32 << 20;
 const MAX_TOTAL_BYTES: u64 = 256 << 20;
 const MAX_MANIFEST_BYTES: u64 = 16 << 20;
 pub(crate) const MAX_FILES: usize = 16_384;
+pub(crate) const MAX_ENTRIES: usize = 32_768;
+pub(crate) const MAX_DEPTH: usize = 32;
 const REQUIRED_DIRECTORIES: &[&str] = &["chips", "devices", "platforms"];
 const OPTIONAL_FILES: &[&str] = &["boot-paths.toml", "features.toml", "routes.toml"];
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static FAIL_PARENT_SYNC: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[derive(Default)]
+struct EntryBudget {
+    entries: usize,
+    files: usize,
+}
+
+impl EntryBudget {
+    fn observe(&mut self, relative: &Path, file: bool) -> Result<()> {
+        if relative.components().count() > MAX_DEPTH {
+            return Err(Error::new(
+                Code::TooLarge,
+                "board-data directory nesting is too deep",
+            ));
+        }
+        self.entries = self
+            .entries
+            .checked_add(1)
+            .ok_or_else(|| Error::new(Code::TooLarge, "board-data entry count overflow"))?;
+        if self.entries > MAX_ENTRIES {
+            return Err(Error::new(
+                Code::TooLarge,
+                "board-data contains too many entries",
+            ));
+        }
+        if file {
+            self.files = self
+                .files
+                .checked_add(1)
+                .ok_or_else(|| Error::new(Code::TooLarge, "board-data file count overflow"))?;
+            if self.files > MAX_FILES {
+                return Err(Error::new(
+                    Code::TooLarge,
+                    "board-data contains too many files",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The public identity of the input used to create a board-data snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,25 +372,21 @@ fn create_staging(parent: &Path) -> Result<PathBuf> {
 }
 
 fn copy_source(source: &Path, destination: &Path) -> Result<()> {
-    let mut file_count = 0usize;
+    let mut budget = EntryBudget::default();
     for name in REQUIRED_DIRECTORIES {
+        budget.observe(Path::new(name), false)?;
         copy_directory(
             &source.join(name),
             &destination.join(name),
             Path::new(name),
-            &mut file_count,
+            &mut budget,
         )?;
     }
     for name in OPTIONAL_FILES {
         let from = source.join(name);
         match fs::symlink_metadata(&from) {
             Ok(_) => {
-                copy_file(
-                    &from,
-                    &destination.join(name),
-                    Path::new(name),
-                    &mut file_count,
-                )?;
+                copy_file(&from, &destination.join(name), Path::new(name), &mut budget)?;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(Error::from(error).context(from.display())),
@@ -361,7 +399,7 @@ fn copy_directory(
     source: &Path,
     destination: &Path,
     relative: &Path,
-    file_count: &mut usize,
+    budget: &mut EntryBudget,
 ) -> Result<()> {
     let before = source_directory_metadata(source, relative)?;
     DirBuilder::new()
@@ -374,9 +412,10 @@ fn copy_directory(
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(&path).context(path.display())?;
         if metadata.file_type().is_dir() {
-            copy_directory(&path, &destination.join(&name), &child_relative, file_count)?;
+            budget.observe(&child_relative, false)?;
+            copy_directory(&path, &destination.join(&name), &child_relative, budget)?;
         } else if metadata.file_type().is_file() {
-            copy_file(&path, &destination.join(&name), &child_relative, file_count)?;
+            copy_file(&path, &destination.join(&name), &child_relative, budget)?;
         } else {
             return Err(unsafe_entry(&child_relative));
         }
@@ -389,17 +428,9 @@ fn copy_file(
     source: &Path,
     destination: &Path,
     relative: &Path,
-    file_count: &mut usize,
+    budget: &mut EntryBudget,
 ) -> Result<()> {
-    *file_count = file_count
-        .checked_add(1)
-        .ok_or_else(|| Error::new(Code::TooLarge, "board-data member count overflow"))?;
-    if *file_count > MAX_FILES {
-        return Err(Error::new(
-            Code::TooLarge,
-            "board-data contains too many files",
-        ));
-    }
+    budget.observe(relative, true)?;
     let before = fs::symlink_metadata(source).context(source.display())?;
     require_source_file(&before, relative)?;
     let mut input = OpenOptions::new()
@@ -477,14 +508,22 @@ fn tempfile_directory_for_scan() -> Result<PathBuf> {
 
 fn scan_frozen_files(root: &Path, require_manifest: bool) -> Result<Vec<FileReceipt>> {
     require_frozen_root(root, require_manifest)?;
+    let mut budget = EntryBudget::default();
+    if require_manifest {
+        budget.observe(Path::new(MANIFEST), false)?;
+    }
     let mut files = Vec::new();
     for name in REQUIRED_DIRECTORIES {
-        scan_frozen_directory(&root.join(name), Path::new(name), &mut files)?;
+        budget.observe(Path::new(name), false)?;
+        scan_frozen_directory(&root.join(name), Path::new(name), &mut files, &mut budget)?;
     }
     for name in OPTIONAL_FILES {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => push_file(&mut files, read_frozen_file(&path, Path::new(name))?)?,
+            Ok(_) => {
+                budget.observe(Path::new(name), true)?;
+                files.push(read_frozen_file(&path, Path::new(name))?);
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(Error::from(error).context(path.display())),
         }
@@ -503,6 +542,7 @@ fn scan_frozen_directory(
     directory: &Path,
     relative: &Path,
     files: &mut Vec<FileReceipt>,
+    budget: &mut EntryBudget,
 ) -> Result<()> {
     let before = frozen_directory_metadata(directory, relative)?;
     let mut entries = directory_entries(directory, relative)?;
@@ -511,25 +551,16 @@ fn scan_frozen_directory(
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(&path).context(path.display())?;
         if metadata.file_type().is_dir() {
-            scan_frozen_directory(&path, &child_relative, files)?;
+            budget.observe(&child_relative, false)?;
+            scan_frozen_directory(&path, &child_relative, files, budget)?;
         } else if metadata.file_type().is_file() {
-            push_file(files, read_frozen_file(&path, &child_relative)?)?;
+            budget.observe(&child_relative, true)?;
+            files.push(read_frozen_file(&path, &child_relative)?);
         } else {
             return Err(unsafe_entry(&child_relative));
         }
     }
     require_same_metadata(&before, &fs::symlink_metadata(directory)?, relative)
-}
-
-fn push_file(files: &mut Vec<FileReceipt>, receipt: FileReceipt) -> Result<()> {
-    if files.len() >= MAX_FILES {
-        return Err(Error::new(
-            Code::TooLarge,
-            "board-data contains too many files",
-        ));
-    }
-    files.push(receipt);
-    Ok(())
 }
 
 fn read_frozen_file(path: &Path, relative: &Path) -> Result<FileReceipt> {
@@ -653,13 +684,16 @@ fn write_manifest(root: &Path, manifest: &Manifest) -> Result<()> {
 }
 
 fn harden_tree(root: &Path) -> Result<()> {
+    let mut budget = EntryBudget::default();
     for name in REQUIRED_DIRECTORIES {
-        harden_directory(&root.join(name), Path::new(name))?;
+        budget.observe(Path::new(name), false)?;
+        harden_directory(&root.join(name), Path::new(name), &mut budget)?;
     }
     for name in OPTIONAL_FILES {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
+                budget.observe(Path::new(name), true)?;
                 require_plain_archive_file(&metadata, Path::new(name))?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
                     .context(path.display())?;
@@ -671,7 +705,7 @@ fn harden_tree(root: &Path) -> Result<()> {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).context(root.display())
 }
 
-fn harden_directory(directory: &Path, relative: &Path) -> Result<()> {
+fn harden_directory(directory: &Path, relative: &Path, budget: &mut EntryBudget) -> Result<()> {
     let metadata = fs::symlink_metadata(directory).context(directory.display())?;
     if !metadata.file_type().is_dir() {
         return Err(unsafe_entry(relative));
@@ -680,8 +714,10 @@ fn harden_directory(directory: &Path, relative: &Path) -> Result<()> {
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(&path).context(path.display())?;
         if metadata.file_type().is_dir() {
-            harden_directory(&path, &child_relative)?;
+            budget.observe(&child_relative, false)?;
+            harden_directory(&path, &child_relative, budget)?;
         } else {
+            budget.observe(&child_relative, true)?;
             require_plain_archive_file(&metadata, &child_relative)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
                 .context(path.display())?;
@@ -1167,6 +1203,42 @@ mod tests {
             )
             .unwrap_err()
             .code,
+            Code::TooLarge
+        );
+    }
+
+    #[test]
+    fn broad_frozen_and_deep_source_directories_are_bounded() {
+        let broad = private_directory();
+        let broad_source = source(broad.path());
+        let run = broad.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot = freeze_explicit(&broad_source, &run).unwrap();
+        let devices = snapshot.root().join("devices");
+        for index in 0..MAX_ENTRIES {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(devices.join(format!("empty-{index:05}")))
+                .unwrap();
+        }
+        assert_eq!(
+            snapshot.require_unchanged().unwrap_err().code,
+            Code::TooLarge
+        );
+
+        let deep = private_directory();
+        let deep_source = source(deep.path());
+        let mut directory = deep_source.join("devices");
+        for _ in 0..MAX_DEPTH {
+            directory.push("nested");
+            DirBuilder::new().mode(0o755).create(&directory).unwrap();
+        }
+        let run = deep.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            freeze_explicit(&deep_source, &run).unwrap_err().code,
             Code::TooLarge
         );
     }

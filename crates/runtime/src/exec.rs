@@ -3,7 +3,7 @@
 //! reports back as an [`Event`]. Nothing here talks to a device.
 use crate::kernel_package::{self, Package};
 use crate::release::{self, Receipt, Release};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use orchard_boards::firmware_build::{self, Request};
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
@@ -880,11 +880,22 @@ pub fn unpack_board_data(archive: &[u8], dir: &Path) -> Result<()> {
     flate2::read::GzDecoder::new(archive).take(256 << 20).read_to_end(&mut tar)?;
     let files = orchard_formats::tar::read(&tar)?.files;
     let mut kept = 0usize;
+    let mut entries = BTreeSet::new();
     for file in files {
         let path = file.path.trim_start_matches("./");
         let plain = !path.is_empty() && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
         if !plain || !BOARD_DATA.iter().any(|k| path == k.trim_end_matches('/') || path.starts_with(k)) {
             continue;
+        }
+        let parts = path.split('/').collect::<Vec<_>>();
+        if parts.len() > crate::board_data_snapshot::MAX_DEPTH {
+            return Err(Error::new(Code::TooLarge, "board-data archive nesting is too deep"));
+        }
+        for depth in 1..=parts.len() {
+            entries.insert(parts[..depth].join("/"));
+            if entries.len() > crate::board_data_snapshot::MAX_ENTRIES {
+                return Err(Error::new(Code::TooLarge, "board-data archive contains too many entries"));
+            }
         }
         if kept >= crate::board_data_snapshot::MAX_FILES {
             return Err(Error::new(Code::TooLarge, "board-data archive contains too many files"));
