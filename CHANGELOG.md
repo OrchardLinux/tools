@@ -7,6 +7,16 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Installer and launcher
+
+- On iPads and iPhones with iOS 12 to 14, removing the system snapshot
+  (orig-fs) to make room is no longer refused because the storage was read
+  while iOS was writing to it. When it is refused, the message says why:
+  iOS runs from it, boots from it, would revert to it, or its details could
+  not be read. The device's log lists every snapshot it found.
+
 ## [0.3.20] - 2026-12-05
 
 ### Installer and launcher
