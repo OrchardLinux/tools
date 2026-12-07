@@ -7,6 +7,7 @@ pub mod access_checkra1n;
 pub mod access_dopamine;
 pub mod autonomous_launch;
 pub mod autogo;
+pub mod board_data_snapshot;
 pub mod busy;
 pub mod chain;
 pub mod companion;
