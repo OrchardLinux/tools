@@ -4,8 +4,8 @@
 orchard install NAME
 ```
 
-installs a distribution on the connected iPad or iPhone. It is the graphical
-installer's flow on a terminal: it shows the same steps, asks the same
+installs a distribution on the connected iPad or iPhone. It is the flow of
+Orchard's window (`orchard app`) on a terminal: it shows the same steps, asks the same
 questions, and takes an option where a script cannot answer.
 
 ## The source
@@ -14,7 +14,7 @@ questions, and takes an option where a script cannot answer.
 
 | SOURCE | Is |
 | --- | --- |
-| a distribution's name | the newest release of `OrchardLinux/NAME` on GitHub (its `index.toml`) |
+| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them): its first channel, or `--channel stable\|dev` (asked where it has both); stable is its latest release, dev its newest build of main. The channel names the orchard the device gets |
 | an `https://` URL | a release index, or one release's manifest |
 | a file | the same, with the files it names read from beside it |
 | nothing, in a distribution checkout | the release its last `orchard build` made |
@@ -102,22 +102,20 @@ orchard --json install NAME --yes --no-ssh \
 
 ## A preview of the next release
 
-Every merge to main publishes the `nightly`: the command line, the graphical
-installer and the launcher, everything a release carries. The next release
-is that nightly, promoted: the same files with only the version written in.
-To try it before it is one, this installs the nightly command line and the
-nightly graphical installer, stamped as Omarchy A's, which then installs the
-newest Omarchy A release:
+Every merge to main publishes the `nightly`: Orchard, the app, and the
+command line on its own, everything a release carries. The next release is
+that nightly, promoted: the same files with only the version written in.
+To try it before it is one, this installs the nightly app, which then opens
+to install the newest Omarchy A release:
 
 ```sh
-curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/nightly/install.sh ORCHARD_RELEASE_URL=https://github.com/OrchardLinux/omarchy-a/releases/download/installer-nightly sh
+curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/nightly/install.sh sh
 ```
 
-`--cli` after `sh -s --` runs the nightly installer in the terminal instead.
-Omarchy A stamps its `installer-nightly` from tools' nightly within ten
-minutes of it. Orchard, the launcher, is replaced only when the installed
-one is older than the nightly's. `orchard update` (without `--nightly`)
-later returns to the release.
+`--cli` after `sh -s --` installs the nightly command line on its own and
+installs in the terminal instead. `orchard update` (without `--nightly`)
+later returns to the release, as the window does at its next start once a
+newer release is out.
 
 ## Finding the device
 
@@ -166,7 +164,7 @@ trusting the Apple ID, opening the app) and goes on when the app answers;
 so an Xcode sign-in is not used, and a computer xtool has no build for
 can't take this route (the run says so). iOS 12 and 13 have no Developer
 Mode: the steps are trusting the Apple ID and opening the app. The first
-time, the device restarts once: open Orchard Installer again when it is back
+time, the device restarts once: open Orchard again when it is back
 and tap Continue again.
 
 A device that is **jailbroken already** can resize with its own jailbreak
@@ -290,6 +288,31 @@ iPad 6 (Wi-Fi) on iPadOS 17.7.11: plugged in directly, it never got into
 DFU mode; with the same cable through a dock whose ports sit behind a
 USB 2.0 hub (1a40:0801), palera1n reached PongoOS on the first try.
 
+## Which Orchard
+
+```sh
+orchard install NAME [--orchard dev|latest|v0.3.25]
+```
+
+decides which build of orchard the device gets: its kernel, modules, device
+trees, initrd, install tools, board data, Pongo and m1n1, all from that one
+build. The distribution's release gives only the root. Without it, the
+system's channel decides (orchard's list names each channel's orchard; dev
+where it says nothing).
+
+- **dev** (the default): orchard's newest dev build, every change merged
+  into the mains of orchard, linux and m1n1. The device installs
+  `linux-orchard-dev-PLATFORM` and keeps following the dev builds with its
+  updates.
+- **latest**: orchard's newest release. The device installs
+  `linux-orchard-PLATFORM` and follows the releases.
+- **v0.3.25**: that release, with its kernel package, which the package
+  repository keeps for every release. The device then follows the releases.
+
+Without `--orchard`, `ORCHARD_VERSION` decides, else dev. Nobody is asked:
+the system's channel decides which Orchard goes with it, and the flag is
+for development.
+
 ## A kernel of your own
 
 ```sh
@@ -322,12 +345,13 @@ start it. The layer covers every board the data lists for the platform.
 
 ## What it uses
 
-- The release's root image, platform layer, install tools and logo. With
-  `--kernel DIR` the platform layer is built here
+- The release's root image and logo.
+- From the chosen Orchard ([Which Orchard](#which-orchard)): the platform
+  layer, the install tools, Pongo, m1n1 and the board data (or `--data
+  DIR`). With `--kernel DIR` the platform layer is built here
   ([A kernel of your own](#a-kernel-of-your-own)).
-- Orchard's Pongo and m1n1, and the board data: orchard's newest release's,
-  or `--data DIR`.
-- The kernel package of a pacman-based release, from OrchardLinux/packages.
+- That Orchard's kernel package for the release's pacman or apk, from
+  OrchardLinux/packages.
 - The board's peripheral firmware, built from Apple's firmware by its recipe
   ([data-and-firmware.md](data-and-firmware.md)).
 

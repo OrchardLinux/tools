@@ -11,6 +11,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard install --orchard dev|latest|v0.3.25` chooses which build of
+  orchard the device gets: its kernel, boot files, board data and install
+  tools, all from that one build. dev, the default, is the newest dev build
+  (every change merged into orchard, linux and m1n1), and the device keeps
+  following the dev builds with its updates; latest follows the releases.
+  The installed system gets that build's kernel package, on Alpine-based
+  systems too, so its kernel updates with the system. `ORCHARD_VERSION`
+  sets it without the flag.
+
 - `orchard dfu enter` now takes a device running Orchard Linux (a RAM
   payload or an installed system) into DFU mode, instead of ending at "Linux
   is running": it restarts the device into recovery mode and guides it on
@@ -24,6 +33,35 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Orchard asks what you want once it finds your device: Install, or Start a
+  system. Install leads to "Choose a system", the systems orchard lists
+  (Omarchy A, Minimal Linux) with a Stable or Dev switch where a system
+  has both, then to making room as before; a distribution's install link
+  opens with its system chosen. Start a system starts what is installed,
+  and leads into installing when nothing is. In DFU mode, Continue starts
+  what is installed.
+  Each channel of a system brings the orchard its devices follow (orchard's
+  dev builds or its releases), as orchard's list says; a system's first
+  channel is fetched ahead while you decide, and choosing another stops what
+  only the first one needed (it resumes if you come back). `orchard install NAME [--channel stable|dev]` (the channel asked where a system has both)
+  does the same on the terminal.
+- DFU mode's notes (the Mac asking to restore the device, why a start
+  didn't work) sit right under the device's line instead of far apart.
+- The installer, the launcher and the command line are one app, Orchard:
+  one download, which updates itself. `curl -fsSL
+  https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh`
+  puts Orchard.app into ~/Applications on macOS (and `orchard` on PATH,
+  leading into it), or on Linux with a display the `orchard` program with a
+  menu entry; `orchard app` opens its window. A distribution's install.sh
+  installs the same app and opens it to install that system. The window
+  looks for a newer release when it opens and takes it for its next start,
+  and `orchard update` replaces the whole app. The separate "Install
+  <system>" and "Orchard Installer" apps and `orchard-launcher` that earlier
+  installs left are removed. `--cli`, and Linux without a display, install
+  the command line on its own, as before.
+- A new install always gets the newest kernel of Orchard's dev builds,
+  instead of the one the distribution release was built with, and the
+  launcher starts devices with the dev builds' Pongo and m1n1.
 - Starting an installed system no longer ends at "Nothing to start" when
   the device's storage answers late: the launcher reads it a second time
   before saying nothing is installed, and the run log lists what it found.

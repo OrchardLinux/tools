@@ -10,7 +10,7 @@ pub mod recovery;
 pub mod rules;
 mod view;
 pub use assets::{Asset, AssetState, Assets, Cause};
-pub use rules::{Options, Palera1n};
+pub use rules::{Options, Orchard, Palera1n};
 
 pub use view::{view, view_flow, view_with, DeviceView, Glyph, Screen, ScreenKind, Tint};
 
@@ -493,8 +493,12 @@ pub enum State {
     /// The user pressed Start: the device is started and what's installed
     /// is read.
     Launching { device: Device },
-    ChooseSystem { device: Device, entries: Vec<Entry>, selected: usize },
+    ChooseEntry { device: Device, entries: Vec<Entry>, selected: usize },
     NothingInstalled { device: Device },
+    // The one app
+    /// "Choose a system": which system of orchard's list to install, and
+    /// its channel. `mode`: the device's, for Found after it.
+    ChooseSystem { device: Device, mode: UsbMode, selected: usize, channel: Channel },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,6 +507,19 @@ pub enum Event {
     /// The launcher never starts an entry by itself (see `Flow::ask_entry`).
     AskEntry,
     Continue,
+    /// Found (one app), the launcher's list, Nothing installed: install a
+    /// system ("Choose a system" next).
+    Install,
+    /// Found (one app): start the system installed on the device.
+    StartSystem,
+    /// orchard's list of systems, read.
+    Systems(Vec<System>),
+    /// orchard's list couldn't be read (the runtime tries again).
+    SystemsFailed(String),
+    /// "Choose a system": the system at this place of the list.
+    SelectSystem(usize),
+    /// "Choose a system": Stable or Dev.
+    SetChannel(Channel),
     /// The installer's window shows Welcome first (the terminal doesn't).
     Welcome,
     Skip,
@@ -643,6 +660,10 @@ pub enum Event {
 /// Work for the app to start. Names only; this crate does none of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    /// The system chosen: its release from now on.
+    UseSystem(Chosen),
+    /// Read orchard's list of systems.
+    FetchSystems,
     BootIpadosWithOverlay(DeviceId),
     StartSplit { omarchy_gb: u32 },
     /// Remove this system snapshot through the companion, then read the
@@ -772,6 +793,93 @@ pub struct Flow {
     /// Why the device couldn't be sent into recovery mode (locked, or it
     /// hasn't trusted this computer): shown until it gets there.
     pub enter_problem: Option<String>,
+    /// The one app (the window): Found asks whether to install or start a
+    /// system, and the system to install is chosen in the flow. False: the
+    /// program decides (the terminal's commands).
+    pub one_app: bool,
+    /// What the user chose on Found in the one app.
+    pub app: Option<App>,
+    /// orchard's list of systems, once read (one app).
+    pub systems: Vec<System>,
+    /// Why it couldn't be read, while the runtime tries again.
+    pub systems_problem: Option<String>,
+    /// The system a link names (install.sh --system): the list shows only it.
+    pub only_system: Option<String>,
+    /// The channel a link names, as "Choose a system" starts.
+    pub channel: Option<Channel>,
+    /// The system chosen on "Choose a system" (or ahead of it: the selected
+    /// system's first channel, fetched while the user decides).
+    pub system: Option<Chosen>,
+    /// The orchard was given (ORCHARD_VERSION, --orchard): a channel's own
+    /// doesn't replace it.
+    pub orchard_pinned: bool,
+}
+
+/// A system's channel: its latest release, or its newest build of main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel {
+    #[default]
+    Stable,
+    Dev,
+}
+
+impl Channel {
+    /// `stable` or `dev`.
+    pub fn parse(text: &str) -> Option<Channel> {
+        match text.trim() {
+            "stable" | "latest" => Some(Channel::Stable),
+            "dev" => Some(Channel::Dev),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Dev => "dev",
+        }
+    }
+}
+
+/// A system the app offers (orchard's list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct System {
+    pub id: String,
+    pub name: String,
+    /// At least one; the first is the one the app starts with.
+    pub channels: Vec<Offer>,
+}
+
+/// One of a system's channels, and the orchard its devices get and keep
+/// following with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub channel: Channel,
+    pub orchard: Orchard,
+}
+
+impl System {
+    /// Whether it has `channel`.
+    pub fn has(&self, channel: Channel) -> bool {
+        self.channels.iter().any(|o| o.channel == channel)
+    }
+
+    /// `wanted` where it has it, else its first channel.
+    pub fn pick(&self, wanted: Option<Channel>) -> Channel {
+        wanted.filter(|w| self.has(*w)).or_else(|| self.channels.first().map(|o| o.channel)).unwrap_or_default()
+    }
+
+    /// The orchard of its `channel` (dev where it says nothing).
+    pub fn orchard_of(&self, channel: Channel) -> Orchard {
+        self.channels.iter().find(|o| o.channel == channel).map(|o| o.orchard.clone()).unwrap_or_default()
+    }
+}
+
+/// The system chosen to install, and its channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chosen {
+    pub id: String,
+    pub channel: Channel,
 }
 
 /// How copy names the app: "The installer" or "Orchard" (the launcher).
@@ -847,7 +955,7 @@ impl Flow {
                     | InstallFailed { .. }
                     | CreateAccount { env: None, .. }
                     | Launching { .. }
-                    | ChooseSystem { .. }
+                    | ChooseEntry { .. }
                     | NothingInstalled { .. }
             )
     }
@@ -862,6 +970,50 @@ impl Flow {
     }
 
     /// What a step knows besides the state.
+    /// Which program's flow runs: the user's choice in the one app, the
+    /// launcher's for a device found in DFU mode before one (Continue
+    /// starts what is installed), else the program's.
+    pub fn app_for(&self, program: App) -> App {
+        if let Some(app) = self.app {
+            return app;
+        }
+        // A link names its system: it installs it.
+        if self.one_app && self.only_system.is_some() {
+            return App::Installer;
+        }
+        if self.one_app && matches!(self.state, State::Found { mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. }) {
+            return App::Launcher;
+        }
+        program
+    }
+
+    /// Whether Found asks Install or Start a system (the one app, before
+    /// the user chose, a device out of DFU mode).
+    pub fn asks_install_or_start(&self) -> bool {
+        // A link's Found offers Continue alone, in any mode (into "Choose a
+        // system" with its system); otherwise a device in DFU mode starts
+        // what's installed.
+        self.one_app
+            && self.app.is_none()
+            && matches!(self.state, State::Found { mode, .. } if self.only_system.is_some() || !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu))
+    }
+
+    /// The system the list shows selected on "Choose a system", and the
+    /// channel: the one chosen before (or a link's), else its first.
+    fn system_start(&self) -> (usize, Channel) {
+        let at = self.system.as_ref().and_then(|c| self.systems.iter().position(|s| s.id == c.id)).unwrap_or(0);
+        let wanted = self.system.as_ref().map(|c| c.channel).or(self.channel);
+        (at, self.channel_of(at, wanted))
+    }
+
+    /// `wanted`, where the system at `at` has it, else its first channel.
+    fn channel_of(&self, at: usize, wanted: Option<Channel>) -> Channel {
+        match self.systems.get(at) {
+            Some(s) => s.pick(wanted),
+            None => wanted.unwrap_or_default(),
+        }
+    }
+
     pub fn ctx(&self) -> Ctx {
         let at = match (&self.at, self.state.device()) {
             (Some((id, mode)), Some(device)) if *id == device.id => Some(*mode),
@@ -889,7 +1041,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None }
+        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1087,11 +1239,102 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
 fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let mut out = Vec::new();
     let fetch = |assets: Vec<Asset>| assets.into_iter().map(Effect::Fetch);
+    // The one app: which program's flow runs follows what the user chose.
+    let app = flow.app_for(app);
     match event {
         Event::Started => {
+            // The one app reads orchard's list, and holds back what comes
+            // from a system's release until one is chosen.
+            if flow.one_app {
+                flow.assets.held = flow.system.is_none();
+                out.push(Effect::FetchSystems);
+            }
             // The launcher installs nothing: only what starts the device.
             let first: &[Asset] = if app == App::Launcher { &[Asset::Chain] } else { &assets::AT_START };
             out.extend(fetch(flow.assets.start(first)));
+            return (flow, out);
+        }
+        Event::Systems(list) => {
+            let only = flow.only_system.clone();
+            flow.systems = list.into_iter().filter(|s| only.as_ref().is_none_or(|id| *id == s.id)).collect();
+            flow.systems_problem = None;
+            // A link's system is chosen as the list comes in: Found offers
+            // its channel, and installing goes on from there.
+            if let (Some(_), None, Some(system)) = (&only, &flow.system, flow.systems.first()) {
+                let chosen = Chosen { id: system.id.clone(), channel: system.pick(flow.channel) };
+                return use_system(flow, chosen);
+            }
+            if let State::ChooseSystem { selected, channel, .. } = &flow.state {
+                let at = (*selected).min(flow.systems.len().saturating_sub(1));
+                let picked = flow.channel_of(at, Some(*channel));
+                if let State::ChooseSystem { selected, channel, .. } = &mut flow.state {
+                    *selected = at;
+                    *channel = picked;
+                }
+                return ahead(flow, at);
+            }
+            return (flow, out);
+        }
+        Event::SystemsFailed(why) => {
+            flow.systems_problem = Some(why);
+            return (flow, out);
+        }
+        // Found: install a system, or start the one installed. From the
+        // launcher's screens: install a new one.
+        Event::Install
+            if flow.one_app
+                && (flow.asks_install_or_start() || matches!(flow.state, State::ChooseEntry { .. } | State::NothingInstalled { .. })) =>
+        {
+            let device = flow.state.device().cloned().expect("a device");
+            let mode = flow.ctx().at.unwrap_or(UsbMode::Normal);
+            flow.app = Some(App::Installer);
+            let (selected, channel) = flow.system_start();
+            flow.state = State::ChooseSystem { device, mode, selected, channel };
+            return ahead(flow, selected);
+        }
+        Event::StartSystem if flow.asks_install_or_start() && flow.only_system.is_none() => {
+            flow.app = Some(App::Launcher);
+            return step_inner(App::Launcher, flow, Event::Continue);
+        }
+        // In DFU mode, Continue starts what is installed.
+        Event::Continue if flow.one_app && flow.app.is_none() && app == App::Launcher => {
+            flow.app = Some(App::Launcher);
+        }
+        Event::SelectSystem(at) if at < flow.systems.len() => {
+            let wanted = match &flow.state {
+                State::ChooseSystem { channel, .. } => *channel,
+                _ => return (flow, out),
+            };
+            let channel = flow.channel_of(at, Some(wanted));
+            if let State::ChooseSystem { selected, channel: c, .. } = &mut flow.state {
+                *selected = at;
+                *c = channel;
+            }
+            return ahead(flow, at);
+        }
+        Event::SetChannel(wanted) => {
+            let at = match &flow.state {
+                State::ChooseSystem { selected, .. } => *selected,
+                _ => return (flow, out),
+            };
+            if flow.systems.get(at).is_some_and(|s| s.has(wanted)) {
+                if let State::ChooseSystem { channel, .. } = &mut flow.state {
+                    *channel = wanted;
+                }
+            }
+            return (flow, out);
+        }
+        // The system is chosen: its release from now on, then Found as the
+        // installer's ("Make room").
+        Event::Continue if matches!(flow.state, State::ChooseSystem { .. }) => {
+            let State::ChooseSystem { device, mode, selected, channel } = flow.state.clone() else { unreachable!() };
+            let Some(system) = flow.systems.get(selected) else { return (flow, out) };
+            let chosen = Chosen { id: system.id.clone(), channel };
+            // What was fetched ahead is taken as it is; another choice now.
+            let (mut flow, mut out) = if flow.system.as_ref() == Some(&chosen) { (flow, Vec::new()) } else { use_system(flow, chosen) };
+            let (state, effects) = found(device, mode);
+            flow.state = state;
+            out.extend(effects);
             return (flow, out);
         }
         Event::Welcome => {
@@ -1103,7 +1346,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             return (flow, out);
         }
         Event::SetOptions(ref options) => {
+            // The orchard follows the system's channel (or what was given at
+            // the start), never the Options.
+            let orchard = flow.options.orchard.clone();
             flow.options = options.clone();
+            flow.options.orchard = orchard;
             // A helper app (Dopamine, Amethyst), chosen during a round into
             // DFU mode for the split, ends that round (update_plain); any
             // other choice waits for the next step.
@@ -1135,7 +1382,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             if flow.ask_entry && entries.len() == 1 && matches!(flow.state, State::Launching { .. }) =>
         {
             if let State::Launching { device } = flow.state.clone() {
-                flow.state = State::ChooseSystem { device, entries, selected: 0 };
+                flow.state = State::ChooseEntry { device, entries, selected: 0 };
             }
             return (flow, out);
         }
@@ -1570,6 +1817,7 @@ impl State {
             | InstallFailed { device }
             | Starting { device, .. }
             | Launching { device }
+            | ChooseEntry { device, .. }
             | ChooseSystem { device, .. }
             | NothingInstalled { device } => Some(device),
         }
@@ -2017,11 +2265,11 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             }
             _ => {
                 let selected = entries.iter().position(|e| e.default).unwrap_or(0);
-                (S::ChooseSystem { device, entries, selected }, none())
+                (S::ChooseEntry { device, entries, selected }, none())
             }
         },
-        (S::ChooseSystem { device, entries, .. }, E::SelectEntry(i)) if i < entries.len() => (S::ChooseSystem { device, entries, selected: i }, none()),
-        (S::ChooseSystem { device, entries, selected }, E::Continue) => {
+        (S::ChooseEntry { device, entries, .. }, E::SelectEntry(i)) if i < entries.len() => (S::ChooseEntry { device, entries, selected: i }, none()),
+        (S::ChooseEntry { device, entries, selected }, E::Continue) => {
             let entry = entries[selected].clone();
             (S::Starting { device, title: entry.title }, vec![Effect::BootEntry(entry.id)])
         }
@@ -2057,6 +2305,54 @@ fn carried(before: &Device, now: Device) -> Device {
     } else {
         Device { os: before.os, ..now }
     }
+}
+
+/// While "Choose a system" is up: the selected system's first channel (a
+/// link's, if it names one), fetched ahead while the user decides; Continue
+/// takes the choice (the runtime stops what it no longer needs).
+fn ahead(flow: Flow, at: usize) -> (Flow, Vec<Effect>) {
+    let Some(system) = flow.systems.get(at) else { return (flow, Vec::new()) };
+    let wanted = flow.system.as_ref().filter(|c| c.id == system.id).map(|c| c.channel).or(flow.channel);
+    let chosen = Chosen { id: system.id.clone(), channel: system.pick(wanted) };
+    if flow.system.as_ref() == Some(&chosen) {
+        return (flow, Vec::new());
+    }
+    use_system(flow, chosen)
+}
+
+/// The system chosen (or its channel changed): its release from now on,
+/// and what came from another one fetched again. A channel whose orchard
+/// differs takes that orchard, and orchard's parts with it.
+fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
+    let mut out = Vec::new();
+    let orchard = flow.systems.iter().find(|s| s.id == chosen.id).map(|s| s.orchard_of(chosen.channel));
+    if let Some(orchard) = orchard.filter(|o| !flow.orchard_pinned && *o != flow.options.orchard) {
+        flow.options.orchard = orchard;
+        // Orchard's parts (the board's layer, firmware, Pongo and m1n1) and
+        // the kernel package follow it.
+        for asset in [Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::KernelPackage] {
+            flow.assets.set(asset, AssetState::NotStarted);
+        }
+    }
+    // Another system: its root and its package repository's kernel package.
+    // Only another channel of the same system: its root (both channels share
+    // the system's packages; the kernel follows orchard's channel).
+    let again: &[Asset] = match &flow.system {
+        Some(c) if c.id != chosen.id => &assets::FROM_SYSTEM,
+        Some(c) if c.channel != chosen.channel => &[Asset::RootImage],
+        _ => &[],
+    };
+    for &asset in again {
+        flow.assets.set(asset, AssetState::NotStarted);
+    }
+    flow.system = Some(chosen.clone());
+    flow.assets.held = false;
+    out.push(Effect::UseSystem(chosen));
+    out.extend(flow.assets.start(&assets::AT_START).into_iter().map(Effect::Fetch));
+    if flow.assets.board.is_some() {
+        out.extend(flow.assets.start(&assets::WITH_BOARD).into_iter().map(Effect::Fetch));
+    }
+    (flow, out)
 }
 
 /// One device is on USB, in `mode`.

@@ -55,6 +55,14 @@ pub enum ScreenKind {
     Connect,
     Several,
     Unsupported,
+    // In the order the flow goes (the window slides a later screen in from
+    // the right): the one app's Found, then "Choose a system", then Found
+    // as the installer's ("Make room").
+    /// The one app's Found: Install, or Start a system.
+    InstallOrStart,
+    /// The one app's "Choose a system": which system to install, and its
+    /// channel.
+    ChooseSystem,
     /// One screen for every mode a device is found in; what it says comes
     /// from [`rules::found`].
     Found,
@@ -89,7 +97,7 @@ pub enum ScreenKind {
     InstallFailed,
     Starting,
     Launching,
-    ChooseSystem,
+    ChooseEntry,
     NothingInstalled,
 }
 
@@ -104,7 +112,28 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
     if flow.refusing() {
         return view(app, &State::Several { devices: Vec::new() });
     }
-    view_with(app, &flow.options, &flow.state)
+    let app = flow.app_for(app);
+    if flow.asks_install_or_start() {
+        if let State::Found { device, confirm_skip: false, restart: false, .. } = &flow.state {
+            if device.support != crate::Support::Unsupported {
+                let (device, _) = view_with(app, &flow.options, &flow.state);
+                return (device, ScreenKind::InstallOrStart);
+            }
+        }
+    }
+    let (mut device, kind) = view_with(app, &flow.options, &flow.state);
+    // The one app's Make room: the device was found two screens ago; the
+    // check confirms only that (Found), so here it is lit with nothing on
+    // it, as on "Choose a system".
+    if flow.one_app && flow.app == Some(App::Installer) && matches!(kind, ScreenKind::Found | ScreenKind::SkipConfirmation) {
+        if let State::Found { device: d, mode, restart, .. } = &flow.state {
+            let next = rules::found(app, &flow.options, d, *mode, *restart).next;
+            if matches!(next, rules::Next::RoomAfterRestart | rules::Next::RoomWithHelperApp | rules::Next::RoomGuided | rules::Next::RoomFromDfu) {
+                device.glyph = Glyph::None;
+            }
+        }
+    }
+    (device, kind)
 }
 
 /// [`view_with`] with the Options as they start.
@@ -199,8 +228,9 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         S::Starting { .. } if app == App::Launcher => (lit(m, G::Check), ScreenKind::Starting),
         S::Starting { .. } => (lit(m, G::Wordmark), ScreenKind::Starting),
         S::Launching { .. } => (lit(m, G::Spinner), ScreenKind::Launching),
-        S::ChooseSystem { .. } => (lit(m, G::None), ScreenKind::ChooseSystem),
+        S::ChooseEntry { .. } => (lit(m, G::None), ScreenKind::ChooseEntry),
         S::NothingInstalled { .. } => (off(m), ScreenKind::NothingInstalled),
+        S::ChooseSystem { .. } => (lit(m, G::None), ScreenKind::ChooseSystem),
     }
 }
 

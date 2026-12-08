@@ -73,7 +73,7 @@ and with `--json` these events, one object per line with an `event` field:
 | Event | Carries |
 | --- | --- |
 | `release` | `name`, `version` |
-| `state` | `state`: `connect`, `several`, `found`, `unsupported`, `usb-access-needed`, `restarting`, `helper-installing`, `helper-sign-in`, `helper-code`, `helper-steps`, `helper-install-failed`, `wait-pwned`, `waiting-for-ipados`, `choose-split`, `splitting`, `split-done`, `dfu-again`, `create-account`, `confirm-erase`, `not-prepared`, `installing`, `install-failed`, `starting`, `launching`, `choose-system`, `nothing-installed` |
+| `state` | `state`: `connect`, `several`, `found`, `unsupported`, `usb-access-needed`, `restarting`, `helper-installing`, `helper-sign-in`, `helper-code`, `helper-steps`, `helper-install-failed`, `wait-pwned`, `waiting-for-ipados`, `choose-split`, `splitting`, `split-done`, `dfu-again`, `create-account`, `confirm-erase`, `not-prepared`, `installing`, `install-failed`, `starting`, `launching`, `choose-entry`, `nothing-installed`, `choose-system` |
 | `needs` | `action`: `connect`, `dfu` (`device`, `mode`, `steps`, `wait_s`), `restart` (`device`, `steps`: the device is to be restarted normally), `shut-down-linux` (`device`), `pwned-dfu`, `helper-steps` (`steps`), `unlock`, `input` (`flag`, or `what`: `apple-code`), `disconnect-others`, `connect-named` and `wait-for-device` (`devices`), `replug` |
 | `approved` | `by`: the option that answered |
 | `split` | the storage: total, iPadOS and what it uses, the suggested, smallest and largest size, the partitions after iPadOS |
@@ -86,10 +86,10 @@ and with `--json` these events, one object per line with an `event` field:
 
 ## The run log
 
-`install`, `launch`, `run` and the installer and launcher windows keep one
-log per run in the cache's `logs/`, named by when the run started and what
-ran (`2026-11-28-114812-run.log`; `-cli` for `install` and `launch`,
-`-installer` and `-launcher` for the windows): what orchard did and what the
+`install`, `launch`, `run` and Orchard's window keep one log per run in the
+cache's `logs/`, named by when the run started and what ran
+(`2026-11-28-114812-run.log`; `-cli` for `install` and `launch`, `-app` for the
+window): what orchard did and what the
 tools it ran printed, in the order it happened.
 
 ```text

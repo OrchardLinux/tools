@@ -3,7 +3,7 @@
 # - build-key.sh: a version pull request (Cargo.toml's version, the workspace
 #   crates' versions in Cargo.lock, CHANGELOG.md) keeps the key, so the
 #   release promotes the nightly; a change to a source changes it.
-# - promote.sh (macOS): every program, app and archive of a nightly gets the
+# - promote.sh (macOS): every program, the app and its archives of a nightly get the
 #   version in its slot and Info.plist, signatures stay valid, and a file
 #   that doesn't match the nightly's checksums stops it.
 #   packaging/test-release.sh
@@ -38,40 +38,36 @@ echo "ok: build key"
 program() { { printf '#!/bin/sh\necho program\nexit 0\n@@ORCHARD-VERSION-SLOT@@'; head -c 40 /dev/zero; } > "$1"; chmod 755 "$1"; }
 nightly=$work/nightly stage=$work/stage
 mkdir -p "$nightly" "$stage"
-for name in orchard-macos orchard-{,installer-}linux-{x86_64,aarch64}; do program "$nightly/$name"; done
+for name in orchard-macos orchard-linux-{x86_64,aarch64}; do program "$nightly/$name"; done
 codesign --force --sign - "$nightly/orchard-macos"
 for arch in x86_64 aarch64; do
-  rm -rf "$stage"/* && program "$stage/orchard-launcher" && mkdir "$stage/applications"
+  rm -rf "$stage"/* && program "$stage/orchard" && mkdir "$stage/applications"
   tar -C "$stage" -czf "$nightly/Orchard-linux-$arch.tar.gz" .
 done
-for app in "Orchard Installer:orchard-installer:Orchard-Installer-macOS.zip" "Orchard:orchard-launcher:Orchard-macOS.zip"; do
-  IFS=: read -r name exe zip <<< "$app"
-  rm -rf "${stage:?}"/* && mkdir -p "$stage/$name.app/Contents/MacOS"
-  program "$stage/$name.app/Contents/MacOS/$exe"
-  printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>0.1.0</string></dict></plist>\n' "$exe" > "$stage/$name.app/Contents/Info.plist"
-  codesign --force --sign - --timestamp=none "$stage/$name.app"
-  (cd "$stage" && ditto -c -k --sequesterRsrc --keepParent "$name.app" "$nightly/$zip")
-done
+# The app: Orchard.app, its program orchard.
+bundle=Orchard.app exe=orchard zip=Orchard-macOS.zip
+rm -rf "${stage:?}"/* && mkdir -p "$stage/$bundle/Contents/MacOS"
+program "$stage/$bundle/Contents/MacOS/$exe"
+printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>0.1.0</string></dict></plist>\n' "$exe" > "$stage/$bundle/Contents/Info.plist"
+codesign --force --sign - --timestamp=none "$stage/$bundle"
+(cd "$stage" && ditto -c -k --sequesterRsrc --keepParent "$bundle" "$nightly/$zip")
 echo 0123456789abcdef > "$nightly/BUILD"
 (cd "$nightly" && shasum -a 256 ./* | sed 's|  \./|  |' > SHA256SUMS)
 
 "$here/promote.sh" 12.34.56 "$nightly" "$work/out" >/dev/null
 out=$work/out
 has() { LC_ALL=C grep -aq "@@ORCHARD-VERSION-SLOT@@12.34.56" "$1" || { echo "$1 has no version" >&2; exit 1; }; }
-for name in orchard-macos orchard-{,installer-}linux-{x86_64,aarch64}; do has "$out/$name"; done
+for name in orchard-macos orchard-linux-{x86_64,aarch64}; do has "$out/$name"; done
 codesign --verify --strict "$out/orchard-macos"
 [[ "$("$out/orchard-linux-x86_64")" == program ]]
 for arch in x86_64 aarch64; do
   rm -rf "${stage:?}"/* && tar -C "$stage" -xzf "$out/Orchard-linux-$arch.tar.gz"
-  has "$stage/orchard-launcher" && [[ -x "$stage/orchard-launcher" && -d "$stage/applications" ]]
+  has "$stage/orchard" && [[ -x "$stage/orchard" && -d "$stage/applications" ]]
 done
-for app in "Orchard Installer:orchard-installer:Orchard-Installer-macOS.zip" "Orchard:orchard-launcher:Orchard-macOS.zip"; do
-  IFS=: read -r name exe zip <<< "$app"
-  rm -rf "${stage:?}"/* && ditto -x -k "$out/$zip" "$stage"
-  has "$stage/$name.app/Contents/MacOS/$exe"
-  codesign --verify --strict "$stage/$name.app"
-  [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$stage/$name.app/Contents/Info.plist")" == 12.34.56 ]]
-done
+rm -rf "${stage:?}"/* && ditto -x -k "$out/$zip" "$stage"
+has "$stage/$bundle/Contents/MacOS/$exe"
+codesign --verify --strict "$stage/$bundle"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$stage/$bundle/Contents/Info.plist")" == 12.34.56 ]]
 [[ "$(cat "$out/VERSION")" == 12.34.56 && "$(cat "$out/BUILD")" == 0123456789abcdef ]]
 echo "ok: promote"
 

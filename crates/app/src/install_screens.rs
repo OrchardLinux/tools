@@ -2,7 +2,7 @@
 //! dialog (1.5), the split (2.x) and the install (3.x), as the .pen file
 //! designs them. Copy is the approved copy, verbatim; the few lines the
 //! designs don't cover are marked.
-use crate::screens::{column, event_link, icon, paragraph, pressable, primary, secondary, status, steps_natural, title, trouble_link, Part, Step, Tone};
+use crate::screens::{column, event_link, icon, paragraph, pressable, primary, secondary, status, steps_natural, title, Part, Step, Tone};
 use crate::theme::*;
 use crate::Installer;
 use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px, Context, Div, FontWeight, MouseButton, SharedString};
@@ -757,11 +757,14 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
     // On its way into recovery mode the steps can be read, not started.
     let waits = run.is_none() && seen != Some(UsbMode::Dfu);
     let shown = run.unwrap_or(Run { device: device.clone(), phase: Phase::ready() });
-    let header = crate::recovery_screen::dim_while_running(crate::screens::dfu_header(device, at), &shown);
+    // A note belongs to the header: 12 px under the device's line, not a
+    // block of its own with the column's 44 px around it.
+    let header = div().flex().flex_col().gap(px(12.)).w_full().child(crate::screens::dfu_header(device, at)).children(reason);
+    let header = crate::recovery_screen::dim_while_running(header, &shown);
     // How the start goes is chosen before it: the helper's for the split,
     // the system's otherwise.
     let options = if why.installs() || installer.app == orchard_flow::App::Launcher { orchard_flow::rules::OptionsFor::Start } else { orchard_flow::rules::OptionsFor::Helper };
-    column().child(header).children(reason).children(crate::recovery_screen::body(installer, &shown, waits, Some(options), cx))
+    column().child(header).children(crate::recovery_screen::body(installer, &shown, waits, Some(options), cx))
 }
 
 /// 10.4, 10.5: the user brings the device into pwned DFU mode with a board.
@@ -784,7 +787,9 @@ fn wait_pwned(device: &orchard_flow::Device, failed: u32, restarting: bool, cx: 
     if restarting {
         panel = panel.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Your iPad restarts normally first. Wait for it, then use your board.")));
     }
-    column().child(head).child(panel.child(steps_natural(STEPS))).child(trouble_link(cx))
+    // In a row, so the link is as wide as its text; 24 px below the steps.
+    let links = div().flex().flex_row().mt(px(-20.)).child(crate::screens::trouble(cx));
+    column().child(head).child(panel.child(steps_natural(STEPS))).child(links)
 }
 
 /// 7.6: the helper app is signed and installed.
@@ -1182,8 +1187,7 @@ fn starting(took: Option<std::time::Duration>, ready: bool, ssh: Option<String>,
                         .line_height(px(21.))
                         .text_color(c(SUBTITLE))
                         .child(gpui::StyledText::new(text_35).with_highlights(vec![(at..at + "Orchard".len(), blue)]))
-                })
-                .children(launcher_line()),
+                }),
         )
         // The started system's USB network is a new accessory to macOS: it
         // asks while this screen shows. Under the sign-in, which needs it.
@@ -1213,18 +1217,6 @@ pub(crate) fn gradient_text(text: &str) -> gpui::StyledText {
         runs.push((at..at + ch.len_utf8(), gpui::HighlightStyle { color: Some(c(rgb)), ..Default::default() }));
     }
     gpui::StyledText::new(text.to_owned()).with_highlights(runs)
-}
-
-/// Orchard while the installer still sets it up, or why it couldn't (every
-/// error shows). Once it is in place the paragraph above says all: "the new
-/// Orchard app".
-fn launcher_line() -> Option<Div> {
-    let line = |text: String, color: u32| div().w_full().text_size(px(14.)).line_height(px(21.)).text_color(c(color)).child(text);
-    match crate::LAUNCHER_SETUP.lock().unwrap().clone() {
-        None if crate::STAMP.get().and_then(|s| s.as_ref()).and_then(|s| s.launcher_here()).is_some() => Some(line("Setting up Orchard…".into(), SUBTITLE)),
-        None | Some(Ok(_)) => None,
-        Some(Err(e)) => Some(line(format!("Orchard couldn't be set up: {e}"), RED)),
-    }
 }
 
 /// 3.7: storage not prepared.

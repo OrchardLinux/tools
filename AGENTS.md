@@ -28,7 +28,8 @@ into the nightly's files (`packaging/promote.sh`), tags its commit
 `v<version>` and publishes the release with that section as its notes, in
 minutes. A version pull request that changes anything else has no matching
 nightly: its run builds everything first, untested by anyone, so keep fixes
-out of it. Omarchy A's schedule stamps its installer from the release.
+out of it. A distribution's install.sh (packaging/distribution-install.sh)
+takes the latest release by itself.
 No tag, draft or manual step; every other main run only updates `nightly`.
 A tag pushed by hand still releases the same way.
 

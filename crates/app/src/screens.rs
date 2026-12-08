@@ -251,12 +251,6 @@ fn table(steps: &'static [Step], rows: Option<f32>, guide: Option<(Option<crate:
     list
 }
 
-pub fn trouble_link(cx: &mut Context<Installer>) -> impl IntoElement {
-    // In a row, so the link is as wide as its text, not the column; 24 px
-    // below what it helps with instead of the column's 44.
-    div().flex().flex_row().mt(px(-20.)).child(trouble(cx))
-}
-
 pub(crate) fn trouble(cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
     let frame = pressable(link("trouble"), link_ring, cx, |this, _, cx| {
         this.trouble = true;
@@ -409,7 +403,7 @@ pub fn paragraph(text: impl Into<SharedString>) -> Div {
     div().w_full().text_size(px(14.)).line_height(px(21.)).text_color(c(SUBTITLE)).child(text.into())
 }
 
-fn kind(device: &Device) -> (&'static str, &'static str) {
+pub(crate) fn kind(device: &Device) -> (&'static str, &'static str) {
     match device.model {
         Model::IpadHome | Model::IpadNoHome => ("iPad", "iPadOS"),
         Model::IphoneHome | Model::IphoneNoHome => ("iPhone", "iOS"),
@@ -418,7 +412,7 @@ fn kind(device: &Device) -> (&'static str, &'static str) {
 
 /// The model, with the version where the device told it: "iPad (6th
 /// generation) · iPadOS 16.5".
-fn model_text(device: &Device) -> String {
+pub(crate) fn model_text(device: &Device) -> String {
     match device.os {
         OsVersion::Exact(version) => format!("{} · {} {version}", device.name, kind(device).1),
         _ => device.name.clone(),
@@ -426,7 +420,7 @@ fn model_text(device: &Device) -> String {
 }
 
 /// The mode a found device is in, as its badge says it; none while iOS runs.
-fn mode_word(mode: UsbMode) -> Option<&'static str> {
+pub(crate) fn mode_word(mode: UsbMode) -> Option<&'static str> {
     Some(match mode {
         UsbMode::Normal => return None,
         UsbMode::Dfu => "DFU mode",
@@ -445,7 +439,7 @@ pub fn status(text: impl Into<SharedString>, seconds: f32) -> Div {
 }
 
 /// What the window waits for, with a small spinner.
-fn waiting_line(text: impl Into<SharedString>, seconds: f32) -> Div {
+pub(crate) fn waiting_line(text: impl Into<SharedString>, seconds: f32) -> Div {
     div().flex().flex_row().items_center().gap(px(10.)).child(crate::device::ring(16., seconds)).child(div().text_size(px(14.)).text_color(c(MUTED)).child(text.into()))
 }
 
@@ -467,7 +461,7 @@ fn welcome(cx: &mut Context<Installer>) -> Div {
 fn wordmark() -> Div {
     const WIDTH: f32 = 520.;
     let shape = crate::assets::WORDMARK.get().and_then(|svg| {
-        let text = String::from_utf8_lossy(svg);
+        let text = String::from_utf8_lossy(&svg);
         let numbers: Vec<f32> = text.split("viewBox=\"").nth(1)?.split('"').next()?.split_whitespace().filter_map(|n| n.parse().ok()).collect();
         match numbers.as_slice() {
             [_, _, w, h] if *w > 0. && *h > 0. => Some(h / w),
@@ -575,7 +569,7 @@ fn board_notice(name: &str) -> Div {
 
 /// Rows 2 to 4 (and the launcher's 14.2, 14.3): one device, in whatever
 /// mode it is in; `view` says what comes next.
-fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
+fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
     let (name, os) = kind(device);
     let sys = orchard_flow::system_name();
     if view.next == Next::VersionUnsupported {
@@ -586,7 +580,15 @@ fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView
     if let Some(word) = mode_word(mode) {
         line = line.child(badge(word, AMBER));
     }
-    let mut header = div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line);
+    // The one app: the device was found already, and the system chosen;
+    // this is the step that makes room for it.
+    let room = matches!(view.next, Next::RoomAfterRestart | Next::RoomWithHelperApp | Next::RoomGuided | Next::RoomFromDfu);
+    let make_room = one_app && room;
+    let mut header = if make_room {
+        div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Make room for {sys}")))
+    } else {
+        div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line)
+    };
     if view.version_question {
         header = header.child(version_question(device, cx));
     }
@@ -612,7 +614,11 @@ fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView
         Next::LinuxSteps => ("Put it in DFU mode".into(), format!("Linux is running, so use the buttons: it cannot enter DFU mode by itself.")),
         Next::VersionUnsupported => unreachable!("shown above"),
     };
-    let mut next = div().w_full().flex().flex_col().gap(px(10.)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(heading)).child(paragraph(body));
+    let mut next = div().w_full().flex().flex_col().gap(px(10.));
+    if !make_room {
+        next = next.child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(heading));
+    }
+    next = next.child(paragraph(body));
     if view.can_skip {
         next = next.child(paragraph("If you have done this before, you can skip this step."));
     }
@@ -836,7 +842,7 @@ fn with_default_on_enter(dialog: Div, cx: &mut Context<Installer>) -> Div {
             cx.notify();
         } else if this.options_open.is_some() {
             this.options_open = None;
-            this.options_menu = None;
+            this.close_select();
             this.options_tip = None;
             cx.notify();
         } else if this.why_sign_in {
@@ -897,12 +903,13 @@ pub fn open_dialog(installer: &Installer) -> Option<crate::DialogKind> {
 /// The "Options" link beside a screen's buttons.
 pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
     let frame = pressable(link("options"), link_ring, cx, move |this, _, cx| {
-        this.options_menu = None;
+        this.close_select();
         this.options_tip = None;
         this.options_open = Some(kind);
         cx.notify();
     });
-    link_look(frame, "sliders-horizontal", "Options", Tone::Muted)
+    // Text only: no icon.
+    frame.py(px(4.)).child(div().font_family(MONO).text_size(px(12.)).text_color(Tone::Muted.color()).child("Options"))
 }
 
 /// 2.4 and 10.3: how the helper, or the system, is started. A choice that
@@ -910,7 +917,8 @@ pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Inst
 fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
     use orchard_flow::rules::{self, OptionsFor, PORT_RESETS};
     use orchard_flow::{Helper, Options, Palera1n, Start};
-    let (Some(kind_of), Some(device)) = (installer.options_open, installer.flow.state.device().cloned()) else { return dialog(520.) };
+    // Closing, it fades out as it was (not as an empty frame).
+    let (Some(kind_of), Some(device)) = (installer.options_open.or(installer.options_shown), installer.flow.state.device().cloned()) else { return dialog(520.) };
     let options = installer.flow.options.clone();
     let pwned = installer.flow.ctx().at == Some(UsbMode::PwnedDfu);
     // The two Linux rows; ORCHARD_DEMO_LINUX=1 shows them in the demo on a Mac.
@@ -959,7 +967,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 let choice = view.helpers.iter().find(|c| c.value == helper).copied();
                 let (selected, available) = choice.map_or((false, false), |c| (c.selected, c.available));
                 if !available {
-                    greyed.push(at);
+                    greyed.push((at, choice.and_then(|c| c.why).unwrap_or(rules::Unavailable::Device)));
                 }
                 segments = segments.child(segment(at, id, text, selected, available, Options { helper: Some(helper), ..options.clone() }, cx));
             }
@@ -977,7 +985,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 let choice = view.starts.iter().find(|c| c.value == start).copied();
                 let (selected, available) = choice.map_or((false, false), |c| (c.selected, c.available));
                 if !available {
-                    greyed.push(at);
+                    greyed.push((at, choice.and_then(|c| c.why).unwrap_or(rules::Unavailable::Device)));
                 }
                 segments = segments.child(segment(at, id, text, selected, available, Options { start: Some(start), ..options.clone() }, cx));
             }
@@ -989,8 +997,32 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
             ("Start Omarchy with", line)
         }
     };
+    let done = |body: Div, cx: &mut Context<Installer>| {
+        body.child(div().w_full().flex().flex_row().justify_end().pt(px(4.)).child(dialog_button("options-done", "Done", true, Some(focus), cx, |this, cx| {
+            this.options_open = None;
+            this.close_select();
+            this.options_tip = None;
+            // What was chosen is fetched now, ahead of its step.
+            this.send(Event::OptionsDone);
+            cx.notify();
+        })))
+    };
+    let title = div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Options");
     // Under the greyed choice, over what follows.
-    let tip = installer.options_tip.filter(|at| greyed.contains(at)).map(|at| {
+    // Why it is greyed: the model itself, the version of iOS it runs, or
+    // pwned DFU mode.
+    let (_, os) = kind(&device);
+    let why_text = |why: rules::Unavailable| match why {
+        rules::Unavailable::Device => format!("Not available for {}", device.name),
+        rules::Unavailable::Version => match device.os {
+            OsVersion::Exact(v) => format!("Not available for {os} {v}"),
+            OsVersion::AtLeast15 => format!("Not available for {os} 15 or later"),
+            OsVersion::Below15 => format!("Not available for {os} 12 to 14"),
+            OsVersion::Unknown => format!("Not available for this {os} version"),
+        },
+        rules::Unavailable::PwnedDfu => "Not available from pwned DFU mode".to_owned(),
+    };
+    let tip = installer.options_tip.and_then(|at| greyed.iter().find(|(g, _)| *g == at).copied()).map(|(at, why)| {
         gpui::deferred(
             div()
                 .absolute()
@@ -1004,7 +1036,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 .text_size(px(12.))
                 .text_color(c(TEXT))
                 .whitespace_nowrap()
-                .child(format!("Not available for {}", device.name)),
+                .child(why_text(why)),
         )
         .with_priority(2)
     });
@@ -1024,64 +1056,21 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
         }
         div().w_full().flex().flex_row().items_center().gap(px(16.)).opacity(if enabled { 1. } else { 0.35 }).child(left).child(value)
     };
-    // A value with its choices in a list that opens under it.
-    let open = installer.options_menu;
-    let dropdown = |menu: u8, id: &'static str, enabled: bool, choices: Vec<(String, bool, Options)>, cx: &mut Context<Installer>| -> AnyElement {
-        let current = choices.iter().find(|(_, selected, _)| *selected).map(|(text, _, _)| text.clone()).unwrap_or_default();
-        let value = div()
-            .id(id)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(5.))
-            .border_1()
-            .border_color(c(0x3b4261))
-            .text_size(px(13.))
-            .text_color(c(TEXT))
-            .child(current)
-            .child(icon_turned("chevron-right", 13., c(MUTED), 0.25));
-        if !enabled {
-            return value.into_any_element();
-        }
-        let value = pressable(value.cursor_pointer(), link_ring, cx, move |this, _, cx| {
-            this.options_menu = if this.options_menu == Some(menu) { None } else { Some(menu) };
-            cx.notify();
-        });
-        let mut wrapper = div().relative().child(value);
-        if open == Some(menu) {
-            let mut list = div().absolute().top(px(32.)).right(px(0.)).min_w(px(170.)).flex().flex_col().bg(c(WINDOW)).border_1().border_color(c(0x3b4261)).occlude();
-            for (at, (text, selected, chosen)) in choices.into_iter().enumerate() {
-                let item = div()
-                    .id(("options-choice", menu as usize * 16 + at))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_size(px(13.))
-                    .text_color(c(if selected { BLUE } else { TEXT }))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(PANEL)))
-                    .whitespace_nowrap()
-                    .child(text)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.options_menu = None;
-                        this.send(Event::SetOptions(chosen.clone()));
-                        cx.notify();
-                    }));
-                list = list.child(item);
-            }
-            wrapper = wrapper.child(gpui::deferred(list).with_priority(3));
-        }
-        wrapper.into_any_element()
+    // A value with its choices: the app's Select.
+    let dropdown = |id: &'static str, enabled: bool, choices: Vec<(String, bool, Options)>, cx: &mut Context<Installer>| -> AnyElement {
+        let selected = choices.iter().position(|(_, s, _)| *s).unwrap_or(0);
+        let labels = choices.iter().map(|(text, _, _)| SharedString::from(text.clone())).collect();
+        let options: Vec<Options> = choices.into_iter().map(|(_, _, o)| o).collect();
+        crate::select::select(id, labels, selected, enabled, move |this, i| this.select(Event::SetOptions(options[i].clone())), installer, cx)
     };
     let versions = vec![
         ("3.0 beta 4 (default)".to_owned(), options.palera1n == Palera1n::Three, Options { palera1n: Palera1n::Three, ..options.clone() }),
         ("2.4".to_owned(), options.palera1n == Palera1n::Two, Options { palera1n: Palera1n::Two, ..options.clone() }),
     ];
     let mut body = dialog(520.)
-        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Options"))
+        .child(title)
         .child(first)
-        .child(row("palera1n version", None, view.palera1n_enabled, dropdown(0, "palera1n-version", view.palera1n_enabled, versions, cx)));
+        .child(row("palera1n version", None, view.palera1n_enabled, dropdown("palera1n-version", view.palera1n_enabled, versions, cx)));
     if view.port_reset_shown {
         let resets = PORT_RESETS
             .iter()
@@ -1098,7 +1087,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
             "Reset USB port after",
             Some(format!("Brings your {name} back if it doesn't reconnect.")),
             view.port_reset_enabled,
-            dropdown(1, "port-reset", view.port_reset_enabled, resets, cx),
+            dropdown("port-reset", view.port_reset_enabled, resets, cx),
         ));
     }
     if view.busy_cpu_shown {
@@ -1115,14 +1104,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
         };
         body = body.child(row("Keep CPU cores busy", Some("Some computers only get in while they're under load.".into()), view.busy_cpu_enabled, value));
     }
-    body.child(div().w_full().flex().flex_row().justify_end().pt(px(4.)).child(dialog_button("options-done", "Done", true, Some(focus), cx, |this, cx| {
-        this.options_open = None;
-        this.options_menu = None;
-        this.options_tip = None;
-        // What was chosen is fetched now, ahead of its step.
-        this.send(Event::OptionsDone);
-        cx.notify();
-    })))
+    done(body, cx)
 }
 
 /// 1.4: are you sure you want to skip making room?
@@ -1167,6 +1149,9 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         let rows: Vec<(String, String)> = installer.flow.others.iter().map(|o| (o.name.clone(), o.mode.clone())).collect();
         return several(&rows, installer.app, installer.flow.in_use(), installer.started.elapsed().as_secs_f32()).into_any_element();
     }
+    if let Some(screen) = crate::one_app::text_column(installer, cx) {
+        return screen;
+    }
     if installer.app == orchard_flow::App::Launcher {
         if let Some(screen) = launcher_column(installer, cx) {
             return screen;
@@ -1179,7 +1164,7 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         (State::Connect, _) => connect(installer.flow.unresponsive, installer.started.elapsed().as_secs_f32()).into_any_element(),
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
-            found(installer.app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
+            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
         }
         (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {
@@ -1219,7 +1204,7 @@ fn launcher_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             .children(crate::install_screens::attempt_line(installer.flow.start_attempt))
             .child(crate::details::details(installer, cx))
             .into_any_element(),
-        State::ChooseSystem { device, entries, selected } => choose_system(device, entries, *selected, cx).into_any_element(),
+        State::ChooseEntry { device, entries, selected } => choose_entry(device, entries, *selected, cx).into_any_element(),
         // Until m1n1 took the entry, the window stays connected (quitting
         // then cuts off the start): no Done yet.
         State::Starting { title: name, .. } if !installer.flow.entry_started => column()
@@ -1250,7 +1235,7 @@ fn header_owned(title_text: String, subtitle: String) -> Div {
 
 /// L.2 / L.3: the installed systems, one to pick (the default first selected);
 /// the list scrolls past five.
-fn choose_system(device: &Device, entries: &[orchard_flow::Entry], selected: usize, cx: &mut Context<Installer>) -> Div {
+fn choose_entry(device: &Device, entries: &[orchard_flow::Entry], selected: usize, cx: &mut Context<Installer>) -> Div {
     let mut list = div().id("entries").w_full().max_h(px(5. * 49.)).overflow_y_scroll().flex().flex_col().bg(c(PANEL)).border_1().border_color(c(PANEL_LINE));
     for (i, entry) in entries.iter().enumerate() {
         let chosen = i == selected;
@@ -1287,7 +1272,7 @@ fn choose_system(device: &Device, entries: &[orchard_flow::Entry], selected: usi
         if i > 0 {
             row = row.border_t_1().border_color(c(PANEL_LINE));
         }
-        let row = pressable(row, |s| s.border_color(c(BLUE)), cx, move |this, _, _| this.send(Event::SelectEntry(i)));
+        let row = pressable(row, |s| s.border_color(c(BLUE)), cx, move |this, _, cx| { this.select(Event::SelectEntry(i)); cx.notify(); });
         list = list.child(row);
     }
     column()
@@ -1322,34 +1307,36 @@ pub(crate) fn restart_steps(device: &orchard_flow::Device) -> &'static str {
 }
 
 /// What the quit dialog says, by where the iPad is (draft copy).
-pub fn quit_copy(state: &State) -> (&'static str, String) {
+/// What quitting asks, where it leaves the device in a state worth saying;
+/// None where it just quits.
+pub fn quit_copy(state: &State) -> Option<(&'static str, String)> {
     let kind = |d: &orchard_flow::Device| if matches!(d.model, orchard_flow::Model::IpadHome | orchard_flow::Model::IpadNoHome) { "iPad" } else { "iPhone" };
-    match state {
+    Some(match state {
         // The temporary iPadOS: quitting restarts the iPad into normal iPadOS.
         State::WaitingForIpados { device, .. } | State::ChooseSplit { device, .. } => {
-            ("Quit the installer?", orchard_flow::for_device(&format!("Your {} restarts into iPadOS. Nothing on it has been changed.", kind(device))).to_owned())
+            ("Quit Orchard?", orchard_flow::for_device(&format!("Your {} restarts into iPadOS. Nothing on it has been changed.", kind(device))).to_owned())
         }
         State::SplitDone { device, .. } => (
-            "Quit the installer?",
+            "Quit Orchard?",
             orchard_flow::for_device(&format!("Your {} restarts into iPadOS. Its storage stays split, so you can install {} later.", kind(device), orchard_flow::system_name())).to_owned(),
         ),
         // In DFU mode: the installer can't restart it.
         State::Found { device, mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. } | State::DfuAgain { device, seen: Some(UsbMode::Dfu | UsbMode::PwnedDfu), .. } => (
-            "Quit the installer?",
+            "Quit Orchard?",
             format!("Your {k} is in DFU mode. To use it normally again, restart it: {s}.", k = kind(device), s = restart_steps(device)),
         ),
         // In the install system.
         State::CreateAccount { device, .. } | State::ConfirmErase { device, .. } | State::NotPrepared { device } | State::InstallFailed { device } => (
-            "Quit the installer?",
+            "Quit Orchard?",
             format!("Your {k} is in a special startup mode for the installer. To use it normally again, restart it: {s}.", k = kind(device), s = restart_steps(device)),
         ),
-        _ => ("Quit the installer?", "You can start it again any time.".to_owned()),
-    }
+        _ => return None,
+    })
 }
 
 /// ⌘Q / close: really quit? Says how to get the device back to normal.
 fn quit_dialog(state: &State, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
-    let (title, body) = quit_copy(state);
+    let (title, body) = quit_copy(state).unwrap_or(("Quit Orchard?", String::new()));
     dialog(440.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(title))
         .child(paragraph(body))
