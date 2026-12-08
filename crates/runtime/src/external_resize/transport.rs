@@ -1320,15 +1320,26 @@ fn capture_group(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> std::io::Result<CapturedCommand> {
-    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
-        std::io::Error::new(ErrorKind::InvalidInput, "invalid SSH command deadline")
-    })?;
     let program = argv
         .first()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "empty SSH command"))?;
     let mut command = Command::new(program);
+    command.args(&argv[1..]);
+    capture_command(command, input, timeout, stdout_limit, stderr_limit)
+}
+
+/// Runs a prepared command with one deadline for the process and its pipes.
+pub(super) fn capture_command(
+    mut command: Command,
+    input: &[u8],
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> std::io::Result<CapturedCommand> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "invalid command deadline"))?;
     command
-        .args(&argv[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1380,9 +1391,9 @@ fn capture_group(
     let writer = writer.join();
     let stdout = stdout.join();
     let stderr = stderr.join();
-    let input_complete = writer.map_err(|_| std::io::Error::other("SSH stdin writer failed"))??;
-    let stdout = stdout.map_err(|_| std::io::Error::other("SSH stdout reader failed"))??;
-    let stderr = stderr.map_err(|_| std::io::Error::other("SSH stderr reader failed"))??;
+    let input_complete = writer.map_err(|_| std::io::Error::other("stdin writer failed"))??;
+    let stdout = stdout.map_err(|_| std::io::Error::other("stdout reader failed"))??;
+    let stderr = stderr.map_err(|_| std::io::Error::other("stderr reader failed"))??;
     if let Some(error) = wait_error {
         return Err(error);
     }
@@ -1397,7 +1408,7 @@ fn capture_group(
         CapturedStatus::OutputLimit
     } else {
         match status
-            .expect("a completed SSH command has an exit status")
+            .expect("a completed command has an exit status")
             .code()
         {
             Some(code) => CapturedStatus::Exited(code),

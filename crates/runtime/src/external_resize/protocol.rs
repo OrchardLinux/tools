@@ -5,19 +5,18 @@
 //! checks both the outer terminal receipt and the normalized mutation receipt
 //! before any coordinator may act on the reported state.
 use super::artifact::Driver;
+use super::transport::{CapturedCommand, CapturedStatus, capture_command};
 use orchard_cache::{Code, Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::io::Read;
+use std::process::Command;
+use std::time::Duration;
 
 const PROTOCOL: u32 = 1;
 const MAX_STDOUT: usize = 1 << 20;
 const MAX_STDERR: usize = 256 << 10;
-const POLL: Duration = Duration::from_millis(25);
 
 /// A terminal event which passed the protocol and receipt checks.
 #[derive(Debug, Clone, PartialEq)]
@@ -176,13 +175,6 @@ struct MutationReceipt {
     update_capabilities_sha256: Option<String>,
     update_provider: Option<UpdateProvider>,
     receipt_sha256: String,
-}
-
-#[derive(Debug)]
-struct ProcessOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -432,115 +424,37 @@ pub fn mutation_status(
     })
 }
 
-fn run_process(driver: &Driver, request: &[u8], timeout: Duration) -> Result<ProcessOutput> {
-    let started = Instant::now();
-    let mut command = std::process::Command::new(&driver.entrypoint);
+fn run_process(driver: &Driver, request: &[u8], timeout: Duration) -> Result<CapturedCommand> {
+    let mut command = Command::new(&driver.entrypoint);
     command
         .args(["driver", "--protocol", "1", "--request", "-"])
-        .current_dir(&driver.root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // A timeout must stop SSH and every helper the driver started too.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().context("start resize driver")?;
-    let pid = child.id() as i32;
-    let mut stdin = child.stdin.take().expect("piped resize driver stdin");
-    let request = request.to_vec();
-    let writer = std::thread::spawn(move || -> Result<()> {
-        stdin
-            .write_all(&request)
-            .context("write resize driver request")?;
-        stdin
-            .write_all(b"\n")
-            .context("finish resize driver request")?;
-        Ok(())
-    });
-    let stdout = child.stdout.take().expect("piped resize driver stdout");
-    let stderr = child.stderr.take().expect("piped resize driver stderr");
-    let stdout = std::thread::spawn(move || bounded_read(stdout, MAX_STDOUT));
-    let stderr = std::thread::spawn(move || bounded_read(stderr, MAX_STDERR));
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                stop_group(pid, &mut child);
-                let _ = writer.join();
-                let _ = stdout.join();
-                let _ = stderr.join();
-                return Err(Error::from(error).context("wait for resize driver"));
-            }
-        }
-        if started.elapsed() >= timeout {
-            stop_group(pid, &mut child);
-            let _ = writer.join();
-            let _ = stdout.join();
-            let _ = stderr.join();
-            return Err(Error::new(Code::Timeout, "the resize driver timed out"));
-        }
-        std::thread::sleep(POLL);
-    };
-    // A helper which detached from the driver process can still hold either
-    // pipe open. End the isolated group before joining any pipe reader.
-    stop_group(pid, &mut child);
-    writer
-        .join()
-        .map_err(|_| Error::new(Code::Io, "the resize driver input writer failed"))??;
-    let stdout = stdout
-        .join()
-        .map_err(|_| Error::new(Code::Io, "the resize driver stdout reader failed"))??;
-    let stderr = stderr
-        .join()
-        .map_err(|_| Error::new(Code::Io, "the resize driver stderr reader failed"))??;
-    Ok(ProcessOutput {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-fn stop_group(pid: i32, child: &mut std::process::Child) {
-    unsafe {
-        libc::killpg(pid, libc::SIGKILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn bounded_read(mut input: impl Read, limit: usize) -> Result<Vec<u8>> {
-    let mut kept = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut overflow = false;
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        let room = limit.saturating_sub(kept.len());
-        kept.extend_from_slice(&buffer[..count.min(room)]);
-        overflow |= count > room;
-    }
-    if overflow {
-        return Err(Error::new(
+        .current_dir(&driver.root);
+    let mut input = request.to_vec();
+    input.push(b'\n');
+    let output = capture_command(command, &input, timeout, MAX_STDOUT, MAX_STDERR)
+        .context("run resize driver")?;
+    match output.status {
+        CapturedStatus::Exited(_) | CapturedStatus::Signaled => Ok(output),
+        CapturedStatus::TimedOut => Err(Error::new(Code::Timeout, "the resize driver timed out")),
+        CapturedStatus::PipeHeld => Err(Error::new(
+            Code::Timeout,
+            "the resize driver retained an output pipe after exit",
+        )),
+        CapturedStatus::InputIncomplete => Err(Error::new(
+            Code::Io,
+            "the resize driver did not consume its complete request",
+        )),
+        CapturedStatus::OutputLimit => Err(Error::new(
             Code::TooLarge,
             "the resize driver output exceeded its limit",
-        ));
+        )),
     }
-    Ok(kept)
 }
 
 fn validate_output(
     request: &Value,
     binding: &RequestBinding,
-    output: ProcessOutput,
+    output: CapturedCommand,
 ) -> Result<Invocation> {
     let diagnostics = String::from_utf8(output.stderr)
         .map_err(|_| format_error("the resize driver diagnostics are not UTF-8"))?;
@@ -645,7 +559,7 @@ fn validate_output(
         }
     }
     let success = matches!(terminal.status.as_str(), "ok" | "needs-action");
-    if success != output.status.success()
+    if success != (output.status == CapturedStatus::Exited(0))
         || !matches!(
             terminal.status.as_str(),
             "ok" | "needs-action" | "blocked-inspection" | "failed"
@@ -928,7 +842,7 @@ mod tests {
     use super::*;
     use serde_json::{json, Map};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
+    use std::time::Instant;
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const PLAN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1035,7 +949,7 @@ mod tests {
         (directory, driver)
     }
 
-    fn transcript(state: &str) -> ProcessOutput {
+    fn transcript(state: &str) -> CapturedCommand {
         let request = request();
         let request_sha = HASH;
         let status = if state == "inspection-required" {
@@ -1064,12 +978,8 @@ mod tests {
         stdout.push(b'\n');
         stdout.extend(canonical_bytes(&terminal).unwrap());
         stdout.push(b'\n');
-        ProcessOutput {
-            status: ExitStatus::from_raw(if state == "inspection-required" {
-                256
-            } else {
-                0
-            }),
+        CapturedCommand {
+            status: CapturedStatus::Exited(if state == "inspection-required" { 1 } else { 0 }),
             stdout,
             stderr: Vec::new(),
         }
@@ -1477,7 +1387,7 @@ mod tests {
         assert!(validate_output(&request, &wrong_request, transcript("completed")).is_err());
 
         let mut wrong_exit = transcript("completed");
-        wrong_exit.status = ExitStatus::from_raw(256);
+        wrong_exit.status = CapturedStatus::Exited(1);
         assert!(validate_output(&request, &binding(), wrong_exit).is_err());
     }
 
@@ -1526,10 +1436,9 @@ mod tests {
 
     #[test]
     fn output_limit_is_enforced_while_the_pipe_is_drained() {
-        assert_eq!(
-            bounded_read(&b"12345"[..], 4).unwrap_err().code,
-            Code::TooLarge
-        );
+        let (_directory, driver) = script("cat >/dev/null; head -c 1048577 /dev/zero");
+        let error = run_process(&driver, b"{}", Duration::from_secs(3)).unwrap_err();
+        assert_eq!(error.code, Code::TooLarge);
     }
 
     #[test]
@@ -1547,8 +1456,31 @@ mod tests {
         let (_directory, driver) = script("dd of=/dev/null 2>/dev/null; (sleep 30) & exit 0");
         let started = Instant::now();
         let output = run_process(&driver, b"{}", Duration::from_secs(2)).unwrap();
-        assert!(output.status.success());
+        assert_eq!(output.status, CapturedStatus::Exited(0));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_detached_helper_holding_stdin_cannot_stall_driver_return() {
+        let (directory, driver) = script(
+            "ORCHARD_ESCAPED_STDIN_PID=escaped.pid exec ./test-binary --exact \
+             external_resize::transport::tests::escaped_stdin_holder_helper --test-threads=1",
+        );
+        std::os::unix::fs::symlink(
+            std::env::current_exe().unwrap(),
+            directory.path().join("test-binary"),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let result = run_process(&driver, &vec![b'x'; MAX_STDOUT], Duration::from_secs(2));
+        let pid: i32 = std::fs::read_to_string(directory.path().join("escaped.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(result.unwrap_err().code, Code::Io);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
