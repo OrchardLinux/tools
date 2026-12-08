@@ -1609,25 +1609,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    // Which Orchard, asked in the run when neither --orchard nor ORCHARD_VERSION says.
-    let mut orchard = args.orchard.clone();
-    if orchard.is_none() && std::env::var_os("ORCHARD_VERSION").is_none() && out.term.tty {
-        out.term.blank();
-        let answer = out.term.ask(
-            vec![s("  Orchard version: ", FG), s("dev", BLUE), s(", the newest device support. Press Enter to keep it, or type ", MUTED), s("latest", BLUE), s(" for the last release: ", MUTED)],
-            false,
-        );
-        let typed = answer.as_deref().map(str::trim).unwrap_or_default();
-        orchard = Some(match orchard_flow::Orchard::parse(typed) {
-            Some(chosen) if !typed.is_empty() => chosen,
-            _ if typed.is_empty() => orchard_flow::Orchard::Dev,
-            _ => {
-                out.muted(format!("{typed} is not dev, latest or a release; installing dev."));
-                orchard_flow::Orchard::Dev
-            }
-        });
-    }
-    match flow_options(args.access.as_deref(), &args.tool, orchard.as_ref(), args.busy_cpu) {
+    match flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu) {
         Ok(Some(options)) => send(Event::SetOptions(options)),
         Ok(None) => {}
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),

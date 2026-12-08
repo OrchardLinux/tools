@@ -89,7 +89,8 @@ pub struct Options {
     /// Bring the device into DFU mode and start nothing there (`orchard dfu
     /// enter`, as palera1n -D).
     pub stop_in_dfu: bool,
-    /// The Orchard the device gets (the Options' "Orchard version").
+    /// The Orchard the device gets: the dev builds unless the command line
+    /// says otherwise (the system's channel decides; nothing in the window).
     pub orchard: Orchard,
 }
 
@@ -219,11 +220,8 @@ pub enum Next {
 pub enum OptionsFor {
     /// "Start the resize helper with".
     Helper,
-    /// "Start Omarchy with", under "Orchard version".
+    /// "Start Omarchy with".
     Start,
-    /// "Orchard version" alone: the pwned DFU screen with a board
-    /// (usbliter8), where nothing else is chosen.
-    Orchard,
 }
 
 /// The Found screen for a device in a mode.
@@ -322,7 +320,6 @@ pub fn options(kind: OptionsFor, options: &Options, device: &Device, pwned: bool
     let (palera1n, through_dfu) = match kind {
         OptionsFor::Helper => (taken_helper == Some(Helper::Palera1n), matches!(taken_helper, Some(Helper::Palera1n | Helper::Checkra1n))),
         OptionsFor::Start => (taken_start == Some(Start::Palera1n), taken_start.is_some()),
-        OptionsFor::Orchard => (false, false),
     };
     OptionsView {
         helpers,

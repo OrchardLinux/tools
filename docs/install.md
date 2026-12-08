@@ -309,10 +309,9 @@ build. The distribution's release gives only the root.
 - **v0.3.25**: that release, with its kernel package, which the package
   repository keeps for every release. The device then follows the releases.
 
-Without `--orchard`, `ORCHARD_VERSION` decides; else the run asks at its
-start (Enter keeps dev, `latest` takes the releases), and without a
-terminal it is dev. In the window it is Options > Orchard version on the
-screens before the install, and the choice is kept for the next run.
+Without `--orchard`, `ORCHARD_VERSION` decides, else dev. Nobody is asked:
+the system's channel decides which Orchard goes with it, and the flag is
+for development.
 
 ## A kernel of your own
 

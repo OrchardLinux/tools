@@ -784,9 +784,8 @@ fn wait_pwned(device: &orchard_flow::Device, failed: u32, restarting: bool, cx: 
     if restarting {
         panel = panel.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Your iPad restarts normally first. Wait for it, then use your board.")));
     }
-    // "Orchard version" alone: nothing else is chosen on this route (10.4, 10.5).
-    // 24 px below the steps, as trouble_link sits.
-    let links = div().flex().flex_row().items_center().gap(px(24.)).mt(px(-20.)).child(crate::screens::trouble(cx)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Orchard, cx));
+    // In a row, so the link is as wide as its text; 24 px below the steps.
+    let links = div().flex().flex_row().mt(px(-20.)).child(crate::screens::trouble(cx));
     column().child(head).child(panel.child(steps_natural(STEPS))).child(links)
 }
 

@@ -423,12 +423,6 @@ impl Installer {
     }
 
     pub fn send(&self, event: Event) {
-        // The Orchard version chosen is kept for the next run.
-        if let (Event::SetOptions(options), Some(logs)) = (&event, LOGS.get()) {
-            if let Some(cache) = logs.parent() {
-                let _ = std::fs::write(cache.join(ORCHARD_CHOICE), options.orchard.name());
-            }
-        }
         let _ = self.events.send(event);
     }
 
@@ -1021,17 +1015,13 @@ fn options(app: Kind) -> Options {
     // Device actions (palera1n, splitting, installing): always in a release
     // build; a debug build only with --live.
     options.live = args.iter().any(|a| a == "--live") || !cfg!(debug_assertions);
-    // The Orchard version: ORCHARD_VERSION, else the one chosen last time, else dev.
-    let chosen = std::env::var("ORCHARD_VERSION").ok().or_else(|| std::fs::read_to_string(options.cache.join(ORCHARD_CHOICE)).ok());
-    if let Some(orchard) = chosen.as_deref().and_then(orchard_flow::Orchard::parse) {
+    // The Orchard: dev, unless ORCHARD_VERSION says otherwise (development).
+    if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
         options.flow_options.orchard = orchard;
     }
     let _ = LOGS.set(options.cache.join("logs"));
     options
 }
-
-/// The Orchard version chosen last, in orchard's cache.
-const ORCHARD_CHOICE: &str = "orchard-version";
 
 /// The logs folder in orchard's cache (Save log opens it): where this run's
 /// log, the tools' logs and the companion's log are written.

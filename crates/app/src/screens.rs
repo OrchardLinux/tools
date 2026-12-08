@@ -899,9 +899,8 @@ pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Inst
     link_look(frame, "sliders-horizontal", "Options", Tone::Muted)
 }
 
-/// 2.4 and 10.3: how the helper, or the system, is started, and (10.3, and
-/// alone on 10.4) which Orchard the device gets. A choice that can't work is
-/// greyed; a row that doesn't apply stays, disabled.
+/// 2.4 and 10.3: how the helper, or the system, is started. A choice that
+/// can't work is greyed; a row that doesn't apply stays, disabled.
 fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
     use orchard_flow::rules::{self, OptionsFor, PORT_RESETS};
     use orchard_flow::{Helper, Options, Palera1n, Start};
@@ -983,31 +982,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
             };
             ("Start Omarchy with", line)
         }
-        // The usbliter8 screen: "Orchard version" alone, below.
-        OptionsFor::Orchard => ("", String::new()),
     };
-    // "Orchard version": the dev builds or the releases, before the start
-    // (and alone where nothing else is chosen).
-    let orchard_section = (kind_of != OptionsFor::Helper).then(|| {
-        use orchard_flow::Orchard;
-        let mut choices = div().flex().flex_row().border_1().border_color(c(0x3b4261));
-        for (at, (id, text, value)) in [("orchard-dev", "Dev", Orchard::Dev), ("orchard-latest", "Latest", Orchard::Latest)].into_iter().enumerate() {
-            let selected = options.orchard == value;
-            choices = choices.child(segment(at, id, text, selected, true, Options { orchard: value, ..options.clone() }, cx));
-        }
-        let line = match options.orchard {
-            Orchard::Dev => "The newest device support, with every change merged.".to_owned(),
-            Orchard::Latest => "The last release tested on devices.".to_owned(),
-            Orchard::Version(ref tag) => format!("Orchard {tag}, as chosen on the command line."),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(div().text_size(px(13.)).text_color(c(MUTED)).child("Orchard version"))
-            .child(div().flex().flex_row().child(choices))
-            .child(div().text_size(px(13.)).text_color(c(MUTED)).child(line))
-    });
     let done = |body: Div, cx: &mut Context<Installer>| {
         body.child(div().w_full().flex().flex_row().justify_end().pt(px(4.)).child(dialog_button("options-done", "Done", true, Some(focus), cx, |this, cx| {
             this.options_open = None;
@@ -1019,9 +994,6 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
         })))
     };
     let title = div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Options");
-    if kind_of == OptionsFor::Orchard {
-        return done(dialog(520.).child(title).children(orchard_section), cx);
-    }
     // Under the greyed choice, over what follows.
     let tip = installer.options_tip.filter(|at| greyed.contains(at)).map(|at| {
         gpui::deferred(
@@ -1113,7 +1085,6 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
     ];
     let mut body = dialog(520.)
         .child(title)
-        .children(orchard_section)
         .child(first)
         .child(row("palera1n version", None, view.palera1n_enabled, dropdown(0, "palera1n-version", view.palera1n_enabled, versions, cx)));
     if view.port_reset_shown {
