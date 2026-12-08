@@ -1204,7 +1204,7 @@ fn launcher_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             .children(crate::install_screens::attempt_line(installer.flow.start_attempt))
             .child(crate::details::details(installer, cx))
             .into_any_element(),
-        State::ChooseSystem { device, entries, selected } => choose_system(device, entries, *selected, cx).into_any_element(),
+        State::ChooseEntry { device, entries, selected } => choose_entry(device, entries, *selected, cx).into_any_element(),
         // Until m1n1 took the entry, the window stays connected (quitting
         // then cuts off the start): no Done yet.
         State::Starting { title: name, .. } if !installer.flow.entry_started => column()
@@ -1235,7 +1235,7 @@ fn header_owned(title_text: String, subtitle: String) -> Div {
 
 /// L.2 / L.3: the installed systems, one to pick (the default first selected);
 /// the list scrolls past five.
-fn choose_system(device: &Device, entries: &[orchard_flow::Entry], selected: usize, cx: &mut Context<Installer>) -> Div {
+fn choose_entry(device: &Device, entries: &[orchard_flow::Entry], selected: usize, cx: &mut Context<Installer>) -> Div {
     let mut list = div().id("entries").w_full().max_h(px(5. * 49.)).overflow_y_scroll().flex().flex_col().bg(c(PANEL)).border_1().border_color(c(PANEL_LINE));
     for (i, entry) in entries.iter().enumerate() {
         let chosen = i == selected;

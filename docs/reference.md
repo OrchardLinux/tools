@@ -73,7 +73,7 @@ and with `--json` these events, one object per line with an `event` field:
 | Event | Carries |
 | --- | --- |
 | `release` | `name`, `version` |
-| `state` | `state`: `connect`, `several`, `found`, `unsupported`, `usb-access-needed`, `restarting`, `helper-installing`, `helper-sign-in`, `helper-code`, `helper-steps`, `helper-install-failed`, `wait-pwned`, `waiting-for-ipados`, `choose-split`, `splitting`, `split-done`, `dfu-again`, `create-account`, `confirm-erase`, `not-prepared`, `installing`, `install-failed`, `starting`, `launching`, `choose-system`, `nothing-installed` |
+| `state` | `state`: `connect`, `several`, `found`, `unsupported`, `usb-access-needed`, `restarting`, `helper-installing`, `helper-sign-in`, `helper-code`, `helper-steps`, `helper-install-failed`, `wait-pwned`, `waiting-for-ipados`, `choose-split`, `splitting`, `split-done`, `dfu-again`, `create-account`, `confirm-erase`, `not-prepared`, `installing`, `install-failed`, `starting`, `launching`, `choose-entry`, `nothing-installed`, `choose-system` |
 | `needs` | `action`: `connect`, `dfu` (`device`, `mode`, `steps`, `wait_s`), `restart` (`device`, `steps`: the device is to be restarted normally), `shut-down-linux` (`device`), `pwned-dfu`, `helper-steps` (`steps`), `unlock`, `input` (`flag`, or `what`: `apple-code`), `disconnect-others`, `connect-named` and `wait-for-device` (`devices`), `replug` |
 | `approved` | `by`: the option that answered |
 | `split` | the storage: total, iPadOS and what it uses, the suggested, smallest and largest size, the partitions after iPadOS |

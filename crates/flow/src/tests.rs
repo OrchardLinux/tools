@@ -1025,7 +1025,7 @@ fn launcher_asked_to_ask_starts_no_single_entry_by_itself() {
     let (flow, _) = step(App::Launcher, flow, dfu(ipad6()));
     let (flow, _) = step(App::Launcher, flow, Event::Continue);
     let (flow, e) = step(App::Launcher, flow, Event::EntriesListed(vec![entry("a", "Omarchy A", true)]));
-    assert!(matches!(flow.state, State::ChooseSystem { ref entries, selected: 0, .. } if entries.len() == 1));
+    assert!(matches!(flow.state, State::ChooseEntry { ref entries, selected: 0, .. } if entries.len() == 1));
     assert!(e.is_empty());
     let (flow, e) = step(App::Launcher, flow, Event::Continue);
     assert!(matches!(flow.state, State::Starting { .. }));
@@ -1037,7 +1037,7 @@ fn launcher_lets_the_user_choose_between_several_entries() {
     let s = launching();
     let entries = vec![entry("a", "Omarchy A", false), entry("b", "Omarchy A", true), entry("c", "Minimal Linux", false)];
     let (s, _) = update(App::Launcher, s, Event::EntriesListed(entries));
-    assert!(matches!(s, State::ChooseSystem { selected: 1, .. }), "the default is preselected");
+    assert!(matches!(s, State::ChooseEntry { selected: 1, .. }), "the default is preselected");
     let (s, e) = run(App::Launcher, s, vec![Event::SelectEntry(2), Event::Continue]);
     assert!(matches!(s, State::Starting { ref title, .. } if title == "Minimal Linux"));
     assert_eq!(e, vec![Effect::BootEntry("c".into())]);
@@ -1606,7 +1606,7 @@ fn the_launcher_holds_its_start_too_and_lets_go_once_the_system_starts() {
     let (flow, _) = step(app, flow, Event::EntriesListed(entries));
     let (flow, _) = step(app, flow, Event::Others(vec![iphone(), iphone()]));
     let (flow, effects) = step(app, flow, Event::Continue);
-    assert!(effects.is_empty() && matches!(flow.state, State::ChooseSystem { .. }));
+    assert!(effects.is_empty() && matches!(flow.state, State::ChooseEntry { .. }));
     let (flow, _) = step(app, flow, Event::Others(Vec::new()));
     let (flow, effects) = step(app, flow, Event::Continue);
     assert!(matches!(effects[..], [Effect::BootEntry(_)]), "{effects:?}");
@@ -2129,8 +2129,8 @@ fn the_one_app_reads_the_list_and_fetches_nothing_of_a_system_before_one_is_chos
 #[test]
 fn install_chooses_a_system_then_makes_room_with_its_release() {
     let (flow, e) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
-    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseDistribution);
-    assert!(matches!(flow.state, State::ChooseDistribution { selected: 0, channel: Channel::Stable, .. }));
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
+    assert!(matches!(flow.state, State::ChooseSystem { selected: 0, channel: Channel::Stable, .. }));
     assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(_))));
     let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     assert!(e.is_empty());
@@ -2152,10 +2152,10 @@ fn install_chooses_a_system_then_makes_room_with_its_release() {
 
 #[test]
 fn a_system_without_a_dev_channel_takes_stable_and_refuses_dev() {
-    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::SetChannel(Channel::Dev), Event::SelectDistribution(1)]);
-    assert!(matches!(flow.state, State::ChooseDistribution { selected: 1, channel: Channel::Stable, .. }));
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::SetChannel(Channel::Dev), Event::SelectSystem(1)]);
+    assert!(matches!(flow.state, State::ChooseSystem { selected: 1, channel: Channel::Stable, .. }));
     let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
-    assert!(matches!(flow.state, State::ChooseDistribution { channel: Channel::Stable, .. }));
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Stable, .. }));
 }
 
 #[test]
@@ -2180,7 +2180,7 @@ fn a_links_found_continues_into_its_system_then_making_room() {
     assert_eq!(same.state, flow.state);
     // "Choose a system" with its system alone; the version can change.
     let (flow, _) = step(App::Installer, flow, Event::Install);
-    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseDistribution);
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
     let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
@@ -2228,7 +2228,7 @@ fn nothing_installed_offers_to_install_a_system() {
     assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::NothingInstalled);
     let (flow, _) = step(App::Installer, flow, Event::Install);
     assert_eq!(flow.app, Some(App::Installer));
-    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseDistribution);
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
 }
 
 #[test]

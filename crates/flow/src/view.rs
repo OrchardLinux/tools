@@ -62,7 +62,7 @@ pub enum ScreenKind {
     InstallOrStart,
     /// The one app's "Choose a system": which system to install, and its
     /// channel.
-    ChooseDistribution,
+    ChooseSystem,
     /// One screen for every mode a device is found in; what it says comes
     /// from [`rules::found`].
     Found,
@@ -97,7 +97,7 @@ pub enum ScreenKind {
     InstallFailed,
     Starting,
     Launching,
-    ChooseSystem,
+    ChooseEntry,
     NothingInstalled,
 }
 
@@ -228,9 +228,9 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         S::Starting { .. } if app == App::Launcher => (lit(m, G::Check), ScreenKind::Starting),
         S::Starting { .. } => (lit(m, G::Wordmark), ScreenKind::Starting),
         S::Launching { .. } => (lit(m, G::Spinner), ScreenKind::Launching),
-        S::ChooseSystem { .. } => (lit(m, G::None), ScreenKind::ChooseSystem),
+        S::ChooseEntry { .. } => (lit(m, G::None), ScreenKind::ChooseEntry),
         S::NothingInstalled { .. } => (off(m), ScreenKind::NothingInstalled),
-        S::ChooseDistribution { .. } => (lit(m, G::None), ScreenKind::ChooseDistribution),
+        S::ChooseSystem { .. } => (lit(m, G::None), ScreenKind::ChooseSystem),
     }
 }
 

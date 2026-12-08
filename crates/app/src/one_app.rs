@@ -238,7 +238,7 @@ pub fn install_or_start(device: &Device, mode: UsbMode, link: bool, cx: &mut Con
 
 /// "Choose a system": the list (an Info Row for a single system), the
 /// version where the system has more than one channel, Continue.
-pub fn choose_distribution(installer: &Installer, selected: usize, channel: Channel, cx: &mut Context<Installer>) -> AnyElement {
+pub fn choose_system(installer: &Installer, selected: usize, channel: Channel, cx: &mut Context<Installer>) -> AnyElement {
     let flow = &installer.flow;
     let seconds = installer.started.elapsed().as_secs_f32();
     let mut next = div().w(px(342.)).flex().flex_col();
@@ -259,7 +259,7 @@ pub fn choose_distribution(installer: &Installer, selected: usize, channel: Chan
     } else {
         let labels = flow.systems.iter().map(|s| SharedString::from(s.name.clone())).collect();
         let at = selected.min(flow.systems.len() - 1);
-        next.child(setting_row("System", div().child(crate::select::select("system", labels, at, true, |this, i| this.select(Event::SelectDistribution(i)), installer, cx))))
+        next.child(setting_row("System", div().child(crate::select::select("system", labels, at, true, |this, i| this.select(Event::SelectSystem(i)), installer, cx))))
     };
     // The selected system's channels, in the switch: two where it has both,
     // the one it has otherwise (every system has at least one).
@@ -302,8 +302,8 @@ pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option
         State::Found { device, mode, confirm_skip: false, restart: false } if installer.flow.asks_install_or_start() => {
             install_or_start(device, *mode, installer.flow.only_system.is_some(), cx)
         }
-        State::ChooseDistribution { selected, channel, .. } => choose_distribution(installer, *selected, *channel, cx),
-        State::ChooseSystem { entries, selected, .. } => start_a_system(installer, entries, *selected, cx),
+        State::ChooseSystem { selected, channel, .. } => choose_system(installer, *selected, *channel, cx),
+        State::ChooseEntry { entries, selected, .. } => start_a_system(installer, entries, *selected, cx),
         State::NothingInstalled { device } => nothing_installed(device, cx),
         _ => return None,
     })

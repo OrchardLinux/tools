@@ -469,7 +469,7 @@ impl Installer {
     /// Waiting for the driver's flow (up to a frame of polling later) left
     /// the old row lit while the list had already scrolled.
     pub fn select(&mut self, event: Event) {
-        debug_assert!(matches!(event, Event::SelectDistribution(_) | Event::SelectEntry(_) | Event::SetChannel(_) | Event::SetOptions(_)));
+        debug_assert!(matches!(event, Event::SelectSystem(_) | Event::SelectEntry(_) | Event::SetChannel(_) | Event::SetOptions(_)));
         let (next, _) = orchard_flow::step(self.program, self.flow.clone(), event.clone());
         self.flow = next;
         self.pending_select = Some(event.clone());
@@ -655,7 +655,7 @@ impl Installer {
             self.focus_before_dialog = None;
             // Back when the screen goes back in the flow.
             // Installing from the launcher's last screens goes on, not back.
-            let onward = content == ScreenKind::ChooseDistribution && matches!(shown.content, ScreenKind::ChooseSystem | ScreenKind::NothingInstalled);
+            let onward = content == ScreenKind::ChooseSystem && matches!(shown.content, ScreenKind::ChooseEntry | ScreenKind::NothingInstalled);
             let back = !onward && (content as u8) < (shown.content as u8);
             // The old screen's text fades out while the new one comes in.
             self.leaving = self.last_flow.clone().map(|(flow, app)| (flow, app, shown.content));

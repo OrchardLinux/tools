@@ -1777,7 +1777,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             split_done = false;
         }
         match &flow.state {
-            State::Connect | State::Several { .. } | State::Unsupported { .. } | State::ChooseDistribution { .. } => {}
+            State::Connect | State::Several { .. } | State::Unsupported { .. } | State::ChooseSystem { .. } => {}
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
             State::HelperInstalling { .. } => {
                 if first {
@@ -2367,7 +2367,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
                 return finish(&mut out, Exit::Done, "done", "");
             }
-            State::Launching { .. } | State::ChooseSystem { .. } | State::NothingInstalled { .. } => {}
+            State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. } => {}
         }
     }
 }
@@ -2588,7 +2588,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                 }
             }
             State::DfuAgain { device, why, .. } => shared.dfu_again(&mut out, &flow, device, *why, "", args.wait, first),
-            State::ChooseSystem { entries, selected, .. } if !chosen => {
+            State::ChooseEntry { entries, selected, .. } if !chosen => {
                 out.term.live(None);
                 out.event(json!({"event": "systems", "entries": entries.iter().map(|e| json!({"id": e.id, "title": e.title, "kernel": e.kernel, "default": e.default})).collect::<Vec<_>>()}));
                 let count = entries.len();

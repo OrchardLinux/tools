@@ -493,12 +493,12 @@ pub enum State {
     /// The user pressed Start: the device is started and what's installed
     /// is read.
     Launching { device: Device },
-    ChooseSystem { device: Device, entries: Vec<Entry>, selected: usize },
+    ChooseEntry { device: Device, entries: Vec<Entry>, selected: usize },
     NothingInstalled { device: Device },
     // The one app
     /// "Choose a system": which system of orchard's list to install, and
     /// its channel. `mode`: the device's, for Found after it.
-    ChooseDistribution { device: Device, mode: UsbMode, selected: usize, channel: Channel },
+    ChooseSystem { device: Device, mode: UsbMode, selected: usize, channel: Channel },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -517,7 +517,7 @@ pub enum Event {
     /// orchard's list couldn't be read (the runtime tries again).
     SystemsFailed(String),
     /// "Choose a system": the system at this place of the list.
-    SelectDistribution(usize),
+    SelectSystem(usize),
     /// "Choose a system": Stable or Dev.
     SetChannel(Channel),
     /// The installer's window shows Welcome first (the terminal doesn't).
@@ -926,7 +926,7 @@ impl Flow {
                     | InstallFailed { .. }
                     | CreateAccount { env: None, .. }
                     | Launching { .. }
-                    | ChooseSystem { .. }
+                    | ChooseEntry { .. }
                     | NothingInstalled { .. }
             )
     }
@@ -971,7 +971,7 @@ impl Flow {
 
     /// The system the list shows selected on "Choose a system", and the
     /// channel: the one chosen before, else the first.
-    fn distribution_start(&self) -> (usize, Channel) {
+    fn system_start(&self) -> (usize, Channel) {
         let at = self.system.as_ref().and_then(|c| self.systems.iter().position(|s| s.id == c.id)).unwrap_or(0);
         let wanted = self.system.as_ref().map(|c| c.channel).or(self.channel).unwrap_or_default();
         (at, self.channel_of(at, wanted))
@@ -1237,7 +1237,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 let chosen = Chosen { id: system.id.clone(), channel };
                 return use_system(flow, chosen);
             }
-            if let State::ChooseDistribution { selected, channel, .. } = &mut flow.state {
+            if let State::ChooseSystem { selected, channel, .. } = &mut flow.state {
                 let at = (*selected).min(flow.systems.len().saturating_sub(1));
                 let wanted = *channel;
                 *selected = at;
@@ -1256,13 +1256,13 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         // launcher's screens: install a new one.
         Event::Install
             if flow.one_app
-                && (flow.asks_install_or_start() || matches!(flow.state, State::ChooseSystem { .. } | State::NothingInstalled { .. })) =>
+                && (flow.asks_install_or_start() || matches!(flow.state, State::ChooseEntry { .. } | State::NothingInstalled { .. })) =>
         {
             let device = flow.state.device().cloned().expect("a device");
             let mode = flow.ctx().at.unwrap_or(UsbMode::Normal);
             flow.app = Some(App::Installer);
-            let (selected, channel) = flow.distribution_start();
-            flow.state = State::ChooseDistribution { device, mode, selected, channel };
+            let (selected, channel) = flow.system_start();
+            flow.state = State::ChooseSystem { device, mode, selected, channel };
             return (flow, out);
         }
         Event::StartSystem if flow.asks_install_or_start() && flow.only_system.is_none() => {
@@ -1273,13 +1273,13 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Event::Continue if flow.one_app && flow.app.is_none() && app == App::Launcher => {
             flow.app = Some(App::Launcher);
         }
-        Event::SelectDistribution(at) if at < flow.systems.len() => {
+        Event::SelectSystem(at) if at < flow.systems.len() => {
             let wanted = match &flow.state {
-                State::ChooseDistribution { channel, .. } => *channel,
+                State::ChooseSystem { channel, .. } => *channel,
                 _ => return (flow, out),
             };
             let channel = flow.channel_of(at, wanted);
-            if let State::ChooseDistribution { selected, channel: c, .. } = &mut flow.state {
+            if let State::ChooseSystem { selected, channel: c, .. } = &mut flow.state {
                 *selected = at;
                 *c = channel;
             }
@@ -1287,11 +1287,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::SetChannel(wanted) => {
             let at = match &flow.state {
-                State::ChooseDistribution { selected, .. } => *selected,
+                State::ChooseSystem { selected, .. } => *selected,
                 _ => return (flow, out),
             };
             if flow.systems.get(at).is_some_and(|s| s.channels.contains(&wanted)) {
-                if let State::ChooseDistribution { channel, .. } = &mut flow.state {
+                if let State::ChooseSystem { channel, .. } = &mut flow.state {
                     *channel = wanted;
                 }
             }
@@ -1299,8 +1299,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         // The system is chosen: its release from now on, then Found as the
         // installer's ("Make room").
-        Event::Continue if matches!(flow.state, State::ChooseDistribution { .. }) => {
-            let State::ChooseDistribution { device, mode, selected, channel } = flow.state.clone() else { unreachable!() };
+        Event::Continue if matches!(flow.state, State::ChooseSystem { .. }) => {
+            let State::ChooseSystem { device, mode, selected, channel } = flow.state.clone() else { unreachable!() };
             let Some(system) = flow.systems.get(selected) else { return (flow, out) };
             let chosen = Chosen { id: system.id.clone(), channel };
             let (mut flow, mut out) = use_system(flow, chosen);
@@ -1350,7 +1350,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             if flow.ask_entry && entries.len() == 1 && matches!(flow.state, State::Launching { .. }) =>
         {
             if let State::Launching { device } = flow.state.clone() {
-                flow.state = State::ChooseSystem { device, entries, selected: 0 };
+                flow.state = State::ChooseEntry { device, entries, selected: 0 };
             }
             return (flow, out);
         }
@@ -1785,8 +1785,8 @@ impl State {
             | InstallFailed { device }
             | Starting { device, .. }
             | Launching { device }
+            | ChooseEntry { device, .. }
             | ChooseSystem { device, .. }
-            | ChooseDistribution { device, .. }
             | NothingInstalled { device } => Some(device),
         }
     }
@@ -2233,11 +2233,11 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             }
             _ => {
                 let selected = entries.iter().position(|e| e.default).unwrap_or(0);
-                (S::ChooseSystem { device, entries, selected }, none())
+                (S::ChooseEntry { device, entries, selected }, none())
             }
         },
-        (S::ChooseSystem { device, entries, .. }, E::SelectEntry(i)) if i < entries.len() => (S::ChooseSystem { device, entries, selected: i }, none()),
-        (S::ChooseSystem { device, entries, selected }, E::Continue) => {
+        (S::ChooseEntry { device, entries, .. }, E::SelectEntry(i)) if i < entries.len() => (S::ChooseEntry { device, entries, selected: i }, none()),
+        (S::ChooseEntry { device, entries, selected }, E::Continue) => {
             let entry = entries[selected].clone();
             (S::Starting { device, title: entry.title }, vec![Effect::BootEntry(entry.id)])
         }
