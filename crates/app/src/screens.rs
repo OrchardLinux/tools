@@ -902,14 +902,25 @@ pub fn open_dialog(installer: &Installer) -> Option<crate::DialogKind> {
 
 /// The "Options" link beside a screen's buttons.
 pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
-    let frame = pressable(link("options"), link_ring, cx, move |this, _, cx| {
+    // A ghost button: the outline button's size (the same padding and a
+    // 1 px frame, unseen at rest), so it lines up with the buttons beside it.
+    let button = div()
+        .id("options")
+        .px(px(16.))
+        .py(px(9.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .hover(|s| s.bg(c(PANEL)))
+        .text_size(px(14.))
+        .text_color(c(SUBTITLE))
+        .cursor_pointer()
+        .child("Options");
+    pressable(button, |s| s.border_color(c(BLUE)), cx, move |this, _, cx| {
         this.close_select();
         this.options_tip = None;
         this.options_open = Some(kind);
         cx.notify();
-    });
-    // Text only: no icon.
-    frame.py(px(4.)).child(div().font_family(MONO).text_size(px(12.)).text_color(Tone::Muted.color()).child("Options"))
+    })
 }
 
 /// 2.4 and 10.3: how the helper, or the system, is started. A choice that
