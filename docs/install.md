@@ -102,8 +102,10 @@ orchard --json install NAME --yes --no-ssh \
 
 ## A preview of the next release
 
-Every merge to main publishes the `nightly`: Orchard, the app, and the
-command line on its own, everything a release carries. The next release is
+Every merge to main publishes the `nightly`: Orchard, the app (on macOS one
+for Apple silicon and one for Intel Macs), and the command line on its own,
+everything a release carries; what a merge didn't change is taken from the
+nightly before it instead of built again. The next release is
 that nightly, promoted: the same files with only the version written in.
 To try it before it is one, this installs the nightly app, which then opens
 to install the newest Omarchy A release:
@@ -159,6 +161,12 @@ sign-in that Xcode or an earlier run left on this computer is used without
 asking. The run then lists the steps on the device (Developer Mode,
 trusting the Apple ID, opening the app) and goes on when the app answers;
 `r` installs the app again.
+
+The helper, its iPad app and the helper app are Orchard's iPad companion. It
+is not part of Orchard itself: the first resize downloads the one this
+Orchard was built and tested with (a few MB), checks it against the checksum
+Orchard carries and keeps it in Orchard's cache. A build of your own takes the
+companion built in its checkout (`companion/build.sh`; `orchard app --companion DIR` takes another).
 
 `amethyst` always signs with xtool: Xcode builds nothing for iOS 12 and 13,
 so an Xcode sign-in is not used, and a computer xtool has no build for

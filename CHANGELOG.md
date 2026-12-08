@@ -74,6 +74,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, quitting the installer no longer ends in a crash report with
   NVIDIA's graphics driver: the app closed itself from a background thread
   while its window was still drawing (orchard#413).
+- On macOS, Orchard now comes as one app for Apple silicon Macs and one for
+  Intel Macs instead of one for both, each about half the download;
+  install.sh and the app's own updates take the one for your Mac. Apps
+  installed before this update themselves as before.
+- Orchard is about 4.5 MB smaller (the Linux programs about half their size,
+  the macOS command line about 8 MB): the iPad companion that resizes
+  iPadOS is no longer built in. The first storage split downloads the
+  companion this Orchard was built and tested with (about 4.5 MB), checks it
+  against the checksum Orchard carries and keeps it in Orchard's cache.
 
 ## [0.3.23] - 2026-12-07
 
