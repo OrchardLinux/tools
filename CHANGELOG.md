@@ -28,6 +28,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   the device's storage answers late: the launcher reads it a second time
   before saying nothing is installed, and the run log lists what it found.
 
+### Installer and launcher
+
+- On Linux, quitting the installer no longer ends in a crash report with
+  NVIDIA's graphics driver: the app closed itself from a background thread
+  while its window was still drawing (orchard#413).
+
 ## [0.3.23] - 2026-12-07
 
 ### Command line
