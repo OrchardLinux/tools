@@ -168,9 +168,7 @@ pub fn actions(run: &Run, options: Option<orchard_flow::rules::OptionsFor>, cx: 
         .justify_between()
         .child(div().opacity(if run.phase.running() { DIM } else { 1. }).child(trouble(cx)))
         .children(stop)
-        // A ghost button at the edge: pulled out by its padding and frame,
-        // so its text lines up with the steps' edge.
-        .children(options.filter(|_| !run.phase.running()).map(|kind| crate::screens::options_link(kind, cx).mr(px(-17.))))
+        .children(options.filter(|_| !run.phase.running()).map(|kind| crate::screens::options_link(kind, cx)))
 }
 
 /// The note, the steps and the row under them, for a screen's column.

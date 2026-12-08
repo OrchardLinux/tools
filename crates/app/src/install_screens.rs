@@ -1227,7 +1227,7 @@ fn not_prepared(cx: &mut Context<Installer>) -> Div {
             orchard_flow::for_device(&format!("Your iPad restarts and the installer walks you through the next steps to split the storage between iPadOS and {}.", sys())).to_owned(),
             RED,
         ))
-        .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx)))
+        .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx))))
 }
 
 /// 3.9: the install failed.
