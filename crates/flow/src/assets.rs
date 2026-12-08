@@ -99,6 +99,9 @@ pub struct Assets {
     pub kernel_package: AssetState,
     /// The board the board's assets were started for.
     pub board: Option<String>,
+    /// No system is chosen yet (the one app): what comes from its release
+    /// waits.
+    pub held: bool,
 }
 
 impl Assets {
@@ -132,6 +135,9 @@ impl Assets {
     pub fn start(&mut self, assets: &[Asset]) -> Vec<Asset> {
         let mut started = Vec::new();
         for &asset in assets {
+            if self.held && FROM_SYSTEM.contains(&asset) {
+                continue;
+            }
             if *self.get(asset) == AssetState::NotStarted {
                 self.set(asset, AssetState::Fetching);
                 started.push(asset);
@@ -185,6 +191,10 @@ pub const ALL: [Asset; 7] = [
     Asset::KernelPackage,
 ];
 pub const AT_START: [Asset; 1] = [Asset::RootImage];
+/// What comes from the system's release and its channel: its root and its
+/// kernel package. The board's layer and firmware are orchard's, the same
+/// whichever system and channel.
+pub const FROM_SYSTEM: [Asset; 2] = [Asset::RootImage, Asset::KernelPackage];
 pub const WITH_BOARD: [Asset; 4] = [Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::KernelPackage];
 
 /// How a release file packages the executable.

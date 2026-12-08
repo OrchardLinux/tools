@@ -13,6 +13,9 @@ pub struct Device {
     /// The physical port: IOKit location id on macOS, bus and port chain on
     /// Linux. Valid only while the device stays plugged in.
     pub location: String,
+    /// The USB address assigned at enumeration (devnum on Linux).
+    #[serde(skip)]
+    pub address: u8,
     /// The product name the device gives itself.
     pub product: Option<String>,
     #[serde(flatten)]
@@ -50,6 +53,7 @@ pub fn list() -> Result<Vec<Device>, Error> {
                 mode,
                 system,
                 location: location(&info),
+                address: info.device_address(),
                 product: info.product_string().map(str::to_owned),
                 identity: match (mode, info.serial_number()) {
                     (Mode::Normal, Some(serial)) => Identity::from_udid(serial),

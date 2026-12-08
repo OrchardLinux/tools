@@ -107,6 +107,7 @@ mod tests {
             mode,
             system: None,
             location: location.into(),
+            address: 1,
             product: None,
             identity: Identity {
                 ecid: Some(ecid.into()),

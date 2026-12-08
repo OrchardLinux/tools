@@ -8,9 +8,13 @@ pub mod access_dopamine;
 pub mod autogo;
 pub mod busy;
 pub mod chain;
+pub mod channel;
 pub mod companion;
+// The scripted demo (--demo): development builds only, never in a release.
+#[cfg(debug_assertions)]
 pub mod demo;
 pub mod disk_file;
+pub mod distributions;
 pub mod driver;
 pub mod exec;
 pub mod flags;
@@ -19,13 +23,11 @@ pub mod install;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
 mod leftovers;
-pub mod stamp;
 pub mod orchard_tools;
 pub mod ssh_config;
 pub mod ssh_keys;
 pub mod timezone;
 pub mod session_log;
-pub mod setup_launcher;
 pub mod lockdown;
 pub mod overlay;
 pub mod ready;
@@ -575,6 +577,7 @@ mod tests {
             mode,
             system: None,
             location: location.into(),
+            address: 1,
             product: None,
             identity: match mode {
                 orchard_usb::Mode::Normal => orchard_usb::Identity::from_udid(serial),

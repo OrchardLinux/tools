@@ -4,8 +4,9 @@ name: Build and release
 # - A pull request runs the tests and the command line's smoke test on a
 #   debug build, on Linux and macOS, so its result is there in minutes.
 # - A push to main builds everything a release carries: the iPad companion,
-#   the generic installer and Orchard, the launcher, for macOS (universal)
-#   and Linux (x86_64, aarch64), and the command line, orchard, for each. It
+#   Orchard, the one app (the installer and the launcher in its window, and
+#   the command line), for macOS (universal) and Linux (x86_64, aarch64), and
+#   the command line on its own, orchard, for each. It
 #   publishes all of it as the rolling `nightly` pre-release, with the commit
 #   it was built from (BUILD) and its build key (BUILD-KEY): install.sh
 #   --nightly, `orchard update --nightly` and the preview install
@@ -28,8 +29,8 @@ name: Build and release
 # - Run by hand with `rehearse` (a version): the release is assembled as it
 #   would be, but kept as this run's artifact, not published; no tag, no
 #   nightly. `rehearse_build` builds everything instead of taking the nightly.
-# A distribution stamps the installer from a release (packaging/stamp.py) on
-# its own schedule (Omarchy A: installer.yml, every half hour); nothing here
+# A distribution publishes packaging/distribution-install.sh with its name
+# filled in, which runs this release's install.sh with --system; nothing here
 # starts another repository's build.
 
 on:
@@ -231,8 +232,8 @@ jobs:
           ORCHARD_TEST_DATA: ${{ github.workspace }}/orchard-data
         run: cargo test --workspace
 
-      # The install scripts as Omarchy A and Minimal Linux stamp them, run with
-      # stand-ins: a broken template or stamp.py stops here, not in a release.
+      # The install scripts (tools' and a distribution's), run with stand-ins:
+      # a broken one stops here, not in a release.
       - name: Try the install scripts
         timeout-minutes: 2
         run: packaging/test-install-scripts.sh
@@ -406,7 +407,7 @@ jobs:
           cargo build --release -p orchard-installer-app --target ${{ matrix.target }}
           cargo build --release -p orchard-cli --target ${{ matrix.target }}
           mkdir -p out
-          cp target/${{ matrix.target }}/release/{orchard-installer,orchard-launcher,orchard} out/
+          cp target/${{ matrix.target }}/release/{orchard-app,orchard} out/
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -455,7 +456,7 @@ jobs:
           packaging/build-macos.sh
           ditto -x -k out/generic/Orchard-macOS.zip "$RUNNER_TEMP/check"
           codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
-          "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard-launcher" --version
+          "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -510,10 +511,8 @@ jobs:
           cargo build --release -p orchard-installer-app
           cargo build --release -p orchard-cli
           mkdir -p out/linux
-          for bin in orchard-installer orchard-launcher; do
-            cp "target/release/$bin" "out/linux/$bin-${{ matrix.arch }}"
-          done
-          out/linux/orchard-launcher-${{ matrix.arch }} --version
+          cp target/release/orchard-app "out/linux/orchard-app-${{ matrix.arch }}"
+          out/linux/orchard-app-${{ matrix.arch }} --version
 
       # The command line, as a person first meets it: installed by install.sh,
       # then used without a device.
@@ -530,7 +529,6 @@ jobs:
         with:
           name: linux-${{ matrix.arch }}
           path: |
-            out/generic/orchard-installer-linux-${{ matrix.arch }}
             out/generic/orchard-linux-${{ matrix.arch }}
             out/generic/Orchard-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
@@ -565,8 +563,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             install.sh
-            packaging/install.sh
-            packaging/stamp.py
+            packaging/distribution-install.sh
           sparse-checkout-cone-mode: false
           path: source
 
@@ -587,21 +584,21 @@ jobs:
           sed -e 's|releases/latest/download}|releases/download/nightly}|' -e 's|^nightly=$|nightly=1|' \
             ../source/install.sh > install.sh
           grep -q 'releases/download/nightly}' install.sh && grep -q '^nightly=1$' install.sh
-          cp ../source/packaging/install.sh install-template.sh
-          cp ../source/packaging/stamp.py stamp.py
+          # A distribution's install.sh, to try with ORCHARD_TOOLS_SCRIPT.
+          cp ../source/packaging/distribution-install.sh distribution-install.sh
           printf '%s\n' "$COMMIT" > BUILD
           printf '%s\n' "$KEY" > BUILD-KEY
-          for asset in Orchard-Installer-macOS.zip Orchard-macOS.zip orchard-installer-linux-{x86_64,aarch64} \
-              Orchard-linux-{x86_64,aarch64}.tar.gz orchard-macos orchard-linux-{x86_64,aarch64} \
-              VERSION BUILD BUILD-KEY install.sh install-template.sh stamp.py; do
+          for asset in Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz \
+              orchard-macos orchard-linux-{x86_64,aarch64} \
+              VERSION BUILD BUILD-KEY install.sh distribution-install.sh; do
             test -s "$asset"
           done
-          sha256sum Orchard-Installer-macOS.zip Orchard-macOS.zip orchard-installer-linux-{x86_64,aarch64} \
-            Orchard-linux-{x86_64,aarch64}.tar.gz orchard-macos orchard-linux-{x86_64,aarch64} \
-            VERSION BUILD install.sh install-template.sh stamp.py > SHA256SUMS
+          sha256sum Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz \
+            orchard-macos orchard-linux-{x86_64,aarch64} \
+            VERSION BUILD install.sh distribution-install.sh > SHA256SUMS
 
-      # As a release attests its files: a distribution stamping a preview
-      # installer from the nightly checks it with gh attestation verify.
+      # As a release attests its files: whoever takes a preview from the
+      # nightly can check it with gh attestation verify.
       - name: Attest the build
         if: toJSON(github.event.repository.private) == 'false'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -621,15 +618,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
         run: |
-          assets=(Orchard-Installer-macOS.zip Orchard-macOS.zip orchard-installer-linux-{x86_64,aarch64}
-                  Orchard-linux-{x86_64,aarch64}.tar.gz orchard-macos orchard-linux-{x86_64,aarch64}
-                  VERSION BUILD install.sh install-template.sh stamp.py)
+          assets=(Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz
+                  orchard-macos orchard-linux-{x86_64,aarch64}
+                  VERSION BUILD install.sh distribution-install.sh)
           base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/nightly"
           {
             printf 'Orchard tools built from %s: everything a release carries, before it is one. ' "$COMMIT"
             printf '%s\n\n' 'A release promotes these same files, with only its version written in.'
-            printf 'The command line: `curl -fsSL %s/install.sh | sh`\n\n' "$base"
-            printf '%s\n' 'With the graphical installer and a distribution: the preview install in docs/install.md.'
+            printf 'Orchard, the app: `curl -fsSL %s/install.sh | sh` (`sh -s -- --cli`: the command line on its own).\n\n' "$base"
+            printf '%s\n' 'With a distribution: the preview install in docs/install.md.'
           } > notes.md
           # The tag moves with each build. The build key goes first and comes
           # back last: while files are replaced the nightly can't be promoted,
@@ -726,7 +723,7 @@ jobs:
           out/orchard-macos --version | tee /dev/stderr | grep -q "^orchard $VERSION "
           ditto -x -k out/Orchard-macOS.zip "$RUNNER_TEMP/check"
           codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
-          [[ "$("$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard-launcher" --version)" == "$VERSION" ]]
+          "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version | tee /dev/stderr | grep -q "^orchard $VERSION "
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -766,8 +763,7 @@ jobs:
             CHANGELOG.md
             packaging/changelog-section.sh
             install.sh
-            packaging/install.sh
-            packaging/stamp.py
+            packaging/distribution-install.sh
           sparse-checkout-cone-mode: false
           path: source
 
@@ -787,13 +783,11 @@ jobs:
           # BUILD: the commit the programs were compiled from, which `orchard
           # update` compares with its own; the tested nightly's.
           build=$(cat BUILD)
-          assets=(Orchard-Installer-macOS.zip Orchard-macOS.zip
-                  orchard-installer-linux-{x86_64,aarch64} Orchard-linux-{x86_64,aarch64}.tar.gz
+          assets=(Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz
                   orchard-macos orchard-linux-{x86_64,aarch64} VERSION BUILD
-                  install.sh install-template.sh stamp.py)
+                  install.sh distribution-install.sh)
           cp ../source/install.sh install.sh
-          cp ../source/packaging/install.sh install-template.sh
-          cp ../source/packaging/stamp.py stamp.py
+          cp ../source/packaging/distribution-install.sh distribution-install.sh
           for asset in "${assets[@]}"; do
             test -s "$asset"
           done
@@ -805,10 +799,10 @@ jobs:
           fi
           {
             printf '%s\n\n' "$changes"
-            printf 'Orchard tools %s: orchard, the command line, the generic installer and Orchard, the launcher, ' "$VERSION"
-            printf 'built from %s; the same files as that nightly, with the version written in. ' "$build"
-            printf '%s\n\n' 'Install or update the command line: `curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh`.'
-            printf '%s\n\n' 'Distributions stamp the installer (packaging/stamp.py) and offer it in their own releases.'
+            printf 'Orchard tools %s: Orchard, the one app (the installer and the launcher in its window, and the command line), ' "$VERSION"
+            printf 'and orchard, the command line on its own, built from %s; the same files as that nightly, with the version written in. ' "$build"
+            printf '%s\n\n' 'Install Orchard: `curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh` (`sh -s -- --cli`: the command line on its own). It updates itself.'
+            printf '%s\n\n' 'Distributions publish distribution-install.sh with their name filled in, as their own install.sh.'
             printf '%s\n' '| Asset | Bytes | SHA-256 |' '| --- | ---: | --- |'
             while read -r hash asset; do
               printf "| \`%s\` | %s | \`%s\` |\n" "$asset" "$(stat -c %s "$asset")" "$hash"
@@ -825,7 +819,7 @@ jobs:
         with:
           subject-path: |
             dist/Orchard-*
-            dist/orchard-installer-linux-*
+            dist/orchard-*
             dist/VERSION
             dist/SHA256SUMS
 
@@ -857,10 +851,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          assets=(Orchard-Installer-macOS.zip Orchard-macOS.zip
-                  orchard-installer-linux-{x86_64,aarch64} Orchard-linux-{x86_64,aarch64}.tar.gz
+          assets=(Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz
                   orchard-macos orchard-linux-{x86_64,aarch64} VERSION BUILD
-                  install.sh install-template.sh stamp.py SHA256SUMS)
+                  install.sh distribution-install.sh SHA256SUMS)
           if [[ -f orchard-tools.sigstore.jsonl ]]; then
             assets+=(orchard-tools.sigstore.jsonl)
           fi

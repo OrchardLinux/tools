@@ -1025,7 +1025,7 @@ fn launcher_asked_to_ask_starts_no_single_entry_by_itself() {
     let (flow, _) = step(App::Launcher, flow, dfu(ipad6()));
     let (flow, _) = step(App::Launcher, flow, Event::Continue);
     let (flow, e) = step(App::Launcher, flow, Event::EntriesListed(vec![entry("a", "Omarchy A", true)]));
-    assert!(matches!(flow.state, State::ChooseSystem { ref entries, selected: 0, .. } if entries.len() == 1));
+    assert!(matches!(flow.state, State::ChooseEntry { ref entries, selected: 0, .. } if entries.len() == 1));
     assert!(e.is_empty());
     let (flow, e) = step(App::Launcher, flow, Event::Continue);
     assert!(matches!(flow.state, State::Starting { .. }));
@@ -1037,7 +1037,7 @@ fn launcher_lets_the_user_choose_between_several_entries() {
     let s = launching();
     let entries = vec![entry("a", "Omarchy A", false), entry("b", "Omarchy A", true), entry("c", "Minimal Linux", false)];
     let (s, _) = update(App::Launcher, s, Event::EntriesListed(entries));
-    assert!(matches!(s, State::ChooseSystem { selected: 1, .. }), "the default is preselected");
+    assert!(matches!(s, State::ChooseEntry { selected: 1, .. }), "the default is preselected");
     let (s, e) = run(App::Launcher, s, vec![Event::SelectEntry(2), Event::Continue]);
     assert!(matches!(s, State::Starting { ref title, .. } if title == "Minimal Linux"));
     assert_eq!(e, vec![Effect::BootEntry("c".into())]);
@@ -1606,7 +1606,7 @@ fn the_launcher_holds_its_start_too_and_lets_go_once_the_system_starts() {
     let (flow, _) = step(app, flow, Event::EntriesListed(entries));
     let (flow, _) = step(app, flow, Event::Others(vec![iphone(), iphone()]));
     let (flow, effects) = step(app, flow, Event::Continue);
-    assert!(effects.is_empty() && matches!(flow.state, State::ChooseSystem { .. }));
+    assert!(effects.is_empty() && matches!(flow.state, State::ChooseEntry { .. }));
     let (flow, _) = step(app, flow, Event::Others(Vec::new()));
     let (flow, effects) = step(app, flow, Event::Continue);
     assert!(matches!(effects[..], [Effect::BootEntry(_)]), "{effects:?}");
@@ -2089,4 +2089,221 @@ fn without_dfu_enter_orchard_linux_is_left_running() {
     let (flow, e) = step(app, flow, Event::Continue);
     assert!(e.is_empty());
     assert!(matches!(flow.state, State::Found { mode: UsbMode::Installed, .. }));
+}
+
+// ---- The one app: Install or Start, Choose a system ----
+
+fn offer(channel: Channel, orchard: Orchard) -> Offer {
+    Offer { channel, orchard }
+}
+
+fn systems() -> Vec<System> {
+    vec![
+        System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![offer(Channel::Stable, Orchard::Dev), offer(Channel::Dev, Orchard::Dev)] },
+        System { id: "minimal-linux".into(), name: "Minimal Linux".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)] },
+    ]
+}
+
+/// The window's flow: one app, the list read, `events` after.
+fn one_app(events: Vec<Event>) -> (Flow, Vec<Effect>) {
+    let mut flow = Flow { one_app: true, ..Flow::new() };
+    let mut effects = Vec::new();
+    for event in [Event::Started, Event::Systems(systems())].into_iter().chain(events) {
+        let (next, mut e) = step(App::Installer, flow, event);
+        flow = next;
+        effects.append(&mut e);
+    }
+    (flow, effects)
+}
+
+#[test]
+fn the_one_app_reads_the_list_and_fetches_nothing_of_a_system_before_one_is_chosen() {
+    let (flow, e) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+    assert!(e.contains(&Effect::FetchSystems));
+    let fetched = fetches(&e);
+    for asset in assets::FROM_SYSTEM {
+        assert!(!fetched.contains(&asset), "{asset:?} before a system is chosen");
+    }
+    assert!(fetched.contains(&Asset::Chain), "what starts the device needs no system");
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::InstallOrStart);
+    assert_eq!(device.glyph, Glyph::Check);
+}
+
+#[test]
+fn install_chooses_a_system_then_makes_room_with_its_release() {
+    let (flow, e) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
+    assert!(matches!(flow.state, State::ChooseSystem { selected: 0, channel: Channel::Stable, .. }));
+    // The selected system's first channel is fetched ahead while the user decides.
+    assert!(e.contains(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Stable })));
+    for asset in assets::FROM_SYSTEM {
+        assert!(fetches(&e).contains(&asset), "{asset:?} ahead of the choice");
+    }
+    // The switch only shows the choice; Continue takes it, and fetches
+    // what differs: the dev build's root.
+    let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
+    assert!(e.is_empty());
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
+    assert_eq!(fetches(&e), [Asset::RootImage]);
+    // Found as the installer's: making room comes next, the device lit
+    // without the check (that confirmed Found only).
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::Found);
+    assert_eq!(device.glyph, Glyph::None);
+    assert_eq!(device.screen, Screen::Lit);
+    assert_eq!(flow.app, Some(App::Installer));
+    assert_eq!(rules::found(flow.app_for(App::Installer), &flow.options, flow.state.device().unwrap(), UsbMode::Normal, false).next, rules::Next::RoomAfterRestart);
+}
+
+#[test]
+fn a_system_without_a_dev_channel_takes_stable_and_refuses_dev() {
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::SetChannel(Channel::Dev), Event::SelectSystem(1)]);
+    assert!(matches!(flow.state, State::ChooseSystem { selected: 1, channel: Channel::Stable, .. }));
+    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Stable, .. }));
+}
+
+#[test]
+fn a_links_found_continues_into_its_system_then_making_room() {
+    let mut flow = Flow { one_app: true, only_system: Some("omarchy-a".into()), ..Flow::new() };
+    let mut effects = Vec::new();
+    for event in [Event::Started, Event::Systems(systems()), seen(on(ipad6(), "16.5"), UsbMode::Normal)] {
+        let (next, mut e) = step(App::Installer, flow, event);
+        flow = next;
+        effects.append(&mut e);
+    }
+    // Its system is chosen as the list comes in: its files start at once.
+    assert_eq!(flow.systems.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["omarchy-a"]);
+    assert!(effects.contains(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Stable })));
+    assert!(fetches(&effects).contains(&Asset::RootImage));
+    // Found: Continue alone (no Start a system), in DFU mode too.
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::InstallOrStart);
+    assert_eq!(device.glyph, Glyph::Check);
+    let (same, e) = step(App::Installer, flow.clone(), Event::StartSystem);
+    assert!(e.is_empty());
+    assert_eq!(same.state, flow.state);
+    // "Choose a system" with its system alone; the version can change.
+    let (flow, _) = step(App::Installer, flow, Event::Install);
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
+    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
+    assert_eq!(fetches(&e), [Asset::RootImage], "the dev build's root anew; the kernel package is the system's either way");
+    // Then making room.
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::Found);
+    assert_eq!(device.glyph, Glyph::None);
+    let mut dfu_flow = Flow { one_app: true, only_system: Some("omarchy-a".into()), ..Flow::new() };
+    for event in [Event::Started, Event::Systems(systems()), dfu(ipad6())] {
+        dfu_flow = step(App::Installer, dfu_flow, event).0;
+    }
+    assert_eq!(view_flow(App::Installer, &dfu_flow).1, ScreenKind::InstallOrStart);
+    // A link's channel from the command (--channel dev) is taken as the list comes in.
+    let mut dev = Flow { one_app: true, only_system: Some("omarchy-a".into()), channel: Some(Channel::Dev), ..Flow::new() };
+    for event in [Event::Started, Event::Systems(systems())] {
+        dev = step(App::Installer, dev, event).0;
+    }
+    assert_eq!(dev.system, Some(Chosen { id: "omarchy-a".into(), channel: Channel::Dev }));
+}
+
+#[test]
+fn start_a_system_takes_the_launchers_way_into_dfu_mode() {
+    let (flow, e) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::StartSystem]);
+    assert_eq!(flow.app, Some(App::Launcher));
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Install, .. }));
+    assert!(e.contains(&Effect::EnterRecovery(ipad6().id)));
+    assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(_))));
+}
+
+#[test]
+fn a_device_found_in_dfu_mode_starts_what_is_installed_on_continue() {
+    let (flow, _) = one_app(vec![dfu(ipad6())]);
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::Found);
+    assert_eq!(rules::found(flow.app_for(App::Installer), &flow.options, &ipad6(), UsbMode::Dfu, false).next, rules::Next::StartSystem);
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(flow.app, Some(App::Launcher));
+    assert!(matches!(flow.state, State::Launching { .. }));
+    assert!(!e.is_empty());
+}
+
+#[test]
+fn nothing_installed_offers_to_install_a_system() {
+    let (flow, _) = one_app(vec![dfu(ipad6()), Event::Continue, Event::EntriesListed(vec![])]);
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::NothingInstalled);
+    let (flow, _) = step(App::Installer, flow, Event::Install);
+    assert_eq!(flow.app, Some(App::Installer));
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
+}
+
+#[test]
+fn the_terminal_and_the_old_programs_never_ask() {
+    let (flow, e) = steps(App::Installer, vec![Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+    assert!(!e.contains(&Effect::FetchSystems));
+    assert!(fetches(&e).contains(&Asset::RootImage));
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::Found);
+    let (flow, e) = step(App::Installer, flow, Event::Install);
+    assert!(e.is_empty());
+    assert!(matches!(flow.state, State::Found { .. }));
+}
+
+#[test]
+fn a_greyed_choice_says_whether_the_model_the_version_or_pwned_dfu_is_why() {
+    use rules::{helper_unavailable, start_unavailable, Unavailable};
+    let ipad = on(ipad6(), "16.5");
+    // checkra1n and Amethyst work on this model, not on iPadOS 16.5.
+    assert_eq!(helper_unavailable(&ipad, Helper::Checkra1n), Some(Unavailable::Version));
+    assert_eq!(helper_unavailable(&ipad, Helper::Amethyst), Some(Unavailable::Version));
+    assert_eq!(helper_unavailable(&ipad, Helper::Palera1n), None);
+    // Only Dopamine gets into an iPhone XR: palera1n is the model's limit.
+    assert_eq!(helper_unavailable(&on(xr(), "17.0"), Helper::Palera1n), Some(Unavailable::Device));
+    assert_eq!(start_unavailable(&xr(), Start::Palera1n, false), Some(Unavailable::Device));
+    assert_eq!(start_unavailable(&ipad6(), Start::Palera1n, true), Some(Unavailable::PwnedDfu));
+    assert_eq!(start_unavailable(&ipad6(), Start::Ibss, true), None);
+}
+
+#[test]
+fn the_first_channel_is_the_default_and_a_channel_brings_its_orchard() {
+    // A system whose stable follows orchard's releases and whose dev follows dev.
+    let split = System {
+        id: "split".into(),
+        name: "Split".into(),
+        channels: vec![offer(Channel::Dev, Orchard::Dev), offer(Channel::Stable, Orchard::Latest)],
+    };
+    let mut flow = Flow { one_app: true, ..Flow::new() };
+    for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install] {
+        flow = step(App::Installer, flow, event).0;
+    }
+    // Its first channel, dev, is the one it starts with.
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Dev, .. }));
+    assert_eq!(flow.options.orchard, Orchard::Dev);
+    // Stable brings orchard's releases: orchard's parts are fetched again for it.
+    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Stable));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(flow.options.orchard, Orchard::Latest);
+    let fetched = fetches(&e);
+    for asset in [Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::KernelPackage] {
+        assert!(fetched.contains(&asset), "{asset:?} for orchard's releases");
+    }
+    // An orchard given on the command line stays.
+    let mut pinned = Flow { one_app: true, orchard_pinned: true, ..Flow::new() };
+    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Stable, Orchard::Latest)] };
+    for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::Continue] {
+        pinned = step(App::Installer, pinned, event).0;
+    }
+    assert_eq!(pinned.options.orchard, Orchard::Dev);
+}
+
+#[test]
+fn selecting_another_system_fetches_its_first_channel_ahead() {
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
+    let (flow, e) = step(App::Installer, flow, Event::SelectSystem(1));
+    assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "minimal-linux".into(), channel: Channel::Stable })));
+    assert!(fetches(&e).contains(&Asset::RootImage) && fetches(&e).contains(&Asset::KernelPackage));
+    // Continue with it: nothing more to fetch.
+    let (_, e) = step(App::Installer, flow, Event::Continue);
+    assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(_))));
+    assert!(fetches(&e).is_empty());
 }

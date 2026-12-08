@@ -9,6 +9,8 @@ mod guide;
 mod device;
 mod input;
 mod install_screens;
+mod one_app;
+mod select;
 mod screens;
 mod theme;
 
@@ -108,31 +110,10 @@ struct Bridge {
     last: String,
 }
 
-/// The executor, for putting the launcher on this computer after an install.
+/// The executor, for the screens that ask it (the SSH name a device comes up as).
 static EXECUTOR: std::sync::OnceLock<orchard_runtime::exec::Executor> = std::sync::OnceLock::new();
-/// The launcher's setup after an install: where it is now, or what went wrong.
-pub static LAUNCHER_SETUP: Mutex<Option<Result<String, String>>> = Mutex::new(None);
-static LAUNCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The flow quit: the window's loop ends the app on the main thread.
 static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Once the system is installed: download, check and put the launcher in
-/// place, from the asset the stamp pins.
-fn set_up_launcher() {
-    if LAUNCHER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let pin = STAMP.get().and_then(|s| s.as_ref()).and_then(|s| s.launcher_here().cloned());
-    let (Some(pin), Some(executor)) = (pin, EXECUTOR.get().cloned()) else {
-        eprintln!("launcher: no launcher pinned for {} (development build)", orchard_runtime::stamp::host());
-        return;
-    };
-    std::thread::spawn(move || {
-        let result = orchard_runtime::setup_launcher::install(&executor, &pin);
-        eprintln!("{} launcher: {result:?}", orchard_runtime::install::stamp());
-        *LAUNCHER_SETUP.lock().unwrap() = Some(result);
-    });
-}
 
 impl Observer for Bridge {
     fn stepped(&mut self, flow: &Flow) {
@@ -142,10 +123,6 @@ impl Observer for Bridge {
         }
     }
     fn changed(&mut self, flow: &Flow) {
-        // STAMP is set only in the installer.
-        if STAMP.get().is_some() && matches!(flow.state, orchard_flow::State::Starting { .. }) {
-            set_up_launcher();
-        }
         // One line per change of state (its name only: states can hold the account).
         let name: String = format!("{:?}", flow.state).chars().take_while(|c| c.is_alphanumeric()).collect();
         if name != self.last {
@@ -153,6 +130,15 @@ impl Observer for Bridge {
             self.last = name;
         }
         *self.latest.0.lock().unwrap() = Some(flow.clone());
+    }
+    fn system(&mut self, system: &orchard_runtime::distributions::Distribution) {
+        assets::WORDMARK.set(system.wordmark.clone().map(String::into_bytes));
+        // The account form's defaults from its release, read off this thread.
+        std::thread::spawn(|| {
+            if let Some(rel) = EXECUTOR.get().and_then(|e| e.release().ok()) {
+                *SYSTEM_ACCOUNT.lock().unwrap() = Some((rel.account_user.unwrap_or_else(|| "user".into()), rel.account_pin));
+            }
+        });
     }
     fn quit(&mut self) {
         // This runs on the driver's thread. exit() here would run the GL
@@ -286,10 +272,47 @@ struct Shown {
 }
 
 const DEVICE_MILLIS: f32 = 420.;
+/// The part of a device's appearance in which it fades in; its shadow
+/// follows in the rest.
+const APPEAR: f32 = 0.6;
+
+/// The window's options as the window was started: the system a link
+/// names (`--system`), if any; unset in the launcher and with `--local`.
+static LINK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The chosen system's account user and whether it wants a PIN, once its
+/// release was read (the account form's defaults).
+static SYSTEM_ACCOUNT: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+impl Installer {
+    /// "Orchard", and the system once it is chosen or a link names it.
+    fn window_title(&self) -> SharedString {
+        if !self.flow.one_app {
+            return self.title.clone();
+        }
+        match self.flow.system.is_some() || self.flow.only_system.is_some() {
+            true => format!("Orchard — {}", orchard_flow::system_name()).into(),
+            false => "Orchard".into(),
+        }
+    }
+}
 const CONTENT_MILLIS: f32 = 260.;
+/// The part of a change of screen by which the old text has faded out.
+const OLD_OUT: f32 = 0.33;
 
 pub struct Installer {
+    /// Which program's flow runs now: the user's choice in the one app.
     app: orchard_flow::App,
+    /// The program this window is (the one app's is the installer's).
+    program: orchard_flow::App,
+    /// A selection shown before the driver's flow has it ([`Installer::select`]).
+    pending_select: Option<Event>,
+    /// The Select whose menu is open, and its highlighted row.
+    pub select_open: Option<select::Open>,
+    /// The open menu's scroll, when it scrolls.
+    pub select_scroll: gpui::ScrollHandle,
+    /// When a menu last closed (a click outside it that lands on its Select).
+    pub select_closed_at: Option<Instant>,
     flow: Flow,
     events: Sender<Event>,
     started: Instant,
@@ -315,6 +338,8 @@ pub struct Installer {
     pub details_open: bool,
     pub details: Tween,
     pub details_scroll: gpui::ScrollHandle,
+    /// "Choose a system"'s and "Start a system"'s list, when it scrolls.
+    pub systems_scroll: gpui::ScrollHandle,
     pub details_seen: std::cell::Cell<usize>,
     /// 3.2e: the Details dialog, opened by the (i) beside 3.2's subtitle.
     pub details_info: bool,
@@ -341,9 +366,15 @@ pub struct Installer {
     pub trouble: bool,
     /// The Options dialog is open, for the helper or for the start.
     pub options_open: Option<orchard_flow::rules::OptionsFor>,
+    /// The Options last open, drawn while the dialog fades out.
+    pub options_shown: Option<orchard_flow::rules::OptionsFor>,
+    /// The flow as the last frame drew it, and the program's flow it ran.
+    last_flow: Option<(Flow, orchard_flow::App)>,
+    /// The screen being left, while its text fades out under the new one:
+    /// its flow, the program's flow and its screen.
+    leaving: Option<(Flow, orchard_flow::App, ScreenKind)>,
     /// In the Options: the greyed choice the pointer is on, and the list that is open.
     pub options_tip: Option<usize>,
-    pub options_menu: Option<u8>,
     /// The SSH explanation (3.2i) is open.
     pub ssh_info: bool,
     /// SSH was allowed for this install: 3.5 shows how to sign in.
@@ -418,12 +449,49 @@ impl Installer {
             return;
         }
         let busy = matches!(self.flow.state, orchard_flow::State::Splitting { .. } | orchard_flow::State::Installing { .. });
+        // Asked only where quitting leaves the device in a state worth
+        // saying (the temporary iPadOS, DFU mode, the install system);
+        // anywhere else it just quits, as any app.
+        if !busy && screens::quit_copy(&self.flow.state).is_none() {
+            self.send(Event::Quit);
+            return;
+        }
         self.quitting = Some(if busy { QuitAsk::Blocked } else { QuitAsk::Confirm });
         cx.notify();
     }
 
     pub fn send(&self, event: Event) {
         let _ = self.events.send(event);
+    }
+
+    /// A choice that only moves a selection (a list's row, the channel):
+    /// shown in this frame, by the same step the driver takes, then sent.
+    /// Waiting for the driver's flow (up to a frame of polling later) left
+    /// the old row lit while the list had already scrolled.
+    pub fn select(&mut self, event: Event) {
+        debug_assert!(matches!(event, Event::SelectSystem(_) | Event::SelectEntry(_) | Event::SetChannel(_) | Event::SetOptions(_)));
+        let (next, _) = orchard_flow::step(self.program, self.flow.clone(), event.clone());
+        self.flow = next;
+        self.pending_select = Some(event.clone());
+        self.send(event);
+    }
+
+    /// The driver's newest flow, with a selection made here kept on it
+    /// until the driver's has it too (an older flow on its way must not
+    /// light the previous row again).
+    fn take_flow(&mut self, flow: Flow) {
+        let flow = match self.pending_select.clone() {
+            Some(event) => {
+                let (applied, _) = orchard_flow::step(self.program, flow.clone(), event);
+                if applied == flow {
+                    self.pending_select = None;
+                }
+                applied
+            }
+            None => flow,
+        };
+        self.app = flow.app_for(self.program);
+        self.flow = flow;
     }
 
     /// Seconds since the window opened, for the device's animations.
@@ -586,7 +654,11 @@ impl Installer {
             self.guide = None;
             self.focus_before_dialog = None;
             // Back when the screen goes back in the flow.
-            let back = (content as u8) < (shown.content as u8);
+            // Installing from the launcher's last screens goes on, not back.
+            let onward = content == ScreenKind::ChooseSystem && matches!(shown.content, ScreenKind::ChooseEntry | ScreenKind::NothingInstalled);
+            let back = !onward && (content as u8) < (shown.content as u8);
+            // The old screen's text fades out while the new one comes in.
+            self.leaving = self.last_flow.clone().map(|(flow, app)| (flow, app, shown.content));
             shown.content = content;
             shown.content_at = now;
             shown.content_direction = if back { -1. } else { 1. };
@@ -656,6 +728,21 @@ impl Installer {
                     let leaving = (1. - e / 0.5).max(0.);
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
+                } else if !old.visible && current.visible {
+                    // The device appears: first itself, without its shadow
+                    // (gpui fades every shape on its own, so a fading shadow
+                    // showed through the fading device), then its shadow.
+                    let shown = (e / APPEAR).clamp(0., 1.);
+                    let shade = ((e - APPEAR) / (1. - APPEAR)).clamp(0., 1.);
+                    let device = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(shown).child(device::drawing_shaded(&current, seconds, glow, shade));
+                    strip = strip.child(device);
+                } else if !old.pair && !current.pair && old.visible == current.visible {
+                    // The same device: its frame and shadow stay solid, and only
+                    // the old screen and glyph fade out over the new look (gpui
+                    // fades every shape on its own, so fading whole drawings
+                    // made the device dip and its layers show through).
+                    let screen = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(1. - e).child(device::screen_only(&old, seconds));
+                    strip = strip.child(place(&current, 0., 1.)).child(screen);
                 } else {
                     strip = strip.child(place(&old, 0., 1. - e)).child(place(&current, 0., e));
                 }
@@ -740,6 +827,8 @@ impl Render for Installer {
             self.companion_lost_at = None;
         }
         let result = self.render_inner(window, cx);
+        // What this frame drew: the screen a change of screen fades out.
+        self.last_flow = Some((self.flow.clone(), self.app));
         // Draw every display frame while something moves. Asked last, after
         // this frame has updated everything (a dialog that just started to
         // fade, a tween that just got a new target), so no motion stalls.
@@ -823,7 +912,7 @@ impl Installer {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             // Where the window manager draws its own title bar (Linux with
             // server-side decorations), the title isn't shown a second time.
-            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.title.clone()));
+            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.window_title()));
         let visual = div()
             .w(px(360.))
             .h_full()
@@ -833,11 +922,50 @@ impl Installer {
             .justify_center()
             .child(self.device_layer());
         let padding = if device_view.visible { 56. } else { 72. };
-        let mut body = div().flex_1().flex().flex_row().items_center().gap(px(48.)).px(px(padding));
+        let mut body = div().flex_1().relative().flex().flex_row().items_center().gap(px(48.)).px(px(padding));
+        let (dx, opacity) = self.content_motion();
+        // While the new screen fades and slides in, the old one's text fades
+        // out where it was, as wide as it was (it vanished in one frame
+        // before), behind the device, so nothing dims the device. It is gone
+        // within the first third, while the new one is still faint, so it
+        // never shows through the new one's boxes; where the device appears,
+        // it goes as the device fades in. It fades under a cover in the
+        // window's colour, as one piece.
+        let since = self.shown.as_ref().map(|s| s.content_at.elapsed().as_secs_f32() * 1000.).unwrap_or(f32::MAX);
+        if self.leaving.is_some() && since >= CONTENT_MILLIS.max(APPEAR * DEVICE_MILLIS) {
+            self.leaving = None;
+        }
+        if let Some((flow, app, was)) = self.leaving.clone() {
+            let had_device = orchard_flow::view_flow(app, &flow).0.visible;
+            // Where the device goes away, its column would stay empty: no fade.
+            let appears = !had_device && device_view.visible;
+            let gone = if appears { since / (APPEAR * DEVICE_MILLIS) } else { since / (OLD_OUT * CONTENT_MILLIS) }.clamp(0., 1.);
+            if gone < 1. && (had_device == device_view.visible || appears) {
+                let (now, now_app) = (std::mem::replace(&mut self.flow, flow), std::mem::replace(&mut self.app, app));
+                let old = screens::text_column(self, was, cx);
+                self.flow = now;
+                self.app = now_app;
+                let mut cover = c(WINDOW);
+                cover.a = 1. - (1. - gone).powi(2);
+                let (x, w) = if had_device { (56. + 360. + 48., 440.) } else { (72., 816.) };
+                body = body.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(0.))
+                        .w(px(w))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(old)
+                        .child(div().absolute().left(px(-40.)).right(px(-40.)).top(px(0.)).bottom(px(0.)).bg(cover).occlude()),
+                );
+            }
+        }
         if device_view.visible {
             body = body.child(visual);
         }
-        let (dx, opacity) = self.content_motion();
         // A dialog traps focus: the screen behind draws without keyboard stops.
         let dialog = screens::dialog_open(self);
         if dialog != self.dialog_was {
@@ -880,13 +1008,21 @@ impl Installer {
                 if let Some(failed) = screens::failed_download(self) {
                     self.download_shown = Some(failed);
                 }
+                if self.options_open.is_some() {
+                    self.options_shown = self.options_open;
+                }
             }
             None => self.dialog_fade.set(0.),
         }
         let column = screens::text_column(self, kind, cx);
         // The design's text column: 440 px beside the device, 816 px without it.
         let width = if device_view.visible { 440. } else { 816. };
-        body = body.child(div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column));
+        // The slide in whole screen pixels: fractions make the text shimmer
+        // as it moves.
+        let scale = window.scale_factor();
+        let dx = (dx * scale).round() / scale;
+        let slot = div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column);
+        body = body.child(slot);
         IN_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
         let overlay = screens::overlay(self, cx);
         IN_DIALOG.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -904,8 +1040,10 @@ impl Installer {
             // during dispatch), so it would do nothing.
             .on_action(cx.listener(|this, _: &Quit, _, cx| this.request_quit(cx)))
             .on_action(cx.listener(|this, _: &CloseDialog, _, cx| {
-                // Escape: the dialog's safe way out.
-                if this.quitting.is_some() {
+                // Escape: an open menu first, then the dialog's safe way out.
+                if this.close_select() {
+                    cx.notify();
+                } else if this.quitting.is_some() {
                     this.quitting = None;
                     cx.notify();
                 } else if this.trouble {
@@ -973,31 +1111,15 @@ fn options(app: Kind) -> Options {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(Into::into);
     // --launcher: the Orchard launcher (start an installed system) instead.
     let mut options = Options::new(app);
-    // The installer's distro: its stamp (name, wordmark, release index). A debug
-    // build also takes --index URL, --name NAME and --wordmark SVG, for development.
-    if app == Kind::Installer {
-        let stamp = orchard_runtime::stamp::read();
-        if let Some(stamp) = &stamp {
-            orchard_flow::set_system_name(&stamp.name);
-            if let Some(wordmark) = &stamp.wordmark {
-                let _ = assets::WORDMARK.set(wordmark.clone().into_bytes());
-            }
-            options.index = Some(stamp.index.clone());
-        } else if cfg!(debug_assertions) {
-            options.index = args.iter().position(|a| a == "--index").and_then(|i| args.get(i + 1)).cloned();
-            if let Some(name) = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)) {
-                orchard_flow::set_system_name(name);
-            }
-            if let Some(file) = args.iter().position(|a| a == "--wordmark").and_then(|i| args.get(i + 1)) {
-                if let Ok(svg) = std::fs::read(file) {
-                    let _ = assets::WORDMARK.set(svg);
-                }
-            }
-        } else if !args.iter().any(|a| a == "--local") {
-            eprintln!("This installer isn't stamped with a system to install.");
-            std::process::exit(1);
-        }
-        let _ = STAMP.set(stamp);
+    // The one app: the system is chosen in the window from orchard's list;
+    // a link names one (`--system`), with its channel (`--channel`). A local
+    // release build (`--local`) installs that build, as before.
+    if app == Kind::Installer && !args.iter().any(|a| a == "--local") {
+        let text = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+        options.one_app = true;
+        options.system = text("--system");
+        options.channel = text("--channel").as_deref().and_then(orchard_flow::Channel::parse);
+        let _ = LINK.set(options.system.clone());
     }
     options.data = value("--data");
     options.local = value("--local");
@@ -1015,6 +1137,11 @@ fn options(app: Kind) -> Options {
     // Device actions (palera1n, splitting, installing): always in a release
     // build; a debug build only with --live.
     options.live = args.iter().any(|a| a == "--live") || !cfg!(debug_assertions);
+    // The Orchard: dev, unless ORCHARD_VERSION says otherwise (development).
+    if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
+        options.flow_options.orchard = orchard;
+        options.orchard_pinned = true;
+    }
     let _ = LOGS.set(options.cache.join("logs"));
     options
 }
@@ -1022,9 +1149,6 @@ fn options(app: Kind) -> Options {
 /// The logs folder in orchard's cache (Save log opens it): where this run's
 /// log, the tools' logs and the companion's log are written.
 pub static LOGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-/// The installer's stamp, for installing the launcher afterwards.
-pub static STAMP: std::sync::OnceLock<Option<orchard_runtime::stamp::Stamp>> = std::sync::OnceLock::new();
 
 /// Runs the window for this program until it quits.
 pub fn run(app: Kind) {
@@ -1046,10 +1170,10 @@ pub fn run(app: Kind) {
     let latest = Latest::default();
     // --demo: a scripted device to click through every screen; no hardware.
     let demo = std::env::args().any(|a| a == "--demo");
-    // Our own messages also in logs/<date>-<time>-installer.log (…-launcher for
+    // Our own messages also in logs/<date>-<time>-app.log (…-launcher for
     // Orchard): there's no terminal when started from the app menu.
     if !demo {
-        orchard_runtime::session_log::start(if app == Kind::Launcher { "launcher" } else { "installer" });
+        orchard_runtime::session_log::start(if app == Kind::Launcher { "launcher" } else { "app" });
     }
     let started = if demo {
         driver::start_demo(options(app), Bridge { latest: latest.clone(), last: String::new() })
@@ -1081,7 +1205,7 @@ pub fn run(app: Kind) {
     if let Some(rel) = &release {
         orchard_flow::set_system_name(&rel.name);
     }
-    let title: SharedString = if launcher { "Orchard".into() } else { format!("Orchard Installer — {}", orchard_flow::system_name()).into() };
+    let title: SharedString = if launcher || LINK.get().is_some() { "Orchard".into() } else { format!("Orchard — {}", orchard_flow::system_name()).into() };
     let pin = release.as_ref().is_none_or(|r| r.account_pin);
     let username: SharedString = release.and_then(|r| r.account_user).unwrap_or_else(|| "user".into()).into();
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
@@ -1133,20 +1257,19 @@ pub fn run(app: Kind) {
         let handle_window = cx.open_window(window, |window, cx| {
             let view = cx.new(|cx| {
                 // Pick up the driver's newest flow; redraw for the spinner.
-                let mut setup_shown = false;
                 cx.spawn(async move |this, cx| loop {
                     cx.background_executor().timer(Duration::from_millis(33)).await;
                     let next = latest.0.lock().unwrap().take();
-                    // The launcher's setup finished: show it on 3.5.
-                    let setup = !setup_shown && LAUNCHER_SETUP.lock().unwrap().is_some();
-                    setup_shown |= setup;
                     let alive = this.update(cx, |installer: &mut Installer, cx| {
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
                         } else if let Some(flow) = next {
-                            installer.flow = flow;
-                            cx.notify();
-                        } else if setup {
+                            // The chosen system's account defaults, once its release was read.
+                            if let Some((user, pin)) = SYSTEM_ACCOUNT.lock().unwrap().take() {
+                                installer.username = user.into();
+                                installer.pin = pin;
+                            }
+                            installer.take_flow(flow);
                             cx.notify();
                         }
                     });
@@ -1155,14 +1278,21 @@ pub fn run(app: Kind) {
                     }
                 })
                 .detach();
-                // The installer's window opens with Welcome.
-                if !launcher {
+                // A link that names a system opens with its Welcome.
+                let welcome = !launcher && LINK.get().is_some_and(Option::is_some);
+                if welcome {
                     let _ = handle.events.send(Event::Welcome);
                 }
+                let program = if launcher { orchard_flow::App::Launcher } else { orchard_flow::App::Installer };
                 Installer {
-                    app: if launcher { orchard_flow::App::Launcher } else { orchard_flow::App::Installer },
+                    app: program,
+                    program,
+                    pending_select: None,
+                    select_open: None,
+                    select_scroll: gpui::ScrollHandle::new(),
+                    select_closed_at: None,
                     // Welcome from the first frame, before the driver's answer.
-                    flow: Flow { welcome: !launcher, ..Flow::new() },
+                    flow: Flow { welcome, one_app: !launcher && LINK.get().is_some(), ..Flow::new() },
                     events: handle.events.clone(),
                     started: Instant::now(),
                     title: title.clone(),
@@ -1176,6 +1306,7 @@ pub fn run(app: Kind) {
                     details_open: false,
                     details: Tween::new(0., 220.),
                     details_scroll: gpui::ScrollHandle::new(),
+                    systems_scroll: gpui::ScrollHandle::new(),
                     details_seen: std::cell::Cell::new(0),
                     details_info: false,
                     copied_at: None,
@@ -1190,8 +1321,10 @@ pub fn run(app: Kind) {
                     drag: None,
                     trouble: false,
                     options_open: None,
+                    options_shown: None,
+                    last_flow: None,
+                    leaving: None,
                     options_tip: None,
-                    options_menu: None,
                     ssh_info: false,
                     ssh_chosen: false,
                     progress: Tween::new(0., 900.),

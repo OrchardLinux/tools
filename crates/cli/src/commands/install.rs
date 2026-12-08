@@ -42,6 +42,11 @@ pub struct InstallArgs {
     /// The release index to install from (instead of SOURCE)
     #[arg(long)]
     pub index: Option<String>,
+    /// With a system's name: which of its builds, stable (its latest
+    /// release) or dev (its newest build of main); asked where it has both,
+    /// else its first
+    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev"], requires = "source")]
+    pub channel: Option<String>,
     /// Resize iPadOS first (opt-in): the system's space in GB, or leave the
     /// number out to see the storage and choose. Without --split the system
     /// goes into the existing split.
@@ -110,6 +115,12 @@ pub struct InstallArgs {
     pub apple_password_file: Option<PathBuf>,
     #[command(flatten)]
     pub tool: ToolFlags,
+    /// The Orchard the device gets (kernel, boot files, board data): dev, the
+    /// newest dev build (the default); latest, orchard's newest release; or
+    /// one release (v0.3.25). The device keeps following dev or the releases
+    /// with its updates. Otherwise ORCHARD_VERSION, else dev
+    #[arg(long, value_name = "VERSION", value_parser = parse_orchard)]
+    pub orchard: Option<orchard_flow::Orchard>,
     #[command(flatten)]
     pub short: BootOnlyFlags,
     /// Seconds to wait for each step the person does (DFU mode, a cable); 0 waits for ever
@@ -147,6 +158,10 @@ pub struct ToolFlags {
     /// ORCHARD_PORT_RESET_SECONDS, else 10
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(0..=15))]
     pub port_reset: Option<u8>,
+}
+
+fn parse_orchard(text: &str) -> Result<orchard_flow::Orchard, String> {
+    orchard_flow::Orchard::parse(text).ok_or_else(|| format!("{text} is not dev, latest or a release (v0.3.25)"))
 }
 
 /// The access routes `install --access` runs: each has its helper in
@@ -189,12 +204,17 @@ fn helper_steps(helper: Option<orchard_flow::Helper>) -> (&'static [&'static str
 
 /// The flow's Options from the flags; None when none of them was given, so
 /// the environment's switches count as before.
-fn flow_options(access: Option<&str>, tool: &ToolFlags, busy_cpu: bool) -> Result<Option<orchard_flow::Options>, String> {
+fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool) -> Result<Option<orchard_flow::Options>, String> {
     use orchard_flow::Palera1n;
-    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() {
+    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let orchard = match (orchard, env("ORCHARD_VERSION")) {
+        (Some(chosen), _) => Some(chosen.clone()),
+        (None, Some(text)) => Some(parse_orchard(&text).map_err(|e| format!("ORCHARD_VERSION: {e}"))?),
+        (None, None) => None,
+    };
+    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && orchard.is_none() {
         return Ok(None);
     }
-    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let helper = match access {
         Some(route) => Some(access_helper(route).ok_or_else(|| format!("this version does not run the {route} access route"))?),
         None => None,
@@ -219,6 +239,7 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, busy_cpu: bool) -> Resul
         port_reset: (seconds > 0).then_some(seconds),
         busy_cpu: busy_cpu || orchard_runtime::flags::busy_cpu(),
         stop_in_dfu: false,
+        orchard: orchard.unwrap_or_default(),
     }))
 }
 
@@ -392,6 +413,50 @@ pub struct LaunchArgs {
     /// DFU mode
     #[arg(long, num_args = 0..=1, value_name = "FILE", conflicts_with = "demo")]
     pub disk: Option<Option<PathBuf>>,
+}
+
+/// SOURCE as a system's name in orchard's list (`omarchy-a`): not a URL or a
+/// file, and no --index.
+fn named_system(args: &InstallArgs) -> Option<String> {
+    let source = args.source.as_deref().filter(|_| args.index.is_none())?;
+    let plain = !source.is_empty() && source.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (plain && !std::path::Path::new(source).exists()).then(|| source.to_owned())
+}
+
+/// Which of a named system's channels: --channel, else asked where it has
+/// more than one (its first by default), else its first. None: the system
+/// isn't in orchard's list (the run says so when it starts).
+fn which_channel(out: &mut Out, global: &Global, args: &InstallArgs, system: &str, orchard: &orchard_flow::Orchard) -> Option<orchard_flow::Channel> {
+    if let Some(channel) = args.channel.as_deref().and_then(orchard_flow::Channel::parse) {
+        return Some(channel);
+    }
+    let (tx, _rx) = mpsc::channel();
+    let mut options = Options::new(App::Installer);
+    options.data = global.data.clone();
+    if let Some(cache) = &global.cache {
+        options.cache = cache.clone();
+    }
+    let executor = options.executor(tx).ok()?;
+    executor.set_orchard(orchard);
+    let list = orchard_runtime::distributions::fetch(&executor).ok()?;
+    let system = list.into_iter().find(|d| d.system.id == system)?.system;
+    let first = system.pick(None);
+    if system.channels.len() < 2 || !out.term.tty || out.json {
+        return Some(first);
+    }
+    let label = |c: orchard_flow::Channel| match c {
+        orchard_flow::Channel::Stable => "Stable",
+        orchard_flow::Channel::Dev => "Dev",
+    };
+    let mut prompt = vec![s(format!("  Which version of {}? ", system.name), FG)];
+    for (i, offer) in system.channels.iter().enumerate() {
+        prompt.push(s(format!("{}", i + 1), BLUE));
+        prompt.push(s(format!(" {}  ", label(offer.channel)), MUTED));
+    }
+    prompt.push(s("[1] ", MUTED));
+    let answer = out.term.ask(prompt, false).unwrap_or_default();
+    let picked = answer.trim().parse::<usize>().ok().and_then(|n| system.channels.get(n.wrapping_sub(1))).map(|o| o.channel);
+    Some(picked.unwrap_or(first))
 }
 
 /// The distribution's release index for SOURCE: a URL or file as it is, else
@@ -827,14 +892,21 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
     }
     let mut options = Options::new(app);
+    // An orchard given (--orchard, ORCHARD_VERSION) holds from the start: a
+    // system's channel doesn't replace it.
+    options.orchard_pinned = flow_options.orchard != orchard_flow::Orchard::default() || std::env::var_os("ORCHARD_VERSION").is_some();
     options.flow_options = flow_options;
-    options.index = index;
+    options.index = index.filter(|i| !i.is_empty());
+    if let Some((id, channel)) = system {
+        options.system = Some(id);
+        options.channel = channel;
+    }
     options.boot = boot.map(str::to_owned);
     options.m1n1 = m1n1.map(Path::to_owned);
     options.platform = platform;
@@ -1481,10 +1553,20 @@ struct Asked {
 /// with them: the words for the person, and the error's message.
 fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>), (String, String)> {
     let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
+    // A system of orchard's list by its name: the driver looks it up (no index here).
+    if named_system(args).is_some() {
+        return answers_besides_index(args).map(|(password, pin)| (String::new(), password, pin));
+    }
     let given = args.index.as_deref().or(args.source.as_deref()).map(index_for);
     let Some(index) = given.or_else(last_build) else {
         return wrong("Which system? orchard install NAME (a distribution's name, the URL of its release index, or a file)", "no distribution given");
     };
+    answers_besides_index(args).map(|(password, pin)| (index, password, pin))
+}
+
+/// The answers besides the release index: the password and the PIN.
+fn answers_besides_index(args: &InstallArgs) -> Result<(Option<String>, Option<String>), (String, String)> {
+    let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
     if let Some(Some(gb)) = args.split {
         if gb < MIN_OMARCHY_GB {
             return wrong(&format!("--split needs at least {MIN_OMARCHY_GB} GB"), "split too small");
@@ -1504,7 +1586,7 @@ fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>
     if pin.as_ref().is_some_and(|p| p.len() != 6 || !p.bytes().all(|b| b.is_ascii_digit())) {
         return wrong("The lock screen PIN needs exactly 6 digits", "pin not 6 digits");
     }
-    Ok((index, password, pin))
+    Ok((password, pin))
 }
 
 /// A layer built on this computer, as the platform the runtime installs.
@@ -1558,6 +1640,14 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         }
     };
     catch_interrupts();
+    // The orchard given, from the start (Options sent later can't change it).
+    let given = flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
+    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
+    // A system by its name: which of its channels, asked where it has more than one.
+    let system = named_system(args).map(|id| {
+        let channel = which_channel(&mut out, global, args, &id, &first.orchard);
+        (id, channel)
+    });
     out.term.live_restart(vec![s("Reading the release", SUB)]);
     // --disk: the file, and how a taken name is settled (asked here when neither flag says).
     let (disk_answers, answers) = mpsc::channel();
@@ -1566,7 +1656,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, orchard_flow::Options::default()) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, first) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -1593,7 +1683,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    match flow_options(args.access.as_deref(), &args.tool, args.busy_cpu) {
+    match flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu) {
         Ok(Some(options)) => send(Event::SetOptions(options)),
         Ok(None) => {}
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
@@ -1738,7 +1828,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             split_done = false;
         }
         match &flow.state {
-            State::Connect | State::Several { .. } | State::Unsupported { .. } => {}
+            State::Connect | State::Several { .. } | State::Unsupported { .. } | State::ChooseSystem { .. } => {}
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
             State::HelperInstalling { .. } => {
                 if first {
@@ -2328,7 +2418,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
                 return finish(&mut out, Exit::Done, "done", "");
             }
-            State::Launching { .. } | State::ChooseSystem { .. } | State::NothingInstalled { .. } => {}
+            State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. } => {}
         }
     }
 }
@@ -2466,7 +2556,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2482,7 +2572,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         // starts only the entry it names.
         send(Event::AskEntry);
     }
-    if let Ok(Some(options)) = flow_options(None, &args.tool, args.busy_cpu) {
+    if let Ok(Some(options)) = flow_options(None, &args.tool, None, args.busy_cpu) {
         send(Event::SetOptions(options));
     }
     let mut shared = Shared::new(App::Launcher, args.wait, global);
@@ -2549,7 +2639,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                 }
             }
             State::DfuAgain { device, why, .. } => shared.dfu_again(&mut out, &flow, device, *why, "", args.wait, first),
-            State::ChooseSystem { entries, selected, .. } if !chosen => {
+            State::ChooseEntry { entries, selected, .. } if !chosen => {
                 out.term.live(None);
                 out.event(json!({"event": "systems", "entries": entries.iter().map(|e| json!({"id": e.id, "title": e.title, "kernel": e.kernel, "default": e.default})).collect::<Vec<_>>()}));
                 let count = entries.len();
@@ -2626,7 +2716,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2828,8 +2918,13 @@ mod tests {
     fn what_the_options_get_wrong_is_said_before_anything_is_built() {
         let wrong = |given: &[&str]| answers(&install_args(given).unwrap()).unwrap_err().1;
         assert_eq!(wrong(&["omarchy-a", "--split", "1", "--kernel", "linux"]), "split too small");
+        // A system's name: orchard's list says where it is (no index here).
         let (index, password, pin) = answers(&install_args(&["omarchy-a", "--kernel", "linux"]).unwrap()).unwrap();
-        assert!(index.ends_with("/omarchy-a/releases/latest/download/index.toml") && password.is_none() && pin.is_none());
+        assert!(index.is_empty() && password.is_none() && pin.is_none());
+        let args = install_args(&["omarchy-a", "--channel", "dev"]).unwrap();
+        assert_eq!(named_system(&args).as_deref(), Some("omarchy-a"));
+        assert_eq!(named_system(&install_args(&["https://x/index.toml"]).unwrap()), None);
+        assert!(install_args(&["--channel", "dev"]).is_none(), "--channel goes with a system's name");
     }
 
     #[test]
@@ -2862,11 +2957,17 @@ mod tests {
     #[test]
     fn the_flags_are_the_windows_options() {
         let tool = |palera1n_version: Option<&str>, port_reset| ToolFlags { palera1n_version: palera1n_version.map(str::to_owned), port_reset };
-        assert!(flow_options(None, &tool(None, None), true).unwrap().is_none());
-        let o = flow_options(Some("dopamine"), &tool(Some("2.4"), Some(0)), false).unwrap().unwrap();
+        assert!(flow_options(None, &tool(None, None), None, true).unwrap().is_none());
+        let o = flow_options(Some("dopamine"), &tool(Some("2.4"), Some(0)), None, false).unwrap().unwrap();
         assert_eq!((o.helper, o.palera1n, o.port_reset), (Some(orchard_flow::Helper::Dopamine), orchard_flow::Palera1n::Two, None));
-        let o = flow_options(Some("checkra1n"), &tool(Some("3"), Some(15)), true).unwrap().unwrap();
+        let o = flow_options(Some("checkra1n"), &tool(Some("3"), Some(15)), None, true).unwrap().unwrap();
         assert_eq!((o.helper, o.palera1n, o.port_reset, o.busy_cpu), (Some(orchard_flow::Helper::Checkra1n), orchard_flow::Palera1n::Three, Some(15), true));
+        // --orchard alone is an option of the run, and reads every form.
+        let dev = orchard_flow::Orchard::Dev;
+        assert_eq!(flow_options(None, &tool(None, None), Some(&dev), false).unwrap().unwrap().orchard, dev);
+        assert_eq!(parse_orchard("latest"), Ok(orchard_flow::Orchard::Latest));
+        assert_eq!(parse_orchard("0.3.25"), Ok(orchard_flow::Orchard::Version("v0.3.25".into())));
+        assert!(parse_orchard("nightly").is_err());
         assert_eq!(ios_answer("14.8"), Some(orchard_flow::OsVersion::Below15));
         assert_eq!(ios_answer("15"), Some(orchard_flow::OsVersion::AtLeast15));
         assert_eq!(ios_answer("new"), None);
@@ -2882,9 +2983,9 @@ mod tests {
             let helper = access_helper(route).unwrap_or_else(|| panic!("--access {route} has no helper"));
             assert!(!helpers.contains(&helper), "--access {route} runs as another route");
             helpers.push(helper);
-            assert_eq!(flow_options(Some(route), &tool, false).unwrap().unwrap().helper, Some(helper));
+            assert_eq!(flow_options(Some(route), &tool, None, false).unwrap().unwrap().helper, Some(helper));
         }
-        let refused = flow_options(Some("unknown"), &tool, false).unwrap_err();
+        let refused = flow_options(Some("unknown"), &tool, None, false).unwrap_err();
         assert!(refused.contains("does not run the unknown access route"), "{refused}");
         use clap::Parser;
         assert!(crate::args::Cli::try_parse_from(["orchard", "install", "--access", "unknown"]).is_err());
@@ -2899,7 +3000,7 @@ mod tests {
         let Ok(crate::args::Command::Install(args)) = parsed else { panic!("--access amethyst does not parse") };
         assert_eq!(args.access.as_deref(), Some("amethyst"));
         let tool = ToolFlags { palera1n_version: None, port_reset: None };
-        assert_eq!(flow_options(Some("amethyst"), &tool, false).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
+        assert_eq!(flow_options(Some("amethyst"), &tool, None, false).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
         let (steps, note) = helper_steps(Some(orchard_flow::Helper::Amethyst));
         assert!(!steps.iter().any(|s| s.contains("Developer Mode")));
         assert_eq!(note, "Your iPad restarts once. Open Orchard Installer again when it's back.");

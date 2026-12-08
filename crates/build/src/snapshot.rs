@@ -15,6 +15,10 @@ use std::time::Duration;
 
 /// Inside a copy: the nightly and commit it is.
 pub const RECORD: &str = ".orchard-snapshot";
+/// The build's own source (`git archive` of the tree it built, with the
+/// kernel and m1n1 locks a dev build followed), checked against its
+/// SHA256SUMS; GitHub's archive of the tag only for a build without one.
+const ASSET: &str = "orchard-source.tar.gz";
 const SOURCE: &str = "https://codeload.github.com/OrchardLinux/orchard/tar.gz/refs/tags";
 const LIMIT: u64 = 256 << 20;
 
@@ -76,21 +80,44 @@ pub fn update(store: &Store, say: &dyn Fn(&str)) -> Result<PathBuf> {
             .tempdir_in(&directory)
             .context(directory.display())?;
         let archive = temporary.path().join("source.tar.gz");
-        download(&format!("{SOURCE}/{tag}"), &archive)?;
+        // The tag's commit as committed lacks a dev build's followed locks:
+        // a build from it would not find that build's kernel and m1n1.
+        let listed = published::sums(&String::from_utf8_lossy(&published::fetch(
+            &format!("{RELEASES}/{tag}/SHA256SUMS"),
+            1 << 20,
+        )?));
+        match listed.get(ASSET) {
+            Some(sha256) => {
+                download(&format!("{RELEASES}/{tag}/{ASSET}"), &archive)?;
+                let bytes = std::fs::read(&archive).context(archive.display())?;
+                if crate::json::sha256(&bytes) != *sha256 {
+                    return Err(Error::new(
+                        Code::Format,
+                        format!("the {tag} {ASSET} does not match its SHA256SUMS"),
+                    ));
+                }
+            }
+            None => download(&format!("{SOURCE}/{tag}"), &archive)?,
+        }
         let unpacked = temporary.path().join("unpacked");
         published::extract(&archive, "", &unpacked)?;
-        // The archive holds one directory, named after the repository and the tag.
-        let mut inner = std::fs::read_dir(&unpacked)
-            .context(unpacked.display())?
-            .flatten()
-            .map(|i| i.path());
-        let top = match (inner.next(), inner.next()) {
-            (Some(top), None) if top.join("kernel/build").is_file() => top,
-            _ => {
-                return Err(Error::new(
-                    Code::Format,
-                    format!("the source of {tag} is not orchard's"),
-                ))
+        // The build's source is the tree itself; GitHub's archive holds one
+        // directory, named after the repository and the tag.
+        let top = if unpacked.join("kernel/build").is_file() {
+            unpacked.clone()
+        } else {
+            let mut inner = std::fs::read_dir(&unpacked)
+                .context(unpacked.display())?
+                .flatten()
+                .map(|i| i.path());
+            match (inner.next(), inner.next()) {
+                (Some(top), None) if top.join("kernel/build").is_file() => top,
+                _ => {
+                    return Err(Error::new(
+                        Code::Format,
+                        format!("the source of {tag} is not orchard's"),
+                    ))
+                }
             }
         };
         write_text(

@@ -37,6 +37,44 @@ pub enum Palera1n {
     Two,
 }
 
+/// Which Orchard the device gets: its kernel, boot files, board data and
+/// install tools, all from one build of orchard.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Orchard {
+    /// The newest dev build: every change merged into the mains of orchard,
+    /// linux and m1n1. The device keeps following dev with its updates.
+    #[default]
+    Dev,
+    /// orchard's newest release; the device follows the releases.
+    Latest,
+    /// One release (`v0.3.25`), from the command line only.
+    Version(String),
+}
+
+impl Orchard {
+    /// `dev`, `latest` or a release tag (`v0.3.25`, `0.3.25`).
+    pub fn parse(text: &str) -> Option<Orchard> {
+        match text.trim() {
+            "dev" => Some(Orchard::Dev),
+            "latest" => Some(Orchard::Latest),
+            other => {
+                let version = other.strip_prefix('v').unwrap_or(other);
+                let plain = !version.is_empty() && version.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+                plain.then(|| Orchard::Version(format!("v{version}")))
+            }
+        }
+    }
+
+    /// The word `parse` reads back.
+    pub fn name(&self) -> &str {
+        match self {
+            Orchard::Dev => "dev",
+            Orchard::Latest => "latest",
+            Orchard::Version(tag) => tag,
+        }
+    }
+}
+
 /// What the user chose in the Options; `None` leaves a choice to the rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -51,11 +89,14 @@ pub struct Options {
     /// Bring the device into DFU mode and start nothing there (`orchard dfu
     /// enter`, as palera1n -D).
     pub stop_in_dfu: bool,
+    /// The Orchard the device gets: the dev builds unless the command line
+    /// says otherwise (the system's channel decides; nothing in the window).
+    pub orchard: Orchard,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, orchard: Orchard::Dev }
     }
 }
 
@@ -135,7 +176,38 @@ pub fn helper(options: &Options, device: &Device) -> Option<Helper> {
 
 /// Whether `start` gets `device` going; from pwned DFU mode only iBSS does.
 pub fn start_fits(device: &Device, start: Start, pwned: bool) -> bool {
-    device.routes.boot.contains(&start) && (!pwned || start == Start::Ibss)
+    start_unavailable(device, start, pwned).is_none()
+}
+
+/// Why a choice in the Options can't be taken, for what its greyed choice says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The device: it doesn't work on this model at all.
+    Device,
+    /// The version of iOS the device runs (or was said to run).
+    Version,
+    /// Pwned DFU mode, where only iBSS starts it.
+    PwnedDfu,
+}
+
+/// Why `helper` can't split `device`'s storage, if it can't.
+pub fn helper_unavailable(device: &Device, helper: Helper) -> Option<Unavailable> {
+    match device.routes.access.iter().find(|a| a.helper == helper) {
+        None => Some(Unavailable::Device),
+        Some(a) if a.fit(device.os) == Fit::No => Some(Unavailable::Version),
+        Some(_) => None,
+    }
+}
+
+/// Why `start` can't get `device` going, if it can't.
+pub fn start_unavailable(device: &Device, start: Start, pwned: bool) -> Option<Unavailable> {
+    if !device.routes.boot.contains(&start) {
+        Some(Unavailable::Device)
+    } else if pwned && start != Start::Ibss {
+        Some(Unavailable::PwnedDfu)
+    } else {
+        None
+    }
 }
 
 /// The way a start of the install system or of an installed system goes.
@@ -246,8 +318,10 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
 pub struct Choice<T> {
     pub value: T,
     pub selected: bool,
-    /// False: greyed, with "Not available for [model]".
+    /// False: greyed, with why ([`Choice::why`]).
     pub available: bool,
+    /// Why it is greyed.
+    pub why: Option<Unavailable>,
 }
 
 /// The Options dialog. Rows never go away: one that doesn't apply is
@@ -270,11 +344,17 @@ pub fn options(kind: OptionsFor, options: &Options, device: &Device, pwned: bool
     let taken_start = start(options, device, pwned);
     let helpers = [Helper::Dopamine, Helper::Amethyst, Helper::Palera1n, Helper::Checkra1n]
         .into_iter()
-        .map(|h| Choice { value: h, selected: taken_helper == Some(h), available: helper_fit(device, h) != Fit::No })
+        .map(|h| {
+            let why = helper_unavailable(device, h);
+            Choice { value: h, selected: taken_helper == Some(h), available: why.is_none(), why }
+        })
         .collect();
     let starts = [Start::Palera1n, Start::Checkra1n, Start::Ibss]
         .into_iter()
-        .map(|s| Choice { value: s, selected: taken_start == Some(s), available: start_fits(device, s, pwned) })
+        .map(|s| {
+            let why = start_unavailable(device, s, pwned);
+            Choice { value: s, selected: taken_start == Some(s), available: why.is_none(), why }
+        })
         .collect();
     let (palera1n, through_dfu) = match kind {
         OptionsFor::Helper => (taken_helper == Some(Helper::Palera1n), matches!(taken_helper, Some(Helper::Palera1n | Helper::Checkra1n))),

@@ -573,7 +573,14 @@ mod tests {
     use super::*;
 
     fn device(system: Option<System>, location: &str) -> Device {
-        Device { mode: Mode::Linux, system, location: location.into(), product: None, identity: orchard_usb::Identity::default() }
+        Device {
+            mode: Mode::Linux,
+            system,
+            location: location.into(),
+            address: 1,
+            product: None,
+            identity: orchard_usb::Identity::default(),
+        }
     }
 
     // This is a connection-plan contract, not a live networking test.

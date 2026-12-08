@@ -174,8 +174,14 @@ fn bar(x: f32, y: f32, w: f32, h: f32, color: Hsla, radius: [f32; 4]) -> Div {
 /// in front on the left and the iPad without one behind on the right, every
 /// button of both in sight.
 pub fn drawing(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>) -> Div {
+    drawing_shaded(view, seconds, guide, 1.)
+}
+
+/// [`drawing`] with its shadow at `shade` (0…1): a device that appears
+/// fades in first and casts its shadow after.
+pub fn drawing_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>, shade: f32) -> Div {
     if !view.pair {
-        return device(view, seconds, guide);
+        return device_shaded(view, seconds, guide, shade);
     }
     let iphone = DeviceView { model: Model::IphoneHome, rings: false, pair: false, ..*view };
     let ipad = DeviceView { pair: false, ..*view };
@@ -184,13 +190,55 @@ pub fn drawing(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look
         .w(px(WIDTH))
         .h(px(HEIGHT))
         .flex_none()
-        .child(at(35., -10., WIDTH, HEIGHT).child(device(&ipad, seconds, guide)))
-        .child(at(-85., 20., WIDTH, HEIGHT).child(device(&iphone, seconds, guide)))
+        .child(at(35., -10., WIDTH, HEIGHT).child(device_shaded(&ipad, seconds, guide, shade)))
+        .child(at(-85., 20., WIDTH, HEIGHT).child(device_shaded(&iphone, seconds, guide, shade)))
+}
+
+/// Only the screen of the device as `view` describes it, with its glyph, at
+/// the place it has in [`device`]: what a change on the same device fades
+/// out over the new look, the frame and its shadow staying as they are.
+pub fn screen_only(view: &DeviceView, seconds: f32) -> Div {
+    let step = (seconds * 10.) as usize;
+    let p = paint(view);
+    let mut frame = div().relative().w(px(WIDTH)).h(px(HEIGHT)).flex_none();
+    // Inside the body, the screen sits within its 1 px border: one more.
+    let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x + 1., y + 16. + 1., w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
+    let (left, width) = match view.model {
+        Model::IpadHome => {
+            frame = frame.child(screen(15. + 17., 33., 226., 301., 1.));
+            (15., 260.)
+        }
+        Model::IpadNoHome => {
+            frame = frame.child(screen(12.5 + 15., 15., 235., 337., 18.));
+            (12.5, 265.)
+        }
+        Model::IphoneHome => {
+            frame = frame.child(screen(56. + 11.5, 45.5, 155., 276., 1.));
+            (56., 178.)
+        }
+        Model::IphoneNoHome => {
+            frame = frame
+                .child(at(54.5 + 10. + 1., 16. + 10. + 1., 161., 347.).child(svg().path("device/notch-screen-fill.svg").size_full().text_color(p.screen)))
+                .child(at(54.5 + 10. + 1., 16. + 10. + 1., 161., 347.).child(svg().path("device/notch-screen-line.svg").size_full().text_color(p.screen_line)));
+            (54.5, 181.)
+        }
+    };
+    if let Some(g) = glyph(view.glyph, left, width, step) {
+        frame = frame.child(g);
+    }
+    frame
 }
 
 /// The device as `view` describes it, `seconds` into the app's life (for
 /// the spinner). The waves are a separate layer ([`waves`]).
 pub fn device(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>) -> Div {
+    device_shaded(view, seconds, guide, 1.)
+}
+
+/// [`device`] with its shadow at `shade` (0…1).
+pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>, shade: f32) -> Div {
+    // The shadow, as faded as asked (none at all at 0).
+    let shadow = |model: Model, left: f32, width: f32| if shade <= 0.001 { div() } else { shadow(model, left, width).opacity(shade) };
     let step = (seconds * 10.) as usize;
     let p = paint(view);
     let pressed = pressed(view.buttons, view.model);

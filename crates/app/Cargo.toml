@@ -9,19 +9,18 @@ description = "The graphical installer: draws the flow's screens with GPUI."
 [lib]
 path = "src/lib.rs"
 
-# The installer (stamped per distro) and Orchard, the neutral launcher.
+# Orchard, the app: the window (installer and launcher) and the command line
+# in one program, published as `orchard` (packaging/build-*.sh); the command
+# line on its own keeps the bin name `orchard` (crates/cli).
 [[bin]]
-name = "orchard-installer"
-path = "src/bin/orchard-installer.rs"
-
-[[bin]]
-name = "orchard-launcher"
-path = "src/bin/orchard-launcher.rs"
+name = "orchard-app"
+path = "src/bin/orchard-app.rs"
 
 [dependencies]
 orchard-version.workspace = true
 orchard-flow = { path = "../flow" }
 orchard-runtime = { path = "../runtime" }
+orchard-cli = { path = "../cli" }
 orchard-boards.workspace = true
 orchard-usb.workspace = true
 gpui = "0.2.2"

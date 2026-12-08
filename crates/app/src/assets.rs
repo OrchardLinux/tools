@@ -27,15 +27,27 @@ pub static FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 
-/// The system's wordmark, from the installer's stamp (none in the launcher).
-pub static WORDMARK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+/// The system's wordmark, from orchard's list, once a system is chosen.
+pub static WORDMARK: Wordmark = Wordmark(std::sync::Mutex::new(None));
+
+pub struct Wordmark(std::sync::Mutex<Option<Vec<u8>>>);
+
+impl Wordmark {
+    pub fn get(&self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn set(&self, svg: Option<Vec<u8>>) {
+        *self.0.lock().unwrap() = svg;
+    }
+}
 
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == "device/wordmark.svg" {
-            return Ok(WORDMARK.get().map(|w| Cow::Borrowed(w.as_slice())));
+            return Ok(WORDMARK.get().map(Cow::Owned));
         }
         Ok(FILES.iter().find(|(p, _)| *p == path).map(|(_, data)| Cow::Borrowed(*data)))
     }
