@@ -5,9 +5,9 @@
 //! the install receiver independently prove the target and boot UUID. Only
 //! then may the host learn the recovery Dropbear key.
 
-use super::entry::{self, LinuxSessionEvidence, ProvedIdentity};
+use super::entry::{self, CallDisposition, EntryAction, LinuxSessionEvidence, ProvedIdentity};
 use super::journal::{
-    self, ContentReceipt, LinuxRouteBinding, MemberReceipt, ReleaseBinding, RunBinding,
+    self, ContentReceipt, LinuxRouteBinding, MemberReceipt, Operation, ReleaseBinding, RunBinding,
     TargetBinding,
 };
 use super::transaction_keys::TransactionKeys;
@@ -20,6 +20,7 @@ use orchard_cache::{Code, Context, Error, Result};
 use orchard_device::session::Session as DeviceSession;
 use orchard_usb::install::{Info, Phase};
 use orchard_usb::{Device, Host, Mode, System};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -728,6 +729,8 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 /// admits Dropbear after identity. The returned evidence is ready for the
 /// coordinator's canonical identity binding.
 pub fn enter_and_admit(
+    entry_store: &mut entry::Store,
+    operation: Operation,
     executor: &Executor,
     session: &mut DeviceSession<Host>,
     binding: &RunBinding,
@@ -736,8 +739,13 @@ pub fn enter_and_admit(
     records: &Path,
     orchard_program: &Path,
 ) -> Result<Entered> {
-    enter_kdfu(executor, session, binding, prepared)?;
-    session.wait_for(Mode::Linux, LINUX_WAIT)?;
+    own_linux_recovery_start(entry_store, binding, operation, prepared, |dispatch| {
+        if dispatch {
+            enter_kdfu(executor, session, binding, prepared)?;
+        }
+        session.wait_for(Mode::Linux, LINUX_WAIT)?;
+        Ok(session.device().clone())
+    })?;
     let mut io = LiveRouteIo {
         session,
         records,
@@ -746,7 +754,128 @@ pub fn enter_and_admit(
     };
     let ready = observe_and_admit_with(binding, prepared, &mut io)?;
     let proof = entry::linux_identity(binding, &ready.identity_evidence())?;
+    let handle = entry_store.start(operation)?;
+    entry_store.ready(handle, proof.clone())?;
     Ok(Entered { ready, proof })
+}
+
+fn own_linux_recovery_start(
+    store: &mut entry::Store,
+    binding: &RunBinding,
+    operation: Operation,
+    prepared: &Prepared,
+    route: impl FnOnce(bool) -> Result<Device>,
+) -> Result<String> {
+    if !matches!(
+        operation,
+        Operation::LinuxPreflight | Operation::LinuxApply | Operation::OrchardInstall
+    ) {
+        return Err(Error::new(
+            Code::Refused,
+            "the operation does not use the P105 Linux recovery route",
+        ));
+    }
+    let request_sha256 = linux_recovery_start_request(binding, operation, prepared)?;
+    let handle = store.start(operation)?;
+    let disposition = store.begin_call(handle, EntryAction::StartLinuxRecovery, &request_sha256)?;
+    match &disposition {
+        CallDisposition::Dispatch | CallDisposition::AlreadyObserved { .. } => {}
+        CallDisposition::InspectionRequired => {
+            return Err(Error::new(
+                Code::Refused,
+                "the P105 Linux recovery start requires inspection",
+            ))
+        }
+    }
+    let device = route(disposition == CallDisposition::Dispatch)?;
+    let evidence_sha256 =
+        linux_recovery_start_evidence(&binding.target, operation, &request_sha256, &device)?;
+    match disposition {
+        CallDisposition::Dispatch => {
+            store.observe_call(handle, EntryAction::StartLinuxRecovery, &evidence_sha256)?;
+        }
+        CallDisposition::AlreadyObserved {
+            evidence_sha256: retained,
+        } if retained == evidence_sha256 => {}
+        CallDisposition::AlreadyObserved { .. } => {
+            return Err(changed(
+                "the observed P105 Linux recovery start evidence changed",
+            ))
+        }
+        CallDisposition::InspectionRequired => unreachable!("handled inspection disposition"),
+    }
+    Ok(evidence_sha256)
+}
+
+fn linux_recovery_start_request(
+    binding: &RunBinding,
+    operation: Operation,
+    prepared: &Prepared,
+) -> Result<String> {
+    qualified_target(&binding.target)?;
+    if prepared.evidence.retained_boot_payload_sha256 != binding.routes.linux.boot_payload_sha256
+        || prepared.evidence.boot_payload_sha256 != sha256(&prepared.payload)
+        || prepared.evidence.boot_payload_bytes != prepared.payload.len() as u64
+    {
+        return Err(changed("the prepared P105 Linux payload changed"));
+    }
+    entry::digest_value(&json!({
+        "action": EntryAction::StartLinuxRecovery,
+        "actual_boot_payload_sha256": prepared.evidence.boot_payload_sha256,
+        "actual_boot_payload_bytes": prepared.evidence.boot_payload_bytes,
+        "kind": "orchard.external-resize-linux-recovery-start.v1",
+        "operation": operation,
+        "retained_boot_payload_sha256": prepared.evidence.retained_boot_payload_sha256,
+        "schema": 1,
+        "target": binding.target,
+    }))
+}
+
+fn linux_recovery_start_evidence(
+    target: &TargetBinding,
+    operation: Operation,
+    request_sha256: &str,
+    device: &Device,
+) -> Result<String> {
+    let target_ecid = qualified_target(target)?;
+    let observed_ecid = device
+        .identity
+        .ecid
+        .as_deref()
+        .and_then(parse_ecid)
+        .ok_or_else(|| format_error("the started P105 Linux USB identity has no ECID"))?;
+    let boot_id = device
+        .identity
+        .boot_id
+        .as_deref()
+        .filter(|value| orchard_usb::canonical_boot_id(value))
+        .ok_or_else(|| format_error("the started P105 Linux USB identity has no boot ID"))?;
+    if device.mode != Mode::Linux
+        || device.system != Some(System::Install)
+        || device.identity.board.as_deref() != Some(HARDWARE_MODEL)
+        || observed_ecid != target_ecid
+        || device.location.is_empty()
+        || device.location.len() > 128
+        || !device
+            .location
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(changed(
+            "the started P105 Linux USB identity differs from the retained target",
+        ));
+    }
+    entry::digest_value(&json!({
+        "action": EntryAction::StartLinuxRecovery,
+        "boot_id": boot_id,
+        "ecid": format!("{target_ecid:x}"),
+        "kind": "orchard.external-resize-linux-recovery-start-observation.v1",
+        "location": device.location,
+        "operation": operation,
+        "request_sha256": request_sha256,
+        "schema": 1,
+        "target": target,
+    }))
 }
 
 struct ReceiverIdentity {
@@ -1116,6 +1245,10 @@ fn format_error(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external_resize::journal::{
+        NativeInputsBinding, NativeMaterializationBinding, NativePublicKeyBinding,
+        NativeRouteBinding, ProviderBinding, RouteBinding,
+    };
     use crate::external_resize::transaction_keys::PublicKey;
     use std::collections::VecDeque;
     use std::io::Write;
@@ -1214,6 +1347,102 @@ mod tests {
                 authorized_keys: member("install/authorized_keys", 0o600),
             },
         }
+    }
+
+    fn public_key(comment: &str, digest: &str) -> NativePublicKeyBinding {
+        NativePublicKeyBinding {
+            algorithm: "ssh-ed25519".into(),
+            bytes: 106,
+            sha256: digest.into(),
+            blob_sha256: digest.into(),
+            comment: comment.into(),
+        }
+    }
+
+    fn run_binding() -> RunBinding {
+        RunBinding {
+            run_id: "12345678-1234-4234-8234-123456789abc".into(),
+            target: target(),
+            release: ReleaseBinding {
+                index_sha256: H.into(),
+                archive_sha256: "b".repeat(64),
+                manifest_sha256: "c".repeat(64),
+                source_revision: "1".repeat(40),
+                driver_revision: "2".repeat(40),
+                orchard_recovery_revision: "3".repeat(40),
+                storage_fence_sha256: "d".repeat(64),
+            },
+            routes: RouteBinding {
+                native: NativeRouteBinding {
+                    name: "p105-resize-native".into(),
+                    provider: ProviderBinding {
+                        repository: "example/native-provider".into(),
+                        revision: "4".repeat(40),
+                        index: content("native-index.json", H),
+                        archive: content("native.tar.gz", &"b".repeat(64)),
+                        manifest_sha256: "c".repeat(64),
+                        materializer: member("bin/materialize-native", 0o755),
+                        recipe: member("recipe/p105-13G36.json", 0o644),
+                    },
+                    launch_contract_sha256: "d".repeat(64),
+                    materialization: NativeMaterializationBinding {
+                        request: member("materialize-request.json", 0o600),
+                        manifest: member("MANIFEST.json", 0o600),
+                        client_public: public_key("orchard-p105-client-123456", H),
+                        host_public: public_key("orchard-p105-host-123456", &"b".repeat(64)),
+                    },
+                    launcher: member("bin/launch-native", 0o755),
+                    host_key: member("etc/ssh/ssh_host_ed25519_key.pub", 0o644),
+                    inputs: NativeInputsBinding {
+                        ios_kloader: member("inputs/kloader", 0o755),
+                        ibss_raw: member("inputs/iBSS.raw", 0o644),
+                        ibec_raw: member("inputs/iBEC.raw", 0o644),
+                        ramdisk: member("inputs/ramdisk.dmg", 0o600),
+                        devicetree_img3: member("inputs/devicetree.img3", 0o644),
+                        kernelcache_img3: member("inputs/kernelcache.img3", 0o644),
+                        recovery_marker: member("inputs/recovery-marker", 0o644),
+                    },
+                    boot_payload_sha256: H.into(),
+                },
+                linux: LinuxRouteBinding {
+                    name: "p105-resize-linux".into(),
+                    orchard_repository: "OrchardLinux/orchard".into(),
+                    orchard_revision: "5".repeat(40),
+                    index: content("index.toml", H),
+                    release: content("release.toml", &"b".repeat(64)),
+                    platform_layer: content("platform.tar.gz", &"c".repeat(64)),
+                    install_tools: content("install-tools.tar.gz", &"d".repeat(64)),
+                    m1n1: content("m1n1-armv7.macho", H),
+                    m1n1_revision: "6".repeat(40),
+                    m1n1_source_key: "b".repeat(64),
+                    devicetree: member("boot/p105.dtb", 0o644),
+                    storage_fence: member("install/storage-fence", 0o755),
+                    authorized_keys: member("install/authorized_keys", 0o600),
+                    authorized_key_blob_sha256: "b".repeat(64),
+                    boot_payload_sha256: H.into(),
+                },
+            },
+        }
+    }
+
+    fn prepared() -> Prepared {
+        let bytes = vec![7];
+        let mut payload = payload();
+        payload.boot_payload_sha256 = sha256(&bytes);
+        payload.boot_payload_bytes = bytes.len() as u64;
+        Prepared {
+            payload: bytes,
+            evidence: payload,
+        }
+    }
+
+    fn private_entry_store(binding: &RunBinding) -> (tempfile::TempDir, PathBuf, entry::Store) {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("entry");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = entry::Store::open_or_create(&directory, binding).unwrap();
+        (temporary, directory, store)
     }
 
     struct ReleaseFixture {
@@ -1601,6 +1830,103 @@ mod tests {
             let f = release_fixture_with(false, true, edit);
             assert!(resolve_public(&f.executor, &f.target, &f.release, &f.index).is_err());
         }
+    }
+
+    #[test]
+    fn linux_recovery_start_is_owned_once_and_reopens_as_observed() {
+        let binding = run_binding();
+        let prepared = prepared();
+        let (_temporary, directory, mut store) = private_entry_store(&binding);
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        assert_eq!(
+            store
+                .begin_call(handle, EntryAction::KloaderIbss, H)
+                .unwrap(),
+            CallDisposition::Dispatch
+        );
+        store
+            .observe_call(handle, EntryAction::KloaderIbss, &"b".repeat(64))
+            .unwrap();
+
+        let mut starts = 0;
+        let evidence = own_linux_recovery_start(
+            &mut store,
+            &binding,
+            Operation::LinuxPreflight,
+            &prepared,
+            |dispatch| {
+                assert!(dispatch);
+                starts += 1;
+                Ok(observed(BOOT_A).device)
+            },
+        )
+        .unwrap();
+        assert_eq!(starts, 1);
+        assert!(valid_sha(&evidence));
+        drop(store);
+
+        let mut reopened = entry::Store::open_or_create(&directory, &binding).unwrap();
+        let reopened_evidence = own_linux_recovery_start(
+            &mut reopened,
+            &binding,
+            Operation::LinuxPreflight,
+            &prepared,
+            |dispatch| {
+                assert!(!dispatch);
+                Ok(observed(BOOT_A).device)
+            },
+        )
+        .unwrap();
+        assert_eq!(reopened_evidence, evidence);
+        assert_eq!(starts, 1);
+
+        let changed = own_linux_recovery_start(
+            &mut reopened,
+            &binding,
+            Operation::LinuxPreflight,
+            &prepared,
+            |dispatch| {
+                assert!(!dispatch);
+                Ok(observed(BOOT_B).device)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(changed.code, Code::DeviceChanged);
+    }
+
+    #[test]
+    fn interrupted_linux_recovery_start_refuses_replay() {
+        let binding = run_binding();
+        let prepared = prepared();
+        let (_temporary, directory, mut store) = private_entry_store(&binding);
+        let handle = store.start(Operation::LinuxApply).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbss, H)
+            .unwrap();
+        store
+            .observe_call(handle, EntryAction::KloaderIbss, &"b".repeat(64))
+            .unwrap();
+        let request =
+            linux_recovery_start_request(&binding, Operation::LinuxApply, &prepared).unwrap();
+        assert_eq!(
+            store
+                .begin_call(handle, EntryAction::StartLinuxRecovery, &request)
+                .unwrap(),
+            CallDisposition::Dispatch
+        );
+        drop(store);
+
+        let mut reopened = entry::Store::open_or_create(&directory, &binding).unwrap();
+        let error = own_linux_recovery_start(
+            &mut reopened,
+            &binding,
+            Operation::LinuxApply,
+            &prepared,
+            |_| panic!("an interrupted Linux recovery start must not replay"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::Refused);
+        assert!(error.to_string().contains("requires inspection"), "{error}");
     }
 
     #[test]
