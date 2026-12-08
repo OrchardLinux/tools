@@ -555,9 +555,8 @@ fn scan_frozen_files(root: &Path, require_manifest: bool) -> Result<Vec<FileRece
     for name in OPTIONAL_FILES {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                budget.observe(Path::new(name), Some(metadata.len()))?;
-                files.push(read_frozen_file(&path, Path::new(name))?);
+            Ok(_) => {
+                files.push(read_frozen_file(&path, Path::new(name), &mut budget)?);
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(Error::from(error).context(path.display())),
@@ -589,8 +588,7 @@ fn scan_frozen_directory(
             budget.observe(&child_relative, None)?;
             scan_frozen_directory(&path, &child_relative, files, budget)?;
         } else if metadata.file_type().is_file() {
-            budget.observe(&child_relative, Some(metadata.len()))?;
-            files.push(read_frozen_file(&path, &child_relative)?);
+            files.push(read_frozen_file(&path, &child_relative, budget)?);
         } else {
             return Err(unsafe_entry(&child_relative));
         }
@@ -598,11 +596,23 @@ fn scan_frozen_directory(
     require_same_metadata(&before, &fs::symlink_metadata(directory)?, relative)
 }
 
-fn read_frozen_file(path: &Path, relative: &Path) -> Result<FileReceipt> {
-    read_frozen_member(path, relative).map(|(receipt, _)| receipt)
+fn read_frozen_file(
+    path: &Path,
+    relative: &Path,
+    budget: &mut EntryBudget,
+) -> Result<FileReceipt> {
+    read_frozen_member_with_budget(path, relative, Some(budget)).map(|(receipt, _)| receipt)
 }
 
 fn read_frozen_member(path: &Path, relative: &Path) -> Result<(FileReceipt, Vec<u8>)> {
+    read_frozen_member_with_budget(path, relative, None)
+}
+
+fn read_frozen_member_with_budget(
+    path: &Path,
+    relative: &Path,
+    budget: Option<&mut EntryBudget>,
+) -> Result<(FileReceipt, Vec<u8>)> {
     let before = fs::symlink_metadata(path).context(path.display())?;
     if !before.file_type().is_file()
         || before.uid() != effective_uid()
@@ -611,6 +621,9 @@ fn read_frozen_member(path: &Path, relative: &Path) -> Result<(FileReceipt, Vec<
         || before.len() > MAX_FILE_BYTES
     {
         return Err(unsafe_entry(relative));
+    }
+    if let Some(budget) = budget {
+        budget.observe(relative, Some(before.len()))?;
     }
     let mut file = OpenOptions::new()
         .read(true)
