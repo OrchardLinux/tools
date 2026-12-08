@@ -48,8 +48,13 @@ fn lookup() -> impl Fn(&str) -> Option<String> {
 /// belongs to.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn lookup() -> impl Fn(&str) -> Option<String> {
+    lookup_in(std::path::Path::new("/sys/class/net"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn lookup_in(net: &std::path::Path) -> impl Fn(&str) -> Option<String> {
     let mut interfaces = Vec::new();
-    for entry in std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(net).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let usb = std::fs::canonicalize(entry.path().join("device"))
             .ok()
@@ -87,6 +92,117 @@ mod tests {
         assert!(ethernet_name("en7") && ethernet_name("en12"));
         for other in ["en", "disk4", "disk4s1", "lo0", "en7x"] {
             assert!(!ethernet_name(other), "{other}");
+        }
+    }
+
+    // Fake sysfs trees exercise the same lookup as the Linux host without
+    // configuring any real network interfaces or requiring root.
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+
+        const TARGET: &str = "001-2.3";
+        const OTHER: &str = "001-2.4";
+        const RENAMED: &str = "enx020000000001";
+
+        struct Sysfs {
+            _root: tempfile::TempDir,
+            net: PathBuf,
+            devices: PathBuf,
+        }
+
+        impl Sysfs {
+            fn new() -> Self {
+                let root = tempfile::tempdir().unwrap();
+                let net = root.path().join("class/net");
+                let devices = root.path().join("devices");
+                fs::create_dir_all(&net).unwrap();
+                fs::create_dir_all(&devices).unwrap();
+                Self { _root: root, net, devices }
+            }
+
+            fn add(&self, name: &str, device: &str) {
+                let interface = self.net.join(name);
+                let device = self.devices.join(device);
+                fs::create_dir_all(&device).unwrap();
+                fs::create_dir(&interface).unwrap();
+                symlink(device, interface.join("device")).unwrap();
+            }
+
+            fn rename(&self, from: &str, to: &str) {
+                fs::rename(self.net.join(from), self.net.join(to)).unwrap();
+            }
+
+            fn find(&self, location: &str) -> Option<String> {
+                lookup_in(&self.net)(location)
+            }
+        }
+
+        #[test]
+        fn stable_predictable_name_is_found_by_usb_location() {
+            let sys = Sysfs::new();
+            sys.add(RENAMED, "1-2.3:1.0");
+            assert_eq!(sys.find(TARGET).as_deref(), Some(RENAMED));
+        }
+
+        #[test]
+        fn a_fresh_lookup_finds_the_same_gadget_after_rename() {
+            let sys = Sysfs::new();
+            sys.add("usb0", "1-2.3:1.0");
+            assert_eq!(sys.find(TARGET).as_deref(), Some("usb0"));
+            sys.rename("usb0", RENAMED);
+            assert_eq!(sys.find(TARGET).as_deref(), Some(RENAMED));
+        }
+
+        #[test]
+        fn a_fresh_lookup_does_not_follow_a_reused_old_name() {
+            let sys = Sysfs::new();
+            sys.add("usb0", "1-2.3:1.0");
+            assert_eq!(sys.find(TARGET).as_deref(), Some("usb0"));
+            sys.rename("usb0", RENAMED);
+            sys.add("usb0", "1-2.4:1.0");
+            assert_eq!(sys.find(TARGET).as_deref(), Some(RENAMED));
+            assert_eq!(sys.find(OTHER).as_deref(), Some("usb0"));
+        }
+
+        #[test]
+        fn foreign_ports_and_buses_are_not_the_selected_device() {
+            let sys = Sysfs::new();
+            sys.add("usb1", "1-2.4:1.0");
+            sys.add("usb2", "2-2.3:1.0");
+            sys.add("eth0", "0000:00:1f.6");
+            assert_eq!(sys.find(TARGET), None);
+            assert_eq!(sys.find(OTHER).as_deref(), Some("usb1"));
+            assert_eq!(sys.find("002-2.3").as_deref(), Some("usb2"));
+        }
+
+        #[test]
+        fn missing_or_dangling_device_links_are_not_candidates() {
+            let sys = Sysfs::new();
+            assert_eq!(sys.find(TARGET), None);
+            fs::create_dir(sys.net.join("usb0")).unwrap();
+            assert_eq!(sys.find(TARGET), None);
+            symlink(sys.devices.join("1-2.3:1.0"), sys.net.join("usb0/device")).unwrap();
+            assert_eq!(sys.find(TARGET), None);
+        }
+
+        #[test]
+        fn unplugged_interface_is_absent_from_a_fresh_lookup() {
+            let sys = Sysfs::new();
+            sys.add("usb0", "1-2.3:1.0");
+            assert_eq!(sys.find(TARGET).as_deref(), Some("usb0"));
+            fs::remove_dir_all(sys.net.join("usb0")).unwrap();
+            assert_eq!(sys.find(TARGET), None);
+        }
+
+        #[test]
+        fn unsafe_interface_name_is_not_a_candidate() {
+            let sys = Sysfs::new();
+            sys.add("usb0 -x", "1-2.3:1.0");
+            assert_eq!(sys.find(TARGET), None);
         }
     }
 }

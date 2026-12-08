@@ -289,6 +289,18 @@ fn through(argv: Vec<OsString>, target: &Target) -> Result<Vec<OsString>> {
     };
     let program = std::env::current_exe().context("this program's path")?;
     let program = program.to_str().ok_or_else(|| Error::new(Code::Unsupported, "this program's path is not UTF-8"))?;
+    // Installed systems already have the unit-based ProxyCommand used by
+    // their generated SSH configuration. On Linux use that same selector
+    // for Orchard commands, so each proxy invocation resolves the current
+    // interface instead of reusing a name captured before udev renamed it.
+    #[cfg(target_os = "linux")]
+    if target.device.system == Some(System::Installed) {
+        if let Some(unit) = target.device.identity.unit.as_deref()
+            .filter(|unit| unit.len() == 12 && unit.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Ok(ssh::through(argv, &proxy::unit_command(program, unit)));
+        }
+    }
     Ok(ssh::through(argv, &proxy::command(program, interface)))
 }
 
@@ -562,6 +574,91 @@ mod tests {
 
     fn device(system: Option<System>, location: &str) -> Device {
         Device { mode: Mode::Linux, system, location: location.into(), product: None, identity: orchard_usb::Identity::default() }
+    }
+
+    // This is a connection-plan contract, not a live networking test.
+    // Linux can rename an interface between USB discovery and the eventual
+    // ProxyCommand. Rebuilding the plan with the same selected device but
+    // a new interface name should not change the identity used by the proxy.
+    #[cfg(target_os = "linux")]
+    fn installed_proxy(location: &str, unit: &str, interface: &str) -> String {
+        let mut selected = device(Some(System::Installed), location);
+        selected.identity.unit = Some(unit.into());
+        let target = Target {
+            device: selected,
+            console: None,
+            interface: Some(interface.into()),
+        };
+        let alias = alias(unit);
+        let argv = ssh::system(
+            Path::new("identity"),
+            Path::new("known_hosts"),
+            "tablet",
+            ssh::HOST,
+            Some(&alias),
+        );
+        through(argv, &target)
+            .unwrap()
+            .iter()
+            .find_map(|arg| arg.to_str()?.strip_prefix("ProxyCommand=").map(str::to_owned))
+            .expect("a selected USB system has a proxy")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_same_installed_device_keeps_its_proxy_identity_across_a_rename() {
+        let before = installed_proxy("001-2.3", "0123456789ab", "usb0");
+        let after = installed_proxy("001-2.3", "0123456789ab", "enx020000000001");
+        assert_eq!(before, after, "a transient interface name changed the connection plan");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_interface_name_does_not_identify_another_installed_device() {
+        let before = installed_proxy("001-2.3", "0123456789ab", "usb0");
+        let foreign = installed_proxy("001-2.4", "abcdef012345", "usb0");
+        assert_ne!(before, foreign, "the same transient name selected different USB devices");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_installed_system_resolves_by_unit_at_proxy_invocation() {
+        let command = installed_proxy("001-2.3", "0123456789ab", "usb0");
+        assert!(command.ends_with("net-proxy --unit 0123456789ab %h %p"), "{command}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_legacy_installed_system_retains_its_selected_interface() {
+        let target = Target {
+            device: device(Some(System::Installed), "001-2.3"),
+            console: None,
+            interface: Some("usb0".into()),
+        };
+        let argv = ssh::system(Path::new("identity"), Path::new("known_hosts"), "tablet", ssh::HOST, None);
+        let args = through(argv, &target).unwrap();
+        assert!(args.iter().any(|arg| {
+            arg.to_str().is_some_and(|s| s.starts_with("ProxyCommand=") && s.ends_with("net-proxy --interface usb0 %h %p"))
+        }));
+        // A malformed unit must not invoke the special "any" selector.
+        let command = installed_proxy("001-2.3", "any", "usb0");
+        assert!(command.ends_with("net-proxy --interface usb0 %h %p"), "{command}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ram_payload_without_a_unit_retains_its_selected_interface() {
+        let target = Target {
+            device: device(Some(System::Ram), "001-2.3"),
+            console: None,
+            interface: Some("usb0".into()),
+        };
+        let argv = ssh::payload(Path::new("identity"), Path::new("known_hosts"), ssh::HOST, true);
+        let args = through(argv, &target).unwrap();
+        assert!(args.iter().any(|arg| {
+            arg.to_str().is_some_and(|s| s.starts_with("ProxyCommand=") && s.ends_with("net-proxy --interface usb0 %h %p"))
+        }));
+        assert!(args.iter().any(|arg| arg == "StrictHostKeyChecking=yes"));
     }
 
     #[test]
