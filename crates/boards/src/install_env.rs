@@ -14,6 +14,8 @@ use crate::pack::{self, Linux};
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::cpio::{self, Node};
 use orchard_formats::tar;
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io::Read;
 
 /// The kernel command line of the install environment.
@@ -147,6 +149,41 @@ pub fn p105_resize_storage_fence(install_tools: &[u8]) -> Result<Vec<u8>> {
     Ok(built.storage_fence.expect("ARM add-ons always carry the checked storage fence"))
 }
 
+/// Source record inside the distribution-pinned ARMv7 install-tools archive.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Armv7PlatformSource {
+    pub schema: u32,
+    pub orchard_revision: String,
+    pub m1n1: LoaderSource,
+    pub layers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoaderSource {
+    pub revision: String,
+    pub key: String,
+    pub sha256: String,
+}
+
+/// Authenticate the public archive's inventory and read its host-only build
+/// record. Ordinary installs do not require or install this record.
+pub fn p105_resize_tools(install_tools: &[u8]) -> Result<(Vec<u8>, Armv7PlatformSource)> {
+    let tar = gunzip(install_tools, "install-tools.tar.gz")?;
+    let archive = tar::read(&tar).context("install-tools.tar.gz")?;
+    let mut records = archive.files.iter()
+        .filter(|f| f.path.trim_start_matches("./") == "armv7-platform-source.json");
+    let record = records.next().ok_or_else(|| Error::new(Code::NotFound, "missing ARMv7 platform source record"))?;
+    if records.next().is_some() || record.data.len() > 64 << 10 {
+        return Err(Error::new(Code::Format, "ambiguous or oversized ARMv7 platform source record"));
+    }
+    let source = serde_json::from_slice(record.data)
+        .map_err(|e| Error::new(Code::Format, format!("invalid ARMv7 platform source record: {e}")))?;
+    let built = add_on_from_archive(&archive, &Device { ecid: 0, disk_file: false }, Architecture::Arm, None)?;
+    Ok((built.storage_fence.expect("ARM add-ons carry the storage fence"), source))
+}
+
 /// Builds the P105 resize add-on and returns the exact guarded members beside
 /// it. Receipt checks therefore use bytes from the same archive parse as the
 /// packed add-on.
@@ -197,6 +234,15 @@ fn build_add_on_with_key(
 ) -> Result<BuiltAddOn> {
     let tar = gunzip(install_tools, "install-tools.tar.gz")?;
     let archive = tar::read(&tar).context("install-tools.tar.gz")?;
+    add_on_from_archive(&archive, device, architecture, authorized_key)
+}
+
+fn add_on_from_archive(
+    archive: &tar::Archive<'_>,
+    device: &Device,
+    architecture: Architecture,
+    authorized_key: Option<&[u8]>,
+) -> Result<BuiltAddOn> {
     let find = |name: &str| archive.files.iter().find(|f| f.path.trim_start_matches("./") == name).map(|f| f.data);
     if find("run").is_none() {
         return Err(Error::new(

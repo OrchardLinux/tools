@@ -14,10 +14,8 @@ use super::transaction_keys::TransactionKeys;
 use super::transport::SshTransport;
 use crate::exec::{Executor, ReleaseSnapshot};
 use base64::Engine;
-use orchard_boards::data::loaders;
 use orchard_boards::install_env::{self, BootFiles};
 use orchard_boards::release::{self, Receipt};
-use orchard_cache::store::Store;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_device::session::Session as DeviceSession;
 use orchard_usb::install::{Info, Phase};
@@ -35,7 +33,6 @@ const PRODUCT: &str = "iPad2,5";
 const IOS_BUILD: &str = "13G36";
 const CAPACITY_BYTES: u64 = 64_000_000_000;
 const DEVICETREE: &str = "s5l8942x-p105.dtb";
-const M1N1_ASSET: &str = "m1n1-armv7.macho";
 const OBSERVE_WAIT: Duration = Duration::from_secs(180);
 const OBSERVATIONS: usize = 1_200;
 const LINUX_WAIT: Duration = Duration::from_secs(180);
@@ -198,23 +195,6 @@ pub fn bind(
     bind_transaction(&public, target, keys)
 }
 
-/// Resolves and authenticates every public release role before any
-/// transaction key or private materialization is admitted.
-pub fn resolve_public(
-    executor: &Executor,
-    target: &TargetBinding,
-    release_binding: &ReleaseBinding,
-    index: &Receipt,
-) -> Result<PublicRoute> {
-    let store = Store::open(Some(executor.cache()))?;
-    let record = loaders::resolve(&store)?;
-    let loader = record
-        .loaders
-        .get("m1n1")
-        .ok_or_else(|| format_error("the pinned Orchard build has no m1n1 source record"))?;
-    resolve_public_with_loader(executor, target, release_binding, index, loader)
-}
-
 /// Requires the public route to be the same release snapshot retained by the
 /// prepared driver before transaction keys or materialization exist.
 pub fn require_snapshot(public: &PublicRoute, snapshot: &ReleaseSnapshot) -> Result<()> {
@@ -246,12 +226,13 @@ pub fn require_snapshot(public: &PublicRoute, snapshot: &ReleaseSnapshot) -> Res
     require_receipt(m1n1, &public.m1n1, "P105 m1n1")
 }
 
-fn resolve_public_with_loader(
+/// Resolves every public role and authenticates its build from the pinned
+/// release alone, before creating transaction keys or private material.
+pub fn resolve_public(
     executor: &Executor,
     target: &TargetBinding,
     release_binding: &ReleaseBinding,
     index: &Receipt,
-    loader: &loaders::Loader,
 ) -> Result<PublicRoute> {
     qualified_target(target)?;
     if !valid_revision(&release_binding.orchard_recovery_revision)
@@ -293,31 +274,20 @@ fn resolve_public_with_loader(
         ));
     }
 
-    let revision = loader.revision.as_deref().ok_or_else(|| {
-        format_error("the pinned m1n1 source record has no full upstream revision")
-    })?;
-    let files: Vec<_> = loader
-        .files
-        .iter()
-        .filter(|file| file.asset == M1N1_ASSET)
-        .collect();
-    let [file] = files.as_slice() else {
-        return Err(format_error(format!(
-            "the pinned m1n1 source record needs exactly one {M1N1_ASSET}"
-        )));
-    };
-    if !valid_revision(revision)
-        || !valid_sha(&loader.key)
-        || !valid_sha(&file.sha256)
-        || file.sha256 != m1n1.sha256
+    let boot = install_env::boot_files(&layer_bytes, DEVICETREE)?;
+    let (storage_fence, source) = install_env::p105_resize_tools(&tools_bytes)?;
+    if source.schema != 1
+        || source.orchard_revision != release_binding.orchard_recovery_revision
+        || source.layers.get(&platform.name) != Some(&platform_layer.sha256)
+        || !valid_revision(&source.m1n1.revision)
+        || !valid_sha(&source.m1n1.key)
+        || source.m1n1.sha256 != m1n1.sha256
     {
         return Err(changed(
-            "the released m1n1 differs from its pinned source provenance",
+            "the ARMv7 recovery build, platform layer or m1n1 differs from its release provenance",
         ));
     }
 
-    let boot = install_env::boot_files(&layer_bytes, DEVICETREE)?;
-    let storage_fence = install_env::p105_resize_storage_fence(&tools_bytes)?;
     if sha256(&storage_fence) != release_binding.storage_fence_sha256 {
         return Err(changed(
             "the released P105 storage fence differs from the resize release",
@@ -328,14 +298,14 @@ fn resolve_public_with_loader(
         target: target.clone(),
         name: "p105-resize-linux".into(),
         orchard_repository: "OrchardLinux/orchard".into(),
-        orchard_revision: release_binding.orchard_recovery_revision.clone(),
+        orchard_revision: source.orchard_revision,
         index,
         release: release_receipt,
         platform_layer,
         install_tools,
         m1n1,
-        m1n1_revision: revision.into(),
-        m1n1_source_key: loader.key.clone(),
+        m1n1_revision: source.m1n1.revision,
+        m1n1_source_key: source.m1n1.key,
         devicetree: member_binding("boot/p105.dtb", 0o644, &boot.tree),
         storage_fence: member_binding("install/storage-fence", 0o755, &storage_fence),
     })
@@ -1257,10 +1227,13 @@ mod tests {
     }
 
     fn release_fixture(swapped_roles: bool, storage_fence: bool) -> ReleaseFixture {
+        release_fixture_with(swapped_roles, storage_fence, |_| {})
+    }
+
+    fn release_fixture_with(swapped_roles: bool, storage_fence: bool, edit_source: impl FnOnce(&mut serde_json::Value)) -> ReleaseFixture {
         let temporary = tempfile::tempdir().unwrap();
         let release_path = temporary.path().join("release-armv7.toml");
         let cache = temporary.path().join("cache");
-        fs::create_dir_all(cache.join("data")).unwrap();
         let (events, _) = std::sync::mpsc::channel();
         let executor = Executor::new(None, &cache, events);
 
@@ -1286,15 +1259,25 @@ mod tests {
         if storage_fence {
             tool_names.push("storage-fence");
         }
-        let tools_files: Vec<(&str, &[u8])> = tool_names
+        let m1n1 = macho_arm();
+        let mut source = serde_json::json!({
+            "schema": 1, "orchard_revision": "6".repeat(40),
+            "m1n1": {"revision": "c".repeat(40), "key": "b".repeat(64), "sha256": sha256(&m1n1)},
+            "layers": {"armv7": sha256(&layer)},
+        });
+        edit_source(&mut source);
+        let source_bytes = serde_json::to_vec(&source).unwrap();
+        let mut tools_files: Vec<(&str, &[u8])> = tool_names
             .iter()
             .map(|name| (*name, &b"tool bytes\n"[..]))
             .collect();
+        if !source.is_null() {
+            tools_files.push(("armv7-platform-source.json", &source_bytes));
+        }
         let tools = targz(&tools_files);
-        let m1n1 = macho_arm();
         let layer_receipt = write_receipt(temporary.path(), "layer.tar.gz", &layer);
         let tools_receipt = write_receipt(temporary.path(), "install-tools.tar.gz", &tools);
-        let m1n1_receipt = write_receipt(temporary.path(), M1N1_ASSET, &m1n1);
+        let m1n1_receipt = write_receipt(temporary.path(), "m1n1-armv7.macho", &m1n1);
         let (platform_receipt, install_receipt) = match swapped_roles {
             true => (&tools_receipt, &layer_receipt),
             false => (&layer_receipt, &tools_receipt),
@@ -1318,25 +1301,6 @@ mod tests {
         );
         fs::write(&index_path, index_text.as_bytes()).unwrap();
         let index = receipt_for_path(&index_path, index_text.as_bytes());
-
-        let loader = loaders::Loader {
-            key: "b".repeat(64),
-            revision: Some("c".repeat(40)),
-            files: vec![loaders::File {
-                asset: M1N1_ASSET.into(),
-                sha256: m1n1_receipt.sha256.clone(),
-            }],
-        };
-        let record = loaders::Record {
-            release: "test-release".into(),
-            checked: 1,
-            loaders: std::collections::BTreeMap::from([("m1n1".into(), loader)]),
-        };
-        fs::write(
-            cache.join("data/loaders.json"),
-            serde_json::to_vec(&record).unwrap(),
-        )
-        .unwrap();
 
         let mut blob = Vec::new();
         blob.extend_from_slice(&11u32.to_be_bytes());
@@ -1622,6 +1586,21 @@ mod tests {
             binding.boot_payload_sha256,
             journal::linux_route_boot_payload_sha256(&fixture.target, &binding).unwrap()
         );
+    }
+
+    #[test]
+    fn preflight_rejects_missing_or_swapped_platform_source() {
+        use serde_json::{Value, json};
+        for edit in [
+            (|s: &mut Value| *s = Value::Null) as fn(&mut Value),
+            |s| s["orchard_revision"] = json!("7".repeat(40)),
+            |s| s["m1n1"]["sha256"] = json!("a".repeat(64)),
+            |s| s["layers"]["armv7"] = json!("a".repeat(64)),
+            |s| s["m1n1"]["revision"] = json!("main"),
+        ] {
+            let f = release_fixture_with(false, true, edit);
+            assert!(resolve_public(&f.executor, &f.target, &f.release, &f.index).is_err());
+        }
     }
 
     #[test]
