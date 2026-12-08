@@ -569,7 +569,7 @@ fn board_notice(name: &str) -> Div {
 
 /// Rows 2 to 4 (and the launcher's 14.2, 14.3): one device, in whatever
 /// mode it is in; `view` says what comes next.
-fn found(app: orchard_flow::App, one_app: bool, version: Option<Div>, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
+fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
     let (name, os) = kind(device);
     let sys = orchard_flow::system_name();
     if view.next == Next::VersionUnsupported {
@@ -583,9 +583,7 @@ fn found(app: orchard_flow::App, one_app: bool, version: Option<Div>, device: &D
     // The one app: the device was found already, and the system chosen;
     // this is the step that makes room for it.
     let room = matches!(view.next, Next::RoomAfterRestart | Next::RoomWithHelperApp | Next::RoomGuided | Next::RoomFromDfu);
-    // (A link has no "Choose a system" before it: Found stays the device's,
-    // with the system's version on it.)
-    let make_room = one_app && room && version.is_none();
+    let make_room = one_app && room;
     let mut header = if make_room {
         div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Make room for {sys}")))
     } else {
@@ -627,7 +625,7 @@ fn found(app: orchard_flow::App, one_app: bool, version: Option<Div>, device: &D
     if view.can_make_room {
         next = next.child(paragraph("If the storage isn't split yet, make room first."));
     }
-    let mut column = column().child(header).children(version).child(next);
+    let mut column = column().child(header).child(next);
     if view.can_continue {
         let mut actions = div().flex().flex_row().items_center().gap(px(12.)).child(primary("continue", "Continue", 18., 9., Event::Continue, cx));
         if view.can_skip {
@@ -969,7 +967,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 let choice = view.helpers.iter().find(|c| c.value == helper).copied();
                 let (selected, available) = choice.map_or((false, false), |c| (c.selected, c.available));
                 if !available {
-                    greyed.push(at);
+                    greyed.push((at, choice.and_then(|c| c.why).unwrap_or(rules::Unavailable::Device)));
                 }
                 segments = segments.child(segment(at, id, text, selected, available, Options { helper: Some(helper), ..options.clone() }, cx));
             }
@@ -987,7 +985,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 let choice = view.starts.iter().find(|c| c.value == start).copied();
                 let (selected, available) = choice.map_or((false, false), |c| (c.selected, c.available));
                 if !available {
-                    greyed.push(at);
+                    greyed.push((at, choice.and_then(|c| c.why).unwrap_or(rules::Unavailable::Device)));
                 }
                 segments = segments.child(segment(at, id, text, selected, available, Options { start: Some(start), ..options.clone() }, cx));
             }
@@ -1011,7 +1009,20 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
     };
     let title = div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Options");
     // Under the greyed choice, over what follows.
-    let tip = installer.options_tip.filter(|at| greyed.contains(at)).map(|at| {
+    // Why it is greyed: the model itself, the version of iOS it runs, or
+    // pwned DFU mode.
+    let (_, os) = kind(&device);
+    let why_text = |why: rules::Unavailable| match why {
+        rules::Unavailable::Device => format!("Not available for {}", device.name),
+        rules::Unavailable::Version => match device.os {
+            OsVersion::Exact(v) => format!("Not available for {os} {v}"),
+            OsVersion::AtLeast15 => format!("Not available for {os} 15 or later"),
+            OsVersion::Below15 => format!("Not available for {os} 12 to 14"),
+            OsVersion::Unknown => format!("Not available for this {os} version"),
+        },
+        rules::Unavailable::PwnedDfu => "Not available from pwned DFU mode".to_owned(),
+    };
+    let tip = installer.options_tip.and_then(|at| greyed.iter().find(|(g, _)| *g == at).copied()).map(|(at, why)| {
         gpui::deferred(
             div()
                 .absolute()
@@ -1025,7 +1036,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 .text_size(px(12.))
                 .text_color(c(TEXT))
                 .whitespace_nowrap()
-                .child(format!("Not available for {}", device.name)),
+                .child(why_text(why)),
         )
         .with_priority(2)
     });
@@ -1153,8 +1164,7 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         (State::Connect, _) => connect(installer.flow.unresponsive, installer.started.elapsed().as_secs_f32()).into_any_element(),
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
-            let version = crate::one_app::link_version(installer, cx);
-            found(installer.app, installer.flow.one_app, version, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
+            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
         }
         (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {

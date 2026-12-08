@@ -961,7 +961,11 @@ impl Flow {
     /// Whether Found asks Install or Start a system (the one app, before
     /// the user chose, a device out of DFU mode).
     pub fn asks_install_or_start(&self) -> bool {
-        self.one_app && self.only_system.is_none() && self.app.is_none() && matches!(self.state, State::Found { mode, .. } if !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu))
+        // A link's Found offers Install alone (with its system's version), in
+        // any mode; otherwise a device in DFU mode starts what's installed.
+        self.one_app
+            && self.app.is_none()
+            && matches!(self.state, State::Found { mode, .. } if self.only_system.is_some() || !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu))
     }
 
     /// The system the list shows selected on "Choose a system", and the
@@ -1230,7 +1234,6 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 let wanted = flow.channel.unwrap_or_default();
                 let channel = if system.channels.contains(&wanted) { wanted } else { system.channels.first().copied().unwrap_or_default() };
                 let chosen = Chosen { id: system.id.clone(), channel };
-                flow.app = Some(App::Installer);
                 return use_system(flow, chosen);
             }
             if let State::ChooseDistribution { selected, channel, .. } = &mut flow.state {
@@ -1257,11 +1260,18 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             let device = flow.state.device().cloned().expect("a device");
             let mode = flow.ctx().at.unwrap_or(UsbMode::Normal);
             flow.app = Some(App::Installer);
+            // A link's system is chosen already: making room comes next.
+            if flow.only_system.is_some() {
+                let (state, effects) = found(device, mode);
+                flow.state = state;
+                out.extend(effects);
+                return (flow, out);
+            }
             let (selected, channel) = flow.distribution_start();
             flow.state = State::ChooseDistribution { device, mode, selected, channel };
             return (flow, out);
         }
-        Event::StartSystem if flow.asks_install_or_start() => {
+        Event::StartSystem if flow.asks_install_or_start() && flow.only_system.is_none() => {
             flow.app = Some(App::Launcher);
             return step_inner(App::Launcher, flow, Event::Continue);
         }

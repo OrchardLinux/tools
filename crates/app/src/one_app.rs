@@ -218,16 +218,23 @@ fn actions() -> Div {
     div().flex().flex_row().items_center().gap(px(12.))
 }
 
-/// Found (one app): the device, then Install or Start a system.
-pub fn install_or_start(device: &Device, mode: UsbMode, cx: &mut Context<Installer>) -> AnyElement {
+/// Found (one app): the device, then Install or Start a system. A link's:
+/// the device, its system's version, and Install alone.
+pub fn install_or_start(device: &Device, mode: UsbMode, version: Option<Div>, cx: &mut Context<Installer>) -> AnyElement {
     let (name, _) = kind(device);
     let mut line = div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(model_text(device))).child(badge("supported", BLUE));
     if let Some(word) = mode_word(mode) {
         line = line.child(badge(word, AMBER));
     }
+    let link = version.is_some();
+    let mut buttons = actions().child(primary("install", "Install", 18., 9., Event::Install, cx));
+    if !link {
+        buttons = buttons.child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx));
+    }
     column()
         .child(div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line))
-        .child(actions().child(primary("install", "Install", 18., 9., Event::Install, cx)).child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx)))
+        .children(version)
+        .child(buttons)
         .into_any_element()
 }
 
@@ -305,7 +312,10 @@ pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option
     }
     let state = installer.flow.state.clone();
     Some(match &state {
-        State::Found { device, mode, confirm_skip: false, restart: false } if installer.flow.asks_install_or_start() => install_or_start(device, *mode, cx),
+        State::Found { device, mode, confirm_skip: false, restart: false } if installer.flow.asks_install_or_start() => {
+            let version = link_version(installer, cx);
+            install_or_start(device, *mode, version, cx)
+        }
         State::ChooseDistribution { selected, channel, .. } => choose_distribution(installer, *selected, *channel, cx),
         State::ChooseSystem { entries, selected, .. } => start_a_system(installer, entries, *selected, cx),
         State::NothingInstalled { device } => nothing_installed(device, cx),

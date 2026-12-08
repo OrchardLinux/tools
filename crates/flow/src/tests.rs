@@ -2159,7 +2159,7 @@ fn a_system_without_a_dev_channel_takes_stable_and_refuses_dev() {
 }
 
 #[test]
-fn a_link_chooses_its_system_and_found_is_the_installers() {
+fn a_link_chooses_its_system_and_install_goes_straight_to_making_room() {
     let mut flow = Flow { one_app: true, only_system: Some("omarchy-a".into()), ..Flow::new() };
     let mut effects = Vec::new();
     for event in [Event::Started, Event::Systems(systems()), seen(on(ipad6(), "16.5"), UsbMode::Normal)] {
@@ -2172,18 +2172,28 @@ fn a_link_chooses_its_system_and_found_is_the_installers() {
     for asset in assets::FROM_SYSTEM {
         assert!(fetches(&effects).contains(&asset), "{asset:?} once the link's system is in");
     }
-    // Found as the installer's, with its check: no Install or Start, no "Choose a system".
+    // Found: Install (with the version; no Start a system).
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::InstallOrStart);
+    assert_eq!(device.glyph, Glyph::Check);
+    let (same, e) = step(App::Installer, flow.clone(), Event::StartSystem);
+    assert!(e.is_empty());
+    assert_eq!(same.state, flow.state);
+    // Install: making room, no "Choose a system".
+    let (flow, _) = step(App::Installer, flow, Event::Install);
     let (device, kind) = view_flow(App::Installer, &flow);
     assert_eq!(kind, ScreenKind::Found);
-    assert_eq!(device.glyph, Glyph::Check);
-    assert!(!flow.asks_install_or_start());
-    let (flow, e) = step(App::Installer, flow, Event::Install);
-    assert!(e.is_empty());
-    assert!(matches!(flow.state, State::Found { .. }));
-    // Continue makes room, as the installer always did.
+    assert_eq!(device.glyph, Glyph::None);
+    assert_eq!(flow.app, Some(App::Installer));
     let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert!(matches!(flow.state, State::DfuAgain { .. }));
     assert!(e.contains(&Effect::EnterRecovery(ipad6().id)));
+    // In DFU mode too, a link's Found offers Install.
+    let mut dfu_flow = Flow { one_app: true, only_system: Some("omarchy-a".into()), ..Flow::new() };
+    for event in [Event::Started, Event::Systems(systems()), dfu(ipad6())] {
+        dfu_flow = step(App::Installer, dfu_flow, event).0;
+    }
+    assert_eq!(view_flow(App::Installer, &dfu_flow).1, ScreenKind::InstallOrStart);
 }
 
 #[test]
@@ -2249,4 +2259,19 @@ fn the_terminal_and_the_old_programs_never_ask() {
     let (flow, e) = step(App::Installer, flow, Event::Install);
     assert!(e.is_empty());
     assert!(matches!(flow.state, State::Found { .. }));
+}
+
+#[test]
+fn a_greyed_choice_says_whether_the_model_the_version_or_pwned_dfu_is_why() {
+    use rules::{helper_unavailable, start_unavailable, Unavailable};
+    let ipad = on(ipad6(), "16.5");
+    // checkra1n and Amethyst work on this model, not on iPadOS 16.5.
+    assert_eq!(helper_unavailable(&ipad, Helper::Checkra1n), Some(Unavailable::Version));
+    assert_eq!(helper_unavailable(&ipad, Helper::Amethyst), Some(Unavailable::Version));
+    assert_eq!(helper_unavailable(&ipad, Helper::Palera1n), None);
+    // Only Dopamine gets into an iPhone XR: palera1n is the model's limit.
+    assert_eq!(helper_unavailable(&on(xr(), "17.0"), Helper::Palera1n), Some(Unavailable::Device));
+    assert_eq!(start_unavailable(&xr(), Start::Palera1n, false), Some(Unavailable::Device));
+    assert_eq!(start_unavailable(&ipad6(), Start::Palera1n, true), Some(Unavailable::PwnedDfu));
+    assert_eq!(start_unavailable(&ipad6(), Start::Ibss, true), None);
 }
