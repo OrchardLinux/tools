@@ -709,13 +709,6 @@ impl Installer {
                     let leaving = (1. - e / 0.5).max(0.);
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
-                } else if !old.pair && !current.pair && old.visible == current.visible {
-                    // The same device: its frame and shadow stay solid, and only
-                    // the old screen and glyph fade out over the new look (gpui
-                    // fades every shape on its own, so fading whole drawings
-                    // made the device dip and its layers show through).
-                    let screen = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(1. - e).child(device::screen_only(&old, seconds));
-                    strip = strip.child(place(&current, 0., 1.)).child(screen);
                 } else {
                     strip = strip.child(place(&old, 0., 1. - e)).child(place(&current, 0., e));
                 }
@@ -949,19 +942,7 @@ impl Installer {
         let column = screens::text_column(self, kind, cx);
         // The design's text column: 440 px beside the device, 816 px without it.
         let width = if device_view.visible { 440. } else { 816. };
-        // The slide in whole screen pixels (fractions blur the text as it
-        // moves), and the fade as a cover in the window's colour going away:
-        // gpui fades each shape on its own, so fading the column itself
-        // blended its overlapping boxes wrong for a moment.
-        let scale = window.scale_factor();
-        let dx = (dx * scale).round() / scale;
-        let mut slot = div().w(px(width)).flex_none().relative().left(px(dx)).child(column);
-        if opacity < 1. {
-            let mut cover = c(WINDOW);
-            cover.a = 1. - opacity;
-            slot = slot.child(div().absolute().left(px(-40.)).right(px(-40.)).top(px(-40.)).bottom(px(-40.)).bg(cover));
-        }
-        body = body.child(slot);
+        body = body.child(div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column));
         IN_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
         let overlay = screens::overlay(self, cx);
         IN_DIALOG.store(false, std::sync::atomic::Ordering::Relaxed);
