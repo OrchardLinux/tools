@@ -1268,6 +1268,20 @@ struct KdfuProgressReceipt {
     receipt_sha256: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KdfuProgressAnchor {
+    kind: String,
+    schema: u32,
+    operation: Operation,
+    ios_identity_receipt_sha256: String,
+    request_sha256: String,
+    completed_boundary: KdfuBoundary,
+    progress_receipt_sha256: String,
+    previous_anchor_sha256: Option<String>,
+    receipt_sha256: String,
+}
+
 struct KdfuTrace {
     boundary: KdfuBoundary,
     kloader_upload: Option<KdfuUploadEvidence>,
@@ -2055,6 +2069,20 @@ fn persist_progress_receipt(
     trace: &KdfuTrace,
     previous_receipt_sha256: Option<&str>,
 ) -> Result<String> {
+    let previous_anchor =
+        open_progress_anchor(records, operation, ios_identity_receipt_sha256, request)?;
+    match (&previous_anchor, previous_receipt_sha256) {
+        (None, None) => {}
+        (Some(anchor), Some(previous))
+            if anchor.progress_receipt_sha256 == previous
+                && Some(anchor.completed_boundary)
+                    == previous_progress_boundary(trace.boundary) => {}
+        _ => {
+            return Err(changed(
+                "the Linux kDFU progress anchor differs from its receipt chain",
+            ))
+        }
+    }
     let receipt = KdfuProgressReceipt {
         kind: "orchard.external-resize-linux-kdfu-progress.v1".into(),
         schema: 1,
@@ -2075,6 +2103,25 @@ fn persist_progress_receipt(
         &bytes,
     )?;
     let retained: KdfuProgressReceipt = decode_receipt(&bytes, "Linux kDFU progress")?;
+    let anchor = KdfuProgressAnchor {
+        kind: "orchard.external-resize-linux-kdfu-progress-anchor.v1".into(),
+        schema: 1,
+        operation,
+        ios_identity_receipt_sha256: ios_identity_receipt_sha256.into(),
+        request_sha256: request.sha256.clone(),
+        completed_boundary: retained.completed_boundary,
+        progress_receipt_sha256: retained.receipt_sha256.clone(),
+        previous_anchor_sha256: previous_anchor.map(|anchor| anchor.receipt_sha256),
+        receipt_sha256: String::new(),
+    };
+    validate_progress_anchor(&anchor, operation, ios_identity_receipt_sha256, request)?;
+    let anchor_bytes = encode_receipt(&anchor)?;
+    persist_replaceable_receipt(records, &progress_anchor_name(operation), &anchor_bytes)?;
+    let retained_anchor: KdfuProgressAnchor =
+        decode_receipt(&anchor_bytes, "Linux kDFU progress anchor")?;
+    if retained_anchor.progress_receipt_sha256 != retained.receipt_sha256 {
+        return Err(changed("the Linux kDFU progress anchor changed"));
+    }
     Ok(retained.receipt_sha256)
 }
 
@@ -2115,7 +2162,70 @@ fn open_progress_chain(
             receipt_sha256: receipt.receipt_sha256,
         });
     }
+    let anchor = open_progress_anchor(records, operation, ios_identity_receipt_sha256, request)?;
+    match (&retained, &anchor) {
+        (None, None) => {}
+        (Some(progress), Some(anchor))
+            if anchor.completed_boundary == progress.trace.boundary
+                && anchor.progress_receipt_sha256 == progress.receipt_sha256 => {}
+        _ => return Err(changed("the Linux kDFU progress high-water anchor changed")),
+    }
     Ok(retained)
+}
+
+fn open_progress_anchor(
+    records: &Path,
+    operation: Operation,
+    ios_identity_receipt_sha256: &str,
+    request: &LinuxKdfuRequest,
+) -> Result<Option<KdfuProgressAnchor>> {
+    let name = progress_anchor_name(operation);
+    if !receipt_exists(records, &name)? {
+        return Ok(None);
+    }
+    let bytes = read_receipt(records, &name)?;
+    let anchor: KdfuProgressAnchor = decode_receipt(&bytes, "Linux kDFU progress anchor")?;
+    validate_progress_anchor(&anchor, operation, ios_identity_receipt_sha256, request)?;
+    Ok(Some(anchor))
+}
+
+fn validate_progress_anchor(
+    anchor: &KdfuProgressAnchor,
+    operation: Operation,
+    ios_identity_receipt_sha256: &str,
+    request: &LinuxKdfuRequest,
+) -> Result<()> {
+    if anchor.kind != "orchard.external-resize-linux-kdfu-progress-anchor.v1"
+        || anchor.schema != 1
+        || anchor.operation != operation
+        || anchor.ios_identity_receipt_sha256 != ios_identity_receipt_sha256
+        || anchor.request_sha256 != request.sha256
+        || !KDFU_PROGRESS_BOUNDARIES.contains(&anchor.completed_boundary)
+    {
+        return Err(changed(
+            "the durable Linux kDFU progress anchor names another request",
+        ));
+    }
+    require_sha(
+        &anchor.ios_identity_receipt_sha256,
+        "admitted iOS identity receipt",
+    )?;
+    require_sha(
+        &anchor.progress_receipt_sha256,
+        "Linux kDFU progress receipt anchor",
+    )?;
+    if let Some(previous) = &anchor.previous_anchor_sha256 {
+        require_sha(previous, "previous Linux kDFU progress anchor")?;
+    }
+    Ok(())
+}
+
+fn previous_progress_boundary(boundary: KdfuBoundary) -> Option<KdfuBoundary> {
+    let at = KDFU_PROGRESS_BOUNDARIES
+        .iter()
+        .position(|candidate| *candidate == boundary)?;
+    at.checked_sub(1)
+        .and_then(|previous| KDFU_PROGRESS_BOUNDARIES.get(previous).copied())
 }
 
 fn validate_progress_receipt(
@@ -2404,6 +2514,10 @@ fn progress_receipt_name(operation: Operation, boundary: KdfuBoundary) -> String
     )
 }
 
+fn progress_anchor_name(operation: Operation) -> String {
+    format!("linux-kdfu-{}-progress-anchor.json", operation.as_str())
+}
+
 fn boundary_name(boundary: KdfuBoundary) -> &'static str {
     match boundary {
         KdfuBoundary::IntentPersisted => "intent-persisted",
@@ -2524,6 +2638,43 @@ fn persist_receipt(records: &Path, name: &str, bytes: &[u8]) -> Result<()> {
             Err(error) => return Err(Error::from(error).context(target.display())),
         }
         fs::remove_file(&temporary).context(temporary.display())?;
+        File::open(records)?.sync_all().context(records.display())?;
+        if read_private_receipt_file(&target)? != bytes {
+            return Err(changed(format!("the durable {name} readback changed")));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn persist_replaceable_receipt(records: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    validate_receipt_directory(records)?;
+    let target = records.join(name);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            let _ = read_private_receipt_file(&target)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::from(error).context(target.display())),
+    }
+    let sequence = RECEIPT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    let temporary = records.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        let mut file = options.open(&temporary).context(temporary.display())?;
+        file.write_all(bytes).context(temporary.display())?;
+        file.sync_all().context(temporary.display())?;
+        validate_receipt_file(&temporary, &file, bytes.len() as u64, 1)?;
+        fs::rename(&temporary, &target).context(target.display())?;
         File::open(records)?.sync_all().context(records.display())?;
         if read_private_receipt_file(&target)? != bytes {
             return Err(changed(format!("the durable {name} readback changed")));
@@ -3871,6 +4022,11 @@ mod tests {
             trace.boundary = *boundary;
             previous = persist_test_progress(&run, &request, &trace, Some(&previous));
         }
+        fs::remove_file(run.join(progress_receipt_name(
+            Operation::LinuxPreflight,
+            KdfuBoundary::TransitionArmed,
+        )))
+        .unwrap();
         drop(store);
 
         let mut reopened = entry::Store::open_or_create(&run, &binding).unwrap();
@@ -3894,9 +4050,67 @@ mod tests {
             )
             .unwrap_err()
             .code,
-            Code::Refused
+            Code::DeviceChanged
         );
         assert!(!*observed.borrow());
+        assert!(transport.calls.into_inner().is_empty());
+    }
+
+    #[test]
+    fn older_progress_anchor_never_reopens_a_safe_dispatch_prefix() {
+        let (_temporary, run, binding, material, pins) = kdfu_fixture();
+        let request = kdfu_request(&binding, &material, &pins);
+        let mut store = entry::Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbss, &request.sha256)
+            .unwrap();
+        let mut trace = KdfuTrace::intent();
+        let mut previous = persist_test_progress(&run, &request, &trace, None);
+        let mut older_anchor = None;
+        for boundary in &KDFU_PROGRESS_BOUNDARIES[1..] {
+            if *boundary >= KdfuBoundary::KloaderUploaded {
+                trace.kloader_upload = Some(reused_upload(
+                    &request.remote_kloader,
+                    0o700,
+                    &request.kloader,
+                ));
+            }
+            if *boundary >= KdfuBoundary::IbssUploaded {
+                trace.ibss_upload = Some(reused_upload(&request.remote_ibss, 0o600, &request.ibss));
+            }
+            trace.boundary = *boundary;
+            previous = persist_test_progress(&run, &request, &trace, Some(&previous));
+            if *boundary == KdfuBoundary::CompleteInventoryVerified {
+                older_anchor = Some(
+                    fs::read(run.join(progress_anchor_name(Operation::LinuxPreflight))).unwrap(),
+                );
+            }
+        }
+        fs::write(
+            run.join(progress_anchor_name(Operation::LinuxPreflight)),
+            older_anchor.unwrap(),
+        )
+        .unwrap();
+        drop(store);
+
+        let mut reopened = entry::Store::open_or_create(&run, &binding).unwrap();
+        let mut transport = FakeKdfuTransport::default();
+        let error = enter_linux_kdfu_with(
+            &mut reopened,
+            &binding,
+            Operation::LinuxPreflight,
+            D,
+            &run,
+            &material,
+            pins,
+            &mut transport,
+            |_| Ok(locked("unexpected", kdfu_device())),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::DeviceChanged);
+        assert!(error.to_string().contains("high-water anchor"), "{error}");
         assert!(transport.calls.into_inner().is_empty());
     }
 
