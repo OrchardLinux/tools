@@ -1369,7 +1369,7 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
             ));
         }
         let mut actions = Vec::new();
-        for call in &entry.calls {
+        for (index, call) in entry.calls.iter().enumerate() {
             require_sha(&call.request_sha256, "entry call request")?;
             if call.calls != 1 || actions.contains(&call.action) {
                 return Err(format_error("the route-entry call inventory is invalid"));
@@ -1385,6 +1385,15 @@ fn validate_stored(stored: &Stored, binding: &RunBinding) -> Result<()> {
                     )?;
                 }
                 _ => return Err(format_error("the route-entry call evidence is invalid")),
+            }
+            if index > 0
+                && entry.calls[..index].iter().any(|prior| {
+                    prior.state != CallState::Observed || prior.evidence_sha256.is_none()
+                })
+            {
+                return Err(format_error(
+                    "the route-entry action begins before its prior call completed",
+                ));
             }
         }
         if !action_inventory(entry.operation).starts_with(&actions) {
@@ -1603,6 +1612,15 @@ fn require_action(entry: &EntryRecord, action: EntryAction) -> Result<()> {
     }
     if inventory.get(entry.calls.len()) != Some(&action) {
         return Err(format_error("the route-entry action order is invalid"));
+    }
+    if entry
+        .calls
+        .iter()
+        .any(|call| call.state != CallState::Observed || call.evidence_sha256.is_none())
+    {
+        return Err(refused(
+            "the prior recovery entry call has not been observed",
+        ));
     }
     Ok(())
 }
@@ -2709,6 +2727,45 @@ mod tests {
         assert_eq!(
             store
                 .begin_call(linux, EntryAction::KloaderIbss, C)
+                .unwrap(),
+            CallDisposition::Dispatch
+        );
+    }
+
+    #[test]
+    fn linux_recovery_start_requires_an_observed_kdfu_call() {
+        let (_temporary, run) = directory();
+        let binding = binding();
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbss, A)
+            .unwrap();
+        assert_eq!(
+            store
+                .begin_call(handle, EntryAction::StartLinuxRecovery, B)
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
+        drop(store);
+
+        let mut reopened = Store::open_or_create(&run, &binding).unwrap();
+        let handle = reopened.start(Operation::LinuxPreflight).unwrap();
+        assert_eq!(
+            reopened
+                .begin_call(handle, EntryAction::StartLinuxRecovery, B)
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
+        reopened.resume_interrupted_linux_kdfu(handle, A).unwrap();
+        reopened
+            .observe_call(handle, EntryAction::KloaderIbss, C)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .begin_call(handle, EntryAction::StartLinuxRecovery, B)
                 .unwrap(),
             CallDisposition::Dispatch
         );
