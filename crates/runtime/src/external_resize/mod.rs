@@ -6,6 +6,7 @@ pub mod entry;
 pub mod journal;
 pub mod launch_receipt;
 pub mod native_dispatch;
+pub mod native_dispatch_ledger;
 pub mod native_materialization;
 pub mod native_materializer;
 pub mod native_provider;

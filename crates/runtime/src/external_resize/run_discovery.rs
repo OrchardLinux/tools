@@ -72,6 +72,7 @@ pub struct RunLease {
     journal_directory: PathBuf,
     record: RegistryRecord,
     disposition: RunDisposition,
+    native_dispatch_initialization_available: bool,
     _lock: File,
 }
 
@@ -98,6 +99,11 @@ impl RunLease {
         self.disposition
     }
 
+    pub(crate) fn take_native_dispatch_initialization(&mut self) -> bool {
+        self.disposition == RunDisposition::New
+            && std::mem::take(&mut self.native_dispatch_initialization_available)
+    }
+
     /// Retains this run for installed-system qualification. Only a capability
     /// issued by the completed journal can make this transition.
     pub fn mark_completed(&mut self, completed: &CompletedRunReceipt) -> Result<()> {
@@ -115,6 +121,7 @@ impl RunLease {
         persist(&self.registry_directory, &next)?;
         self.record = next;
         self.disposition = RunDisposition::ResumeQualification;
+        self.native_dispatch_initialization_available = false;
         Ok(())
     }
 }
@@ -208,6 +215,7 @@ pub fn open_or_create(
         journal_directory,
         record,
         disposition,
+        native_dispatch_initialization_available: disposition == RunDisposition::New,
         _lock: lock,
     })
 }

@@ -148,7 +148,7 @@ pub enum NativeCall {
     Bootx,
 }
 
-const CALLS: [NativeCall; 8] = [
+pub(crate) const CALLS: [NativeCall; 8] = [
     NativeCall::SetBlue,
     NativeCall::SendRamdisk,
     NativeCall::CommitRamdisk,
@@ -1881,11 +1881,13 @@ mod tests {
         self, EntryAction, NativeRecoveryObservation, NativeSessionEvidence, Store as EntryStore,
     };
     use crate::external_resize::journal::{
-        linux_boot_payload_sha256, ContentReceipt, LinuxRouteBinding, NativeInputsBinding,
-        NativeMaterializationBinding, NativePublicKeyBinding, Operation, ProviderBinding,
-        ReleaseBinding, RouteBinding, RunBinding,
+        linux_boot_payload_sha256, CompletedRunReceipt, ContentReceipt, LinuxRouteBinding,
+        NativeInputsBinding, NativeMaterializationBinding, NativePublicKeyBinding, Operation,
+        ProviderBinding, ReleaseBinding, RouteBinding, RunBinding,
     };
     use crate::external_resize::native_materialization::Inputs;
+    use crate::external_resize::native_dispatch_ledger::Store as DurableLedger;
+    use crate::external_resize::run_discovery::{self, RunDisposition, RunPurpose};
     use orchard_boards::release::Receipt;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -2775,6 +2777,181 @@ mod tests {
                 .filter(|event| *event == "command:bootx")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn durable_ledger_restarts_at_handoff_and_reopens_the_terminal_prefix() {
+        let fixture = fixture();
+        let mut binding = run_binding(&fixture);
+        let state = fixture._temporary.path().join("dispatch-state");
+        let mut lease = run_discovery::open_or_create(
+            &state,
+            &binding.target,
+            RunPurpose::InstallAndQualify,
+        )
+        .unwrap();
+        binding.run_id = lease.run_id().into();
+        let (events, mut recovery, mut native) = transports(&fixture);
+
+        let mut ledger = DurableLedger::open_or_create(&mut lease, &binding).unwrap();
+        assert_eq!(
+            DurableLedger::open_or_create(&mut lease, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Locked
+        );
+        let first = dispatch(
+            &fixture.provider,
+            &fixture.materialization,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+            Confirmations::default(),
+            &mut ledger,
+            &mut recovery,
+            &mut native,
+        )
+        .unwrap();
+        assert_eq!(
+            first,
+            Progress::HandoffRequired {
+                handoff: Handoff::ConfirmBlueScreen
+            }
+        );
+        drop(ledger);
+
+        let mut ledger = DurableLedger::open_or_create(&mut lease, &binding).unwrap();
+        let ready = dispatch(
+            &fixture.provider,
+            &fixture.materialization,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+            Confirmations {
+                blue_screen_visible: true,
+            },
+            &mut ledger,
+            &mut recovery,
+            &mut native,
+        )
+        .unwrap();
+        let Progress::Ready { receipt, .. } = ready else {
+            panic!("durable dispatcher did not reach native readiness")
+        };
+        assert_eq!(receipt.calls.len(), CALLS.len());
+        let durable_receipt = ledger.receipt_sha256().unwrap().to_owned();
+        drop(ledger);
+
+        let mut ledger = DurableLedger::open_or_create(&mut lease, &binding).unwrap();
+        assert_eq!(ledger.receipt_sha256().unwrap(), durable_receipt);
+        let repeated = dispatch(
+            &fixture.provider,
+            &fixture.materialization,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+            Confirmations {
+                blue_screen_visible: true,
+            },
+            &mut ledger,
+            &mut recovery,
+            &mut native,
+        )
+        .unwrap();
+        assert!(matches!(repeated, Progress::Ready { .. }));
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|event| event.as_str() == "command:bootx")
+                .count(),
+            1
+        );
+
+        let mut another = run_discovery::open_or_create(
+            &fixture._temporary.path().join("other-dispatch-state"),
+            &binding.target,
+            RunPurpose::InstallAndQualify,
+        )
+        .unwrap();
+        assert_eq!(
+            DurableLedger::open_or_create(&mut another, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::DeviceChanged
+        );
+
+        drop(ledger);
+        fs::remove_file(lease.directory().join("native-dispatch-ledger.json")).unwrap();
+        fs::remove_file(
+            lease
+                .directory()
+                .join("native-dispatch-ledger-anchor.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            DurableLedger::open_or_create(&mut lease, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Refused
+        );
+        drop(lease);
+        let mut resumed = run_discovery::open_or_create(
+            &state,
+            &binding.target,
+            RunPurpose::InstallAndQualify,
+        )
+        .unwrap();
+        assert_eq!(resumed.disposition(), RunDisposition::ResumeInstall);
+        assert_eq!(
+            DurableLedger::open_or_create(&mut resumed, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Refused
+        );
+        let completed = CompletedRunReceipt::for_test(
+            binding.run_id.clone(),
+            binding.target.clone(),
+            resumed.journal_directory().to_owned(),
+        );
+        resumed.mark_completed(&completed).unwrap();
+        assert_eq!(resumed.disposition(), RunDisposition::ResumeQualification);
+        assert_eq!(
+            DurableLedger::open_or_create(&mut resumed, &binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Refused
+        );
+
+        let mut completed_without_ledger = run_discovery::open_or_create(
+            &fixture
+                ._temporary
+                .path()
+                .join("completed-without-ledger-state"),
+            &binding.target,
+            RunPurpose::InstallAndQualify,
+        )
+        .unwrap();
+        let mut completed_binding = binding.clone();
+        completed_binding.run_id = completed_without_ledger.run_id().into();
+        let completed = CompletedRunReceipt::for_test(
+            completed_binding.run_id.clone(),
+            completed_binding.target.clone(),
+            completed_without_ledger.journal_directory().to_owned(),
+        );
+        completed_without_ledger.mark_completed(&completed).unwrap();
+        assert_eq!(
+            DurableLedger::open_or_create(&mut completed_without_ledger, &completed_binding)
+                .err()
+                .unwrap()
+                .code,
+            Code::Refused
         );
     }
 
