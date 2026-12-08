@@ -74,6 +74,16 @@ pub fn ask(socket: &Path, udid: &str) -> Result<Answers> {
     Ok(Answers { ecid, product, version })
 }
 
+/// The hardware serial used to bind a direct iBEC handoff. The caller must
+/// independently prove the same device's ECID before using this value.
+pub(crate) fn serial_number(socket: &Path, udid: &str) -> Result<String> {
+    let mut stream = usbmux::connect(socket, udid, PORT)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let serial = get(&mut stream, "SerialNumber")?.and_then(|v| v.as_string().map(str::to_owned));
+    serial.filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or_else(|| Error::new(Code::Format, "iOS did not provide its hardware serial"))
+}
 /// The device's own certificate, as the pair record has it, is the one it
 /// must show: nothing else is asked of it. (Its key is too short for the
 /// signature checks of today's TLS libraries; the connection is the cable.)

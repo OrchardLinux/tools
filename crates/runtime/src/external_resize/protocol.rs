@@ -177,7 +177,7 @@ struct MutationReceipt {
     receipt_sha256: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RequestBinding {
     request_sha256: String,
     ticket_sha256: Option<String>,
@@ -219,8 +219,20 @@ pub fn invoke_prepared(
             "the resize driver uses an unsupported protocol",
         ));
     }
-    let output = run_process(driver, &prepared.bytes, timeout)?;
+    require_prepared_inputs(driver, &prepared)?;
+    let output = run_process(driver, &prepared.bytes, timeout);
+    // If an input changed during an uncertain mutation, leave the coordinator
+    // intent outstanding instead of accepting a terminal for different inputs.
+    require_prepared_inputs(driver, &prepared)?;
+    let output = output?;
     validate_output(&prepared.request, &prepared.binding, output)
+}
+
+fn require_prepared_inputs(driver: &Driver, prepared: &PreparedInvocation) -> Result<()> {
+    if bind_request(driver, &prepared.request)? != prepared.binding {
+        return Err(Error::new(Code::DeviceChanged, "the prepared resize request inputs changed"));
+    }
+    Ok(())
 }
 
 /// Extracts and verifies the mutation status bound to the expected operation
@@ -838,7 +850,7 @@ fn format_error(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{json, Map};
     use std::os::unix::fs::PermissionsExt;
@@ -934,7 +946,7 @@ mod tests {
         }
     }
 
-    fn test_driver() -> Driver {
+    pub(crate) fn test_driver() -> Driver {
         driver("/bin/true".into())
     }
 
@@ -1439,6 +1451,20 @@ mod tests {
         let (_directory, driver) = script("cat >/dev/null; head -c 1048577 /dev/zero");
         let error = run_process(&driver, b"{}", Duration::from_secs(3)).unwrap_err();
         assert_eq!(error.code, Code::TooLarge);
+    }
+
+    #[test]
+    fn inputs_changed_after_approval_cannot_reach_the_driver_process() {
+        let temporary = tempfile::tempdir().unwrap();
+        let config = temporary.path().join("config");
+        std::fs::write(&config, b"Host p105\n").unwrap();
+        let mut request = request();
+        request["ssh"]["config"] = json!(config);
+        let driver = test_driver();
+        let prepared = prepare(&driver, &request).unwrap();
+        std::fs::write(&config, b"Host another\n").unwrap();
+        let error = invoke_prepared(&driver, prepared, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.code, Code::DeviceChanged);
     }
 
     #[test]

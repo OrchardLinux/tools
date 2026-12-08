@@ -3119,6 +3119,25 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_public_preparation_can_initialize_once_after_restart() {
+        let fixture = fixture();
+        let mut binding = run_binding(&fixture);
+        let root = fixture._temporary.path().join("preparation-resume");
+        let lease = run_discovery::open_or_create(&root, &binding.target, RunPurpose::InstallAndQualify).unwrap();
+        binding.run_id = lease.run_id().into();
+        drop(lease);
+        let mut lease = run_discovery::open_or_create(&root, &binding.target, RunPurpose::InstallAndQualify).unwrap();
+        let directory = lease.directory().to_owned();
+        drop(DurableLedger::open_or_create(&mut lease, &binding).unwrap());
+        drop(lease);
+        // Once preparation granted a usable context, deleting the ledger
+        // must not authorize a fresh native boot.
+        std::fs::remove_file(directory.join("native-dispatch-ledger.json")).unwrap();
+        let mut lease = run_discovery::open_or_create(&root, &binding.target, RunPurpose::InstallAndQualify).unwrap();
+        assert_eq!(DurableLedger::open_or_create(&mut lease, &binding).err().unwrap().code, Code::Refused);
+    }
+
+    #[test]
     fn durable_ledger_restarts_at_handoff_and_reopens_the_terminal_prefix() {
         let fixture = fixture();
         let mut binding = run_binding(&fixture);

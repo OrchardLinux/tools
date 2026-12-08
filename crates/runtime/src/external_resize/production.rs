@@ -231,6 +231,11 @@ pub fn prepare(executor: Executor, lease: &mut RunLease) -> Result<PreparedConte
     require_binding_selection(&binding, &selected_run_id, &selected_target)?;
     require_route_digests(&binding)?;
     let linux = p105_linux_route::prepare(&executor, &binding, &native.keys)?;
+    // Finish durable run initialization before any backend can see the
+    // prepared context. A failure earlier in preparation remains resumable.
+    drop(super::entry::Store::open_or_create(lease.directory(), &binding)?);
+    drop(super::mode_transition::Store::open_or_create(lease, &binding)?);
+    drop(super::native_dispatch_ledger::Store::open_or_create(lease, &binding)?);
 
     require_selected_run(
         &selected_run_id,
@@ -811,5 +816,48 @@ sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         assert!(release.release.platform_for(BOARD).is_some());
         assert!(release.release.m1n1.is_some());
         assert!(release.release.board_data.is_some());
+    }
+
+    /// Exercises the real provider and materializer without a device. Private
+    /// Apple inputs remain outside the output and the test's temporary state.
+    #[test]
+    #[ignore = "needs pinned local indexes and ORCHARD_P105_NATIVE_SOURCE_STORE"]
+    fn candidate_preparation_reopens_from_empty_state_without_a_device() {
+        use super::super::run_discovery::{self, RunPurpose};
+        let release = PathBuf::from(std::env::var_os(LOCAL_INDEX_ENV).unwrap());
+        let expected = std::env::var(LOCAL_INDEX_SHA256_ENV).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(fs::read(&release).unwrap())), expected);
+        let temporary = private_directory();
+        let root = temporary.path().join("state");
+        let cache = temporary.path().join("cache");
+        let (events, _) = mpsc::channel();
+        let mut lease = run_discovery::open_or_create(&root, &target(), RunPurpose::InstallAndQualify).unwrap();
+        let executor = Executor::new(None, &cache, events).with_local_release(&release).unwrap();
+        let first = prepare(executor, &mut lease).unwrap();
+        let expected_binding = first.binding().clone();
+        assert_eq!(first.linux().evidence().receipts.m1n1_revision, expected_binding.routes.linux.m1n1_revision);
+        struct NoDevice;
+        impl super::super::live::Operator for NoDevice {
+            fn approve(&mut self, _: &super::super::coordinator::ApprovalRequest) -> Result<bool> { panic!("host preparation must not ask for a mutation") }
+            fn reconnect_native_cable(&mut self) -> Result<()> { panic!("host preparation must not request a cable action") }
+            fn confirm_blue_recovery(&mut self) -> Result<()> { panic!("host preparation must not request a boot") }
+            fn authorize_boot(&mut self, _: journal::Operation) -> Result<()> { panic!("host preparation must not request a boot") }
+        }
+        let (backend, mut driver) = super::super::live::LiveBackend::new(
+            &first, &mut lease, &std::env::current_exe().unwrap(), NoDevice,
+        ).unwrap();
+        assert_eq!(backend.request_context().run_id, expected_binding.run_id);
+        use super::super::coordinator::DriverIo;
+        assert_eq!(driver.prepare(first.driver(), &serde_json::json!({})).err().unwrap().code, Code::Refused);
+        drop(driver);
+        drop(backend);
+        drop(first);
+        drop(lease);
+        let (events, _) = mpsc::channel();
+        let mut lease = run_discovery::open_or_create(&root, &target(), RunPurpose::InstallAndQualify).unwrap();
+        let executor = Executor::new(None, &cache, events).with_local_release(&release).unwrap();
+        let resumed = prepare(executor, &mut lease).unwrap();
+        assert_eq!(resumed.binding(), &expected_binding);
+        assert!(!lease.journal_directory().exists());
     }
 }

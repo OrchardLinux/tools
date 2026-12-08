@@ -115,6 +115,7 @@ pub struct AdmittedIos {
     transport: SshTransport,
     transport_pin: IosTransportPin,
     session: Session,
+    proof: entry::ProvedIdentity,
     records: PathBuf,
     target: super::journal::TargetBinding,
     identity_receipt_sha256: String,
@@ -134,6 +135,38 @@ impl AdmittedIos {
 
     pub fn identity_receipt_sha256(&self) -> &str {
         &self.identity_receipt_sha256
+    }
+
+    pub(crate) fn proof(&self) -> Result<&entry::ProvedIdentity> {
+        self.transport_pin.validate(&self.transport)?;
+        Ok(&self.proof)
+    }
+
+    pub(crate) fn udid(&self) -> &str {
+        self.normal.device().identity.udid.as_deref().expect("admitted normal-mode UDID")
+    }
+
+    pub(crate) fn usb_location(&self) -> &str {
+        &self.normal.device().location
+    }
+
+    /// Run entry work only through this target-proved transport. Keep the
+    /// admitted SSH records pinned around staging and transition dispatch.
+    pub(crate) fn with_transport<T>(
+        &self,
+        work: impl FnOnce(&SshTransport) -> Result<T>,
+    ) -> Result<T> {
+        self.transport_pin.validate(&self.transport)?;
+        let result = work(&self.transport);
+        self.transport_pin.validate(&self.transport)?;
+        result
+    }
+
+    /// Retain the physical target lock while the entry code observes the
+    /// submitted mode change. No new USB selection is made here.
+    pub(crate) fn into_usb(self) -> DeviceSession<Host> {
+        self.transport.close();
+        self.normal
     }
 }
 
@@ -187,6 +220,7 @@ fn open_admitted_ios(
             transport,
             transport_pin,
             session,
+            proof: proof.clone(),
             records: records.to_owned(),
             target: binding.target.clone(),
             identity_receipt_sha256,
@@ -908,6 +942,7 @@ pub fn enter_linux_kdfu(
         transport,
         transport_pin,
         session: _,
+        proof: _,
         records,
         target,
         identity_receipt_sha256,
@@ -3013,6 +3048,7 @@ mod tests {
 
     fn binding(kloader: &MemberReceipt, ibss: &MemberReceipt) -> RunBinding {
         RunBinding {
+            board_data: super::super::journal::test_board_data_binding(),
             run_id: "12345678-1234-4234-8234-123456789abc".into(),
             target: TargetBinding {
                 board: "p105".into(),

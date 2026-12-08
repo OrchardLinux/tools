@@ -188,6 +188,17 @@ impl PreparedDriver {
         Ok(())
     }
 
+    /// A completed durable install resumes only the launcher; it must never
+    /// enter the install flow or write a second receiver Plan.
+    pub fn resume_installed_launch(&mut self) -> Result<()> {
+        let state = self.state.as_mut().ok_or_else(prepared_consumed)?;
+        state.options.install_guard.as_ref()
+            .ok_or_else(|| Error::new(Code::Refused, "resuming launch requires the completed install guard"))?
+            .require_complete()?;
+        state.options.app = App::Launcher;
+        state.options.autonomous_launch = true;
+        Ok(())
+    }
     fn take_state(&mut self) -> Result<PreparedState> {
         self.state.take().ok_or_else(prepared_consumed)
     }

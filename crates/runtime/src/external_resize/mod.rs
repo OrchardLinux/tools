@@ -6,6 +6,7 @@ pub mod entry;
 pub mod ios_entry;
 pub mod journal;
 pub mod launch_receipt;
+pub mod live;
 pub mod mode_transition;
 pub mod native_dispatch;
 pub mod native_dispatch_ledger;

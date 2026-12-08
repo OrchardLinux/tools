@@ -5,6 +5,7 @@
 //! without a terminal nothing is asked and a missing answer ends the run
 //! (exit 5) naming the flag. With --json each step is one JSON object per line
 //! on stdout; the words for people go to the terminal.
+mod automatic;
 use crate::args::Global;
 use super::term::{bar, gradient, s, KeyReader, Span, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, YELLOW};
 use orchard_flow::recovery::{self, Phase, Run};
@@ -58,7 +59,7 @@ pub struct InstallArgs {
     #[arg(long, conflicts_with = "split")]
     pub no_split: bool,
     /// Prepare the device's storage with its external resize driver before
-    /// installation (P105 production integration pending).
+    /// installation (qualified P105 policy; development candidate).
     #[arg(
         long,
         value_enum,
@@ -1565,39 +1566,8 @@ fn local_platform(layer: &orchard_build::layer::Layer) -> Platform {
 }
 
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
-    if args.resize == Some(ResizeMode::Auto) {
-        let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
-        let index = match validate_automatic_resize_target(global, args).and_then(|()| install_index(args)) {
-            Ok(index) => index,
-            Err((said, message)) => {
-                out.fail(said);
-                return finish(&mut out, Exit::Usage, "usage", &message);
-            }
-        };
-        let inputs = match resize_preflight(global, index) {
-            Ok(inputs) => inputs,
-            Err(error) => {
-                out.fail(&error.message);
-                if let Some(hint) = &error.hint { out.sub(hint); }
-                let exit = match error.code {
-                    orchard_cache::Code::Network => Exit::Network,
-                    orchard_cache::Code::Unsupported => Exit::Unsupported,
-                    _ => Exit::Failed,
-                };
-                return finish(&mut out, exit, "resize-preflight", &error.message);
-            }
-        };
-        out.event(json!({
-            "event": "resize-preflight",
-            "release_sha256": inputs.release.selected.sha256,
-            "driver_sha256": inputs.driver.archive_sha256,
-            "native_provider_sha256": inputs.provider.archive.sha256,
-        }));
-        let message = "Release inputs verified; the live P105 resize coordinator is unavailable in this build";
-        out.fail(message);
-        return finish(&mut out, Exit::Unsupported, "resize-auto-unavailable", message);
-    }
-    let answers = answers(args);
+    let automatic = args.resize == Some(ResizeMode::Auto);
+    let answers = validate_automatic_resize_target(global, args).and_then(|()| answers(args));
     // A kernel of the person's own is built before the terminal is taken
     // over: the recipes print to stderr as they do for `build`, and stdout
     // stays the events'.
@@ -1641,14 +1611,39 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.launch, None, args.demo) {
+    let mut auto_run = None;
+    let started = if automatic {
+        match automatic::start(global, index.clone(), &mut out) {
+            Ok(automatic::Started::Active { handle, flows, run }) => {
+                auto_run = Some(run);
+                Ok((handle, flows))
+            }
+            Ok(automatic::Started::Qualified(receipt)) => {
+                out.event(json!({"event": "qualified-resume", "receipt_sha256": receipt.receipt_sha256}));
+                out.ok("This install already has a verified autonomous-launch receipt");
+                return finish(&mut out, Exit::Done, "done", "");
+            }
+            Err(error) => {
+                out.fail(&error.message);
+                if let Some(hint) = &error.hint { out.sub(hint); }
+                let exit = if error.code == orchard_cache::Code::Network { Exit::Network } else { Exit::Failed };
+                return finish(&mut out, exit, "resize-preflight", &error.message);
+            }
+        }
+    } else {
+        start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.launch, None, args.demo)
+    };
+    let (handle, rx) = match started {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
             return finish(&mut out, Exit::Failed, "start", &e);
         }
     };
-    let release = match handle.executor.release() {
+    let resuming_launch = auto_run.as_ref().is_some_and(|run| run.resuming_launch);
+    let app = if resuming_launch { App::Launcher } else { App::Installer };
+    let selected_release = if automatic { handle.executor.release_for("p105") } else { handle.executor.release() };
+    let release = match selected_release {
         Ok(r) => r,
         Err(e) => {
             out.fail(format!("Couldn't read the release: {e}"));
@@ -1673,7 +1668,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         Ok(None) => {}
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
     }
-    let mut shared = Shared::new(App::Installer, args.wait, global);
+    let mut shared = Shared::new(app, args.wait, global);
     let mut found: Option<UsbMode> = None;
     let mut resize_chosen: Option<bool> = None;
     let mut sign_in = Asked::default();
@@ -1712,7 +1707,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut ready_wait: Option<Instant> = None;
     // `--launch`: the first Starting begins the fresh qualification round;
     // the second follows an autonomous loader boot and session evidence.
-    let mut launch_requested = false;
+    let mut launch_requested = resuming_launch;
     // The newest flow the account's questions saw, not yet gone through here.
     let mut followed: Option<Flow> = None;
     loop {
@@ -1941,7 +1936,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
             }
             // One the flow can't go on with shows its steps (Shared::see).
-            State::Found { device, mode, restart, .. } if orchard_flow::rules::found(App::Installer, &flow.options, device, *mode, *restart).can_continue => {
+            State::Found { device, mode, restart, .. } if orchard_flow::rules::found(app, &flow.options, device, *mode, *restart).can_continue => {
+                if resuming_launch {
+                    if first { send(Event::Continue); }
+                    continue;
+                }
                 // The kernel built here is one platform's: on a board of
                 // another the release's own would go in without a word.
                 if let Some(layer) = kernel.as_ref().filter(|layer| !layer.boards.contains(&device.board)) {
@@ -1959,7 +1958,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     shared.waiting.seen = None;
                     out.term.live(None);
                     out.ok(format!("{} {}", device.name, found_in(*mode)));
-                    let view = orchard_flow::rules::found(App::Installer, &flow.options, device, *mode, *restart);
+                    let view = orchard_flow::rules::found(app, &flow.options, device, *mode, *restart);
                     if view.board_notice {
                         board_notice(&mut out, device);
                     }
@@ -1970,7 +1969,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         // A disk file: the device's storage isn't touched.
                         None if args.disk.is_some() => false,
                         None if args.split.is_some() => true,
-                        None if args.no_split || !out.term.tty => false,
+                        None if automatic || args.no_split || !out.term.tty => false,
                         None => {
                             out.term.blank();
                             out.heading("Next, make room", None);
@@ -2353,6 +2352,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
             }
             State::Starting { device, .. } => {
+                if let Some(run) = &mut auto_run {
+                    if let Err(error) = run.installed() {
+                        out.fail(&error.message);
+                        return finish(&mut out, Exit::Failed, "install-journal", &error.message);
+                    }
+                }
                 if args.launch && !launch_requested {
                     match driver::autonomous_capability(&handle.executor, &device.board) {
                         Ok(true) => {}
@@ -2458,21 +2463,6 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::Launching { .. } | State::ChooseSystem { .. } | State::NothingInstalled { .. } => {}
         }
     }
-}
-
-fn resize_preflight(global: &Global, index: String) -> orchard_cache::Result<production::PublicInputs> {
-    use std::os::unix::fs::PermissionsExt;
-    let target = production::expected_target(global.device.ecid.as_deref().unwrap_or_default())?;
-    let mut options = Options::new(App::Installer);
-    options.index = Some(index);
-    options.data = global.data.clone();
-    if let Some(cache) = &global.cache { options.cache = cache.clone(); }
-    let executor = driver::prepare(options)?.executor();
-    // Public validation must not reserve a transaction's one-shot initialization
-    // or leave behind a registry entry when a release is incomplete.
-    let scratch = tempfile::Builder::new().prefix("orchard-preflight-")
-        .permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
-    production::preflight(&executor, scratch.path(), &target)
 }
 
 /// Why the account's questions ended without an account.
@@ -3017,7 +3007,7 @@ mod tests {
     fn automatic_resize_cannot_start_the_ordinary_installer() {
         let temp = tempfile::tempdir().unwrap();
         let password = temp.path().join("password");
-        std::fs::write(&password, "").unwrap();
+        std::fs::write(&password, "test-password-not-a-real-secret").unwrap();
         let log = temp.path().join("install.log");
         let index = temp.path().join("index.toml");
         std::fs::write(&index, "schema = 2\nkind = 'orchard.index'\n[releases]\n").unwrap();
@@ -3036,7 +3026,7 @@ mod tests {
             log.to_str().unwrap(),
         ])
         .unwrap();
-        // An empty password file would fail usage validation on the ordinary path.
+        // No ordinary installer may start when the ARMv7 index is invalid.
         assert_eq!(install(&global, &args), ExitCode::from(Exit::Failed as u8));
         assert!(std::fs::read_to_string(log).unwrap().contains("no system for the 32-bit boards"));
     }

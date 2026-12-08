@@ -133,7 +133,9 @@ impl Store {
         let binding = binding(run)?;
         let directory = lease.directory().to_owned();
         let allow_create = lease.take_native_dispatch_initialization();
-        Self::open_bound(&directory, binding, allow_create)
+        let store = Self::open_bound(&directory, binding, allow_create)?;
+        lease.commit_native_dispatch_initialization()?;
+        Ok(store)
     }
 
     fn open_bound(directory: &Path, binding: Binding, allow_create: bool) -> Result<Self> {

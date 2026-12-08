@@ -256,7 +256,7 @@ impl<'lease> Store<'lease> {
                 }
                 stored
             }
-            FileState::Absent if lease.disposition() == RunDisposition::New => Stored {
+            FileState::Absent if lease.preparing() || lease.disposition() == RunDisposition::New => Stored {
                 kind: KIND.into(),
                 schema: SCHEMA,
                 run_binding_sha256,
@@ -1486,6 +1486,7 @@ mod tests {
 
     fn binding(run_id: &str) -> RunBinding {
         RunBinding {
+            board_data: super::super::journal::test_board_data_binding(),
             run_id: run_id.into(),
             target: target(),
             release: ReleaseBinding {
@@ -1574,11 +1575,14 @@ mod tests {
                 receiver_protocol: 1,
                 receiver_board: "p105ap".into(),
                 receiver_ecid: "1f5e41c7da8".into(),
+                usb_location: "0x2110000".into(),
+                ssh_alias: format!("orchard-resize-linux-1f5e41c7da8-{}", boot_id.replace('-', "")),
                 interface: "en9".into(),
                 retained_boot_payload_sha256: binding.routes.linux.boot_payload_sha256.clone(),
                 boot_payload_sha256: digest.into(),
                 host_key_blob_sha256: B.into(),
                 ssh_config_sha256: C.into(),
+                known_hosts_sha256: D.into(),
             },
         )
         .unwrap()
@@ -1589,7 +1593,16 @@ mod tests {
             binding,
             &IosSessionEvidence {
                 udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
-                alias: "p105-ios".into(),
+                ecid: binding.target.ecid.clone(),
+                hardware_model: binding.target.hardware_model.clone(),
+                product: binding.target.product.clone(),
+                ios_build: binding.target.ios_build.clone(),
+                identity_source: "IODeviceTree:/chosen".into(),
+                usb_location: "0x2110000".into(),
+                identity_receipt_sha256: D.into(),
+                provider_worker_sha256: A.into(),
+                alias: "orchard-resize-ios-1f5e41c7da8".into(),
+                known_hosts_sha256: C.into(),
                 ssh_config_sha256: digest.into(),
                 host_key_blob_sha256: B.into(),
             },
@@ -2010,13 +2023,26 @@ mod tests {
 
     #[test]
     fn resumed_run_cannot_recreate_a_missing_ledger() {
-        let (temporary, lease, binding) = setup();
+        let (temporary, mut lease, binding) = setup();
+        // Preparation has returned transport authority. A later missing
+        // ledger is no longer the harmless pre-initialization crash window.
+        lease.commit_native_dispatch_initialization().unwrap();
         drop(lease);
         let lease = reopen(&temporary);
         assert_eq!(
             Store::open_or_create(&lease, &binding).unwrap_err().code,
             Code::Refused
         );
+    }
+
+    #[test]
+    fn public_preparation_can_restart_before_the_mode_ledger_exists() {
+        let (temporary, lease, binding) = setup();
+        drop(lease);
+        let lease = reopen(&temporary);
+        assert!(lease.preparing());
+        let store = Store::open_or_create(&lease, &binding).unwrap();
+        assert!(store.stored.records.is_empty());
     }
 
     #[test]

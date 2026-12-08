@@ -209,6 +209,26 @@ pub trait Backend {
     ) -> Result<TerminalBinding>;
 }
 
+impl<B: Backend + ?Sized> Backend for &mut B {
+    type Install = B::Install;
+    fn enter(&mut self, op: Operation, binding: &RunBinding, ticket: Option<&VerifiedP105Ticket>) -> Result<Entry> {
+        (**self).enter(op, binding, ticket)
+    }
+    fn approve(&mut self, request: &ApprovalRequest) -> Result<ApprovalDecision> { (**self).approve(request) }
+    fn collect_ticket(&mut self, terminal: &Terminal, plan: &PlanBinding, binding: &RunBinding) -> Result<CollectedTicket> {
+        (**self).collect_ticket(terminal, plan, binding)
+    }
+    fn reopen_ticket(&mut self, ticket: &TicketBinding, plan: &PlanBinding, binding: &RunBinding) -> Result<VerifiedP105Ticket> {
+        (**self).reopen_ticket(ticket, plan, binding)
+    }
+    fn prepare_install(&mut self, binding: &RunBinding, ticket: &CollectedTicket) -> Result<PreparedInstall<Self::Install>> {
+        (**self).prepare_install(binding, ticket)
+    }
+    fn install(&mut self, prepared: Self::Install, identity: &IdentityBinding) -> Result<TerminalBinding> {
+        (**self).install(prepared, identity)
+    }
+}
+
 /// Opens a bound journal or creates it once. An existing path always passes
 /// through [`Store::open`], including provider and target comparison.
 pub fn open_or_create(directory: &Path, binding: RunBinding) -> Result<Store> {

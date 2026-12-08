@@ -5,13 +5,14 @@ use super::entry::{
     NativeRecoveryObservation, Store,
 };
 use super::journal::{MemberReceipt, Operation};
+use super::ios_entry::AdmittedIos;
 use super::native_dispatch::{
     read_entry_member, CommandOutcome, ConsoleDrainResult, RecoveryTransport, TargetIdentity,
 };
 use super::native_materialization::Materialization;
 use super::native_provider::Provider;
 use super::native_transport::Recovery;
-use super::transport::{Admission, SshTransport, TransitionOutput, TransitionState, UploadReceipt};
+use super::transport::{Admission, TransitionOutput, TransitionState, UploadReceipt};
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_device::session::Session;
 use orchard_usb::{Host, Mode};
@@ -109,13 +110,15 @@ trait IosIo {
     ) -> Result<TransitionOutput>;
 }
 
-impl IosIo for SshTransport {
-    fn admit(&mut self, timeout: Duration) -> Result<Admission> {
-        self.admit_ios_bounded(timeout)
+impl IosIo for AdmittedIos {
+    fn admit(&mut self, _timeout: Duration) -> Result<Admission> {
+        // Construction already proved the live ECID, build and product.
+        self.session()?;
+        Ok(Admission::Reused)
     }
 
     fn prepare_stage(&mut self, path: &str, timeout: Duration) -> Result<()> {
-        self.prepare_private_stage(path, timeout)
+        self.with_transport(|transport| transport.prepare_private_stage(path, timeout))
     }
 
     fn upload(
@@ -125,7 +128,7 @@ impl IosIo for SshTransport {
         bytes: &[u8],
         timeout: Duration,
     ) -> Result<UploadReceipt> {
-        self.upload_exact(path, mode, bytes, timeout)
+        self.with_transport(|transport| transport.upload_exact(path, mode, bytes, timeout))
     }
 
     fn transition(
@@ -134,7 +137,7 @@ impl IosIo for SshTransport {
         marker: &str,
         timeout: Duration,
     ) -> Result<TransitionOutput> {
-        SshTransport::transition(self, command, marker, timeout)
+        self.with_transport(|transport| transport.transition(command, marker, timeout))
     }
 }
 
@@ -143,6 +146,7 @@ struct Prepared {
     request: entry::NativeKloaderRequest,
     kloader: Vec<u8>,
     payload: Vec<u8>,
+    target: Option<TargetIdentity>,
 }
 
 /// Stages the exact materialized kloader and raw iBEC, records the one-shot
@@ -152,7 +156,7 @@ pub fn dispatch(
     provider: &Provider,
     materialization: &Materialization,
     target: &TargetIdentity,
-    ios: &mut SshTransport,
+    ios: &mut AdmittedIos,
     timeout: Duration,
 ) -> Result<Progress> {
     validate_dispatch_timeout(timeout)?;
@@ -165,6 +169,7 @@ pub fn dispatch(
     }
     ensure_transition_absent(store.directory())?;
     let prepared = Prepared {
+        target: Some(target.clone()),
         kloader: read_entry_member(materialization, &materialization.inputs.ios_kloader)?,
         payload: read_entry_member(materialization, &materialization.inputs.ibec_raw)?,
         request,
@@ -253,7 +258,7 @@ fn resume(
     }
 }
 
-fn dispatch_prepared(
+    fn dispatch_prepared(
     store: &mut Store,
     handle: entry::EntryHandle,
     prepared: &Prepared,
@@ -328,7 +333,7 @@ fn dispatch_prepared(
             return Ok(Progress::InspectionRequired);
         }
     };
-    let receipt = TransitionReceipt::new(
+    let mut receipt = TransitionReceipt::new(
         store.binding_sha256(),
         &prepared.request.sha256,
         submitted_at_unix,
@@ -336,6 +341,8 @@ fn dispatch_prepared(
         &payload,
         &output,
     )?;
+    receipt.target = prepared.target.clone();
+    receipt.evidence_sha256 = transition_digest(&receipt)?;
     persist_transition(store.directory(), &receipt)?;
     if !output.dispatched {
         store.inspection_required(handle, &receipt.evidence_sha256)?;
@@ -532,6 +539,8 @@ struct TransitionReceipt {
     kind: String,
     schema: u32,
     binding_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<TargetIdentity>,
     request_sha256: String,
     submitted_at_unix: i64,
     kloader: UploadBinding,
@@ -573,6 +582,7 @@ impl TransitionReceipt {
         output: &TransitionOutput,
     ) -> Result<Self> {
         let mut receipt = Self {
+            target: None,
             kind: TRANSITION_KIND.into(),
             schema: TRANSITION_SCHEMA,
             binding_sha256: binding_sha256.into(),
@@ -703,7 +713,21 @@ fn load_transition(
             "the retained native transition differs from the entry ledger",
         ));
     }
+    if let Some(target) = &receipt.target { validate_target(store, target)?; }
     Ok(receipt)
+}
+
+/// Reopen an already-observed direct iBEC transition without an iOS session
+/// and without granting another kloader dispatch.
+pub(crate) fn resume_handoff(store: &mut Store) -> Result<(Progress, TargetIdentity)> {
+    let request = entry::native_kloader_request(store.run_binding())?;
+    let handle = store.start(Operation::NativeProve)?;
+    let progress = resume(store, handle, &request)?
+        .ok_or_else(|| Error::new(Code::Refused, "native entry has no submitted transition"))?;
+    let receipt = load_transition(store, &request, store.record(handle)?.calls
+        .first().and_then(|call| call.evidence_sha256.as_deref()))?;
+    let target = receipt.target.ok_or_else(|| Error::new(Code::Refused, "legacy native entry did not retain its target observation"))?;
+    Ok((progress, target))
 }
 
 fn ensure_transition_absent(directory: &Path) -> Result<()> {
@@ -933,6 +957,7 @@ mod tests {
 
     fn binding() -> RunBinding {
         let mut binding = RunBinding {
+            board_data: super::super::journal::test_board_data_binding(),
             run_id: "12345678-1234-4234-8234-123456789abc".into(),
             target: TargetBinding {
                 board: "p105".into(),
@@ -1025,6 +1050,7 @@ mod tests {
 
     fn prepared(store: &Store) -> Prepared {
         Prepared {
+            target: None,
             request: entry::native_kloader_request(store.run_binding()).unwrap(),
             kloader: b"test-kloader".to_vec(),
             payload: b"test-ibec".to_vec(),
@@ -1114,7 +1140,13 @@ mod tests {
         let binding = binding();
         let mut store = Store::open_or_create(&run, &binding).unwrap();
         let handle = store.start(Operation::NativeProve).unwrap();
-        let prepared = prepared(&store);
+        let mut prepared = prepared(&store);
+        let target = TargetIdentity {
+            ecid: "000001f5e41c7da8".into(),
+            location: "0x2110000".into(),
+            serial_number: "QUALIFICATION".into(),
+        };
+        prepared.target = Some(target.clone());
         let mut ios = FakeIos::new(&store);
         assert_eq!(
             dispatch_prepared(
@@ -1139,6 +1171,9 @@ mod tests {
             resume(&mut reopened, handle, &request).unwrap(),
             Some(Progress::HandoffRequired)
         );
+        let (progress, reopened_target) = resume_handoff(&mut reopened).unwrap();
+        assert_eq!(progress, Progress::HandoffRequired);
+        assert_eq!(reopened_target, target);
         assert_eq!(
             resume(&mut reopened, handle, &request).unwrap(),
             Some(Progress::HandoffRequired)

@@ -24,8 +24,11 @@ use orchard_usb::{Device, Host, Mode, System};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(test)]
 use std::fs::OpenOptions;
+#[cfg(test)]
 use std::io::Read;
+#[cfg(test)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -209,6 +212,25 @@ impl std::fmt::Debug for AdmittedLinuxSession {
 }
 
 impl AdmittedLinuxSession {
+    pub(crate) fn with_transport<T>(&mut self, work: impl FnOnce(&SshTransport) -> Result<T>) -> Result<T> {
+        self.check_device()?;
+        let expected = self.ready.identity_evidence();
+        let check = |transport: &SshTransport| -> Result<()> {
+            let actual = transport.evidence()?;
+            if actual.alias != expected.ssh_alias || actual.config_sha256 != expected.ssh_config_sha256
+                || actual.known_hosts_sha256 != expected.known_hosts_sha256
+                || actual.host_key_blob_sha256 != expected.host_key_blob_sha256
+            {
+                return Err(changed("the admitted Linux recovery transport changed"));
+            }
+            Ok(())
+        };
+        check(&self.transport)?;
+        let result = work(&self.transport);
+        check(&self.transport)?;
+        result
+    }
+
     pub fn transport(&self) -> &SshTransport {
         &self.transport
     }
@@ -1650,6 +1672,7 @@ mod tests {
 
     fn run_binding() -> RunBinding {
         RunBinding {
+            board_data: super::super::journal::test_board_data_binding(),
             run_id: "12345678-1234-4234-8234-123456789abc".into(),
             target: target(),
             release: ReleaseBinding {

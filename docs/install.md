@@ -73,9 +73,21 @@ and cannot be combined with `--disk`.
 `--resize auto` on P105 first checks the ARMv7 release, board data, resize
 driver, native provider and recovery archive. The release must identify the
 recovery build and loader without consulting the host's current nightly.
-A missing or incompatible input is reported before device entry. In this
-development build a successful preflight exits with status 4: the live
-resize coordinator is not connected yet.
+The command then runs the HFS and Linux storage phases with explicit approvals,
+hands the journal's exact layout to the guarded installer, and waits for an
+autonomous m1n1 boot and Omarchy readiness. OpenSSH reads the iOS root password
+in the terminal; passwords never enter the transaction records. Confirm each
+requested boot attempt, cable reconnect and blue recovery screen.
+
+Run the same command again after interruption. Target state is retained under
+the platform data directory (`~/Library/Application Support/Orchard` on macOS),
+separately from the package cache. An unresolved mutation or mode-change intent
+stops for inspection rather than authorizing another write. A completed install
+resumes launch qualification without reinstalling.
+
+The live P105 path is a development candidate pending restored-device hardware
+qualification; successful host tests are not evidence that its physical
+storage transitions or autonomous boot have passed.
 
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.

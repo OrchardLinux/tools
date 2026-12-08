@@ -42,6 +42,7 @@ pub enum RunPurpose {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum RegistryState {
+    Preparing,
     Incomplete,
     Completed,
 }
@@ -99,9 +100,25 @@ impl RunLease {
         self.disposition
     }
 
+    pub(crate) fn preparing(&self) -> bool {
+        self.record.state == RegistryState::Preparing
+    }
+
     pub(crate) fn take_native_dispatch_initialization(&mut self) -> bool {
-        self.disposition == RunDisposition::New
+        self.record.state == RegistryState::Preparing
             && std::mem::take(&mut self.native_dispatch_initialization_available)
+    }
+
+    /// Called only after the initial native ledger and anchor are durable.
+    /// No transport may be exposed before this publication succeeds.
+    pub(crate) fn commit_native_dispatch_initialization(&mut self) -> Result<()> {
+        if self.record.state == RegistryState::Preparing {
+            let mut next = self.record.clone();
+            next.state = RegistryState::Incomplete;
+            persist(&self.registry_directory, &next)?;
+            self.record = next;
+        }
+        Ok(())
     }
 
     /// Retains this run for installed-system qualification. Only a capability
@@ -165,14 +182,14 @@ pub fn open_or_create(
             }
             let disposition = match (record.state, purpose) {
                 (
-                    RegistryState::Incomplete,
+                    RegistryState::Preparing | RegistryState::Incomplete,
                     RunPurpose::InstallOrResume | RunPurpose::InstallAndQualify,
                 ) => RunDisposition::ResumeInstall,
                 (
                     RegistryState::Completed,
                     RunPurpose::InstallAndQualify | RunPurpose::PostInstallQualification,
                 ) => RunDisposition::ResumeQualification,
-                (RegistryState::Incomplete, RunPurpose::PostInstallQualification) => {
+                (RegistryState::Preparing | RegistryState::Incomplete, RunPurpose::PostInstallQualification) => {
                     return Err(Error::new(
                         Code::Refused,
                         "the resize run is incomplete and cannot qualify an installed system",
@@ -201,7 +218,7 @@ pub fn open_or_create(
             let record = RegistryRecord {
                 target: target.clone(),
                 active_run_id: new_run_id()?,
-                state: RegistryState::Incomplete,
+                state: RegistryState::Preparing,
             };
             persist(&registry_directory, &record)?;
             (record, RunDisposition::New)
@@ -216,13 +233,14 @@ pub fn open_or_create(
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(Error::from(error).context(journal_directory.display())),
     }
+    let native_dispatch_initialization_available = record.state == RegistryState::Preparing;
     Ok(RunLease {
         registry_directory,
         run_directory,
         journal_directory,
         record,
         disposition,
-        native_dispatch_initialization_available: disposition == RunDisposition::New,
+        native_dispatch_initialization_available,
         _lock: lock,
     })
 }
