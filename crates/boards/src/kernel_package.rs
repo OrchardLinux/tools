@@ -1,12 +1,13 @@
 //! The installed system's kernel package (orchard's `kernel_packages.py`):
-//! the published `linux-orchard-PLATFORM` that wraps exactly the release's
-//! platform layer, so the system owns its kernel through its package manager
-//! and updates it with its ordinary updates. Without it the device installs
-//! the layer's files, and the kernel stops updating.
-//!
-//! pacman (Arch Linux ARM) only for now; apk (Alpine) follows when a release
-//! needs it. A layer no published package wraps (a nightly, a local build)
-//! gets no package, never a different kernel.
+//! the published `linux-orchard-PLATFORM` (the releases) or
+//! `linux-orchard-dev-PLATFORM` (the dev builds) of OrchardLinux/packages,
+//! so the system owns its kernel through its package manager and keeps
+//! following that channel with its ordinary updates. pacman (Arch Linux ARM)
+//! and apk (Alpine). The newest one published is taken: it may lag the
+//! layer the install tools boot by one dev build, which its next update
+//! brings. Without one (no package for the platform yet, or a release the
+//! repository no longer carries) the device installs the layer's files, and
+//! its kernel stops updating.
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
@@ -15,7 +16,6 @@ use std::io::Read;
 use std::time::Duration;
 
 const REPOSITORY: &str = "https://github.com/OrchardLinux/packages/releases/download";
-const PIN: &str = "https://raw.githubusercontent.com/OrchardLinux/packages/main/packages/linux-orchard-{platform}/source.json";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A package chosen for a layer.
@@ -73,13 +73,6 @@ pub fn pacman_entry(db: &[u8], name: &str) -> Result<Option<(String, String, Str
     Ok(None)
 }
 
-/// Whether a published package may stand in for this layer: its pin names
-/// the layer's SHA-256 and its version is the pin's orchard release.
-pub fn pinned(pin: &Value, layer_sha256: &str, version: &str) -> bool {
-    let orchard = pin.get("orchard").and_then(Value::as_str).unwrap_or("\u{0}");
-    pin.get("sha256").and_then(Value::as_str) == Some(layer_sha256) && version.starts_with(&format!("{orchard}-"))
-}
-
 /// A plain file name the receiver accepts for `Put`.
 fn stageable(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -100,39 +93,48 @@ fn get_published(url: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// The package for a layer, or `None` when none is published for exactly it
-/// (HTTP 404, or a pin that doesn't name this layer). A repository that
-/// can't be reached is an error like any other asset's, never `None`.
-pub fn resolve(base: &str, layer_gz: &[u8], layer_sha256: &str) -> Result<Option<Package>> {
-    if base != "pacman" {
-        return Ok(None);
+/// The package name for a platform: the dev channel's or the releases'.
+pub fn name(platform: &str, dev: bool) -> String {
+    if dev { format!("linux-orchard-dev-{platform}") } else { format!("linux-orchard-{platform}") }
+}
+
+/// {file, bytes, sha256} of `name` in a repository's built.json (the publish
+/// records each package file's size and SHA-256; apk's index has no SHA-256).
+pub fn built_entry(built: &[u8], name: &str) -> Result<Option<(String, String, String, u64)>> {
+    let doc: Value = serde_json::from_slice(built).map_err(|_| Error::new(Code::Format, "built.json is not JSON"))?;
+    let entry = &doc[name];
+    match (entry["file"].as_str(), entry["version"].as_str(), entry["sha256"].as_str(), entry["bytes"].as_u64()) {
+        (Some(f), Some(v), Some(s), Some(n)) => Ok(Some((f.to_owned(), v.to_owned(), s.to_owned(), n))),
+        _ => Ok(None),
     }
+}
+
+/// The kernel package for a layer's platform on the dev channel (`dev`) or
+/// the releases', for a root of `base` (`pacman`, `apk`); `release` asks for
+/// one release's (`0.3.25`), which the repository may no longer carry.
+/// `None` when none is published; a repository that can't be reached is an
+/// error like any other asset's, never `None`.
+pub fn resolve(base: &str, layer_gz: &[u8], dev: bool, release: Option<&str>) -> Result<Option<Package>> {
     let (platform, architecture) = layer_platform(layer_gz)?;
-    let arch = match architecture.as_str() {
-        "arm64" => "aarch64",
-        "arm" => "armv7h",
+    let name = name(&platform, dev);
+    let (tag, found) = match (base, architecture.as_str()) {
+        ("pacman", "arm64" | "arm") => {
+            let tag = if architecture == "arm" { "repo-armv7h" } else { "repo-aarch64" };
+            let Some(db) = get_published(&format!("{REPOSITORY}/{tag}/orchard.db"))? else { return Ok(None) };
+            (tag, pacman_entry(&db, &name)?)
+        }
+        ("apk", "arm64" | "arm") => {
+            let tag = if architecture == "arm" { "armv7" } else { "aarch64" };
+            let Some(built) = get_published(&format!("{REPOSITORY}/{tag}/built.json"))? else { return Ok(None) };
+            (tag, built_entry(&built, &name)?)
+        }
         _ => return Ok(None),
     };
-    let name = format!("linux-orchard-{platform}");
-    let Some(db) = get_published(&format!("{REPOSITORY}/repo-{arch}/orchard.db"))? else { return Ok(None) };
-    let Some((file, version, sha256, bytes)) = pacman_entry(&db, &name)? else { return Ok(None) };
-    if !stageable(&file) {
+    let Some((file, version, sha256, bytes)) = found else { return Ok(None) };
+    if !stageable(&file) || release.is_some_and(|r| !version.starts_with(&format!("{r}-"))) {
         return Ok(None);
     }
-    let Some(pin) = get_published(&PIN.replace("{platform}", &platform))? else { return Ok(None) };
-    let pin: Value =
-        serde_json::from_slice(&pin).map_err(|_| Error::new(Code::Format, "the kernel package's pin is not JSON"))?;
-    if !pinned(&pin, layer_sha256, &version) {
-        return Ok(None);
-    }
-    Ok(Some(Package {
-        base: base.to_owned(),
-        url: format!("{REPOSITORY}/repo-{arch}/{file}"),
-        file,
-        version,
-        sha256: sha256.to_ascii_lowercase(),
-        bytes,
-    }))
+    Ok(Some(Package { base: base.to_owned(), url: format!("{REPOSITORY}/{tag}/{file}"), file, version, sha256: sha256.to_ascii_lowercase(), bytes }))
 }
 
 #[cfg(test)]
@@ -141,12 +143,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_package_stands_in_only_for_its_pinned_layer() {
-        let pin = json!({"sha256": "aaa", "orchard": "0.3.2"});
-        assert!(pinned(&pin, "aaa", "0.3.2-1"));
-        assert!(!pinned(&pin, "bbb", "0.3.2-1"), "another layer");
-        assert!(!pinned(&pin, "aaa", "0.3.1-1"), "another release");
-        assert!(!pinned(&json!({}), "aaa", "0.3.2-1"));
+    fn the_channel_names_the_package() {
+        assert_eq!(name("apple-16k", true), "linux-orchard-dev-apple-16k");
+        assert_eq!(name("apple-armv7", false), "linux-orchard-apple-armv7");
+    }
+
+    #[test]
+    fn built_json_gives_an_apk_its_checksum() {
+        let built = json!({
+            "linux-orchard-dev-apple-16k": {"file": "linux-orchard-dev-apple-16k-20261208.1432-r0.apk", "version": "20261208.1432-r0", "sha256": "ab", "bytes": 7, "recipe": "x"},
+            "linux-orchard-apple-16k": {"version": "0.3.24-r0", "recipe": "y"}
+        })
+        .to_string();
+        let (file, version, sha, bytes) = built_entry(built.as_bytes(), "linux-orchard-dev-apple-16k").unwrap().unwrap();
+        assert_eq!((file.as_str(), version.as_str(), sha.as_str(), bytes), ("linux-orchard-dev-apple-16k-20261208.1432-r0.apk", "20261208.1432-r0", "ab", 7));
+        assert!(built_entry(built.as_bytes(), "linux-orchard-apple-16k").unwrap().is_none(), "recorded before files were");
+        assert!(built_entry(built.as_bytes(), "linux-orchard-apple-4k").unwrap().is_none());
     }
 
     #[test]

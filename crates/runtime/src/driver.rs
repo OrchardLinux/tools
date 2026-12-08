@@ -111,6 +111,7 @@ impl Options {
         if let Some(disk) = &self.disk_file {
             executor = executor.with_disk_file(disk.clone());
         }
+        executor.set_orchard(&self.flow_options.orchard);
         Ok(executor)
     }
 }
@@ -310,6 +311,8 @@ impl<O: Observer> Driver<O> {
             self.observer.problem(&format!("failed: {event:?}"));
         }
         let (next, effects) = step(self.app, flow, event);
+        // The Options' "Orchard version": what is fetched from here on is that Orchard's.
+        self.executor.set_orchard(&next.options.orchard);
         self.observer.stepped(&next);
         for effect in effects {
             self.observer.effect(&effect);

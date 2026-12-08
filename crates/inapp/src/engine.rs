@@ -427,7 +427,8 @@ impl Engine {
         let map = Map::parse(&std::fs::read(map)?)?;
         let Some(layer) = download::fetch(cache, &platform.layer, &go, &|_| {})? else { return Ok(None) };
         let layer = std::fs::read(layer)?;
-        let package = match kernel_package::resolve(&release.base, &layer, &platform.layer.sha256)? {
+        // Orchard's dev channel, as the desktop installer's default: the newest device support.
+        let package = match kernel_package::resolve(&release.base, &layer, true, None)? {
             Some(package) => {
                 self.say(&format!("kernel package {}", package.file));
                 let receipt = Receipt { url: package.url.clone(), bytes: package.bytes, sha256: package.sha256.clone(), expanded_bytes: None };
@@ -435,7 +436,7 @@ impl Engine {
                 Some(std::fs::read(path)?)
             }
             None => {
-                self.say("no kernel package wraps this platform layer; its files go in as they are");
+                self.say("no kernel package is published for this platform; the layer's files go in as they are");
                 None
             }
         };

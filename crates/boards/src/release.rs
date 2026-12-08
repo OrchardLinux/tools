@@ -116,6 +116,12 @@ fn location(doc: &toml::Table, base: &str) -> Result<String> {
     Ok(format!("{base}{file}"))
 }
 
+/// A file entry (`file` below `base`, or `url`, with `bytes` and `sha256`)
+/// of another orchard document, such as its platform index.
+pub fn receipt_in(doc: &toml::Table, base: &str) -> Result<Receipt> {
+    receipt(doc, base)
+}
+
 fn receipt(doc: &toml::Table, base: &str) -> Result<Receipt> {
     let bytes = doc.get("bytes").and_then(toml::Value::as_integer).ok_or_else(|| format_error("no bytes"))?;
     let sha256 = string(doc, "sha256")?;

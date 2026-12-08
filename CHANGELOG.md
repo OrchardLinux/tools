@@ -11,6 +11,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard install --orchard dev|latest|v0.3.25` chooses which build of
+  orchard the device gets: its kernel, boot files, board data and install
+  tools, all from that one build. dev, the default, is the newest dev build
+  (every change merged into orchard, linux and m1n1), and the device keeps
+  following the dev builds with its updates; latest follows the releases.
+  The installed system gets that build's kernel package, on Alpine-based
+  systems too, so its kernel updates with the system. `ORCHARD_VERSION`
+  sets it without the flag.
+
 - `orchard dfu enter` now takes a device running Orchard Linux (a RAM
   payload or an installed system) into DFU mode, instead of ending at "Linux
   is running": it restarts the device into recovery mode and guides it on
@@ -23,6 +32,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   aborting because ssh had already closed its error output.
 
 ### Installer and launcher
+
+- Options > Orchard version (Dev or Latest) on the screens before the
+  install, including the pwned DFU screen for a usbliter8 board. Dev, the
+  default, installs the newest device support; the choice is kept for the
+  next run. A new install always gets the newest kernel of its channel,
+  instead of the one the distribution release was built with.
 
 - Starting an installed system no longer ends at "Nothing to start" when
   the device's storage answers late: the launcher reads it a second time

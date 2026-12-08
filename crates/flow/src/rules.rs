@@ -37,6 +37,44 @@ pub enum Palera1n {
     Two,
 }
 
+/// Which Orchard the device gets: its kernel, boot files, board data and
+/// install tools, all from one build of orchard.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Orchard {
+    /// The newest dev build: every change merged into the mains of orchard,
+    /// linux and m1n1. The device keeps following dev with its updates.
+    #[default]
+    Dev,
+    /// orchard's newest release; the device follows the releases.
+    Latest,
+    /// One release (`v0.3.25`), from the command line only.
+    Version(String),
+}
+
+impl Orchard {
+    /// `dev`, `latest` or a release tag (`v0.3.25`, `0.3.25`).
+    pub fn parse(text: &str) -> Option<Orchard> {
+        match text.trim() {
+            "dev" => Some(Orchard::Dev),
+            "latest" => Some(Orchard::Latest),
+            other => {
+                let version = other.strip_prefix('v').unwrap_or(other);
+                let plain = !version.is_empty() && version.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+                plain.then(|| Orchard::Version(format!("v{version}")))
+            }
+        }
+    }
+
+    /// The word `parse` reads back.
+    pub fn name(&self) -> &str {
+        match self {
+            Orchard::Dev => "dev",
+            Orchard::Latest => "latest",
+            Orchard::Version(tag) => tag,
+        }
+    }
+}
+
 /// What the user chose in the Options; `None` leaves a choice to the rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -51,11 +89,13 @@ pub struct Options {
     /// Bring the device into DFU mode and start nothing there (`orchard dfu
     /// enter`, as palera1n -D).
     pub stop_in_dfu: bool,
+    /// The Orchard the device gets (the Options' "Orchard version").
+    pub orchard: Orchard,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, orchard: Orchard::Dev }
     }
 }
 
@@ -179,8 +219,11 @@ pub enum Next {
 pub enum OptionsFor {
     /// "Start the resize helper with".
     Helper,
-    /// "Start Omarchy with".
+    /// "Start Omarchy with", under "Orchard version".
     Start,
+    /// "Orchard version" alone: the pwned DFU screen with a board
+    /// (usbliter8), where nothing else is chosen.
+    Orchard,
 }
 
 /// The Found screen for a device in a mode.
@@ -279,6 +322,7 @@ pub fn options(kind: OptionsFor, options: &Options, device: &Device, pwned: bool
     let (palera1n, through_dfu) = match kind {
         OptionsFor::Helper => (taken_helper == Some(Helper::Palera1n), matches!(taken_helper, Some(Helper::Palera1n | Helper::Checkra1n))),
         OptionsFor::Start => (taken_start == Some(Start::Palera1n), taken_start.is_some()),
+        OptionsFor::Orchard => (false, false),
     };
     OptionsView {
         helpers,

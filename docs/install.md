@@ -290,6 +290,30 @@ iPad 6 (Wi-Fi) on iPadOS 17.7.11: plugged in directly, it never got into
 DFU mode; with the same cable through a dock whose ports sit behind a
 USB 2.0 hub (1a40:0801), palera1n reached PongoOS on the first try.
 
+## Which Orchard
+
+```sh
+orchard install NAME [--orchard dev|latest|v0.3.25]
+```
+
+decides which build of orchard the device gets: its kernel, modules, device
+trees, initrd, install tools, board data, Pongo and m1n1, all from that one
+build. The distribution's release gives only the root.
+
+- **dev** (the default): orchard's newest dev build, every change merged
+  into the mains of orchard, linux and m1n1. The device installs
+  `linux-orchard-dev-PLATFORM` and keeps following the dev builds with its
+  updates.
+- **latest**: orchard's newest release. The device installs
+  `linux-orchard-PLATFORM` and follows the releases.
+- **v0.3.25**: that release. Its kernel package goes in while the package
+  repository still carries that version; otherwise the layer's files do,
+  and that kernel no longer updates.
+
+Without `--orchard`, `ORCHARD_VERSION` decides, else dev. In the window it
+is Options > Orchard version on the screens before the install, and the
+choice is kept for the next run.
+
 ## A kernel of your own
 
 ```sh
@@ -322,12 +346,13 @@ start it. The layer covers every board the data lists for the platform.
 
 ## What it uses
 
-- The release's root image, platform layer, install tools and logo. With
-  `--kernel DIR` the platform layer is built here
+- The release's root image and logo.
+- From the chosen Orchard ([Which Orchard](#which-orchard)): the platform
+  layer, the install tools, Pongo, m1n1 and the board data (or `--data
+  DIR`). With `--kernel DIR` the platform layer is built here
   ([A kernel of your own](#a-kernel-of-your-own)).
-- Orchard's Pongo and m1n1, and the board data: orchard's newest release's,
-  or `--data DIR`.
-- The kernel package of a pacman-based release, from OrchardLinux/packages.
+- That Orchard's kernel package for the release's pacman or apk, from
+  OrchardLinux/packages.
 - The board's peripheral firmware, built from Apple's firmware by its recipe
   ([data-and-firmware.md](data-and-firmware.md)).
 

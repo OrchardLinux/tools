@@ -56,9 +56,9 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
     let two_stage = pack::two_stage(&chip);
 
     say("Preparing m1n1");
-    let record = loaders::resolve(&store)?;
-    let m1n1 = image(&loaders::file(&store, &record, "m1n1", "m1n1-idevice.macho")?)?;
-    let stub = if two_stage { loaders::file(&store, &record, "m1n1", "monitor-stub.macho")? } else { Vec::new() };
+    // The chosen Orchard's m1n1, as every other route starts it.
+    let m1n1 = image(&std::fs::read(executor.orchard_file("m1n1-idevice.macho")?)?)?;
+    let stub = if two_stage { std::fs::read(executor.orchard_file("monitor-stub.macho")?)? } else { Vec::new() };
 
     say("Preparing the patched iBoot");
     let plan = boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?;

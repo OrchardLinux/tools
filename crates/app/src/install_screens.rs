@@ -2,7 +2,7 @@
 //! dialog (1.5), the split (2.x) and the install (3.x), as the .pen file
 //! designs them. Copy is the approved copy, verbatim; the few lines the
 //! designs don't cover are marked.
-use crate::screens::{column, event_link, icon, paragraph, pressable, primary, secondary, status, steps_natural, title, trouble_link, Part, Step, Tone};
+use crate::screens::{column, event_link, icon, paragraph, pressable, primary, secondary, status, steps_natural, title, Part, Step, Tone};
 use crate::theme::*;
 use crate::Installer;
 use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px, Context, Div, FontWeight, MouseButton, SharedString};
@@ -784,7 +784,10 @@ fn wait_pwned(device: &orchard_flow::Device, failed: u32, restarting: bool, cx: 
     if restarting {
         panel = panel.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Your iPad restarts normally first. Wait for it, then use your board.")));
     }
-    column().child(head).child(panel.child(steps_natural(STEPS))).child(trouble_link(cx))
+    // "Orchard version" alone: nothing else is chosen on this route (10.4, 10.5).
+    // 24 px below the steps, as trouble_link sits.
+    let links = div().flex().flex_row().items_center().gap(px(24.)).mt(px(-20.)).child(crate::screens::trouble(cx)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Orchard, cx));
+    column().child(head).child(panel.child(steps_natural(STEPS))).child(links)
 }
 
 /// 7.6: the helper app is signed and installed.

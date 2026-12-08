@@ -110,6 +110,12 @@ pub struct InstallArgs {
     pub apple_password_file: Option<PathBuf>,
     #[command(flatten)]
     pub tool: ToolFlags,
+    /// The Orchard the device gets (kernel, boot files, board data): dev, the
+    /// newest dev build (the default); latest, orchard's newest release; or
+    /// one release (v0.3.25). The device keeps following dev or the releases
+    /// with its updates. Otherwise ORCHARD_VERSION, else dev
+    #[arg(long, value_name = "VERSION", value_parser = parse_orchard)]
+    pub orchard: Option<orchard_flow::Orchard>,
     #[command(flatten)]
     pub short: BootOnlyFlags,
     /// Seconds to wait for each step the person does (DFU mode, a cable); 0 waits for ever
@@ -147,6 +153,10 @@ pub struct ToolFlags {
     /// ORCHARD_PORT_RESET_SECONDS, else 10
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(0..=15))]
     pub port_reset: Option<u8>,
+}
+
+fn parse_orchard(text: &str) -> Result<orchard_flow::Orchard, String> {
+    orchard_flow::Orchard::parse(text).ok_or_else(|| format!("{text} is not dev, latest or a release (v0.3.25)"))
 }
 
 /// The access routes `install --access` runs: each has its helper in
@@ -189,12 +199,17 @@ fn helper_steps(helper: Option<orchard_flow::Helper>) -> (&'static [&'static str
 
 /// The flow's Options from the flags; None when none of them was given, so
 /// the environment's switches count as before.
-fn flow_options(access: Option<&str>, tool: &ToolFlags, busy_cpu: bool) -> Result<Option<orchard_flow::Options>, String> {
+fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool) -> Result<Option<orchard_flow::Options>, String> {
     use orchard_flow::Palera1n;
-    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() {
+    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let orchard = match (orchard, env("ORCHARD_VERSION")) {
+        (Some(chosen), _) => Some(chosen.clone()),
+        (None, Some(text)) => Some(parse_orchard(&text).map_err(|e| format!("ORCHARD_VERSION: {e}"))?),
+        (None, None) => None,
+    };
+    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && orchard.is_none() {
         return Ok(None);
     }
-    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let helper = match access {
         Some(route) => Some(access_helper(route).ok_or_else(|| format!("this version does not run the {route} access route"))?),
         None => None,
@@ -219,6 +234,7 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, busy_cpu: bool) -> Resul
         port_reset: (seconds > 0).then_some(seconds),
         busy_cpu: busy_cpu || orchard_runtime::flags::busy_cpu(),
         stop_in_dfu: false,
+        orchard: orchard.unwrap_or_default(),
     }))
 }
 
@@ -1593,7 +1609,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    match flow_options(args.access.as_deref(), &args.tool, args.busy_cpu) {
+    match flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu) {
         Ok(Some(options)) => send(Event::SetOptions(options)),
         Ok(None) => {}
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
@@ -2482,7 +2498,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         // starts only the entry it names.
         send(Event::AskEntry);
     }
-    if let Ok(Some(options)) = flow_options(None, &args.tool, args.busy_cpu) {
+    if let Ok(Some(options)) = flow_options(None, &args.tool, None, args.busy_cpu) {
         send(Event::SetOptions(options));
     }
     let mut shared = Shared::new(App::Launcher, args.wait, global);
@@ -2862,11 +2878,17 @@ mod tests {
     #[test]
     fn the_flags_are_the_windows_options() {
         let tool = |palera1n_version: Option<&str>, port_reset| ToolFlags { palera1n_version: palera1n_version.map(str::to_owned), port_reset };
-        assert!(flow_options(None, &tool(None, None), true).unwrap().is_none());
-        let o = flow_options(Some("dopamine"), &tool(Some("2.4"), Some(0)), false).unwrap().unwrap();
+        assert!(flow_options(None, &tool(None, None), None, true).unwrap().is_none());
+        let o = flow_options(Some("dopamine"), &tool(Some("2.4"), Some(0)), None, false).unwrap().unwrap();
         assert_eq!((o.helper, o.palera1n, o.port_reset), (Some(orchard_flow::Helper::Dopamine), orchard_flow::Palera1n::Two, None));
-        let o = flow_options(Some("checkra1n"), &tool(Some("3"), Some(15)), true).unwrap().unwrap();
+        let o = flow_options(Some("checkra1n"), &tool(Some("3"), Some(15)), None, true).unwrap().unwrap();
         assert_eq!((o.helper, o.palera1n, o.port_reset, o.busy_cpu), (Some(orchard_flow::Helper::Checkra1n), orchard_flow::Palera1n::Three, Some(15), true));
+        // --orchard alone is an option of the run, and reads every form.
+        let dev = orchard_flow::Orchard::Dev;
+        assert_eq!(flow_options(None, &tool(None, None), Some(&dev), false).unwrap().unwrap().orchard, dev);
+        assert_eq!(parse_orchard("latest"), Ok(orchard_flow::Orchard::Latest));
+        assert_eq!(parse_orchard("0.3.25"), Ok(orchard_flow::Orchard::Version("v0.3.25".into())));
+        assert!(parse_orchard("nightly").is_err());
         assert_eq!(ios_answer("14.8"), Some(orchard_flow::OsVersion::Below15));
         assert_eq!(ios_answer("15"), Some(orchard_flow::OsVersion::AtLeast15));
         assert_eq!(ios_answer("new"), None);
@@ -2882,9 +2904,9 @@ mod tests {
             let helper = access_helper(route).unwrap_or_else(|| panic!("--access {route} has no helper"));
             assert!(!helpers.contains(&helper), "--access {route} runs as another route");
             helpers.push(helper);
-            assert_eq!(flow_options(Some(route), &tool, false).unwrap().unwrap().helper, Some(helper));
+            assert_eq!(flow_options(Some(route), &tool, None, false).unwrap().unwrap().helper, Some(helper));
         }
-        let refused = flow_options(Some("unknown"), &tool, false).unwrap_err();
+        let refused = flow_options(Some("unknown"), &tool, None, false).unwrap_err();
         assert!(refused.contains("does not run the unknown access route"), "{refused}");
         use clap::Parser;
         assert!(crate::args::Cli::try_parse_from(["orchard", "install", "--access", "unknown"]).is_err());
@@ -2899,7 +2921,7 @@ mod tests {
         let Ok(crate::args::Command::Install(args)) = parsed else { panic!("--access amethyst does not parse") };
         assert_eq!(args.access.as_deref(), Some("amethyst"));
         let tool = ToolFlags { palera1n_version: None, port_reset: None };
-        assert_eq!(flow_options(Some("amethyst"), &tool, false).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
+        assert_eq!(flow_options(Some("amethyst"), &tool, None, false).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
         let (steps, note) = helper_steps(Some(orchard_flow::Helper::Amethyst));
         assert!(!steps.iter().any(|s| s.contains("Developer Mode")));
         assert_eq!(note, "Your iPad restarts once. Open Orchard Installer again when it's back.");

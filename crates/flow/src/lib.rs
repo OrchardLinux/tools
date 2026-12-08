@@ -10,7 +10,7 @@ pub mod recovery;
 pub mod rules;
 mod view;
 pub use assets::{Asset, AssetState, Assets, Cause};
-pub use rules::{Options, Palera1n};
+pub use rules::{Options, Orchard, Palera1n};
 
 pub use view::{view, view_flow, view_with, DeviceView, Glyph, Screen, ScreenKind, Tint};
 
