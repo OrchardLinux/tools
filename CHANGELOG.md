@@ -7,7 +7,7 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-09
 
 ### Command line
 
@@ -23,6 +23,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   `orchard install`'s helper starts on the checkra1n route (tools#204): the
   helper's storage check reads the disk through iOS's cache again, and reads
   it directly only once, right before orig-fs is removed.
+- A device that drops off USB and comes back in the same mode faster than
+  Orchard looks (seen behind a USB 2.0 hub) no longer makes a start time out
+  after the upload (tools#212).
+- On Linux, `orchard ssh` and the other commands reach an installed system
+  even when udev renamed its USB network interface after Orchard found it
+  (tools#210).
 
 ### Installer and launcher
 
@@ -35,6 +41,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   (orchard#510).
 - iPhone 6 Plus and other A8 phones on iOS 12 no longer restart right after
   the helper starts on the checkra1n route (tools#204).
+- A device that drops off USB and comes back in the same mode faster than
+  Orchard looks (seen behind a USB 2.0 hub) no longer makes a start time out
+  after the upload (tools#212).
 
 ## [0.4.0] - 2026-12-08
 
