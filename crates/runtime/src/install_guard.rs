@@ -574,17 +574,21 @@ impl JournalBackend {
         }
     }
 
-    fn finish(&mut self, terminal: TerminalBinding) -> Result<()> {
+    fn finish(&mut self, mut terminal: TerminalBinding) -> Result<()> {
         match self {
             Self::Store(store) => {
                 let phase = install_phase(store.journal())?;
                 if phase.state == PhaseState::Completed {
-                    return if phase
+                    let stored = phase
                         .attempts
                         .last()
-                        .and_then(|attempt| attempt.terminal.as_ref())
-                        == Some(&terminal)
-                    {
+                        .and_then(|attempt| attempt.terminal.as_ref());
+                    // A legacy terminal hashes the same complete Done record
+                    // but does not separately store its entry. Preserve its digest.
+                    if stored.is_some_and(|t| t.installed_entry.is_none()) {
+                        terminal.installed_entry = None;
+                    }
+                    return if stored == Some(&terminal) {
                         Ok(())
                     } else {
                         Err(changed(
@@ -616,8 +620,9 @@ fn complete(state: &mut State, plan_sha256: Option<&str>, record: &Value) -> Res
         .journal
         .layout()
         .ok_or_else(|| refused("the guarded install has no retained layout"))?;
-    validate_completion(record, &layout)?;
+    let installed_entry = validate_completion(record, &layout)?;
     let terminal = TerminalBinding {
+        installed_entry: Some(installed_entry),
         receipt_sha256: completion_receipt(&state.target, &state.identity, plan_sha256, record)?,
         outcome: TerminalOutcome::Ok,
         identity: state.identity.clone(),
@@ -678,7 +683,7 @@ struct CompletionOs {
     version: String,
 }
 
-fn validate_completion(record: &Value, layout: &InstallLayoutBinding) -> Result<()> {
+fn validate_completion(record: &Value, layout: &InstallLayoutBinding) -> Result<String> {
     let record: CompletionRecord = serde_json::from_value(record.clone()).map_err(|error| {
         format_error(format!("the completed install record is invalid: {error}"))
     })?;
@@ -688,9 +693,7 @@ fn validate_completion(record: &Value, layout: &InstallLayoutBinding) -> Result<
             "the completed install record names another partition layout",
         ));
     }
-    let root_token = layout.root.partuuid.split('-').next().unwrap_or("");
-    let entry_prefix = format!("{}-{root_token}-", layout.entry_id);
-    if !bounded_text(&record.entry, 256) || !record.entry.starts_with(&entry_prefix) {
+    if !layout.owns_entry(&record.entry) {
         return Err(format_error(
             "the completed install record has another boot entry",
         ));
@@ -713,7 +716,7 @@ fn validate_completion(record: &Value, layout: &InstallLayoutBinding) -> Result<
             "the completed install record names other release artifacts",
         ));
     }
-    Ok(())
+    Ok(record.entry)
 }
 
 fn bounded_text(value: &str, maximum: usize) -> bool {
@@ -1218,6 +1221,7 @@ mod tests {
     fn a_completed_journal_reopens_only_for_its_final_identity() {
         let expected = identity();
         let terminal = TerminalBinding {
+            installed_entry: None,
             receipt_sha256: A.into(),
             outcome: TerminalOutcome::Ok,
             identity: expected.clone(),

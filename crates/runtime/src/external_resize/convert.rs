@@ -390,6 +390,7 @@ pub fn terminal_binding(
         ));
     }
     Ok(TerminalBinding {
+        installed_entry: None,
         receipt_sha256: terminal.receipt_sha256.clone(),
         outcome,
         identity,

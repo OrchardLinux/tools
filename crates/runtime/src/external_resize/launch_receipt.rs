@@ -172,6 +172,9 @@ pub fn persist(
             Ok(durable)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if expected.install_terminal.installed_entry.is_none() {
+                return Err(refused("the legacy install terminal did not retain the selected BLS file"));
+            }
             persist_new(directory, &path, &expected)?;
             Ok(expected)
         }
@@ -362,11 +365,6 @@ fn validate_launch(
             "the autonomous loader differs from the pinned Linux route",
         ));
     }
-    if launch.bls_entry != layout.entry_id {
-        return Err(device_changed(
-            "m1n1 selected a BLS entry outside the completed install",
-        ));
-    }
     if launch.root_filesystem_uuid != layout.root.filesystem_uuid
         || launch.boot_partuuid != layout.boot.partuuid
     {
@@ -403,7 +401,7 @@ fn match_journal(receipt: &QualificationReceipt, journal: &Journal) -> Result<()
         || receipt.journal_sha256 != journal_digest(journal)?
         || &receipt.install_terminal != terminal
         || receipt.linux_route != *linux
-        || receipt.autoboot.bls_id != layout.entry_id
+        || !matches_installed_entry(&receipt.autoboot, terminal, layout)
         || !mount_matches(root, &layout.root)
         || !mount_matches(boot, &layout.boot)
         || receipt.loader.m1n1_revision != linux.m1n1_revision
@@ -415,6 +413,20 @@ fn match_journal(receipt: &QualificationReceipt, journal: &Journal) -> Result<()
         ));
     }
     Ok(())
+}
+
+fn matches_installed_entry(boot: &AutobootEvidence, terminal: &TerminalBinding, layout: &InstallLayoutBinding) -> bool {
+    let Some(stem) = terminal.installed_entry.as_deref() else {
+        // Previously recorded v2 receipts compared the BLS ID with the
+        // distro ID. A missing entry cannot authorize a fresh publication.
+        return boot.bls_id == layout.entry_id;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let id = stem.rsplit_once('+').and_then(|(id, counter)| {
+        let (left, done) = counter.split_once('-').unwrap_or((counter, "0"));
+        (digits(left) && digits(done)).then_some(id)
+    }).unwrap_or(stem);
+    layout.owns_entry(stem) && boot.bls_id == id && boot.bls_path == format!("/loader/entries/{stem}.conf")
 }
 
 fn mount_matches(mount: &MountedPartition, partition: &journal::InstallPartitionBinding) -> bool {

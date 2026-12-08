@@ -17,6 +17,7 @@ const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const ENTRY: &str = "omarchy-a-11111111-6.12.0-orchard";
 const SECTOR_BYTES: u64 = 4096;
 const MEDIA_BYTES: u64 = 64_000_000_000;
 const CHUNK_BYTES: u64 = 64 << 20;
@@ -335,6 +336,7 @@ fn dispatch(run: &RunBinding, operation: Operation) -> DispatchBinding {
 
 fn terminal(run: &RunBinding, operation: Operation) -> TerminalBinding {
     TerminalBinding {
+        installed_entry: (operation == Operation::OrchardInstall).then(|| ENTRY.into()),
         receipt_sha256: C.into(),
         outcome: TerminalOutcome::Ok,
         identity: identity(operation),
@@ -379,12 +381,12 @@ fn complete_store(directory: &Path, run_id: &str) -> Store {
 
 fn chosen() -> BTreeMap<String, String> {
     BTreeMap::from([
-        (BLS_ENTRY.into(), "omarchy-a".into()),
+        (BLS_ENTRY.into(), ENTRY.into()),
         (MAP_RUNS.into(), "42".into()),
         (LINUX_BYTES.into(), "8388608".into()),
         (INITRD_BYTES.into(), "16777216".into()),
         (DEVICETREE_BYTES.into(), "65536".into()),
-        (BLS_ENTRY_PATH.into(), "/loader/entries/omarchy-a.conf".into()),
+        (BLS_ENTRY_PATH.into(), format!("/loader/entries/{ENTRY}.conf")),
         (
             KERNEL_COMMAND_LINE.into(),
             "root=PARTUUID=11111111-1111-4111-8111-111111111111 rw".into(),
@@ -409,12 +411,12 @@ fn launch() -> LaunchReceipt {
         shell_uid: 1000,
         wayland_socket: "/run/user/1000/wayland-1".into(),
         wayland_socket_uid: 1000,
-        bls_entry: "omarchy-a".into(),
+        bls_entry: ENTRY.into(),
         sftl_map_runs: 42,
         linux_bytes: 8_388_608,
         initrd_bytes: 16_777_216,
         devicetree_bytes: 65_536,
-        bls_entry_path: "/loader/entries/omarchy-a.conf".into(),
+        bls_entry_path: format!("/loader/entries/{ENTRY}.conf"),
         kernel_command_line: "root=PARTUUID=11111111-1111-4111-8111-111111111111 rw".into(),
         chosen: chosen(),
         root_device: "/dev/applesftl0p3".into(),
@@ -467,7 +469,7 @@ fn persists_private_complete_autonomous_evidence_and_reopens_it() {
     );
     assert_eq!(first.autoboot.chosen, chosen());
     assert_eq!(first.readiness.size, 110);
-    assert_eq!(first.autoboot.bls_path, "/loader/entries/omarchy-a.conf");
+    assert_eq!(first.autoboot.bls_path, format!("/loader/entries/{ENTRY}.conf"));
     assert!(first.autoboot.kernel_command_line.contains("root=PARTUUID="));
     assert!(!first.proxy_opened);
 
@@ -598,7 +600,10 @@ fn refuses_proxy_boot_id_chosen_loader_and_mount_drift() {
     assert!(persist(&directory, store.journal(), &boot).is_err());
 
     let mut entry = launch();
-    entry.bls_entry = "recovery".into();
+    entry.bls_entry = "omarchy-a-11111111-another-kernel".into();
+    entry.bls_entry_path = format!("/loader/entries/{}.conf", entry.bls_entry);
+    entry.chosen.insert(BLS_ENTRY.into(), entry.bls_entry.clone());
+    entry.chosen.insert(BLS_ENTRY_PATH.into(), entry.bls_entry_path.clone());
     assert!(persist(&directory, store.journal(), &entry).is_err());
 
     let mut raw_chosen = launch();
@@ -610,7 +615,8 @@ fn refuses_proxy_boot_id_chosen_loader_and_mount_drift() {
     assert!(persist(&directory, store.journal(), &ready_bytes).is_err());
 
     let mut path = launch();
-    path.bls_entry_path = "/loader/entries/recovery.conf".into();
+    path.bls_entry_path = "/loader/entries/omarchy-a-11111111-another-kernel.conf".into();
+    path.chosen.insert(BLS_ENTRY_PATH.into(), path.bls_entry_path.clone());
     assert!(persist(&directory, store.journal(), &path).is_err());
 
     let mut nonprintable_id = launch();
@@ -648,6 +654,27 @@ fn refuses_proxy_boot_id_chosen_loader_and_mount_drift() {
     loader.m1n1_artifact_sha256 = D.into();
     assert!(persist(&directory, store.journal(), &loader).is_err());
     assert!(!directory.join(RECEIPT).exists());
+}
+
+#[test]
+fn old_install_terminal_preserves_its_digest_and_cannot_authorize_new_evidence() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("run");
+    let store = complete_store(&directory, "12345678-1234-4234-8234-123456789abc");
+    let mut journal = store.journal().clone();
+    let terminal = journal.phases.last_mut().unwrap().attempts.last_mut().unwrap().terminal.as_mut().unwrap();
+    terminal.installed_entry = None;
+    assert!(serde_json::to_value(&terminal).unwrap().get("installed_entry").is_none());
+    let mut legacy = launch();
+    legacy.bls_entry = "omarchy-a".into();
+    legacy.bls_entry_path = "/loader/entries/omarchy-a.conf".into();
+    legacy.chosen.insert(BLS_ENTRY.into(), legacy.bls_entry.clone());
+    legacy.chosen.insert(BLS_ENTRY_PATH.into(), legacy.bls_entry_path.clone());
+    assert_eq!(persist(&directory, &journal, &legacy).unwrap_err().code, Code::Refused);
+    let previous = build(&journal, &legacy).unwrap();
+    persist_new(&directory, &directory.join(RECEIPT), &previous).unwrap();
+    assert_eq!(open(&directory, &journal).unwrap(), previous);
+    assert_eq!(persist(&directory, &journal, &legacy).unwrap(), previous);
 }
 
 #[test]

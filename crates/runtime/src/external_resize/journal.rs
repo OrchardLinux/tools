@@ -403,6 +403,15 @@ pub struct InstallLayoutBinding {
     pub boot: InstallPartitionBinding,
 }
 
+impl InstallLayoutBinding {
+    pub(crate) fn owns_entry(&self, entry: &str) -> bool {
+        let root_token = self.root.partuuid.split('-').next().unwrap_or("");
+        let prefix = format!("{}-{root_token}-", self.entry_id);
+        entry.len() <= 256 && entry.strip_prefix(&prefix).is_some_and(|version|
+            !version.is_empty() && version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalBinding {
@@ -451,6 +460,9 @@ pub struct TerminalBinding {
     pub outcome: TerminalOutcome,
     pub identity: IdentityBinding,
     pub mutation: Option<DriverMutationEvidence>,
+    /// The versioned BLS file stem reported by the install receiver's Done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_entry: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2593,6 +2605,14 @@ fn canonical_fat_uuid(value: &str) -> bool {
 fn validate_terminal(operation: Operation, terminal: &TerminalBinding) -> Result<()> {
     require_sha(&terminal.receipt_sha256, "terminal receipt")?;
     validate_identity(&terminal.identity, operation.requires_boot_identity())?;
+    if let Some(entry) = &terminal.installed_entry {
+        if operation != Operation::OrchardInstall || terminal.outcome != TerminalOutcome::Ok
+            || entry.is_empty() || entry.len() > 256
+            || !entry.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        {
+            return Err(format_error("invalid BLS entry in the install terminal"));
+        }
+    }
     match (&terminal.mutation, operation.mutation()) {
         (Some(evidence), true) => {
             validate_driver_mutation(evidence)?;
@@ -3464,6 +3484,7 @@ mod tests {
 
     fn terminal(operation: Operation, outcome: TerminalOutcome) -> TerminalBinding {
         TerminalBinding {
+            installed_entry: None,
             receipt_sha256: C.into(),
             outcome,
             identity: identity(operation),

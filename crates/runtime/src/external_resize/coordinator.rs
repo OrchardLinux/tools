@@ -1507,6 +1507,7 @@ mod tests {
                 return Err(format_error("simulated interrupted Orchard install"));
             }
             Ok(TerminalBinding {
+                installed_entry: Some("omarchy-a-11111111-6.12.0-orchard".into()),
                 receipt_sha256: C.into(),
                 outcome: TerminalOutcome::Ok,
                 identity: identity.clone(),
