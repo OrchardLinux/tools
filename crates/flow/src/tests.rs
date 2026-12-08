@@ -2121,7 +2121,9 @@ fn the_one_app_reads_the_list_and_fetches_nothing_of_a_system_before_one_is_chos
         assert!(!fetched.contains(&asset), "{asset:?} before a system is chosen");
     }
     assert!(fetched.contains(&Asset::Chain), "what starts the device needs no system");
-    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::InstallOrStart);
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::InstallOrStart);
+    assert_eq!(device.glyph, Glyph::Check);
 }
 
 #[test]
@@ -2138,8 +2140,12 @@ fn install_chooses_a_system_then_makes_room_with_its_release() {
     for asset in assets::FROM_SYSTEM {
         assert!(fetched.contains(&asset), "{asset:?} once the system is chosen");
     }
-    // Found as the installer's: making room comes next.
-    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::Found);
+    // Found as the installer's: making room comes next, the device lit
+    // without the check (that confirmed Found only).
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::Found);
+    assert_eq!(device.glyph, Glyph::None);
+    assert_eq!(device.screen, Screen::Lit);
     assert_eq!(flow.app, Some(App::Installer));
     assert_eq!(rules::found(flow.app_for(App::Installer), &flow.options, flow.state.device().unwrap(), UsbMode::Normal, false).next, rules::Next::RoomAfterRestart);
 }

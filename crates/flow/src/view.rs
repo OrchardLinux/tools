@@ -118,7 +118,19 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
             }
         }
     }
-    view_with(app, &flow.options, &flow.state)
+    let (mut device, kind) = view_with(app, &flow.options, &flow.state);
+    // The one app's Make room: the device was found two screens ago; the
+    // check confirms only that (Found), so here it is lit with nothing on
+    // it, as on "Choose a system".
+    if flow.one_app && flow.app == Some(App::Installer) && matches!(kind, ScreenKind::Found | ScreenKind::SkipConfirmation) {
+        if let State::Found { device: d, mode, restart, .. } = &flow.state {
+            let next = rules::found(app, &flow.options, d, *mode, *restart).next;
+            if matches!(next, rules::Next::RoomAfterRestart | rules::Next::RoomWithHelperApp | rules::Next::RoomGuided | rules::Next::RoomFromDfu) {
+                device.glyph = Glyph::None;
+            }
+        }
+    }
+    (device, kind)
 }
 
 /// [`view_with`] with the Options as they start.
