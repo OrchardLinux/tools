@@ -252,19 +252,18 @@ impl<D: Discovery> Session<D> {
         self.arrive(mode, &deadline)
     }
 
-    /// Waits up to `most` until the device is no longer in the mode it was
-    /// last seen in: gone from the port, or there in another mode. This is
-    /// what shows that a command which starts something else took effect,
-    /// whatever it started.
+    /// Waits up to `most` for the device to leave its last USB enumeration:
+    /// gone from the port, there in another mode, or there with a new address.
     pub fn wait_left(&mut self, most: Duration) -> Result<()> {
         let deadline = Deadline::after(self.timeout(most)?);
         self.leave(&deadline)
     }
 
     /// Waits up to `most` for the device to arrive again in the mode it was
-    /// last seen in: first until it is gone from that mode, then until it is
-    /// back in it. This follows a device whose next program shows up in the
-    /// same mode, as an iBSS does after the boot ROM, both in DFU mode. It
+    /// last seen in: first until it has left its last USB enumeration (as
+    /// [`Self::wait_left`]), then until it is back in that mode. This follows
+    /// a device whose next program shows up in the same mode, as an iBSS does
+    /// after the boot ROM, both in DFU mode. It
     /// tells that the device enumerated anew; what it now runs is for the
     /// caller to read from what the device reports.
     pub fn wait_again(&mut self, most: Duration) -> Result<&Device> {
@@ -307,7 +306,9 @@ impl<D: Discovery> Session<D> {
     fn leave(&mut self, deadline: &Deadline) -> Result<()> {
         loop {
             match self.at_location()? {
-                Some(there) if there.mode == self.device.mode => {}
+                // A device can re-enumerate in the same mode between polls.
+                Some(there)
+                    if there.mode == self.device.mode && there.address == self.device.address => {}
                 _ => return Ok(()),
             }
             deadline.sleep(select::POLL).map_err(|_| {
@@ -515,6 +516,7 @@ mod tests {
             mode,
             system: None,
             location: location.into(),
+            address: 1,
             product: None,
             identity: Identity::parse(serial),
         }
@@ -735,6 +737,22 @@ mod tests {
         let other = vec![device("0x100000", Mode::Dfu, SECOND)];
         let mut s = session(vec![rom.clone(), rom, vec![], other], LONG).unwrap();
         assert_eq!(s.wait_again(LONG).unwrap_err().code, Code::DeviceChanged);
+    }
+
+    #[test]
+    fn follows_a_same_mode_reenumeration_without_seeing_the_port_empty() {
+        let before = device("0x100000", Mode::Dfu, FIRST);
+        let after = Device {
+            address: 2,
+            ..before.clone()
+        };
+        let same = vec![before];
+        let lists = vec![same.clone(), same.clone(), same, vec![after]];
+        let mut s = session(lists, LONG).unwrap();
+
+        let again = s.wait_again(SHORT).unwrap();
+        assert_eq!(again.mode, Mode::Dfu);
+        assert_eq!(again.address, 2);
     }
 
     #[test]
