@@ -272,6 +272,9 @@ struct Shown {
 }
 
 const DEVICE_MILLIS: f32 = 420.;
+/// The part of a device's appearance in which it fades in; its shadow
+/// follows in the rest.
+const APPEAR: f32 = 0.6;
 
 /// The window's options as the window was started: the system a link
 /// names (`--system`), if any; unset in the launcher and with `--local`.
@@ -446,6 +449,13 @@ impl Installer {
             return;
         }
         let busy = matches!(self.flow.state, orchard_flow::State::Splitting { .. } | orchard_flow::State::Installing { .. });
+        // Asked only where quitting leaves the device in a state worth
+        // saying (the temporary iPadOS, DFU mode, the install system);
+        // anywhere else it just quits, as any app.
+        if !busy && screens::quit_copy(&self.flow.state).is_none() {
+            self.send(Event::Quit);
+            return;
+        }
         self.quitting = Some(if busy { QuitAsk::Blocked } else { QuitAsk::Confirm });
         cx.notify();
     }
@@ -718,6 +728,14 @@ impl Installer {
                     let leaving = (1. - e / 0.5).max(0.);
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
+                } else if !old.visible && current.visible {
+                    // The device appears: first itself, without its shadow
+                    // (gpui fades every shape on its own, so a fading shadow
+                    // showed through the fading device), then its shadow.
+                    let shown = (e / APPEAR).clamp(0., 1.);
+                    let shade = ((e - APPEAR) / (1. - APPEAR)).clamp(0., 1.);
+                    let device = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(shown).child(device::drawing_shaded(&current, seconds, glow, shade));
+                    strip = strip.child(device);
                 } else if !old.pair && !current.pair && old.visible == current.visible {
                     // The same device: its frame and shadow stay solid, and only
                     // the old screen and glyph fade out over the new look (gpui
@@ -904,11 +922,50 @@ impl Installer {
             .justify_center()
             .child(self.device_layer());
         let padding = if device_view.visible { 56. } else { 72. };
-        let mut body = div().flex_1().flex().flex_row().items_center().gap(px(48.)).px(px(padding));
+        let mut body = div().flex_1().relative().flex().flex_row().items_center().gap(px(48.)).px(px(padding));
+        let (dx, opacity) = self.content_motion();
+        // While the new screen fades and slides in, the old one's text fades
+        // out where it was, as wide as it was (it vanished in one frame
+        // before), behind the device, so nothing dims the device. It is gone
+        // within the first third, while the new one is still faint, so it
+        // never shows through the new one's boxes; where the device appears,
+        // it goes as the device fades in. It fades under a cover in the
+        // window's colour, as one piece.
+        let since = self.shown.as_ref().map(|s| s.content_at.elapsed().as_secs_f32() * 1000.).unwrap_or(f32::MAX);
+        if self.leaving.is_some() && since >= CONTENT_MILLIS.max(APPEAR * DEVICE_MILLIS) {
+            self.leaving = None;
+        }
+        if let Some((flow, app, was)) = self.leaving.clone() {
+            let had_device = orchard_flow::view_flow(app, &flow).0.visible;
+            // Where the device goes away, its column would stay empty: no fade.
+            let appears = !had_device && device_view.visible;
+            let gone = if appears { since / (APPEAR * DEVICE_MILLIS) } else { since / (OLD_OUT * CONTENT_MILLIS) }.clamp(0., 1.);
+            if gone < 1. && (had_device == device_view.visible || appears) {
+                let (now, now_app) = (std::mem::replace(&mut self.flow, flow), std::mem::replace(&mut self.app, app));
+                let old = screens::text_column(self, was, cx);
+                self.flow = now;
+                self.app = now_app;
+                let mut cover = c(WINDOW);
+                cover.a = 1. - (1. - gone).powi(2);
+                let (x, w) = if had_device { (56. + 360. + 48., 440.) } else { (72., 816.) };
+                body = body.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(0.))
+                        .w(px(w))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(old)
+                        .child(div().absolute().left(px(-40.)).right(px(-40.)).top(px(0.)).bottom(px(0.)).bg(cover).occlude()),
+                );
+            }
+        }
         if device_view.visible {
             body = body.child(visual);
         }
-        let (dx, opacity) = self.content_motion();
         // A dialog traps focus: the screen behind draws without keyboard stops.
         let dialog = screens::dialog_open(self);
         if dialog != self.dialog_was {
@@ -964,47 +1021,7 @@ impl Installer {
         // as it moves.
         let scale = window.scale_factor();
         let dx = (dx * scale).round() / scale;
-        // While the new screen fades and slides in, the old one's text fades
-        // out where it was, as wide as it was (it vanished in one frame
-        // before). It is gone within the first third, while the new one is
-        // still faint, so it never shows through the new one's boxes; it
-        // fades under a cover in the window's colour, as one piece.
-        let shown_at = self.shown.as_ref().map(|s| s.content_at.elapsed().as_secs_f32() * 1000. / CONTENT_MILLIS).unwrap_or(1.);
-        let gone = (shown_at / OLD_OUT).clamp(0., 1.);
-        let leaving = self.leaving.clone().filter(|_| gone < 1.);
-        if self.leaving.is_some() && opacity >= 1. {
-            self.leaving = None;
-        }
-        // Where the text column starts, with the device beside it or not.
-        let column_x = |device: bool| if device { 56. + 360. + 48. } else { 72. };
-        let column_w = |device: bool| if device { 440. } else { 816. };
-        let mut slot = div().w(px(width)).flex_none().relative();
-        if let Some((flow, app, was)) = leaving {
-            let had_device = orchard_flow::view_flow(app, &flow).0.visible;
-            let (now, now_app) = (std::mem::replace(&mut self.flow, flow), std::mem::replace(&mut self.app, app));
-            let old = screens::text_column(self, was, cx);
-            self.flow = now;
-            self.app = now_app;
-            let mut cover = c(WINDOW);
-            cover.a = 1. - (1. - gone).powi(2);
-            let (old_w, old_dx) = (column_w(had_device), column_x(had_device) - column_x(device_view.visible));
-            slot = slot.h_full().child(
-                div()
-                    .absolute()
-                    .left(px(old_dx))
-                    .top(px(0.))
-                    .w(px(old_w))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .child(old)
-                    .child(div().absolute().left(px(-40.)).right(px(-40.)).top(px(0.)).bottom(px(0.)).bg(cover).occlude()),
-            );
-            slot = slot.child(div().absolute().left(px(dx)).top(px(0.)).w(px(width)).h_full().flex().flex_col().justify_center().opacity(opacity).child(column));
-        } else {
-            slot = slot.left(px(dx)).opacity(opacity).child(column);
-        }
+        let slot = div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column);
         body = body.child(slot);
         IN_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
         let overlay = screens::overlay(self, cx);

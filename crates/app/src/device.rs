@@ -174,8 +174,14 @@ fn bar(x: f32, y: f32, w: f32, h: f32, color: Hsla, radius: [f32; 4]) -> Div {
 /// in front on the left and the iPad without one behind on the right, every
 /// button of both in sight.
 pub fn drawing(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>) -> Div {
+    drawing_shaded(view, seconds, guide, 1.)
+}
+
+/// [`drawing`] with its shadow at `shade` (0…1): a device that appears
+/// fades in first and casts its shadow after.
+pub fn drawing_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>, shade: f32) -> Div {
     if !view.pair {
-        return device(view, seconds, guide);
+        return device_shaded(view, seconds, guide, shade);
     }
     let iphone = DeviceView { model: Model::IphoneHome, rings: false, pair: false, ..*view };
     let ipad = DeviceView { pair: false, ..*view };
@@ -184,8 +190,8 @@ pub fn drawing(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look
         .w(px(WIDTH))
         .h(px(HEIGHT))
         .flex_none()
-        .child(at(35., -10., WIDTH, HEIGHT).child(device(&ipad, seconds, guide)))
-        .child(at(-85., 20., WIDTH, HEIGHT).child(device(&iphone, seconds, guide)))
+        .child(at(35., -10., WIDTH, HEIGHT).child(device_shaded(&ipad, seconds, guide, shade)))
+        .child(at(-85., 20., WIDTH, HEIGHT).child(device_shaded(&iphone, seconds, guide, shade)))
 }
 
 /// Only the screen of the device as `view` describes it, with its glyph, at
@@ -226,6 +232,13 @@ pub fn screen_only(view: &DeviceView, seconds: f32) -> Div {
 /// The device as `view` describes it, `seconds` into the app's life (for
 /// the spinner). The waves are a separate layer ([`waves`]).
 pub fn device(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>) -> Div {
+    device_shaded(view, seconds, guide, 1.)
+}
+
+/// [`device`] with its shadow at `shade` (0…1).
+pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide::Look>, shade: f32) -> Div {
+    // The shadow, as faded as asked (none at all at 0).
+    let shadow = |model: Model, left: f32, width: f32| if shade <= 0.001 { div() } else { shadow(model, left, width).opacity(shade) };
     let step = (seconds * 10.) as usize;
     let p = paint(view);
     let pressed = pressed(view.buttons, view.model);

@@ -1294,34 +1294,36 @@ pub(crate) fn restart_steps(device: &orchard_flow::Device) -> &'static str {
 }
 
 /// What the quit dialog says, by where the iPad is (draft copy).
-pub fn quit_copy(state: &State) -> (&'static str, String) {
+/// What quitting asks, where it leaves the device in a state worth saying;
+/// None where it just quits.
+pub fn quit_copy(state: &State) -> Option<(&'static str, String)> {
     let kind = |d: &orchard_flow::Device| if matches!(d.model, orchard_flow::Model::IpadHome | orchard_flow::Model::IpadNoHome) { "iPad" } else { "iPhone" };
-    match state {
+    Some(match state {
         // The temporary iPadOS: quitting restarts the iPad into normal iPadOS.
         State::WaitingForIpados { device, .. } | State::ChooseSplit { device, .. } => {
-            ("Quit the installer?", orchard_flow::for_device(&format!("Your {} restarts into iPadOS. Nothing on it has been changed.", kind(device))).to_owned())
+            ("Quit Orchard?", orchard_flow::for_device(&format!("Your {} restarts into iPadOS. Nothing on it has been changed.", kind(device))).to_owned())
         }
         State::SplitDone { device, .. } => (
-            "Quit the installer?",
+            "Quit Orchard?",
             orchard_flow::for_device(&format!("Your {} restarts into iPadOS. Its storage stays split, so you can install {} later.", kind(device), orchard_flow::system_name())).to_owned(),
         ),
         // In DFU mode: the installer can't restart it.
         State::Found { device, mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. } | State::DfuAgain { device, seen: Some(UsbMode::Dfu | UsbMode::PwnedDfu), .. } => (
-            "Quit the installer?",
+            "Quit Orchard?",
             format!("Your {k} is in DFU mode. To use it normally again, restart it: {s}.", k = kind(device), s = restart_steps(device)),
         ),
         // In the install system.
         State::CreateAccount { device, .. } | State::ConfirmErase { device, .. } | State::NotPrepared { device } | State::InstallFailed { device } => (
-            "Quit the installer?",
+            "Quit Orchard?",
             format!("Your {k} is in a special startup mode for the installer. To use it normally again, restart it: {s}.", k = kind(device), s = restart_steps(device)),
         ),
-        _ => ("Quit the installer?", "You can start it again any time.".to_owned()),
-    }
+        _ => return None,
+    })
 }
 
 /// ⌘Q / close: really quit? Says how to get the device back to normal.
 fn quit_dialog(state: &State, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
-    let (title, body) = quit_copy(state);
+    let (title, body) = quit_copy(state).unwrap_or(("Quit Orchard?", String::new()));
     dialog(440.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(title))
         .child(paragraph(body))
