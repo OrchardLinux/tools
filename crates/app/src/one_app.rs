@@ -9,9 +9,10 @@ use crate::Installer;
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, SharedString};
 use orchard_flow::{Channel, Device, Event, State, UsbMode};
 
-/// The List component: 342 wide; past its height it scrolls and ends
-/// mid-row, with the floating scrollbar.
-const LIST_MAX: f32 = 225.;
+/// The List component: 342 wide; past six and a half rows it scrolls, the
+/// next row's text cut through its middle (so it plainly goes on), with the
+/// floating scrollbar.
+const VISIBLE_ROWS: f32 = 6.5;
 /// System Row: 6 px above and below 20 px of text, as tall as the switch.
 const ROW: f32 = 32.;
 const ROW_GAP: f32 = 2.;
@@ -54,18 +55,19 @@ fn list(rows: Vec<(SharedString, bool, Event)>, select: fn(usize) -> Event, ente
     let count = rows.len();
     let selected = rows.iter().position(|(_, s, _)| *s).unwrap_or(0);
     let n = rows.len() as f32;
-    let content = n * ROW + (n - 1.).max(0.) * ROW_GAP;
-    // Inside the frame (1 px) and the inset.
-    let room = LIST_MAX - 2. - 2. * INSET;
+    // The inset above and below belongs to what scrolls: rows pass under
+    // the frame's edge, not under an empty band inside it.
+    let content = INSET + n * ROW + (n - 1.).max(0.) * ROW_GAP + INSET;
+    let room = INSET + VISIBLE_ROWS * ROW + (VISIBLE_ROWS - 0.5).floor() * ROW_GAP;
     let scrolls = content > room;
-    let mut inner = div().id("systems").w_full().flex().flex_col().gap(px(ROW_GAP));
+    let mut inner = div().id("systems").w_full().py(px(INSET)).flex().flex_col().gap(px(ROW_GAP));
     if scrolls {
         inner = inner.h(px(room)).overflow_y_scroll().track_scroll(&installer.systems_scroll).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
     }
     for (i, (name, selected, event)) in rows.into_iter().enumerate() {
         inner = inner.child(system_row(i, name, selected, event, cx));
     }
-    let mut frame = div().id("systems-list").relative().w_full().p(px(INSET)).bg(c(0x16161e)).border_1().border_color(c(PANEL_LINE)).child(inner);
+    let mut frame = div().id("systems-list").relative().w_full().px(px(INSET)).bg(c(0x16161e)).border_1().border_color(c(PANEL_LINE)).child(inner);
     frame = if crate::keyboard() { frame.focus(|s| s.border_color(c(BLUE))) } else { frame };
     frame = if crate::focusable_now() { frame.tab_index(0) } else { frame.tab_index(0).tab_stop(false) };
     frame = frame.on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
@@ -85,13 +87,20 @@ fn list(rows: Vec<(SharedString, bool, Event)>, select: fn(usize) -> Event, ente
         if to != selected {
             // The highlight and the scroll in the same frame.
             this.select(select(to));
-            this.systems_scroll.scroll_to_item(to);
+            // The first and last rows with the inset beside them in view.
+            if to == 0 {
+                this.systems_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            } else if to + 1 == count {
+                this.systems_scroll.scroll_to_bottom();
+            } else {
+                this.systems_scroll.scroll_to_item(to);
+            }
             cx.notify();
         }
     }));
     if scrolls {
         // Floating over the rows, 3 px from the edge: no room is kept for it.
-        let track = LIST_MAX - 2. - 12.;
+        let track = room - 12.;
         let thumb = (track * room / content).max(24.);
         let max = (content - room).max(1.);
         let scrolled = (-f32::from(installer.systems_scroll.offset().y)).clamp(0., max);
