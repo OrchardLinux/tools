@@ -191,8 +191,10 @@ pub const ALL: [Asset; 7] = [
     Asset::KernelPackage,
 ];
 pub const AT_START: [Asset; 1] = [Asset::RootImage];
-/// What comes from the system's release (or is chosen by it).
-pub const FROM_SYSTEM: [Asset; 4] = [Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage];
+/// What comes from the system's release and its channel: its root and its
+/// kernel package. The board's layer and firmware are orchard's, the same
+/// whichever system and channel.
+pub const FROM_SYSTEM: [Asset; 2] = [Asset::RootImage, Asset::KernelPackage];
 pub const WITH_BOARD: [Asset; 4] = [Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::KernelPackage];
 
 /// How a release file packages the executable.

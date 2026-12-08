@@ -208,6 +208,15 @@ impl Executor {
             }
             Asset::PlatformLayer => {
                 let board = need_board()?;
+                // orchard's build has the board's layer whatever the system
+                // (and its channel): before one is chosen, from the build.
+                if self.index().is_empty() {
+                    let build = self.orchard_build(self.is_arm(board))?;
+                    let platform = build.platforms.iter().find(|p| p.boards.iter().any(|b| b == board)).ok_or_else(|| {
+                        Error::new(Code::NotFound, format!("Orchard {} does not cover {board} yet", build.name))
+                    })?;
+                    return self.download(&platform.layer).map(drop);
+                }
                 let rel = self.release_for(board)?;
                 let platform = rel.platform_for(board).ok_or_else(|| {
                     Error::new(Code::NotFound, format!("{} {} does not cover {board} yet", rel.name, rel.version))
