@@ -37,13 +37,10 @@ const KLOADER_BYTES: u64 = 52_064;
 const KLOADER_SHA256: &str = "bec212b4d99a1e3b9fa4add663fa884a2435045d1e47051415f4e26e197f8132";
 const IBSS_BYTES: u64 = 77_824;
 const IBSS_SHA256: &str = "e3003f7a7f42443e65aba517518941a13b0bf1a6a9f8a1af3a7570e1d4d03d21";
-const IOS_IDENTITY_COMMAND: &str =
-    "LC_ALL=C ioreg -p IODeviceTree -r -n chosen -k unique-chip-id -x";
 const IOS_PLATFORM_COMMAND: &str = "/usr/sbin/sysctl -n hw.machine kern.osversion";
 const IOS_PACKAGE_PATH: &str = ".build/ui/device/resize-hfs_0.1_iphoneos-arm.deb";
 const IOS_WORKER_ARCHIVE_PATH: &str = "./usr/libexec/resize-hfs-cli";
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_IOREG_IDENTITY: usize = 64 << 10;
 const MAX_PLATFORM_IDENTITY: usize = 256;
 const MAX_WORKER_IDENTITY: usize = 4096;
 const MAX_RECEIPT: u64 = 256 << 10;
@@ -616,17 +613,6 @@ fn prove_ios_target(
     transport: &mut impl IosAdmission,
 ) -> Result<String> {
     let ecid = target_ecid(binding)?;
-    let ioreg = exact_remote_output(
-        transport.command(IOS_IDENTITY_COMMAND, IDENTITY_TIMEOUT)?,
-        MAX_IOREG_IDENTITY,
-        "iOS IODeviceTree identity",
-    )?;
-    let observed_ecid = parse_ioreg_ecid(&ioreg)?;
-    if observed_ecid != ecid {
-        return Err(changed(
-            "the live iOS ECID differs from the retained target",
-        ));
-    }
     let platform = exact_remote_output(
         transport.command(IOS_PLATFORM_COMMAND, IDENTITY_TIMEOUT)?,
         MAX_PLATFORM_IDENTITY,
@@ -704,7 +690,6 @@ fn prove_ios_target(
         "identity_bound": bound,
         "identity_bound_command": "identity-bound",
         "identity_bound_output_sha256": sha256(&bound_output),
-        "ioreg_output_sha256": sha256(&ioreg),
         "kind": "orchard.external-resize-ios-live-identity.v1",
         "platform_output_sha256": sha256(&platform),
         "schema": 1,
@@ -858,43 +843,6 @@ fn exact_remote_output(output: RemoteOutput, limit: usize, name: &str) -> Result
         return Err(format_error(format!("the {name} has an invalid size")));
     }
     Ok(output.stdout)
-}
-
-fn parse_ioreg_ecid(raw: &[u8]) -> Result<u64> {
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| format_error("the iOS IODeviceTree identity is not UTF-8"))?;
-    let matching: Vec<_> = text
-        .lines()
-        .filter(|line| line.contains("\"unique-chip-id\""))
-        .collect();
-    if matching.len() != 1 {
-        return Err(format_error(
-            "the iOS IODeviceTree identity does not name one ECID",
-        ));
-    }
-    let line = matching[0].trim_matches(|character| matches!(character, ' ' | '\t' | '|'));
-    let (name, value) = line
-        .split_once('=')
-        .ok_or_else(|| format_error("the iOS IODeviceTree ECID line is malformed"))?;
-    if name.trim() != "\"unique-chip-id\"" {
-        return Err(format_error("the iOS IODeviceTree ECID name is malformed"));
-    }
-    let value = value.trim();
-    let hex = value
-        .strip_prefix('<')
-        .and_then(|value| value.strip_suffix('>'))
-        .ok_or_else(|| format_error("the iOS IODeviceTree ECID value is malformed"))?;
-    if hex.len() != 16 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format_error(
-            "the iOS IODeviceTree ECID bytes are malformed",
-        ));
-    }
-    let mut little = [0u8; 8];
-    for (index, byte) in little.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
-            .map_err(|_| format_error("the iOS IODeviceTree ECID bytes are malformed"))?;
-    }
-    Ok(u64::from_le_bytes(little))
 }
 
 /// Exact kDFU identity accepted after the one-shot iOS kloader command.
@@ -3134,7 +3082,6 @@ mod tests {
         evidence: TransportEvidence,
         admissions: usize,
         fail: bool,
-        identity_ecid: String,
         product: String,
         build: String,
         bound_ecid: String,
@@ -3169,9 +3116,7 @@ mod tests {
 
         fn command(&mut self, command: &str, timeout: Duration) -> Result<RemoteOutput> {
             assert_eq!(timeout, IDENTITY_TIMEOUT);
-            let stdout = if command == IOS_IDENTITY_COMMAND {
-                format!("  | \"unique-chip-id\" = <{}>\n", self.identity_ecid).into_bytes()
-            } else if command == IOS_PLATFORM_COMMAND {
+            let stdout = if command == IOS_PLATFORM_COMMAND {
                 format!("{}\n{}\n", self.product, self.build).into_bytes()
             } else if command.contains("orchard-p105-identity-")
                 && command.contains("printf 'empty\\n'")
@@ -3253,7 +3198,6 @@ mod tests {
             alias,
             admissions: 0,
             fail: false,
-            identity_ecid: "a87d1ce4f5010000".into(),
             product: "iPad2,5".into(),
             build: "13G36".into(),
             bound_ecid: "0x1f5e41c7da8".into(),
@@ -3540,7 +3484,7 @@ mod tests {
 
     #[test]
     fn ios_live_and_provider_identities_must_match_the_same_target() {
-        for mismatch in ["ioreg", "platform", "provider"] {
+        for mismatch in ["platform", "provider"] {
             let (_temporary, run) = private_run();
             let binding = binding(
                 &member("inputs/kloader", 1, 0o755, A),
@@ -3549,7 +3493,6 @@ mod tests {
             let mut store = entry::Store::open_or_create(&run, &binding).unwrap();
             let mut transport = fake_ios(&run);
             match mismatch {
-                "ioreg" => transport.identity_ecid = "0100000000000000".into(),
                 "platform" => transport.build = "13G35".into(),
                 "provider" => transport.bound_ecid = "0x1".into(),
                 _ => unreachable!(),
