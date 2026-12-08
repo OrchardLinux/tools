@@ -10,6 +10,7 @@ mod device;
 mod input;
 mod install_screens;
 mod one_app;
+mod select;
 mod screens;
 mod theme;
 
@@ -301,6 +302,12 @@ pub struct Installer {
     program: orchard_flow::App,
     /// A selection shown before the driver's flow has it ([`Installer::select`]).
     pending_select: Option<Event>,
+    /// The Select whose menu is open, and its highlighted row.
+    pub select_open: Option<select::Open>,
+    /// The open menu's scroll, when it scrolls.
+    pub select_scroll: gpui::ScrollHandle,
+    /// When a menu last closed (a click outside it that lands on its Select).
+    pub select_closed_at: Option<Instant>,
     flow: Flow,
     events: Sender<Event>,
     started: Instant,
@@ -356,7 +363,6 @@ pub struct Installer {
     pub options_open: Option<orchard_flow::rules::OptionsFor>,
     /// In the Options: the greyed choice the pointer is on, and the list that is open.
     pub options_tip: Option<usize>,
-    pub options_menu: Option<u8>,
     /// The SSH explanation (3.2i) is open.
     pub ssh_info: bool,
     /// SSH was allowed for this install: 3.5 shows how to sign in.
@@ -444,7 +450,7 @@ impl Installer {
     /// Waiting for the driver's flow (up to a frame of polling later) left
     /// the old row lit while the list had already scrolled.
     pub fn select(&mut self, event: Event) {
-        debug_assert!(matches!(event, Event::SelectDistribution(_) | Event::SelectEntry(_) | Event::SetChannel(_)));
+        debug_assert!(matches!(event, Event::SelectDistribution(_) | Event::SelectEntry(_) | Event::SetChannel(_) | Event::SetOptions(_)));
         let (next, _) = orchard_flow::step(self.program, self.flow.clone(), event.clone());
         self.flow = next;
         self.pending_select = Some(event.clone());
@@ -947,8 +953,10 @@ impl Installer {
             // during dispatch), so it would do nothing.
             .on_action(cx.listener(|this, _: &Quit, _, cx| this.request_quit(cx)))
             .on_action(cx.listener(|this, _: &CloseDialog, _, cx| {
-                // Escape: the dialog's safe way out.
-                if this.quitting.is_some() {
+                // Escape: an open menu first, then the dialog's safe way out.
+                if this.close_select() {
+                    cx.notify();
+                } else if this.quitting.is_some() {
                     this.quitting = None;
                     cx.notify();
                 } else if this.trouble {
@@ -1192,6 +1200,9 @@ pub fn run(app: Kind) {
                     app: program,
                     program,
                     pending_select: None,
+                    select_open: None,
+                    select_scroll: gpui::ScrollHandle::new(),
+                    select_closed_at: None,
                     // Welcome from the first frame, before the driver's answer.
                     flow: Flow { welcome, one_app: !launcher && LINK.get().is_some(), ..Flow::new() },
                     events: handle.events.clone(),
@@ -1223,7 +1234,6 @@ pub fn run(app: Kind) {
                     trouble: false,
                     options_open: None,
                     options_tip: None,
-                    options_menu: None,
                     ssh_info: false,
                     ssh_chosen: false,
                     progress: Tween::new(0., 900.),

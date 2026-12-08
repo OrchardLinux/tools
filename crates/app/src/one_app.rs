@@ -12,11 +12,11 @@ use orchard_flow::{Channel, Device, Event, State, UsbMode};
 /// The List component: 342 wide; past six and a half rows it scrolls, the
 /// next row's text cut through its middle (so it plainly goes on), with the
 /// floating scrollbar.
-const VISIBLE_ROWS: f32 = 6.5;
+pub(crate) const VISIBLE_ROWS: f32 = 6.5;
 /// System Row: 6 px above and below 20 px of text, as tall as the switch.
-const ROW: f32 = 32.;
-const ROW_GAP: f32 = 2.;
-const INSET: f32 = 4.;
+pub(crate) const ROW: f32 = 32.;
+pub(crate) const ROW_GAP: f32 = 2.;
+pub(crate) const INSET: f32 = 4.;
 
 /// System Row: the check first on the selected row, the space for it on the
 /// others. A click selects it; the keyboard moves through the list as one
@@ -93,15 +93,45 @@ fn list(rows: Vec<(SharedString, bool, Event)>, select: fn(usize) -> Event, ente
         }
     }));
     if scrolls {
-        // Floating over the rows, 3 px from the edge: no room is kept for it.
-        let track = room - 12.;
-        let thumb = (track * room / content).max(24.);
-        let max = (content - room).max(1.);
-        let scrolled = (-f32::from(installer.systems_scroll.offset().y)).clamp(0., max);
-        let top = 6. + (track - thumb) * scrolled / max;
-        frame = frame.child(div().absolute().right(px(3.)).top(px(top)).w(px(3.)).h(px(thumb)).rounded(px(2.)).bg(c(0x3b4261)));
+        frame = frame.child(scrollbar(&installer.systems_scroll, content, room));
     }
     frame
+}
+
+/// The List's height for `count` rows, inset included.
+pub(crate) fn content_height(count: usize) -> f32 {
+    let n = count as f32;
+    INSET + n * ROW + (n - 1.).max(0.) * ROW_GAP + INSET
+}
+
+/// The List's floating scrollbar, 3 px from the edge: no room is kept for it.
+pub(crate) fn scrollbar(handle: &gpui::ScrollHandle, content: f32, room: f32) -> Div {
+    let track = room - 12.;
+    let thumb = (track * room / content).max(24.);
+    let max = (content - room).max(1.);
+    let scrolled = (-f32::from(handle.offset().y)).clamp(0., max);
+    let top = 6. + (track - thumb) * scrolled / max;
+    div().absolute().right(px(3.)).top(px(top)).w(px(3.)).h(px(thumb)).rounded(px(2.)).bg(c(0x3b4261))
+}
+
+/// A List's row fully in view in `handle`, with the inset's gap to the
+/// frame's edge, the same for every row (the first and last too): it
+/// scrolls only as far as that takes, and not at all for a row in view.
+pub(crate) fn reveal_in(handle: &gpui::ScrollHandle, at: usize, count: usize) {
+    let content = content_height(count);
+    let room = visible_height();
+    let max = (content - room).max(0.);
+    let scrolled = (-f32::from(handle.offset().y)).clamp(0., max);
+    let top = INSET + at as f32 * (ROW + ROW_GAP);
+    let bottom = top + ROW;
+    let to = if top - INSET < scrolled {
+        top - INSET
+    } else if bottom + INSET > scrolled + room {
+        bottom + INSET - room
+    } else {
+        scrolled
+    };
+    handle.set_offset(gpui::point(px(0.), px(-to.clamp(0., max))));
 }
 
 /// The Segmented switch: one choice selected, the others muted; one that
@@ -215,11 +245,14 @@ pub fn choose_distribution(installer: &Installer, selected: usize, channel: Chan
         return column().child(title("Choose a system")).child(next).into_any_element();
     }
     let system = &flow.systems[selected.min(flow.systems.len() - 1)];
+    // The system: a Select of orchard's list, or the one a link names.
+    next = next.gap(px(12.));
     next = if flow.systems.len() == 1 {
-        next.gap(px(12.)).child(info_row("System", system.name.clone().into()))
+        next.child(info_row("System", system.name.clone().into()))
     } else {
-        let rows = flow.systems.iter().enumerate().map(|(i, s)| (SharedString::from(s.name.clone()), i == selected, Event::SelectDistribution(i))).collect();
-        next.gap(px(16.)).child(list(rows, Event::SelectDistribution, Event::Continue, installer, cx))
+        let labels = flow.systems.iter().map(|s| SharedString::from(s.name.clone())).collect();
+        let at = selected.min(flow.systems.len() - 1);
+        next.child(setting_row("System", div().child(crate::select::select("system", labels, at, true, |this, i| this.select(Event::SelectDistribution(i)), installer, cx))))
     };
     // The selected system's channels, in the switch: two where it has both,
     // the one it has otherwise (every system has at least one).
@@ -268,30 +301,13 @@ pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option
 }
 
 impl Installer {
-    /// A list's row fully in view, as a click or a key selects it, with the
-    /// inset's gap to the frame's edge, the same for every row (the first
-    /// and last too): the list scrolls only as far as that takes, and not
-    /// at all for a row already in view.
+    /// A row of the page's list fully in view (see [`reveal_in`]).
     pub(crate) fn reveal_row(&self, at: usize, count: usize) {
-        let n = count as f32;
-        let content = INSET + n * ROW + (n - 1.).max(0.) * ROW_GAP + INSET;
-        let room = visible_height();
-        let max = (content - room).max(0.);
-        let scrolled = (-f32::from(self.systems_scroll.offset().y)).clamp(0., max);
-        let top = INSET + at as f32 * (ROW + ROW_GAP);
-        let bottom = top + ROW;
-        let to = if top - INSET < scrolled {
-            top - INSET
-        } else if bottom + INSET > scrolled + room {
-            bottom + INSET - room
-        } else {
-            scrolled
-        };
-        self.systems_scroll.set_offset(gpui::point(px(0.), px(-to.clamp(0., max))));
+        reveal_in(&self.systems_scroll, at, count);
     }
 }
 
 /// The scrolling list's height inside its frame: six and a half rows.
-fn visible_height() -> f32 {
+pub(crate) fn visible_height() -> f32 {
     INSET + VISIBLE_ROWS * ROW + (VISIBLE_ROWS - 0.5).floor() * ROW_GAP
 }

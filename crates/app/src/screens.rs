@@ -842,7 +842,7 @@ fn with_default_on_enter(dialog: Div, cx: &mut Context<Installer>) -> Div {
             cx.notify();
         } else if this.options_open.is_some() {
             this.options_open = None;
-            this.options_menu = None;
+            this.close_select();
             this.options_tip = None;
             cx.notify();
         } else if this.why_sign_in {
@@ -903,7 +903,7 @@ pub fn open_dialog(installer: &Installer) -> Option<crate::DialogKind> {
 /// The "Options" link beside a screen's buttons.
 pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
     let frame = pressable(link("options"), link_ring, cx, move |this, _, cx| {
-        this.options_menu = None;
+        this.close_select();
         this.options_tip = None;
         this.options_open = Some(kind);
         cx.notify();
@@ -998,7 +998,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
     let done = |body: Div, cx: &mut Context<Installer>| {
         body.child(div().w_full().flex().flex_row().justify_end().pt(px(4.)).child(dialog_button("options-done", "Done", true, Some(focus), cx, |this, cx| {
             this.options_open = None;
-            this.options_menu = None;
+            this.close_select();
             this.options_tip = None;
             // What was chosen is fetched now, ahead of its step.
             this.send(Event::OptionsDone);
@@ -1041,55 +1041,12 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
         }
         div().w_full().flex().flex_row().items_center().gap(px(16.)).opacity(if enabled { 1. } else { 0.35 }).child(left).child(value)
     };
-    // A value with its choices in a list that opens under it.
-    let open = installer.options_menu;
-    let dropdown = |menu: u8, id: &'static str, enabled: bool, choices: Vec<(String, bool, Options)>, cx: &mut Context<Installer>| -> AnyElement {
-        let current = choices.iter().find(|(_, selected, _)| *selected).map(|(text, _, _)| text.clone()).unwrap_or_default();
-        let value = div()
-            .id(id)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(5.))
-            .border_1()
-            .border_color(c(0x3b4261))
-            .text_size(px(13.))
-            .text_color(c(TEXT))
-            .child(current)
-            .child(icon_turned("chevron-right", 13., c(MUTED), 0.25));
-        if !enabled {
-            return value.into_any_element();
-        }
-        let value = pressable(value.cursor_pointer(), link_ring, cx, move |this, _, cx| {
-            this.options_menu = if this.options_menu == Some(menu) { None } else { Some(menu) };
-            cx.notify();
-        });
-        let mut wrapper = div().relative().child(value);
-        if open == Some(menu) {
-            let mut list = div().absolute().top(px(32.)).right(px(0.)).min_w(px(170.)).flex().flex_col().bg(c(WINDOW)).border_1().border_color(c(0x3b4261)).occlude();
-            for (at, (text, selected, chosen)) in choices.into_iter().enumerate() {
-                let item = div()
-                    .id(("options-choice", menu as usize * 16 + at))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_size(px(13.))
-                    .text_color(c(if selected { BLUE } else { TEXT }))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(PANEL)))
-                    .whitespace_nowrap()
-                    .child(text)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.options_menu = None;
-                        this.send(Event::SetOptions(chosen.clone()));
-                        cx.notify();
-                    }));
-                list = list.child(item);
-            }
-            wrapper = wrapper.child(gpui::deferred(list).with_priority(3));
-        }
-        wrapper.into_any_element()
+    // A value with its choices: the app's Select.
+    let dropdown = |id: &'static str, enabled: bool, choices: Vec<(String, bool, Options)>, cx: &mut Context<Installer>| -> AnyElement {
+        let selected = choices.iter().position(|(_, s, _)| *s).unwrap_or(0);
+        let labels = choices.iter().map(|(text, _, _)| SharedString::from(text.clone())).collect();
+        let options: Vec<Options> = choices.into_iter().map(|(_, _, o)| o).collect();
+        crate::select::select(id, labels, selected, enabled, move |this, i| this.select(Event::SetOptions(options[i].clone())), installer, cx)
     };
     let versions = vec![
         ("3.0 beta 4 (default)".to_owned(), options.palera1n == Palera1n::Three, Options { palera1n: Palera1n::Three, ..options.clone() }),
@@ -1098,7 +1055,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
     let mut body = dialog(520.)
         .child(title)
         .child(first)
-        .child(row("palera1n version", None, view.palera1n_enabled, dropdown(0, "palera1n-version", view.palera1n_enabled, versions, cx)));
+        .child(row("palera1n version", None, view.palera1n_enabled, dropdown("palera1n-version", view.palera1n_enabled, versions, cx)));
     if view.port_reset_shown {
         let resets = PORT_RESETS
             .iter()
@@ -1115,7 +1072,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
             "Reset USB port after",
             Some(format!("Brings your {name} back if it doesn't reconnect.")),
             view.port_reset_enabled,
-            dropdown(1, "port-reset", view.port_reset_enabled, resets, cx),
+            dropdown("port-reset", view.port_reset_enabled, resets, cx),
         ));
     }
     if view.busy_cpu_shown {
