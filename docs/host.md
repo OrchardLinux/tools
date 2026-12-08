@@ -24,8 +24,8 @@ against the published checksums, and replaces an older install in one step.
 What the earlier installers left (`Orchard Installer.app`, a stamped
 `Install <system>.app`, `orchard-launcher`) is removed. `--system NAME
 [--channel stable|dev]` then installs that system: in the window, or with
-`--cli` in the terminal (`orchard install`); a distribution's own install.sh
-passes it. On
+`--cli` in the terminal (`orchard install NAME`); a distribution's own
+install.sh passes it. On
 Linux it then runs `orchard setup --ask usbmuxd`: what installing on a device
 needs from this computer, installed with the system's package manager (apt,
 dnf, pacman, zypper, apk or xbps) only after you say yes; without a terminal

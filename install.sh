@@ -269,11 +269,14 @@ fi
 # The window opens (with the system named, it offers only that one); in
 # the terminal, the system named is installed there.
 if [ -z "$system" ] && [ -n "$cli" ]; then
-    say "Install a system with: orchard install --system NAME (omarchy-a, minimal-linux, …)"
+    say "Install a system with: orchard install NAME (omarchy-a, minimal-linux, …)"
     exit 0
 fi
+# The window takes the system as --system; the terminal by its name.
 set --
-[ -z "$system" ] || set -- --system "$system"
+if [ -n "$system" ]; then
+    if [ -n "$cli" ]; then set -- "$system"; else set -- --system "$system"; fi
+fi
 [ -z "$channel" ] || set -- "$@" --channel "$channel"
 opens="Orchard opens${system:+ to install $system}."
 case "$os:$cli" in

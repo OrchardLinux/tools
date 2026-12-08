@@ -42,14 +42,10 @@ pub struct InstallArgs {
     /// The release index to install from (instead of SOURCE)
     #[arg(long)]
     pub index: Option<String>,
-    /// A system of orchard's list, as the Orchard app offers them
-    /// (omarchy-a, minimal-linux): its latest release, or its newest build
-    /// with --channel dev
-    #[arg(long, value_name = "ID", conflicts_with_all = ["source", "index"])]
-    pub system: Option<String>,
-    /// With --system: stable (its latest release, the default) or dev (its
-    /// newest build of main)
-    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev"], requires = "system")]
+    /// With a system's name: which of its builds, stable (its latest
+    /// release) or dev (its newest build of main); asked where it has both,
+    /// else its first
+    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev"], requires = "source")]
     pub channel: Option<String>,
     /// Resize iPadOS first (opt-in): the system's space in GB, or leave the
     /// number out to see the storage and choose. Without --split the system
@@ -417,6 +413,50 @@ pub struct LaunchArgs {
     /// DFU mode
     #[arg(long, num_args = 0..=1, value_name = "FILE", conflicts_with = "demo")]
     pub disk: Option<Option<PathBuf>>,
+}
+
+/// SOURCE as a system's name in orchard's list (`omarchy-a`): not a URL or a
+/// file, and no --index.
+fn named_system(args: &InstallArgs) -> Option<String> {
+    let source = args.source.as_deref().filter(|_| args.index.is_none())?;
+    let plain = !source.is_empty() && source.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (plain && !std::path::Path::new(source).exists()).then(|| source.to_owned())
+}
+
+/// Which of a named system's channels: --channel, else asked where it has
+/// more than one (its first by default), else its first. None: the system
+/// isn't in orchard's list (the run says so when it starts).
+fn which_channel(out: &mut Out, global: &Global, args: &InstallArgs, system: &str, orchard: &orchard_flow::Orchard) -> Option<orchard_flow::Channel> {
+    if let Some(channel) = args.channel.as_deref().and_then(orchard_flow::Channel::parse) {
+        return Some(channel);
+    }
+    let (tx, _rx) = mpsc::channel();
+    let mut options = Options::new(App::Installer);
+    options.data = global.data.clone();
+    if let Some(cache) = &global.cache {
+        options.cache = cache.clone();
+    }
+    let executor = options.executor(tx).ok()?;
+    executor.set_orchard(orchard);
+    let list = orchard_runtime::distributions::fetch(&executor).ok()?;
+    let system = list.into_iter().find(|d| d.system.id == system)?.system;
+    let first = system.pick(None);
+    if system.channels.len() < 2 || !out.term.tty || out.json {
+        return Some(first);
+    }
+    let label = |c: orchard_flow::Channel| match c {
+        orchard_flow::Channel::Stable => "Stable",
+        orchard_flow::Channel::Dev => "Dev",
+    };
+    let mut prompt = vec![s(format!("  Which version of {}? ", system.name), FG)];
+    for (i, offer) in system.channels.iter().enumerate() {
+        prompt.push(s(format!("{}", i + 1), BLUE));
+        prompt.push(s(format!(" {}  ", label(offer.channel)), MUTED));
+    }
+    prompt.push(s("[1] ", MUTED));
+    let answer = out.term.ask(prompt, false).unwrap_or_default();
+    let picked = answer.trim().parse::<usize>().ok().and_then(|n| system.channels.get(n.wrapping_sub(1))).map(|o| o.channel);
+    Some(picked.unwrap_or(first))
 }
 
 /// The distribution's release index for SOURCE: a URL or file as it is, else
@@ -1513,8 +1553,8 @@ struct Asked {
 /// with them: the words for the person, and the error's message.
 fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>), (String, String)> {
     let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
-    // A system of orchard's list: the driver looks it up (no index here).
-    if args.system.is_some() {
+    // A system of orchard's list by its name: the driver looks it up (no index here).
+    if named_system(args).is_some() {
         return answers_besides_index(args).map(|(password, pin)| (String::new(), password, pin));
     }
     let given = args.index.as_deref().or(args.source.as_deref()).map(index_for);
@@ -1600,6 +1640,14 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         }
     };
     catch_interrupts();
+    // The orchard given, from the start (Options sent later can't change it).
+    let given = flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
+    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
+    // A system by its name: which of its channels, asked where it has more than one.
+    let system = named_system(args).map(|id| {
+        let channel = which_channel(&mut out, global, args, &id, &first.orchard);
+        (id, channel)
+    });
     out.term.live_restart(vec![s("Reading the release", SUB)]);
     // --disk: the file, and how a taken name is settled (asked here when neither flag says).
     let (disk_answers, answers) = mpsc::channel();
@@ -1608,10 +1656,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    // The orchard given, from the start (Options sent later can't change it).
-    let given = flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
-    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.system.clone().map(|id| (id, args.channel.as_deref().and_then(orchard_flow::Channel::parse))), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, first) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, first) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2873,8 +2918,13 @@ mod tests {
     fn what_the_options_get_wrong_is_said_before_anything_is_built() {
         let wrong = |given: &[&str]| answers(&install_args(given).unwrap()).unwrap_err().1;
         assert_eq!(wrong(&["omarchy-a", "--split", "1", "--kernel", "linux"]), "split too small");
+        // A system's name: orchard's list says where it is (no index here).
         let (index, password, pin) = answers(&install_args(&["omarchy-a", "--kernel", "linux"]).unwrap()).unwrap();
-        assert!(index.ends_with("/omarchy-a/releases/latest/download/index.toml") && password.is_none() && pin.is_none());
+        assert!(index.is_empty() && password.is_none() && pin.is_none());
+        let args = install_args(&["omarchy-a", "--channel", "dev"]).unwrap();
+        assert_eq!(named_system(&args).as_deref(), Some("omarchy-a"));
+        assert_eq!(named_system(&install_args(&["https://x/index.toml"]).unwrap()), None);
+        assert!(install_args(&["--channel", "dev"]).is_none(), "--channel goes with a system's name");
     }
 
     #[test]

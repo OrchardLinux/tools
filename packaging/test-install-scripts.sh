@@ -3,7 +3,7 @@
 # orchard:
 # - a distribution's install.sh (packaging/distribution-install.sh, filled
 #   in) runs tools' install.sh with --system and what it was given;
-# - tools' install.sh with --cli --system runs `orchard install --system …`;
+# - tools' install.sh with --cli --system runs `orchard install NAME …`;
 # - tools' install.sh puts the app in place (Orchard.app and its link on
 #   macOS; program, desktop entry and icons on Linux with a display), removes
 #   what the stamped installers left, and opens the window for --system;
@@ -48,7 +48,7 @@ fresh
 rm -f "$work/log"
 env -i PATH="$work/cli:/usr/bin:/bin" HOME="$work/home" LOG="$work/log" \
     sh "$here/../install.sh" --cli --system omarchy-a --channel dev </dev/null >/dev/null 2>&1
-[ "$(cat "$work/log")" = "orchard install --system omarchy-a --channel dev" ] || { echo "--cli --system: got"; cat "$work/log"; exit 1; }
+[ "$(cat "$work/log")" = "orchard install omarchy-a --channel dev" ] || { echo "--cli --system: got"; cat "$work/log"; exit 1; }
 echo "ok: install.sh --cli --system"
 
 # The app, from a published build in a directory (file:// with the real

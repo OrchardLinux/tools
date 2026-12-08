@@ -14,7 +14,7 @@ questions, and takes an option where a script cannot answer.
 
 | SOURCE | Is |
 | --- | --- |
-| a distribution's name | the newest release of `OrchardLinux/NAME` on GitHub (its `index.toml`) |
+| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them): its first channel, or `--channel stable\|dev` (asked where it has both); stable is its latest release, dev its newest build of main. The channel names the orchard the device gets |
 | an `https://` URL | a release index, or one release's manifest |
 | a file | the same, with the files it names read from beside it |
 | nothing, in a distribution checkout | the release its last `orchard build` made |
@@ -296,7 +296,9 @@ orchard install NAME [--orchard dev|latest|v0.3.25]
 
 decides which build of orchard the device gets: its kernel, modules, device
 trees, initrd, install tools, board data, Pongo and m1n1, all from that one
-build. The distribution's release gives only the root.
+build. The distribution's release gives only the root. Without it, the
+system's channel decides (orchard's list names each channel's orchard; dev
+where it says nothing).
 
 - **dev** (the default): orchard's newest dev build, every change merged
   into the mains of orchard, linux and m1n1. The device installs

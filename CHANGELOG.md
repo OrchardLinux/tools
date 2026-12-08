@@ -43,7 +43,7 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   Each channel of a system brings the orchard its devices follow (orchard's
   dev builds or its releases), as orchard's list says; a system's first
   channel is fetched ahead while you decide, and choosing another stops what
-  only the first one needed (it resumes if you come back). `orchard install --system NAME --channel stable|dev`
+  only the first one needed (it resumes if you come back). `orchard install NAME [--channel stable|dev]` (the channel asked where a system has both)
   does the same on the terminal.
 - DFU mode's notes (the Mac asking to restore the device, why a start
   didn't work) sit right under the device's line instead of far apart.
