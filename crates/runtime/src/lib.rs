@@ -10,6 +10,8 @@ pub mod busy;
 pub mod chain;
 pub mod channel;
 pub mod companion;
+// The scripted demo (--demo): development builds only, never in a release.
+#[cfg(debug_assertions)]
 pub mod demo;
 pub mod disk_file;
 pub mod distributions;

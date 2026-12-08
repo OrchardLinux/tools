@@ -161,6 +161,13 @@ pub struct Handle {
 
 /// Starts the demo script instead of the driver: no USB, no work, no device
 /// (see demo.rs). Its handle has an executor only for the release's name.
+/// In development builds only: a release carries no demo.
+#[cfg(not(debug_assertions))]
+pub fn start_demo(_options: Options, _observer: impl Observer) -> Result<Handle> {
+    Err(orchard_cache::Error::new(orchard_cache::Code::Unsupported, "the demo is only in development builds"))
+}
+
+#[cfg(debug_assertions)]
 pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
