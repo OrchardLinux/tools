@@ -11,18 +11,20 @@ use super::journal::{
     TargetBinding,
 };
 use super::transaction_keys::TransactionKeys;
-use super::transport::SshTransport;
+use super::transport::{SshTransport, TransportEvidence};
 use crate::exec::{Executor, ReleaseSnapshot};
 use base64::Engine;
 use orchard_boards::install_env::{self, BootFiles};
 use orchard_boards::release::{self, Receipt};
 use orchard_cache::{Code, Context, Error, Result};
+use orchard_device::select::Selector;
 use orchard_device::session::Session as DeviceSession;
 use orchard_usb::install::{Info, Phase};
 use orchard_usb::{Device, Host, Mode, System};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::fs::{self, OpenOptions};
+use std::fs;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -123,13 +125,16 @@ pub struct ValidatedReceiver {
     pub protocol: u64,
     pub phase: Phase,
     pub plan_sha256: Option<String>,
+    pub usb_location: String,
     pub usb_interface: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SshAdmissionEvidence {
+    pub alias: String,
     pub host_key_blob_sha256: String,
     pub ssh_config_sha256: String,
+    pub known_hosts_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,9 +145,12 @@ pub struct Ready {
     pub protocol: u64,
     pub phase: Phase,
     pub plan_sha256: Option<String>,
+    pub usb_location: String,
     pub usb_interface: String,
+    pub ssh_alias: String,
     pub host_key_blob_sha256: String,
     pub ssh_config_sha256: String,
+    pub known_hosts_sha256: String,
     pub payload: PayloadEvidence,
 }
 
@@ -155,11 +163,14 @@ impl Ready {
             receiver_protocol: self.protocol,
             receiver_board: self.receiver_board.clone(),
             receiver_ecid: self.receiver_ecid.clone(),
+            usb_location: self.usb_location.clone(),
             interface: self.usb_interface.clone(),
+            ssh_alias: self.ssh_alias.clone(),
             retained_boot_payload_sha256: self.payload.retained_boot_payload_sha256.clone(),
             boot_payload_sha256: self.payload.boot_payload_sha256.clone(),
             host_key_blob_sha256: self.host_key_blob_sha256.clone(),
             ssh_config_sha256: self.ssh_config_sha256.clone(),
+            known_hosts_sha256: self.known_hosts_sha256.clone(),
         }
     }
 }
@@ -172,6 +183,51 @@ pub struct Entered {
     pub proof: ProvedIdentity,
 }
 
+struct SessionOwner<S> {
+    session: S,
+}
+
+/// One proved Linux recovery SSH session and the target lock which selected
+/// its receiver. Keeping the device session inside this opaque value prevents
+/// another workflow from acquiring the port while the resize driver uses SSH.
+pub struct AdmittedLinuxSession {
+    transport: SshTransport,
+    ready: Ready,
+    proof: ProvedIdentity,
+    owner: SessionOwner<DeviceSession<Host>>,
+}
+
+impl std::fmt::Debug for AdmittedLinuxSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdmittedLinuxSession")
+            .field("transport", &self.transport)
+            .field("ready", &self.ready)
+            .field("proof", &self.proof)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdmittedLinuxSession {
+    pub fn transport(&self) -> &SshTransport {
+        &self.transport
+    }
+
+    pub fn ready(&self) -> &Ready {
+        &self.ready
+    }
+
+    pub fn proof(&self) -> &ProvedIdentity {
+        &self.proof
+    }
+
+    /// Reproves that the target-locked device remains connected in the mode
+    /// retained by this session.
+    pub fn check_device(&mut self) -> Result<&Device> {
+        self.owner.session.check()
+    }
+}
+
 /// Injectable boundary around receiver discovery, USB network lookup and SSH
 /// admission. Production uses [`enter_and_admit`]; tests use this boundary
 /// without touching USB or a host key store.
@@ -179,6 +235,9 @@ trait RouteIo {
     fn observe_receiver(&mut self, remaining: Duration) -> Result<Option<ObservedReceiver>>;
     fn resolve_interface(&mut self, device: &Device) -> Result<Option<String>>;
     fn admit_ssh(&mut self, receiver: &ValidatedReceiver) -> Result<SshAdmissionEvidence>;
+    fn take_admitted_transport(&mut self) -> Option<SshTransport> {
+        None
+    }
     fn retry(&mut self, _remaining: Duration) {}
 }
 
@@ -619,6 +678,7 @@ fn validate_receiver_for_target(
         protocol: info.protocol,
         phase: info.phase,
         plan_sha256: info.plan_sha256.clone(),
+        usb_location: device.location.clone(),
         usb_interface: interface.into(),
     })
 }
@@ -651,7 +711,7 @@ fn observe_and_admit_target(
     deadline: Instant,
     observations: usize,
 ) -> Result<Ready> {
-    let mut pinned: Option<(String, String, String)> = None;
+    let mut pinned: Option<(String, String, String, String)> = None;
     let mut admitted: Option<(ValidatedReceiver, SshAdmissionEvidence)> = None;
     for _ in 0..observations {
         let left = remaining(deadline)?;
@@ -664,6 +724,7 @@ fn observe_and_admit_target(
             identity.ecid.clone(),
             identity.board.clone(),
             identity.boot_id.clone(),
+            identity.usb_location.clone(),
         );
         match &pinned {
             Some(first) if first != &current => {
@@ -694,9 +755,12 @@ fn observe_and_admit_target(
                     protocol: receiver.protocol,
                     phase: receiver.phase,
                     plan_sha256: receiver.plan_sha256,
+                    usb_location: receiver.usb_location,
                     usb_interface: receiver.usb_interface,
+                    ssh_alias: evidence.alias.clone(),
                     host_key_blob_sha256: evidence.host_key_blob_sha256.clone(),
                     ssh_config_sha256: evidence.ssh_config_sha256.clone(),
+                    known_hosts_sha256: evidence.known_hosts_sha256.clone(),
                     payload: payload.clone(),
                 });
             }
@@ -732,31 +796,181 @@ pub fn enter_and_admit(
     entry_store: &mut entry::Store,
     operation: Operation,
     executor: &Executor,
-    session: &mut DeviceSession<Host>,
+    mut session: DeviceSession<Host>,
     binding: &RunBinding,
     keys: &TransactionKeys,
     prepared: &Prepared,
     records: &Path,
     orchard_program: &Path,
-) -> Result<Entered> {
+) -> Result<AdmittedLinuxSession> {
     own_linux_recovery_start(entry_store, binding, operation, prepared, |dispatch| {
         if dispatch {
-            enter_kdfu(executor, session, binding, prepared)?;
+            enter_kdfu(executor, &mut session, binding, prepared)?;
         }
         session.wait_for(Mode::Linux, LINUX_WAIT)?;
         Ok(session.device().clone())
     })?;
-    let mut io = LiveRouteIo {
+    let admitted = admit_live_session(
         session,
+        binding,
+        keys,
+        prepared,
         records,
         orchard_program,
-        identity: &keys.client_private,
-    };
-    let ready = observe_and_admit_with(binding, prepared, &mut io)?;
-    let proof = entry::linux_identity(binding, &ready.identity_evidence())?;
+        None,
+    )?;
     let handle = entry_store.start(operation)?;
-    entry_store.ready(handle, proof.clone())?;
-    Ok(Entered { ready, proof })
+    entry_store.ready(handle, admitted.proof().clone())?;
+    Ok(admitted)
+}
+
+/// Reopens one completed Linux recovery entry without resending iBSS or the
+/// retained recovery payload. The live receiver, learned host key and SSH
+/// records must reproduce the exact durable identity from the entry ledger.
+pub fn reopen_ready(
+    binding: &RunBinding,
+    keys: &TransactionKeys,
+    prepared: &Prepared,
+    retained: &LinuxSessionEvidence,
+    records: &Path,
+    orchard_program: &Path,
+) -> Result<AdmittedLinuxSession> {
+    entry::linux_identity(binding, retained)?;
+    let session = DeviceSession::start(Host, &linux_selector(&binding.target)?, None)?;
+    reopen_ready_session(
+        session,
+        binding,
+        keys,
+        prepared,
+        retained,
+        records,
+        orchard_program,
+    )
+}
+
+fn reopen_ready_session(
+    session: DeviceSession<Host>,
+    binding: &RunBinding,
+    keys: &TransactionKeys,
+    prepared: &Prepared,
+    retained: &LinuxSessionEvidence,
+    records: &Path,
+    orchard_program: &Path,
+) -> Result<AdmittedLinuxSession> {
+    admit_live_session(
+        session,
+        binding,
+        keys,
+        prepared,
+        records,
+        orchard_program,
+        Some(retained),
+    )
+}
+
+fn linux_selector(target: &TargetBinding) -> Result<Selector> {
+    let ecid = qualified_target(target)?;
+    Ok(Selector {
+        ecid: Some(format!("{ecid:x}")),
+        location: None,
+        mode: Some(Mode::Linux),
+    })
+}
+
+fn admit_live_session(
+    mut session: DeviceSession<Host>,
+    binding: &RunBinding,
+    keys: &TransactionKeys,
+    prepared: &Prepared,
+    records: &Path,
+    orchard_program: &Path,
+    retained: Option<&LinuxSessionEvidence>,
+) -> Result<AdmittedLinuxSession> {
+    require_live_keys(binding, keys)?;
+    let (ready, proof, transport) = {
+        let mut io = LiveRouteIo {
+            session: &mut session,
+            records,
+            orchard_program,
+            identity: &keys.client_private,
+            admitted: None,
+        };
+        if prepared.evidence.retained_boot_payload_sha256
+            != binding.routes.linux.boot_payload_sha256
+            || prepared.evidence.boot_payload_sha256 != sha256(&prepared.payload)
+            || prepared.evidence.boot_payload_bytes != prepared.payload.len() as u64
+        {
+            return Err(changed("the prepared P105 Linux payload changed"));
+        }
+        let (ready, proof) = match retained {
+            Some(retained) => reopen_ready_with(
+                binding,
+                &prepared.evidence,
+                retained,
+                &mut io,
+                Instant::now() + OBSERVE_WAIT,
+                OBSERVATIONS,
+            )?,
+            None => {
+                let ready = observe_and_admit_with(binding, prepared, &mut io)?;
+                let proof = entry::linux_identity(binding, &ready.identity_evidence())?;
+                (ready, proof)
+            }
+        };
+        let transport = io.take_admitted_transport().ok_or_else(|| {
+            Error::new(
+                Code::Refused,
+                "the proved P105 Linux SSH transport was not retained",
+            )
+        })?;
+        (ready, proof, transport)
+    };
+    Ok(AdmittedLinuxSession {
+        transport,
+        ready,
+        proof,
+        owner: SessionOwner { session },
+    })
+}
+
+fn reopen_ready_with(
+    binding: &RunBinding,
+    payload: &PayloadEvidence,
+    retained: &LinuxSessionEvidence,
+    io: &mut impl RouteIo,
+    deadline: Instant,
+    observations: usize,
+) -> Result<(Ready, ProvedIdentity)> {
+    let retained_proof = entry::linux_identity(binding, retained)?;
+    let ready = reobserve_retained(
+        &binding.target,
+        payload,
+        retained,
+        io,
+        deadline,
+        observations,
+    )?;
+    let current = ready.identity_evidence();
+    let current_proof = entry::linux_identity(binding, &current)?;
+    if current_proof.binding() != retained_proof.binding() {
+        return Err(changed(
+            "the current P105 Linux recovery proof differs from the entry ledger",
+        ));
+    }
+    Ok((ready, current_proof))
+}
+
+fn reobserve_retained(
+    target: &TargetBinding,
+    payload: &PayloadEvidence,
+    retained: &LinuxSessionEvidence,
+    io: &mut impl RouteIo,
+    deadline: Instant,
+    observations: usize,
+) -> Result<Ready> {
+    let ready = observe_and_admit_target(target, payload, io, deadline, observations)?;
+    require_retained_identity(retained, &ready.identity_evidence())?;
+    Ok(ready)
 }
 
 fn own_linux_recovery_start(
@@ -882,6 +1096,7 @@ struct ReceiverIdentity {
     ecid: String,
     board: String,
     boot_id: String,
+    usb_location: String,
 }
 
 fn validate_receiver_identity(
@@ -895,6 +1110,7 @@ fn validate_receiver_identity(
         ecid: receiver.receiver_ecid,
         board: receiver.receiver_board,
         boot_id: receiver.boot_id,
+        usb_location: receiver.usb_location,
     })
 }
 
@@ -903,6 +1119,7 @@ struct LiveRouteIo<'a> {
     records: &'a Path,
     orchard_program: &'a Path,
     identity: &'a Path,
+    admitted: Option<SshTransport>,
 }
 
 impl RouteIo for LiveRouteIo<'_> {
@@ -948,6 +1165,12 @@ impl RouteIo for LiveRouteIo<'_> {
     }
 
     fn admit_ssh(&mut self, receiver: &ValidatedReceiver) -> Result<SshAdmissionEvidence> {
+        if self.admitted.is_some() {
+            return Err(Error::new(
+                Code::Refused,
+                "the P105 Linux SSH transport was already admitted",
+            ));
+        }
         let transport = SshTransport::linux_recovery_after_identity(
             self.records,
             receiver.ecid_value,
@@ -957,24 +1180,74 @@ impl RouteIo for LiveRouteIo<'_> {
             self.identity,
         )?;
         transport.admit()?;
-        let known_host = read_small(
-            &transport.known_hosts,
-            64 << 10,
-            "learned P105 recovery host key",
-        )?;
-        Ok(SshAdmissionEvidence {
-            host_key_blob_sha256: learned_host_key_blob_sha256(&known_host)?,
-            ssh_config_sha256: sha256(&read_small(
-                &transport.config,
-                1 << 20,
-                "P105 recovery SSH config",
-            )?),
-        })
+        let evidence = transport.evidence()?;
+        let admitted = admission_evidence(&evidence)?;
+        self.admitted = Some(transport);
+        Ok(admitted)
+    }
+
+    fn take_admitted_transport(&mut self) -> Option<SshTransport> {
+        self.admitted.take()
     }
 
     fn retry(&mut self, remaining: Duration) {
         std::thread::sleep(remaining.min(Duration::from_millis(200)));
     }
+}
+
+fn require_live_keys(binding: &RunBinding, keys: &TransactionKeys) -> Result<()> {
+    require_live_key_receipts(
+        &binding.run_id,
+        &binding.routes.linux.authorized_key_blob_sha256,
+        &binding.routes.linux.authorized_keys.sha256,
+        keys,
+    )
+}
+
+fn require_live_key_receipts(
+    run_id: &str,
+    authorized_key_blob_sha256: &str,
+    authorized_keys_sha256: &str,
+    keys: &TransactionKeys,
+) -> Result<()> {
+    if keys.run_id != run_id
+        || keys.client_public.blob_sha256 != authorized_key_blob_sha256
+        || keys.linux_authorized_sha256 != authorized_keys_sha256
+    {
+        return Err(changed(
+            "the live P105 Linux recovery key differs from the retained route",
+        ));
+    }
+    Ok(())
+}
+
+fn require_retained_identity(
+    retained: &LinuxSessionEvidence,
+    current: &LinuxSessionEvidence,
+) -> Result<()> {
+    if retained != current {
+        return Err(changed(
+            "the current P105 Linux recovery differs from its retained identity",
+        ));
+    }
+    Ok(())
+}
+
+fn admission_evidence(evidence: &TransportEvidence) -> Result<SshAdmissionEvidence> {
+    if !valid_sha(&evidence.host_key_blob_sha256)
+        || !valid_sha(&evidence.config_sha256)
+        || !valid_sha(&evidence.known_hosts_sha256)
+    {
+        return Err(format_error(
+            "the admitted P105 Linux SSH evidence is invalid",
+        ));
+    }
+    Ok(SshAdmissionEvidence {
+        alias: evidence.alias.clone(),
+        host_key_blob_sha256: evidence.host_key_blob_sha256.clone(),
+        ssh_config_sha256: evidence.config_sha256.clone(),
+        known_hosts_sha256: evidence.known_hosts_sha256.clone(),
+    })
 }
 
 fn read_receipt(executor: &Executor, retained: &ContentReceipt, name: &str) -> Result<Vec<u8>> {
@@ -1088,10 +1361,12 @@ fn parse_ecid(value: &str) -> Option<u64> {
     (parsed != 0).then_some(parsed)
 }
 
+#[cfg(test)]
 fn read_small(path: &Path, maximum: u64, name: &str) -> Result<Vec<u8>> {
     read_small_with(path, maximum, name, || {})
 }
 
+#[cfg(test)]
 fn read_small_with(
     path: &Path,
     maximum: u64,
@@ -1126,6 +1401,7 @@ fn read_small_with(
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn safe_private_file(metadata: &fs::Metadata, maximum: u64) -> bool {
     metadata.file_type().is_file()
         && metadata.uid() == effective_uid()
@@ -1135,10 +1411,12 @@ fn safe_private_file(metadata: &fs::Metadata, maximum: u64) -> bool {
         && metadata.len() <= maximum
 }
 
+#[cfg(test)]
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
+#[cfg(test)]
 fn same_metadata(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     same_file(left, right)
         && left.uid() == right.uid()
@@ -1149,11 +1427,13 @@ fn same_metadata(left: &fs::Metadata, right: &fs::Metadata) -> bool {
         && left.mtime_nsec() == right.mtime_nsec()
 }
 
+#[cfg(test)]
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and does not dereference pointers.
     unsafe { libc::geteuid() }
 }
 
+#[cfg(test)]
 fn learned_host_key_blob_sha256(known_hosts: &[u8]) -> Result<String> {
     let line = std::str::from_utf8(known_hosts)
         .map_err(|_| format_error("the learned P105 host key is not UTF-8"))?
@@ -1259,6 +1539,15 @@ mod tests {
     const BOOT_A: &str = "11111111-1111-4111-8111-111111111111";
     const BOOT_B: &str = "22222222-2222-4222-8222-222222222222";
     const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[derive(Clone)]
+    struct TestDiscovery(Vec<Device>);
+
+    impl orchard_usb::Discovery for TestDiscovery {
+        fn list(&mut self) -> std::result::Result<Vec<Device>, orchard_usb::Error> {
+            Ok(self.0.clone())
+        }
+    }
 
     fn target() -> TargetBinding {
         TargetBinding {
@@ -1618,6 +1907,7 @@ mod tests {
     struct TestIo {
         observations: VecDeque<Option<ObservedReceiver>>,
         interfaces: VecDeque<Option<String>>,
+        admission: SshAdmissionEvidence,
         calls: Vec<&'static str>,
     }
 
@@ -1634,10 +1924,7 @@ mod tests {
 
         fn admit_ssh(&mut self, _receiver: &ValidatedReceiver) -> Result<SshAdmissionEvidence> {
             self.calls.push("admit");
-            Ok(SshAdmissionEvidence {
-                host_key_blob_sha256: "b".repeat(64),
-                ssh_config_sha256: "c".repeat(64),
-            })
+            Ok(self.admission.clone())
         }
 
         fn retry(&mut self, _remaining: Duration) {
@@ -1655,6 +1942,12 @@ mod tests {
                 .into_iter()
                 .map(|name| name.map(str::to_owned))
                 .collect(),
+            admission: SshAdmissionEvidence {
+                alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111".into(),
+                host_key_blob_sha256: "b".repeat(64),
+                ssh_config_sha256: "c".repeat(64),
+                known_hosts_sha256: "d".repeat(64),
+            },
             calls: Vec::new(),
         }
     }
@@ -1989,11 +2282,15 @@ mod tests {
                 receiver_protocol: 1,
                 receiver_board: HARDWARE_MODEL.into(),
                 receiver_ecid: format!("{ECID:x}"),
+                usb_location: "0x2110000".into(),
                 interface: "en7".into(),
+                ssh_alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111"
+                    .into(),
                 retained_boot_payload_sha256: H.into(),
                 boot_payload_sha256: H.into(),
                 host_key_blob_sha256: "b".repeat(64),
                 ssh_config_sha256: "c".repeat(64),
+                known_hosts_sha256: "d".repeat(64),
             }
         );
         assert_eq!(
@@ -2029,6 +2326,151 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("identity changed"), "{error}");
         assert_eq!(io.calls, ["observe", "interface", "admit", "observe"]);
+    }
+
+    #[test]
+    fn reopened_receiver_requires_the_exact_boot_and_transport_evidence() {
+        let retained = LinuxSessionEvidence {
+            boot_id: BOOT_A.into(),
+            receiver_protocol: 1,
+            receiver_board: HARDWARE_MODEL.into(),
+            receiver_ecid: format!("{ECID:x}"),
+            usb_location: "0x2110000".into(),
+            interface: "en7".into(),
+            ssh_alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111".into(),
+            retained_boot_payload_sha256: H.into(),
+            boot_payload_sha256: H.into(),
+            host_key_blob_sha256: "b".repeat(64),
+            ssh_config_sha256: "c".repeat(64),
+            known_hosts_sha256: "d".repeat(64),
+        };
+        require_retained_identity(&retained, &retained).unwrap();
+
+        let mut changed = retained.clone();
+        let replacements: [fn(&mut LinuxSessionEvidence); 7] = [
+            |e: &mut LinuxSessionEvidence| e.boot_id = BOOT_B.into(),
+            |e: &mut LinuxSessionEvidence| e.usb_location = "0x2120000".into(),
+            |e: &mut LinuxSessionEvidence| e.interface = "en8".into(),
+            |e: &mut LinuxSessionEvidence| e.ssh_alias = "changed-alias".into(),
+            |e: &mut LinuxSessionEvidence| e.host_key_blob_sha256 = "1".repeat(64),
+            |e: &mut LinuxSessionEvidence| e.ssh_config_sha256 = "2".repeat(64),
+            |e: &mut LinuxSessionEvidence| e.known_hosts_sha256 = "3".repeat(64),
+        ];
+        for replace in replacements {
+            changed.clone_from(&retained);
+            replace(&mut changed);
+            assert_eq!(
+                require_retained_identity(&retained, &changed)
+                    .unwrap_err()
+                    .code,
+                Code::DeviceChanged
+            );
+        }
+    }
+
+    #[test]
+    fn same_boot_reopen_reproves_the_exact_receiver_and_transport() {
+        let retained = LinuxSessionEvidence {
+            boot_id: BOOT_A.into(),
+            receiver_protocol: 1,
+            receiver_board: HARDWARE_MODEL.into(),
+            receiver_ecid: format!("{ECID:x}"),
+            usb_location: "0x2110000".into(),
+            interface: "en7".into(),
+            ssh_alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111".into(),
+            retained_boot_payload_sha256: H.into(),
+            boot_payload_sha256: H.into(),
+            host_key_blob_sha256: "b".repeat(64),
+            ssh_config_sha256: "c".repeat(64),
+            known_hosts_sha256: "d".repeat(64),
+        };
+        let mut io = io(
+            [Some(observed(BOOT_A)), Some(observed(BOOT_A))],
+            [Some("en7"), Some("en7")],
+        );
+        let ready = reobserve_retained(
+            &target(),
+            &payload(),
+            &retained,
+            &mut io,
+            Instant::now() + Duration::from_secs(1),
+            2,
+        )
+        .unwrap();
+        assert_eq!(ready.identity_evidence(), retained);
+    }
+
+    #[test]
+    fn reopened_receiver_requires_a_live_observation() {
+        let mut io = io([None, None], []);
+        let error = observe_and_admit_target(
+            &target(),
+            &payload(),
+            &mut io,
+            Instant::now() + Duration::from_secs(1),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::Timeout);
+        assert_eq!(io.calls, ["observe", "retry", "observe", "retry"]);
+    }
+
+    #[test]
+    fn live_reopen_key_must_match_the_retained_transaction() {
+        let fixture = release_fixture(false, true);
+        require_live_key_receipts(
+            &fixture.keys.run_id,
+            &fixture.keys.client_public.blob_sha256,
+            &fixture.keys.linux_authorized_sha256,
+            &fixture.keys,
+        )
+        .unwrap();
+
+        let mut changed = fixture.keys.clone();
+        changed.client_public.blob_sha256 = "1".repeat(64);
+        assert_eq!(
+            require_live_key_receipts(
+                &fixture.keys.run_id,
+                &fixture.keys.client_public.blob_sha256,
+                &fixture.keys.linux_authorized_sha256,
+                &changed,
+            )
+            .unwrap_err()
+            .code,
+            Code::DeviceChanged
+        );
+    }
+
+    #[test]
+    fn linux_reopen_selection_rejects_absent_and_ambiguous_receivers() {
+        let selector = linux_selector(&target()).unwrap();
+        let missing =
+            orchard_device::select::one(&mut TestDiscovery(Vec::new()), &selector).unwrap_err();
+        assert_eq!(missing.code, Code::NoDevice);
+
+        let first = observed(BOOT_A).device;
+        let mut second = first.clone();
+        second.location = "0x2120000".into();
+        let ambiguous =
+            orchard_device::select::one(&mut TestDiscovery(vec![first, second]), &selector)
+                .unwrap_err();
+        assert_eq!(ambiguous.code, Code::Ambiguous);
+    }
+
+    #[test]
+    fn admitted_session_owner_keeps_the_device_lock_until_drop() {
+        let temporary = tempfile::tempdir().unwrap();
+        let selector = linux_selector(&target()).unwrap();
+        let discovery = TestDiscovery(vec![observed(BOOT_A).device]);
+        let session =
+            DeviceSession::start_in(temporary.path(), discovery.clone(), &selector, None).unwrap();
+        let owner = SessionOwner { session };
+        let locked = DeviceSession::start_in(temporary.path(), discovery.clone(), &selector, None)
+            .err()
+            .unwrap();
+        assert_eq!(locked.code, Code::Locked);
+        drop(owner);
+        DeviceSession::start_in(temporary.path(), discovery, &selector, None).unwrap();
     }
 
     #[test]

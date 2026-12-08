@@ -846,11 +846,14 @@ pub struct LinuxSessionEvidence {
     pub receiver_protocol: u64,
     pub receiver_board: String,
     pub receiver_ecid: String,
+    pub usb_location: String,
     pub interface: String,
+    pub ssh_alias: String,
     pub retained_boot_payload_sha256: String,
     pub boot_payload_sha256: String,
     pub host_key_blob_sha256: String,
     pub ssh_config_sha256: String,
+    pub known_hosts_sha256: String,
 }
 
 /// Sealed provenance for the one direct iOS kloader-to-iBEC handoff.
@@ -1256,6 +1259,8 @@ fn linux_identity_binding(
     if !orchard_usb::network_interface_name(&evidence.interface) {
         return Err(format_error("the Linux recovery interface name is invalid"));
     }
+    require_word(&evidence.usb_location, "Linux recovery USB location")?;
+    require_word(&evidence.ssh_alias, "Linux SSH alias")?;
     require_sha(
         &evidence.retained_boot_payload_sha256,
         "retained Linux boot payload",
@@ -1269,6 +1274,7 @@ fn linux_identity_binding(
     }
     require_sha(&evidence.host_key_blob_sha256, "Linux SSH host key")?;
     require_sha(&evidence.ssh_config_sha256, "Linux SSH config")?;
+    require_sha(&evidence.known_hosts_sha256, "Linux SSH known-hosts")?;
     let boot = json!({
         "boot_id": evidence.boot_id,
         "boot_payload_sha256": evidence.boot_payload_sha256,
@@ -1287,9 +1293,12 @@ fn linux_identity_binding(
         "boot_sha256": boot_sha256,
         "host_key_blob_sha256": evidence.host_key_blob_sha256,
         "interface": evidence.interface,
-        "kind": "orchard.external-resize-linux-session.v1",
-        "schema": 1,
+        "kind": "orchard.external-resize-linux-session.v2",
+        "known_hosts_sha256": evidence.known_hosts_sha256,
+        "schema": 2,
+        "ssh_alias": evidence.ssh_alias,
         "ssh_config_sha256": evidence.ssh_config_sha256,
+        "usb_location": evidence.usb_location,
     });
     Ok(IdentityBinding {
         boot_sha256: Some(boot_sha256),
@@ -2062,11 +2071,15 @@ mod tests {
                 receiver_protocol: 1,
                 receiver_board: "p105ap".into(),
                 receiver_ecid: "1f5e41c7da8".into(),
+                usb_location: "0x2110000".into(),
                 interface: "en7".into(),
+                ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc"
+                    .into(),
                 retained_boot_payload_sha256: D.into(),
                 boot_payload_sha256: A.into(),
                 host_key_blob_sha256: B.into(),
                 ssh_config_sha256: C.into(),
+                known_hosts_sha256: A.into(),
             },
         )
         .unwrap()
@@ -2484,11 +2497,15 @@ mod tests {
                 receiver_protocol: 1,
                 receiver_board: "p105ap".into(),
                 receiver_ecid: "1f5e41c7da8".into(),
+                usb_location: "0x2110000".into(),
                 interface: "en7".into(),
+                ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc"
+                    .into(),
                 retained_boot_payload_sha256: D.into(),
                 boot_payload_sha256: A.into(),
                 host_key_blob_sha256: B.into(),
                 ssh_config_sha256: C.into(),
+                known_hosts_sha256: A.into(),
             },
         )
         .unwrap();
@@ -2573,11 +2590,15 @@ mod tests {
                 receiver_protocol: 1,
                 receiver_board: "p105ap".into(),
                 receiver_ecid: "1f5e41c7da8".into(),
+                usb_location: "0x2110000".into(),
                 interface: "en7".into(),
+                ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc"
+                    .into(),
                 retained_boot_payload_sha256: D.into(),
                 boot_payload_sha256: D.into(),
                 host_key_blob_sha256: B.into(),
                 ssh_config_sha256: C.into(),
+                known_hosts_sha256: A.into(),
             },
         )
         .unwrap();
@@ -2587,7 +2608,7 @@ mod tests {
         );
         assert_eq!(
             linux.binding().session_sha256,
-            "39238bf90d16be0129742a20e87dceac7b9f2fbb091fc32e84a5695e1ca6c330"
+            "59dd9825ba716dba025279c0d5112b1ea1e648d12b50ca0fb18e465fd513be12"
         );
     }
 
@@ -2599,11 +2620,14 @@ mod tests {
             receiver_protocol: 1,
             receiver_board: "p105ap".into(),
             receiver_ecid: "1f5e41c7da8".into(),
+            usb_location: "0x2110000".into(),
             interface: "en7".into(),
+            ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc".into(),
             retained_boot_payload_sha256: D.into(),
             boot_payload_sha256: D.into(),
             host_key_blob_sha256: B.into(),
             ssh_config_sha256: C.into(),
+            known_hosts_sha256: A.into(),
         };
         evidence.receiver_board = "n51ap".into();
         assert_eq!(
@@ -2612,6 +2636,12 @@ mod tests {
         );
         evidence.receiver_board = "p105ap".into();
         evidence.interface = "en7 -oX".into();
+        assert_eq!(
+            linux_identity(&binding, &evidence).unwrap_err().code,
+            Code::Format
+        );
+        evidence.interface = "en7".into();
+        evidence.known_hosts_sha256.clear();
         assert_eq!(
             linux_identity(&binding, &evidence).unwrap_err().code,
             Code::Format
@@ -2647,11 +2677,14 @@ mod tests {
             receiver_protocol: 1,
             receiver_board: "p105ap".into(),
             receiver_ecid: "1f5e41c7da8".into(),
+            usb_location: "0x2110000".into(),
             interface: "en7".into(),
+            ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc".into(),
             retained_boot_payload_sha256: D.into(),
             boot_payload_sha256: A.into(),
             host_key_blob_sha256: B.into(),
             ssh_config_sha256: C.into(),
+            known_hosts_sha256: A.into(),
         };
         let first = linux_identity(&binding, &linux).unwrap();
         linux.boot_payload_sha256 = B.into();
