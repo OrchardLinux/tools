@@ -112,6 +112,13 @@ pub enum InstallBridge {
     },
 }
 
+/// The command's only legal handoffs to the existing install/launch driver.
+pub enum CommandBoundary {
+    Install(InstallGuard),
+    Launch(InstallGuard),
+    Stopped(Progress),
+}
+
 /// The real implementation calls [`super::protocol::prepare`], retains the
 /// returned value without rebinding its inputs, then calls
 /// [`super::protocol::invoke_prepared`]. Tests can supply a simulated runner.
@@ -162,6 +169,19 @@ impl DriverIo for ProcessDriver {
         plan_id: &str,
     ) -> Result<MutationStatus> {
         super::protocol::mutation_status(driver, terminal, operation, plan_id)
+    }
+}
+
+impl<D: DriverIo + ?Sized> DriverIo for &mut D {
+    type Prepared = D::Prepared;
+    fn prepare(&mut self, driver: &Driver, request: &Value) -> Result<Self::Prepared> {
+        (**self).prepare(driver, request)
+    }
+    fn invoke(&mut self, driver: &Driver, request: Self::Prepared, timeout: Duration) -> Result<Invocation> {
+        (**self).invoke(driver, request, timeout)
+    }
+    fn mutation_status(&mut self, driver: &Driver, terminal: &Terminal, operation: &str, plan: &str) -> Result<MutationStatus> {
+        (**self).mutation_status(driver, terminal, operation, plan)
     }
 }
 
@@ -298,6 +318,30 @@ impl<'a, B: Backend, D: DriverIo> Coordinator<'a, B, D> {
     /// pending for the normal receiver flow and its InstallGuard.
     pub fn run_until_install(&mut self) -> Result<Progress> {
         self.run_inner(false)
+    }
+
+    /// Used by the production CLI and software simulations alike. It never
+    /// calls Backend::install: only the normal receiver may own phase nine.
+    pub fn command_boundary(
+        mut self,
+        mut needs_action: impl FnMut(&mut B, Operation) -> Result<()>,
+    ) -> Result<CommandBoundary> {
+        if self.store.journal().outcome == RunOutcome::Completed {
+            return self.into_completed_install_guard().map(CommandBoundary::Launch);
+        }
+        loop {
+            match self.run_until_install()? {
+                Progress::ReadyForInstall => return Ok(match self.into_install_guard()? {
+                    InstallBridge::Ready(guard) => CommandBoundary::Install(guard),
+                    InstallBridge::HandoffRequired { operation, route } =>
+                        CommandBoundary::Stopped(Progress::HandoffRequired { operation, route }),
+                    InstallBridge::InspectionRequired { operation } =>
+                        CommandBoundary::Stopped(Progress::InspectionRequired { operation }),
+                }),
+                Progress::NeedsAction { operation } => needs_action(&mut self.backend, operation)?,
+                progress => return Ok(CommandBoundary::Stopped(progress)),
+            }
+        }
     }
 
     fn run_inner(&mut self, install_here: bool) -> Result<Progress> {
@@ -1379,6 +1423,7 @@ mod tests {
         install_layout_sha256: String,
         tamper_install_ticket: bool,
         interrupt_install_once: bool,
+        installs: usize,
         entered: Vec<Operation>,
     }
 
@@ -1395,6 +1440,7 @@ mod tests {
                 install_layout_sha256: A.into(),
                 tamper_install_ticket: false,
                 interrupt_install_once: false,
+                installs: 0,
                 entered: Vec::new(),
             }
         }
@@ -1522,6 +1568,7 @@ mod tests {
             _prepared: Self::Install,
             identity: &IdentityBinding,
         ) -> Result<TerminalBinding> {
+            self.installs += 1;
             if self.interrupt_install_once {
                 self.interrupt_install_once = false;
                 return Err(format_error("simulated interrupted Orchard install"));
@@ -1763,6 +1810,111 @@ mod tests {
             records_directory: temporary.path().join("records"),
         };
         Coordinator::new(driver, context, store, backend, driver_io).unwrap()
+    }
+
+    #[test]
+    fn command_boundary_transfers_one_guard_without_using_backend_install() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        let mut io = FakeDriver::new(binding.clone());
+        let guard = match command_setup(&temporary, &binding, &driver, &mut backend, &mut io)
+            .command_boundary(|_, _| panic!("the simulation needs no physical prompt")).unwrap()
+        {
+            CommandBoundary::Install(guard) => guard,
+            _ => panic!("expected the guarded install boundary"),
+        };
+        assert_eq!(backend.installs, 0);
+        assert_eq!(backend.entered, journal::OPERATIONS);
+        assert_eq!(io.invoked.len(), 8);
+        assert!(!guard.completed().unwrap());
+        assert!(guard.journal().unwrap().phases[8].attempts.is_empty());
+        drop(guard);
+
+        let count = io.invoked.len();
+        let guard = match command_setup(&temporary, &binding, &driver, &mut backend, &mut io)
+            .command_boundary(|_, _| unreachable!()).unwrap()
+        {
+            CommandBoundary::Install(guard) => guard,
+            _ => panic!("reopen must retain the exact boundary"),
+        };
+        assert_eq!(io.invoked.len(), count);
+        assert_eq!(backend.installs, 0);
+        assert_eq!(guard.journal().unwrap().phases[8].state, PhaseState::Pending);
+    }
+
+    #[test]
+    fn command_boundary_does_not_dispatch_after_approval_is_refused() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        backend.approve = false;
+        let mut io = FakeDriver::new(binding.clone());
+        let boundary = command_setup(&temporary, &binding, &driver, &mut backend, &mut io)
+            .command_boundary(|_, _| unreachable!()).unwrap();
+        assert!(matches!(boundary, CommandBoundary::Stopped(Progress::ApprovalRequired { operation: Operation::IosShrink, .. })));
+        assert_eq!(io.invoked, ["ios-prepare", "ios-plan"]);
+        assert_eq!(backend.installs, 0);
+    }
+
+    #[test]
+    fn command_boundary_resolves_an_interrupted_mutation_without_redispatch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        let mut io = FakeDriver::new(binding.clone());
+        io.interrupt_once = Some("ios-shrink".into());
+        assert!(command_setup(&temporary, &binding, &driver, &mut backend, &mut io)
+            .command_boundary(|_, _| unreachable!()).is_err());
+        assert_eq!(io.invoked.iter().filter(|s| s.as_str() == "ios-shrink").count(), 1);
+        let guard = match command_setup(&temporary, &binding, &driver, &mut backend, &mut io)
+            .command_boundary(|_, _| unreachable!()).unwrap()
+        {
+            CommandBoundary::Install(guard) => guard,
+            _ => panic!("authenticated completed status must advance to the receiver"),
+        };
+        assert_eq!(io.invoked.iter().filter(|s| s.as_str() == "ios-shrink").count(), 1);
+        assert_eq!(io.invoked.iter().filter(|s| s.as_str() == "status").count(), 1);
+        assert!(guard.journal().unwrap().phases[2].attempts[0].status.is_some());
+        assert_eq!(backend.installs, 0);
+    }
+
+    #[test]
+    fn command_boundary_reopens_a_completed_install_for_launch_only() {
+        let temporary = tempfile::tempdir().unwrap();
+        let binding = binding();
+        let driver = driver(&binding);
+        let mut backend = FakeBackend::new(&temporary.path().join("records"));
+        let mut io = FakeDriver::new(binding.clone());
+        let mut coordinator = command_setup(&temporary, &binding, &driver, &mut backend, &mut io);
+        assert_eq!(coordinator.run().unwrap(), Progress::Completed);
+        drop(coordinator);
+        let count = io.invoked.len();
+        let installs = backend.installs;
+        let entries = backend.entered.len();
+        let guard = match command_setup(&temporary, &binding, &driver, &mut backend, &mut io)
+            .command_boundary(|_, _| unreachable!()).unwrap()
+        {
+            CommandBoundary::Launch(guard) => guard,
+            _ => panic!("completed installation must resume launch"),
+        };
+        assert!(guard.completed().unwrap());
+        assert_eq!(io.invoked.len(), count);
+        assert_eq!(backend.installs, installs);
+        assert_eq!(backend.entered.len(), entries);
+    }
+
+    fn command_setup<'a>(
+        temporary: &tempfile::TempDir, binding: &RunBinding, driver: &'a Driver,
+        backend: &'a mut FakeBackend, io: &'a mut FakeDriver,
+    ) -> Coordinator<'a, &'a mut FakeBackend, &'a mut FakeDriver> {
+        let store = open_or_create(&temporary.path().join("run"), binding.clone()).unwrap();
+        let context = RequestContext { run_id: binding.run_id.clone(), target: binding.target.clone(),
+            records_directory: temporary.path().join("records") };
+        Coordinator::new(driver, context, store, backend, io).unwrap()
     }
 
     #[test]

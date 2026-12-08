@@ -155,70 +155,21 @@ pub(super) fn start(global: &Global, index: String, out: &mut Out) -> Result<Sta
     let (mut backend, process) =
         live::LiveBackend::new(&prepared, &mut lease, &program, CliOperator { out })?;
     let context = backend.request_context();
-    let mut coordinator =
+    let coordinator =
         coordinator::Coordinator::new(prepared.driver(), context, store, &mut backend, process)?;
-    let guard = if resuming_launch {
-        coordinator.into_completed_install_guard()?
-    } else {
-        loop {
-            if INTERRUPTS.load(Ordering::SeqCst) > 0 {
-                return Err(Error::new(
-                    Code::Refused,
-                    "automatic installation interrupted",
-                ));
-            }
-            match coordinator.run_until_install()? {
-                coordinator::Progress::ReadyForInstall => break,
-                coordinator::Progress::NeedsAction { operation } => {
-                    coordinator.backend_mut().operator_mut().acknowledge(&format!(
-                        "{} needs attention. Follow Resize HFS's on-device instructions and confirm when its recovery ticket is available.",
-                        operation.as_str(),
-                    ))?;
-                }
-                coordinator::Progress::ApprovalRequired { .. } => {
-                    return Err(Error::new(
-                        Code::Refused,
-                        "storage approval was not granted",
-                    ))
-                }
-                coordinator::Progress::HandoffRequired { route, .. } => {
-                    return Err(Error::new(
-                        Code::Refused,
-                        format!("the retained handoff requires attention: {route}"),
-                    ))
-                }
-                coordinator::Progress::InspectionRequired { operation } => {
-                    return Err(Error::new(
-                        Code::Refused,
-                        format!(
-                            "{} requires media inspection; no mutation was replayed",
-                            operation.as_str()
-                        ),
-                    ))
-                }
-                coordinator::Progress::Failed { operation } => {
-                    return Err(Error::new(
-                        Code::Refused,
-                        format!("{} failed", operation.as_str()),
-                    ))
-                }
-                coordinator::Progress::Completed => {
-                    return Err(Error::new(
-                        Code::Format,
-                        "the install phase completed without the guarded receiver",
-                    ))
-                }
-            }
+    let guard = match coordinator.command_boundary(|backend, operation| {
+        if INTERRUPTS.load(Ordering::SeqCst) > 0 {
+            return Err(Error::new(Code::Refused, "automatic installation interrupted"));
         }
-        match coordinator.into_install_guard()? {
-            coordinator::InstallBridge::Ready(guard) => guard,
-            _ => {
-                return Err(Error::new(
-                    Code::Refused,
-                    "install recovery admission requires attention",
-                ))
-            }
-        }
+        backend.operator_mut().acknowledge(&format!(
+            "{} needs attention. Follow Resize HFS's on-device instructions and confirm when its recovery ticket is available.",
+            operation.as_str(),
+        ))
+    })? {
+        coordinator::CommandBoundary::Install(guard) | coordinator::CommandBoundary::Launch(guard) => guard,
+        coordinator::CommandBoundary::Stopped(progress) => return Err(Error::new(
+            Code::Refused, format!("automatic installation stopped at {progress:?}; no storage operation was replayed"),
+        )),
     };
     backend.release_install_transport();
     drop(backend);
