@@ -21,6 +21,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +113,7 @@ impl IosIdentityWorker {
 /// uses the OpenSSH control master.
 pub struct AdmittedIos {
     transport: SshTransport,
+    transport_pin: IosTransportPin,
     session: Session,
     records: PathBuf,
     target: super::journal::TargetBinding,
@@ -120,12 +122,14 @@ pub struct AdmittedIos {
 }
 
 impl AdmittedIos {
-    pub fn transport(&self) -> &SshTransport {
-        &self.transport
+    pub fn transport(&self) -> Result<&SshTransport> {
+        self.transport_pin.validate(&self.transport)?;
+        Ok(&self.transport)
     }
 
-    pub fn session(&self) -> &Session {
-        &self.session
+    pub fn session(&self) -> Result<&Session> {
+        self.transport_pin.validate(&self.transport)?;
+        Ok(&self.session)
     }
 
     pub fn identity_receipt_sha256(&self) -> &str {
@@ -176,11 +180,12 @@ fn open_admitted_ios(
     let ecid = target_ecid(binding)?;
     let normal = lock_normal_ios(udid)?;
     let mut transport = SshTransport::ios(records, ecid, udid, orchard_program)?;
-    let (session, identity_receipt_sha256, proof) =
+    let (session, identity_receipt_sha256, proof, transport_pin) =
         prove_admitted_ios_with(binding, udid, normal.device(), &worker, &mut transport)?;
     Ok((
         AdmittedIos {
             transport,
+            transport_pin,
             session,
             records: records.to_owned(),
             target: binding.target.clone(),
@@ -261,6 +266,13 @@ trait IosAdmission {
         bytes: &[u8],
         timeout: Duration,
     ) -> Result<UploadReceipt>;
+
+    fn pin(&self) -> Result<IosTransportPin> {
+        Ok(IosTransportPin {
+            evidence: self.evidence()?,
+            held: None,
+        })
+    }
 }
 
 impl IosAdmission for SshTransport {
@@ -293,6 +305,185 @@ impl IosAdmission for SshTransport {
     ) -> Result<UploadReceipt> {
         SshTransport::upload_exact(self, path, mode, bytes, timeout)
     }
+
+    fn pin(&self) -> Result<IosTransportPin> {
+        IosTransportPin::live(self)
+    }
+}
+
+struct IosTransportPin {
+    evidence: TransportEvidence,
+    held: Option<HeldTransportFiles>,
+}
+
+struct HeldTransportFiles {
+    config: HeldTransportFile,
+    known_hosts: HeldTransportFile,
+}
+
+struct HeldTransportFile {
+    path: PathBuf,
+    file: File,
+    dev: u64,
+    ino: u64,
+    uid: u32,
+    mode: u32,
+    links: u64,
+    bytes: u64,
+    sha256: String,
+}
+
+impl IosTransportPin {
+    fn live(transport: &SshTransport) -> Result<IosTransportPin> {
+        let evidence = transport.evidence()?;
+        let pin = IosTransportPin {
+            held: Some(HeldTransportFiles {
+                config: HeldTransportFile::open(
+                    &transport.config,
+                    64 << 10,
+                    &evidence.config_sha256,
+                    "iOS SSH config",
+                )?,
+                known_hosts: HeldTransportFile::open(
+                    &transport.known_hosts,
+                    32 << 10,
+                    &evidence.known_hosts_sha256,
+                    "iOS SSH known-hosts",
+                )?,
+            }),
+            evidence,
+        };
+        pin.validate(transport)?;
+        Ok(pin)
+    }
+
+    fn validate(&self, transport: &impl IosAdmission) -> Result<()> {
+        if transport.evidence()? != self.evidence || transport.alias() != self.evidence.alias {
+            return Err(changed("the admitted iOS SSH evidence changed"));
+        }
+        if let Some(held) = &self.held {
+            held.config.validate()?;
+            held.known_hosts.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl HeldTransportFile {
+    fn open(path: &Path, maximum: u64, sha256: &str, name: &str) -> Result<Self> {
+        require_sha(sha256, name)?;
+        let file = open_no_follow(path)?;
+        let metadata = file.metadata().context(path.display())?;
+        let named = fs::symlink_metadata(path).context(path.display())?;
+        if !named.file_type().is_file()
+            || named.uid() != effective_uid()
+            || named.mode() & 0o7777 != 0o600
+            || named.nlink() != 1
+            || named.len() == 0
+            || named.len() > maximum
+            || named.dev() != metadata.dev()
+            || named.ino() != metadata.ino()
+        {
+            return Err(changed(format!("the {name} metadata changed")));
+        }
+        if file_sha256_at(&file, named.len(), name)? != sha256 {
+            return Err(changed(format!("the {name} bytes changed")));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            dev: named.dev(),
+            ino: named.ino(),
+            uid: named.uid(),
+            mode: named.mode(),
+            links: named.nlink(),
+            bytes: named.len(),
+            sha256: sha256.into(),
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        let opened = self.file.metadata().context(self.path.display())?;
+        let named = fs::symlink_metadata(&self.path).context(self.path.display())?;
+        if !named.file_type().is_file()
+            || named.dev() != self.dev
+            || named.ino() != self.ino
+            || named.uid() != self.uid
+            || named.mode() != self.mode
+            || named.nlink() != self.links
+            || named.len() != self.bytes
+            || opened.dev() != self.dev
+            || opened.ino() != self.ino
+            || opened.uid() != self.uid
+            || opened.mode() != self.mode
+            || opened.nlink() != self.links
+            || opened.len() != self.bytes
+            || file_sha256_at(&self.file, self.bytes, "held iOS SSH file")? != self.sha256
+        {
+            return Err(changed("the held iOS SSH file changed"));
+        }
+        Ok(())
+    }
+}
+
+fn file_sha256_at(file: &File, bytes: u64, name: &str) -> Result<String> {
+    let capacity = usize::try_from(bytes)
+        .map_err(|_| format_error(format!("the {name} size is not representable")))?;
+    let mut content = vec![0u8; capacity];
+    let mut offset = 0usize;
+    while offset < content.len() {
+        let count = file
+            .read_at(&mut content[offset..], offset as u64)
+            .context(name)?;
+        if count == 0 {
+            return Err(changed(format!("the {name} became shorter")));
+        }
+        offset += count;
+    }
+    Ok(sha256(&content))
+}
+
+struct PinnedIosAdmission<'a, T> {
+    transport: &'a mut T,
+    pin: &'a IosTransportPin,
+}
+
+impl<T: IosAdmission> IosAdmission for PinnedIosAdmission<'_, T> {
+    fn admit(&mut self) -> Result<Admission> {
+        Err(refused("the admitted iOS transport is already pinned"))
+    }
+
+    fn evidence(&self) -> Result<TransportEvidence> {
+        self.transport.evidence()
+    }
+
+    fn alias(&self) -> &str {
+        self.transport.alias()
+    }
+
+    fn config(&self) -> &Path {
+        self.transport.config()
+    }
+
+    fn command(&mut self, command: &str, timeout: Duration) -> Result<RemoteOutput> {
+        self.pin.validate(self.transport)?;
+        let result = self.transport.command(command, timeout);
+        self.pin.validate(self.transport)?;
+        result
+    }
+
+    fn upload_exact(
+        &mut self,
+        path: &str,
+        mode: u32,
+        bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<UploadReceipt> {
+        self.pin.validate(self.transport)?;
+        let result = self.transport.upload_exact(path, mode, bytes, timeout);
+        self.pin.validate(self.transport)?;
+        result
+    }
 }
 
 #[cfg(test)]
@@ -307,7 +498,7 @@ fn admit_ios_with(
 ) -> Result<(Session, String)> {
     require_ios_operation(operation)?;
     let handle = store.start(operation)?;
-    let (session, identity_receipt_sha256, proof) =
+    let (session, identity_receipt_sha256, proof, _pin) =
         prove_admitted_ios_with(binding, udid, normal, worker, transport)?;
     store.ready(handle, proof)?;
     Ok((session, identity_receipt_sha256))
@@ -319,17 +510,27 @@ fn prove_admitted_ios_with(
     normal: &Device,
     worker: &IosIdentityWorker,
     transport: &mut impl IosAdmission,
-) -> Result<(Session, String, entry::ProvedIdentity)> {
+) -> Result<(Session, String, entry::ProvedIdentity, IosTransportPin)> {
     target_ecid(binding)?;
     require_udid(udid)?;
     validate_locked_normal_ios(udid, normal)?;
     transport.admit()?;
-    let evidence = transport.evidence()?;
+    let pin = transport.pin()?;
+    let evidence = pin.evidence.clone();
     if evidence.alias != transport.alias() {
         return Err(changed("the admitted iOS SSH alias changed"));
     }
-    let identity_receipt_sha256 =
-        prove_ios_target(binding, udid, &normal.location, worker, transport)?;
+    let identity_receipt_sha256 = prove_ios_target(
+        binding,
+        udid,
+        &normal.location,
+        worker,
+        &mut PinnedIosAdmission {
+            transport,
+            pin: &pin,
+        },
+    )?;
+    pin.validate(transport)?;
     let proof = entry::ios_identity(
         binding,
         &IosSessionEvidence {
@@ -359,6 +560,7 @@ fn prove_admitted_ios_with(
         },
         identity_receipt_sha256,
         proof,
+        pin,
     ))
 }
 
@@ -704,6 +906,7 @@ pub fn enter_linux_kdfu(
 ) -> Result<KdfuReady<DeviceSession<Host>>> {
     let AdmittedIos {
         transport,
+        transport_pin,
         session: _,
         records,
         target,
@@ -722,7 +925,11 @@ pub fn enter_linux_kdfu(
         kloader: materialization.inputs.ios_kloader.clone(),
         ibss: materialization.inputs.ibss_raw.clone(),
     };
-    let mut transport = LiveKdfuTransport(&transport);
+    transport_pin.validate(&transport)?;
+    let mut transport = LiveKdfuTransport {
+        transport: &transport,
+        pin: &transport_pin,
+    };
     enter_linux_kdfu_with(
         store,
         binding,
@@ -893,11 +1100,17 @@ trait KdfuTransport {
     ) -> Result<TransitionOutput>;
 }
 
-struct LiveKdfuTransport<'a>(&'a SshTransport);
+struct LiveKdfuTransport<'a> {
+    transport: &'a SshTransport,
+    pin: &'a IosTransportPin,
+}
 
 impl KdfuTransport for LiveKdfuTransport<'_> {
     fn command(&mut self, command: &str, timeout: Duration) -> Result<RemoteOutput> {
-        self.0.command(command, timeout)
+        self.pin.validate(self.transport)?;
+        let result = self.transport.command(command, timeout);
+        self.pin.validate(self.transport)?;
+        result
     }
 
     fn upload_exact(
@@ -907,7 +1120,10 @@ impl KdfuTransport for LiveKdfuTransport<'_> {
         bytes: &[u8],
         timeout: Duration,
     ) -> Result<UploadReceipt> {
-        self.0.upload_exact(path, mode, bytes, timeout)
+        self.pin.validate(self.transport)?;
+        let result = self.transport.upload_exact(path, mode, bytes, timeout);
+        self.pin.validate(self.transport)?;
+        result
     }
 
     fn transition(
@@ -916,7 +1132,10 @@ impl KdfuTransport for LiveKdfuTransport<'_> {
         marker: &str,
         timeout: Duration,
     ) -> Result<TransitionOutput> {
-        self.0.transition(command, marker, timeout)
+        self.pin.validate(self.transport)?;
+        let result = self.transport.transition(command, marker, timeout);
+        self.pin.validate(self.transport)?;
+        result
     }
 }
 
@@ -2733,6 +2952,8 @@ mod tests {
         build: String,
         bound_ecid: String,
         uploads: usize,
+        commands: usize,
+        replace_evidence_after_command: Option<usize>,
         stage_result: Option<Vec<u8>>,
         wrong_upload_receipt: bool,
     }
@@ -2792,6 +3013,10 @@ mod tests {
             } else {
                 return Err(refused("unexpected fake iOS command"));
             };
+            self.commands += 1;
+            if self.replace_evidence_after_command == Some(self.commands) {
+                self.evidence.config_sha256 = D.into();
+            }
             Ok(RemoteOutput {
                 stdout,
                 stderr: Vec::new(),
@@ -2846,6 +3071,8 @@ mod tests {
             build: "13G36".into(),
             bound_ecid: "0x1f5e41c7da8".into(),
             uploads: 0,
+            commands: 0,
+            replace_evidence_after_command: None,
             stage_result: None,
             wrong_upload_receipt: false,
         }
@@ -3035,6 +3262,61 @@ mod tests {
             .code,
             Code::Refused
         );
+    }
+
+    #[test]
+    fn ios_transport_replacement_during_identity_proof_is_rejected() {
+        let (_temporary, run) = private_run();
+        let binding = binding(
+            &member("inputs/kloader", 1, 0o755, A),
+            &member("inputs/iBSS.raw", 1, 0o644, B),
+        );
+        let mut store = entry::Store::open_or_create(&run, &binding).unwrap();
+        let mut transport = fake_ios(&run);
+        transport.replace_evidence_after_command = Some(1);
+        let error = admit_ios_with(
+            &mut store,
+            &binding,
+            Operation::IosPrepare,
+            UDID,
+            &normal_device(),
+            &identity_worker(),
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::DeviceChanged);
+        assert!(error.to_string().contains("SSH evidence"), "{error}");
+        assert_eq!(transport.commands, 1);
+        assert_eq!(transport.uploads, 0);
+    }
+
+    #[test]
+    fn ios_transport_pin_rejects_driver_use_and_named_file_replacement() {
+        let (_temporary, run) = private_run();
+        let mut transport = fake_ios(&run);
+        let pin = transport.pin().unwrap();
+        transport.evidence.known_hosts_sha256 = D.into();
+        assert_eq!(
+            pin.validate(&transport).unwrap_err().code,
+            Code::DeviceChanged
+        );
+
+        let config = run.join("held-config");
+        let replacement = run.join("replacement-config");
+        fs::write(&config, b"first config").unwrap();
+        fs::write(&replacement, b"second config").unwrap();
+        for path in [&config, &replacement] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let held = HeldTransportFile::open(
+            &config,
+            1024,
+            &sha256(b"first config"),
+            "test iOS SSH config",
+        )
+        .unwrap();
+        fs::rename(&replacement, &config).unwrap();
+        assert_eq!(held.validate().unwrap_err().code, Code::DeviceChanged);
     }
 
     #[test]
