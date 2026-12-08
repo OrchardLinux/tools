@@ -5,7 +5,7 @@ use super::native_dispatch::{
     NativeTransport, RecoveryTransport, TargetIdentity, UsbIdentity,
 };
 use super::native_provider::{ConsoleDrain, NativeEndpoint};
-use super::transport::{RecoveryEndpoint, SshTransport, TransportEvidence};
+use super::transport::{AdmittedSshTransport, RecoveryEndpoint, SshTransport, TransportEvidence};
 use base64::Engine;
 use orchard_cache::{Code, Error, Result};
 use orchard_device::host::RecoveryMode;
@@ -137,25 +137,25 @@ struct ProcessProof {
 /// without opening another SSH connection.
 #[derive(Debug)]
 pub struct AdmittedNativeSession {
-    transport: SshTransport,
-    evidence: TransportEvidence,
+    transport: AdmittedSshTransport,
 }
 
 impl AdmittedNativeSession {
-    pub fn transport(&self) -> &SshTransport {
+    pub fn transport(&self) -> &AdmittedSshTransport {
         &self.transport
     }
 
     pub fn evidence(&self) -> &TransportEvidence {
-        &self.evidence
+        self.transport.evidence()
     }
 
-    pub fn into_transport(self) -> SshTransport {
+    pub fn into_transport(self) -> AdmittedSshTransport {
         self.transport
     }
 
-    pub fn into_parts(self) -> (SshTransport, TransportEvidence) {
-        (self.transport, self.evidence)
+    pub fn into_parts(self) -> (AdmittedSshTransport, TransportEvidence) {
+        let evidence = self.transport.evidence().clone();
+        (self.transport, evidence)
     }
 }
 
@@ -345,11 +345,7 @@ impl ProofIo for ProcessProof {
             host_key_sha256: sha256(host_public_key),
             mounts: parse_mounts(&mounts.stdout)?,
         };
-        drop(pinned);
-        self.admitted = Some(AdmittedNativeSession {
-            transport,
-            evidence,
-        });
+        self.admitted = Some(AdmittedNativeSession { transport: pinned });
         Ok(proof)
     }
 
@@ -651,10 +647,14 @@ fn format_error(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external_resize::transport::{CommandOutcome as SshCommandOutcome, SshRunner};
     use orchard_usb::recovery::ConsoleDrainResult as UsbConsoleDrainResult;
     use orchard_usb::{Error as UsbError, Identity};
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
 
     struct FakeRecovery {
@@ -866,6 +866,91 @@ mod tests {
         }
     }
 
+    struct RetainedProof {
+        admitted: Option<AdmittedNativeSession>,
+    }
+
+    impl ProofIo for RetainedProof {
+        fn prove(
+            &mut self,
+            _endpoint: &NativeEndpointIdentity,
+            host_public_key: &[u8],
+            expected_marker: &[u8],
+            _timeout: Duration,
+        ) -> Result<NativeSshProof> {
+            Ok(NativeSshProof {
+                marker_sha256: sha256(expected_marker),
+                host_key_sha256: sha256(host_public_key),
+                mounts: vec![["/dev/md0".into(), "/".into(), "hfs".into()]],
+            })
+        }
+
+        fn take_admitted_session(&mut self) -> Option<AdmittedNativeSession> {
+            self.admitted.take()
+        }
+    }
+
+    struct AcceptPinned;
+
+    impl SshRunner for AcceptPinned {
+        fn run(
+            &mut self,
+            _argv: &[OsString],
+            _interactive: bool,
+            _timeout: Duration,
+        ) -> std::io::Result<SshCommandOutcome> {
+            Ok(SshCommandOutcome::Success)
+        }
+
+        fn open_master(
+            &mut self,
+            _argv: &[OsString],
+            _ready: &[OsString],
+            _timeout: Duration,
+        ) -> std::io::Result<SshCommandOutcome> {
+            Ok(SshCommandOutcome::Success)
+        }
+    }
+
+    fn admitted_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, AdmittedNativeSession) {
+        let directory = tempfile::tempdir().unwrap();
+        let records = directory.path().join("records");
+        fs::create_dir(&records).unwrap();
+        fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).unwrap();
+        let orchard = directory.path().join("orchard");
+        fs::write(&orchard, b"program").unwrap();
+        fs::set_permissions(&orchard, fs::Permissions::from_mode(0o700)).unwrap();
+        let identity = directory.path().join("identity");
+        fs::write(&identity, b"private identity").unwrap();
+        fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+        let host_key = normalized_host_key(host_public_line(7).as_bytes()).unwrap();
+        let transport = SshTransport::native_recovery(
+            &records,
+            0x1f5e41c7da8,
+            "12345678-1234-4abc-8def-123456789abc",
+            RecoveryEndpoint::UsbMux {
+                udid: endpoint().udid,
+            },
+            &orchard,
+            &identity,
+            &host_key,
+        )
+        .unwrap();
+        let config = transport.config.clone();
+        let known_hosts = transport.known_hosts.clone();
+        let admitted = transport
+            .admit_pinned_session_with(Duration::from_secs(2), &mut AcceptPinned)
+            .unwrap();
+        (
+            directory,
+            config,
+            known_hosts,
+            AdmittedNativeSession {
+                transport: admitted,
+            },
+        )
+    }
+
     fn fixed_time() -> Result<i64> {
         Ok(1_796_000_000)
     }
@@ -942,6 +1027,51 @@ mod tests {
             native.take_admitted_session().unwrap_err().code,
             Code::Refused
         );
+    }
+
+    #[test]
+    fn taken_native_session_retains_exact_ssh_records() {
+        for replace_known_hosts in [false, true] {
+            let (_directory, config, known_hosts, admitted) = admitted_fixture();
+            let mut native = Native::with_parts(
+                Box::new(FakeDiscovery {
+                    lists: VecDeque::new(),
+                }),
+                Box::new(RetainedProof {
+                    admitted: Some(admitted),
+                }),
+                endpoint(),
+                fixed_time,
+            );
+            let host = host_public_line(7);
+            native
+                .keyed_ssh_proof(
+                    &endpoint(),
+                    host.as_bytes(),
+                    b"marker",
+                    Duration::from_secs(1),
+                )
+                .unwrap();
+            let admitted = native.take_admitted_session().unwrap();
+            let path = if replace_known_hosts {
+                known_hosts
+            } else {
+                config
+            };
+            let replacement = path.with_extension("replacement");
+            let bytes = fs::read(&path).unwrap();
+            fs::write(&replacement, vec![b'x'; bytes.len()]).unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(replacement, path).unwrap();
+            assert_eq!(
+                admitted
+                    .transport()
+                    .with_transport(|_| Ok(()))
+                    .unwrap_err()
+                    .code,
+                Code::DeviceChanged
+            );
+        }
     }
 
     #[test]

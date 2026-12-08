@@ -43,6 +43,8 @@ pub struct SshTransport {
     pub config: PathBuf,
     pub known_hosts: PathBuf,
     kind: Kind,
+    expected_config_sha256: String,
+    expected_known_hosts_sha256: Option<String>,
 }
 
 /// Authenticated public evidence for one admitted SSH transport.
@@ -62,17 +64,27 @@ struct HeldPrivateFile {
     ino: u64,
 }
 
-/// A provider-pinned SSH admission with the exact config and known-host files
-/// held open. Every command rechecks their names and bytes around OpenSSH.
-pub(crate) struct PinnedSshSession<'a> {
-    transport: &'a SshTransport,
+/// An admitted SSH transport with the exact config and known-host files held
+/// open. Every later use rechecks their names and bytes around OpenSSH.
+pub struct AdmittedSshTransport {
+    transport: SshTransport,
     config: HeldPrivateFile,
     known_hosts: HeldPrivateFile,
     evidence: TransportEvidence,
 }
 
-impl PinnedSshSession<'_> {
-    pub(crate) fn evidence(&self) -> &TransportEvidence {
+impl std::fmt::Debug for AdmittedSshTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdmittedSshTransport")
+            .field("alias", &self.transport.alias)
+            .field("evidence", &self.evidence)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdmittedSshTransport {
+    pub fn evidence(&self) -> &TransportEvidence {
         &self.evidence
     }
 
@@ -95,6 +107,18 @@ impl PinnedSshSession<'_> {
     fn validate_files(&self) -> Result<()> {
         self.config.validate()?;
         self.known_hosts.validate()
+    }
+
+    /// Runs one caller operation while the exact admitted SSH records remain
+    /// held and checks that their named files stayed unchanged around it.
+    pub(crate) fn with_transport<T>(
+        &self,
+        operation: impl FnOnce(&SshTransport) -> Result<T>,
+    ) -> Result<T> {
+        self.validate_files()?;
+        let result = operation(&self.transport);
+        self.validate_files()?;
+        result
     }
 }
 
@@ -384,6 +408,8 @@ impl SshTransport {
             config,
             known_hosts,
             kind: Kind::Ios,
+            expected_config_sha256: hex_sha256(text.as_bytes()),
+            expected_known_hosts_sha256: None,
         })
     }
 
@@ -484,17 +510,18 @@ impl SshTransport {
 
     /// Admits the provider-pinned endpoint while holding and rechecking the
     /// exact config and known-host files used by every later proof command.
-    pub(crate) fn admit_pinned_session(&self, timeout: Duration) -> Result<PinnedSshSession<'_>> {
+    pub(crate) fn admit_pinned_session(self, timeout: Duration) -> Result<AdmittedSshTransport> {
         self.admit_pinned_session_with(timeout, &mut ProcessRunner)
     }
 
-    fn admit_pinned_session_with(
-        &self,
+    pub(crate) fn admit_pinned_session_with(
+        self,
         timeout: Duration,
         runner: &mut impl SshRunner,
-    ) -> Result<PinnedSshSession<'_>> {
+    ) -> Result<AdmittedSshTransport> {
         let config = read_private_file_with(&self.config, 64 << 10, |_| {})?;
         let known_hosts = read_private_file_with(&self.known_hosts, MAX_KNOWN_HOSTS_BYTES, |_| {})?;
+        self.validate_generated_records(&config, &known_hosts)?;
         let evidence = transport_evidence(&self.alias, &config.bytes, &known_hosts.bytes)?;
         if self.admit_pinned_with(timeout, runner)? != Admission::Pinned {
             return Err(Error::new(
@@ -502,7 +529,7 @@ impl SshTransport {
                 "the recovery SSH endpoint was not provider-pinned",
             ));
         }
-        let session = PinnedSshSession {
+        let session = AdmittedSshTransport {
             transport: self,
             config,
             known_hosts,
@@ -510,6 +537,25 @@ impl SshTransport {
         };
         session.validate_files()?;
         Ok(session)
+    }
+
+    fn validate_generated_records(
+        &self,
+        config: &HeldPrivateFile,
+        known_hosts: &HeldPrivateFile,
+    ) -> Result<()> {
+        if hex_sha256(&config.bytes) != self.expected_config_sha256
+            || self
+                .expected_known_hosts_sha256
+                .as_deref()
+                .is_some_and(|expected| hex_sha256(&known_hosts.bytes) != expected)
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the SSH records differ from their generated transport",
+            ));
+        }
+        Ok(())
     }
 
     /// Reopens the protected SSH records and returns only public digests.
@@ -981,28 +1027,29 @@ fn recovery(
         .next()
         .ok_or_else(|| Error::new(Code::Format, "the recovery alias has no boot ID"))?;
     let known_hosts = records.join(format!("{name}-{boot}-known-hosts"));
-    match host_key {
+    let expected_known_hosts_sha256 = match host_key {
         Some(key) => {
             let key = validate_host_key(key)?;
-            write_once_or_same(
-                &known_hosts,
-                format!("{alias} {key}\n").as_bytes(),
-                "recovery known-hosts",
-            )?;
+            let bytes = format!("{alias} {key}\n").into_bytes();
+            write_once_or_same(&known_hosts, &bytes, "recovery known-hosts")?;
+            Some(hex_sha256(&bytes))
         }
-        None => private_file_if_missing(&known_hosts)?,
-    }
+        None => {
+            private_file_if_missing(&known_hosts)?;
+            None
+        }
+    };
     let proxy = recovery_proxy(&endpoint, &orchard_program)?;
     let config = records.join(format!("{name}-{boot}-ssh-config"));
-    atomic_private(
-        &config,
-        recovery_config(alias, &known_hosts, &identity, &proxy)?.as_bytes(),
-    )?;
+    let text = recovery_config(alias, &known_hosts, &identity, &proxy)?;
+    atomic_private(&config, text.as_bytes())?;
     Ok(SshTransport {
         alias: alias.to_owned(),
         config,
         known_hosts,
         kind,
+        expected_config_sha256: hex_sha256(text.as_bytes()),
+        expected_known_hosts_sha256,
     })
 }
 
@@ -2357,14 +2404,14 @@ mod tests {
                 answers: vec![CommandOutcome::Success],
                 ..Fake::default()
             };
-            let session = transport
-                .admit_pinned_session_with(Duration::from_secs(7), &mut admission)
-                .unwrap();
             let path = if replace_known_hosts {
                 transport.known_hosts.clone()
             } else {
                 transport.config.clone()
             };
+            let session = transport
+                .admit_pinned_session_with(Duration::from_secs(7), &mut admission)
+                .unwrap();
             let replacement = vec![b'x'; fs::metadata(&path).unwrap().len() as usize];
             let mut command = ReplacingCapture {
                 answer: Some(captured(CapturedStatus::Exited(0), b"ready\n")),
@@ -2378,6 +2425,41 @@ mod tests {
                     .code,
                 Code::DeviceChanged
             );
+        }
+    }
+
+    #[test]
+    fn pinned_session_rejects_records_replaced_before_admission() {
+        for replace_known_hosts in [false, true] {
+            let (_directory, records, orchard, identity) = recovery_fixture();
+            let transport = SshTransport::native_recovery(
+                &records,
+                0x1f5e41c7da8,
+                BOOT,
+                RecoveryEndpoint::UsbMux {
+                    udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
+                },
+                &orchard,
+                &identity,
+                &host_key(),
+            )
+            .unwrap();
+            let path = if replace_known_hosts {
+                transport.known_hosts.clone()
+            } else {
+                transport.config.clone()
+            };
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, vec![b'x'; original.len()]).unwrap();
+            let mut admission = Fake::default();
+            assert_eq!(
+                transport
+                    .admit_pinned_session_with(Duration::from_secs(7), &mut admission)
+                    .unwrap_err()
+                    .code,
+                Code::DeviceChanged
+            );
+            assert!(admission.calls.is_empty());
         }
     }
 
