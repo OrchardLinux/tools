@@ -103,6 +103,12 @@ pub struct Store {
     persist_failure: Option<PersistStage>,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PersistStage {
     TempFsync,
