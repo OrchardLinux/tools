@@ -138,6 +138,7 @@ fn dfu(ecid: &str, pwned: Option<&str>) -> Device {
         mode: Mode::Dfu,
         system: None,
         location: "1-1".into(),
+        address: 1,
         product: None,
         identity: orchard_usb::Identity { ecid: Some(ecid.into()), pwned: pwned.map(str::to_owned), ..Default::default() },
     }

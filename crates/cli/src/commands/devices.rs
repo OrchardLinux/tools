@@ -209,6 +209,7 @@ mod tests {
                 mode,
                 system,
                 location: "0x100000".into(),
+                address: 1,
                 product: None,
                 identity: Identity::parse(serial),
             },

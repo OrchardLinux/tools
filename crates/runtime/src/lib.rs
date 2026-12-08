@@ -575,6 +575,7 @@ mod tests {
             mode,
             system: None,
             location: location.into(),
+            address: 1,
             product: None,
             identity: match mode {
                 orchard_usb::Mode::Normal => orchard_usb::Identity::from_udid(serial),
