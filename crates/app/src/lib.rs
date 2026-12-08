@@ -294,6 +294,8 @@ impl Installer {
     }
 }
 const CONTENT_MILLIS: f32 = 260.;
+/// The part of a change of screen by which the old text has faded out.
+const OLD_OUT: f32 = 0.33;
 
 pub struct Installer {
     /// Which program's flow runs now: the user's choice in the one app.
@@ -363,6 +365,11 @@ pub struct Installer {
     pub options_open: Option<orchard_flow::rules::OptionsFor>,
     /// The Options last open, drawn while the dialog fades out.
     pub options_shown: Option<orchard_flow::rules::OptionsFor>,
+    /// The flow as the last frame drew it, and the program's flow it ran.
+    last_flow: Option<(Flow, orchard_flow::App)>,
+    /// The screen being left, while its text fades out under the new one:
+    /// its flow, the program's flow and its screen.
+    leaving: Option<(Flow, orchard_flow::App, ScreenKind)>,
     /// In the Options: the greyed choice the pointer is on, and the list that is open.
     pub options_tip: Option<usize>,
     /// The SSH explanation (3.2i) is open.
@@ -640,6 +647,8 @@ impl Installer {
             // Installing from the launcher's last screens goes on, not back.
             let onward = content == ScreenKind::ChooseDistribution && matches!(shown.content, ScreenKind::ChooseSystem | ScreenKind::NothingInstalled);
             let back = !onward && (content as u8) < (shown.content as u8);
+            // The old screen's text fades out while the new one comes in.
+            self.leaving = self.last_flow.clone().map(|(flow, app)| (flow, app, shown.content));
             shown.content = content;
             shown.content_at = now;
             shown.content_direction = if back { -1. } else { 1. };
@@ -709,6 +718,13 @@ impl Installer {
                     let leaving = (1. - e / 0.5).max(0.);
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
+                } else if !old.pair && !current.pair && old.visible == current.visible {
+                    // The same device: its frame and shadow stay solid, and only
+                    // the old screen and glyph fade out over the new look (gpui
+                    // fades every shape on its own, so fading whole drawings
+                    // made the device dip and its layers show through).
+                    let screen = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(1. - e).child(device::screen_only(&old, seconds));
+                    strip = strip.child(place(&current, 0., 1.)).child(screen);
                 } else {
                     strip = strip.child(place(&old, 0., 1. - e)).child(place(&current, 0., e));
                 }
@@ -793,6 +809,8 @@ impl Render for Installer {
             self.companion_lost_at = None;
         }
         let result = self.render_inner(window, cx);
+        // What this frame drew: the screen a change of screen fades out.
+        self.last_flow = Some((self.flow.clone(), self.app));
         // Draw every display frame while something moves. Asked last, after
         // this frame has updated everything (a dialog that just started to
         // fade, a tween that just got a new target), so no motion stalls.
@@ -942,7 +960,52 @@ impl Installer {
         let column = screens::text_column(self, kind, cx);
         // The design's text column: 440 px beside the device, 816 px without it.
         let width = if device_view.visible { 440. } else { 816. };
-        body = body.child(div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column));
+        // The slide in whole screen pixels: fractions make the text shimmer
+        // as it moves.
+        let scale = window.scale_factor();
+        let dx = (dx * scale).round() / scale;
+        // While the new screen fades and slides in, the old one's text fades
+        // out where it was, as wide as it was (it vanished in one frame
+        // before). It is gone within the first third, while the new one is
+        // still faint, so it never shows through the new one's boxes; it
+        // fades under a cover in the window's colour, as one piece.
+        let shown_at = self.shown.as_ref().map(|s| s.content_at.elapsed().as_secs_f32() * 1000. / CONTENT_MILLIS).unwrap_or(1.);
+        let gone = (shown_at / OLD_OUT).clamp(0., 1.);
+        let leaving = self.leaving.clone().filter(|_| gone < 1.);
+        if self.leaving.is_some() && opacity >= 1. {
+            self.leaving = None;
+        }
+        // Where the text column starts, with the device beside it or not.
+        let column_x = |device: bool| if device { 56. + 360. + 48. } else { 72. };
+        let column_w = |device: bool| if device { 440. } else { 816. };
+        let mut slot = div().w(px(width)).flex_none().relative();
+        if let Some((flow, app, was)) = leaving {
+            let had_device = orchard_flow::view_flow(app, &flow).0.visible;
+            let (now, now_app) = (std::mem::replace(&mut self.flow, flow), std::mem::replace(&mut self.app, app));
+            let old = screens::text_column(self, was, cx);
+            self.flow = now;
+            self.app = now_app;
+            let mut cover = c(WINDOW);
+            cover.a = 1. - (1. - gone).powi(2);
+            let (old_w, old_dx) = (column_w(had_device), column_x(had_device) - column_x(device_view.visible));
+            slot = slot.h_full().child(
+                div()
+                    .absolute()
+                    .left(px(old_dx))
+                    .top(px(0.))
+                    .w(px(old_w))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(old)
+                    .child(div().absolute().left(px(-40.)).right(px(-40.)).top(px(0.)).bottom(px(0.)).bg(cover).occlude()),
+            );
+            slot = slot.child(div().absolute().left(px(dx)).top(px(0.)).w(px(width)).h_full().flex().flex_col().justify_center().opacity(opacity).child(column));
+        } else {
+            slot = slot.left(px(dx)).opacity(opacity).child(column);
+        }
+        body = body.child(slot);
         IN_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
         let overlay = screens::overlay(self, cx);
         IN_DIALOG.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1241,6 +1304,8 @@ pub fn run(app: Kind) {
                     trouble: false,
                     options_open: None,
                     options_shown: None,
+                    last_flow: None,
+                    leaving: None,
                     options_tip: None,
                     ssh_info: false,
                     ssh_chosen: false,
