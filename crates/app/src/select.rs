@@ -23,6 +23,9 @@ pub struct Open {
 
 type Pick = Rc<dyn Fn(&mut Installer, usize)>;
 
+/// The open menu's width.
+const MENU_WIDTH: f32 = 240.;
+
 impl Installer {
     fn open_select(&mut self, id: &'static str, highlight: usize, count: usize) {
         self.select_open = Some(Open { id, highlight });
@@ -147,7 +150,7 @@ pub fn select(
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .child(check.flex_none())
-                .child(div().child(label));
+                .child(div().flex_1().min_w(px(0.)).truncate().child(label));
             row = if current { row.text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD) } else { row.text_color(c(TEXT)) };
             if i == highlight {
                 row = row.bg(ca(0x7aa2f726));
@@ -167,10 +170,14 @@ pub fn select(
                 }));
             rows = rows.child(row);
         }
+        // Under the Select, its right edge on the Select's: a fixed width
+        // (never narrower than the Select), so every row and its highlight
+        // spans it and the scrollbar floats over the rows.
         let mut menu = div()
             .absolute()
             .top(px(36.))
-            .left(px(0.))
+            .right(px(0.))
+            .w(px(MENU_WIDTH))
             .min_w(gpui::relative(1.))
             .px(px(INSET))
             .bg(c(0x16161e))
