@@ -14,7 +14,7 @@ use crate::exec::{Executor, ReleaseSnapshot};
 use orchard_boards::catalog::{Board, Catalog, Resize};
 use orchard_cache::{Code, Error, Result};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const NATIVE_SOURCE_STORE_ENV: &str = "ORCHARD_P105_NATIVE_SOURCE_STORE";
 const BOARD: &str = "p105";
@@ -140,19 +140,31 @@ impl PreparedContext {
     }
 }
 
-/// Prepares the immutable P105 resize inputs while the caller retains the
-/// per-target lease. Public release and provider inputs resolve before a
-/// private source store is opened or transaction keys are created.
-pub fn prepare(executor: Executor, lease: &mut RunLease) -> Result<PreparedContext> {
-    let selected_run_id = lease.run_id().to_owned();
-    let selected_target = lease.target().clone();
-    validate_target(&selected_target)?;
-    require_selected_run(
-        &selected_run_id,
-        &selected_target,
-        lease.run_id(),
-        lease.target(),
-    )?;
+/// Expected hardware identity for preflight. The live session must prove it
+/// independently before the coordinator can submit a storage operation.
+pub fn expected_target(ecid: &str) -> Result<TargetBinding> {
+    let target = TargetBinding {
+        board: BOARD.into(), hardware_model: HARDWARE_MODEL.into(), product: PRODUCT.into(),
+        ios_build: IOS_BUILD.into(), ecid: ecid.into(), capacity_bytes: CAPACITY_BYTES,
+    };
+    validate_target(&target)?;
+    Ok(target)
+}
+
+pub struct PublicInputs {
+    pub release: ReleaseSnapshot,
+    pub driver: Driver,
+    pub provider: Provider,
+    board: Board,
+    board_data: BoardDataBinding,
+    resize_policy: Resize,
+    linux: p105_linux_route::PublicRoute,
+}
+
+/// Verify the distribution, board data, driver, provider and Linux recovery
+/// together, without opening a device, reading credentials or creating keys.
+pub fn preflight(executor: &Executor, directory: &Path, target: &TargetBinding) -> Result<PublicInputs> {
+    validate_target(target)?;
 
     // The qualified target already fixes the architecture. Looking up P105
     // in the unfrozen catalog would first load the default release's board data.
@@ -162,9 +174,9 @@ pub fn prepare(executor: Executor, lease: &mut RunLease) -> Result<PreparedConte
             "the selected ARMv7 release does not pin its board data",
         ));
     }
-    let snapshot = executor.freeze_board_data_for_release(&release, lease.directory())?;
+    let snapshot = executor.freeze_board_data_for_release(&release, directory)?;
     let board_data = BoardDataBinding::from(snapshot.receipt());
-    require_prepared_board_data(&executor, &board_data)?;
+    require_prepared_board_data(executor, &board_data)?;
 
     // This catalog owns the authenticated snapshot bytes. No later worker
     // reopens the mutable source or the run-local snapshot paths.
@@ -173,20 +185,21 @@ pub fn prepare(executor: Executor, lease: &mut RunLease) -> Result<PreparedConte
     let resize_policy = policy::resolve(&board)?;
     validate_board(&catalog, &board, &resize_policy)?;
 
-    let driver = artifact::resolve_with_policy(&board, &resize_policy, &executor)?;
-    validate_driver_target(&driver, &selected_target)?;
-    let provider = native_provider::resolve_with_policy(&board, &resize_policy, &executor)?;
+    let driver = artifact::resolve_with_policy(&board, &resize_policy, executor)?;
+    validate_driver_target(&driver, target)?;
+    let provider = native_provider::resolve_with_policy(&board, &resize_policy, executor)?;
     validate_resolved_policy(&resize_policy, &driver, &provider)?;
-    let release_binding = release_binding(&driver);
+    let linux = p105_linux_route::resolve_public(executor, target, &release_binding(&driver), &release.index)?;
+    p105_linux_route::require_snapshot(&linux, &release)?;
+    Ok(PublicInputs { release, driver, provider, board, board_data, resize_policy, linux })
+}
 
-    let public_linux = p105_linux_route::resolve_public(
-        &executor,
-        &selected_target,
-        &release_binding,
-        &release.index,
-    )?;
-    p105_linux_route::require_snapshot(&public_linux, &release)?;
-
+/// Prepares immutable inputs while the caller retains the per-target lease.
+pub fn prepare(executor: Executor, lease: &mut RunLease) -> Result<PreparedContext> {
+    let selected_run_id = lease.run_id().to_owned();
+    let selected_target = lease.target().clone();
+    let PublicInputs { release, driver, provider, board, board_data, resize_policy, linux: public_linux } =
+        preflight(&executor, lease.directory(), &selected_target)?;
     let source_store = source_store_from_environment()?;
     let (native, linux_binding) = public_before_private(
         || Ok(public_linux),
@@ -209,7 +222,7 @@ pub fn prepare(executor: Executor, lease: &mut RunLease) -> Result<PreparedConte
         run_id: selected_run_id.clone(),
         target: selected_target.clone(),
         board_data,
-        release: release_binding,
+        release: release_binding(&driver),
         routes: RouteBinding {
             native: native.binding.clone(),
             linux: linux_binding,

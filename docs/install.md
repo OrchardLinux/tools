@@ -70,9 +70,12 @@ and boot mounts. The structured serial record is required; opening m1n1's
 proxy makes the qualification fail. `--launch` applies to local device storage
 and cannot be combined with `--disk`.
 
-`--resize auto` is reserved for automatic HFS preparation on P105. Until the
-resize coordinator is connected, the command exits with status 4 before
-starting the installer.
+`--resize auto` on P105 first checks the ARMv7 release, board data, resize
+driver, native provider and recovery archive. The release must identify the
+recovery build and loader without consulting the host's current nightly.
+A missing or incompatible input is reported before device entry. In this
+development build a successful preflight exits with status 4: the live
+resize coordinator is not connected yet.
 
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.

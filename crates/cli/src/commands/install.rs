@@ -11,6 +11,7 @@ use orchard_flow::recovery::{self, Phase, Run};
 use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMode, MIN_OMARCHY_GB};
 use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
+use orchard_runtime::external_resize::production;
 use orchard_runtime::install_guard::InstallGuard;
 use orchard_runtime::release::{Platform, Receipt};
 use serde_json::{json, Value};
@@ -1480,10 +1481,7 @@ struct Asked {
 /// with them: the words for the person, and the error's message.
 fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>), (String, String)> {
     let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
-    let given = args.index.as_deref().or(args.source.as_deref()).map(index_for);
-    let Some(index) = given.or_else(last_build) else {
-        return wrong("Which system? orchard install NAME (a distribution's name, the URL of its release index, or a file)", "no distribution given");
-    };
+    let index = install_index(args)?;
     if let Some(Some(gb)) = args.split {
         if gb < MIN_OMARCHY_GB {
             return wrong(&format!("--split needs at least {MIN_OMARCHY_GB} GB"), "split too small");
@@ -1504,6 +1502,11 @@ fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>
         return wrong("The lock screen PIN needs exactly 6 digits", "pin not 6 digits");
     }
     Ok((index, password, pin))
+}
+
+fn install_index(args: &InstallArgs) -> Result<String, (String, String)> {
+    args.index.as_deref().or(args.source.as_deref()).map(index_for).or_else(last_build)
+        .ok_or_else(|| ("Which system? orchard install NAME (a distribution's name, the URL of its release index, or a file)".into(), "no distribution given".into()))
 }
 
 fn validate_automatic_resize_target(
@@ -1564,11 +1567,33 @@ fn local_platform(layer: &orchard_build::layer::Layer) -> Platform {
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     if args.resize == Some(ResizeMode::Auto) {
         let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
-        if let Err((said, message)) = validate_automatic_resize_target(global, args) {
-            out.fail(said);
-            return finish(&mut out, Exit::Usage, "usage", &message);
-        }
-        let message = "Automatic P105 resize is not connected to the installer in this build";
+        let index = match validate_automatic_resize_target(global, args).and_then(|()| install_index(args)) {
+            Ok(index) => index,
+            Err((said, message)) => {
+                out.fail(said);
+                return finish(&mut out, Exit::Usage, "usage", &message);
+            }
+        };
+        let inputs = match resize_preflight(global, index) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                out.fail(&error.message);
+                if let Some(hint) = &error.hint { out.sub(hint); }
+                let exit = match error.code {
+                    orchard_cache::Code::Network => Exit::Network,
+                    orchard_cache::Code::Unsupported => Exit::Unsupported,
+                    _ => Exit::Failed,
+                };
+                return finish(&mut out, exit, "resize-preflight", &error.message);
+            }
+        };
+        out.event(json!({
+            "event": "resize-preflight",
+            "release_sha256": inputs.release.selected.sha256,
+            "driver_sha256": inputs.driver.archive_sha256,
+            "native_provider_sha256": inputs.provider.archive.sha256,
+        }));
+        let message = "Release inputs verified; the live P105 resize coordinator is unavailable in this build";
         out.fail(message);
         return finish(&mut out, Exit::Unsupported, "resize-auto-unavailable", message);
     }
@@ -2435,6 +2460,21 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
 }
 
+fn resize_preflight(global: &Global, index: String) -> orchard_cache::Result<production::PublicInputs> {
+    use std::os::unix::fs::PermissionsExt;
+    let target = production::expected_target(global.device.ecid.as_deref().unwrap_or_default())?;
+    let mut options = Options::new(App::Installer);
+    options.index = Some(index);
+    options.data = global.data.clone();
+    if let Some(cache) = &global.cache { options.cache = cache.clone(); }
+    let executor = driver::prepare(options)?.executor();
+    // Public validation must not reserve a transaction's one-shot initialization
+    // or leave behind a registry entry when a release is incomplete.
+    let scratch = tempfile::Builder::new().prefix("orchard-preflight-")
+        .permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
+    production::preflight(&executor, scratch.path(), &target)
+}
+
 /// Why the account's questions ended without an account.
 enum Stop {
     /// Without a terminal, an answer no flag gave.
@@ -2979,8 +3019,10 @@ mod tests {
         let password = temp.path().join("password");
         std::fs::write(&password, "").unwrap();
         let log = temp.path().join("install.log");
+        let index = temp.path().join("index.toml");
+        std::fs::write(&index, "schema = 2\nkind = 'orchard.index'\n[releases]\n").unwrap();
         let (global, args) = install_cli(&[
-            "omarchy-a",
+            index.to_str().unwrap(),
             "--device",
             "p105",
             "--ecid",
@@ -2995,7 +3037,8 @@ mod tests {
         ])
         .unwrap();
         // An empty password file would fail usage validation on the ordinary path.
-        assert_eq!(install(&global, &args), ExitCode::from(Exit::Unsupported as u8));
+        assert_eq!(install(&global, &args), ExitCode::from(Exit::Failed as u8));
+        assert!(std::fs::read_to_string(log).unwrap().contains("no system for the 32-bit boards"));
     }
 
     #[test]
