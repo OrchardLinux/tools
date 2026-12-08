@@ -24,6 +24,14 @@ pub fn command(program: &str, interface: &str) -> String {
     format!("{program} net-proxy --interface {} %h %p", quote(interface))
 }
 
+/// Resolve the named unit inside the proxy process, rather than freezing a
+/// Linux interface name in the SSH command line.
+#[cfg(target_os = "linux")]
+pub(crate) fn unit_command(program: &str, unit: &str) -> String {
+    let program = quote(program).replace('%', "%%");
+    format!("{program} net-proxy --unit {} %h %p", quote(unit).replace('%', "%%"))
+}
+
 /// The network interface of the Orchard system whose unit is `unit`, or of
 /// the only one connected for `any`. `names` are the device names `ssh`
 /// knows, said when `any` finds several.
@@ -31,8 +39,12 @@ pub fn interface_of(unit: &str, names: &[String]) -> Result<String> {
     let listed = orchard_usb::list().map_err(|e| Error::new(Code::Usb, e.to_string()))?;
     let systems: Vec<_> = listed.into_iter().filter(|d| d.mode == orchard_usb::Mode::Linux && d.system.is_some()).collect();
     let interfaces = orchard_usb::network_interfaces(&systems);
+    interface_of_in(unit, names, &systems, &interfaces)
+}
+
+fn interface_of_in(unit: &str, names: &[String], systems: &[orchard_usb::Device], interfaces: &[Option<String>]) -> Result<String> {
     let found: Vec<(&orchard_usb::Device, &Option<String>)> =
-        systems.iter().zip(&interfaces).filter(|(d, _)| unit == "any" || d.identity.unit.as_deref() == Some(unit)).collect();
+        systems.iter().zip(interfaces).filter(|(d, _)| unit == "any" || d.identity.unit.as_deref() == Some(unit)).collect();
     match found.as_slice() {
         [] if unit == "any" => Err(Error::new(Code::NotFound, "no Orchard system is connected on USB")),
         [] => Err(Error::new(Code::NotFound, "that device is not connected on USB")),
@@ -143,6 +155,63 @@ mod tests {
         assert_eq!(command("/opt/orchard/bin/orchard", "en7"), "/opt/orchard/bin/orchard net-proxy --interface en7 %h %p");
         assert_eq!(command("/Users/a b/orchard", "en7"), "'/Users/a b/orchard' net-proxy --interface en7 %h %p");
         assert_eq!(command("/tmp/100%/orchard", "en7"), "/tmp/100%%/orchard net-proxy --interface en7 %h %p");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_unit_command_uses_the_existing_unit_selector() {
+        assert_eq!(
+            unit_command("/opt/orchard with spaces/100%/orchard", "0123456789ab"),
+            "'/opt/orchard with spaces/100%%/orchard' net-proxy --unit 0123456789ab %h %p",
+        );
+    }
+
+    fn installed(unit: &str, location: &str) -> orchard_usb::Device {
+        orchard_usb::Device {
+            mode: orchard_usb::Mode::Linux,
+            system: Some(orchard_usb::System::Installed),
+            location: location.into(),
+            address: 1,
+            product: None,
+            identity: orchard_usb::Identity { unit: Some(unit.into()), ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn the_unit_resolves_to_its_current_interface_not_a_reused_name() {
+        let selected = installed("0123456789ab", "001-2.3");
+        let foreign = installed("abcdef012345", "001-2.4");
+        let systems = [selected, foreign];
+        let initial = [Some("usb0".into()), Some("usb1".into())];
+        let renamed = [Some("enx020000000001".into()), Some("usb0".into())];
+        assert_eq!(interface_of_in("0123456789ab", &[], &systems, &initial).unwrap(), "usb0");
+        assert_eq!(interface_of_in("0123456789ab", &[], &systems, &renamed).unwrap(), "enx020000000001");
+        assert_eq!(interface_of_in("abcdef012345", &[], &systems, &renamed).unwrap(), "usb0");
+    }
+
+    #[test]
+    fn a_named_unit_is_not_replaced_by_another_device() {
+        let foreign = installed("abcdef012345", "001-2.4");
+        assert_eq!(
+            interface_of_in("0123456789ab", &[], &[foreign.clone()], &[Some("usb0".into())]).unwrap_err().code,
+            Code::NotFound,
+        );
+        let selected = installed("0123456789ab", "001-2.3");
+        assert_eq!(
+            interface_of_in("0123456789ab", &[], &[selected, foreign], &[None, Some("usb0".into())]).unwrap_err().code,
+            Code::NotFound,
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_unit_or_any_with_multiple_devices_is_refused() {
+        let first = installed("0123456789ab", "001-2.3");
+        let duplicate = installed("0123456789ab", "001-2.4");
+        let systems = [first, duplicate];
+        let interfaces = [Some("usb0".into()), Some("usb1".into())];
+        for unit in ["0123456789ab", "any"] {
+            assert_eq!(interface_of_in(unit, &[], &systems, &interfaces).unwrap_err().code, Code::InvalidInput);
+        }
     }
 
     #[test]
