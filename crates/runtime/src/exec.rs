@@ -223,7 +223,7 @@ impl Executor {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
-                self.download(&rel.install_tools).map(drop)
+                self.download(rel.install_tools()?).map(drop)
             }
             Asset::Firmware => {
                 let board = need_board()?;
@@ -701,7 +701,7 @@ impl Executor {
         if !self.index.starts_with("file://") {
             let build = self.orchard_build(arm)?;
             rel.platforms = build.platforms;
-            rel.install_tools = build.install_tools;
+            rel.install_tools = Some(build.install_tools);
             rel.board_data = Some(build.board_data);
             rel.pongo = build.pongo.or(rel.pongo);
             rel.m1n1 = build.m1n1.or(rel.m1n1);

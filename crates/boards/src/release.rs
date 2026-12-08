@@ -53,7 +53,9 @@ pub struct Release {
     pub m1n1: Option<Receipt>,
     /// A board's Cascadia loader, by board.
     pub cascadia: std::collections::BTreeMap<String, Receipt>,
-    pub install_tools: Receipt,
+    /// The install tools, where the release still carries them; the
+    /// installer takes them from the chosen Orchard's build.
+    pub install_tools: Option<Receipt>,
     /// The boot logo m1n1 shows, when the release has one.
     pub logo: Option<Receipt>,
     /// The board data the release was built with (orchard's `devices/`,
@@ -63,6 +65,11 @@ pub struct Release {
 }
 
 impl Release {
+    /// The install tools to boot with.
+    pub fn install_tools(&self) -> Result<&Receipt> {
+        self.install_tools.as_ref().ok_or_else(|| Error::new(Code::NotFound, format!("{} {} names no install tools", self.name, self.version)))
+    }
+
     /// The platform that covers a board.
     pub fn platform_for(&self, board: &str) -> Option<&Platform> {
         self.platforms.iter().find(|p| p.boards.iter().any(|b| b == board))
@@ -172,7 +179,11 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
     let receipt = |doc: &toml::Table| receipt(doc, base);
     let root = table(&doc, "root")?;
     let mut platforms = Vec::new();
-    for (name, row) in table(&doc, "platforms")? {
+    // A release from before the installer took them from the chosen
+    // Orchard still names its platforms; one that doesn't is just its root.
+    let no_platforms = toml::Table::new();
+    let rows = doc.get("platforms").and_then(toml::Value::as_table).unwrap_or(&no_platforms);
+    for (name, row) in rows {
         let row = row.as_table().ok_or_else(|| format_error("a platform is not a table"))?;
         let boards = row
             .get("boards")
@@ -237,7 +248,7 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
             })
             .transpose()?
             .unwrap_or_default(),
-        install_tools: receipt(table(&doc, "install_tools")?)?,
+        install_tools: doc.get("install_tools").and_then(toml::Value::as_table).map(receipt).transpose()?,
         logo: doc.get("logo").and_then(toml::Value::as_table).map(receipt).transpose()?,
         board_data: doc.get("board_data").and_then(toml::Value::as_table).map(receipt).transpose()?,
         platforms,
@@ -267,6 +278,21 @@ mod tests {
             r("install-tools.tar.gz"),
             r("platform-apple-16k.tar.gz")
         )
+    }
+
+    /// A release that is only its root: the installer takes the rest from
+    /// the chosen Orchard.
+    #[test]
+    fn a_release_may_be_just_its_root() {
+        let text = format!(
+            "\"schema\" = 2\n\"kind\" = \"orchard.install\"\n\"name\" = \"Omarchy A\"\n\"version\" = \"0.5.0\"\n[root]\n{}[root.map]\n{}",
+            r("root.blocks.zst"),
+            r("root.map.json")
+        );
+        let rel = parse_release(&text, "https://x/").unwrap();
+        assert!(rel.platforms.is_empty() && rel.install_tools.is_none() && rel.pongo.is_none());
+        assert!(rel.install_tools().is_err());
+        assert!(parse_release(&release(), "https://x/").unwrap().install_tools().is_ok());
     }
 
     #[test]
