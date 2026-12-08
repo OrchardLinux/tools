@@ -112,6 +112,10 @@ impl<'a> Inputs<'a> {
                 restore: Some(restore),
                 ..
             }
+            | Location::SystemRange {
+                restore: Some(restore),
+                ..
+            }
             | Location::MemberOf { restore, .. } => restore,
             _ => &self.recipe.ipsw,
         };
@@ -215,17 +219,7 @@ impl Firmware {
                     if *bytes > limit {
                         return Err(Error::new(Code::TooLarge, "file range exceeds size limit"));
                     }
-                    // Bound the source as well as the returned bytes for remote disk images.
-                    let file = self.read(&at, 512 << 20)?;
-                    let start = usize::try_from(*offset).ok();
-                    let end = offset
-                        .checked_add(*bytes)
-                        .and_then(|n| usize::try_from(n).ok());
-                    start
-                        .zip(end)
-                        .and_then(|(a, b)| file.get(a..b))
-                        .ok_or_else(|| Error::new(Code::Format, "range outside system file"))?
-                        .to_vec()
+                    self.read_range(&at, *offset, *bytes)?
                 } else {
                     self.read(&at, limit)?
                 }
@@ -287,6 +281,16 @@ impl Firmware {
             None => only_volume(&mut fs)?,
         };
         volume.read(at.path, limit)
+    }
+
+    /// Part of a file inside a disk image: only what holds it is fetched.
+    pub fn read_range(&mut self, at: &ImagePath, offset: u64, bytes: u64) -> Result<Vec<u8>> {
+        let mut fs = self.filesystem(at)?;
+        let mut volume = match at.volume {
+            Some(name) => fs.volume_named(name)?,
+            None => only_volume(&mut fs)?,
+        };
+        volume.read_range(at.path, offset, bytes)
     }
 
     /// A directory inside a disk image.

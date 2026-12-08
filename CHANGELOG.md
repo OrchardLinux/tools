@@ -62,6 +62,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - `ssh` through `orchard net-proxy` no longer leaves a crash report when the
   device can't be reached: the proxy ends with its error status instead of
   aborting because ssh had already closed its error output.
+- Firmware recipes can make the iPhone 8 Plus's camera set-files and video
+  encoder firmware: a recipe input may be a range of a system file in
+  another restore image, of which only the blocks that hold it are
+  downloaded, and `ave2-firmware-from-kernelcache@1` reads kernelcaches
+  that have AppleAVE2 merged into the kernel.
 
 ### Installer and launcher
 

@@ -374,6 +374,30 @@ fn reads_files_and_lists_directories() {
 }
 
 #[test]
+fn reads_a_range_of_a_file() {
+    let mut f = Fixture::new();
+    let bytes: Vec<u8> = (0..3 * BS + 100).map(|i| (i / 7) as u8).collect();
+    f.file("large", &bytes);
+    f.file("plain", b"plain firmware\n");
+    let image = f.build();
+    let mut container = Container::open(image).unwrap();
+    let mut volume = container.volume_named("Test").unwrap();
+    // Within a block, across blocks, the first bytes and the last.
+    for (offset, len) in [(5, 9), (BS - 3, BS + 10), (0, 1), (3 * BS + 90, 10)] {
+        assert_eq!(
+            volume.read_range("dir/large", offset as u64, len as u64).unwrap(),
+            bytes[offset..offset + len]
+        );
+    }
+    assert_eq!(volume.read_range("dir/plain", 6, 8).unwrap(), b"firmware");
+    assert!(volume.read_range("dir/plain", 0, 0).unwrap().is_empty());
+    for (offset, len) in [(10, 6), (16, 1), (u64::MAX, 2)] {
+        let e = volume.read_range("dir/plain", offset, len).unwrap_err();
+        assert_eq!(e.code, Code::Format, "{offset} {len}");
+    }
+}
+
+#[test]
 fn physical_trees_hashed_names_and_sealed_volumes() {
     for (virtual_tree, hashed, sealed) in [
         (false, false, false),
