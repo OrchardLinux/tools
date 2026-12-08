@@ -326,7 +326,9 @@ fn number(text: &str) -> Result<u64, String> {
 #[derive(Subcommand)]
 pub enum DfuCommand {
     /// Bring the connected device into DFU mode, as palera1n -D: from iOS
-    /// through recovery mode, then the button steps; starts nothing there
+    /// through recovery mode, then the button steps; from Orchard Linux the
+    /// same, restarted into recovery mode with auto-boot off; starts nothing
+    /// there
     Enter {
         /// Seconds to wait for the device; 0 waits for ever
         #[arg(long, default_value = "0")]

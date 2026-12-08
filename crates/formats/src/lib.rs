@@ -5,6 +5,7 @@
 //! value that borrows from its input.
 pub mod adt;
 pub mod aop;
+pub mod apple_nvram;
 pub mod apfs;
 pub mod bluetool;
 pub mod build_manifest;

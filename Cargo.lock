@@ -3954,6 +3954,7 @@ dependencies = [
  "libc",
  "orchard-cache",
  "orchard-device",
+ "orchard-formats",
  "orchard-usb",
  "sha2 0.10.9",
  "socket2",

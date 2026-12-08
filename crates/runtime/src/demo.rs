@@ -144,7 +144,7 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                     due.push((at(7.), attached(mode)));
                 }
                 // Into recovery mode: off USB, then there.
-                Effect::EnterRecovery(_) => {
+                Effect::EnterRecovery(_) | Effect::RestartLinuxIntoRecovery(_) => {
                     due.push((at(0.6), Event::Detached { id: ipad().id }));
                     due.push((at(4.), attached(UsbMode::Recovery)));
                 }

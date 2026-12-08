@@ -410,6 +410,7 @@ impl Watcher {
                     _ => catalog.board(board).ok().map(|b| describe(catalog, &b, &format!("board-{board}"))),
                 };
                 if let Some(device) = device {
+                    self.locations.insert(device.id.clone(), usb.location.clone());
                     now.push(Seen { device, mode: UsbMode::Installed });
                 }
             } else if let (Some(mode), Some(ecid)) = (orchard_mode(usb), usb.identity.ecid.as_deref()) {

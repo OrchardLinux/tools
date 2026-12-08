@@ -53,6 +53,8 @@ pub struct Options {
     /// effects are reported and skipped, so the flow can be clicked through
     /// safely with a real device attached.
     pub live: bool,
+    /// The flow's options from its first step, before a `SetOptions` event.
+    pub flow_options: orchard_flow::Options,
     pub cache: PathBuf,
 }
 
@@ -72,6 +74,7 @@ impl Options {
             only: None,
             fetch: true,
             live: false,
+            flow_options: orchard_flow::Options::default(),
             // orchard's cache (the cache crate's place, or ORCHARD_CACHE),
             // shared with resize-apfs and the command line.
             cache: std::env::var_os("ORCHARD_CACHE")
@@ -170,7 +173,9 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         launcher_jobs: crate::launcher::spawn(executor.clone(), tx.clone()),
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
-        app_options: orchard_flow::Options::default(),
+        linux_at: Default::default(),
+        cache: options.cache.clone(),
+        app_options: options.flow_options,
         login: Default::default(),
         checkra1n: Default::default(),
         executor,
@@ -226,6 +231,26 @@ fn enter_recovery(udid: Option<String>, events: Sender<Event>) {
     });
 }
 
+/// Restarts a device running Orchard Linux into recovery mode, on a thread
+/// of its own: iBoot's auto-boot off, then a restart. Why it didn't go
+/// comes back as Event::RecoveryFailed, and nothing on the device changed.
+fn restart_linux(cache: std::path::PathBuf, location: Option<String>, events: Sender<Event>) {
+    std::thread::spawn(move || {
+        let Some(location) = location else {
+            let _ = events.send(Event::RecoveryFailed("where the device is on USB is not known".into()));
+            return;
+        };
+        let device = orchard_device::select::Selector { location: Some(location), ..Default::default() };
+        match orchard_remote::recovery::restart_into_recovery(&cache, &device) {
+            Ok(()) => eprintln!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
+            Err(e) => {
+                eprintln!("{} linux: restart into recovery mode: {e}", crate::install::stamp());
+                let _ = events.send(Event::RecoveryFailed(e.to_string()));
+            }
+        }
+    });
+}
+
 struct Driver<O: Observer> {
     app: App,
     fetch: bool,
@@ -238,6 +263,11 @@ struct Driver<O: Observer> {
     companion_jobs: Sender<CompanionJob>,
     /// The UDID each device had while it ran iOS, for what is asked of it there.
     udids: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
+    /// The USB location of each device seen running Orchard Linux, to reach
+    /// it there.
+    linux_at: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
+    /// orchard's cache: this computer's SSH keys for the device's systems.
+    cache: std::path::PathBuf,
     /// The Options as they start; the environment's switches count until
     /// the user changes one.
     app_options: orchard_flow::Options,
@@ -296,6 +326,7 @@ impl<O: Observer> Driver<O> {
                     | Effect::PrepareRecovery(_)
                     | Effect::RestartFromRecovery(_)
                     | Effect::EnterRecovery(_)
+                    | Effect::RestartLinuxIntoRecovery(_)
                     | Effect::InstallHelper(_)
                     | Effect::InstallHelperAgain(_)
                     | Effect::RemoveHelper(_)
@@ -376,6 +407,7 @@ impl<O: Observer> Driver<O> {
                 // goes on when the device gets there another way (a restart
                 // into recovery mode by hand), and the helper app says so.
                 Effect::EnterRecovery(id) => enter_recovery(self.udids.get(&id).cloned(), self.events.clone()),
+                Effect::RestartLinuxIntoRecovery(id) => restart_linux(self.cache.clone(), self.linux_at.get(&id).cloned(), self.events.clone()),
                 Effect::RemoveHelper(_) => {
                     let slot = self.checkra1n.clone();
                     std::thread::spawn(move || {
@@ -497,7 +529,9 @@ impl<O: Observer> Driver<O> {
         // Sightings in normal or recovery mode wait a moment: a device passes
         // through them on its way to DFU, and screens shouldn't flicker.
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
-        let mut flow = self.feed(Flow::new(), Event::Started);
+        let mut start = Flow::new();
+        start.options = self.app_options.clone();
+        let mut flow = self.feed(start, Event::Started);
         // Linux: the user's account can't reach the device until the udev rule is in.
         if usb_access::needed() {
             flow = self.feed(flow, Event::UsbAccessDenied);
@@ -647,6 +681,11 @@ impl<O: Observer> Driver<O> {
                             if let Event::Attached { device, mode: UsbMode::Normal } = seen {
                                 if let Some(udid) = watcher.udid(&device.id) {
                                     self.udids.insert(device.id.clone(), udid);
+                                }
+                            }
+                            if let Event::Attached { device, mode: UsbMode::Installed } = seen {
+                                if let Some(at) = watcher.location(&device.id) {
+                                    self.linux_at.insert(device.id.clone(), at.to_owned());
                                 }
                             }
                         }

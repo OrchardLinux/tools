@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 orchard-cache.workspace = true
 orchard-device.workspace = true
+orchard-formats.workspace = true
 orchard-usb.workspace = true
 sha2.workspace = true
 

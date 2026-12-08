@@ -184,6 +184,14 @@ fn found_says_what_comes_next_by_mode_and_helper() {
         assert_eq!((f.next, f.can_continue, f.can_skip), (Next::RestartNormally, false, false));
     }
     assert_eq!(found(app, &options, &ipad6(), UsbMode::Installed, false).next, Next::LinuxRunning);
+    // `orchard dfu enter` on Orchard Linux: a RAM payload or an installed
+    // system goes on (into recovery mode); the install system shows the
+    // button steps; neither gets the installer's "shut down Linux" advice.
+    let stop = Options { stop_in_dfu: true, ..Options::default() };
+    let f = found(App::Launcher, &stop, &ipad6(), UsbMode::Installed, false);
+    assert_eq!((f.next, f.can_continue), (Next::LinuxSteps, true));
+    let f = found(App::Launcher, &stop, &ipad6(), UsbMode::Install, false);
+    assert_eq!((f.next, f.can_continue), (Next::LinuxSteps, false));
     // The launcher starts what is installed.
     let f = found(App::Launcher, &options, &ipad, UsbMode::Normal, false);
     assert_eq!((f.next, f.can_skip, f.options), (Next::StartSystem, false, Some(OptionsFor::Start)));
@@ -2051,4 +2059,34 @@ fn the_window_asks_before_removing() {
     let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
     assert_eq!(e.len(), 1);
     assert!(!flow.confirming_snapshot && flow.removing_snapshot);
+}
+
+#[test]
+fn dfu_enter_restarts_orchard_linux_into_recovery_mode() {
+    let app = App::Launcher;
+    let ipad = ipad6();
+    let mut flow = Flow::new();
+    flow.options = Options { stop_in_dfu: true, ..Options::default() };
+    let (flow, _) = step(app, flow, seen(ipad.clone(), UsbMode::Installed));
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert_eq!(e, vec![Effect::RestartLinuxIntoRecovery(ipad.id.clone())]);
+    assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), .. }), "{:?}", flow.state);
+    // Where that didn't work, the round says why (the steps show then).
+    let (failed, _) = step(app, flow.clone(), Event::RecoveryFailed("sudo on the device asks for a password".into()));
+    assert!(failed.enter_problem.is_some());
+    // It restarted: off USB, then in recovery mode, where auto-boot goes
+    // back on before anything else and the guided run takes over.
+    let (flow, _) = step(app, flow, Event::Detached { id: ipad.id.clone() });
+    let (flow, e) = step(app, flow, recovery(ipad6()));
+    assert!(e.contains(&Effect::PrepareRecovery(ipad.id.clone())), "{e:?}");
+    assert!(flow.state.recovery().is_some());
+}
+
+#[test]
+fn without_dfu_enter_orchard_linux_is_left_running() {
+    let app = App::Launcher;
+    let (flow, _) = step(app, Flow::new(), seen(ipad6(), UsbMode::Installed));
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert!(e.is_empty());
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Installed, .. }));
 }
