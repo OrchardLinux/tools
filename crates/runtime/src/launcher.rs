@@ -60,15 +60,36 @@ fn list(executor: &Executor, device: &Device) -> Result<(BootManager, Vec<Entry>
     let usb = crate::chain::start_m1n1(executor, device).map_err(|e| e.to_string())?;
     let proxy = orchard_usb::m1n1::Proxy::open(&usb).map_err(|e| e.to_string())?;
     let mut manager = BootManager::new(proxy).map_err(|e| e.to_string())?;
+    let mut entries = bootable(&mut manager)?;
+    // An installed system has been reported as "nothing to start" right
+    // after m1n1 came up, while the same calls a minute later listed it
+    // (tools#117): look once more before saying nothing is installed.
+    if entries.is_empty() {
+        eprintln!("{} launcher: no entry to start on the first look; reading the storage again", crate::install::stamp());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        entries = bootable(&mut manager)?;
+    }
+    Ok((manager, entries))
+}
+
+/// The storage brought up and the entries that can boot, with what m1n1
+/// answered in the run log.
+fn bootable(manager: &mut BootManager) -> Result<Vec<Entry>, String> {
     manager.storage_init().map_err(|e| e.to_string())?;
     // A device with no boot partition has nothing installed: m1n1 says so
     // as an error ("Expected exactly one XBOOTLDR boot partition, found 0"),
     // which is no failed start.
     let listed = match manager.entries() {
-        Err(e) if nothing_installed(&e.to_string()) => Vec::new(),
+        Err(e) if nothing_installed(&e.to_string()) => {
+            eprintln!("{} launcher: m1n1 found no boot partition: {e}", crate::install::stamp());
+            Vec::new()
+        }
         other => other.map_err(|e| e.to_string())?,
     };
-    let entries = listed
+    for entry in listed.iter().filter(|e| !e.problems.is_empty()) {
+        eprintln!("{} launcher: entry {} left out: {}", crate::install::stamp(), entry.id, entry.problems.join("; "));
+    }
+    let entries: Vec<Entry> = listed
         .into_iter()
         .filter(|e| e.problems.is_empty())
         .map(|e| Entry {
@@ -78,7 +99,8 @@ fn list(executor: &Executor, device: &Device) -> Result<(BootManager, Vec<Entry>
             id: e.id,
         })
         .collect();
-    Ok((manager, entries))
+    eprintln!("{} launcher: {} entries to start: {}", crate::install::stamp(), entries.len(), entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(", "));
+    Ok(entries)
 }
 
 /// Whether m1n1's answer to listing the entries means the device has no
