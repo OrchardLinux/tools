@@ -1,7 +1,8 @@
 # orchard-flow
 
-The state of the graphical installer ("Install Omarchy A") and launcher
-("Orchard"): one statechart and one function that changes it.
+The state of Orchard's window (installing a system or starting what is
+installed) and of the terminal's `install` and `launch`: one statechart and one
+function that changes it.
 
 ```text
 update(state, event) -> (state, effects)
