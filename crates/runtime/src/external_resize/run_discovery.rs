@@ -126,6 +126,13 @@ impl RunLease {
     }
 }
 
+impl Drop for RunLease {
+    fn drop(&mut self) {
+        // A child between fork and exec can still reference this descriptor.
+        let _ = self._lock.unlock();
+    }
+}
+
 /// Selects the one run bound to `target`, creating its private directory on
 /// first use. The returned lease keeps concurrent Orchard processes out until
 /// it is dropped.
@@ -802,11 +809,14 @@ mod tests {
             selected.mark_completed(&wrong_directory).unwrap_err().code,
             Code::DeviceChanged
         );
+        // Keep the same open file description alive as a forked child would.
+        let inherited_lock = selected._lock.try_clone().unwrap();
         drop(selected);
         assert_eq!(
             install(&root).unwrap().disposition(),
             RunDisposition::ResumeInstall
         );
+        drop(inherited_lock);
     }
 
     #[test]
