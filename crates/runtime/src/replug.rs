@@ -2,7 +2,7 @@
 //! checkra1n's, which say it in the same words, and gaster's): whether it came
 //! back, and (Linux) resetting its USB port when it does not (orchard's
 //! `apple/replug.py`, from OrchardLinux/cli#11). The replug dialog
-//! (chain.rs) uses the same reading and timing.
+//! (chain.rs) uses the same reading.
 //!
 //! After "Checkmate!" the device drops off USB and must come back in download
 //! mode. On some Linux hosts it never does until the cable is replugged at
@@ -33,10 +33,7 @@ const RETURNED: [&str; 3] = ["Entered download mode", "Download mode device foun
 pub struct Timing {
     /// After palera1n 2.4's drop line.
     pub settle: Duration,
-    /// After palera1n 3.0's "Checkmate?", which comes before the drop. Also
-    /// when the replug dialog shows where nothing resets the port (macOS):
-    /// where the device comes back by itself, this keeps the dialog from
-    /// flashing; not yet measured on such a host.
+    /// After palera1n 3.0's "Checkmate?", which comes before the drop.
     pub settle_3: Duration,
     pub off: Duration,
     pub wait: Duration,
@@ -218,34 +215,22 @@ fn watch_with(dropped: &dyn Fn() -> Option<Duration>, returned: &dyn Fn() -> boo
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<u32>,
-    /// Set when it stopped trying (the device back, or the resets used up).
-    pub done: Arc<AtomicBool>,
 }
 
 impl Watcher {
     pub fn start(log: PathBuf, control: PathBuf) -> Watcher {
         let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let (flag, finished) = (stop.clone(), done.clone());
-        let thread = std::thread::spawn(move || {
-            let resets = watch(&log, &control, &flag, timing());
-            finished.store(true, Ordering::Relaxed);
-            resets
-        });
-        Watcher { stop, thread, done }
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || watch(&log, &control, &flag, timing()));
+        Watcher { stop, thread }
     }
 
     /// Beside gaster, whose lines are in the run log `log` from `from` on.
     pub fn start_gaster(log: PathBuf, from: u64, control: PathBuf) -> Watcher {
         let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let (flag, finished) = (stop.clone(), done.clone());
-        let thread = std::thread::spawn(move || {
-            let resets = watch_gaster(&log, from, &control, &flag, timing());
-            finished.store(true, Ordering::Relaxed);
-            resets
-        });
-        Watcher { stop, thread, done }
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || watch_gaster(&log, from, &control, &flag, timing()));
+        Watcher { stop, thread }
     }
 
     /// Stops watching; the number of resets it made.

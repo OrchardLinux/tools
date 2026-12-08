@@ -108,13 +108,27 @@ pub fn needed() -> bool {
     }
 }
 
-/// The command that installs `file` as the rule and makes udev apply it to
+/// TEXT as one single-quoted shell word.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The command that writes `text` to `target`, readable by everyone. The
+/// text travels in the command itself: no file of the user's for root's
+/// helper to read, which pkexec could not see in the user's temporary
+/// directory (orchard#510).
+fn write_command(text: &str, target: &Path) -> String {
+    let (new, target) = (quoted(&format!("{}.new", target.display())), quoted(&target.display().to_string()));
+    format!("umask 022 && printf '%s' {} > {new} && chmod 0644 {new} && mv -f {new} {target}", quoted(text))
+}
+
+/// The command that installs `text` as the rule and makes udev apply it to
 /// devices already plugged in.
-fn script(file: &Path) -> String {
+fn script(text: &str) -> String {
     format!(
-        "install -m 0644 '{}' '{RULES}' && udevadm control --reload-rules && \
+        "{} && udevadm control --reload-rules && \
          udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor={APPLE:04x}",
-        file.display()
+        write_command(text, Path::new(RULES))
     )
 }
 
@@ -125,8 +139,6 @@ pub fn request() -> Result<()> {
         return Ok(());
     }
     let text = rules(&group()?)?;
-    let file = std::env::temp_dir().join(format!("orchard-installer-{}.rules", std::process::id()));
-    std::fs::write(&file, text)?;
     let desktop = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has = |tool: &str| Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().is_ok_and(|o| o.status.success());
     // WSL sets DISPLAY (WSLg), but polkit has no session to authorise there:
@@ -140,7 +152,6 @@ pub fn request() -> Result<()> {
         tools.push("sudo");
     }
     if tools.is_empty() {
-        let _ = std::fs::remove_file(&file);
         return Err(Error::new(Code::NotFound, "USB access needs pkexec or sudo"));
     }
     // pkexec first in a desktop session; when it fails (no polkit agent,
@@ -150,7 +161,7 @@ pub fn request() -> Result<()> {
     // desktop's own dialog.
     let mut status = None;
     for tool in tools {
-        let s = Command::new(tool).args(["/bin/sh", "-c", &script(&file)]).stdin(std::process::Stdio::inherit()).output();
+        let s = Command::new(tool).args(["/bin/sh", "-c", &script(&text)]).stdin(std::process::Stdio::inherit()).output();
         if let Ok(out) = &s {
             for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
                 eprintln!("usb access: {tool}: {line}");
@@ -163,7 +174,6 @@ pub fn request() -> Result<()> {
         }
     }
     let status = status.expect("one tool was tried");
-    let _ = std::fs::remove_file(&file);
     match status {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
@@ -222,6 +232,27 @@ mod tests {
         assert!(!r.contains("SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"05ac\", ATTRS{idProduct}==\"1227\""));
         assert!(rules("evil\"; rm").is_err());
         assert!(!cfg!(target_os = "macos") || !needed(), "never needed on macOS");
-        assert!(script(Path::new("/tmp/x.rules")).starts_with("install -m 0644 '/tmp/x.rules' '/etc/udev/rules.d/70-orchard-installer.rules'"));
+        assert!(script(&r).contains("> '/etc/udev/rules.d/70-orchard-installer.rules.new' && chmod 0644 '/etc/udev/rules.d/70-orchard-installer.rules.new' && mv -f '/etc/udev/rules.d/70-orchard-installer.rules.new' '/etc/udev/rules.d/70-orchard-installer.rules' && udevadm control --reload-rules"));
+    }
+
+    /// The rule reaches its place through the command alone, quotes and
+    /// all, readable by everyone: nothing for root's helper to read from the
+    /// user's files (orchard#510).
+    #[cfg(unix)]
+    #[test]
+    fn the_rule_is_written_from_the_command_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orchard-usb-rule-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("70-orchard's.rules");
+        let text = rules("staff").unwrap();
+        assert!(text.contains('\''), "the rule has single quotes to carry");
+        let out = Command::new("/bin/sh").args(["-c", &write_command(&text, &target)]).env("TMPDIR", "/nonexistent").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(!dir.join("70-orchard's.rules.new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

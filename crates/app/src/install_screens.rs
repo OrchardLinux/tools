@@ -429,7 +429,7 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, flow: &Flow, stu
         buttons = buttons.child(secondary("check-again", "Check again", 18., 9., Event::Retry, cx));
     }
     // The companion's connection dropped: it comes back by itself. Not back
-    // after 20 s: the USB link is stuck; a replug clears it.
+    // after 15 s: the USB link is stuck; a replug clears it.
     if !connected {
         buttons = buttons.child(if stuck {
             div().ml(px(16.)).flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(STUCK_LINE))
@@ -448,7 +448,7 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, flow: &Flow, stu
     col.child(buttons)
 }
 
-/// The companion's connection hasn't come back after 20 s (2.2s, 2.3s).
+/// The companion's connection hasn't come back after 15 s (2.2s, 2.3s).
 const STUCK_LINE: &str = "The connection stopped. Unplug the cable from your iPad and plug it back in.";
 
 /// 2.3's confirmation, opened by Continue: what the split erases and the

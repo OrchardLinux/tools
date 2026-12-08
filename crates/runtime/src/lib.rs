@@ -159,6 +159,10 @@ pub fn layout(product: &str) -> (Model, Sequence) {
             _ => (Model::IphoneHome, Sequence::HomePower),
         };
     }
+    // iPod touch (iPod5,1 to iPod9,1): a Home button and Top, like the iPads with one.
+    if generation("iPod").is_some() {
+        return (Model::Ipod, Sequence::HomePower);
+    }
     // iPads without a Home button: the 2018 and 2020 iPad Pros (iPad8,x) and every iPad from iPad13,x on
     // (iPad Air 4 and later, iPad mini 6, iPad 10). They enter DFU with the volume sequence and Top.
     match generation("iPad") {
@@ -629,6 +633,8 @@ mod tests {
         assert_eq!(layout("iPhone10,6"), (Model::IphoneNoHome, Sequence::VolumeSequence));
         assert_eq!(layout("iPhone11,8"), (Model::IphoneNoHome, Sequence::VolumeSequence));
         assert_eq!(layout("iPhone12,8"), (Model::IphoneHome, Sequence::VolumeSequence));
+        assert_eq!(layout("iPod9,1"), (Model::Ipod, Sequence::HomePower));
+        assert_eq!(layout("iPod5,1"), (Model::Ipod, Sequence::HomePower));
     }
 
     #[test]

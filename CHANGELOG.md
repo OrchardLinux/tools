@@ -7,6 +7,29 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- "Reconnect the cable" comes up after 15 seconds when the device doesn't
+  come back after the exploit, on every computer, instead of after about
+  30 seconds; on Linux it no longer waits for the USB port resets to give up
+  first (orchard#686).
+- An iPod touch is called an iPod touch, no longer an iPad (tools#202).
+- On Linux, the USB permission rule installs from the password dialog again:
+  the dialog could not read the file the installer had prepared for it
+  (orchard#510).
+
+### Installer and launcher
+
+- "Reconnect the cable" comes up after 15 seconds when the device doesn't
+  come back after the exploit, and the split's "The connection stopped"
+  after 15 seconds instead of 20 (orchard#686).
+- An iPod touch is called an iPod touch in every text that names the
+  device, no longer an iPad (tools#202).
+- On Linux, the USB permission rule installs from the password dialog again
+  (orchard#510).
+
 ## [0.4.0] - 2026-12-08
 
 ### Command line
