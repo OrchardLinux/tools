@@ -3,12 +3,15 @@
 //! the file `device.toml` names. The files are read as orchard writes them.
 use orchard_cache::{Code, Context, Error, Result};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct Catalog {
     root: PathBuf,
     devices: PathBuf,
+    files: Option<Arc<BTreeMap<PathBuf, Vec<u8>>>>,
 }
 
 /// One board, as `device.toml` describes it.
@@ -37,7 +40,9 @@ pub struct Board {
     /// A filesystem resize performed by a separately released driver before
     /// the ordinary install flow, where this board needs one.
     pub resize: Option<Resize>,
+    root: PathBuf,
     dir: PathBuf,
+    files: Option<Arc<BTreeMap<PathBuf, Vec<u8>>>>,
     peripheral_recipe: Option<String>,
 }
 
@@ -436,6 +441,43 @@ impl BootData {
 }
 
 impl Catalog {
+    /// Opens a catalog from authenticated, immutable file bytes. Paths are
+    /// relative to `dir`; later catalog and board reads use only this map.
+    pub fn from_files(dir: &Path, files: BTreeMap<PathBuf, Vec<u8>>) -> Result<Catalog> {
+        if files.is_empty()
+            || files.keys().any(|path| {
+                path.is_absolute()
+                    || path.components().any(|component| {
+                        !matches!(component, std::path::Component::Normal(_))
+                    })
+            })
+        {
+            return Err(Error::new(
+                Code::Format,
+                "the in-memory board catalog has an unsafe path",
+            ));
+        }
+        let files = Arc::new(files);
+        let has_device = files.keys().any(|path| {
+            path.strip_prefix("devices")
+                .ok()
+                .and_then(Path::parent)
+                .is_some_and(|parent| {
+                    parent.components().count() == 1
+                        && path.file_name().is_some_and(|name| name == "device.toml")
+                })
+        });
+        if !has_device {
+            return Err(Error::new(Code::NotFound, "no devices/ directory")
+                .context(dir.display()));
+        }
+        Ok(Catalog {
+            root: dir.to_owned(),
+            devices: dir.join("devices"),
+            files: Some(files),
+        })
+    }
+
     /// Opens an orchard data directory, the one that contains `devices/`.
     pub fn open(dir: &Path) -> Result<Catalog> {
         let devices = dir.join("devices");
@@ -447,11 +489,58 @@ impl Catalog {
         Ok(Catalog {
             root: dir.to_owned(),
             devices,
+            files: None,
         })
+    }
+
+    /// Whether one regular file exists in this catalog.
+    pub fn contains(&self, relative: &Path) -> bool {
+        match &self.files {
+            Some(files) => files.contains_key(relative),
+            None => self.root.join(relative).is_file(),
+        }
+    }
+
+    /// Reads one UTF-8 file. An in-memory catalog never reopens its source.
+    pub fn text(&self, relative: &Path) -> Result<String> {
+        let path = self.root.join(relative);
+        match &self.files {
+            Some(files) => {
+                let bytes = files.get(relative).ok_or_else(|| {
+                    Error::new(Code::NotFound, "no such file in the board data")
+                        .context(path.display())
+                })?;
+                String::from_utf8(bytes.clone())
+                    .map_err(|_| Error::new(Code::Format, "board data is not UTF-8"))
+                    .context(path.display())
+            }
+            None => std::fs::read_to_string(&path).context(path.display()),
+        }
     }
 
     /// Board names, sorted.
     pub fn boards(&self) -> Result<Vec<String>> {
+        if let Some(files) = &self.files {
+            let mut names = BTreeSet::new();
+            for path in files.keys() {
+                let Ok(relative) = path.strip_prefix("devices") else {
+                    continue;
+                };
+                if relative.components().count() == 2
+                    && relative.file_name().is_some_and(|name| name == "device.toml")
+                {
+                    let name = relative
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .ok_or_else(|| {
+                            Error::new(Code::Format, "a board name is not UTF-8")
+                        })?;
+                    names.insert(name.to_owned());
+                }
+            }
+            return Ok(names.into_iter().collect());
+        }
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.devices).context(self.devices.display())? {
             let entry = entry?;
@@ -464,16 +553,36 @@ impl Catalog {
     }
 
     pub fn board(&self, name: &str) -> Result<Board> {
+        let relative = PathBuf::from("devices").join(name);
         let dir = self.devices.join(name);
-        if name.contains(['/', '\\']) || !dir.join("device.toml").is_file() {
+        if name.contains(['/', '\\']) || !self.contains(&relative.join("device.toml")) {
             return Err(Error::new(Code::NotFound, "no such board in the data").context(name));
         }
-        load(name, &dir).context(dir.join("device.toml").display())
+        load(name, self, &relative).context(dir.join("device.toml").display())
     }
 
     /// The chip with this CPID.
     pub fn chip(&self, cpid: u32) -> Result<Chip> {
         let dir = self.root.join("chips");
+        if let Some(files) = &self.files {
+            for path in files.keys() {
+                if path.parent() == Some(Path::new("chips"))
+                    && path.extension().is_some_and(|extension| extension == "toml")
+                {
+                    let text = self.text(path)?;
+                    let chip: Chip = toml::from_str(&text)
+                        .map_err(|error| Error::new(Code::Format, error.message().to_owned()))
+                        .context(dir.join(path.file_name().unwrap()).display())?;
+                    if chip.cpid == cpid {
+                        return Ok(chip);
+                    }
+                }
+            }
+            return Err(Error::new(
+                Code::NotFound,
+                format!("no chip {cpid:#x} in the data"),
+            ));
+        }
         for entry in std::fs::read_dir(&dir).context(dir.display())? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "toml") {
@@ -500,7 +609,7 @@ impl Catalog {
     /// The feature list, in display order.
     pub fn features(&self) -> Result<Vec<Feature>> {
         let path = self.root.join("features.toml");
-        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let text = self.text(Path::new("features.toml"))?;
         let table: toml::Table = toml::from_str(&text)
             .map_err(|e| Error::new(Code::Format, e.message().to_owned()))
             .context(path.display())?;
@@ -543,10 +652,35 @@ impl Catalog {
 }
 
 impl Board {
+    fn text(&self, name: &str) -> Result<String> {
+        let relative = self.dir.join(name);
+        let path = self.root.join(&relative);
+        match &self.files {
+            Some(files) => {
+                let bytes = files.get(&relative).ok_or_else(|| {
+                    Error::new(Code::NotFound, "no such file in the board data")
+                        .context(path.display())
+                })?;
+                String::from_utf8(bytes.clone())
+                    .map_err(|_| Error::new(Code::Format, "board data is not UTF-8"))
+                    .context(path.display())
+            }
+            None => std::fs::read_to_string(&path).context(path.display()),
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        let relative = self.dir.join(name);
+        match &self.files {
+            Some(files) => files.contains_key(&relative),
+            None => self.root.join(relative).is_file(),
+        }
+    }
+
     /// The board's boot data, read from `boot.json`.
     pub fn boot_data(&self) -> Result<BootData> {
-        let path = self.dir.join("boot.json");
-        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let path = self.root.join(&self.dir).join("boot.json");
+        let text = self.text("boot.json")?;
         boot_data(&text).context(path.display())
     }
 
@@ -555,12 +689,12 @@ impl Board {
     /// from.
     pub fn cascadia(&self) -> Result<orchard_formats::cascadia::Profile> {
         // orchard's main keeps them in a file of their own beside boot.json.
-        let own = self.dir.join("cascadia.toml");
+        let own = self.root.join(&self.dir).join("cascadia.toml");
         let from_boot = self.boot_data()?.loaders.remove("cascadia");
-        let mut data = match (from_boot, own.is_file()) {
+        let mut data = match (from_boot, self.contains("cascadia.toml")) {
             (Some(data), _) => data,
             (None, true) => {
-                let text = std::fs::read_to_string(&own).context(own.display())?;
+                let text = self.text("cascadia.toml")?;
                 let table: toml::Table = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(own.display())?;
                 let mut data = serde_json::Map::new();
                 for (key, value) in table {
@@ -626,8 +760,8 @@ impl Board {
                 let file = self.peripheral_recipe.clone().ok_or_else(|| {
                     Error::new(Code::NotFound, "no peripheral firmware recipe").context(&self.name)
                 })?;
-                let path = self.dir.join(&file);
-                let text = std::fs::read_to_string(&path).context(path.display())?;
+                let path = self.root.join(&self.dir).join(&file);
+                let text = self.text(&file)?;
                 peripheral_recipe(&text).context(path.display())
             }
         }
@@ -694,8 +828,8 @@ struct FirmwareSection {
     recipe: Option<String>,
 }
 
-fn load(name: &str, dir: &Path) -> Result<Board> {
-    let text = std::fs::read_to_string(dir.join("device.toml"))?;
+fn load(name: &str, catalog: &Catalog, dir: &Path) -> Result<Board> {
+    let text = catalog.text(&dir.join("device.toml"))?;
     let file: DeviceFile =
         toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned()))?;
     let resize = file.resize.map(Resize::check).transpose()?;
@@ -715,7 +849,9 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
             .collect(),
         entries: file.boot.entries,
         resize,
+        root: catalog.root.clone(),
         dir: dir.to_owned(),
+        files: catalog.files.clone(),
         peripheral_recipe: file.firmware.recipe,
     })
 }
@@ -1215,6 +1351,55 @@ mod tests {
         .unwrap();
         let catalog = Catalog::open(root.path()).unwrap();
         (root, catalog)
+    }
+
+    #[test]
+    fn authenticated_file_catalog_keeps_its_bytes_after_source_changes() {
+        let (root, _) = sample();
+        fs::write(root.path().join("routes.toml"), "schema = 1\n").unwrap();
+        let paths = [
+            "devices/x1/device.toml",
+            "devices/x1/boot.json",
+            "devices/x1/firmware.json",
+            "devices/x2/device.toml",
+            "devices/x2/boot.json",
+            "chips/t1.toml",
+            "features.toml",
+            "routes.toml",
+        ];
+        let files = paths
+            .iter()
+            .map(|relative| {
+                (
+                    PathBuf::from(relative),
+                    fs::read(root.path().join(relative)).unwrap(),
+                )
+            })
+            .collect();
+        let catalog = Catalog::from_files(root.path(), files).unwrap();
+
+        fs::write(
+            root.path().join("devices/x1/device.toml"),
+            "invalid after authentication",
+        )
+        .unwrap();
+        fs::write(root.path().join("devices/x1/boot.json"), b"invalid").unwrap();
+        fs::write(root.path().join("chips/t1.toml"), b"invalid").unwrap();
+        fs::write(root.path().join("features.toml"), b"invalid").unwrap();
+        fs::write(root.path().join("routes.toml"), b"invalid").unwrap();
+
+        let board = catalog.board("x1").unwrap();
+        assert_eq!(board.display_name, "Test x1");
+        assert_eq!(board.products, ["Test1,24"]);
+        assert!(board.boot_data().unwrap().chains.contains_key("iboot"));
+        assert_eq!(catalog.chip(0x8010).unwrap().soc, "t8010");
+        assert_eq!(catalog.features().unwrap()[0].key, "touch");
+        assert_eq!(catalog.text(Path::new("routes.toml")).unwrap(), "schema = 1\n");
+        assert!(board
+            .recipe(Kind::Peripheral)
+            .unwrap()
+            .inputs
+            .contains_key("wifi.bin"));
     }
 
     fn resize_board(tail: &str) -> Result<Board> {

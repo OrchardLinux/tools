@@ -66,6 +66,17 @@ pub fn build(
     build_with_device(data, cache, name, out, request, None)
 }
 
+/// Builds from a catalog whose files may be retained in authenticated memory.
+pub fn build_from_catalog(
+    catalog: &Catalog,
+    cache: Option<&Path>,
+    name: &str,
+    out: &Path,
+    request: &Request<'_>,
+) -> Result<Built> {
+    build_catalog_with_device(catalog, cache, name, out, request, None)
+}
+
 /// A connected device that decrypts the keybags a boot-firmware build lacks.
 /// The device side implements it; this crate never opens USB.
 pub trait KeyDevice {
@@ -91,13 +102,24 @@ pub fn build_with_device(
     request: &Request<'_>,
     device: Option<&mut dyn KeyDevice>,
 ) -> Result<Built> {
+    let catalog = Catalog::open(data)?;
+    build_catalog_with_device(&catalog, cache, name, out, request, device)
+}
+
+fn build_catalog_with_device(
+    catalog: &Catalog,
+    cache: Option<&Path>,
+    name: &str,
+    out: &Path,
+    request: &Request<'_>,
+    device: Option<&mut dyn KeyDevice>,
+) -> Result<Built> {
     if device.is_some() && matches!(request, Request::Peripheral { .. }) {
         return Err(Error::new(
             Code::InvalidInput,
             "--device-keys is only for boot firmware",
         ));
     }
-    let catalog = Catalog::open(data)?;
     let board = catalog.board(name)?;
     let mut report = Built {
         board: board.name.clone(),
@@ -113,7 +135,7 @@ pub fn build_with_device(
     };
     match request {
         Request::Boot(boot) => {
-            let plan = boot_firmware::Plan::new(&catalog, &board, boot.chain)?;
+            let plan = boot_firmware::Plan::new(catalog, &board, boot.chain)?;
             let store = Store::open(cache)?;
             if device.is_none() {
                 report.written = plan.build(&board, &store, boot, out)?;
@@ -125,7 +147,7 @@ pub fn build_with_device(
                 prepared.check_acquisition()?;
                 std::fs::create_dir_all(out).context(out.display())?;
                 let _writable = tempfile::NamedTempFile::new_in(out).context(out.display())?;
-                prepared.acquire(|bags| device.decrypt(&catalog, &board, &store, bags))?;
+                prepared.acquire(|bags| device.decrypt(catalog, &board, &store, bags))?;
             }
             report.written = prepared
                 .finish(&store)?

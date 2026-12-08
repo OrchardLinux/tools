@@ -134,20 +134,22 @@ struct FitData {
 /// Whether the catalog has a `routes.toml`. Board data older than the file
 /// is still in use on computers that fetched it before.
 pub fn present(catalog: &Catalog) -> bool {
-    catalog.root().join("routes.toml").is_file()
+    catalog.contains(std::path::Path::new("routes.toml"))
 }
 
 /// The routes of the catalog's `routes.toml`.
 pub fn read(catalog: &Catalog) -> Result<Routes> {
     let path = catalog.root().join("routes.toml");
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Error::new(Code::NotFound, "the board data has no routes (routes.toml)")
-                .hint("use newer board data: orchard data update, or --data DIR")
-        } else {
-            Error::from(e)
-        }
-    });
+    let text = catalog
+        .text(std::path::Path::new("routes.toml"))
+        .map_err(|error| {
+            if error.code == Code::NotFound {
+                Error::new(Code::NotFound, "the board data has no routes (routes.toml)")
+                    .hint("use newer board data: orchard data update, or --data DIR")
+            } else {
+                error
+            }
+        });
     parse(&text.context(path.display())?).context(path.display())
 }
 
