@@ -33,6 +33,16 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Orchard asks what you want once it finds your device: Install, or Start a
+  system. Install leads to "Choose a system", the systems orchard lists
+  (Omarchy A, Minimal Linux) with a Stable or Dev switch where a system
+  has both, then to making room as before; a distribution's install link
+  opens with its system chosen. Start a system starts what is installed,
+  and leads into installing when nothing is. In DFU mode, Continue starts
+  what is installed. `orchard install --system NAME --channel stable|dev`
+  does the same on the terminal.
+- DFU mode's notes (the Mac asking to restore the device, why a start
+  didn't work) sit right under the device's line instead of far apart.
 - The installer, the launcher and the command line are one app, Orchard:
   one download, which updates itself. `curl -fsSL
   https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh`
