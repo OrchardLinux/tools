@@ -299,6 +299,8 @@ pub struct Installer {
     app: orchard_flow::App,
     /// The program this window is (the one app's is the installer's).
     program: orchard_flow::App,
+    /// A selection shown before the driver's flow has it ([`Installer::select`]).
+    pending_select: Option<Event>,
     flow: Flow,
     events: Sender<Event>,
     started: Instant,
@@ -435,6 +437,36 @@ impl Installer {
 
     pub fn send(&self, event: Event) {
         let _ = self.events.send(event);
+    }
+
+    /// A choice that only moves a selection (a list's row, the channel):
+    /// shown in this frame, by the same step the driver takes, then sent.
+    /// Waiting for the driver's flow (up to a frame of polling later) left
+    /// the old row lit while the list had already scrolled.
+    pub fn select(&mut self, event: Event) {
+        debug_assert!(matches!(event, Event::SelectDistribution(_) | Event::SelectEntry(_) | Event::SetChannel(_)));
+        let (next, _) = orchard_flow::step(self.program, self.flow.clone(), event.clone());
+        self.flow = next;
+        self.pending_select = Some(event.clone());
+        self.send(event);
+    }
+
+    /// The driver's newest flow, with a selection made here kept on it
+    /// until the driver's has it too (an older flow on its way must not
+    /// light the previous row again).
+    fn take_flow(&mut self, flow: Flow) {
+        let flow = match self.pending_select.clone() {
+            Some(event) => {
+                let (applied, _) = orchard_flow::step(self.program, flow.clone(), event);
+                if applied == flow {
+                    self.pending_select = None;
+                }
+                applied
+            }
+            None => flow,
+        };
+        self.app = flow.app_for(self.program);
+        self.flow = flow;
     }
 
     /// Seconds since the window opened, for the device's animations.
@@ -1136,13 +1168,12 @@ pub fn run(app: Kind) {
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
                         } else if let Some(flow) = next {
-                            installer.app = flow.app_for(installer.program);
                             // The chosen system's account defaults, once its release was read.
                             if let Some((user, pin)) = SYSTEM_ACCOUNT.lock().unwrap().take() {
                                 installer.username = user.into();
                                 installer.pin = pin;
                             }
-                            installer.flow = flow;
+                            installer.take_flow(flow);
                             cx.notify();
                         }
                     });
@@ -1160,6 +1191,7 @@ pub fn run(app: Kind) {
                 Installer {
                     app: program,
                     program,
+                    pending_select: None,
                     // Welcome from the first frame, before the driver's answer.
                     flow: Flow { welcome, one_app: !launcher && LINK.get().is_some(), ..Flow::new() },
                     events: handle.events.clone(),

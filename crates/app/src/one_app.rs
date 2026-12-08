@@ -40,7 +40,10 @@ fn system_row(i: usize, name: SharedString, selected: bool, event: Event, cx: &m
     } else {
         row.text_color(c(TEXT)).cursor_pointer()
     };
-    row.on_click(cx.listener(move |this, _, _, _| this.send(event.clone())))
+    row.on_click(cx.listener(move |this, _, _, cx| {
+        this.select(event.clone());
+        cx.notify();
+    }))
 }
 
 /// The List: rows of System Row in a framed, inset panel.
@@ -80,8 +83,9 @@ fn list(rows: Vec<(SharedString, bool, Event)>, select: fn(usize) -> Event, ente
         };
         cx.stop_propagation();
         if to != selected {
+            // The highlight and the scroll in the same frame.
+            this.select(select(to));
             this.systems_scroll.scroll_to_item(to);
-            this.send(select(to));
             cx.notify();
         }
     }));
@@ -120,7 +124,10 @@ fn segmented(choices: Vec<(&'static str, &'static str, bool, bool, Event)>, cx: 
             el.text_color(c(MUTED)).opacity(0.4)
         };
         if !selected && available {
-            el = pressable(el, crate::screens::link_ring, cx, move |this, _, _| this.send(event.clone()));
+            el = pressable(el, crate::screens::link_ring, cx, move |this, _, cx| {
+                this.select(event.clone());
+                cx.notify();
+            });
         }
         frame = frame.child(el);
     }
@@ -211,20 +218,10 @@ pub fn choose_distribution(installer: &Installer, selected: usize, channel: Chan
         let rows = flow.systems.iter().enumerate().map(|(i, s)| (SharedString::from(s.name.clone()), i == selected, Event::SelectDistribution(i))).collect();
         next.gap(px(16.)).child(list(rows, Event::SelectDistribution, Event::Continue, installer, cx))
     };
-    // The selected system's channels: a choice where it has more than one,
-    // else the one it has (every system has at least its releases). Both
-    // rows are 32 px with the label in the same place: nothing moves when
-    // another system is selected.
-    if system.channels.len() > 1 {
-        let choices = system
-            .channels
-            .iter()
-            .map(|&ch| (ch_id(ch), ch_label(ch), ch == channel, true, Event::SetChannel(ch)))
-            .collect();
-        next = next.child(setting_row("Version", segmented(choices, cx)));
-    } else {
-        next = next.child(info_row("Version", ch_label(channel).into()));
-    }
+    // The selected system's channels, in the switch: two where it has both,
+    // the one it has otherwise (every system has at least one).
+    let choices = system.channels.iter().map(|&ch| (ch_id(ch), ch_label(ch), ch == channel, true, Event::SetChannel(ch))).collect();
+    next = next.child(setting_row("Version", segmented(choices, cx)));
     column()
         .child(title("Choose a system"))
         .child(next)

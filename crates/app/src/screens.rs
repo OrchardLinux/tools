@@ -1300,7 +1300,7 @@ fn choose_system(device: &Device, entries: &[orchard_flow::Entry], selected: usi
         if i > 0 {
             row = row.border_t_1().border_color(c(PANEL_LINE));
         }
-        let row = pressable(row, |s| s.border_color(c(BLUE)), cx, move |this, _, _| this.send(Event::SelectEntry(i)));
+        let row = pressable(row, |s| s.border_color(c(BLUE)), cx, move |this, _, cx| { this.select(Event::SelectEntry(i)); cx.notify(); });
         list = list.child(row);
     }
     column()
