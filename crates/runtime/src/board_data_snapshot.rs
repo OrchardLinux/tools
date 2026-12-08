@@ -33,10 +33,11 @@ static FAIL_PARENT_SYNC: Mutex<Option<PathBuf>> = Mutex::new(None);
 struct EntryBudget {
     entries: usize,
     files: usize,
+    bytes: u64,
 }
 
 impl EntryBudget {
-    fn observe(&mut self, relative: &Path, file: bool) -> Result<()> {
+    fn observe(&mut self, relative: &Path, file_bytes: Option<u64>) -> Result<()> {
         if relative.components().count() > MAX_DEPTH {
             return Err(Error::new(
                 Code::TooLarge,
@@ -53,7 +54,7 @@ impl EntryBudget {
                 "board-data contains too many entries",
             ));
         }
-        if file {
+        if let Some(bytes) = file_bytes {
             self.files = self
                 .files
                 .checked_add(1)
@@ -62,6 +63,16 @@ impl EntryBudget {
                 return Err(Error::new(
                     Code::TooLarge,
                     "board-data contains too many files",
+                ));
+            }
+            self.bytes = self
+                .bytes
+                .checked_add(bytes)
+                .ok_or_else(|| Error::new(Code::TooLarge, "board-data size overflow"))?;
+            if self.bytes > MAX_TOTAL_BYTES {
+                return Err(Error::new(
+                    Code::TooLarge,
+                    "board-data contains too many bytes",
                 ));
             }
         }
@@ -401,7 +412,7 @@ fn create_staging(parent: &Path) -> Result<PathBuf> {
 fn copy_source(source: &Path, destination: &Path) -> Result<()> {
     let mut budget = EntryBudget::default();
     for name in REQUIRED_DIRECTORIES {
-        budget.observe(Path::new(name), false)?;
+        budget.observe(Path::new(name), None)?;
         copy_directory(
             &source.join(name),
             &destination.join(name),
@@ -439,7 +450,7 @@ fn copy_directory(
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(&path).context(path.display())?;
         if metadata.file_type().is_dir() {
-            budget.observe(&child_relative, false)?;
+            budget.observe(&child_relative, None)?;
             copy_directory(&path, &destination.join(&name), &child_relative, budget)?;
         } else if metadata.file_type().is_file() {
             copy_file(&path, &destination.join(&name), &child_relative, budget)?;
@@ -457,9 +468,9 @@ fn copy_file(
     relative: &Path,
     budget: &mut EntryBudget,
 ) -> Result<()> {
-    budget.observe(relative, true)?;
     let before = fs::symlink_metadata(source).context(source.display())?;
     require_source_file(&before, relative)?;
+    budget.observe(relative, Some(before.len()))?;
     let mut input = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -538,14 +549,14 @@ fn scan_frozen_files(root: &Path, require_manifest: bool) -> Result<Vec<FileRece
     let mut budget = EntryBudget::default();
     let mut files = Vec::new();
     for name in REQUIRED_DIRECTORIES {
-        budget.observe(Path::new(name), false)?;
+        budget.observe(Path::new(name), None)?;
         scan_frozen_directory(&root.join(name), Path::new(name), &mut files, &mut budget)?;
     }
     for name in OPTIONAL_FILES {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                budget.observe(Path::new(name), true)?;
+            Ok(metadata) => {
+                budget.observe(Path::new(name), Some(metadata.len()))?;
                 files.push(read_frozen_file(&path, Path::new(name))?);
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -575,10 +586,10 @@ fn scan_frozen_directory(
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(&path).context(path.display())?;
         if metadata.file_type().is_dir() {
-            budget.observe(&child_relative, false)?;
+            budget.observe(&child_relative, None)?;
             scan_frozen_directory(&path, &child_relative, files, budget)?;
         } else if metadata.file_type().is_file() {
-            budget.observe(&child_relative, true)?;
+            budget.observe(&child_relative, Some(metadata.len()))?;
             files.push(read_frozen_file(&path, &child_relative)?);
         } else {
             return Err(unsafe_entry(&child_relative));
@@ -719,14 +730,14 @@ fn write_manifest(root: &Path, manifest: &Manifest) -> Result<()> {
 fn harden_tree(root: &Path) -> Result<()> {
     let mut budget = EntryBudget::default();
     for name in REQUIRED_DIRECTORIES {
-        budget.observe(Path::new(name), false)?;
+        budget.observe(Path::new(name), None)?;
         harden_directory(&root.join(name), Path::new(name), &mut budget)?;
     }
     for name in OPTIONAL_FILES {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
-                budget.observe(Path::new(name), true)?;
+                budget.observe(Path::new(name), Some(metadata.len()))?;
                 require_plain_archive_file(&metadata, Path::new(name))?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
                     .context(path.display())?;
@@ -747,10 +758,10 @@ fn harden_directory(directory: &Path, relative: &Path, budget: &mut EntryBudget)
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(&path).context(path.display())?;
         if metadata.file_type().is_dir() {
-            budget.observe(&child_relative, false)?;
+            budget.observe(&child_relative, None)?;
             harden_directory(&path, &child_relative, budget)?;
         } else {
-            budget.observe(&child_relative, true)?;
+            budget.observe(&child_relative, Some(metadata.len()))?;
             require_plain_archive_file(&metadata, &child_relative)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
                 .context(path.display())?;
@@ -1238,6 +1249,32 @@ mod tests {
             .code,
             Code::TooLarge
         );
+    }
+
+    #[test]
+    fn aggregate_byte_limit_stops_before_the_next_file_is_created() {
+        let temporary = private_directory();
+        let source = temporary.path().join("source");
+        let destination = temporary.path().join("destination");
+        fs::write(&source, b"x").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut budget = EntryBudget {
+            bytes: MAX_TOTAL_BYTES,
+            ..EntryBudget::default()
+        };
+
+        assert_eq!(
+            copy_file(
+                &source,
+                &destination,
+                Path::new("devices/p105/next"),
+                &mut budget,
+            )
+            .unwrap_err()
+            .code,
+            Code::TooLarge
+        );
+        assert!(fs::symlink_metadata(destination).is_err());
     }
 
     #[test]
