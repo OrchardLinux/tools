@@ -310,9 +310,10 @@ build. The distribution's release gives only the root.
   repository still carries that version; otherwise the layer's files do,
   and that kernel no longer updates.
 
-Without `--orchard`, `ORCHARD_VERSION` decides, else dev. In the window it
-is Options > Orchard version on the screens before the install, and the
-choice is kept for the next run.
+Without `--orchard`, `ORCHARD_VERSION` decides; else the run asks at its
+start (Enter keeps dev, `latest` takes the releases), and without a
+terminal it is dev. In the window it is Options > Orchard version on the
+screens before the install, and the choice is kept for the next run.
 
 ## A kernel of your own
 
