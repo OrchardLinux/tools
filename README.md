@@ -10,21 +10,28 @@ For the whole Apple A-series platform: iPads and iPhones from A5 to A13.
 curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh
 ```
 
-puts `orchard`, the command line, into `~/.local/bin`: the latest release,
+installs Orchard, one app: the installer and the launcher in its window, and
+`orchard`, the command line. On macOS it is `Orchard.app` in
+`~/Applications`, with `~/.local/bin/orchard` leading into it; on Linux with a
+display, `~/.local/bin/orchard` with a menu entry. The latest release,
 checked against its checksums (`sh -s -- --nightly` takes the newest build of
-main instead). On Linux it then offers what this computer lacks for
-installing (usbmuxd), asking first. `orchard update` replaces it with a newer
-release later (`--nightly`: main). Then, with
+main instead; `sh -s -- --cli` the command line on its own, without the
+window, as on Linux without a display). On Linux it then offers what this
+computer lacks for installing (usbmuxd), asking first. Orchard updates itself:
+the window takes a newer release for its next start, and `orchard update`
+replaces it at once (`--nightly`: main). A distribution's own install.sh
+(`curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | sh`)
+is the same, and then opens the window to install that system. With
 an iPad or iPhone connected, unlocked and trusted:
 
 ```sh
-orchard install omarchy-a     # install a distribution
+orchard app                   # the window: install, or start what is installed
+orchard install omarchy-a     # install a distribution in the terminal
 orchard launch                # start what is installed
 orchard doctor                # what this computer has and lacks
 ```
 
-[`docs/`](docs/README.md) has every command. The graphical installer comes
-with each distribution's release.
+[`docs/`](docs/README.md) has every command.
 
 To work on it, build it instead (Rust 1.98):
 
@@ -45,14 +52,14 @@ cargo build --release -p orchard-cli    # target/release/orchard
 The programs that run on your computer to put Linux on an iPad or iPhone and
 start it, built in Rust on shared libraries:
 
-- **The installer**: a graphical app that splits the device's storage, installs
-  a distribution such as [Omarchy A](https://github.com/OrchardLinux/omarchy-a),
-  and sets up the launcher. One generic build; each distribution stamps it with
-  its name, wordmark and release.
-- **Orchard**: the launcher, which starts an installed system. It is neutral
-  and shared by every distribution.
-- **The command line** (`orchard`): the same building blocks for
-  scripts and development. Its documentation is in [`docs/`](docs/README.md).
+- **Orchard**, one app for every distribution:
+  - its window installs a distribution such as
+    [Omarchy A](https://github.com/OrchardLinux/omarchy-a) (splitting the
+    device's storage first), and later starts the installed system;
+  - it is the command line (`orchard`) too: the same building blocks for
+    scripts and development. Its documentation is in [`docs/`](docs/README.md).
+- **orchard**, the command line on its own, without the window, for computers
+  without a display.
 
 They build on [orchard](https://github.com/OrchardLinux/orchard), which holds
 what runs on the device. macOS (Apple Silicon and Intel) and Linux (x86_64 and
@@ -76,13 +83,14 @@ aarch64).
 | `TODO.md` | What is decided but not done |
 | `companion` | The iPad app that splits the storage, with its helper |
 | `crates/inapp`, `ios-installer` | The installer that runs on the device itself: its engine, app and helper ([`ios-installer/README.md`](ios-installer/README.md)) |
-| `packaging` | Release builds, stamping (`stamp.py`) and `install.sh` |
+| `packaging` | Release builds, promotion, and a distribution's `install.sh` (`distribution-install.sh`) |
 | `vendor` | Patched or pinned third-party code (see each `PATCHED.md`) |
 
 ## Build
 
 ```sh
-cargo build --release -p orchard-installer-app   # orchard-installer and orchard-launcher
+cargo build --release -p orchard-installer-app   # orchard-app, the app (published as orchard)
+cargo build --release -p orchard-cli             # orchard, the command line on its own
 cargo test --workspace
 ```
 
@@ -91,7 +99,7 @@ FreeType, ALSA and OpenSSL headers for the windows
 (`packaging/linux/Containerfile` lists the packages); the command line alone
 needs none of them, and nothing needs libusb. The companion needs Xcode (`companion/build.sh`). Release artifacts:
 `packaging/build-macos.sh`, `packaging/build-linux.sh <arch>` (Podman) and
-`packaging/package-linux.sh <arch>`, then `packaging/stamp.py` per distribution.
+`packaging/package-linux.sh <arch>`.
 
 ## License
 

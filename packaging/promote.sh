@@ -1,7 +1,7 @@
 #!/bin/bash
 # Promotes a build to a release: the same files, with the release's version
 # written into every program's version slot (packaging/set-version.sh) and
-# into the apps' Info.plist, the macOS programs and apps signed again ad hoc
+# into the app's Info.plist, the macOS programs and apps signed again ad hoc
 # as packaging signed them, the archives packed again. Nothing is compiled.
 # FROM is a nightly's files (or a run's builds) as the release workflow
 # publishes them, checked against their SHA256SUMS first; OUT receives the
@@ -12,10 +12,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 version=${1:?usage: promote.sh VERSION FROM OUT} from=${2:?} out=${3:?}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "promote.sh: unexpected version '$version'" >&2; exit 1; }
-programs=(orchard-macos orchard-linux-x86_64 orchard-linux-aarch64
-          orchard-installer-linux-x86_64 orchard-installer-linux-aarch64)
+# The command line on its own, and the app (its Linux archives and macOS bundle).
+programs=(orchard-macos orchard-linux-x86_64 orchard-linux-aarch64)
 archives=(Orchard-linux-x86_64.tar.gz Orchard-linux-aarch64.tar.gz)
-apps=(Orchard-Installer-macOS.zip Orchard-macOS.zip)
+apps=(Orchard-macOS.zip)
 files=("${programs[@]}" "${archives[@]}" "${apps[@]}" BUILD)
 
 # Every file, unchanged since its build.
@@ -41,7 +41,7 @@ codesign --verify --strict "$out/orchard-macos"
 for archive in "${archives[@]}"; do
   rm -rf "$work/tar" && mkdir "$work/tar"
   tar -C "$work/tar" -xzpf "$from/$archive"
-  "$here/set-version.sh" "$version" "$work/tar/orchard-launcher"
+  "$here/set-version.sh" "$version" "$work/tar/orchard"
   tar -C "$work/tar" -czf "$out/$archive" .
 done
 
