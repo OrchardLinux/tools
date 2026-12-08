@@ -1083,6 +1083,34 @@ impl ProvedIdentity {
     pub fn binding(&self) -> &IdentityBinding {
         &self.identity
     }
+
+    pub(crate) fn validate_for(
+        &self,
+        binding: &RunBinding,
+        expected_route: EntryRoute,
+    ) -> Result<IdentityBinding> {
+        if evidence_route(&self.evidence) != expected_route {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the proved identity belongs to another recovery route",
+            ));
+        }
+        let identity = identity_binding(binding, &self.evidence)?;
+        if identity != self.identity {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the proved recovery identity changed",
+            ));
+        }
+        Ok(identity)
+    }
+
+    pub(crate) fn linux_boot_id(&self) -> Option<&str> {
+        match &self.evidence {
+            IdentityEvidence::Linux(evidence) => Some(&evidence.boot_id),
+            _ => None,
+        }
+    }
 }
 
 pub fn ios_identity(binding: &RunBinding, evidence: &IosSessionEvidence) -> Result<ProvedIdentity> {
