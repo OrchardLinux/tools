@@ -247,7 +247,8 @@ pub fn choose_distribution(installer: &Installer, selected: usize, channel: Chan
     }
     let system = &flow.systems[selected.min(flow.systems.len() - 1)];
     // The system: a Select of orchard's list, or the one a link names.
-    next = next.gap(px(12.));
+    // As the Options dialog spaces its rows.
+    next = next.gap(px(20.));
     next = if flow.systems.len() == 1 {
         next.child(info_row("System", system.name.clone().into()))
     } else {
