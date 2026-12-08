@@ -708,7 +708,10 @@ impl Installer {
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
                 } else {
-                    strip = strip.child(place(&old, 0., 1. - e)).child(place(&current, 0., e));
+                    // The new look solid, the old fading out over it. gpui fades
+                    // each shape on its own: two half-faded drawings left the
+                    // device see-through mid-way, its layers showing through.
+                    strip = strip.child(place(&current, 0., 1.)).child(place(&old, 0., 1. - e));
                 }
             }
             _ => {
@@ -937,7 +940,19 @@ impl Installer {
         let column = screens::text_column(self, kind, cx);
         // The design's text column: 440 px beside the device, 816 px without it.
         let width = if device_view.visible { 440. } else { 816. };
-        body = body.child(div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column));
+        // The slide in whole screen pixels (fractions blur the text as it
+        // moves), and the fade as a cover in the window's colour going away:
+        // gpui fades each shape on its own, so fading the column itself
+        // blended its overlapping boxes wrong for a moment.
+        let scale = window.scale_factor();
+        let dx = (dx * scale).round() / scale;
+        let mut slot = div().w(px(width)).flex_none().relative().left(px(dx)).child(column);
+        if opacity < 1. {
+            let mut cover = c(WINDOW);
+            cover.a = 1. - opacity;
+            slot = slot.child(div().absolute().left(px(-40.)).right(px(-40.)).top(px(-40.)).bottom(px(-40.)).bg(cover));
+        }
+        body = body.child(slot);
         IN_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
         let overlay = screens::overlay(self, cx);
         IN_DIALOG.store(false, std::sync::atomic::Ordering::Relaxed);
