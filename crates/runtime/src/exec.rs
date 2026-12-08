@@ -81,8 +81,10 @@ pub struct Executor {
     release: Arc<Mutex<Option<Release>>>,
     /// The release's manifest for the 32-bit boards, once read.
     release_arm: Arc<Mutex<Option<Release>>>,
-    /// Where the release index is: the published one, or a local build's.
-    index: String,
+    /// Where the release index is: the published one, a local build's, or
+    /// a system of orchard's list and its channel (`system:` + repository
+    /// `#` channel, read when the release is), as the user chose it.
+    index: Arc<Mutex<String>>,
     /// A companion built into a directory, until the installer embeds it.
     companion: Option<PathBuf>,
     /// The built overlay and the token in it.
@@ -128,7 +130,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: String::new(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -216,7 +218,7 @@ impl Executor {
                 let tools = self.orchard_tools()?;
                 self.download(&tools.pongo)?;
                 self.download(&tools.m1n1)?;
-                if self.index.is_empty() {
+                if self.index().is_empty() {
                     return Ok(());
                 }
                 let rel = match board {
@@ -486,7 +488,7 @@ impl Executor {
             return Ok(t.clone());
         }
         // The launcher starts with what it has and refreshes in the background.
-        let t = if self.index.is_empty() {
+        let t = if self.index().is_empty() {
             let me = self.clone();
             let orchard = self.orchard.lock().expect("orchard lock").clone();
             crate::orchard_tools::latest(&self.cache, &orchard, move |r| {
@@ -569,14 +571,14 @@ impl Executor {
         let dir = match &self.explicit_data {
             Some(dir) => dir.clone(),
             None => {
-                let built_on = match self.index.is_empty() {
+                let built_on = match self.index().is_empty() {
                     true => None,
                     false => self.release()?.board_data,
                 };
                 let receipt = match built_on {
                     Some(receipt) => receipt,
                     None => {
-                        if !self.index.is_empty() {
+                        if !self.index().is_empty() {
                             eprintln!("board data: the release names no orchard release it was built on; using orchard's newest");
                         }
                         self.orchard_tools()?.board_data
@@ -627,19 +629,41 @@ impl Executor {
         Ok(dir)
     }
 
-    /// The release index to install from (the stamp's).
-    pub fn with_index(mut self, url: &str) -> Executor {
-        self.index = url.to_owned();
+    /// The release index to install from.
+    pub fn with_index(self, url: &str) -> Executor {
+        *self.index.lock().expect("index lock") = url.to_owned();
         self
+    }
+
+    /// Where the release index is, as set (empty: no system chosen yet).
+    pub fn index(&self) -> String {
+        self.index.lock().expect("index lock").clone()
+    }
+
+    /// The system the user chose: its release from now on, and everything
+    /// read from the one before forgotten (shared by every clone).
+    pub fn set_system(&self, repository: &str, channel: orchard_flow::Channel) {
+        let index = crate::distributions::index_ref(repository, channel);
+        let mut slot = self.index.lock().expect("index lock");
+        if *slot == index {
+            return;
+        }
+        *slot = index;
+        drop(slot);
+        *self.release.lock().expect("release lock") = None;
+        *self.release_arm.lock().expect("release lock") = None;
+        self.kernel.lock().expect("kernel lock").clear();
+        *self.tools.lock().expect("tools lock") = None;
+        *self.data.lock().expect("data lock") = None;
     }
 
     /// Installs a local release build instead of the published one: its
     /// directory (with `index.toml`), or its `index.toml`. Files are read
     /// where they are and checked like downloads.
-    pub fn with_local_release(mut self, path: &Path) -> Result<Executor> {
+    pub fn with_local_release(self, path: &Path) -> Result<Executor> {
         let path = std::fs::canonicalize(path).map_err(|e| Error::from(e).context(path.display()))?;
         let index = if path.is_dir() { path.join("index.toml") } else { path };
-        self.index = format!("file://{}", index.display());
+        *self.index.lock().expect("index lock") = format!("file://{}", index.display());
         Ok(self)
     }
 
@@ -669,13 +693,16 @@ impl Executor {
         if let Some(rel) = slot.as_ref() {
             return Ok(rel.clone());
         }
-        if self.index.is_empty() {
-            return Err(Error::new(Code::InvalidInput, "this installer has no release to install (it isn't stamped)"));
+        let index_ref = self.index();
+        if index_ref.is_empty() {
+            return Err(Error::new(Code::InvalidInput, "no system is chosen to install"));
         }
-        let index = match self.index.strip_prefix("file://") {
+        // A system of orchard's list: its channel's index, looked up now.
+        let at = crate::distributions::resolve(&index_ref)?;
+        let index = match at.strip_prefix("file://") {
             Some(path) => std::fs::read(path).map_err(|e| Error::from(e).context(path))?,
             None => {
-                let mut http = Http::probe(&self.index, TIMEOUT)?;
+                let mut http = Http::probe(&at, TIMEOUT)?;
                 let size = http.size() as usize;
                 http.fetch(0, size)?
             }
@@ -684,11 +711,11 @@ impl Executor {
         // A release's manifest given itself is read as it is; an index pins
         // the one to read.
         let mut rel = if release::is_release(&text) {
-            release::parse_release(&text, release::base_of(&self.index))?
+            release::parse_release(&text, release::base_of(&at))?
         } else {
             let manifest = match arm {
-                true => release::parse_index_arm(&text, release::base_of(&self.index))?,
-                false => release::parse_index(&text, release::base_of(&self.index))?,
+                true => release::parse_index_arm(&text, release::base_of(&at))?,
+                false => release::parse_index(&text, release::base_of(&at))?,
             };
             let bytes = get(&manifest)?;
             let text = String::from_utf8(bytes).map_err(|_| Error::new(Code::Format, "release is not UTF-8"))?;
@@ -698,7 +725,7 @@ impl Executor {
         // platforms' layers, the install tools, the board data, the
         // loaders), so they fit each other and the device gets that Orchard.
         // A local release build that carries its own installs as it was built.
-        let carries_own = self.index.starts_with("file://") && !rel.platforms.is_empty() && rel.install_tools.is_some();
+        let carries_own = at.starts_with("file://") && !rel.platforms.is_empty() && rel.install_tools.is_some();
         if !carries_own {
             let build = self.orchard_build(arm)?;
             rel.platforms = build.platforms;

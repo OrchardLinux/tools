@@ -91,6 +91,11 @@ pub enum ScreenKind {
     Launching,
     ChooseSystem,
     NothingInstalled,
+    /// The one app's Found: Install, or Start a system.
+    InstallOrStart,
+    /// The one app's "Choose a system": which system to install, and its
+    /// channel.
+    ChooseDistribution,
 }
 
 /// What the window shows for `flow`: Welcome until Get started, the "more
@@ -103,6 +108,15 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
     }
     if flow.refusing() {
         return view(app, &State::Several { devices: Vec::new() });
+    }
+    let app = flow.app_for(app);
+    if flow.asks_install_or_start() {
+        if let State::Found { device, confirm_skip: false, restart: false, .. } = &flow.state {
+            if device.support != crate::Support::Unsupported {
+                let (device, _) = view_with(app, &flow.options, &flow.state);
+                return (device, ScreenKind::InstallOrStart);
+            }
+        }
     }
     view_with(app, &flow.options, &flow.state)
 }
@@ -201,6 +215,7 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         S::Launching { .. } => (lit(m, G::Spinner), ScreenKind::Launching),
         S::ChooseSystem { .. } => (lit(m, G::None), ScreenKind::ChooseSystem),
         S::NothingInstalled { .. } => (off(m), ScreenKind::NothingInstalled),
+        S::ChooseDistribution { .. } => (lit(m, G::None), ScreenKind::ChooseDistribution),
     }
 }
 

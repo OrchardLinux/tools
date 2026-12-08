@@ -12,6 +12,7 @@ pub mod channel;
 pub mod companion;
 pub mod demo;
 pub mod disk_file;
+pub mod distributions;
 pub mod driver;
 pub mod exec;
 pub mod flags;

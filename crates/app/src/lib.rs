@@ -9,6 +9,7 @@ mod guide;
 mod device;
 mod input;
 mod install_screens;
+mod one_app;
 mod screens;
 mod theme;
 
@@ -154,6 +155,15 @@ impl Observer for Bridge {
         }
         *self.latest.0.lock().unwrap() = Some(flow.clone());
     }
+    fn system(&mut self, system: &orchard_runtime::distributions::Distribution) {
+        assets::WORDMARK.set(system.wordmark.clone().map(String::into_bytes));
+        // The account form's defaults from its release, read off this thread.
+        std::thread::spawn(|| {
+            if let Some(rel) = EXECUTOR.get().and_then(|e| e.release().ok()) {
+                *SYSTEM_ACCOUNT.lock().unwrap() = Some((rel.account_user.unwrap_or_else(|| "user".into()), rel.account_pin));
+            }
+        });
+    }
     fn quit(&mut self) {
         // This runs on the driver's thread. exit() here would run the GL
         // driver's teardown while the main thread still draws (a crash on
@@ -286,10 +296,34 @@ struct Shown {
 }
 
 const DEVICE_MILLIS: f32 = 420.;
+
+/// The window's options as the window was started: the system a link
+/// names (`--system`), if any; unset in the launcher and with `--local`.
+static LINK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The chosen system's account user and whether it wants a PIN, once its
+/// release was read (the account form's defaults).
+static SYSTEM_ACCOUNT: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+impl Installer {
+    /// "Orchard", and the system once it is chosen or a link names it.
+    fn window_title(&self) -> SharedString {
+        if !self.flow.one_app {
+            return self.title.clone();
+        }
+        match self.flow.system.is_some() || self.flow.only_system.is_some() {
+            true => format!("Orchard — {}", orchard_flow::system_name()).into(),
+            false => "Orchard".into(),
+        }
+    }
+}
 const CONTENT_MILLIS: f32 = 260.;
 
 pub struct Installer {
+    /// Which program's flow runs now: the user's choice in the one app.
     app: orchard_flow::App,
+    /// The program this window is (the one app's is the installer's).
+    program: orchard_flow::App,
     flow: Flow,
     events: Sender<Event>,
     started: Instant,
@@ -315,6 +349,8 @@ pub struct Installer {
     pub details_open: bool,
     pub details: Tween,
     pub details_scroll: gpui::ScrollHandle,
+    /// "Choose a system"'s and "Start a system"'s list, when it scrolls.
+    pub systems_scroll: gpui::ScrollHandle,
     pub details_seen: std::cell::Cell<usize>,
     /// 3.2e: the Details dialog, opened by the (i) beside 3.2's subtitle.
     pub details_info: bool,
@@ -823,7 +859,7 @@ impl Installer {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             // Where the window manager draws its own title bar (Linux with
             // server-side decorations), the title isn't shown a second time.
-            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.title.clone()));
+            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.window_title()));
         let visual = div()
             .w(px(360.))
             .h_full()
@@ -973,31 +1009,15 @@ fn options(app: Kind) -> Options {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(Into::into);
     // --launcher: the Orchard launcher (start an installed system) instead.
     let mut options = Options::new(app);
-    // The installer's distro: its stamp (name, wordmark, release index). A debug
-    // build also takes --index URL, --name NAME and --wordmark SVG, for development.
-    if app == Kind::Installer {
-        let stamp = orchard_runtime::stamp::read();
-        if let Some(stamp) = &stamp {
-            orchard_flow::set_system_name(&stamp.name);
-            if let Some(wordmark) = &stamp.wordmark {
-                let _ = assets::WORDMARK.set(wordmark.clone().into_bytes());
-            }
-            options.index = Some(stamp.index.clone());
-        } else if cfg!(debug_assertions) {
-            options.index = args.iter().position(|a| a == "--index").and_then(|i| args.get(i + 1)).cloned();
-            if let Some(name) = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)) {
-                orchard_flow::set_system_name(name);
-            }
-            if let Some(file) = args.iter().position(|a| a == "--wordmark").and_then(|i| args.get(i + 1)) {
-                if let Ok(svg) = std::fs::read(file) {
-                    let _ = assets::WORDMARK.set(svg);
-                }
-            }
-        } else if !args.iter().any(|a| a == "--local") {
-            eprintln!("This installer isn't stamped with a system to install.");
-            std::process::exit(1);
-        }
-        let _ = STAMP.set(stamp);
+    // The one app: the system is chosen in the window from orchard's list;
+    // a link names one (`--system`), with its channel (`--channel`). A local
+    // release build (`--local`) installs that build, as before.
+    if app == Kind::Installer && !args.iter().any(|a| a == "--local") {
+        let text = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+        options.one_app = true;
+        options.system = text("--system");
+        options.channel = text("--channel").as_deref().and_then(orchard_flow::Channel::parse);
+        let _ = LINK.set(options.system.clone());
     }
     options.data = value("--data");
     options.local = value("--local");
@@ -1085,7 +1105,7 @@ pub fn run(app: Kind) {
     if let Some(rel) = &release {
         orchard_flow::set_system_name(&rel.name);
     }
-    let title: SharedString = if launcher { "Orchard".into() } else { format!("Orchard Installer — {}", orchard_flow::system_name()).into() };
+    let title: SharedString = if launcher || LINK.get().is_some() { "Orchard".into() } else { format!("Orchard — {}", orchard_flow::system_name()).into() };
     let pin = release.as_ref().is_none_or(|r| r.account_pin);
     let username: SharedString = release.and_then(|r| r.account_user).unwrap_or_else(|| "user".into()).into();
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
@@ -1148,6 +1168,12 @@ pub fn run(app: Kind) {
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
                         } else if let Some(flow) = next {
+                            installer.app = flow.app_for(installer.program);
+                            // The chosen system's account defaults, once its release was read.
+                            if let Some((user, pin)) = SYSTEM_ACCOUNT.lock().unwrap().take() {
+                                installer.username = user.into();
+                                installer.pin = pin;
+                            }
                             installer.flow = flow;
                             cx.notify();
                         } else if setup {
@@ -1159,14 +1185,17 @@ pub fn run(app: Kind) {
                     }
                 })
                 .detach();
-                // The installer's window opens with Welcome.
-                if !launcher {
+                // A link that names a system opens with its Welcome.
+                let welcome = !launcher && LINK.get().is_some_and(Option::is_some);
+                if welcome {
                     let _ = handle.events.send(Event::Welcome);
                 }
+                let program = if launcher { orchard_flow::App::Launcher } else { orchard_flow::App::Installer };
                 Installer {
-                    app: if launcher { orchard_flow::App::Launcher } else { orchard_flow::App::Installer },
+                    app: program,
+                    program,
                     // Welcome from the first frame, before the driver's answer.
-                    flow: Flow { welcome: !launcher, ..Flow::new() },
+                    flow: Flow { welcome, one_app: !launcher && LINK.get().is_some(), ..Flow::new() },
                     events: handle.events.clone(),
                     started: Instant::now(),
                     title: title.clone(),
@@ -1180,6 +1209,7 @@ pub fn run(app: Kind) {
                     details_open: false,
                     details: Tween::new(0., 220.),
                     details_scroll: gpui::ScrollHandle::new(),
+                    systems_scroll: gpui::ScrollHandle::new(),
                     details_seen: std::cell::Cell::new(0),
                     details_info: false,
                     copied_at: None,

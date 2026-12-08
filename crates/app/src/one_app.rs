@@ -1,0 +1,209 @@
+//! The one app's own screens (installer-app.pen, the rows above the
+//! installer's): Found asks Install or Start a system, "Choose a system"
+//! picks a system of orchard's list and its channel, and the launcher's
+//! screens lead into installing. Built only from the file's components:
+//! List and System Row, Setting Row with the Segmented switch, Info Row.
+use crate::screens::{badge, column, kind, mode_word, model_text, paragraph, pressable, primary, secondary, title, waiting_line};
+use crate::theme::*;
+use crate::Installer;
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, SharedString};
+use orchard_flow::{Channel, Device, Event, State, UsbMode};
+
+/// The List component: 342 wide; past its height it scrolls and ends
+/// mid-row, with the floating scrollbar.
+const LIST_MAX: f32 = 225.;
+/// System Row: 6 px above and below 20 px of text, as tall as the switch.
+const ROW: f32 = 32.;
+const ROW_GAP: f32 = 2.;
+const INSET: f32 = 4.;
+
+/// System Row: the check first on the selected row, the space for it on the others.
+fn system_row(i: usize, name: SharedString, selected: bool, event: Event, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
+    let check = if selected { crate::screens::icon("check", 14., c(BLUE)) } else { div().w(px(14.)).h(px(14.)) };
+    let row = div()
+        .id(("system-row", i))
+        .w_full()
+        .h(px(ROW))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .px(px(12.))
+        .text_size(px(14.))
+        .child(check.flex_none())
+        .child(div().flex_1().min_w(px(0.)).truncate().child(name));
+    let row = if selected {
+        row.bg(ca(0x7aa2f726)).text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD)
+    } else {
+        row.text_color(c(TEXT)).cursor_pointer()
+    };
+    pressable(row, |s| s.border_1().border_color(c(BLUE)), cx, move |this, _, _| this.send(event.clone()))
+}
+
+/// The List: rows of System Row in a framed, inset panel.
+fn list(rows: Vec<(SharedString, bool, Event)>, installer: &Installer, cx: &mut Context<Installer>) -> Div {
+    let n = rows.len() as f32;
+    let content = n * ROW + (n - 1.).max(0.) * ROW_GAP;
+    // Inside the frame (1 px) and the inset.
+    let room = LIST_MAX - 2. - 2. * INSET;
+    let scrolls = content > room;
+    let mut inner = div().id("systems").w_full().flex().flex_col().gap(px(ROW_GAP));
+    if scrolls {
+        inner = inner.h(px(room)).overflow_y_scroll().track_scroll(&installer.systems_scroll).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
+    }
+    for (i, (name, selected, event)) in rows.into_iter().enumerate() {
+        inner = inner.child(system_row(i, name, selected, event, cx));
+    }
+    let mut frame = div().relative().w_full().p(px(INSET)).bg(c(0x16161e)).border_1().border_color(c(PANEL_LINE)).child(inner);
+    if scrolls {
+        // Floating over the rows, 3 px from the edge: no room is kept for it.
+        let track = LIST_MAX - 2. - 12.;
+        let thumb = (track * room / content).max(24.);
+        let max = (content - room).max(1.);
+        let scrolled = (-f32::from(installer.systems_scroll.offset().y)).clamp(0., max);
+        let top = 6. + (track - thumb) * scrolled / max;
+        frame = frame.child(div().absolute().right(px(3.)).top(px(top)).w(px(3.)).h(px(thumb)).rounded(px(2.)).bg(c(0x3b4261)));
+    }
+    frame
+}
+
+/// The Segmented switch: one choice selected, the others muted.
+fn segmented(choices: Vec<(&'static str, &'static str, bool, Event)>, cx: &mut Context<Installer>) -> Div {
+    let mut frame = div().flex().flex_row().border_1().border_color(c(0x3b4261));
+    for (at, (id, label, selected, event)) in choices.into_iter().enumerate() {
+        // As wide as its bold form, so choosing another moves nothing.
+        let text = div()
+            .relative()
+            .child(div().opacity(0.).font_weight(FontWeight::SEMIBOLD).child(label))
+            .child(div().absolute().left(px(0.)).top(px(0.)).size_full().flex().items_center().justify_center().child(label));
+        let mut el = div().id(id).px(px(12.)).py(px(6.)).text_size(px(14.)).child(text);
+        if at > 0 {
+            el = el.border_l_1().border_color(c(0x3b4261));
+        }
+        el = if selected { el.bg(ca(0x7aa2f726)).text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD) } else { el.text_color(c(MUTED)).cursor_pointer() };
+        if !selected {
+            el = pressable(el, crate::screens::link_ring, cx, move |this, _, _| this.send(event.clone()));
+        }
+        frame = frame.child(el);
+    }
+    frame
+}
+
+/// Setting Row: the label (inset 5 px, as the switch's border and padding
+/// set its text in) and the setting at the far end.
+fn setting_row(label: &'static str, value: Div) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .justify_between()
+        .items_center()
+        .gap(px(16.))
+        .child(div().px(px(5.)).text_size(px(14.)).text_color(c(TEXT)).child(label))
+        .child(value)
+}
+
+/// Info Row: a label and its value, where there is nothing to choose.
+fn info_row(label: &'static str, value: SharedString) -> Div {
+    div()
+        .w_full()
+        .h(px(ROW))
+        .flex()
+        .flex_row()
+        .justify_between()
+        .items_center()
+        .gap(px(16.))
+        .text_size(px(14.))
+        .text_color(c(TEXT))
+        .child(div().child(label))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+}
+
+fn actions() -> Div {
+    div().flex().flex_row().items_center().gap(px(12.))
+}
+
+/// Found (one app): the device, then Install or Start a system.
+pub fn install_or_start(device: &Device, mode: UsbMode, cx: &mut Context<Installer>) -> AnyElement {
+    let (name, _) = kind(device);
+    let mut line = div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(model_text(device))).child(badge("supported", BLUE));
+    if let Some(word) = mode_word(mode) {
+        line = line.child(badge(word, AMBER));
+    }
+    column()
+        .child(div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line))
+        .child(actions().child(primary("install", "Install", 18., 9., Event::Install, cx)).child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx)))
+        .into_any_element()
+}
+
+/// "Choose a system": the list (an Info Row for a single system), the
+/// version where the system has more than one channel, Continue.
+pub fn choose_distribution(installer: &Installer, selected: usize, channel: Channel, cx: &mut Context<Installer>) -> AnyElement {
+    let flow = &installer.flow;
+    let seconds = installer.started.elapsed().as_secs_f32();
+    let mut next = div().w(px(342.)).flex().flex_col();
+    if flow.systems.is_empty() {
+        let waiting = match &flow.systems_problem {
+            Some(_) => "Can't reach orchard's list of systems. Trying again…",
+            None => "Getting the list of systems…",
+        };
+        next = next.child(waiting_line(waiting, seconds));
+        return column().child(title("Choose a system")).child(next).into_any_element();
+    }
+    let system = &flow.systems[selected.min(flow.systems.len() - 1)];
+    next = if flow.systems.len() == 1 {
+        next.gap(px(12.)).child(info_row("System", system.name.clone().into()))
+    } else {
+        let rows = flow.systems.iter().enumerate().map(|(i, s)| (SharedString::from(s.name.clone()), i == selected, Event::SelectDistribution(i))).collect();
+        next.gap(px(16.)).child(list(rows, installer, cx))
+    };
+    if system.channels.len() > 1 {
+        let choices = [("channel-stable", "Stable", Channel::Stable), ("channel-dev", "Dev", Channel::Dev)]
+            .into_iter()
+            .filter(|(_, _, ch)| system.channels.contains(ch))
+            .map(|(id, label, ch)| (id, label, ch == channel, Event::SetChannel(ch)))
+            .collect();
+        next = next.child(setting_row("Version", segmented(choices, cx)));
+    }
+    column()
+        .child(title("Choose a system"))
+        .child(next)
+        .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)))
+        .into_any_element()
+}
+
+/// "Start a system" (the launcher's list in the one app): the installed
+/// systems, Start, and Install a new system.
+pub fn start_a_system(installer: &Installer, entries: &[orchard_flow::Entry], selected: usize, cx: &mut Context<Installer>) -> AnyElement {
+    let rows = entries.iter().enumerate().map(|(i, e)| (SharedString::from(e.title.clone()), i == selected, Event::SelectEntry(i))).collect();
+    column()
+        .child(title("Start a system"))
+        .child(div().w(px(342.)).flex().flex_col().gap(px(12.)).child(list(rows, installer, cx)))
+        .child(actions().child(primary("start", "Start", 18., 9., Event::Continue, cx)).child(secondary("install-new", "Install a new system", 16., 9., Event::Install, cx)))
+        .into_any_element()
+}
+
+/// Nothing installed (one app): Install a system.
+pub fn nothing_installed(device: &Device, cx: &mut Context<Installer>) -> AnyElement {
+    column()
+        .child(title(format!("Nothing installed on this {}", kind(device).0)))
+        .child(div().w(px(342.)).child(paragraph("Install a system to get started.")))
+        .child(actions().child(primary("install-system", "Install a system", 18., 9., Event::Install, cx)))
+        .into_any_element()
+}
+
+/// The one app's screens, where the state is one of them.
+pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option<AnyElement> {
+    if !installer.flow.one_app {
+        return None;
+    }
+    let state = installer.flow.state.clone();
+    Some(match &state {
+        State::Found { device, mode, confirm_skip: false, restart: false } if installer.flow.asks_install_or_start() => install_or_start(device, *mode, cx),
+        State::ChooseDistribution { selected, channel, .. } => choose_distribution(installer, *selected, *channel, cx),
+        State::ChooseSystem { entries, selected, .. } => start_a_system(installer, entries, *selected, cx),
+        State::NothingInstalled { device } => nothing_installed(device, cx),
+        _ => return None,
+    })
+}

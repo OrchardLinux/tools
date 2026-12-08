@@ -403,7 +403,7 @@ pub fn paragraph(text: impl Into<SharedString>) -> Div {
     div().w_full().text_size(px(14.)).line_height(px(21.)).text_color(c(SUBTITLE)).child(text.into())
 }
 
-fn kind(device: &Device) -> (&'static str, &'static str) {
+pub(crate) fn kind(device: &Device) -> (&'static str, &'static str) {
     match device.model {
         Model::IpadHome | Model::IpadNoHome => ("iPad", "iPadOS"),
         Model::IphoneHome | Model::IphoneNoHome => ("iPhone", "iOS"),
@@ -412,7 +412,7 @@ fn kind(device: &Device) -> (&'static str, &'static str) {
 
 /// The model, with the version where the device told it: "iPad (6th
 /// generation) · iPadOS 16.5".
-fn model_text(device: &Device) -> String {
+pub(crate) fn model_text(device: &Device) -> String {
     match device.os {
         OsVersion::Exact(version) => format!("{} · {} {version}", device.name, kind(device).1),
         _ => device.name.clone(),
@@ -420,7 +420,7 @@ fn model_text(device: &Device) -> String {
 }
 
 /// The mode a found device is in, as its badge says it; none while iOS runs.
-fn mode_word(mode: UsbMode) -> Option<&'static str> {
+pub(crate) fn mode_word(mode: UsbMode) -> Option<&'static str> {
     Some(match mode {
         UsbMode::Normal => return None,
         UsbMode::Dfu => "DFU mode",
@@ -439,7 +439,7 @@ pub fn status(text: impl Into<SharedString>, seconds: f32) -> Div {
 }
 
 /// What the window waits for, with a small spinner.
-fn waiting_line(text: impl Into<SharedString>, seconds: f32) -> Div {
+pub(crate) fn waiting_line(text: impl Into<SharedString>, seconds: f32) -> Div {
     div().flex().flex_row().items_center().gap(px(10.)).child(crate::device::ring(16., seconds)).child(div().text_size(px(14.)).text_color(c(MUTED)).child(text.into()))
 }
 
@@ -461,7 +461,7 @@ fn welcome(cx: &mut Context<Installer>) -> Div {
 fn wordmark() -> Div {
     const WIDTH: f32 = 520.;
     let shape = crate::assets::WORDMARK.get().and_then(|svg| {
-        let text = String::from_utf8_lossy(svg);
+        let text = String::from_utf8_lossy(&svg);
         let numbers: Vec<f32> = text.split("viewBox=\"").nth(1)?.split('"').next()?.split_whitespace().filter_map(|n| n.parse().ok()).collect();
         match numbers.as_slice() {
             [_, _, w, h] if *w > 0. && *h > 0. => Some(h / w),
@@ -569,7 +569,7 @@ fn board_notice(name: &str) -> Div {
 
 /// Rows 2 to 4 (and the launcher's 14.2, 14.3): one device, in whatever
 /// mode it is in; `view` says what comes next.
-fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
+fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
     let (name, os) = kind(device);
     let sys = orchard_flow::system_name();
     if view.next == Next::VersionUnsupported {
@@ -580,7 +580,15 @@ fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView
     if let Some(word) = mode_word(mode) {
         line = line.child(badge(word, AMBER));
     }
-    let mut header = div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line);
+    // The one app: the device was found already, and the system chosen;
+    // this is the step that makes room for it.
+    let room = matches!(view.next, Next::RoomAfterRestart | Next::RoomWithHelperApp | Next::RoomGuided | Next::RoomFromDfu);
+    let make_room = one_app && room;
+    let mut header = if make_room {
+        div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Make room for {sys}")))
+    } else {
+        div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line)
+    };
     if view.version_question {
         header = header.child(version_question(device, cx));
     }
@@ -606,7 +614,11 @@ fn found(app: orchard_flow::App, device: &Device, mode: UsbMode, view: FoundView
         Next::LinuxSteps => ("Put it in DFU mode".into(), format!("Linux is running, so use the buttons: it cannot enter DFU mode by itself.")),
         Next::VersionUnsupported => unreachable!("shown above"),
     };
-    let mut next = div().w_full().flex().flex_col().gap(px(10.)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(heading)).child(paragraph(body));
+    let mut next = div().w_full().flex().flex_col().gap(px(10.));
+    if !make_room {
+        next = next.child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(heading));
+    }
+    next = next.child(paragraph(body));
     if view.can_skip {
         next = next.child(paragraph("If you have done this before, you can skip this step."));
     }
@@ -1165,6 +1177,9 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         let rows: Vec<(String, String)> = installer.flow.others.iter().map(|o| (o.name.clone(), o.mode.clone())).collect();
         return several(&rows, installer.app, installer.flow.in_use(), installer.started.elapsed().as_secs_f32()).into_any_element();
     }
+    if let Some(screen) = crate::one_app::text_column(installer, cx) {
+        return screen;
+    }
     if installer.app == orchard_flow::App::Launcher {
         if let Some(screen) = launcher_column(installer, cx) {
             return screen;
@@ -1177,7 +1192,7 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         (State::Connect, _) => connect(installer.flow.unresponsive, installer.started.elapsed().as_secs_f32()).into_any_element(),
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
-            found(installer.app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
+            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
         }
         (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {

@@ -104,12 +104,38 @@ fn env_layout(omarchy_gb: u32) -> Layout {
     }
 }
 
+/// orchard's list as the demo has it: Omarchy A and Minimal Linux;
+/// ORCHARD_DEMO_SYSTEMS=N: the first N of fifteen, to see the list scroll.
+fn demo_systems() -> Vec<crate::distributions::Distribution> {
+    let names = [
+        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Linux"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora"), ("debian", "Debian"),
+        ("nixos", "NixOS"), ("archlinuxarm", "Arch Linux ARM"), ("alpine", "Alpine Linux"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"),
+        ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro"), ("omaphone", "Omaphone"), ("omdroid", "Omdroid"),
+    ];
+    let n: usize = std::env::var("ORCHARD_DEMO_SYSTEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, names.len());
+    let wordmark = include_str!("../../../packaging/omarchy-a-wordmark.svg");
+    names[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name))| crate::distributions::Distribution {
+            system: orchard_flow::System {
+                id: (*id).into(),
+                name: (*name).into(),
+                channels: if i == 0 { vec![orchard_flow::Channel::Stable, orchard_flow::Channel::Dev] } else { vec![orchard_flow::Channel::Stable] },
+            },
+            repository: format!("OrchardLinux/{id}"),
+            wordmark: (i == 0).then(|| wordmark.trim().to_owned()),
+        })
+        .collect()
+}
+
 /// Runs the flow against the script until the receiver closes.
-pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
+pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
     // Events due at a time, in order.
     let mut due: Vec<(Instant, Event)> = Vec::new();
     let at = |secs: f32| Instant::now() + Duration::from_secs_f32(secs);
-    let mut flow = Flow::new();
+    let mut flow = Flow { one_app, only_system: system, ..Flow::new() };
+    let systems = demo_systems();
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -243,6 +269,20 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                 Effect::BootEntry(_) => due.push((at(1.5), Event::EntryStarted)),
                 Effect::Quit => observer.quit(),
                 Effect::Fetch(asset) => due.push((at(0.5), Event::AssetReady(asset))),
+                Effect::FetchSystems => {
+                    // A link's system: its name and wordmark as the list comes in.
+                    if let Some(d) = next.only_system.as_ref().and_then(|id| systems.iter().find(|d| d.system.id == *id)) {
+                        orchard_flow::set_system_name(&d.system.name);
+                        observer.system(d);
+                    }
+                    due.push((at(0.8), Event::Systems(systems.iter().map(|d| d.system.clone()).collect())));
+                }
+                Effect::UseSystem(chosen) => {
+                    if let Some(d) = systems.iter().find(|d| d.system.id == chosen.id) {
+                        orchard_flow::set_system_name(&d.system.name);
+                        observer.system(d);
+                    }
+                }
                 _ => {}
             }
         }

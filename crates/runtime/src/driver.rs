@@ -27,8 +27,16 @@ pub struct Options {
     pub app: App,
     /// Board data to use instead of the release's own (development).
     pub data: Option<PathBuf>,
-    /// The release index (from the stamp).
+    /// The release index (a URL or file; development, tests).
     pub index: Option<String>,
+    /// The one app (the window): Found asks Install or Start a system, and
+    /// the system is chosen from orchard's list in the flow.
+    pub one_app: bool,
+    /// The system of orchard's list to install (`--system`): the one app
+    /// lists only it; the terminal installs it.
+    pub system: Option<String>,
+    /// Its channel (`--channel`); None: stable.
+    pub channel: Option<orchard_flow::Channel>,
     /// A local release build instead of the published one.
     pub local: Option<PathBuf>,
     /// A companion directory instead of the built-in one (development).
@@ -64,6 +72,9 @@ impl Options {
             app,
             data: None,
             index: None,
+            one_app: false,
+            system: None,
+            channel: None,
             local: None,
             companion: None,
             pongo: None,
@@ -127,6 +138,9 @@ pub trait Observer: Send + 'static {
     fn effect(&mut self, _effect: &Effect) {}
     /// Each USB event, before the flow sees it.
     fn usb(&mut self, _event: &Event) {}
+    /// The system chosen (or named) from orchard's list: its name and
+    /// wordmark for the window.
+    fn system(&mut self, _system: &crate::distributions::Distribution) {}
     /// Something that went wrong outside the flow (USB access).
     fn problem(&mut self, message: &str) {
         eprintln!("{message}");
@@ -151,8 +165,8 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
     let handle = Handle { events: tx.clone(), executor };
-    let app = options.app;
-    std::thread::spawn(move || crate::demo::run(app, observer, rx, tx));
+    let (app, one_app, system) = (options.app, options.one_app, options.system.clone());
+    std::thread::spawn(move || crate::demo::run(app, one_app, system, observer, rx, tx));
     Ok(handle)
 }
 
@@ -162,11 +176,32 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     crate::flags::log_active();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
+    // The terminal names its system: orchard's list says where it is.
+    let mut observer = observer;
+    let mut listed = Vec::new();
+    if let (false, Some(id)) = (options.one_app, &options.system) {
+        listed = crate::distributions::fetch(&executor)?;
+        let found = listed.iter().find(|d| d.system.id == *id).ok_or_else(|| {
+            let known: Vec<&str> = listed.iter().map(|d| d.system.id.as_str()).collect();
+            orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("orchard lists no system {id} (it lists {})", known.join(", ")))
+        })?;
+        let channel = options.channel.unwrap_or_default();
+        if !found.system.channels.contains(&channel) {
+            return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, channel.name())));
+        }
+        executor.set_system(&found.repository, channel);
+        orchard_flow::set_system_name(&found.system.name);
+        observer.system(found);
+    }
     let catalog = Catalog::open(&executor.data()?)?;
     executor.check_boot()?;
     let handle = Handle { events: tx.clone(), executor: executor.clone() };
     let driver = Driver {
         app: options.app,
+        one_app: options.one_app,
+        only_system: options.system.clone(),
+        channel: options.channel,
+        distributions: std::sync::Arc::new(std::sync::Mutex::new(listed)),
         fetch: options.fetch,
         live: options.live,
         only: options.only.clone(),
@@ -254,6 +289,11 @@ fn restart_linux(cache: std::path::PathBuf, location: Option<String>, events: Se
 
 struct Driver<O: Observer> {
     app: App,
+    one_app: bool,
+    only_system: Option<String>,
+    channel: Option<orchard_flow::Channel>,
+    /// orchard's list of systems, once read.
+    distributions: std::sync::Arc<std::sync::Mutex<Vec<crate::distributions::Distribution>>>,
     fetch: bool,
     live: bool,
     only: Option<crate::Only>,
@@ -310,6 +350,14 @@ impl<O: Observer> Driver<O> {
         if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
             self.observer.problem(&format!("failed: {event:?}"));
         }
+        // A link's system: its name and wordmark as soon as the list is in.
+        if let (true, Some(id), Event::Systems(_)) = (self.one_app, &self.only_system, &event) {
+            let list = self.distributions.lock().expect("distributions").clone();
+            if let Some(d) = list.iter().find(|d| d.system.id == *id) {
+                orchard_flow::set_system_name(&d.system.name);
+                self.observer.system(d);
+            }
+        }
         let (next, effects) = step(self.app, flow, event);
         // The Options' "Orchard version": what is fetched from here on is that Orchard's.
         self.executor.set_orchard(&next.options.orchard);
@@ -339,6 +387,39 @@ impl<O: Observer> Driver<O> {
                 continue;
             }
             match effect {
+                Effect::FetchSystems => {
+                    // Until it can be read: every 10 s, the screen says why meanwhile.
+                    let (executor, events, slot) = (self.executor.clone(), self.events.clone(), self.distributions.clone());
+                    std::thread::spawn(move || loop {
+                        match crate::distributions::fetch(&executor) {
+                            Ok(list) => {
+                                let systems = list.iter().map(|d| d.system.clone()).collect();
+                                *slot.lock().expect("distributions") = list;
+                                let _ = events.send(Event::Systems(systems));
+                                return;
+                            }
+                            Err(e) => {
+                                eprintln!("{} systems: {e} (trying again in 10 s)", crate::install::stamp());
+                                if events.send(Event::SystemsFailed(e.to_string())).is_err() {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_secs(10));
+                            }
+                        }
+                    });
+                }
+                Effect::UseSystem(ref chosen) => {
+                    let list = self.distributions.lock().expect("distributions").clone();
+                    match list.iter().find(|d| d.system.id == chosen.id) {
+                        Some(d) => {
+                            eprintln!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
+                            self.executor.set_system(&d.repository, chosen.channel);
+                            orchard_flow::set_system_name(&d.system.name);
+                            self.observer.system(d);
+                        }
+                        None => self.observer.problem(&format!("system {} is not in orchard's list", chosen.id)),
+                    }
+                }
                 Effect::Notify(text) => records::notify(&text),
                 Effect::RequestUsbAccess => {
                     let events = self.events.clone();
@@ -497,7 +578,7 @@ impl<O: Observer> Driver<O> {
                 effect if self.fetch => {
                     // Which tools: the ones of the helper and start in effect.
                     if effect == Effect::Fetch(orchard_flow::Asset::Palera1n) {
-                        self.executor.want(crate::exec::tools_of(self.app, &next));
+                        self.executor.want(crate::exec::tools_of(next.app_for(self.app), &next));
                     }
                     self.executor.run(&effect, next.state.device())
                 }
@@ -534,6 +615,9 @@ impl<O: Observer> Driver<O> {
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
         let mut start = Flow::new();
         start.options = self.app_options.clone();
+        start.one_app = self.one_app;
+        start.only_system = self.only_system.clone().filter(|_| self.one_app);
+        start.channel = self.channel;
         let mut flow = self.feed(start, Event::Started);
         // Linux: the user's account can't reach the device until the udev rule is in.
         if usb_access::needed() {
@@ -747,7 +831,7 @@ impl<O: Observer> Driver<O> {
                             self.observer.usb(&event);
                             // The companion and the install system are the installer's; the
                             // launcher leaves them alone (an installer may be running too).
-                            let installer = self.app == App::Installer;
+                            let installer = flow.app_for(self.app) == App::Installer;
                             if let (true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, &event) {
                                 let udid = watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone());
                                 // The token of the helper that runs there: the
