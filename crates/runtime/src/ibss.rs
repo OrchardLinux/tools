@@ -46,7 +46,7 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
         let _ = executor.events().send(Event::StartLog(lines.clone()));
     };
 
-    let catalog = Catalog::open(&executor.data()?)?;
+    let catalog = executor.catalog()?;
     let board = catalog.board(board)?;
     let chip = catalog.chip(board.chip)?;
     let store = Store::open(Some(executor.cache()))?;

@@ -245,7 +245,18 @@ pub fn prepare(options: Options) -> Result<PreparedDriver> {
 }
 
 fn open_prepared_catalog(executor: &Executor) -> Result<Catalog> {
-    Catalog::open(&executor.data()?)
+    executor.catalog()
+}
+
+fn authenticate_prepared_catalog(
+    executor: &Executor,
+    guard: Option<&InstallGuard>,
+) -> Result<Catalog> {
+    require_start_board_data(executor, guard)?;
+    let catalog = open_prepared_catalog(executor)?;
+    executor.check_boot()?;
+    require_start_board_data(executor, guard)?;
+    Ok(catalog)
 }
 
 fn start_prepared(state: PreparedState, observer: impl Observer) -> Result<Handle> {
@@ -255,10 +266,7 @@ fn start_prepared(state: PreparedState, observer: impl Observer) -> Result<Handl
         receiver: rx,
         executor,
     } = state;
-    require_start_board_data(&executor, options.install_guard.as_ref())?;
-    let catalog = open_prepared_catalog(&executor)?;
-    executor.check_boot()?;
-    require_start_board_data(&executor, options.install_guard.as_ref())?;
+    let catalog = authenticate_prepared_catalog(&executor, options.install_guard.as_ref())?;
     let handle = Handle { events: tx.clone(), executor: executor.clone(), install_guard: options.install_guard.clone() };
     let install_guard = options.install_guard.clone();
     let driver = Driver {
@@ -372,7 +380,7 @@ struct Driver<O: Observer> {
 /// board returns false so its ordinary proxy launch stays unchanged. A
 /// 32-bit board with incomplete data or another route fails closed.
 pub fn autonomous_capability(executor: &Executor, board: &str) -> Result<bool> {
-    let catalog = Catalog::open(&executor.data()?)?;
+    let catalog = executor.catalog()?;
     let found = catalog.board(board)?;
     let chip = catalog.chip(found.chip)?;
     if chip.architecture == "arm64" {
@@ -590,7 +598,7 @@ impl<O: Observer> Driver<O> {
                             // The chip from the board data, for what a failure says.
                             let soc = device
                                 .as_ref()
-                                .and_then(|d| Catalog::open(&executor.data().ok()?).and_then(|c| c.chip(c.board(&d.board)?.chip)).ok())
+                                .and_then(|d| executor.catalog().and_then(|c| c.chip(c.board(&d.board)?.chip)).ok())
                                 .map(|chip| chip.soc)
                                 .unwrap_or_default();
                             let ecid = device.as_ref().map(|d| d.id.0.clone());
@@ -1035,7 +1043,16 @@ mod prepared_tests {
         fs::create_dir_all(data.join("devices/test")).unwrap();
         fs::create_dir_all(data.join("chips")).unwrap();
         fs::create_dir_all(data.join("platforms")).unwrap();
-        fs::write(data.join("devices/test/device.toml"), b"fixture").unwrap();
+        fs::write(
+            data.join("devices/test/device.toml"),
+            b"schema = 1\n[device]\nprofile = \"test\"\nname = \"Test Board\"\napple_products = [\"Test1,1\"]\n[match.dfu]\nchip = 0x8010\nboard = 0x18\n[boot]\nentries = [\"checkra1n\"]\n[support]\nstatus = \"supported\"\n",
+        )
+        .unwrap();
+        fs::write(
+            data.join("chips/t8010.toml"),
+            b"cpid = 0x8010\nname = \"A10\"\nsoc = \"t8010\"\nstages = [\"iBSS\"]\nimage_format = \"im4p\"\n",
+        )
+        .unwrap();
         let asset = |name: &str| {
             format!(
                 "url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n",
@@ -1129,6 +1146,88 @@ mod prepared_tests {
         let state = prepared.take_state().unwrap();
         let catalog = open_prepared_catalog(&state.executor).unwrap();
         assert_eq!(catalog.root(), snapshot.root());
+        assert_eq!(catalog.board("test").unwrap().display_name, "Test Board");
+    }
+
+    #[test]
+    fn ordinary_prepared_start_uses_its_selected_path_catalog() {
+        let (_root, options, _index, _cache) = fixture();
+        let prepared = prepare(options).unwrap();
+        let state = prepared.state.as_ref().unwrap();
+        let catalog = authenticate_prepared_catalog(&state.executor, None).unwrap();
+        assert_eq!(catalog.board("test").unwrap().display_name, "Test Board");
+    }
+
+    #[test]
+    fn matching_durable_board_data_binding_passes_the_prepared_start_gate() {
+        let (root, options, _index, _cache) = fixture();
+        let mut prepared = prepare(options).unwrap();
+        let executor = prepared.executor();
+        let run = root.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot = executor.freeze_board_data(&run).unwrap();
+        let board_data = crate::external_resize::journal::BoardDataBinding::from(
+            snapshot.receipt(),
+        );
+        let binding = crate::external_resize::journal::test_run_binding(board_data);
+        let store = crate::external_resize::journal::Store::create(
+            &run.join("journal"),
+            binding,
+        )
+        .unwrap();
+        prepared
+            .set_install_guard(InstallGuard::board_data_store_for_test(store))
+            .unwrap();
+
+        let state = prepared.state.as_ref().unwrap();
+        let catalog = authenticate_prepared_catalog(
+            &state.executor,
+            state.options.install_guard.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(catalog.board("test").unwrap().display_name, "Test Board");
+    }
+
+    #[test]
+    fn guarded_workers_keep_authenticated_bytes_after_path_replacement() {
+        let (root, options, _index, _cache) = fixture();
+        let mut prepared = prepare(options).unwrap();
+        let executor = prepared.executor();
+        let run = root.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot = executor.freeze_board_data(&run).unwrap();
+        let guard = InstallGuard::pending_for_board_data_test(snapshot.receipt());
+        prepared.set_install_guard(guard).unwrap();
+        let state = prepared.state.as_ref().unwrap();
+        let catalog = authenticate_prepared_catalog(
+            &state.executor,
+            state.options.install_guard.as_ref(),
+        )
+        .unwrap();
+
+        let member = snapshot.root().join("devices/test/device.toml");
+        let replacement = member.with_extension("replacement");
+        fs::write(
+            &replacement,
+            b"schema = 1\n[device]\nprofile = \"test\"\nname = \"Altered\"\napple_products = [\"Test1,1\"]\n[match.dfu]\nchip = 0x8010\nboard = 0x18\n[boot]\nentries = [\"checkra1n\"]\n[support]\nstatus = \"supported\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&replacement, &member).unwrap();
+
+        assert_eq!(catalog.board("test").unwrap().display_name, "Test Board");
+        assert_eq!(executor.catalog().unwrap().board("test").unwrap().display_name, "Test Board");
+        assert_eq!(
+            require_start_board_data(
+                &state.executor,
+                state.options.install_guard.as_ref(),
+            )
+            .unwrap_err()
+            .code,
+            Code::DeviceChanged
+        );
     }
 
     #[test]

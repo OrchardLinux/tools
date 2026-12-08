@@ -167,6 +167,29 @@ impl InstallGuard {
         tests::guard()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_for_board_data_test(
+        receipt: &crate::board_data_snapshot::Receipt,
+    ) -> Self {
+        tests::guard_for_board_data(BoardDataBinding::from(receipt))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn board_data_store_for_test(store: Store) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(State {
+                journal: JournalBackend::Store(store),
+                ticket: tests::ticket(),
+                target: tests::target(),
+                identity: tests::identity(),
+                digest: None,
+                payload: None,
+                durable_complete: false,
+                finish_failed: false,
+            })),
+        }
+    }
+
     /// Requires a prepared driver's board-data receipt to match the durable
     /// run binding before the guarded installer can start.
     pub(crate) fn require_board_data(
@@ -807,7 +830,7 @@ mod tests {
     const ROOT: &str = "11111111-1111-4111-8111-111111111111";
     const BOOT: &str = "22222222-2222-4222-8222-222222222222";
 
-    fn target() -> TargetBinding {
+    pub(super) fn target() -> TargetBinding {
         TargetBinding {
             board: "p105".into(),
             hardware_model: "p105ap".into(),
@@ -818,14 +841,14 @@ mod tests {
         }
     }
 
-    fn identity() -> IdentityBinding {
+    pub(super) fn identity() -> IdentityBinding {
         IdentityBinding {
             boot_sha256: Some(A.into()),
             session_sha256: B.into(),
         }
     }
 
-    fn ticket() -> CollectedTicket {
+    pub(super) fn ticket() -> CollectedTicket {
         let binding = TicketBinding {
             ticket_sha256: A.into(),
             layout_sha256: B.into(),
@@ -967,6 +990,12 @@ mod tests {
 
     pub(super) fn guard() -> InstallGuard {
         InstallGuard::test(ticket(), target(), identity(), TestJournal::pending())
+    }
+
+    pub(super) fn guard_for_board_data(board_data: BoardDataBinding) -> InstallGuard {
+        let mut journal = TestJournal::pending();
+        journal.board_data = board_data;
+        InstallGuard::test(ticket(), target(), identity(), journal)
     }
 
     fn prepared() -> (InstallGuard, Vec<u8>) {

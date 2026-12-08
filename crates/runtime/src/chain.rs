@@ -92,7 +92,7 @@ fn given_m1n1(executor: &Executor, ibss: bool) -> Result<Option<Vec<u8>>> {
 }
 
 fn install_architecture(executor: &Executor, board: &str) -> Result<install_env::Architecture> {
-    let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
+    let catalog = executor.catalog()?;
     let board = catalog.board(board)?;
     match catalog.chip(board.chip)?.architecture.as_str() {
         "arm" => Ok(install_env::Architecture::Arm),
@@ -143,7 +143,7 @@ fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device)
         Some(loader) => executor.download(loader)?,
         None => executor.download(&crate::orchard_tools::published(&format!("cascadia-{}.bin", device.board))?)?,
     };
-    let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
+    let catalog = executor.catalog()?;
     let profile = catalog.board(&device.board)?.cascadia()?;
     let serial = session.device().identity.serial_number.clone();
     orchard_formats::cascadia::bundle(&std::fs::read(loader)?, &boot.kernel, &boot.tree, &initramfs, &profile, serial.as_deref())

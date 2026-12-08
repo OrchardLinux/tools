@@ -6,7 +6,6 @@
 use crate::exec::Executor;
 use crate::external_resize::journal::{ContentReceipt, LinuxRouteBinding};
 use crate::release::Receipt;
-use orchard_boards::catalog::Catalog;
 use orchard_boards::data::loaders;
 use orchard_boards::release;
 use orchard_cache::store::{self, Store};
@@ -449,12 +448,9 @@ fn launch_with_loader(
             ),
         ));
     }
-    let catalog = Catalog::open(
-        &executor
-            .data()
-            .map_err(|error| Failure::new(Class::Route, error.to_string()))?,
-    )
-    .map_err(|error| Failure::new(Class::Route, error.to_string()))?;
+    let catalog = executor
+        .catalog()
+        .map_err(|error| Failure::new(Class::Route, error.to_string()))?;
     let board = catalog
         .board(&device.board)
         .map_err(|error| Failure::new(Class::Route, error.to_string()))?;

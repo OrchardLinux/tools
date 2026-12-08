@@ -3,7 +3,7 @@
 use orchard_cache::{Code, Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -138,6 +138,33 @@ impl Snapshot {
     /// The path-free durable receipt for the coordinator journal.
     pub fn receipt(&self) -> &Receipt {
         &self.receipt
+    }
+
+    /// Opens the exact authenticated bytes named by this snapshot. The
+    /// returned catalog retains those bytes, so later workers do not reopen
+    /// mutable paths in the private run directory.
+    pub fn catalog(&self) -> Result<orchard_boards::catalog::Catalog> {
+        self.require_unchanged()?;
+        let manifest = read_and_verify_manifest(&self.root)?;
+        if manifest.receipt != self.receipt {
+            return Err(changed("the frozen board-data receipt changed"));
+        }
+        let mut files = BTreeMap::new();
+        for expected in &manifest.files {
+            let relative = PathBuf::from(&expected.path);
+            let (actual, bytes) = read_frozen_member(&self.root.join(&relative), &relative)?;
+            if &actual != expected {
+                return Err(changed(format!(
+                    "board-data member {} changed while retained",
+                    relative.display()
+                )));
+            }
+            files.insert(relative, bytes);
+        }
+        if files.len() != manifest.files.len() {
+            return Err(changed("the frozen board-data inventory changed"));
+        }
+        orchard_boards::catalog::Catalog::from_files(&self.root, files)
     }
 
     /// Reauthenticates the original source and every frozen member.
@@ -509,9 +536,6 @@ fn tempfile_directory_for_scan() -> Result<PathBuf> {
 fn scan_frozen_files(root: &Path, require_manifest: bool) -> Result<Vec<FileReceipt>> {
     require_frozen_root(root, require_manifest)?;
     let mut budget = EntryBudget::default();
-    if require_manifest {
-        budget.observe(Path::new(MANIFEST), false)?;
-    }
     let mut files = Vec::new();
     for name in REQUIRED_DIRECTORIES {
         budget.observe(Path::new(name), false)?;
@@ -564,6 +588,10 @@ fn scan_frozen_directory(
 }
 
 fn read_frozen_file(path: &Path, relative: &Path) -> Result<FileReceipt> {
+    read_frozen_member(path, relative).map(|(receipt, _)| receipt)
+}
+
+fn read_frozen_member(path: &Path, relative: &Path) -> Result<(FileReceipt, Vec<u8>)> {
     let before = fs::symlink_metadata(path).context(path.display())?;
     if !before.file_type().is_file()
         || before.uid() != effective_uid()
@@ -580,6 +608,7 @@ fn read_frozen_file(path: &Path, relative: &Path) -> Result<FileReceipt> {
         .context(path.display())?;
     require_same_metadata(&before, &file.metadata()?, relative)?;
     let mut digest = Sha256::new();
+    let mut bytes = Vec::with_capacity(before.len() as usize);
     let mut total = 0u64;
     let mut buffer = [0u8; BUFFER];
     loop {
@@ -597,6 +626,7 @@ fn read_frozen_file(path: &Path, relative: &Path) -> Result<FileReceipt> {
             )));
         }
         digest.update(&buffer[..count]);
+        bytes.extend_from_slice(&buffer[..count]);
     }
     if total != before.len() {
         return Err(changed(format!(
@@ -606,11 +636,14 @@ fn read_frozen_file(path: &Path, relative: &Path) -> Result<FileReceipt> {
     }
     require_same_metadata(&before, &file.metadata()?, relative)?;
     require_same_metadata(&before, &fs::symlink_metadata(path)?, relative)?;
-    Ok(FileReceipt {
-        path: path_text(relative)?,
-        bytes: total,
-        sha256: hex(&digest.finalize()),
-    })
+    Ok((
+        FileReceipt {
+            path: path_text(relative)?,
+            bytes: total,
+            sha256: hex(&digest.finalize()),
+        },
+        bytes,
+    ))
 }
 
 fn read_and_verify_manifest(root: &Path) -> Result<Manifest> {
@@ -1208,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn broad_frozen_and_deep_source_directories_are_bounded() {
+    fn entry_boundary_publishes_reopens_and_refuses_one_more() {
         let broad = private_directory();
         let broad_source = source(broad.path());
         let run = broad.path().join("run");
@@ -1216,17 +1249,30 @@ mod tests {
         fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
         let snapshot = freeze_explicit(&broad_source, &run).unwrap();
         let devices = snapshot.root().join("devices");
-        for index in 0..MAX_ENTRIES {
+        let baseline = 9;
+        for index in 0..(MAX_ENTRIES - baseline) {
             DirBuilder::new()
                 .mode(0o700)
                 .create(devices.join(format!("empty-{index:05}")))
                 .unwrap();
         }
+        snapshot.require_unchanged().unwrap();
+        freeze_explicit(&broad_source, &run)
+            .unwrap()
+            .require_unchanged()
+            .unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .create(devices.join("one-too-many"))
+            .unwrap();
         assert_eq!(
             snapshot.require_unchanged().unwrap_err().code,
             Code::TooLarge
         );
+    }
 
+    #[test]
+    fn deep_source_directories_are_bounded() {
         let deep = private_directory();
         let deep_source = source(deep.path());
         let mut directory = deep_source.join("devices");

@@ -88,6 +88,9 @@ pub struct Executor {
     /// The immutable run-local board data, once the resize coordinator has
     /// frozen the source selected by these options.
     board_data_snapshot: Arc<Mutex<Option<crate::board_data_snapshot::Snapshot>>>,
+    /// Authenticated bytes retained from the frozen snapshot. Every worker
+    /// clone shares this catalog and stops reopening board-data paths.
+    catalog: Arc<Mutex<Option<orchard_boards::catalog::Catalog>>>,
     /// Where finished files go, named by their SHA-256.
     cache: PathBuf,
     events: Sender<Event>,
@@ -137,7 +140,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), board_data_snapshot: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: String::new(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), board_data_snapshot: Arc::default(), catalog: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: String::new(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -242,7 +245,14 @@ impl Executor {
                 // instead of leaving the device without that firmware.
                 let request = Request::Peripheral { skip_unsupported: false };
                 let store = self.cache.join("store");
-                firmware_build::build(&self.data()?, Some(&store), board, &out, &request).map(drop)
+                firmware_build::build_from_catalog(
+                    &self.catalog()?,
+                    Some(&store),
+                    board,
+                    &out,
+                    &request,
+                )
+                .map(drop)
             }
             // The tools the helper and the start in effect run: each is
             // also fetched where it is used, so one missing here only
@@ -406,7 +416,7 @@ impl Executor {
     /// routes.toml has palera1n, the one route there was then.
     pub fn boot_route(&self, board: &str) -> Result<orchard_boards::routes::Route> {
         use orchard_boards::routes::{self, Kind};
-        let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+        let catalog = self.catalog()?;
         if !routes::present(&catalog) && self.boot.is_none() && crate::flags::chosen_boot().is_none() {
             return Ok(routes::Route { name: "palera1n".into(), kind: Kind::Boot, ends: Some("m1n1".into()), named: false, fits: Vec::new(), source: String::new() });
         }
@@ -420,7 +430,7 @@ impl Executor {
     pub fn check_boot(&self) -> Result<()> {
         use orchard_boards::routes::{self, Kind};
         let Some(asked) = &self.boot else { return Ok(()) };
-        let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+        let catalog = self.catalog()?;
         routes::read(&catalog)?.named(Kind::Boot, asked).map(|_| ())
     }
 
@@ -534,6 +544,26 @@ impl Executor {
         Ok(dir)
     }
 
+    /// The board-data view shared by every worker. A prepared resize run
+    /// retains authenticated bytes in memory. Ordinary flows keep their
+    /// existing path-backed catalog behavior.
+    pub fn catalog(&self) -> Result<orchard_boards::catalog::Catalog> {
+        if let Some(catalog) = self.catalog.lock().expect("catalog lock").as_ref() {
+            return Ok(catalog.clone());
+        }
+        let snapshot = self
+            .board_data_snapshot
+            .lock()
+            .expect("board data snapshot lock")
+            .clone();
+        let catalog = match snapshot {
+            Some(snapshot) => snapshot.catalog()?,
+            None => orchard_boards::catalog::Catalog::open(&self.data()?)?,
+        };
+        let mut held = self.catalog.lock().expect("catalog lock");
+        Ok(held.get_or_insert_with(|| catalog.clone()).clone())
+    }
+
     /// Copies the selected board data into this run's private directory and
     /// switches every clone of this executor to the authenticated snapshot.
     /// Published data is unpacked from its verified archive, bypassing the
@@ -585,6 +615,8 @@ impl Executor {
                     return Err(Error::new(Code::DeviceChanged, "the frozen board data names another release archive"));
                 }
             }
+            let catalog = snapshot.catalog()?;
+            *self.catalog.lock().expect("catalog lock") = Some(catalog);
             return Ok(snapshot.clone());
         }
         let snapshot = match &self.explicit_data {
@@ -596,7 +628,9 @@ impl Executor {
             }
         };
         snapshot.require_unchanged()?;
+        let catalog = snapshot.catalog()?;
         *self.data.lock().expect("data lock") = Some(snapshot.root().to_owned());
+        *self.catalog.lock().expect("catalog lock") = Some(catalog);
         *held = Some(snapshot.clone());
         Ok(snapshot)
     }
@@ -668,7 +702,7 @@ impl Executor {
 
     /// The board's device tree name (without `.dtb`), from the catalog.
     pub fn devicetree(&self, board: &str) -> Result<String> {
-        let b = orchard_boards::catalog::Catalog::open(&self.data()?)?.board(board)?;
+        let b = self.catalog()?.board(board)?;
         b.dtb.ok_or_else(|| Error::new(Code::NotFound, format!("{board} names no device tree")))
     }
 
@@ -729,7 +763,7 @@ impl Executor {
     /// Whether a board's chip is one of the 32-bit ones.
     pub fn is_arm(&self, board: &str) -> bool {
         let read = || -> Result<bool> {
-            let catalog = orchard_boards::catalog::Catalog::open(&self.data()?)?;
+            let catalog = self.catalog()?;
             let board = catalog.board(board)?;
             Ok(catalog.chip(board.chip)?.architecture == "arm")
         };

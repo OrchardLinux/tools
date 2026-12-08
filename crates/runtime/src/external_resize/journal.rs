@@ -289,6 +289,13 @@ pub(crate) fn test_board_data_binding() -> BoardDataBinding {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_run_binding(board_data: BoardDataBinding) -> RunBinding {
+    let mut binding = tests::binding();
+    binding.board_data = board_data;
+    binding
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunBinding {
@@ -3308,7 +3315,7 @@ mod tests {
         }
     }
 
-    fn binding() -> RunBinding {
+    pub(super) fn binding() -> RunBinding {
         let mut binding = RunBinding {
             run_id: "12345678-1234-4234-8234-123456789abc".into(),
             target: TargetBinding {

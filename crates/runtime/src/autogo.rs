@@ -9,7 +9,6 @@
 //! As the `ibss` route there, it starts from a boot ROM that checkm8 from
 //! a Pico entered, or from kDFU.
 use crate::exec::Executor;
-use orchard_boards::catalog::Catalog;
 use orchard_boards::firmware_build::Boot;
 use orchard_boards::boot_firmware;
 use orchard_cache::store::Store;
@@ -31,7 +30,7 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
         lines.push(message.to_owned());
         let _ = executor.events().send(Event::StartLog(lines.clone()));
     };
-    let catalog = Catalog::open(&executor.data()?)?;
+    let catalog = executor.catalog()?;
     let board = catalog.board(board)?;
     let store = Store::open(Some(executor.cache()))?;
 
