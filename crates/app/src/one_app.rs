@@ -145,7 +145,8 @@ fn segmented(choices: Vec<(&'static str, &'static str, bool, bool, Event)>, cx: 
             .relative()
             .child(div().opacity(0.).font_weight(FontWeight::SEMIBOLD).child(label))
             .child(div().absolute().left(px(0.)).top(px(0.)).size_full().flex().items_center().justify_center().child(label));
-        let mut el = div().id(id).px(px(12.)).py(px(6.)).text_size(px(14.)).child(text);
+        // 6 + 18 + 6 inside the frame: 32 px, the Setting Row's height.
+        let mut el = div().id(id).px(px(12.)).py(px(6.)).text_size(px(14.)).line_height(px(18.)).child(text);
         if at > 0 {
             el = el.border_l_1().border_color(c(0x3b4261));
         }

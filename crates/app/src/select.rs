@@ -78,6 +78,8 @@ pub fn select(
         .border_1()
         .border_color(c(if open.is_some() { BLUE } else { 0x3b4261 }))
         .text_size(px(14.))
+        // 6 + 18 + 6 and the frame: 32 px, the Setting Row's height.
+        .line_height(px(18.))
         .text_color(c(TEXT))
         .whitespace_nowrap()
         .child(value)
