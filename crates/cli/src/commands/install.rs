@@ -57,7 +57,7 @@ pub struct InstallArgs {
     #[arg(long, conflicts_with = "split")]
     pub no_split: bool,
     /// Prepare the device's storage with its external resize driver before
-    /// installation. P105 supports the automatic end-to-end policy.
+    /// installation (P105 production integration pending).
     #[arg(
         long,
         value_enum,
@@ -1562,7 +1562,17 @@ fn local_platform(layer: &orchard_build::layer::Layer) -> Platform {
 }
 
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
-    let answers = validate_automatic_resize_target(global, args).and_then(|()| answers(args));
+    if args.resize == Some(ResizeMode::Auto) {
+        let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
+        if let Err((said, message)) = validate_automatic_resize_target(global, args) {
+            out.fail(said);
+            return finish(&mut out, Exit::Usage, "usage", &message);
+        }
+        let message = "Automatic P105 resize is not connected to the installer in this build";
+        out.fail(message);
+        return finish(&mut out, Exit::Unsupported, "resize-auto-unavailable", message);
+    }
+    let answers = answers(args);
     // A kernel of the person's own is built before the terminal is taken
     // over: the recipes print to stderr as they do for `build`, and stdout
     // stays the events'.
@@ -2961,6 +2971,31 @@ mod tests {
             ])
             .is_none());
         }
+    }
+
+    #[test]
+    fn automatic_resize_cannot_start_the_ordinary_installer() {
+        let temp = tempfile::tempdir().unwrap();
+        let password = temp.path().join("password");
+        std::fs::write(&password, "").unwrap();
+        let log = temp.path().join("install.log");
+        let (global, args) = install_cli(&[
+            "omarchy-a",
+            "--device",
+            "p105",
+            "--ecid",
+            "0x1f5e41c7da8",
+            "--resize",
+            "auto",
+            "--launch",
+            "--password-file",
+            password.to_str().unwrap(),
+            "--log",
+            log.to_str().unwrap(),
+        ])
+        .unwrap();
+        // An empty password file would fail usage validation on the ordinary path.
+        assert_eq!(install(&global, &args), ExitCode::from(Exit::Unsupported as u8));
     }
 
     #[test]

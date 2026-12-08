@@ -70,6 +70,10 @@ and boot mounts. The structured serial record is required; opening m1n1's
 proxy makes the qualification fail. `--launch` applies to local device storage
 and cannot be combined with `--disk`.
 
+`--resize auto` is reserved for automatic HFS preparation on P105. Until the
+resize coordinator is connected, the command exits with status 4 before
+starting the installer.
+
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.
 
