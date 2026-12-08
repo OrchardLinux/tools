@@ -1627,7 +1627,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 out.fail(&error.message);
                 if let Some(hint) = &error.hint { out.sub(hint); }
                 let exit = if error.code == orchard_cache::Code::Network { Exit::Network } else { Exit::Failed };
-                return finish(&mut out, exit, "resize-preflight", &error.message);
+                // Errors may occur after an approved storage operation;
+                // do not label every failure as a pre-device preflight stop.
+                return finish(&mut out, exit, "automatic-install", &error.message);
             }
         }
     } else {
@@ -2347,7 +2349,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 out.term.live(None);
                 out.term.blank();
                 out.fail(format!("{name} couldn't be installed"));
-                out.sub(orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched."));
+                if automatic {
+                    out.sub("The transaction journal is retained. Inspect its resume state before repeating any uncertain storage change.");
+                } else {
+                    out.sub(orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched."));
+                }
                 out.muted(&why);
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
             }
