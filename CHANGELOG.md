@@ -34,7 +34,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 ### Installer and launcher
 
 - Orchard has a new icon: the winking pear, light on dark (installer-app.pen's
-  "App icon nouveau"), on macOS and in Linux menus.
+  "App icon nouveau"), on macOS, in Linux menus, and on the iPad and iPhone
+  for the in-app installer and the storage companion.
 - Orchard asks what you want once it finds your device: Install, or Start a
   system. Install leads to "Choose a system", the systems orchard lists
   (Omarchy A, Minimal Linux) with a Stable or Dev switch where a system
