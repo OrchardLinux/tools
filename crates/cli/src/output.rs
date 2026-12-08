@@ -35,7 +35,8 @@ impl<R: Report> From<R> for Output {
 /// once, at the end; with `--json` it is all there is.
 pub fn progress(global: &Global, text: &str) {
     if !global.json {
-        eprintln!("{text}");
+        // Ignored when stderr is gone (ssh closes it before a ProxyCommand ends).
+        let _ = writeln!(std::io::stderr(), "{text}");
     }
 }
 
@@ -61,9 +62,13 @@ pub fn finish(global: &Global, result: Result<Output, Error>) -> ExitCode {
             if global.json {
                 println!("{}", serde_json::json!({ "error": e }));
             } else {
-                eprintln!("error: {e}");
+                // A closed stderr must not turn the error into a panic: as
+                // `ssh`'s ProxyCommand (`orchard net-proxy`), ssh has often
+                // closed it by now (tools#194). The exit status still tells.
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "error: {e}");
                 if let Some(log) = orchard_cache::runlog::path() {
-                    eprintln!("log: {}", log.display());
+                    let _ = writeln!(stderr, "log: {}", log.display());
                 }
             }
             orchard_cache::runlog::release_stderr();

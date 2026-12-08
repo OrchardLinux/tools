@@ -18,6 +18,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   restart it (an installed system that this computer can't sign in to, or
   whose sudo asks for a password), it shows the full button steps. `orchard
   run` does the same.
+- `ssh` through `orchard net-proxy` no longer leaves a crash report when the
+  device can't be reached: the proxy ends with its error status instead of
+  aborting because ssh had already closed its error output.
+
+### Installer and launcher
+
+- Starting an installed system no longer ends at "Nothing to start" when
+  the device's storage answers late: the launcher reads it a second time
+  before saying nothing is installed, and the run log lists what it found.
 
 ## [0.3.23] - 2026-12-07
 
