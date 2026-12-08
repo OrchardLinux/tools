@@ -2279,10 +2279,16 @@ fn carried(before: &Device, now: Device) -> Device {
 /// and what came from another one fetched again.
 fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
     let mut out = Vec::new();
-    if flow.system.as_ref().is_some_and(|c| *c != chosen) {
-        for asset in assets::FROM_SYSTEM {
-            flow.assets.set(asset, AssetState::NotStarted);
-        }
+    // Another system: its root and its package repository's kernel package.
+    // Only another channel of the same system: its root (both channels share
+    // the system's packages; the kernel follows orchard's channel).
+    let again: &[Asset] = match &flow.system {
+        Some(c) if c.id != chosen.id => &assets::FROM_SYSTEM,
+        Some(c) if c.channel != chosen.channel => &[Asset::RootImage],
+        _ => &[],
+    };
+    for &asset in again {
+        flow.assets.set(asset, AssetState::NotStarted);
     }
     flow.system = Some(chosen.clone());
     flow.assets.held = false;

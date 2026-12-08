@@ -2184,7 +2184,7 @@ fn a_links_found_continues_into_its_system_then_making_room() {
     let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
-    assert!(fetches(&e).contains(&Asset::RootImage), "the dev build's root, fetched anew");
+    assert_eq!(fetches(&e), [Asset::RootImage], "the dev build's root anew; the kernel package is the system's either way");
     // Then making room.
     let (device, kind) = view_flow(App::Installer, &flow);
     assert_eq!(kind, ScreenKind::Found);
