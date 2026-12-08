@@ -17,7 +17,9 @@ const ROW: f32 = 32.;
 const ROW_GAP: f32 = 2.;
 const INSET: f32 = 4.;
 
-/// System Row: the check first on the selected row, the space for it on the others.
+/// System Row: the check first on the selected row, the space for it on the
+/// others. A click selects it; the keyboard moves through the list as one
+/// stop (see [`list`]), so a row is no Tab stop of its own.
 fn system_row(i: usize, name: SharedString, selected: bool, event: Event, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
     let check = if selected { crate::screens::icon("check", 14., c(BLUE)) } else { div().w(px(14.)).h(px(14.)) };
     let row = div()
@@ -38,11 +40,16 @@ fn system_row(i: usize, name: SharedString, selected: bool, event: Event, cx: &m
     } else {
         row.text_color(c(TEXT)).cursor_pointer()
     };
-    pressable(row, |s| s.border_1().border_color(c(BLUE)), cx, move |this, _, _| this.send(event.clone()))
+    row.on_click(cx.listener(move |this, _, _, _| this.send(event.clone())))
 }
 
 /// The List: rows of System Row in a framed, inset panel.
-fn list(rows: Vec<(SharedString, bool, Event)>, installer: &Installer, cx: &mut Context<Installer>) -> Div {
+/// One Tab stop for the whole list, as a list box: ↑ ↓ (Home, End) move the
+/// selection and keep it in view, Enter takes it (`enter`). The focus ring
+/// is the frame's own border in blue, so nothing in it moves.
+fn list(rows: Vec<(SharedString, bool, Event)>, select: fn(usize) -> Event, enter: Event, installer: &Installer, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
+    let count = rows.len();
+    let selected = rows.iter().position(|(_, s, _)| *s).unwrap_or(0);
     let n = rows.len() as f32;
     let content = n * ROW + (n - 1.).max(0.) * ROW_GAP;
     // Inside the frame (1 px) and the inset.
@@ -55,7 +62,29 @@ fn list(rows: Vec<(SharedString, bool, Event)>, installer: &Installer, cx: &mut 
     for (i, (name, selected, event)) in rows.into_iter().enumerate() {
         inner = inner.child(system_row(i, name, selected, event, cx));
     }
-    let mut frame = div().relative().w_full().p(px(INSET)).bg(c(0x16161e)).border_1().border_color(c(PANEL_LINE)).child(inner);
+    let mut frame = div().id("systems-list").relative().w_full().p(px(INSET)).bg(c(0x16161e)).border_1().border_color(c(PANEL_LINE)).child(inner);
+    frame = if crate::keyboard() { frame.focus(|s| s.border_color(c(BLUE))) } else { frame };
+    frame = if crate::focusable_now() { frame.tab_index(0) } else { frame.tab_index(0).tab_stop(false) };
+    frame = frame.on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
+        let to = match e.keystroke.key.as_str() {
+            "up" => selected.saturating_sub(1),
+            "down" => (selected + 1).min(count.saturating_sub(1)),
+            "home" => 0,
+            "end" => count.saturating_sub(1),
+            "enter" => {
+                this.send(enter.clone());
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        if to != selected {
+            this.systems_scroll.scroll_to_item(to);
+            this.send(select(to));
+            cx.notify();
+        }
+    }));
     if scrolls {
         // Floating over the rows, 3 px from the edge: no room is kept for it.
         let track = LIST_MAX - 2. - 12.;
@@ -68,10 +97,12 @@ fn list(rows: Vec<(SharedString, bool, Event)>, installer: &Installer, cx: &mut 
     frame
 }
 
-/// The Segmented switch: one choice selected, the others muted.
-fn segmented(choices: Vec<(&'static str, &'static str, bool, Event)>, cx: &mut Context<Installer>) -> Div {
+/// The Segmented switch: one choice selected, the others muted; one that
+/// doesn't apply stays where it is, greyed and not clickable, so the row
+/// never changes size.
+fn segmented(choices: Vec<(&'static str, &'static str, bool, bool, Event)>, cx: &mut Context<Installer>) -> Div {
     let mut frame = div().flex().flex_row().border_1().border_color(c(0x3b4261));
-    for (at, (id, label, selected, event)) in choices.into_iter().enumerate() {
+    for (at, (id, label, selected, available, event)) in choices.into_iter().enumerate() {
         // As wide as its bold form, so choosing another moves nothing.
         let text = div()
             .relative()
@@ -81,8 +112,14 @@ fn segmented(choices: Vec<(&'static str, &'static str, bool, Event)>, cx: &mut C
         if at > 0 {
             el = el.border_l_1().border_color(c(0x3b4261));
         }
-        el = if selected { el.bg(ca(0x7aa2f726)).text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD) } else { el.text_color(c(MUTED)).cursor_pointer() };
-        if !selected {
+        el = if selected {
+            el.bg(ca(0x7aa2f726)).text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD)
+        } else if available {
+            el.text_color(c(MUTED)).cursor_pointer()
+        } else {
+            el.text_color(c(MUTED)).opacity(0.4)
+        };
+        if !selected && available {
             el = pressable(el, crate::screens::link_ring, cx, move |this, _, _| this.send(event.clone()));
         }
         frame = frame.child(el);
@@ -95,6 +132,7 @@ fn segmented(choices: Vec<(&'static str, &'static str, bool, Event)>, cx: &mut C
 fn setting_row(label: &'static str, value: Div) -> Div {
     div()
         .w_full()
+        .h(px(ROW))
         .flex()
         .flex_row()
         .justify_between()
@@ -116,8 +154,23 @@ fn info_row(label: &'static str, value: SharedString) -> Div {
         .gap(px(16.))
         .text_size(px(14.))
         .text_color(c(TEXT))
-        .child(div().child(label))
+        // Inset as the Setting Row's label, so labels line up row to row.
+        .child(div().px(px(5.)).child(label))
         .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+}
+
+fn ch_label(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => "Stable",
+        Channel::Dev => "Dev",
+    }
+}
+
+fn ch_id(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => "channel-stable",
+        Channel::Dev => "channel-dev",
+    }
 }
 
 fn actions() -> Div {
@@ -156,15 +209,21 @@ pub fn choose_distribution(installer: &Installer, selected: usize, channel: Chan
         next.gap(px(12.)).child(info_row("System", system.name.clone().into()))
     } else {
         let rows = flow.systems.iter().enumerate().map(|(i, s)| (SharedString::from(s.name.clone()), i == selected, Event::SelectDistribution(i))).collect();
-        next.gap(px(16.)).child(list(rows, installer, cx))
+        next.gap(px(16.)).child(list(rows, Event::SelectDistribution, Event::Continue, installer, cx))
     };
+    // The selected system's channels: a choice where it has more than one,
+    // else the one it has (every system has at least its releases). Both
+    // rows are 32 px with the label in the same place: nothing moves when
+    // another system is selected.
     if system.channels.len() > 1 {
-        let choices = [("channel-stable", "Stable", Channel::Stable), ("channel-dev", "Dev", Channel::Dev)]
-            .into_iter()
-            .filter(|(_, _, ch)| system.channels.contains(ch))
-            .map(|(id, label, ch)| (id, label, ch == channel, Event::SetChannel(ch)))
+        let choices = system
+            .channels
+            .iter()
+            .map(|&ch| (ch_id(ch), ch_label(ch), ch == channel, true, Event::SetChannel(ch)))
             .collect();
         next = next.child(setting_row("Version", segmented(choices, cx)));
+    } else {
+        next = next.child(info_row("Version", ch_label(channel).into()));
     }
     column()
         .child(title("Choose a system"))
@@ -179,7 +238,7 @@ pub fn start_a_system(installer: &Installer, entries: &[orchard_flow::Entry], se
     let rows = entries.iter().enumerate().map(|(i, e)| (SharedString::from(e.title.clone()), i == selected, Event::SelectEntry(i))).collect();
     column()
         .child(title("Start a system"))
-        .child(div().w(px(342.)).flex().flex_col().gap(px(12.)).child(list(rows, installer, cx)))
+        .child(div().w(px(342.)).flex().flex_col().gap(px(12.)).child(list(rows, Event::SelectEntry, Event::Continue, installer, cx)))
         .child(actions().child(primary("start", "Start", 18., 9., Event::Continue, cx)).child(secondary("install-new", "Install a new system", 16., 9., Event::Install, cx)))
         .into_any_element()
 }
