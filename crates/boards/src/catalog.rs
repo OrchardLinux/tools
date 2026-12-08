@@ -145,11 +145,15 @@ pub enum Location {
     Member(String),
     /// A file in the system volume, relative to its root.
     System(String),
-    /// Hash-pinned region of a file in the IPSW system volume.
+    /// Hash-pinned region of a file in the IPSW system volume: of the
+    /// recipe's own image, or of another restore image `restore` names (a
+    /// part of the dyld cache that a later iOS keeps where it can't be
+    /// read at random).
     SystemRange {
         path: String,
         offset: u64,
         bytes: u64,
+        restore: Option<Ipsw>,
     },
     /// The decoded kernel (the Mach-O inside the IM4P), which is what a
     /// recipe's hash for it covers. `board` names another board's kernel by
@@ -178,7 +182,14 @@ impl std::fmt::Display for Location {
                 path,
                 offset,
                 bytes,
-            } => write!(f, "system file {path}, {bytes} bytes at {offset}"),
+                restore,
+            } => {
+                write!(f, "system file {path}, {bytes} bytes at {offset}")?;
+                match restore {
+                    Some(ipsw) => write!(f, " in {} {}", ipsw.version, ipsw.build),
+                    None => Ok(()),
+                }
+            }
             Location::Kernelcache { board, restore } => {
                 write!(f, "kernelcache")?;
                 if let Some(board) = board {
@@ -921,16 +932,18 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
         Some(KernelcacheFile::Own(true)) => Some(None),
         Some(KernelcacheFile::Board(board)) => Some(Some(board)),
     };
-    // Another restore image than the recipe's: for an archive member or a
-    // named board's kernel, and the input pinned (orchard's recipe.supported).
+    // Another restore image than the recipe's: for an archive member, a
+    // named board's kernel or a range of a system file, and the input pinned
+    // (orchard's recipe.supported).
     if restore.is_some()
         && (input.sha256.is_none()
-            || rootfs.is_some()
-            || !(zip.is_some() || matches!(kernelcache, Some(Some(_)))))
+            || !(zip.is_some()
+                || matches!(kernelcache, Some(Some(_)))
+                || (rootfs.is_some() && range.is_some())))
     {
         return Err(Error::new(
             Code::Format,
-            "an input from another restore image needs its sha256 and a member or board",
+            "an input from another restore image needs its sha256 and a member, board or file range",
         )
         .context(format!("input {name}")));
     }
@@ -950,6 +963,7 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
                     path,
                     offset,
                     bytes,
+                    restore,
                 }
             }
             Some(_) => return Err(Error::new(Code::Format, "invalid file range").context(&name)),
@@ -1207,15 +1221,28 @@ mod tests {
             read.inputs["gfx"].location.to_string(),
             "member Firmware/agx/armfw_g11p.im4p in 17.1.1 21B91"
         );
-        // Pinned, and never a system file of another image.
+        // Pinned, and never a whole system file of another image.
         for refused in [
             format!(r#"{{"ipsw": {{"zip": "Firmware/agx/armfw_g11p.im4p", {restore}}}}}"#),
             format!(r#"{{"ipsw": {{"rootfs": "usr/sbin/BlueTool", {restore}}}, "sha256": "dd"}}"#),
         ] {
             let e = recipe(&refused).unwrap_err();
             assert_eq!(e.code, Code::Format);
-            assert!(e.message.contains("needs its sha256 and a member or board"), "{}", e.message);
+            assert!(e.message.contains("needs its sha256 and a member, board"), "{}", e.message);
         }
+        // A range of one is: what holds it is all that is fetched.
+        let read = recipe(&format!(
+            r#"{{"ipsw": {{"rootfs": "System/cache", "range": [4096, 168], {restore}}}, "sha256": "dd"}}"#
+        ))
+        .unwrap();
+        let Location::SystemRange { restore: Some(image), .. } = &read.inputs["gfx"].location else {
+            panic!("not a range in another image");
+        };
+        assert_eq!(image.build, "21B91");
+        assert_eq!(
+            read.inputs["gfx"].location.to_string(),
+            "system file System/cache, 168 bytes at 4096 in 17.1.1 21B91"
+        );
     }
 
     #[test]
@@ -1233,7 +1260,8 @@ mod tests {
             Location::SystemRange {
                 path: "System/cache".into(),
                 offset: 4096,
-                bytes: 168
+                bytes: 168,
+                restore: None
             }
         );
         assert_eq!(
@@ -1287,7 +1315,7 @@ mod tests {
         ] {
             let e = recipe(&refused).unwrap_err();
             assert_eq!(e.code, Code::Format);
-            assert!(e.message.contains("needs its sha256 and a member or board"), "{}", e.message);
+            assert!(e.message.contains("needs its sha256 and a member, board"), "{}", e.message);
         }
         // A board's kernel in the recipe's own image.
         let own = recipe(r#"{"ipsw": {"kernelcache": "j71tap"}}"#).unwrap();
