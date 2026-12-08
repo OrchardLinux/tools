@@ -917,7 +917,8 @@ pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Inst
 fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
     use orchard_flow::rules::{self, OptionsFor, PORT_RESETS};
     use orchard_flow::{Helper, Options, Palera1n, Start};
-    let (Some(kind_of), Some(device)) = (installer.options_open, installer.flow.state.device().cloned()) else { return dialog(520.) };
+    // Closing, it fades out as it was (not as an empty frame).
+    let (Some(kind_of), Some(device)) = (installer.options_open.or(installer.options_shown), installer.flow.state.device().cloned()) else { return dialog(520.) };
     let options = installer.flow.options.clone();
     let pwned = installer.flow.ctx().at == Some(UsbMode::PwnedDfu);
     // The two Linux rows; ORCHARD_DEMO_LINUX=1 shows them in the demo on a Mac.

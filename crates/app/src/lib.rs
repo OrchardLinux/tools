@@ -361,6 +361,8 @@ pub struct Installer {
     pub trouble: bool,
     /// The Options dialog is open, for the helper or for the start.
     pub options_open: Option<orchard_flow::rules::OptionsFor>,
+    /// The Options last open, drawn while the dialog fades out.
+    pub options_shown: Option<orchard_flow::rules::OptionsFor>,
     /// In the Options: the greyed choice the pointer is on, and the list that is open.
     pub options_tip: Option<usize>,
     /// The SSH explanation (3.2i) is open.
@@ -707,6 +709,13 @@ impl Installer {
                     let leaving = (1. - e / 0.5).max(0.);
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
+                } else if !old.pair && !current.pair && old.visible == current.visible {
+                    // The same device: its frame and shadow stay solid, and only
+                    // the old screen and glyph fade out over the new look (gpui
+                    // fades every shape on its own, so fading whole drawings
+                    // made the device dip and its layers show through).
+                    let screen = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(1. - e).child(device::screen_only(&old, seconds));
+                    strip = strip.child(place(&current, 0., 1.)).child(screen);
                 } else {
                     strip = strip.child(place(&old, 0., 1. - e)).child(place(&current, 0., e));
                 }
@@ -930,6 +939,9 @@ impl Installer {
                 }
                 if let Some(failed) = screens::failed_download(self) {
                     self.download_shown = Some(failed);
+                }
+                if self.options_open.is_some() {
+                    self.options_shown = self.options_open;
                 }
             }
             None => self.dialog_fade.set(0.),
@@ -1247,6 +1259,7 @@ pub fn run(app: Kind) {
                     drag: None,
                     trouble: false,
                     options_open: None,
+                    options_shown: None,
                     options_tip: None,
                     ssh_info: false,
                     ssh_chosen: false,
