@@ -708,10 +708,7 @@ impl Installer {
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
                 } else {
-                    // The new look solid, the old fading out over it. gpui fades
-                    // each shape on its own: two half-faded drawings left the
-                    // device see-through mid-way, its layers showing through.
-                    strip = strip.child(place(&current, 0., 1.)).child(place(&old, 0., 1. - e));
+                    strip = strip.child(place(&old, 0., 1. - e)).child(place(&current, 0., e));
                 }
             }
             _ => {
