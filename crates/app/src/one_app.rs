@@ -21,7 +21,7 @@ const INSET: f32 = 4.;
 /// System Row: the check first on the selected row, the space for it on the
 /// others. A click selects it; the keyboard moves through the list as one
 /// stop (see [`list`]), so a row is no Tab stop of its own.
-fn system_row(i: usize, name: SharedString, selected: bool, event: Event, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
+fn system_row(i: usize, count: usize, name: SharedString, selected: bool, event: Event, cx: &mut Context<Installer>) -> gpui::Stateful<Div> {
     let check = if selected { crate::screens::icon("check", 14., c(BLUE)) } else { div().w(px(14.)).h(px(14.)) };
     let row = div()
         .id(("system-row", i))
@@ -43,6 +43,7 @@ fn system_row(i: usize, name: SharedString, selected: bool, event: Event, cx: &m
     };
     row.on_click(cx.listener(move |this, _, _, cx| {
         this.select(event.clone());
+        this.reveal_row(i, count);
         cx.notify();
     }))
 }
@@ -58,14 +59,14 @@ fn list(rows: Vec<(SharedString, bool, Event)>, select: fn(usize) -> Event, ente
     // The inset above and below belongs to what scrolls: rows pass under
     // the frame's edge, not under an empty band inside it.
     let content = INSET + n * ROW + (n - 1.).max(0.) * ROW_GAP + INSET;
-    let room = INSET + VISIBLE_ROWS * ROW + (VISIBLE_ROWS - 0.5).floor() * ROW_GAP;
+    let room = visible_height();
     let scrolls = content > room;
     let mut inner = div().id("systems").w_full().py(px(INSET)).flex().flex_col().gap(px(ROW_GAP));
     if scrolls {
         inner = inner.h(px(room)).overflow_y_scroll().track_scroll(&installer.systems_scroll).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
     }
     for (i, (name, selected, event)) in rows.into_iter().enumerate() {
-        inner = inner.child(system_row(i, name, selected, event, cx));
+        inner = inner.child(system_row(i, count, name, selected, event, cx));
     }
     let mut frame = div().id("systems-list").relative().w_full().px(px(INSET)).bg(c(0x16161e)).border_1().border_color(c(PANEL_LINE)).child(inner);
     frame = if crate::keyboard() { frame.focus(|s| s.border_color(c(BLUE))) } else { frame };
@@ -87,14 +88,7 @@ fn list(rows: Vec<(SharedString, bool, Event)>, select: fn(usize) -> Event, ente
         if to != selected {
             // The highlight and the scroll in the same frame.
             this.select(select(to));
-            // The first and last rows with the inset beside them in view.
-            if to == 0 {
-                this.systems_scroll.set_offset(gpui::point(px(0.), px(0.)));
-            } else if to + 1 == count {
-                this.systems_scroll.scroll_to_bottom();
-            } else {
-                this.systems_scroll.scroll_to_item(to);
-            }
+            this.reveal_row(to, count);
             cx.notify();
         }
     }));
@@ -271,4 +265,33 @@ pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option
         State::NothingInstalled { device } => nothing_installed(device, cx),
         _ => return None,
     })
+}
+
+impl Installer {
+    /// A list's row fully in view, as a click or a key selects it, with the
+    /// inset's gap to the frame's edge, the same for every row (the first
+    /// and last too): the list scrolls only as far as that takes, and not
+    /// at all for a row already in view.
+    pub(crate) fn reveal_row(&self, at: usize, count: usize) {
+        let n = count as f32;
+        let content = INSET + n * ROW + (n - 1.).max(0.) * ROW_GAP + INSET;
+        let room = visible_height();
+        let max = (content - room).max(0.);
+        let scrolled = (-f32::from(self.systems_scroll.offset().y)).clamp(0., max);
+        let top = INSET + at as f32 * (ROW + ROW_GAP);
+        let bottom = top + ROW;
+        let to = if top - INSET < scrolled {
+            top - INSET
+        } else if bottom + INSET > scrolled + room {
+            bottom + INSET - room
+        } else {
+            scrolled
+        };
+        self.systems_scroll.set_offset(gpui::point(px(0.), px(-to.clamp(0., max))));
+    }
+}
+
+/// The scrolling list's height inside its frame: six and a half rows.
+fn visible_height() -> f32 {
+    INSET + VISIBLE_ROWS * ROW + (VISIBLE_ROWS - 0.5).floor() * ROW_GAP
 }
