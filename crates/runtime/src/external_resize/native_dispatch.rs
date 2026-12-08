@@ -589,6 +589,120 @@ where
     )
 }
 
+/// Revalidates a terminal native launch without reopening the recovery USB
+/// command path. The exact durable boot receipt and every completed ledger
+/// call must match before endpoint observation or keyed SSH begins.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_ready<L, N>(
+    receipt_directory: &Path,
+    provider: &Provider,
+    materialization: &Materialization,
+    route: &NativeRouteBinding,
+    target: &TargetIdentity,
+    handoff: &HandoffReceipt,
+    ledger: &mut L,
+    native: &mut N,
+) -> Result<Progress>
+where
+    L: Ledger,
+    N: NativeTransport,
+{
+    validate_bindings(provider, materialization, route, target, handoff)?;
+    read_member(
+        materialization,
+        &materialization.inputs.ios_kloader,
+        Phase::EntryProof,
+    )?;
+    read_member(
+        materialization,
+        &materialization.inputs.ibec_raw,
+        Phase::EntryProof,
+    )?;
+    let receipt = open_boot_receipt(receipt_directory, provider, route, target, handoff)?;
+    match audit_ledger(&provider.launch, materialization, ledger)? {
+        LedgerAudit::Ready { .. } => {}
+        LedgerAudit::Inspection(progress) => return Ok(progress),
+    }
+    let calls = match collect_receipts(&provider.launch, materialization, ledger) {
+        Ok(calls) => calls,
+        Err(_) => {
+            return Ok(inspection(
+                Phase::Ledger,
+                "the terminal native call prefix is incomplete",
+            ))
+        }
+    };
+    if calls != receipt.calls {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the terminal native ledger differs from its boot receipt",
+        ));
+    }
+
+    let contract = &provider.launch;
+    let endpoint = expected_endpoint(target, &contract.description().native_endpoint);
+    let observed = match native.observe_endpoint(Duration::from_secs(
+        contract
+            .description()
+            .native_endpoint
+            .observation_timeout_seconds,
+    )) {
+        Ok(Some(identity)) => identity,
+        _ => {
+            return Ok(inspection(
+                Phase::ObserveNative,
+                "the terminal native endpoint needs inspection",
+            ))
+        }
+    };
+    if observed != endpoint_usb_identity(&endpoint) {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the terminal native endpoint differs from the boot receipt",
+        ));
+    }
+    let host_key = read_member(materialization, &materialization.host_key, Phase::KeyedSsh)?;
+    let marker = read_member(
+        materialization,
+        &materialization.inputs.recovery_marker,
+        Phase::KeyedSsh,
+    )?;
+    let proof = match native.keyed_ssh_proof(
+        &endpoint,
+        &host_key,
+        &marker,
+        Duration::from_secs(contract.description().native_endpoint.ssh_timeout_seconds),
+    ) {
+        Ok(proof) => proof,
+        Err(_) => {
+            return Ok(inspection(
+                Phase::KeyedSsh,
+                "the terminal keyed native proof needs inspection",
+            ))
+        }
+    };
+    if proof.marker_sha256 != receipt.marker.sha256
+        || proof.host_key_sha256 != receipt.host_key.sha256
+        || proof.mounts != receipt.mounts
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the terminal keyed native proof differs from the boot receipt",
+        ));
+    }
+    let durable = open_boot_receipt(receipt_directory, provider, route, target, handoff)?;
+    if durable != receipt {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            "the terminal native boot receipt changed during resume",
+        ));
+    }
+    Ok(Progress::Ready {
+        endpoint,
+        receipt: Box::new(durable),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_native_ready<L: Ledger, N: NativeTransport>(
     contract: &LaunchContract,
@@ -2543,6 +2657,30 @@ mod tests {
         receipt
     }
 
+    fn terminal_ledger(fixture: &Fixture) -> MemoryLedger {
+        let mut ledger = MemoryLedger::default();
+        for call in CALLS {
+            seed_complete(&mut ledger, fixture, call);
+        }
+        ledger
+    }
+
+    fn persist_qualified_boot_receipt(fixture: &Fixture, directory: &Path) -> BootReceipt {
+        fs::create_dir(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt = qualified_boot_receipt(fixture, &fixture.handoff);
+        persist_boot_receipt(
+            directory,
+            &receipt,
+            &fixture.provider,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+        )
+        .unwrap();
+        receipt
+    }
+
     fn completed_load_number(prefix: usize) -> usize {
         CALLS[..prefix]
             .iter()
@@ -2779,6 +2917,198 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn terminal_resume_uses_only_native_observation_and_keyed_proof() {
+        let fixture = fixture();
+        let receipt_directory = fixture
+            .materialization
+            .root
+            .parent()
+            .unwrap()
+            .join("resume-ready-receipt");
+        let expected = persist_qualified_boot_receipt(&fixture, &receipt_directory);
+        let mut ledger = terminal_ledger(&fixture);
+        let (events, _recovery, mut native) = transports(&fixture);
+        native.times.clear();
+
+        let progress = resume_ready(
+            &receipt_directory,
+            &fixture.provider,
+            &fixture.materialization,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+            &mut ledger,
+            &mut native,
+        )
+        .unwrap();
+        let Progress::Ready { endpoint, receipt } = progress else {
+            panic!("terminal native resume did not return readiness")
+        };
+        assert_eq!(endpoint, expected.endpoint);
+        assert_eq!(*receipt, expected);
+        assert_eq!(events.borrow().as_slice(), ["observe-native", "keyed-ssh"]);
+        assert!(native.times.is_empty());
+    }
+
+    #[test]
+    fn terminal_resume_stops_incomplete_and_gapped_ledgers_before_native_io() {
+        let fixture = fixture();
+        let receipt_directory = fixture
+            .materialization
+            .root
+            .parent()
+            .unwrap()
+            .join("resume-incomplete-receipt");
+        persist_qualified_boot_receipt(&fixture, &receipt_directory);
+
+        let fresh = MemoryLedger::default();
+        let mut intent_only = MemoryLedger::default();
+        let first = intent(
+            &fixture.provider.launch,
+            &fixture.materialization,
+            NativeCall::SetBlue,
+        )
+        .unwrap();
+        intent_only
+            .states
+            .insert(NativeCall::SetBlue, CallState::Intent(first));
+        let mut gapped = MemoryLedger::default();
+        seed_complete(&mut gapped, &fixture, NativeCall::SetBlue);
+        seed_complete(&mut gapped, &fixture, NativeCall::SendDevicetree);
+
+        for mut ledger in [fresh, intent_only, gapped] {
+            let (events, _recovery, mut native) = transports(&fixture);
+            let result = resume_ready(
+                &receipt_directory,
+                &fixture.provider,
+                &fixture.materialization,
+                &fixture.route,
+                &fixture.target,
+                &fixture.handoff,
+                &mut ledger,
+                &mut native,
+            );
+            assert!(!matches!(result, Ok(Progress::Ready { .. })));
+            assert!(events.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn terminal_resume_rejects_swapped_bindings_and_changed_live_proof() {
+        let fixture = fixture();
+        let receipt_directory = fixture
+            .materialization
+            .root
+            .parent()
+            .unwrap()
+            .join("resume-swapped-receipt");
+        persist_qualified_boot_receipt(&fixture, &receipt_directory);
+
+        let reject_without_io = |provider: &Provider,
+                                 materialization: &Materialization,
+                                 route: &NativeRouteBinding,
+                                 target: &TargetIdentity,
+                                 handoff: &HandoffReceipt| {
+            let mut ledger = terminal_ledger(&fixture);
+            let (events, _recovery, mut native) = transports(&fixture);
+            assert!(resume_ready(
+                &receipt_directory,
+                provider,
+                materialization,
+                route,
+                target,
+                handoff,
+                &mut ledger,
+                &mut native,
+            )
+            .is_err());
+            assert!(events.borrow().is_empty());
+        };
+
+        let mut provider = fixture.provider.clone();
+        provider.source_revision = "f".repeat(40);
+        reject_without_io(
+            &provider,
+            &fixture.materialization,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+        );
+
+        let mut materialization = fixture.materialization.clone();
+        materialization.boot_payload_sha256 = "f".repeat(64);
+        reject_without_io(
+            &fixture.provider,
+            &materialization,
+            &fixture.route,
+            &fixture.target,
+            &fixture.handoff,
+        );
+
+        let mut route = fixture.route.clone();
+        route.name = "p105-resize-native-swapped".into();
+        reject_without_io(
+            &fixture.provider,
+            &fixture.materialization,
+            &route,
+            &fixture.target,
+            &fixture.handoff,
+        );
+
+        let mut target = fixture.target.clone();
+        target.location = "0x2110001".into();
+        reject_without_io(
+            &fixture.provider,
+            &fixture.materialization,
+            &fixture.route,
+            &target,
+            &fixture.handoff,
+        );
+
+        let handoff = HandoffReceipt::test_receipt(
+            fixture.handoff.launch_contract_sha256().into(),
+            fixture.handoff.boot_payload_sha256().into(),
+            fixture.handoff.entry_ledger_binding_sha256().into(),
+            fixture.handoff.entry_ledger_receipt_sha256().into(),
+            fixture.handoff.transition_request_sha256().into(),
+            "f".repeat(64),
+            fixture.handoff.handoff_sha256().into(),
+            fixture.handoff.kloader().clone(),
+            fixture.handoff.payload().clone(),
+            "native-recovery-ibec",
+            fixture.handoff.transition_calls(),
+            fixture.handoff.recovery().clone(),
+        );
+        reject_without_io(
+            &fixture.provider,
+            &fixture.materialization,
+            &fixture.route,
+            &fixture.target,
+            &handoff,
+        );
+
+        let mut ledger = terminal_ledger(&fixture);
+        let (events, _recovery, mut native) = transports(&fixture);
+        native.proof.marker_sha256 = "f".repeat(64);
+        assert_eq!(
+            resume_ready(
+                &receipt_directory,
+                &fixture.provider,
+                &fixture.materialization,
+                &fixture.route,
+                &fixture.target,
+                &fixture.handoff,
+                &mut ledger,
+                &mut native,
+            )
+            .unwrap_err()
+            .code,
+            Code::DeviceChanged
+        );
+        assert_eq!(events.borrow().as_slice(), ["observe-native", "keyed-ssh"]);
     }
 
     #[test]
