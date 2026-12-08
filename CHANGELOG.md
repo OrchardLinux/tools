@@ -19,6 +19,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, the USB permission rule installs from the password dialog again:
   the dialog could not read the file the installer had prepared for it
   (orchard#510).
+- iPhone 6 Plus and other A8 phones on iOS 12 no longer restart right after
+  `orchard install`'s helper starts on the checkra1n route (tools#204): the
+  helper's storage check reads the disk through iOS's cache again, and reads
+  it directly only once, right before orig-fs is removed.
 
 ### Installer and launcher
 
@@ -29,6 +33,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   device, no longer an iPad (tools#202).
 - On Linux, the USB permission rule installs from the password dialog again
   (orchard#510).
+- iPhone 6 Plus and other A8 phones on iOS 12 no longer restart right after
+  the helper starts on the checkra1n route (tools#204).
 
 ## [0.4.0] - 2026-12-08
 
