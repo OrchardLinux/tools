@@ -1,4 +1,4 @@
-//! ARM64 kernelcaches, and firmware embedded in their kexts. Two kinds: the
+//! Kernelcaches, and firmware embedded in their kexts. Two kinds: the
 //! prelinked `MH_EXECUTE` kernel (iOS 15 and older on these devices), whose
 //! kexts are found by their prelink info, and the `MH_FILESET` (iOS 16 and
 //! later), whose kexts are fileset entries named by bundle id. Never by
@@ -415,6 +415,64 @@ pub fn vxd<'a>(kc: &Kernelcache<'a>) -> Result<&'a [u8]> {
             "AppleD5500 does not hold exactly one VXD firmware record",
         )),
     }
+}
+
+/// VXD390 firmware from a decoded 32-bit kernelcache. AppleVXD390 builds a
+/// 40 KiB MTX image from the text and data in __TEXT.__const. Its descriptor
+/// in __DATA.__const gives the two source pointers and the data's MTX offset.
+pub fn vxd390(kc: &Kernelcache<'_>) -> Result<Vec<u8>> {
+    const IMAGE_SIZE: usize = 0xa000;
+    const TRAILER: usize = IMAGE_SIZE - 4;
+    const DESCRIPTOR_SIZE: usize = 0x2c;
+
+    let sections = kc.kext("com.apple.driver.AppleVXD390")?;
+    let records = kc.section("__DATA", "__const", &sections)?;
+    let constants = kc.section("__TEXT", "__const", &sections)?;
+    let strings = kc.section("__TEXT", "__cstring", &sections)?;
+    let constants_bytes = kc.read(constants.addr, constants.size)?;
+    let strings_bytes = kc.read(strings.addr, strings.size)?;
+    let source = |addr, len| {
+        let offset = usize::try_from(u64::from(addr).checked_sub(constants.addr)?).ok()?;
+        constants_bytes.get(offset..offset.checked_add(len)?)
+    };
+    let version = |addr| {
+        let offset = usize::try_from(u64::from(addr).checked_sub(strings.addr)?).ok()?;
+        strings_bytes.get(offset..)?.get(..4)
+    };
+    let mut matches = kc
+        .read(records.addr, records.size)?
+        .windows(DESCRIPTOR_SIZE)
+        .step_by(4)
+        .filter_map(|record| {
+            let word = |at| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+            let (text_size, data_size, data_offset) =
+                (word(8) as usize, word(12) as usize, word(16) as usize);
+            let (text_addr, data_addr) = (word(20), word(24));
+            if text_size == 0
+                || data_size == 0
+                || text_size > data_offset
+                || data_offset.checked_add(data_size)? > TRAILER
+                || text_addr.checked_add(text_size as u32)? != data_addr
+                || version(word(0))? != b"REL_"
+            {
+                return None;
+            }
+            Some((
+                source(text_addr, text_size)?,
+                source(data_addr, data_size)?,
+                data_offset,
+            ))
+        });
+    let (Some((text, data, data_offset)), None) = (matches.next(), matches.next()) else {
+        return Err(Error(
+            "AppleVXD390 does not hold exactly one firmware descriptor",
+        ));
+    };
+    let mut image = vec![0xcd; IMAGE_SIZE];
+    image[..text.len()].copy_from_slice(text);
+    image[data_offset..data_offset + data.len()].copy_from_slice(data);
+    image[TRAILER..].fill(0x10);
+    Ok(image)
 }
 
 /// AVE2 video encoder firmware: the ARM images in AppleAVE2's
