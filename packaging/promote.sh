@@ -15,7 +15,8 @@ version=${1:?usage: promote.sh VERSION FROM OUT} from=${2:?} out=${3:?}
 # The command line on its own, and the app (its Linux archives and macOS bundle).
 programs=(orchard-macos orchard-linux-x86_64 orchard-linux-aarch64)
 archives=(Orchard-linux-x86_64.tar.gz Orchard-linux-aarch64.tar.gz)
-apps=(Orchard-macOS.zip)
+# One app per kind of Mac, and the universal one for apps from before that split.
+apps=(Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip)
 files=("${programs[@]}" "${archives[@]}" "${apps[@]}" BUILD)
 
 # Every file, unchanged since its build.

@@ -3,9 +3,10 @@
 #   curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh
 # Orchard is one app: the installer and the launcher in its window, and the
 # command line, orchard.
-# - macOS: Orchard.app into ~/Applications (curl sets no quarantine flag, so
-#   it opens without Gatekeeper's prompt), and ~/.local/bin/orchard, the
-#   command line, as a link into it.
+# - macOS: Orchard.app, built for this Mac (Apple silicon or Intel), into
+#   ~/Applications (curl sets no quarantine flag, so it opens without
+#   Gatekeeper's prompt), and ~/.local/bin/orchard, the command line, as a
+#   link into it.
 # - Linux with a display: the app's program as ~/.local/bin/orchard, with its
 #   desktop entry and icons in ~/.local/share.
 # - With --cli, or on Linux without a display: orchard, the command line on
@@ -55,7 +56,15 @@ esac
 
 os=$(uname -s)
 case "$os" in
-    Darwin) arch= ;;
+    Darwin)
+        # An Intel shell that Rosetta runs is on Apple silicon: the app for it.
+        case "$(uname -m)" in
+            arm64) arch=arm64 ;;
+            x86_64)
+                arch=x86_64
+                if [ "$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then arch=arm64; fi ;;
+            *) fail "No build for this Mac ($(uname -m))." ;;
+        esac ;;
     Linux)
         case "$(uname -m)" in
             x86_64|amd64) arch=x86_64 ;;
@@ -71,7 +80,7 @@ if [ -z "$cli" ] && [ "$os" = Linux ] && [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "
 fi
 case "$os:$cli" in
     Darwin:1) asset=orchard-macos ;;
-    Darwin:) asset=Orchard-macOS.zip ;;
+    Darwin:) asset=Orchard-macOS-$arch.zip ;;
     Linux:1) asset=orchard-linux-$arch ;;
     Linux:) asset=Orchard-linux-$arch.tar.gz ;;
 esac

@@ -62,8 +62,11 @@ Darwin)
     mkdir -p "$app/MacOS"
     fake_orchard "$app/MacOS/orchard"
     printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.orchardlinux.orchard</string><key>CFBundleShortVersionString</key><string>9.9.9</string></dict></plist>\n' > "$app/Info.plist"
-    (cd "$work/stage" && ditto -c -k --keepParent Orchard.app "$builds/Orchard-macOS.zip")
-    (cd "$builds" && shasum -a 256 Orchard-macOS.zip > SHA256SUMS)
+    # This Mac's own build, as install.sh picks it by uname -m.
+    case "$(uname -m)" in arm64) mac=arm64 ;; *) mac=x86_64 ;; esac
+    [ "$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || true)" != 1 ] || mac=arm64
+    (cd "$work/stage" && ditto -c -k --keepParent Orchard.app "$builds/Orchard-macOS-$mac.zip")
+    (cd "$builds" && shasum -a 256 "Orchard-macOS-$mac.zip" > SHA256SUMS)
     # `open` records what the window was given.
     printf '#!/bin/sh\nprintf "open %%s\\n" "$*" >> "$LOG"\n' > "$work/stub/open"
     chmod 755 "$work/stub/open"
