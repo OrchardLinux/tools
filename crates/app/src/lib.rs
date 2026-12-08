@@ -113,6 +113,8 @@ static EXECUTOR: std::sync::OnceLock<orchard_runtime::exec::Executor> = std::syn
 /// The launcher's setup after an install: where it is now, or what went wrong.
 pub static LAUNCHER_SETUP: Mutex<Option<Result<String, String>>> = Mutex::new(None);
 static LAUNCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The flow quit: the window's loop ends the app on the main thread.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Once the system is installed: download, check and put the launcher in
 /// place, from the asset the stamp pins.
@@ -153,7 +155,15 @@ impl Observer for Bridge {
         *self.latest.0.lock().unwrap() = Some(flow.clone());
     }
     fn quit(&mut self) {
-        std::process::exit(0);
+        // This runs on the driver's thread. exit() here would run the GL
+        // driver's teardown while the main thread still draws (a crash on
+        // NVIDIA, orchard#413): the window's loop quits on the main thread
+        // instead. Only if it never does (no window left) does this exit.
+        QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(0);
+        });
     }
     fn effect(&mut self, effect: &orchard_flow::Effect) {
         eprint!("{} ", orchard_runtime::install::stamp());
@@ -1131,7 +1141,9 @@ pub fn run(app: Kind) {
                     let setup = !setup_shown && LAUNCHER_SETUP.lock().unwrap().is_some();
                     setup_shown |= setup;
                     let alive = this.update(cx, |installer: &mut Installer, cx| {
-                        if let Some(flow) = next {
+                        if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
+                            cx.quit();
+                        } else if let Some(flow) = next {
                             installer.flow = flow;
                             cx.notify();
                         } else if setup {

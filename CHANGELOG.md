@@ -19,6 +19,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   whose sudo asks for a password), it shows the full button steps. `orchard
   run` does the same.
 
+### Installer and launcher
+
+- On Linux, quitting the installer no longer ends in a crash report with
+  NVIDIA's graphics driver: the app closed itself from a background thread
+  while its window was still drawing (orchard#413).
+
 ## [0.3.23] - 2026-12-07
 
 ### Command line
