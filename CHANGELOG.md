@@ -33,6 +33,18 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- The installer, the launcher and the command line are one app, Orchard:
+  one download, which updates itself. `curl -fsSL
+  https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh`
+  puts Orchard.app into ~/Applications on macOS (and `orchard` on PATH,
+  leading into it), or on Linux with a display the `orchard` program with a
+  menu entry; `orchard app` opens its window. A distribution's install.sh
+  installs the same app and opens it to install that system. The window
+  looks for a newer release when it opens and takes it for its next start,
+  and `orchard update` replaces the whole app. The separate "Install
+  <system>" and "Orchard Installer" apps and `orchard-launcher` that earlier
+  installs left are removed. `--cli`, and Linux without a display, install
+  the command line on its own, as before.
 - A new install always gets the newest kernel of Orchard's dev builds,
   instead of the one the distribution release was built with, and the
   launcher starts devices with the dev builds' Pongo and m1n1.

@@ -1,9 +1,9 @@
 # orchard
 
 `orchard` is the command line of the Orchard tools: it builds what runs on
-an iPad or iPhone, puts it there over USB and starts it. The graphical
-installer and the launcher are built on the same libraries; `install` and
-`launch` are their flow on a terminal.
+an iPad or iPhone, puts it there over USB and starts it. Orchard, the app,
+is the same command line with a window, the installer and the launcher
+(`orchard app`); `install` and `launch` are its flow on a terminal.
 
 | To | Read |
 | --- | --- |

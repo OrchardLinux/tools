@@ -1,5 +1,5 @@
 //! The release the installer installs: always the current one, from the
-//! index URL its stamp names (stamp.rs). The index pins the release manifest by
+//! index URL the window or `orchard install` is given. The index pins the release manifest by
 //! hash; the manifest pins every file by hash. An installer that cannot read a
 //! newer format says it is out of date.
 use orchard_cache::{Code, Error, Result};

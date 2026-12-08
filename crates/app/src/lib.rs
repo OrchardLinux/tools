@@ -109,31 +109,10 @@ struct Bridge {
     last: String,
 }
 
-/// The executor, for putting the launcher on this computer after an install.
+/// The executor, for the screens that ask it (the SSH name a device comes up as).
 static EXECUTOR: std::sync::OnceLock<orchard_runtime::exec::Executor> = std::sync::OnceLock::new();
-/// The launcher's setup after an install: where it is now, or what went wrong.
-pub static LAUNCHER_SETUP: Mutex<Option<Result<String, String>>> = Mutex::new(None);
-static LAUNCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The flow quit: the window's loop ends the app on the main thread.
 static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Once the system is installed: download, check and put the launcher in
-/// place, from the asset the stamp pins.
-fn set_up_launcher() {
-    if LAUNCHER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let pin = STAMP.get().and_then(|s| s.as_ref()).and_then(|s| s.launcher_here().cloned());
-    let (Some(pin), Some(executor)) = (pin, EXECUTOR.get().cloned()) else {
-        eprintln!("launcher: no launcher pinned for {} (development build)", orchard_runtime::stamp::host());
-        return;
-    };
-    std::thread::spawn(move || {
-        let result = orchard_runtime::setup_launcher::install(&executor, &pin);
-        eprintln!("{} launcher: {result:?}", orchard_runtime::install::stamp());
-        *LAUNCHER_SETUP.lock().unwrap() = Some(result);
-    });
-}
 
 impl Observer for Bridge {
     fn stepped(&mut self, flow: &Flow) {
@@ -143,10 +122,6 @@ impl Observer for Bridge {
         }
     }
     fn changed(&mut self, flow: &Flow) {
-        // STAMP is set only in the installer.
-        if STAMP.get().is_some() && matches!(flow.state, orchard_flow::State::Starting { .. }) {
-            set_up_launcher();
-        }
         // One line per change of state (its name only: states can hold the account).
         let name: String = format!("{:?}", flow.state).chars().take_while(|c| c.is_alphanumeric()).collect();
         if name != self.last {
@@ -1047,9 +1022,6 @@ fn options(app: Kind) -> Options {
 /// log, the tools' logs and the companion's log are written.
 pub static LOGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// The installer's stamp, for installing the launcher afterwards.
-pub static STAMP: std::sync::OnceLock<Option<orchard_runtime::stamp::Stamp>> = std::sync::OnceLock::new();
-
 /// Runs the window for this program until it quits.
 pub fn run(app: Kind) {
     // As ssh's ProxyCommand (the checkra1n helper's session): the cable's
@@ -1157,13 +1129,9 @@ pub fn run(app: Kind) {
         let handle_window = cx.open_window(window, |window, cx| {
             let view = cx.new(|cx| {
                 // Pick up the driver's newest flow; redraw for the spinner.
-                let mut setup_shown = false;
                 cx.spawn(async move |this, cx| loop {
                     cx.background_executor().timer(Duration::from_millis(33)).await;
                     let next = latest.0.lock().unwrap().take();
-                    // The launcher's setup finished: show it on 3.5.
-                    let setup = !setup_shown && LAUNCHER_SETUP.lock().unwrap().is_some();
-                    setup_shown |= setup;
                     let alive = this.update(cx, |installer: &mut Installer, cx| {
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
@@ -1175,8 +1143,6 @@ pub fn run(app: Kind) {
                                 installer.pin = pin;
                             }
                             installer.flow = flow;
-                            cx.notify();
-                        } else if setup {
                             cx.notify();
                         }
                     });

@@ -42,6 +42,15 @@ pub struct InstallArgs {
     /// The release index to install from (instead of SOURCE)
     #[arg(long)]
     pub index: Option<String>,
+    /// A system of orchard's list, as the Orchard app offers them
+    /// (omarchy-a, minimal-linux): its latest release, or its newest build
+    /// with --channel dev
+    #[arg(long, value_name = "ID", conflicts_with_all = ["source", "index"])]
+    pub system: Option<String>,
+    /// With --system: stable (its latest release, the default) or dev (its
+    /// newest build of main)
+    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev"], requires = "system")]
+    pub channel: Option<String>,
     /// Resize iPadOS first (opt-in): the system's space in GB, or leave the
     /// number out to see the storage and choose. Without --split the system
     /// goes into the existing split.
@@ -843,14 +852,18 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
     }
     let mut options = Options::new(app);
     options.flow_options = flow_options;
-    options.index = index;
+    options.index = index.filter(|i| !i.is_empty());
+    if let Some((id, channel)) = system {
+        options.system = Some(id);
+        options.channel = channel;
+    }
     options.boot = boot.map(str::to_owned);
     options.m1n1 = m1n1.map(Path::to_owned);
     options.platform = platform;
@@ -1497,10 +1510,20 @@ struct Asked {
 /// with them: the words for the person, and the error's message.
 fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>), (String, String)> {
     let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
+    // A system of orchard's list: the driver looks it up (no index here).
+    if args.system.is_some() {
+        return answers_besides_index(args).map(|(password, pin)| (String::new(), password, pin));
+    }
     let given = args.index.as_deref().or(args.source.as_deref()).map(index_for);
     let Some(index) = given.or_else(last_build) else {
         return wrong("Which system? orchard install NAME (a distribution's name, the URL of its release index, or a file)", "no distribution given");
     };
+    answers_besides_index(args).map(|(password, pin)| (index, password, pin))
+}
+
+/// The answers besides the release index: the password and the PIN.
+fn answers_besides_index(args: &InstallArgs) -> Result<(Option<String>, Option<String>), (String, String)> {
+    let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
     if let Some(Some(gb)) = args.split {
         if gb < MIN_OMARCHY_GB {
             return wrong(&format!("--split needs at least {MIN_OMARCHY_GB} GB"), "split too small");
@@ -1520,7 +1543,7 @@ fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>
     if pin.as_ref().is_some_and(|p| p.len() != 6 || !p.bytes().all(|b| b.is_ascii_digit())) {
         return wrong("The lock screen PIN needs exactly 6 digits", "pin not 6 digits");
     }
-    Ok((index, password, pin))
+    Ok((password, pin))
 }
 
 /// A layer built on this computer, as the platform the runtime installs.
@@ -1582,7 +1605,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, orchard_flow::Options::default()) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), args.system.clone().map(|id| (id, args.channel.as_deref().and_then(orchard_flow::Channel::parse))), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, orchard_flow::Options::default()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -1754,7 +1777,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             split_done = false;
         }
         match &flow.state {
-            State::Connect | State::Several { .. } | State::Unsupported { .. } => {}
+            State::Connect | State::Several { .. } | State::Unsupported { .. } | State::ChooseDistribution { .. } => {}
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
             State::HelperInstalling { .. } => {
                 if first {
@@ -2482,7 +2505,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2642,7 +2665,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, false, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));

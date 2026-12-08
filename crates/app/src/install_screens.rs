@@ -757,11 +757,14 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
     // On its way into recovery mode the steps can be read, not started.
     let waits = run.is_none() && seen != Some(UsbMode::Dfu);
     let shown = run.unwrap_or(Run { device: device.clone(), phase: Phase::ready() });
-    let header = crate::recovery_screen::dim_while_running(crate::screens::dfu_header(device, at), &shown);
+    // A note belongs to the header: 12 px under the device's line, not a
+    // block of its own with the column's 44 px around it.
+    let header = div().flex().flex_col().gap(px(12.)).w_full().child(crate::screens::dfu_header(device, at)).children(reason);
+    let header = crate::recovery_screen::dim_while_running(header, &shown);
     // How the start goes is chosen before it: the helper's for the split,
     // the system's otherwise.
     let options = if why.installs() || installer.app == orchard_flow::App::Launcher { orchard_flow::rules::OptionsFor::Start } else { orchard_flow::rules::OptionsFor::Helper };
-    column().child(header).children(reason).children(crate::recovery_screen::body(installer, &shown, waits, Some(options), cx))
+    column().child(header).children(crate::recovery_screen::body(installer, &shown, waits, Some(options), cx))
 }
 
 /// 10.4, 10.5: the user brings the device into pwned DFU mode with a board.
@@ -1184,8 +1187,7 @@ fn starting(took: Option<std::time::Duration>, ready: bool, ssh: Option<String>,
                         .line_height(px(21.))
                         .text_color(c(SUBTITLE))
                         .child(gpui::StyledText::new(text_35).with_highlights(vec![(at..at + "Orchard".len(), blue)]))
-                })
-                .children(launcher_line()),
+                }),
         )
         // The started system's USB network is a new accessory to macOS: it
         // asks while this screen shows. Under the sign-in, which needs it.
@@ -1215,18 +1217,6 @@ pub(crate) fn gradient_text(text: &str) -> gpui::StyledText {
         runs.push((at..at + ch.len_utf8(), gpui::HighlightStyle { color: Some(c(rgb)), ..Default::default() }));
     }
     gpui::StyledText::new(text.to_owned()).with_highlights(runs)
-}
-
-/// Orchard while the installer still sets it up, or why it couldn't (every
-/// error shows). Once it is in place the paragraph above says all: "the new
-/// Orchard app".
-fn launcher_line() -> Option<Div> {
-    let line = |text: String, color: u32| div().w_full().text_size(px(14.)).line_height(px(21.)).text_color(c(color)).child(text);
-    match crate::LAUNCHER_SETUP.lock().unwrap().clone() {
-        None if crate::STAMP.get().and_then(|s| s.as_ref()).and_then(|s| s.launcher_here()).is_some() => Some(line("Setting up Orchard…".into(), SUBTITLE)),
-        None | Some(Ok(_)) => None,
-        Some(Err(e)) => Some(line(format!("Orchard couldn't be set up: {e}"), RED)),
-    }
 }
 
 /// 3.7: storage not prepared.
