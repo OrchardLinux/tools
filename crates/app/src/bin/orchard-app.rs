@@ -1,0 +1,37 @@
+//! Orchard, the app: the installer and the launcher in one window, and the
+//! command line, in one program (published as `orchard`).
+//!
+//! - `orchard app [--system ID] [--channel stable|dev]`: the window.
+//! - No arguments with ORCHARD_WINDOW=1 (the macOS app's Info.plist sets it,
+//!   so a start from Finder or the Dock opens the window): the window too.
+//! - `orchard usbmux-proxy PORT UDID`: ssh's ProxyCommand into this program
+//!   (the checkra1n helper's session): the cable's connection on its input
+//!   and output, and nothing else.
+//! - Anything else: the command line, as `orchard` on its own.
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let first = args.get(1).and_then(|a| a.to_str());
+    if first == Some("usbmux-proxy") {
+        if let [_, _, port, udid] = args.as_slice() {
+            if let (Some(port), Some(udid)) = (port.to_str().and_then(|p| p.parse().ok()), udid.to_str()) {
+                let _ = orchard_runtime::usbmux::proxy(port, udid);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    // Read once and gone: what this program starts (helpers, a terminal)
+    // never opens a window by inheriting it.
+    let from_app_menu = std::env::var_os("ORCHARD_WINDOW").is_some_and(|v| v == "1");
+    std::env::remove_var("ORCHARD_WINDOW");
+    // Old macOS passes a process serial number to a program LaunchServices starts.
+    let no_arguments = args.iter().skip(1).all(|a| a.to_str().is_some_and(|a| a.starts_with("-psn_")));
+    if first == Some("app") || (no_arguments && from_app_menu) {
+        orchard_cli::update_in_background(orchard_cli::Program::App);
+        orchard_installer_app::run(orchard_installer_app::Kind::Installer);
+        return ExitCode::SUCCESS;
+    }
+    orchard_cli::main(args, orchard_cli::Program::App)
+}

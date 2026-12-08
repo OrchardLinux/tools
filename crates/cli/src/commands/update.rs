@@ -1,34 +1,61 @@
 //! `update`: replaces this program with its latest release, the one
-//! `install.sh` installs (or, with `--nightly`, the newest build of main):
-//! the file for this computer, checked against the published checksums.
+//! `install.sh` installs (or, with `--nightly`, the newest build of main),
+//! checked against the published checksums:
+//! - the command line on its own: its file (orchard-macos, orchard-linux-<arch>);
+//! - Orchard, the app, on macOS: the whole Orchard.app (Orchard-macOS.zip);
+//! - Orchard, the app, on Linux: its program, desktop entry and icons
+//!   (Orchard-linux-<arch>.tar.gz).
+//!
+//! The app's window also looks for a newer release when it starts
+//! ([`in_background`]) and puts it in place for its next start.
 use crate::args::Global;
 use crate::output::{Output, Report};
+use crate::Program;
 use orchard_build::published;
 use orchard_cache::store;
 use orchard_cache::{Code, Context, Error, Result};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Where the latest release is published: `install.sh` reads the same.
 const RELEASE: &str = "https://github.com/OrchardLinux/tools/releases/latest/download";
 /// Where the newest build of main is published (`--nightly`).
 const NIGHTLY: &str = "https://github.com/OrchardLinux/tools/releases/download/nightly";
+/// Where install.sh is: how to get the app (`orchard app` in the command line on its own).
+const INSTALL: &str = "curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh";
 /// The commit this program was built from, in a published build.
 const BUILT_FROM: Option<&str> = option_env!("ORCHARD_BUILD");
+/// The largest download taken: the app is tens of MB.
+const LIMIT: u64 = 512 << 20;
 
-/// The published file for this computer, as `install.sh` names it.
-fn asset() -> Option<String> {
-    let name = env!("CARGO_BIN_NAME");
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", _) => Some(format!("{name}-macos")),
-        ("linux", arch @ ("x86_64" | "aarch64")) => Some(format!("{name}-linux-{arch}")),
-        _ => None,
+/// The published file for this program on this computer, as `install.sh`
+/// names it.
+fn asset(program: Program) -> Option<String> {
+    let arch = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", _) => None,
+        ("linux", arch @ ("x86_64" | "aarch64")) => Some(arch),
+        _ => return None,
+    };
+    Some(match (program, arch) {
+        (Program::Cli, None) => "orchard-macos".into(),
+        (Program::Cli, Some(arch)) => format!("orchard-linux-{arch}"),
+        (Program::App, None) => "Orchard-macOS.zip".into(),
+        (Program::App, Some(arch)) => format!("Orchard-linux-{arch}.tar.gz"),
+    })
+}
+
+/// The program's name as people see it.
+fn name(program: Program) -> &'static str {
+    match program {
+        Program::Cli => "orchard",
+        Program::App => "Orchard",
     }
 }
 
 #[derive(Serialize)]
 struct Updated {
-    /// The program that was replaced, or would have been.
+    /// The program (or app) that was replaced, or would have been.
     path: String,
     /// The commit it was built from, where a published build says.
     from: Option<&'static str>,
@@ -38,12 +65,14 @@ struct Updated {
     changed: bool,
     /// The release it now is, or already was (none for a nightly).
     version: Option<String>,
+    #[serde(skip)]
+    program: Option<Program>,
 }
 
 impl Report for Updated {
     fn human(&self) -> Vec<u8> {
         let short = |commit: &str| commit.get(..12).unwrap_or(commit).to_owned();
-        let name = env!("CARGO_BIN_NAME");
+        let name = name(self.program.unwrap_or(Program::Cli));
         let have = orchard_version::get();
         if let Some(version) = &self.version {
             return match self.changed {
@@ -79,13 +108,67 @@ fn built_here(path: &Path) -> bool {
     path.components().any(|part| part.as_os_str() == "target")
 }
 
-pub fn update(_: &Global, nightly: bool) -> Result<Output> {
-    let builds = if nightly { NIGHTLY } else { RELEASE };
-    let asset = asset().ok_or_else(|| Error::new(Code::Unsupported, "no build is published for this computer"))?;
-    let path = std::env::current_exe()?.canonicalize()?;
-    if built_here(&path) {
-        return Err(Error::new(Code::Refused, format!("{} was built in a source checkout", path.display())).hint("build it again with cargo; update replaces an installed program"));
+/// The app bundle a program inside `…/X.app/Contents/MacOS/` belongs to.
+fn bundle_of(program: &Path) -> Option<PathBuf> {
+    let macos = program.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension()? == "app").then(|| app.to_owned())
+}
+
+/// What is replaced, and from which published file.
+struct Target {
+    program: Program,
+    /// The program's file, or the app bundle on macOS.
+    path: PathBuf,
+    asset: String,
+}
+
+fn target() -> Result<Target> {
+    let program = crate::program();
+    let asset = asset(program).ok_or_else(|| Error::new(Code::Unsupported, "no build is published for this computer"))?;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    if built_here(&exe) {
+        return Err(Error::new(Code::Refused, format!("{} was built in a source checkout", exe.display())).hint("build it again with cargo; update replaces an installed program"));
     }
+    let path = match (program, cfg!(target_os = "macos")) {
+        (Program::App, true) => bundle_of(&exe).ok_or_else(|| Error::new(Code::Unsupported, format!("{} isn't inside Orchard.app", exe.display())).hint(format!("install the app again: {INSTALL}")))?,
+        _ => exe,
+    };
+    Ok(Target { program, path, asset })
+}
+
+pub fn update(_: &Global, nightly: bool) -> Result<Output> {
+    Ok(replace(&target()?, nightly)?.into())
+}
+
+/// The window's look for a newer release, when it starts: in the
+/// background, put in place for the next start; a log line says what it
+/// found. Nothing for a build that wasn't published (development).
+pub fn in_background() {
+    if BUILT_FROM.is_none() {
+        eprintln!("update: a development build; no newer release looked for");
+        return;
+    }
+    std::thread::spawn(|| match target().and_then(|t| replace(&t, false)) {
+        Ok(Updated { changed: true, version, path, .. }) => {
+            eprintln!("update: {} {} is in place in {path} for the next start", name(crate::program()), version.unwrap_or_default())
+        }
+        Ok(_) => eprintln!("update: {} is the newest release", orchard_version::get()),
+        Err(e) => eprintln!("update: no newer release taken: {e}"),
+    });
+}
+
+fn replace(target: &Target, nightly: bool) -> Result<Updated> {
+    let builds = if nightly { NIGHTLY } else { RELEASE };
+    let report = |to: String, changed: bool, version: Option<String>| Updated {
+        path: target.path.display().to_string(),
+        from: BUILT_FROM,
+        to,
+        changed,
+        version,
+        program: Some(target.program),
+    };
     // A program as new as the release, or newer (a nightly), stays: only
     // --nightly takes the newest build of main.
     let version = match nightly {
@@ -94,8 +177,7 @@ pub fn update(_: &Global, nightly: bool) -> Result<Output> {
     };
     if let Some(release) = &version {
         if at_least(orchard_version::get(), release) {
-            let to = BUILT_FROM.unwrap_or_default().to_owned();
-            return Ok(Updated { path: path.display().to_string(), from: BUILT_FROM, to, changed: false, version }.into());
+            return Ok(report(BUILT_FROM.unwrap_or_default().to_owned(), false, version));
         }
     }
     let to = String::from_utf8_lossy(&published::fetch(&format!("{builds}/BUILD"), 1 << 10)?).trim().to_owned();
@@ -103,31 +185,157 @@ pub fn update(_: &Global, nightly: bool) -> Result<Output> {
     // nightly: the same commit, with the version written in, so an older
     // version of it is still replaced.
     if nightly && BUILT_FROM == Some(to.as_str()) {
-        return Ok(Updated { path: path.display().to_string(), from: BUILT_FROM, to, changed: false, version }.into());
+        return Ok(report(to, false, version));
     }
+    let asset = &target.asset;
     let sums = published::fetch(&format!("{builds}/SHA256SUMS"), 64 << 10)?;
     let sums = published::sums(&String::from_utf8_lossy(&sums));
-    let expected = sums.get(&asset).ok_or_else(|| Error::new(Code::NotFound, format!("the newest build has no {asset}")))?;
-    let bytes = published::fetch(&format!("{builds}/{asset}"), 64 << 20)?;
+    let expected = sums.get(asset).ok_or_else(|| Error::new(Code::NotFound, format!("the newest build has no {asset}")))?;
+    let bytes = published::fetch(&format!("{builds}/{asset}"), LIMIT)?;
     if &store::sha256(&bytes) != expected {
         return Err(Error::new(Code::Format, format!("{asset} does not match the build's checksum")));
     }
-    // Beside the program, so that taking its place is one rename.
+    match (target.program, cfg!(target_os = "macos")) {
+        (Program::Cli, _) => put_file(&bytes, &target.path)?,
+        (Program::App, true) => put_bundle(&bytes, &target.path)?,
+        (Program::App, false) => put_linux_app(&bytes, &target.path, data_home())?,
+    }
+    Ok(report(to, true, version))
+}
+
+/// `bytes` as the program `path`: written beside it, so that taking its
+/// place is one rename, also while it runs.
+fn put_file(bytes: &[u8], path: &Path) -> Result<()> {
     let partial = path.with_extension(format!("new-{}", std::process::id()));
     let written = (|| -> std::io::Result<()> {
-        std::fs::write(&partial, &bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::rename(&partial, &path)
+        std::fs::write(&partial, bytes)?;
+        executable(&partial)?;
+        std::fs::rename(&partial, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
-    written.context(path.display())?;
-    Ok(Updated { path: path.display().to_string(), from: BUILT_FROM, to, changed: true, version }.into())
+    written.context(path.display())
+}
+
+fn executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// A scratch directory beside `path`, on its file system, so that what is
+/// unpacked there takes `path`'s place by rename.
+fn scratch_beside(path: &Path) -> Result<tempfile::TempDir> {
+    let parent = path.parent().ok_or_else(|| Error::new(Code::Io, format!("{} has no parent directory", path.display())))?;
+    tempfile::Builder::new().prefix(".orchard-update-").tempdir_in(parent).context(parent.display())
+}
+
+fn run(command: &mut Command) -> Result<()> {
+    let what = format!("{command:?}");
+    let status = command.status().context(&what)?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(Error::new(Code::Io, format!("{what} failed ({status})"))),
+    }
+}
+
+/// Orchard-macOS.zip in place of the app bundle `app`: unpacked beside it,
+/// checked, then swapped in by rename; the running app keeps running.
+fn put_bundle(zip: &[u8], app: &Path) -> Result<()> {
+    let scratch = scratch_beside(app)?;
+    let archive = scratch.path().join("Orchard-macOS.zip");
+    std::fs::write(&archive, zip).context(archive.display())?;
+    let unpacked = scratch.path().join("unpacked");
+    run(Command::new("ditto").arg("-x").arg("-k").arg(&archive).arg(&unpacked))?;
+    let new = unpacked.join("Orchard.app");
+    if !new.join("Contents/MacOS/orchard").is_file() {
+        return Err(Error::new(Code::Format, "Orchard-macOS.zip holds no Orchard.app"));
+    }
+    let old = scratch.path().join("old.app");
+    std::fs::rename(app, &old).context(app.display())?;
+    if let Err(e) = std::fs::rename(&new, app) {
+        // The old app back where it was.
+        let _ = std::fs::rename(&old, app);
+        return Err(e).context(app.display());
+    }
+    Ok(())
+}
+
+/// Orchard-linux-<arch>.tar.gz: its program in place of `program`, and its
+/// desktop entry and icons in the data directory, as install.sh put them.
+fn put_linux_app(tarball: &[u8], program: &Path, share: Option<PathBuf>) -> Result<()> {
+    let scratch = scratch_beside(program)?;
+    let archive = scratch.path().join("Orchard.tar.gz");
+    std::fs::write(&archive, tarball).context(archive.display())?;
+    let unpacked = scratch.path().join("unpacked");
+    std::fs::create_dir(&unpacked).context(unpacked.display())?;
+    run(Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&unpacked))?;
+    let new = unpacked.join("orchard");
+    if !new.is_file() {
+        return Err(Error::new(Code::Format, "the archive holds no orchard"));
+    }
+    executable(&new).context(new.display())?;
+    std::fs::rename(&new, program).context(program.display())?;
+    // The menu entry and its icons; the program is in place either way.
+    let Some(share) = share else { return Ok(()) };
+    if let Ok(entry) = std::fs::read_to_string(unpacked.join("applications/orchard.desktop")) {
+        let applications = share.join("applications");
+        let _ = std::fs::create_dir_all(&applications);
+        let _ = std::fs::write(applications.join("orchard.desktop"), desktop_entry(&entry, program));
+    }
+    let _ = copy_tree(&unpacked.join("icons/hicolor"), &share.join("icons/hicolor"));
+    Ok(())
+}
+
+/// $XDG_DATA_HOME, else ~/.local/share.
+fn data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+}
+
+/// The desktop entry with the program by its full path (~/.local/bin may not
+/// be on PATH), as install.sh writes it.
+fn desktop_entry(entry: &str, program: &Path) -> String {
+    let path = program.display().to_string();
+    let quoted = match path.contains([' ', '"', '\\', '$', '`']) {
+        true => format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`")),
+        false => path,
+    };
+    entry
+        .lines()
+        .map(|line| match line.starts_with("Exec=") {
+            true => format!("Exec={quoted} app"),
+            false => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// `orchard app` in the command line on its own: the window is the app's.
+pub fn no_window() -> Result<Output> {
+    Err(Error::new(Code::Unsupported, "this orchard is the command line on its own: it has no window").hint(format!("Orchard, the app, has the window and the command line: {INSTALL} (without --cli)")))
 }
 
 #[cfg(test)]
@@ -143,18 +351,58 @@ mod tests {
     #[test]
     fn a_release_update_names_versions() {
         let have = orchard_version::get();
-        let report = |changed| {
-            let updated = Updated { path: "/bin/orchard".into(), from: None, to: "abc".into(), changed, version: Some("9.9.9".into()) };
+        let report = |changed, program| {
+            let updated = Updated { path: "/bin/orchard".into(), from: None, to: "abc".into(), changed, version: Some("9.9.9".into()), program: Some(program) };
             String::from_utf8(updated.human()).unwrap()
         };
-        assert_eq!(report(true), format!("{} 9.9.9 is installed (was {have})\n", env!("CARGO_BIN_NAME")));
-        assert_eq!(report(false), format!("{} {have} is the newest release already\n", env!("CARGO_BIN_NAME")));
+        assert_eq!(report(true, Program::Cli), format!("orchard 9.9.9 is installed (was {have})\n"));
+        assert_eq!(report(false, Program::Cli), format!("orchard {have} is the newest release already\n"));
+        assert_eq!(report(true, Program::App), format!("Orchard 9.9.9 is installed (was {have})\n"));
     }
 
     #[test]
-    fn this_computer_has_a_published_file() {
-        let asset = asset().unwrap();
-        assert!(asset.starts_with(concat!(env!("CARGO_BIN_NAME"), "-")), "{asset}");
+    fn this_computer_has_published_files() {
+        let (cli, app) = (asset(Program::Cli).unwrap(), asset(Program::App).unwrap());
+        assert!(cli.starts_with("orchard-"), "{cli}");
+        assert!(app == "Orchard-macOS.zip" || app.starts_with("Orchard-linux-") && app.ends_with(".tar.gz"), "{app}");
+    }
+
+    #[test]
+    fn the_app_is_the_bundle_around_its_program() {
+        let app = bundle_of(Path::new("/Users/a/Applications/Orchard.app/Contents/MacOS/orchard"));
+        assert_eq!(app.as_deref(), Some(Path::new("/Users/a/Applications/Orchard.app")));
+        assert_eq!(bundle_of(Path::new("/Users/a/.local/bin/orchard")), None);
+    }
+
+    #[test]
+    fn the_desktop_entry_runs_the_program_by_its_path() {
+        let entry = "[Desktop Entry]\nName=Orchard\nExec=orchard app\nIcon=orchard\n";
+        assert_eq!(desktop_entry(entry, Path::new("/home/a/.local/bin/orchard")), "[Desktop Entry]\nName=Orchard\nExec=/home/a/.local/bin/orchard app\nIcon=orchard\n");
+        assert!(desktop_entry(entry, Path::new("/home/a b/orchard")).contains("Exec=\"/home/a b/orchard\" app\n"));
+    }
+
+    #[test]
+    fn a_linux_app_update_puts_program_entry_and_icons_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(stage.join("applications")).unwrap();
+        std::fs::create_dir_all(stage.join("icons/hicolor/16x16/apps")).unwrap();
+        std::fs::write(stage.join("orchard"), "new").unwrap();
+        std::fs::write(stage.join("applications/orchard.desktop"), "[Desktop Entry]\nExec=orchard app\n").unwrap();
+        std::fs::write(stage.join("icons/hicolor/16x16/apps/orchard.png"), "png").unwrap();
+        let tarball = dir.path().join("a.tar.gz");
+        run(Command::new("tar").arg("-czf").arg(&tarball).arg("-C").arg(&stage).arg(".")).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let program = bin.join("orchard");
+        std::fs::write(&program, "old").unwrap();
+        let share = dir.path().join("share");
+        put_linux_app(&std::fs::read(&tarball).unwrap(), &program, Some(share.clone())).unwrap();
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(share.join("applications/orchard.desktop")).unwrap(), format!("[Desktop Entry]\nExec={} app\n", program.display()));
+        assert!(share.join("icons/hicolor/16x16/apps/orchard.png").is_file());
+        // Nothing left beside the program.
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
     }
 }
 

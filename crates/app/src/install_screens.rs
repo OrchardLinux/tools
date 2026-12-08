@@ -1184,8 +1184,7 @@ fn starting(took: Option<std::time::Duration>, ready: bool, ssh: Option<String>,
                         .line_height(px(21.))
                         .text_color(c(SUBTITLE))
                         .child(gpui::StyledText::new(text_35).with_highlights(vec![(at..at + "Orchard".len(), blue)]))
-                })
-                .children(launcher_line()),
+                }),
         )
         // The started system's USB network is a new accessory to macOS: it
         // asks while this screen shows. Under the sign-in, which needs it.
@@ -1215,18 +1214,6 @@ pub(crate) fn gradient_text(text: &str) -> gpui::StyledText {
         runs.push((at..at + ch.len_utf8(), gpui::HighlightStyle { color: Some(c(rgb)), ..Default::default() }));
     }
     gpui::StyledText::new(text.to_owned()).with_highlights(runs)
-}
-
-/// Orchard while the installer still sets it up, or why it couldn't (every
-/// error shows). Once it is in place the paragraph above says all: "the new
-/// Orchard app".
-fn launcher_line() -> Option<Div> {
-    let line = |text: String, color: u32| div().w_full().text_size(px(14.)).line_height(px(21.)).text_color(c(color)).child(text);
-    match crate::LAUNCHER_SETUP.lock().unwrap().clone() {
-        None if crate::STAMP.get().and_then(|s| s.as_ref()).and_then(|s| s.launcher_here()).is_some() => Some(line("Setting up Orchard…".into(), SUBTITLE)),
-        None | Some(Ok(_)) => None,
-        Some(Err(e)) => Some(line(format!("Orchard couldn't be set up: {e}"), RED)),
-    }
 }
 
 /// 3.7: storage not prepared.

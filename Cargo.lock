@@ -3940,6 +3940,7 @@ version = "0.3.23"
 dependencies = [
  "gpui",
  "orchard-boards",
+ "orchard-cli",
  "orchard-flow",
  "orchard-runtime",
  "orchard-usb",

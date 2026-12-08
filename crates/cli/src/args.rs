@@ -213,6 +213,13 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<DataCommand>,
     },
+    /// Open Orchard's window: the installer and the launcher (the app
+    /// only; this command line on its own has no window)
+    App {
+        /// What the window takes (--system ID, --channel stable|dev)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Replace this program with its latest release
     Update {
         /// The newest build of main instead of the latest release
