@@ -171,6 +171,7 @@ mod tests {
             mode: orchard_usb::Mode::Linux,
             system: Some(orchard_usb::System::Installed),
             location: location.into(),
+            address: 1,
             product: None,
             identity: orchard_usb::Identity { unit: Some(unit.into()), ..Default::default() },
         }
