@@ -419,16 +419,28 @@ pub fn vxd<'a>(kc: &Kernelcache<'a>) -> Result<&'a [u8]> {
 
 /// AVE2 video encoder firmware: the ARM images in AppleAVE2's
 /// `__TEXT.__const`, one per chip family (iOS 14.5 has "rhea" for the A10 and
-/// "cronus"). The recipe's hash picks one; see [`ave2_split`].
+/// "cronus" for the A11). The recipe's hash picks one; see [`ave2_split`].
+///
+/// A kext merged into the kernel (the A11's iOS 14 kernelcache) keeps them in
+/// the kernel's one `__TEXT.__const`, among everything else that is constant.
 pub fn ave2_images<'a>(kc: &Kernelcache<'a>) -> Result<Vec<&'a [u8]>> {
-    let sections = kc.kext("com.apple.driver.AppleAVE2")?;
-    let constant = kc.section("__TEXT", "__const", &sections)?;
+    let own = kc.kext_or_merged("com.apple.driver.AppleAVE2")?;
+    let sections = own.as_deref().unwrap_or(&kc.sections);
+    let constant = kc.section("__TEXT", "__const", sections)?;
     Ok(ave2_split(kc.read(constant.addr, constant.size)?))
 }
+
+/// The largest AVE2 image looked for behind the last vector table.
+const AVE2_MAX: usize = 4 << 20;
 
 /// The images in `constant`: each starts with an ARM vector table (a branch,
 /// then seven branches to themselves) and has "FFW Application" at 0x40, and
 /// it runs to the next image or the section's end.
+///
+/// Where the section goes on behind the last image (a merged kext), that
+/// image's end is not marked. The images known end with eight 0xff bytes,
+/// eight bytes into a page of their own, so every such end within
+/// [`AVE2_MAX`] is a candidate as well.
 fn ave2_split(constant: &[u8]) -> Vec<&[u8]> {
     const SPIN: [u8; 4] = [0xfe, 0xff, 0xff, 0xea];
     let starts: Vec<usize> = (0..constant.len().saturating_sub(0x50))
@@ -439,11 +451,20 @@ fn ave2_split(constant: &[u8]) -> Vec<&[u8]> {
         })
         .collect();
     let ends = starts.iter().skip(1).copied().chain([constant.len()]);
-    starts
+    let mut images: Vec<&[u8]> = starts
         .iter()
         .zip(ends)
         .map(|(&start, end)| &constant[start..end])
-        .collect()
+        .collect();
+    if let Some(&last) = starts.last() {
+        let rest = &constant[last..];
+        let closed = (0x1008..rest.len().min(AVE2_MAX))
+            .step_by(0x1000)
+            .filter(|&end| rest[end - 8..end] == [0xff; 8])
+            .map(|end| &rest[..end]);
+        images.extend(closed);
+    }
+    images
 }
 
 #[cfg(test)]
@@ -730,6 +751,24 @@ mod tests {
         for data in [unnamed, moving, one[..0x4f].to_vec()] {
             assert!(ave2_split(&data).is_empty());
         }
+    }
+
+    #[test]
+    fn the_last_ave2_image_may_end_before_its_section_does() {
+        // A merged kext: the kernel's constants go on behind the image, which
+        // ends with eight 0xff bytes, eight bytes into a page.
+        let mut image = ave2(0x3c, b"cronus");
+        image.resize(0x2000, 0);
+        image.extend([0xff; 8]);
+        let mut constant = vec![0x5a; 9];
+        constant.extend(&image);
+        constant.extend([0x5a; 0x3000]);
+        let found = ave2_split(&constant);
+        assert_eq!(found, vec![&constant[9..], &image[..]]);
+
+        // No such end, no further candidate.
+        let open = ave2(0x3c, &[0x5a; 0x3000]);
+        assert_eq!(ave2_split(&open), vec![&open[..]]);
     }
 
     #[test]
