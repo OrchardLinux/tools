@@ -74,6 +74,24 @@ pub fn shared_keys(build: &Build) -> Result<(String, String)> {
     ))
 }
 
+/// Source revision of the shared loader. Older snapshots without a lock
+/// cannot supply release provenance.
+pub(crate) fn m1n1_revision(root: &Path) -> Result<Option<String>> {
+    let path = root.join("boot/m1n1/upstream.lock");
+    let text = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read.context(path.display())?,
+    };
+    let mut commits = text.lines().filter_map(|line| line.strip_prefix("commit="));
+    let commit = commits.next().unwrap_or_default();
+    if commits.next().is_some() || commit.len() != 40
+        || !commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::new(Code::Format, "invalid m1n1 commit").context(path.display()));
+    }
+    Ok(Some(commit.to_owned()))
+}
+
 /// `component-keys.json` for `platforms`, as CI publishes it.
 pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
     let (m1n1, tools) = shared_keys(build)?;
@@ -84,11 +102,15 @@ pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
             json!({"key": source_key(build, platform)?, "asset": format!("{platform}-components.tar.gz")}),
         );
     }
+    let mut loader = json!({"key": m1n1, "asset": "m1n1.bin", "files": ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]});
+    if let Some(revision) = m1n1_revision(&build.root)? {
+        loader["revision"] = json!(revision);
+    }
     Ok(json!({
         "schema": 1,
         "platforms": rows,
         "shared": {
-            "m1n1": {"key": m1n1, "asset": "m1n1.bin", "files": ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]},
+            "m1n1": loader,
             "tools": {"key": tools, "asset": "tool-components.tar.gz"},
         },
     }))

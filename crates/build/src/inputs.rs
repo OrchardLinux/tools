@@ -237,7 +237,7 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
     }
     // m1n1 and Pongo for the release's installer, which starts every device;
     // m1n1's 32-bit build for these boards, from the same producer.
-    if request.wants("m1n1") || request.wants("m1n1-armv7") {
+    if request.wants("m1n1") {
         let m1n1 = match &request.m1n1 {
             Some(given) => given.clone(),
             None => match published::m1n1(build)? {
@@ -245,25 +245,20 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
                 None => components::build_m1n1(build)?,
             },
         };
-        if request.wants("m1n1") {
-            if !m1n1.is_file() {
-                return Err(Error::new(Code::NotFound, format!("missing component {}", m1n1.display())));
-            }
-            shared.insert("m1n1".to_owned(), json!(absolute(&m1n1)?));
+        if !m1n1.is_file() {
+            return Err(Error::new(Code::NotFound, format!("missing component {}", m1n1.display())));
         }
-        if request.wants("m1n1-armv7") {
-            // A given or built m1n1 has it beside it; a published one is
-            // a download of its own.
-            let beside = components::m1n1_armv7(&m1n1);
-            let armv7 = match (&request.m1n1, beside) {
-                (None, Err(_)) => match published::m1n1_armv7(build)? {
-                    Some(found) => found,
-                    None => components::m1n1_armv7(&components::build_m1n1(build)?)?,
-                },
-                (_, beside) => beside?,
-            };
-            shared.insert("m1n1_armv7".to_owned(), json!(absolute(&armv7)?));
-        }
+        shared.insert("m1n1".to_owned(), json!(absolute(&m1n1)?));
+    }
+    if request.wants("m1n1-armv7") {
+        let armv7 = match &request.m1n1 {
+            Some(given) => components::m1n1_armv7(given)?,
+            None => match published::m1n1_armv7(build)? {
+                Some(found) => found,
+                None => components::m1n1_armv7(&components::build_m1n1(build)?)?,
+            },
+        };
+        shared.insert("m1n1_armv7".to_owned(), json!(absolute(&armv7)?));
     }
     if request.wants("pongo") {
         let pongo = match &request.pongo {
@@ -298,14 +293,46 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
         }
         platforms.insert(name.clone(), row);
     }
-    Ok(json!({
+    let mut document = json!({
         "schema": SCHEMA,
         "orchard": revision(root),
         "architecture": "arm",
         "platforms": platforms,
         "shared": shared,
         "produced": build.explain.to_json(),
-    }))
+    });
+    // Only ascribe artifacts to this checkout when Orchard resolved them.
+    // A developer can still use explicitly supplied components for other installs.
+    if document["orchard"]["modified"] == false
+        && request.m1n1.is_none() && request.tools.is_none() && request.kernels.is_empty()
+        && pinned_kernel_tree(root, request.kernel_tree.as_deref(), selected)?
+    {
+        if let Some(path) = document["shared"]["m1n1_armv7"].as_str() {
+            if let Some(revision) = published::m1n1_revision(root)? {
+                document["m1n1_source"] = json!({
+                    "revision": revision,
+                    "key": published::shared_keys(build)?.0,
+                    "sha256": orchard_cache::component::digest(Path::new(path))?,
+                });
+            }
+        }
+    }
+    Ok(document)
+}
+
+/// A worktree is usable for a private pre-merge build when it contains the
+/// exact pinned sources. A developer kernel still builds, without a source
+/// record that could qualify it as that release.
+fn pinned_kernel_tree(root: &Path, tree: Option<&Path>, selected: &[String]) -> Result<bool> {
+    let Some(tree) = tree else { return Ok(true) };
+    if !sources::git(tree, &["status", "--porcelain"], &[])?.is_empty() {
+        return Ok(false);
+    }
+    let head = sources::git(tree, &["rev-parse", "HEAD"], &[])?;
+    for name in selected {
+        if platform::pin(root, name)?.1 != head { return Ok(false); }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
