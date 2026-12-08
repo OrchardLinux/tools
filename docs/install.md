@@ -306,9 +306,8 @@ build. The distribution's release gives only the root.
   updates.
 - **latest**: orchard's newest release. The device installs
   `linux-orchard-PLATFORM` and follows the releases.
-- **v0.3.25**: that release. Its kernel package goes in while the package
-  repository still carries that version; otherwise the layer's files do,
-  and that kernel no longer updates.
+- **v0.3.25**: that release, with its kernel package, which the package
+  repository keeps for every release. The device then follows the releases.
 
 Without `--orchard`, `ORCHARD_VERSION` decides; else the run asks at its
 start (Enter keeps dev, `latest` takes the releases), and without a

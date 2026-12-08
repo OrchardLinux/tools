@@ -5,9 +5,9 @@
 //! following that channel with its ordinary updates. pacman (Arch Linux ARM)
 //! and apk (Alpine). The newest one published is taken: it may lag the
 //! layer the install tools boot by one dev build, which its next update
-//! brings. Without one (no package for the platform yet, or a release the
-//! repository no longer carries) the device installs the layer's files, and
-//! its kernel stops updating.
+//! brings. One release's comes from kernels.json, where the repository keeps
+//! every release kernel package. Without one (no package for the platform
+//! yet) the device installs the layer's files, and its kernel stops updating.
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
@@ -93,6 +93,26 @@ fn get_published(url: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// {file, version, sha256, bytes} of release `release`'s `name` in a
+/// repository's kernels.json, where every release kernel package stays.
+pub fn kept(kernels: &[u8], name: &str, release: &str) -> Result<Option<(String, String, String, u64)>> {
+    let doc: Value = serde_json::from_slice(kernels).map_err(|_| Error::new(Code::Format, "kernels.json is not JSON"))?;
+    let Some(versions) = doc[name].as_object() else { return Ok(None) };
+    let prefix = format!("{release}-");
+    // The newest build of that release (its highest pkgrel).
+    let found = versions.iter().filter(|(v, _)| v.starts_with(&prefix)).max_by_key(|(v, _)| v[prefix.len()..].split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0));
+    Ok(found.and_then(|(version, row)| {
+        Some((row["file"].as_str()?.to_owned(), version.clone(), row["sha256"].as_str()?.to_owned(), row["bytes"].as_u64()?))
+    }))
+}
+
+fn kept_entry(tag: &str, name: &str, release: &str) -> Result<Option<(String, String, String, u64)>> {
+    match get_published(&format!("{REPOSITORY}/{tag}/kernels.json"))? {
+        Some(kernels) => kept(&kernels, name, release),
+        None => Ok(None),
+    }
+}
+
 /// The package name for a platform: the dev channel's or the releases'.
 pub fn name(platform: &str, dev: bool) -> String {
     if dev { format!("linux-orchard-dev-{platform}") } else { format!("linux-orchard-{platform}") }
@@ -130,8 +150,15 @@ pub fn resolve(base: &str, layer_gz: &[u8], dev: bool, release: Option<&str>) ->
         }
         _ => return Ok(None),
     };
+    let found = match (found, release) {
+        // One release's: the newest if it is that one, else the one the
+        // repository keeps for good (kernels.json).
+        (Some(entry), Some(r)) if !entry.1.starts_with(&format!("{r}-")) => kept_entry(tag, &name, r)?,
+        (None, Some(r)) => kept_entry(tag, &name, r)?,
+        (found, _) => found,
+    };
     let Some((file, version, sha256, bytes)) = found else { return Ok(None) };
-    if !stageable(&file) || release.is_some_and(|r| !version.starts_with(&format!("{r}-"))) {
+    if !stageable(&file) {
         return Ok(None);
     }
     Ok(Some(Package { base: base.to_owned(), url: format!("{REPOSITORY}/{tag}/{file}"), file, version, sha256: sha256.to_ascii_lowercase(), bytes }))
@@ -159,6 +186,21 @@ mod tests {
         assert_eq!((file.as_str(), version.as_str(), sha.as_str(), bytes), ("linux-orchard-dev-apple-16k-20261208.1432-r0.apk", "20261208.1432-r0", "ab", 7));
         assert!(built_entry(built.as_bytes(), "linux-orchard-apple-16k").unwrap().is_none(), "recorded before files were");
         assert!(built_entry(built.as_bytes(), "linux-orchard-apple-4k").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_older_release_finds_its_kept_package() {
+        let kernels = json!({"linux-orchard-apple-16k": {
+            "0.3.24-1": {"file": "linux-orchard-apple-16k-0.3.24-1-aarch64.pkg.tar.zst", "sha256": "aa", "bytes": 3},
+            "0.3.24-2": {"file": "linux-orchard-apple-16k-0.3.24-2-aarch64.pkg.tar.zst", "sha256": "bb", "bytes": 4},
+            "0.3.25-1": {"file": "linux-orchard-apple-16k-0.3.25-1-aarch64.pkg.tar.zst", "sha256": "cc", "bytes": 5}
+        }})
+        .to_string();
+        let (file, version, sha, _) = kept(kernels.as_bytes(), "linux-orchard-apple-16k", "0.3.24").unwrap().unwrap();
+        assert_eq!((version.as_str(), sha.as_str()), ("0.3.24-2", "bb"), "that release's newest build");
+        assert!(file.ends_with("0.3.24-2-aarch64.pkg.tar.zst"));
+        assert!(kept(kernels.as_bytes(), "linux-orchard-apple-16k", "0.3.2").unwrap().is_none(), "0.3.2 is not 0.3.24");
+        assert!(kept(kernels.as_bytes(), "linux-orchard-apple-4k", "0.3.24").unwrap().is_none());
     }
 
     #[test]
