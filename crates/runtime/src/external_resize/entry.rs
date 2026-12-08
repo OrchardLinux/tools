@@ -121,6 +121,12 @@ pub struct Store {
     persist_failure: Option<PersistStage>,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistStage {
