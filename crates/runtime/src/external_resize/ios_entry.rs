@@ -741,6 +741,117 @@ pub fn enter_linux_kdfu(
     )
 }
 
+/// Reopens a completed Linux kDFU transition when the host stopped after the
+/// target observation became durable. The device is locked directly in DFU;
+/// this path has no iOS transport and cannot submit kloader again.
+pub fn resume_linux_kdfu(
+    store: &mut entry::Store,
+    binding: &RunBinding,
+    operation: Operation,
+    prepared: &native_route::Prepared,
+    records: &Path,
+) -> Result<KdfuReady<DeviceSession<Host>>> {
+    let materialization = &prepared.materialization.materialization;
+    let material = KdfuMaterial {
+        root: materialization.root.clone(),
+        kloader: materialization.inputs.ios_kloader.clone(),
+        ibss: materialization.inputs.ibss_raw.clone(),
+    };
+    resume_linux_kdfu_with(
+        store,
+        binding,
+        operation,
+        records,
+        &material,
+        QualifiedPins,
+        |observation| {
+            let selector = Selector {
+                location: Some(observation.location.clone()),
+                mode: Some(Mode::Dfu),
+                ecid: None,
+            };
+            DeviceSession::start(Host, &selector, None)
+        },
+    )
+}
+
+fn resume_linux_kdfu_with<S>(
+    store: &mut entry::Store,
+    binding: &RunBinding,
+    operation: Operation,
+    records: &Path,
+    material: &KdfuMaterial,
+    pins: impl KdfuPins,
+    observe: impl FnOnce(&KdfuObservation) -> Result<S>,
+) -> Result<KdfuReady<S>>
+where
+    S: LockedKdfuSession,
+{
+    require_linux_operation(operation)?;
+    let target_ecid = target_ecid(binding)?;
+    let retained = open_success_receipt_for_resume(records, operation)?;
+    let request = linux_kdfu_request(
+        binding,
+        operation,
+        &retained.ios_identity_receipt_sha256,
+        material,
+        &pins,
+    )?;
+    exact_materialized_member(
+        material,
+        &material.kloader,
+        &binding.routes.native.inputs.ios_kloader,
+        pins.kloader(),
+        "materialized iOS kloader",
+    )?;
+    exact_materialized_member(
+        material,
+        &material.ibss,
+        &binding.routes.native.inputs.ibss_raw,
+        pins.ibss(),
+        "materialized raw iBSS",
+    )?;
+    let receipt = open_success_receipt(
+        records,
+        operation,
+        &retained.ios_identity_receipt_sha256,
+        &request.sha256,
+    )?;
+    validate_success_receipt(&receipt, &request, target_ecid)?;
+    let handle = store.start(operation)?;
+    match store.begin_call(handle, EntryAction::KloaderIbss, &request.sha256)? {
+        CallDisposition::AlreadyObserved { evidence_sha256 }
+            if evidence_sha256 == receipt.receipt_sha256 => {}
+        CallDisposition::InspectionRequired => store.observe_interrupted_linux_kdfu(
+            handle,
+            &request.sha256,
+            &receipt.receipt_sha256,
+        )?,
+        CallDisposition::AlreadyObserved { .. } => {
+            return Err(changed(
+                "the durable Linux kDFU receipt differs from the entry ledger",
+            ))
+        }
+        CallDisposition::Dispatch => {
+            return Err(refused(
+                "the Linux kDFU transition has no durable target observation",
+            ))
+        }
+    }
+    let session = observe(&receipt.observation)?;
+    let observation = validate_kdfu_device(target_ecid, session.locked_device())?;
+    if observation != receipt.observation {
+        return Err(changed(
+            "the reopened kDFU identity differs from its durable observation",
+        ));
+    }
+    Ok(KdfuReady {
+        session,
+        observation,
+        evidence_sha256: receipt.receipt_sha256,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct KdfuMaterial {
     root: PathBuf,
@@ -809,7 +920,7 @@ impl KdfuTransport for LiveKdfuTransport<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum KdfuBoundary {
     IntentPersisted,
@@ -818,6 +929,7 @@ enum KdfuBoundary {
     KloaderInventoryVerified,
     IbssUploaded,
     CompleteInventoryVerified,
+    TransitionArmed,
     TransitionSubmitted,
     TargetObserved,
     ReceiptPersisted,
@@ -893,6 +1005,7 @@ struct KdfuSuccessReceipt {
     kind: String,
     schema: u32,
     operation: Operation,
+    ios_identity_receipt_sha256: String,
     request_sha256: String,
     last_completed_boundary: KdfuBoundary,
     kloader_upload: KdfuUploadEvidence,
@@ -908,6 +1021,7 @@ struct KdfuInspectionReceipt {
     kind: String,
     schema: u32,
     operation: Operation,
+    ios_identity_receipt_sha256: String,
     request_sha256: String,
     last_completed_boundary: KdfuBoundary,
     kloader_upload: Option<KdfuUploadEvidence>,
@@ -917,6 +1031,21 @@ struct KdfuInspectionReceipt {
     observed_device: Option<KdfuObservedDevice>,
     error_code: String,
     error_message_sha256: String,
+    receipt_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KdfuProgressReceipt {
+    kind: String,
+    schema: u32,
+    operation: Operation,
+    ios_identity_receipt_sha256: String,
+    request_sha256: String,
+    completed_boundary: KdfuBoundary,
+    previous_receipt_sha256: Option<String>,
+    kloader_upload: Option<KdfuUploadEvidence>,
+    ibss_upload: Option<KdfuUploadEvidence>,
     receipt_sha256: String,
 }
 
@@ -940,6 +1069,21 @@ impl KdfuTrace {
             observed_device: None,
         }
     }
+}
+
+const KDFU_PROGRESS_BOUNDARIES: &[KdfuBoundary] = &[
+    KdfuBoundary::IntentPersisted,
+    KdfuBoundary::StageCreated,
+    KdfuBoundary::KloaderUploaded,
+    KdfuBoundary::KloaderInventoryVerified,
+    KdfuBoundary::IbssUploaded,
+    KdfuBoundary::CompleteInventoryVerified,
+    KdfuBoundary::TransitionArmed,
+];
+
+struct KdfuProgress {
+    trace: KdfuTrace,
+    receipt_sha256: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -982,15 +1126,15 @@ where
         "materialized raw iBSS",
     )?;
     let handle = store.start(operation)?;
-    match store.begin_call(handle, EntryAction::KloaderIbss, &request.sha256)? {
-        CallDisposition::InspectionRequired => {
-            return Err(Error::new(
-                Code::Refused,
-                "the Linux kDFU entry requires inspection",
-            ))
-        }
+    let disposition = store.begin_call(handle, EntryAction::KloaderIbss, &request.sha256)?;
+    match disposition {
         CallDisposition::AlreadyObserved { evidence_sha256 } => {
-            let receipt = match open_success_receipt(records, operation, &request.sha256) {
+            let receipt = match open_success_receipt(
+                records,
+                operation,
+                ios_identity_receipt_sha256,
+                &request.sha256,
+            ) {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     let trace = KdfuTrace {
@@ -1006,12 +1150,14 @@ where
                         handle,
                         records,
                         operation,
+                        ios_identity_receipt_sha256,
                         &request.sha256,
                         &trace,
                         error,
                     );
                 }
             };
+            validate_success_receipt(&receipt, &request, target_ecid)?;
             if receipt.receipt_sha256 != evidence_sha256 {
                 let trace = KdfuTrace {
                     boundary: KdfuBoundary::ReceiptPersisted,
@@ -1026,6 +1172,7 @@ where
                     handle,
                     records,
                     operation,
+                    ios_identity_receipt_sha256,
                     &request.sha256,
                     &trace,
                     changed("the durable Linux kDFU receipt differs from the entry ledger"),
@@ -1035,6 +1182,11 @@ where
             let resumed = observe(KDFU_OBSERVE_TIMEOUT).and_then(|session| {
                 observed_device = Some(kdfu_observed_device(session.locked_device()));
                 let observation = validate_kdfu_device(target_ecid, session.locked_device())?;
+                if observation != receipt.observation {
+                    return Err(changed(
+                        "the reopened kDFU identity differs from its durable observation",
+                    ));
+                }
                 Ok((session, observation))
             });
             return match resumed {
@@ -1057,6 +1209,7 @@ where
                         handle,
                         records,
                         operation,
+                        ios_identity_receipt_sha256,
                         &request.sha256,
                         &trace,
                         error,
@@ -1064,42 +1217,209 @@ where
                 }
             };
         }
-        CallDisposition::Dispatch => {}
+        CallDisposition::InspectionRequired | CallDisposition::Dispatch => {}
     }
 
-    let mut trace = KdfuTrace::intent();
-    let result = (|| {
-        let stage = transport.command(&request.stage_command, STAGE_TIMEOUT)?;
-        require_ready_output(stage, "Linux kDFU stage creation")?;
-        trace.boundary = KdfuBoundary::StageCreated;
-        let kloader_upload =
-            transport.upload_exact(&request.remote_kloader, 0o700, &kloader, UPLOAD_TIMEOUT)?;
-        if kloader_upload.state != super::transport::UploadState::Created {
-            return Err(refused(
-                "the empty Linux kDFU stage already contained the kloader",
-            ));
+    let mut progress =
+        open_progress_chain(records, operation, ios_identity_receipt_sha256, &request)?;
+    if disposition == CallDisposition::InspectionRequired {
+        if receipt_exists(records, &success_receipt_name(operation))? {
+            let receipt = open_success_receipt(
+                records,
+                operation,
+                ios_identity_receipt_sha256,
+                &request.sha256,
+            )?;
+            validate_success_receipt(&receipt, &request, target_ecid)?;
+            store.observe_interrupted_linux_kdfu(
+                handle,
+                &request.sha256,
+                &receipt.receipt_sha256,
+            )?;
+            let mut observed_device = None;
+            let resumed = observe(KDFU_OBSERVE_TIMEOUT).and_then(|session| {
+                observed_device = Some(kdfu_observed_device(session.locked_device()));
+                let observation = validate_kdfu_device(target_ecid, session.locked_device())?;
+                if observation != receipt.observation {
+                    return Err(changed(
+                        "the reopened kDFU identity differs from its durable observation",
+                    ));
+                }
+                Ok((session, observation))
+            });
+            return match resumed {
+                Ok((session, observation)) => Ok(KdfuReady {
+                    session,
+                    observation,
+                    evidence_sha256: receipt.receipt_sha256,
+                }),
+                Err(error) => {
+                    let trace = KdfuTrace {
+                        boundary: KdfuBoundary::ReceiptPersisted,
+                        kloader_upload: Some(receipt.kloader_upload),
+                        ibss_upload: Some(receipt.ibss_upload),
+                        transition: Some(receipt.transition),
+                        observation: None,
+                        observed_device,
+                    };
+                    block_after_dispatch(
+                        store,
+                        handle,
+                        records,
+                        operation,
+                        ios_identity_receipt_sha256,
+                        &request.sha256,
+                        &trace,
+                        error,
+                    )
+                }
+            };
         }
-        trace.kloader_upload = Some((&kloader_upload).into());
-        trace.boundary = KdfuBoundary::KloaderUploaded;
+        let Some(retained) = &progress else {
+            let trace = KdfuTrace::intent();
+            return block_after_dispatch(
+                store,
+                handle,
+                records,
+                operation,
+                ios_identity_receipt_sha256,
+                &request.sha256,
+                &trace,
+                refused("the interrupted Linux kDFU call has no progress receipt"),
+            );
+        };
+        if retained.trace.boundary >= KdfuBoundary::TransitionArmed {
+            return block_after_dispatch(
+                store,
+                handle,
+                records,
+                operation,
+                ios_identity_receipt_sha256,
+                &request.sha256,
+                &retained.trace,
+                refused("the interrupted Linux kDFU transition may have been submitted"),
+            );
+        }
+        store.resume_interrupted_linux_kdfu(handle, &request.sha256)?;
+    } else if progress.is_some() {
+        let trace = progress.as_ref().expect("checked progress");
+        return block_after_dispatch(
+            store,
+            handle,
+            records,
+            operation,
+            ios_identity_receipt_sha256,
+            &request.sha256,
+            &trace.trace,
+            changed("a new Linux kDFU call has retained progress"),
+        );
+    }
+
+    let mut trace = progress
+        .take()
+        .map(|progress| progress.trace)
+        .unwrap_or_else(KdfuTrace::intent);
+    let mut previous_progress_sha256 = if disposition == CallDisposition::InspectionRequired {
+        open_progress_chain(records, operation, ios_identity_receipt_sha256, &request)?
+            .map(|progress| progress.receipt_sha256)
+    } else {
+        None
+    };
+    let mut durable_boundary = trace.boundary;
+    let result = (|| {
+        if previous_progress_sha256.is_none() {
+            previous_progress_sha256 = Some(persist_progress_receipt(
+                records,
+                operation,
+                ios_identity_receipt_sha256,
+                &request,
+                &trace,
+                None,
+            )?);
+        }
+        let inventory = require_stage_output(
+            transport.command(&request.stage_command, STAGE_TIMEOUT)?,
+            "Linux kDFU stage inventory",
+        )?;
+        reconcile_stage_inventory(&request, &mut trace, inventory)?;
+        persist_progress_through(
+            records,
+            operation,
+            ios_identity_receipt_sha256,
+            &request,
+            &mut trace,
+            &mut previous_progress_sha256,
+            &mut durable_boundary,
+            KdfuBoundary::StageCreated,
+        )?;
+        if trace.kloader_upload.is_none() {
+            let kloader_upload =
+                transport.upload_exact(&request.remote_kloader, 0o700, &kloader, UPLOAD_TIMEOUT)?;
+            trace.kloader_upload = Some((&kloader_upload).into());
+        }
+        persist_progress_through(
+            records,
+            operation,
+            ios_identity_receipt_sha256,
+            &request,
+            &mut trace,
+            &mut previous_progress_sha256,
+            &mut durable_boundary,
+            KdfuBoundary::KloaderUploaded,
+        )?;
         require_ready_output(
             transport.command(&request.kloader_inventory_command, STAGE_TIMEOUT)?,
             "Linux kDFU kloader inventory",
         )?;
-        trace.boundary = KdfuBoundary::KloaderInventoryVerified;
-        let ibss_upload =
-            transport.upload_exact(&request.remote_ibss, 0o600, &ibss, UPLOAD_TIMEOUT)?;
-        if ibss_upload.state != super::transport::UploadState::Created {
-            return Err(refused(
-                "the verified Linux kDFU stage already contained iBSS",
-            ));
+        persist_progress_through(
+            records,
+            operation,
+            ios_identity_receipt_sha256,
+            &request,
+            &mut trace,
+            &mut previous_progress_sha256,
+            &mut durable_boundary,
+            KdfuBoundary::KloaderInventoryVerified,
+        )?;
+        if trace.ibss_upload.is_none() {
+            let ibss_upload =
+                transport.upload_exact(&request.remote_ibss, 0o600, &ibss, UPLOAD_TIMEOUT)?;
+            trace.ibss_upload = Some((&ibss_upload).into());
         }
-        trace.ibss_upload = Some((&ibss_upload).into());
-        trace.boundary = KdfuBoundary::IbssUploaded;
+        persist_progress_through(
+            records,
+            operation,
+            ios_identity_receipt_sha256,
+            &request,
+            &mut trace,
+            &mut previous_progress_sha256,
+            &mut durable_boundary,
+            KdfuBoundary::IbssUploaded,
+        )?;
         require_ready_output(
             transport.command(&request.complete_inventory_command, STAGE_TIMEOUT)?,
             "Linux kDFU complete inventory",
         )?;
-        trace.boundary = KdfuBoundary::CompleteInventoryVerified;
+        persist_progress_through(
+            records,
+            operation,
+            ios_identity_receipt_sha256,
+            &request,
+            &mut trace,
+            &mut previous_progress_sha256,
+            &mut durable_boundary,
+            KdfuBoundary::CompleteInventoryVerified,
+        )?;
+        persist_progress_through(
+            records,
+            operation,
+            ios_identity_receipt_sha256,
+            &request,
+            &mut trace,
+            &mut previous_progress_sha256,
+            &mut durable_boundary,
+            KdfuBoundary::TransitionArmed,
+        )?;
         let transition = transport.transition(&request.command, KDFU_MARKER, TRANSITION_TIMEOUT)?;
         trace.transition = Some((&transition).into());
         if !transition.dispatched
@@ -1121,6 +1441,7 @@ where
         let receipt = persist_success_receipt(
             records,
             operation,
+            ios_identity_receipt_sha256,
             &request.sha256,
             trace.kloader_upload.clone().expect("completed upload"),
             trace.ibss_upload.clone().expect("completed upload"),
@@ -1137,7 +1458,14 @@ where
             if let Err(error) =
                 store.observe_call(handle, EntryAction::KloaderIbss, &evidence_sha256)
             {
-                persist_inspection_receipt(records, operation, &request.sha256, &trace, &error)?;
+                persist_inspection_receipt(
+                    records,
+                    operation,
+                    ios_identity_receipt_sha256,
+                    &request.sha256,
+                    &trace,
+                    &error,
+                )?;
                 return Err(error);
             }
             Ok(KdfuReady {
@@ -1151,6 +1479,7 @@ where
             handle,
             records,
             operation,
+            ios_identity_receipt_sha256,
             &request.sha256,
             &trace,
             error,
@@ -1160,6 +1489,8 @@ where
 
 struct LinuxKdfuRequest {
     sha256: String,
+    kloader: MemberReceipt,
+    ibss: MemberReceipt,
     remote_kloader: String,
     remote_ibss: String,
     stage_command: String,
@@ -1223,9 +1554,6 @@ fn linux_kdfu_request(
     let directory_check = format!(
         "test ! -L {remote_stage}; test -d {remote_stage}; test \"$(/usr/bin/stat -f '%u %Lp %l' {remote_stage})\" = '0 700 2'"
     );
-    let empty_inventory = format!(
-        "for p in {remote_stage}/* {remote_stage}/.[!.]* {remote_stage}/..?*; do if [ -e \"$p\" ] || [ -L \"$p\" ]; then exit 70; fi; done"
-    );
     let kloader_inventory = format!(
         "for p in {remote_stage}/* {remote_stage}/.[!.]* {remote_stage}/..?*; do if [ -e \"$p\" ] || [ -L \"$p\" ]; then test \"$p\" = {remote_kloader} || exit 70; fi; done"
     );
@@ -1235,7 +1563,9 @@ fn linux_kdfu_request(
     let kloader_digest = remote_digest_check(&remote_kloader, pins.kloader().1);
     let ibss_digest = remote_digest_check(&remote_ibss, pins.ibss().1);
     let stage_command = format!(
-        "set -eu; test ! -e {remote_stage}; test ! -L {remote_stage}; umask 077; /bin/mkdir {remote_stage}; {directory_check}; {empty_inventory}; printf 'ready\\n'"
+        "set -eu; if [ ! -e {remote_stage} ] && [ ! -L {remote_stage} ]; then umask 077; /bin/mkdir {remote_stage}; fi; {directory_check}; {complete_inventory}; k=0; i=0; if [ -e {remote_kloader} ] || [ -L {remote_kloader} ]; then test ! -L {remote_kloader}; test -f {remote_kloader}; test \"$(/usr/bin/stat -f '%u %Lp %l %z' {remote_kloader})\" = '0 700 1 {}'; {kloader_digest}; k=1; fi; if [ -e {remote_ibss} ] || [ -L {remote_ibss} ]; then test \"$k\" = 1; test ! -L {remote_ibss}; test -f {remote_ibss}; test \"$(/usr/bin/stat -f '%u %Lp %l %z' {remote_ibss})\" = '0 600 1 {}'; {ibss_digest}; i=1; fi; if [ \"$k$i\" = 00 ]; then printf 'empty\\n'; elif [ \"$k$i\" = 10 ]; then printf 'kloader\\n'; elif [ \"$k$i\" = 11 ]; then printf 'complete\\n'; else exit 70; fi",
+        pins.kloader().0,
+        pins.ibss().0
     );
     let kloader_inventory_command = format!(
         "set -eu; {directory_check}; {kloader_inventory}; test ! -L {remote_kloader}; test -f {remote_kloader}; test \"$(/usr/bin/stat -f '%u %Lp %l %z' {remote_kloader})\" = '0 700 1 {}'; {kloader_digest}; printf 'ready\\n'",
@@ -1253,6 +1583,8 @@ fn linux_kdfu_request(
     );
     Ok(LinuxKdfuRequest {
         sha256,
+        kloader: binding.routes.native.inputs.ios_kloader.clone(),
+        ibss: binding.routes.native.inputs.ibss_raw.clone(),
         remote_kloader,
         remote_ibss,
         stage_command,
@@ -1384,16 +1716,276 @@ fn require_ready_output(output: RemoteOutput, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageInventory {
+    Empty,
+    Kloader,
+    Complete,
+}
+
+fn require_stage_output(output: RemoteOutput, name: &str) -> Result<StageInventory> {
+    if !output.stderr.is_empty() {
+        return Err(refused(format!("the {name} wrote a diagnostic")));
+    }
+    match output.stdout.as_slice() {
+        b"empty\n" => Ok(StageInventory::Empty),
+        b"kloader\n" => Ok(StageInventory::Kloader),
+        b"complete\n" => Ok(StageInventory::Complete),
+        _ => Err(refused(format!("the {name} returned unexpected evidence"))),
+    }
+}
+
+fn reused_upload(path: &str, remote_mode: u32, member: &MemberReceipt) -> KdfuUploadEvidence {
+    KdfuUploadEvidence {
+        path: path.into(),
+        bytes: member.bytes,
+        mode: remote_mode,
+        sha256: member.sha256.clone(),
+        state: "reused".into(),
+    }
+}
+
+fn reconcile_stage_inventory(
+    request: &LinuxKdfuRequest,
+    trace: &mut KdfuTrace,
+    inventory: StageInventory,
+) -> Result<()> {
+    match inventory {
+        StageInventory::Empty => {
+            if trace.kloader_upload.is_some() || trace.ibss_upload.is_some() {
+                return Err(changed(
+                    "the Linux kDFU stage lost its retained uploaded inputs",
+                ));
+            }
+            trace.boundary = trace.boundary.max(KdfuBoundary::StageCreated);
+        }
+        StageInventory::Kloader => {
+            if trace.ibss_upload.is_some() {
+                return Err(changed("the Linux kDFU stage lost its retained raw iBSS"));
+            }
+            if trace.kloader_upload.is_none() {
+                trace.kloader_upload = Some(reused_upload(
+                    &request.remote_kloader,
+                    0o700,
+                    &request.kloader,
+                ));
+            }
+            trace.boundary = trace.boundary.max(KdfuBoundary::KloaderUploaded);
+        }
+        StageInventory::Complete => {
+            if trace.kloader_upload.is_none() {
+                trace.kloader_upload = Some(reused_upload(
+                    &request.remote_kloader,
+                    0o700,
+                    &request.kloader,
+                ));
+            }
+            if trace.ibss_upload.is_none() {
+                trace.ibss_upload = Some(reused_upload(&request.remote_ibss, 0o600, &request.ibss));
+            }
+            trace.boundary = trace.boundary.max(KdfuBoundary::CompleteInventoryVerified);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_progress_through(
+    records: &Path,
+    operation: Operation,
+    ios_identity_receipt_sha256: &str,
+    request: &LinuxKdfuRequest,
+    trace: &mut KdfuTrace,
+    previous_receipt_sha256: &mut Option<String>,
+    durable_boundary: &mut KdfuBoundary,
+    boundary: KdfuBoundary,
+) -> Result<()> {
+    if *durable_boundary >= boundary {
+        return Ok(());
+    }
+    let current = KDFU_PROGRESS_BOUNDARIES
+        .iter()
+        .position(|candidate| candidate == durable_boundary)
+        .ok_or_else(|| format_error("the retained Linux kDFU progress boundary is invalid"))?;
+    if KDFU_PROGRESS_BOUNDARIES.get(current + 1) != Some(&boundary) {
+        return Err(format_error(
+            "the Linux kDFU progress boundary is not contiguous",
+        ));
+    }
+    let actual = trace.boundary.max(boundary);
+    trace.boundary = boundary;
+    let digest = persist_progress_receipt(
+        records,
+        operation,
+        ios_identity_receipt_sha256,
+        request,
+        trace,
+        previous_receipt_sha256.as_deref(),
+    )?;
+    trace.boundary = actual;
+    *durable_boundary = boundary;
+    *previous_receipt_sha256 = Some(digest);
+    Ok(())
+}
+
+fn persist_progress_receipt(
+    records: &Path,
+    operation: Operation,
+    ios_identity_receipt_sha256: &str,
+    request: &LinuxKdfuRequest,
+    trace: &KdfuTrace,
+    previous_receipt_sha256: Option<&str>,
+) -> Result<String> {
+    let receipt = KdfuProgressReceipt {
+        kind: "orchard.external-resize-linux-kdfu-progress.v1".into(),
+        schema: 1,
+        operation,
+        ios_identity_receipt_sha256: ios_identity_receipt_sha256.into(),
+        request_sha256: request.sha256.clone(),
+        completed_boundary: trace.boundary,
+        previous_receipt_sha256: previous_receipt_sha256.map(str::to_owned),
+        kloader_upload: trace.kloader_upload.clone(),
+        ibss_upload: trace.ibss_upload.clone(),
+        receipt_sha256: String::new(),
+    };
+    validate_progress_receipt(&receipt, operation, ios_identity_receipt_sha256, request)?;
+    let bytes = encode_receipt(&receipt)?;
+    persist_receipt(
+        records,
+        &progress_receipt_name(operation, trace.boundary),
+        &bytes,
+    )?;
+    let retained: KdfuProgressReceipt = decode_receipt(&bytes, "Linux kDFU progress")?;
+    Ok(retained.receipt_sha256)
+}
+
+fn open_progress_chain(
+    records: &Path,
+    operation: Operation,
+    ios_identity_receipt_sha256: &str,
+    request: &LinuxKdfuRequest,
+) -> Result<Option<KdfuProgress>> {
+    let mut previous = None;
+    let mut retained = None;
+    let mut gap = false;
+    for boundary in KDFU_PROGRESS_BOUNDARIES {
+        let name = progress_receipt_name(operation, *boundary);
+        if !receipt_exists(records, &name)? {
+            gap = true;
+            continue;
+        }
+        if gap {
+            return Err(changed("the Linux kDFU progress receipt chain has a gap"));
+        }
+        let bytes = read_receipt(records, &name)?;
+        let receipt: KdfuProgressReceipt = decode_receipt(&bytes, "Linux kDFU progress")?;
+        validate_progress_receipt(&receipt, operation, ios_identity_receipt_sha256, request)?;
+        if receipt.completed_boundary != *boundary || receipt.previous_receipt_sha256 != previous {
+            return Err(changed("the Linux kDFU progress receipt chain changed"));
+        }
+        previous = Some(receipt.receipt_sha256.clone());
+        retained = Some(KdfuProgress {
+            trace: KdfuTrace {
+                boundary: receipt.completed_boundary,
+                kloader_upload: receipt.kloader_upload,
+                ibss_upload: receipt.ibss_upload,
+                transition: None,
+                observation: None,
+                observed_device: None,
+            },
+            receipt_sha256: receipt.receipt_sha256,
+        });
+    }
+    Ok(retained)
+}
+
+fn validate_progress_receipt(
+    receipt: &KdfuProgressReceipt,
+    operation: Operation,
+    ios_identity_receipt_sha256: &str,
+    request: &LinuxKdfuRequest,
+) -> Result<()> {
+    if receipt.kind != "orchard.external-resize-linux-kdfu-progress.v1"
+        || receipt.schema != 1
+        || receipt.operation != operation
+        || receipt.ios_identity_receipt_sha256 != ios_identity_receipt_sha256
+        || receipt.request_sha256 != request.sha256
+        || !KDFU_PROGRESS_BOUNDARIES.contains(&receipt.completed_boundary)
+    {
+        return Err(changed(
+            "the durable Linux kDFU progress names another request",
+        ));
+    }
+    require_sha(
+        &receipt.ios_identity_receipt_sha256,
+        "admitted iOS identity receipt",
+    )?;
+    if let Some(previous) = &receipt.previous_receipt_sha256 {
+        require_sha(previous, "previous Linux kDFU progress receipt")?;
+    }
+    let kloader_required = receipt.completed_boundary >= KdfuBoundary::KloaderUploaded;
+    let ibss_required = receipt.completed_boundary >= KdfuBoundary::IbssUploaded;
+    match (&receipt.kloader_upload, kloader_required) {
+        (Some(upload), true) => validate_progress_upload(
+            upload,
+            &request.remote_kloader,
+            0o700,
+            &request.kloader,
+            "Linux kDFU kloader progress",
+        )?,
+        (None, false) => {}
+        _ => return Err(changed("the Linux kDFU kloader progress is inconsistent")),
+    }
+    match (&receipt.ibss_upload, ibss_required) {
+        (Some(upload), true) => validate_progress_upload(
+            upload,
+            &request.remote_ibss,
+            0o600,
+            &request.ibss,
+            "Linux kDFU raw iBSS progress",
+        )?,
+        (None, false) => {}
+        _ => return Err(changed("the Linux kDFU raw iBSS progress is inconsistent")),
+    }
+    Ok(())
+}
+
+fn validate_progress_upload(
+    upload: &KdfuUploadEvidence,
+    path: &str,
+    mode: u32,
+    member: &MemberReceipt,
+    name: &str,
+) -> Result<()> {
+    if upload.path != path
+        || upload.bytes != member.bytes
+        || upload.mode != mode
+        || upload.sha256 != member.sha256
+        || !matches!(upload.state.as_str(), "created" | "reused")
+    {
+        return Err(changed(format!("the {name} changed")));
+    }
+    Ok(())
+}
+
 fn block_after_dispatch<T>(
     store: &mut entry::Store,
     handle: entry::EntryHandle,
     records: &Path,
     operation: Operation,
+    ios_identity_receipt_sha256: &str,
     request_sha256: &str,
     trace: &KdfuTrace,
     error: Error,
 ) -> Result<T> {
-    let receipt = persist_inspection_receipt(records, operation, request_sha256, trace, &error)?;
+    let receipt = persist_inspection_receipt(
+        records,
+        operation,
+        ios_identity_receipt_sha256,
+        request_sha256,
+        trace,
+        &error,
+    )?;
     store.inspection_required(handle, &receipt.receipt_sha256)?;
     Err(error)
 }
@@ -1401,6 +1993,7 @@ fn block_after_dispatch<T>(
 fn persist_success_receipt(
     records: &Path,
     operation: Operation,
+    ios_identity_receipt_sha256: &str,
     request_sha256: &str,
     kloader_upload: KdfuUploadEvidence,
     ibss_upload: KdfuUploadEvidence,
@@ -1408,9 +2001,10 @@ fn persist_success_receipt(
     observation: KdfuObservation,
 ) -> Result<KdfuSuccessReceipt> {
     let receipt = KdfuSuccessReceipt {
-        kind: "orchard.external-resize-linux-kdfu-observation.v1".into(),
-        schema: 1,
+        kind: "orchard.external-resize-linux-kdfu-observation.v2".into(),
+        schema: 2,
         operation,
+        ios_identity_receipt_sha256: ios_identity_receipt_sha256.into(),
         request_sha256: request_sha256.into(),
         last_completed_boundary: KdfuBoundary::TargetObserved,
         kloader_upload,
@@ -1421,27 +2015,63 @@ fn persist_success_receipt(
     };
     let bytes = encode_receipt(&receipt)?;
     persist_receipt(records, &success_receipt_name(operation), &bytes)?;
-    decode_success_receipt(&bytes, operation, request_sha256)
+    decode_success_receipt(
+        &bytes,
+        operation,
+        ios_identity_receipt_sha256,
+        request_sha256,
+    )
 }
 
 fn open_success_receipt(
     records: &Path,
     operation: Operation,
+    ios_identity_receipt_sha256: &str,
     request_sha256: &str,
 ) -> Result<KdfuSuccessReceipt> {
     let bytes = read_receipt(records, &success_receipt_name(operation))?;
-    decode_success_receipt(&bytes, operation, request_sha256)
+    decode_success_receipt(
+        &bytes,
+        operation,
+        ios_identity_receipt_sha256,
+        request_sha256,
+    )
+}
+
+fn open_success_receipt_for_resume(
+    records: &Path,
+    operation: Operation,
+) -> Result<KdfuSuccessReceipt> {
+    let bytes = read_receipt(records, &success_receipt_name(operation))?;
+    let receipt: KdfuSuccessReceipt = decode_receipt(&bytes, "Linux kDFU observation")?;
+    if receipt.kind != "orchard.external-resize-linux-kdfu-observation.v2"
+        || receipt.schema != 2
+        || receipt.operation != operation
+        || receipt.last_completed_boundary != KdfuBoundary::TargetObserved
+    {
+        return Err(changed(
+            "the durable Linux kDFU observation names another transition",
+        ));
+    }
+    require_sha(
+        &receipt.ios_identity_receipt_sha256,
+        "admitted iOS identity receipt",
+    )?;
+    require_sha(&receipt.request_sha256, "Linux kDFU request")?;
+    Ok(receipt)
 }
 
 fn decode_success_receipt(
     bytes: &[u8],
     operation: Operation,
+    ios_identity_receipt_sha256: &str,
     request_sha256: &str,
 ) -> Result<KdfuSuccessReceipt> {
     let receipt: KdfuSuccessReceipt = decode_receipt(bytes, "Linux kDFU observation")?;
-    if receipt.kind != "orchard.external-resize-linux-kdfu-observation.v1"
-        || receipt.schema != 1
+    if receipt.kind != "orchard.external-resize-linux-kdfu-observation.v2"
+        || receipt.schema != 2
         || receipt.operation != operation
+        || receipt.ios_identity_receipt_sha256 != ios_identity_receipt_sha256
         || receipt.request_sha256 != request_sha256
         || receipt.last_completed_boundary != KdfuBoundary::TargetObserved
     {
@@ -1452,17 +2082,77 @@ fn decode_success_receipt(
     Ok(receipt)
 }
 
+fn validate_success_receipt(
+    receipt: &KdfuSuccessReceipt,
+    request: &LinuxKdfuRequest,
+    target_ecid: u64,
+) -> Result<()> {
+    validate_progress_upload(
+        &receipt.kloader_upload,
+        &request.remote_kloader,
+        0o700,
+        &request.kloader,
+        "Linux kDFU kloader observation",
+    )?;
+    validate_progress_upload(
+        &receipt.ibss_upload,
+        &request.remote_ibss,
+        0o600,
+        &request.ibss,
+        "Linux kDFU raw iBSS observation",
+    )?;
+    require_sha(
+        &receipt.transition.stdout_sha256,
+        "Linux kDFU transition stdout",
+    )?;
+    require_sha(
+        &receipt.transition.stderr_sha256,
+        "Linux kDFU transition stderr",
+    )?;
+    if !receipt.transition.dispatched
+        || !receipt.transition.marker_observed
+        || !matches!(
+            receipt.transition.state.as_str(),
+            "disconnected" | "returned"
+        )
+        || receipt.transition.stdout_sha256 != sha256(format!("{KDFU_MARKER}\n").as_bytes())
+    {
+        return Err(changed(
+            "the durable Linux kDFU transition evidence changed",
+        ));
+    }
+    if receipt.observation.ecid != format!("{target_ecid:016x}")
+        || receipt.observation.product != "Apple Mobile Device (DFU Mode)"
+        || receipt.observation.chip_id != "8942"
+        || receipt.observation.board_id != "0a"
+        || receipt.observation.location.is_empty()
+        || receipt.observation.location.len() > 128
+        || !receipt
+            .observation
+            .location
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(changed(
+            "the durable kDFU observation differs from the qualified P105",
+        ));
+    }
+    Ok(())
+}
+
 fn persist_inspection_receipt(
     records: &Path,
     operation: Operation,
+    ios_identity_receipt_sha256: &str,
     request_sha256: &str,
     trace: &KdfuTrace,
     error: &Error,
 ) -> Result<KdfuInspectionReceipt> {
     let receipt = KdfuInspectionReceipt {
-        kind: "orchard.external-resize-linux-kdfu-inspection.v1".into(),
-        schema: 1,
+        kind: "orchard.external-resize-linux-kdfu-inspection.v2".into(),
+        schema: 2,
         operation,
+        ios_identity_receipt_sha256: ios_identity_receipt_sha256.into(),
         request_sha256: request_sha256.into(),
         last_completed_boundary: trace.boundary.clone(),
         kloader_upload: trace.kloader_upload.clone(),
@@ -1485,6 +2175,29 @@ fn success_receipt_name(operation: Operation) -> String {
 
 fn inspection_receipt_name(operation: Operation) -> String {
     format!("linux-kdfu-{}-inspection.json", operation.as_str())
+}
+
+fn progress_receipt_name(operation: Operation, boundary: KdfuBoundary) -> String {
+    format!(
+        "linux-kdfu-{}-progress-{}.json",
+        operation.as_str(),
+        boundary_name(boundary)
+    )
+}
+
+fn boundary_name(boundary: KdfuBoundary) -> &'static str {
+    match boundary {
+        KdfuBoundary::IntentPersisted => "intent-persisted",
+        KdfuBoundary::StageCreated => "stage-created",
+        KdfuBoundary::KloaderUploaded => "kloader-uploaded",
+        KdfuBoundary::KloaderInventoryVerified => "kloader-inventory-verified",
+        KdfuBoundary::IbssUploaded => "ibss-uploaded",
+        KdfuBoundary::CompleteInventoryVerified => "complete-inventory-verified",
+        KdfuBoundary::TransitionArmed => "transition-armed",
+        KdfuBoundary::TransitionSubmitted => "transition-submitted",
+        KdfuBoundary::TargetObserved => "target-observed",
+        KdfuBoundary::ReceiptPersisted => "receipt-persisted",
+    }
 }
 
 fn encode_receipt<T: Serialize>(receipt: &T) -> Result<Vec<u8>> {
@@ -1578,7 +2291,7 @@ fn persist_receipt(records: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         let mut file = options.open(&temporary).context(temporary.display())?;
         file.write_all(bytes).context(temporary.display())?;
         file.sync_all().context(temporary.display())?;
-        validate_receipt_file(&temporary, &file, bytes.len() as u64)?;
+        validate_receipt_file(&temporary, &file, bytes.len() as u64, 1)?;
         match fs::hard_link(&temporary, &target) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1678,15 +2391,34 @@ fn recover_linked_receipt(records: &Path, name: &str, target: &Path, bytes: &[u8
 
 fn read_receipt(records: &Path, name: &str) -> Result<Vec<u8>> {
     validate_receipt_directory(records)?;
-    read_private_receipt_file(&records.join(name))
+    let path = records.join(name);
+    let metadata = fs::symlink_metadata(&path).context(path.display())?;
+    if metadata.nlink() == 2 {
+        let bytes = read_private_receipt_file_with_links(&path, 2)?;
+        recover_linked_receipt(records, name, &path, &bytes)?;
+    }
+    read_private_receipt_file(&path)
+}
+
+fn receipt_exists(records: &Path, name: &str) -> Result<bool> {
+    validate_receipt_directory(records)?;
+    match fs::symlink_metadata(records.join(name)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::from(error).context(records.join(name).display())),
+    }
 }
 
 fn read_private_receipt_file(path: &Path) -> Result<Vec<u8>> {
+    read_private_receipt_file_with_links(path, 1)
+}
+
+fn read_private_receipt_file_with_links(path: &Path, links: u64) -> Result<Vec<u8>> {
     let named = fs::symlink_metadata(path).context(path.display())?;
     if !named.file_type().is_file()
         || named.uid() != effective_uid()
         || named.mode() & 0o7777 != 0o600
-        || named.nlink() != 1
+        || named.nlink() != links
         || named.len() == 0
         || named.len() > MAX_RECEIPT
     {
@@ -1697,13 +2429,13 @@ fn read_private_receipt_file(path: &Path) -> Result<Vec<u8>> {
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     let mut file = options.open(path).context(path.display())?;
-    validate_receipt_file(path, &file, named.len())?;
+    validate_receipt_file(path, &file, named.len(), links)?;
     let mut bytes = Vec::with_capacity(named.len() as usize);
     (&mut file)
         .take(MAX_RECEIPT + 1)
         .read_to_end(&mut bytes)
         .context(path.display())?;
-    validate_receipt_file(path, &file, named.len())?;
+    validate_receipt_file(path, &file, named.len(), links)?;
     let after = fs::symlink_metadata(path).context(path.display())?;
     if after.dev() != named.dev() || after.ino() != named.ino() || bytes.len() as u64 != named.len()
     {
@@ -1714,13 +2446,13 @@ fn read_private_receipt_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn validate_receipt_file(path: &Path, file: &File, bytes: u64) -> Result<()> {
+fn validate_receipt_file(path: &Path, file: &File, bytes: u64, links: u64) -> Result<()> {
     let named = fs::symlink_metadata(path).context(path.display())?;
     let opened = file.metadata().context(path.display())?;
     if !named.file_type().is_file()
         || named.uid() != effective_uid()
         || named.mode() & 0o7777 != 0o600
-        || named.nlink() != 1
+        || named.nlink() != links
         || named.len() != bytes
         || opened.dev() != named.dev()
         || opened.ino() != named.ino()
@@ -2543,7 +3275,7 @@ mod tests {
     }
 
     impl KdfuTransport for FakeKdfuTransport {
-        fn command(&mut self, _command: &str, timeout: Duration) -> Result<RemoteOutput> {
+        fn command(&mut self, command: &str, timeout: Duration) -> Result<RemoteOutput> {
             assert_eq!(timeout, STAGE_TIMEOUT);
             self.commands += 1;
             self.calls
@@ -2555,6 +3287,15 @@ mod tests {
             Ok(RemoteOutput {
                 stdout: if self.unsafe_stage_metadata && self.commands == 1 {
                     b"unsafe\n".to_vec()
+                } else if command.contains("printf 'empty\\n'")
+                    && command.contains("printf 'kloader\\n'")
+                    && command.contains("printf 'complete\\n'")
+                {
+                    match self.uploads {
+                        0 => b"empty\n".to_vec(),
+                        1 => b"kloader\n".to_vec(),
+                        _ => b"complete\n".to_vec(),
+                    }
                 } else {
                     b"ready\n".to_vec()
                 },
@@ -2647,6 +3388,24 @@ mod tests {
         (temporary, run, binding, material, pins)
     }
 
+    fn kdfu_request(
+        binding: &RunBinding,
+        material: &KdfuMaterial,
+        pins: &TestPins,
+    ) -> LinuxKdfuRequest {
+        linux_kdfu_request(binding, Operation::LinuxPreflight, D, material, pins).unwrap()
+    }
+
+    fn persist_test_progress(
+        run: &Path,
+        request: &LinuxKdfuRequest,
+        trace: &KdfuTrace,
+        previous: Option<&str>,
+    ) -> String {
+        persist_progress_receipt(run, Operation::LinuxPreflight, D, request, trace, previous)
+            .unwrap()
+    }
+
     #[test]
     fn linux_kdfu_dispatches_once_and_resume_only_reobserves() {
         let (_temporary, run, binding, material, pins) = kdfu_fixture();
@@ -2701,6 +3460,162 @@ mod tests {
         .unwrap();
         assert_eq!(resumed.evidence_sha256, ready.evidence_sha256);
         assert!(no_replay.calls.into_inner().is_empty());
+    }
+
+    #[test]
+    fn safe_staging_prefix_resumes_after_the_entry_ledger_reopens() {
+        let (_temporary, run, binding, material, pins) = kdfu_fixture();
+        let request = kdfu_request(&binding, &material, &pins);
+        let mut store = entry::Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        assert_eq!(
+            store
+                .begin_call(handle, EntryAction::KloaderIbss, &request.sha256)
+                .unwrap(),
+            CallDisposition::Dispatch
+        );
+        let mut trace = KdfuTrace::intent();
+        let intent = persist_test_progress(&run, &request, &trace, None);
+        trace.boundary = KdfuBoundary::StageCreated;
+        persist_test_progress(&run, &request, &trace, Some(&intent));
+        drop(store);
+
+        let mut reopened = entry::Store::open_or_create(&run, &binding).unwrap();
+        let mut transport = FakeKdfuTransport::default();
+        let ready = enter_linux_kdfu_with(
+            &mut reopened,
+            &binding,
+            Operation::LinuxPreflight,
+            D,
+            &run,
+            &material,
+            pins,
+            &mut transport,
+            |_| Ok(locked("resumed", kdfu_device())),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(ready.session.name, "resumed");
+        assert_eq!(
+            transport
+                .calls
+                .into_inner()
+                .iter()
+                .filter(|call| call.as_str() == "transition")
+                .count(),
+            1
+        );
+        let handle = reopened.start(Operation::LinuxPreflight).unwrap();
+        assert_eq!(
+            reopened.record(handle).unwrap().calls[0].state,
+            entry::CallState::Observed
+        );
+    }
+
+    #[test]
+    fn durable_target_receipt_reopens_without_an_ios_transport_or_replay() {
+        let (_temporary, run, binding, material, pins) = kdfu_fixture();
+        let request = kdfu_request(&binding, &material, &pins);
+        let mut store = entry::Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbss, &request.sha256)
+            .unwrap();
+        let kloader = reused_upload(&request.remote_kloader, 0o700, &request.kloader);
+        let ibss = reused_upload(&request.remote_ibss, 0o600, &request.ibss);
+        persist_success_receipt(
+            &run,
+            Operation::LinuxPreflight,
+            D,
+            &request.sha256,
+            kloader,
+            ibss,
+            KdfuTransitionEvidence {
+                state: "disconnected".into(),
+                dispatched: true,
+                marker_observed: true,
+                stdout_sha256: sha256(format!("{KDFU_MARKER}\n").as_bytes()),
+                stderr_sha256: B.into(),
+            },
+            validate_kdfu_device(target_ecid(&binding).unwrap(), &kdfu_device()).unwrap(),
+        )
+        .unwrap();
+        drop(store);
+
+        let mut reopened = entry::Store::open_or_create(&run, &binding).unwrap();
+        let ready = resume_linux_kdfu_with(
+            &mut reopened,
+            &binding,
+            Operation::LinuxPreflight,
+            &run,
+            &material,
+            pins,
+            |expected| {
+                assert_eq!(expected.location, "0x2110000");
+                Ok(locked("direct-kdfu-resume", kdfu_device()))
+            },
+        )
+        .unwrap();
+        assert_eq!(ready.session.name, "direct-kdfu-resume");
+        let handle = reopened.start(Operation::LinuxPreflight).unwrap();
+        assert_eq!(
+            reopened.record(handle).unwrap().calls[0].state,
+            entry::CallState::Observed
+        );
+    }
+
+    #[test]
+    fn transition_armed_prefix_never_replays_kloader() {
+        let (_temporary, run, binding, material, pins) = kdfu_fixture();
+        let request = kdfu_request(&binding, &material, &pins);
+        let mut store = entry::Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbss, &request.sha256)
+            .unwrap();
+        let mut trace = KdfuTrace::intent();
+        let mut previous = persist_test_progress(&run, &request, &trace, None);
+        for boundary in &KDFU_PROGRESS_BOUNDARIES[1..] {
+            if *boundary >= KdfuBoundary::KloaderUploaded {
+                trace.kloader_upload = Some(reused_upload(
+                    &request.remote_kloader,
+                    0o700,
+                    &request.kloader,
+                ));
+            }
+            if *boundary >= KdfuBoundary::IbssUploaded {
+                trace.ibss_upload = Some(reused_upload(&request.remote_ibss, 0o600, &request.ibss));
+            }
+            trace.boundary = *boundary;
+            previous = persist_test_progress(&run, &request, &trace, Some(&previous));
+        }
+        drop(store);
+
+        let mut reopened = entry::Store::open_or_create(&run, &binding).unwrap();
+        let mut transport = FakeKdfuTransport::default();
+        let observed = RefCell::new(false);
+        assert_eq!(
+            enter_linux_kdfu_with(
+                &mut reopened,
+                &binding,
+                Operation::LinuxPreflight,
+                D,
+                &run,
+                &material,
+                pins,
+                &mut transport,
+                |_| {
+                    *observed.borrow_mut() = true;
+                    Ok(locked("unexpected", kdfu_device()))
+                },
+                |_| {},
+            )
+            .unwrap_err()
+            .code,
+            Code::Refused
+        );
+        assert!(!*observed.borrow());
+        assert!(transport.calls.into_inner().is_empty());
     }
 
     #[test]
@@ -3132,7 +4047,10 @@ mod tests {
             assert!(command.bytes().all(|byte| (0x20..=0x7e).contains(&byte)));
             assert!(command.contains("/usr/bin/stat -f"));
         }
-        assert!(request.stage_command.contains("test ! -e"));
+        assert!(request.stage_command.contains("if [ ! -e"));
+        assert!(request.stage_command.contains("printf 'empty\\n'"));
+        assert!(request.stage_command.contains("printf 'kloader\\n'"));
+        assert!(request.stage_command.contains("printf 'complete\\n'"));
         assert!(request.kloader_inventory_command.contains("test \"$p\" ="));
         assert!(request
             .complete_inventory_command

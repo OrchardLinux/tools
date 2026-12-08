@@ -474,6 +474,85 @@ impl Store {
         }
     }
 
+    /// Reopens the safe prefix of an interrupted Linux kDFU call after its
+    /// route-specific progress receipts and remote inventory have been
+    /// authenticated. Explicit inspection evidence and every other action
+    /// remain terminal.
+    pub(crate) fn resume_interrupted_linux_kdfu(
+        &mut self,
+        handle: EntryHandle,
+        request_sha256: &str,
+    ) -> Result<()> {
+        self.recover_interrupted_linux_kdfu(handle, request_sha256, None)
+    }
+
+    /// Completes an interrupted Linux kDFU call from its already durable
+    /// target-observation receipt. This never grants another dispatch.
+    pub(crate) fn observe_interrupted_linux_kdfu(
+        &mut self,
+        handle: EntryHandle,
+        request_sha256: &str,
+        evidence_sha256: &str,
+    ) -> Result<()> {
+        require_sha(evidence_sha256, "entry call evidence")?;
+        self.recover_interrupted_linux_kdfu(handle, request_sha256, Some(evidence_sha256))
+    }
+
+    fn recover_interrupted_linux_kdfu(
+        &mut self,
+        handle: EntryHandle,
+        request_sha256: &str,
+        evidence_sha256: Option<&str>,
+    ) -> Result<()> {
+        self.require_usable()?;
+        require_sha(request_sha256, "entry call request")?;
+        if handle.route != EntryRoute::Linux {
+            return Err(refused(
+                "the interrupted call is not a Linux recovery entry",
+            ));
+        }
+        let entry = self.entry_mut(handle)?;
+        if entry.state != EntryState::InspectionRequired
+            || entry.inspection_sha256.is_some()
+            || entry.identity_evidence.is_some()
+            || entry.identity.is_some()
+        {
+            return Err(refused(
+                "the Linux kDFU call has explicit or completed evidence",
+            ));
+        }
+        let call = entry
+            .calls
+            .iter_mut()
+            .find(|call| call.action == EntryAction::KloaderIbss)
+            .ok_or_else(|| refused("the Linux kDFU call has no durable intent"))?;
+        if call.calls != 1
+            || call.request_sha256 != request_sha256
+            || call.state != CallState::InspectionRequired
+            || call.evidence_sha256.is_some()
+        {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                "the interrupted Linux kDFU intent changed",
+            ));
+        }
+        match evidence_sha256 {
+            Some(evidence) => {
+                call.state = CallState::Observed;
+                call.evidence_sha256 = Some(evidence.into());
+            }
+            None => {
+                call.state = CallState::Dispatching;
+                call.evidence_sha256 = None;
+            }
+        }
+        entry.state = EntryState::Preparing;
+        entry.handoff_sha256 = None;
+        entry.recovery_observation = None;
+        entry.inspection_sha256 = None;
+        self.persist()
+    }
+
     /// Marks a physical handoff whose evidence has already been written.
     pub fn handoff_required(&mut self, handle: EntryHandle, evidence_sha256: &str) -> Result<()> {
         self.require_usable()?;
@@ -1992,6 +2071,48 @@ mod tests {
                 .begin_call(handle, EntryAction::KloaderIbec, B)
                 .unwrap(),
             CallDisposition::InspectionRequired
+        );
+    }
+
+    #[test]
+    fn linux_kdfu_receipts_can_recover_only_automatic_interruption_state() {
+        let (_temporary, run) = directory();
+        let binding = binding();
+        let mut store = Store::open_or_create(&run, &binding).unwrap();
+        let handle = store.start(Operation::LinuxPreflight).unwrap();
+        store
+            .begin_call(handle, EntryAction::KloaderIbss, A)
+            .unwrap();
+        drop(store);
+
+        let mut reopened = Store::open_or_create(&run, &binding).unwrap();
+        reopened.resume_interrupted_linux_kdfu(handle, A).unwrap();
+        assert_eq!(
+            reopened.record(handle).unwrap().calls[0].state,
+            CallState::Dispatching
+        );
+        drop(reopened);
+
+        let mut reopened = Store::open_or_create(&run, &binding).unwrap();
+        reopened
+            .observe_interrupted_linux_kdfu(handle, A, B)
+            .unwrap();
+        assert_eq!(
+            reopened.record(handle).unwrap().calls[0].state,
+            CallState::Observed
+        );
+
+        let explicit = reopened.start(Operation::LinuxApply).unwrap();
+        reopened
+            .begin_call(explicit, EntryAction::KloaderIbss, C)
+            .unwrap();
+        reopened.inspection_required(explicit, D).unwrap();
+        assert_eq!(
+            reopened
+                .resume_interrupted_linux_kdfu(explicit, C)
+                .unwrap_err()
+                .code,
+            Code::Refused
         );
     }
 
