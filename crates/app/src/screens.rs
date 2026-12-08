@@ -569,7 +569,7 @@ fn board_notice(name: &str) -> Div {
 
 /// Rows 2 to 4 (and the launcher's 14.2, 14.3): one device, in whatever
 /// mode it is in; `view` says what comes next.
-fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
+fn found(app: orchard_flow::App, one_app: bool, version: Option<Div>, device: &Device, mode: UsbMode, view: FoundView, seconds: f32, cx: &mut Context<Installer>) -> Div {
     let (name, os) = kind(device);
     let sys = orchard_flow::system_name();
     if view.next == Next::VersionUnsupported {
@@ -583,7 +583,9 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
     // The one app: the device was found already, and the system chosen;
     // this is the step that makes room for it.
     let room = matches!(view.next, Next::RoomAfterRestart | Next::RoomWithHelperApp | Next::RoomGuided | Next::RoomFromDfu);
-    let make_room = one_app && room;
+    // (A link has no "Choose a system" before it: Found stays the device's,
+    // with the system's version on it.)
+    let make_room = one_app && room && version.is_none();
     let mut header = if make_room {
         div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Make room for {sys}")))
     } else {
@@ -625,7 +627,7 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
     if view.can_make_room {
         next = next.child(paragraph("If the storage isn't split yet, make room first."));
     }
-    let mut column = column().child(header).child(next);
+    let mut column = column().child(header).children(version).child(next);
     if view.can_continue {
         let mut actions = div().flex().flex_row().items_center().gap(px(12.)).child(primary("continue", "Continue", 18., 9., Event::Continue, cx));
         if view.can_skip {
@@ -1151,7 +1153,8 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         (State::Connect, _) => connect(installer.flow.unresponsive, installer.started.elapsed().as_secs_f32()).into_any_element(),
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
-            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
+            let version = crate::one_app::link_version(installer, cx);
+            found(installer.app, installer.flow.one_app, version, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
         }
         (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {

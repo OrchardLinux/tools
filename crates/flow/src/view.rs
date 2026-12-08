@@ -125,7 +125,8 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
     // The one app's Make room: the device was found two screens ago; the
     // check confirms only that (Found), so here it is lit with nothing on
     // it, as on "Choose a system".
-    if flow.one_app && flow.app == Some(App::Installer) && matches!(kind, ScreenKind::Found | ScreenKind::SkipConfirmation) {
+    // (A link has no "Choose a system": its Found is the device's.)
+    if flow.one_app && flow.only_system.is_none() && flow.app == Some(App::Installer) && matches!(kind, ScreenKind::Found | ScreenKind::SkipConfirmation) {
         if let State::Found { device: d, mode, restart, .. } = &flow.state {
             let next = rules::found(app, &flow.options, d, *mode, *restart).next;
             if matches!(next, rules::Next::RoomAfterRestart | rules::Next::RoomWithHelperApp | rules::Next::RoomGuided | rules::Next::RoomFromDfu) {

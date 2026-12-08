@@ -2159,14 +2159,56 @@ fn a_system_without_a_dev_channel_takes_stable_and_refuses_dev() {
 }
 
 #[test]
-fn a_link_lists_only_its_system() {
-    let mut flow = Flow { one_app: true, only_system: Some("minimal-linux".into()), ..Flow::new() };
-    for event in [Event::Started, Event::Systems(systems()), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install] {
+fn a_link_chooses_its_system_and_found_is_the_installers() {
+    let mut flow = Flow { one_app: true, only_system: Some("omarchy-a".into()), ..Flow::new() };
+    let mut effects = Vec::new();
+    for event in [Event::Started, Event::Systems(systems()), seen(on(ipad6(), "16.5"), UsbMode::Normal)] {
+        let (next, mut e) = step(App::Installer, flow, event);
+        flow = next;
+        effects.append(&mut e);
+    }
+    assert_eq!(flow.systems.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["omarchy-a"]);
+    assert!(effects.contains(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Stable })));
+    for asset in assets::FROM_SYSTEM {
+        assert!(fetches(&effects).contains(&asset), "{asset:?} once the link's system is in");
+    }
+    // Found as the installer's, with its check: no Install or Start, no "Choose a system".
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::Found);
+    assert_eq!(device.glyph, Glyph::Check);
+    assert!(!flow.asks_install_or_start());
+    let (flow, e) = step(App::Installer, flow, Event::Install);
+    assert!(e.is_empty());
+    assert!(matches!(flow.state, State::Found { .. }));
+    // Continue makes room, as the installer always did.
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::DfuAgain { .. }));
+    assert!(e.contains(&Effect::EnterRecovery(ipad6().id)));
+}
+
+#[test]
+fn a_links_found_switches_the_channel_until_the_work_starts() {
+    let mut flow = Flow { one_app: true, only_system: Some("omarchy-a".into()), ..Flow::new() };
+    for event in [Event::Started, Event::Systems(systems()), seen(on(ipad6(), "16.5"), UsbMode::Normal)] {
         flow = step(App::Installer, flow, event).0;
     }
-    assert_eq!(flow.systems.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["minimal-linux"]);
-    let (_, e) = step(App::Installer, flow, Event::Continue);
-    assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "minimal-linux".into(), channel: Channel::Stable })));
+    let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
+    assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
+    assert!(fetches(&e).contains(&Asset::RootImage), "the dev build's root, fetched anew");
+    // A link's channel from the command (--channel dev) is taken as the list comes in.
+    let mut dev = Flow { one_app: true, only_system: Some("omarchy-a".into()), channel: Some(Channel::Dev), ..Flow::new() };
+    for event in [Event::Started, Event::Systems(systems())] {
+        dev = step(App::Installer, dev, event).0;
+    }
+    assert_eq!(dev.system, Some(Chosen { id: "omarchy-a".into(), channel: Channel::Dev }));
+    // Minimal Linux has no dev channel: nothing to switch.
+    let mut stable = Flow { one_app: true, only_system: Some("minimal-linux".into()), ..Flow::new() };
+    for event in [Event::Started, Event::Systems(systems()), seen(on(ipad6(), "16.5"), UsbMode::Normal)] {
+        stable = step(App::Installer, stable, event).0;
+    }
+    let (_, e) = step(App::Installer, stable, Event::SetChannel(Channel::Dev));
+    assert!(e.is_empty());
+    let _ = flow;
 }
 
 #[test]

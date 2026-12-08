@@ -948,6 +948,10 @@ impl Flow {
         if let Some(app) = self.app {
             return app;
         }
+        // A link names its system: it installs it.
+        if self.one_app && self.only_system.is_some() {
+            return App::Installer;
+        }
         if self.one_app && matches!(self.state, State::Found { mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. }) {
             return App::Launcher;
         }
@@ -957,7 +961,7 @@ impl Flow {
     /// Whether Found asks Install or Start a system (the one app, before
     /// the user chose, a device out of DFU mode).
     pub fn asks_install_or_start(&self) -> bool {
-        self.one_app && self.app.is_none() && matches!(self.state, State::Found { mode, .. } if !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu))
+        self.one_app && self.only_system.is_none() && self.app.is_none() && matches!(self.state, State::Found { mode, .. } if !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu))
     }
 
     /// The system the list shows selected on "Choose a system", and the
@@ -1220,6 +1224,15 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             let only = flow.only_system.clone();
             flow.systems = list.into_iter().filter(|s| only.as_ref().is_none_or(|id| *id == s.id)).collect();
             flow.systems_problem = None;
+            // A link's system is chosen as the list comes in: Found offers
+            // its channel, and installing goes on from there.
+            if let (Some(_), None, Some(system)) = (&only, &flow.system, flow.systems.first()) {
+                let wanted = flow.channel.unwrap_or_default();
+                let channel = if system.channels.contains(&wanted) { wanted } else { system.channels.first().copied().unwrap_or_default() };
+                let chosen = Chosen { id: system.id.clone(), channel };
+                flow.app = Some(App::Installer);
+                return use_system(flow, chosen);
+            }
             if let State::ChooseDistribution { selected, channel, .. } = &mut flow.state {
                 let at = (*selected).min(flow.systems.len().saturating_sub(1));
                 let wanted = *channel;
@@ -1268,6 +1281,15 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             }
             return (flow, out);
         }
+        // A link's Found: its channel, until the work starts.
+        Event::SetChannel(wanted) if flow.only_system.is_some() && matches!(flow.state, State::Found { .. }) => {
+            let Some(chosen) = flow.system.clone() else { return (flow, out) };
+            let offered = flow.systems.first().is_some_and(|s| s.channels.contains(&wanted));
+            if !offered || chosen.channel == wanted {
+                return (flow, out);
+            }
+            return use_system(flow, Chosen { channel: wanted, ..chosen });
+        }
         Event::SetChannel(wanted) => {
             let at = match &flow.state {
                 State::ChooseDistribution { selected, .. } => *selected,
@@ -1286,19 +1308,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             let State::ChooseDistribution { device, mode, selected, channel } = flow.state.clone() else { unreachable!() };
             let Some(system) = flow.systems.get(selected) else { return (flow, out) };
             let chosen = Chosen { id: system.id.clone(), channel };
-            if flow.system.as_ref().is_some_and(|c| *c != chosen) {
-                // Another system: what came from the one before is fetched again.
-                for asset in assets::FROM_SYSTEM {
-                    flow.assets.set(asset, AssetState::NotStarted);
-                }
-            }
-            flow.system = Some(chosen.clone());
-            flow.assets.held = false;
-            out.push(Effect::UseSystem(chosen));
-            out.extend(fetch(flow.assets.start(&assets::AT_START)));
-            if flow.assets.board.is_some() {
-                out.extend(fetch(flow.assets.start(&assets::WITH_BOARD)));
-            }
+            let (mut flow, mut out) = use_system(flow, chosen);
             let (state, effects) = found(device, mode);
             flow.state = state;
             out.extend(effects);
@@ -2268,6 +2278,25 @@ fn carried(before: &Device, now: Device) -> Device {
     } else {
         Device { os: before.os, ..now }
     }
+}
+
+/// The system chosen (or its channel changed): its release from now on,
+/// and what came from another one fetched again.
+fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
+    let mut out = Vec::new();
+    if flow.system.as_ref().is_some_and(|c| *c != chosen) {
+        for asset in assets::FROM_SYSTEM {
+            flow.assets.set(asset, AssetState::NotStarted);
+        }
+    }
+    flow.system = Some(chosen.clone());
+    flow.assets.held = false;
+    out.push(Effect::UseSystem(chosen));
+    out.extend(flow.assets.start(&assets::AT_START).into_iter().map(Effect::Fetch));
+    if flow.assets.board.is_some() {
+        out.extend(flow.assets.start(&assets::WITH_BOARD).into_iter().map(Effect::Fetch));
+    }
+    (flow, out)
 }
 
 /// One device is on USB, in `mode`.

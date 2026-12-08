@@ -287,6 +287,17 @@ pub fn nothing_installed(device: &Device, cx: &mut Context<Installer>) -> AnyEle
         .into_any_element()
 }
 
+/// A link's Found: its system's channels in the Setting Row and the
+/// switch, as "Choose a system" has them (one segment for one channel).
+pub fn link_version(installer: &Installer, cx: &mut Context<Installer>) -> Option<Div> {
+    let flow = &installer.flow;
+    flow.only_system.as_ref()?;
+    let system = flow.systems.first()?;
+    let channel = flow.system.as_ref().map(|c| c.channel).unwrap_or_default();
+    let choices = system.channels.iter().map(|&ch| (ch_id(ch), ch_label(ch), ch == channel, true, Event::SetChannel(ch))).collect();
+    Some(div().w(px(342.)).child(setting_row("Version", segmented(choices, cx))))
+}
+
 /// The one app's screens, where the state is one of them.
 pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option<AnyElement> {
     if !installer.flow.one_app {
