@@ -11,22 +11,52 @@
 # Cargo.lock and CHANGELOG.md, and none of them reaches a built file except
 # through the version slot that promotion writes (packaging/set-version.sh).
 # Not docs, the changelog or the other notes either.
-#   packaging/build-key.sh [COMMIT]      default: HEAD
+#
+# Two parts have keys of their own, so that a main run builds only what
+# changed:
+# - programs: what the compiled programs and the app bundles are made of
+#   (the sources, the vendored crates, the toolchain, the build and bundle
+#   scripts, the icons, and the companion, whose pin packaging writes into
+#   them). The same as the nightly's (PROGRAMS-KEY): its programs are
+#   published again instead of compiled. Not the install scripts, the
+#   workflow or the tests: those reach no program.
+# - companion: what the iPad companion is built from (companion/, with the
+#   pinned resize-apfs commit in its build.sh, the fonts it carries and its
+#   packing). Its first 16 digits name the published file
+#   (orchard-companion-<key>.tar.zst), built once per key.
+# The programs key covers the companion's, so a build key names exactly one
+# companion.
+#   packaging/build-key.sh [--part all|programs|companion] [COMMIT]   default: all, HEAD
 set -euo pipefail
 cd "$(dirname "$0")/.."
+part=all
+if [[ "${1:-}" == --part ]]; then
+  part=${2:?--part needs all, programs or companion}
+  shift 2
+fi
 commit=${1:-HEAD}
-paths=(crates vendor companion packaging install.sh rust-toolchain.toml .github/workflows/release.yml)
+manifests=1
+case $part in
+  all) paths=(crates vendor companion packaging install.sh rust-toolchain.toml .github/workflows/release.yml) ;;
+  programs) paths=(crates vendor companion rust-toolchain.toml packaging/build-key.sh packaging/ci-build.sh
+                   packaging/build-macos.sh packaging/package-linux.sh packaging/set-companion.sh
+                   packaging/companion.sh packaging/icons packaging/omarchy-a-wordmark.svg) ;;
+  companion) paths=(companion crates/app/assets/fonts packaging/companion.sh); manifests= ;;
+  *) echo "build-key.sh: no part $part (all, programs or companion)" >&2; exit 1 ;;
+esac
 git rev-parse --verify --quiet "$commit^{commit}" >/dev/null || { echo "build-key.sh: no commit $commit" >&2; exit 1; }
 [[ -n "$(git ls-tree -r --name-only "$commit" -- crates | head -1)" ]] || { echo "build-key.sh: $commit has no sources" >&2; exit 1; }
 {
-  echo 'orchard tools build key 1'
+  if [[ $part == all ]]; then echo 'orchard tools build key 1'; else echo "orchard tools $part key 1"; fi
   # Every file by its blob hash and mode.
   git ls-tree -r "$commit" -- "${paths[@]}"
-  # The manifests, less the workspace's version and the workspace crates'.
-  git show "$commit:Cargo.toml" | sed '/^\[workspace\.package\]/,/^\[/{/^version = /d;}'
-  git show "$commit:Cargo.lock" | awk '
-    /^\[\[package\]\]/ { name = "" }
-    /^name = / { name = $3 }
-    /^version = / && name ~ /^"orchard-/ { next }
-    { print }'
+  if [[ -n $manifests ]]; then
+    # The manifests, less the workspace's version and the workspace crates'.
+    git show "$commit:Cargo.toml" | sed '/^\[workspace\.package\]/,/^\[/{/^version = /d;}'
+    git show "$commit:Cargo.lock" | awk '
+      /^\[\[package\]\]/ { name = "" }
+      /^name = / { name = $3 }
+      /^version = / && name ~ /^"orchard-/ { next }
+      { print }'
+  fi
 } | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-40

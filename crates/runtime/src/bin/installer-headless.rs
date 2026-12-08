@@ -5,7 +5,7 @@
 //! --index is the release index to install from (a distribution's index.toml).
 //! --data uses that board data instead of the release's own.
 //! --companion <dir> uses a companion built into that directory instead of
-//! the one built into the installer (development).
+//! the pinned one Orchard downloads (development).
 //! --local installs a local release build (its directory with index.toml)
 //! instead of the published one.
 //! --no-fetch only prints asset effects instead of downloading and building.
