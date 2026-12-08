@@ -5,7 +5,7 @@ use super::native_dispatch::{
     NativeTransport, RecoveryTransport, TargetIdentity, UsbIdentity,
 };
 use super::native_provider::{ConsoleDrain, NativeEndpoint};
-use super::transport::{Admission, RecoveryEndpoint, SshTransport, TransportEvidence};
+use super::transport::{RecoveryEndpoint, SshTransport, TransportEvidence};
 use base64::Engine;
 use orchard_cache::{Code, Error, Result};
 use orchard_device::host::RecoveryMode;
@@ -313,13 +313,8 @@ impl ProofIo for ProcessProof {
             &self.identity,
             &host_key,
         )?;
-        if transport.admit_pinned(remaining(deadline)?)? != Admission::Pinned {
-            return Err(Error::new(
-                Code::Refused,
-                "the native recovery SSH endpoint was not provider-pinned",
-            ));
-        }
-        let evidence = transport.evidence()?;
+        let pinned = transport.admit_pinned_session(remaining(deadline)?)?;
+        let evidence = pinned.evidence().clone();
         let expected_blob = host_key_blob_sha256(host_public_key)?;
         if evidence.host_key_blob_sha256 != expected_blob {
             return Err(Error::new(
@@ -328,7 +323,7 @@ impl ProofIo for ProcessProof {
             ));
         }
 
-        let marker = transport.command(
+        let marker = pinned.command(
             &format!("set -eu; /bin/cat -- {marker_path}"),
             remaining(deadline)?,
         )?;
@@ -338,7 +333,7 @@ impl ProofIo for ProcessProof {
                 "the native recovery marker differs from the materialized marker",
             ));
         }
-        let mounts = transport.command(&mounts_command, remaining(deadline)?)?;
+        let mounts = pinned.command(&mounts_command, remaining(deadline)?)?;
         if !mounts.stderr.is_empty() {
             return Err(Error::new(
                 Code::Refused,
@@ -350,6 +345,7 @@ impl ProofIo for ProcessProof {
             host_key_sha256: sha256(host_public_key),
             mounts: parse_mounts(&mounts.stdout)?,
         };
+        drop(pinned);
         self.admitted = Some(AdmittedNativeSession {
             transport,
             evidence,

@@ -54,6 +54,50 @@ pub struct TransportEvidence {
     pub host_key_blob_sha256: String,
 }
 
+struct HeldPrivateFile {
+    _file: fs::File,
+    path: PathBuf,
+    bytes: Vec<u8>,
+    dev: u64,
+    ino: u64,
+}
+
+/// A provider-pinned SSH admission with the exact config and known-host files
+/// held open. Every command rechecks their names and bytes around OpenSSH.
+pub(crate) struct PinnedSshSession<'a> {
+    transport: &'a SshTransport,
+    config: HeldPrivateFile,
+    known_hosts: HeldPrivateFile,
+    evidence: TransportEvidence,
+}
+
+impl PinnedSshSession<'_> {
+    pub(crate) fn evidence(&self) -> &TransportEvidence {
+        &self.evidence
+    }
+
+    pub(crate) fn command(&self, command: &str, timeout: Duration) -> Result<RemoteOutput> {
+        self.command_with(command, timeout, &mut ProcessRunner)
+    }
+
+    fn command_with(
+        &self,
+        command: &str,
+        timeout: Duration,
+        runner: &mut impl SshCommandRunner,
+    ) -> Result<RemoteOutput> {
+        self.validate_files()?;
+        let result = self.transport.command_with(command, timeout, runner);
+        self.validate_files()?;
+        result
+    }
+
+    fn validate_files(&self) -> Result<()> {
+        self.config.validate()?;
+        self.known_hosts.validate()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     Ios,
@@ -227,9 +271,11 @@ impl SshRunner for ProcessRunner {
         interactive: bool,
         timeout: Duration,
     ) -> std::io::Result<CommandOutcome> {
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "invalid SSH command deadline")
+        })?;
         let mut child = spawn_group(argv, interactive)?;
         let pid = child.id() as i32;
-        let deadline = Instant::now() + timeout;
         let outcome = loop {
             match child.try_wait() {
                 Err(error) => {
@@ -252,9 +298,11 @@ impl SshRunner for ProcessRunner {
         ready: &[OsString],
         timeout: Duration,
     ) -> std::io::Result<CommandOutcome> {
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "invalid SSH master deadline")
+        })?;
         let mut master = spawn_group(argv, true)?;
         let pid = master.id() as i32;
-        let deadline = Instant::now() + timeout;
         loop {
             match master.try_wait() {
                 Ok(Some(_)) => {
@@ -425,7 +473,43 @@ impl SshTransport {
                 "the pinned recovery SSH deadline is zero",
             ));
         }
+        Instant::now().checked_add(timeout).ok_or_else(|| {
+            Error::new(
+                Code::InvalidInput,
+                "the pinned recovery SSH deadline is invalid",
+            )
+        })?;
         self.admit_pinned_recovery(runner, timeout)
+    }
+
+    /// Admits the provider-pinned endpoint while holding and rechecking the
+    /// exact config and known-host files used by every later proof command.
+    pub(crate) fn admit_pinned_session(&self, timeout: Duration) -> Result<PinnedSshSession<'_>> {
+        self.admit_pinned_session_with(timeout, &mut ProcessRunner)
+    }
+
+    fn admit_pinned_session_with(
+        &self,
+        timeout: Duration,
+        runner: &mut impl SshRunner,
+    ) -> Result<PinnedSshSession<'_>> {
+        let config = read_private_file_with(&self.config, 64 << 10, |_| {})?;
+        let known_hosts = read_private_file_with(&self.known_hosts, MAX_KNOWN_HOSTS_BYTES, |_| {})?;
+        let evidence = transport_evidence(&self.alias, &config.bytes, &known_hosts.bytes)?;
+        if self.admit_pinned_with(timeout, runner)? != Admission::Pinned {
+            return Err(Error::new(
+                Code::Refused,
+                "the recovery SSH endpoint was not provider-pinned",
+            ));
+        }
+        let session = PinnedSshSession {
+            transport: self,
+            config,
+            known_hosts,
+            evidence,
+        };
+        session.validate_files()?;
+        Ok(session)
     }
 
     /// Reopens the protected SSH records and returns only public digests.
@@ -434,18 +518,7 @@ impl SshTransport {
     pub fn evidence(&self) -> Result<TransportEvidence> {
         let config = read_private_file(&self.config, 64 << 10)?;
         let known_hosts = read_private_file(&self.known_hosts, MAX_KNOWN_HOSTS_BYTES)?;
-        let blob = known_host_blob(&known_hosts, &self.alias)?.ok_or_else(|| {
-            Error::new(
-                Code::Refused,
-                "the SSH admission produced no pinned host key",
-            )
-        })?;
-        Ok(TransportEvidence {
-            alias: self.alias.clone(),
-            config_sha256: hex_sha256(&config),
-            known_hosts_sha256: hex_sha256(&known_hosts),
-            host_key_blob_sha256: hex_sha256(&blob),
-        })
+        transport_evidence(&self.alias, &config, &known_hosts)
     }
 
     /// Runs an ordinary remote command after admission. The same deadline
@@ -1603,9 +1676,20 @@ fn write_once_or_same(path: &Path, bytes: &[u8], name: &str) -> Result<()> {
 }
 
 fn read_private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    Ok(read_private_file_with(path, limit, |_| {})?.bytes)
+}
+
+fn read_private_file_with<F>(
+    path: &Path,
+    limit: u64,
+    before_named_check: F,
+) -> Result<HeldPrivateFile>
+where
+    F: FnOnce(&Path),
+{
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path)
         .context(path.display())?;
     let metadata = file.metadata().context(path.display())?;
@@ -1618,7 +1702,44 @@ fn read_private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.read_to_end(&mut bytes).context(path.display())?;
-    Ok(bytes)
+    if bytes.len() as u64 != metadata.len() {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            format!("{} changed while it was read", path.display()),
+        ));
+    }
+    before_named_check(path);
+    let named = fs::symlink_metadata(path).context(path.display())?;
+    require_private_file(path, &named)?;
+    if named.dev() != metadata.dev()
+        || named.ino() != metadata.ino()
+        || named.len() != metadata.len()
+    {
+        return Err(Error::new(
+            Code::DeviceChanged,
+            format!("{} changed while it was read", path.display()),
+        ));
+    }
+    Ok(HeldPrivateFile {
+        _file: file,
+        path: path.to_owned(),
+        bytes,
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+impl HeldPrivateFile {
+    fn validate(&self) -> Result<()> {
+        let current = read_private_file_with(&self.path, self.bytes.len() as u64, |_| {})?;
+        if current.dev != self.dev || current.ino != self.ino || current.bytes != self.bytes {
+            return Err(Error::new(
+                Code::DeviceChanged,
+                format!("{} changed after SSH admission", self.path.display()),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1727,6 +1848,21 @@ fn known_host_blob(bytes: &[u8], alias: &str) -> Result<Option<Vec<u8>>> {
         return Err(Error::new(Code::Format, "the SSH host-key blob is empty"));
     }
     Ok(Some(blob))
+}
+
+fn transport_evidence(alias: &str, config: &[u8], known_hosts: &[u8]) -> Result<TransportEvidence> {
+    let blob = known_host_blob(known_hosts, alias)?.ok_or_else(|| {
+        Error::new(
+            Code::Refused,
+            "the SSH admission produced no pinned host key",
+        )
+    })?;
+    Ok(TransportEvidence {
+        alias: alias.into(),
+        config_sha256: hex_sha256(config),
+        known_hosts_sha256: hex_sha256(known_hosts),
+        host_key_blob_sha256: hex_sha256(&blob),
+    })
 }
 
 fn require_known_host(path: &Path, alias: &str) -> Result<()> {
@@ -1855,6 +1991,29 @@ mod tests {
             });
             thread::sleep(self.delay);
             Ok(self.answers.remove(0))
+        }
+    }
+
+    struct ReplacingCapture {
+        answer: Option<CapturedCommand>,
+        path: PathBuf,
+        replacement: Vec<u8>,
+    }
+
+    impl SshCommandRunner for ReplacingCapture {
+        fn capture(
+            &mut self,
+            _argv: &[OsString],
+            _input: &[u8],
+            _timeout: Duration,
+            _stdout_limit: usize,
+            _stderr_limit: usize,
+        ) -> std::io::Result<CapturedCommand> {
+            let replacement = self.path.with_extension("replacement");
+            fs::write(&replacement, &self.replacement)?;
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600))?;
+            fs::rename(replacement, &self.path)?;
+            Ok(self.answer.take().unwrap())
         }
     }
 
@@ -2168,6 +2327,76 @@ mod tests {
                 .code,
             Code::InvalidInput
         );
+        assert_eq!(
+            transport
+                .admit_pinned_with(Duration::MAX, &mut bounded)
+                .unwrap_err()
+                .code,
+            Code::InvalidInput
+        );
+        assert_eq!(bounded.calls.len(), 1);
+    }
+
+    #[test]
+    fn pinned_session_rejects_replaced_config_and_known_hosts() {
+        for replace_known_hosts in [false, true] {
+            let (_directory, records, orchard, identity) = recovery_fixture();
+            let transport = SshTransport::native_recovery(
+                &records,
+                0x1f5e41c7da8,
+                BOOT,
+                RecoveryEndpoint::UsbMux {
+                    udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
+                },
+                &orchard,
+                &identity,
+                &host_key(),
+            )
+            .unwrap();
+            let mut admission = Fake {
+                answers: vec![CommandOutcome::Success],
+                ..Fake::default()
+            };
+            let session = transport
+                .admit_pinned_session_with(Duration::from_secs(7), &mut admission)
+                .unwrap();
+            let path = if replace_known_hosts {
+                transport.known_hosts.clone()
+            } else {
+                transport.config.clone()
+            };
+            let replacement = vec![b'x'; fs::metadata(&path).unwrap().len() as usize];
+            let mut command = ReplacingCapture {
+                answer: Some(captured(CapturedStatus::Exited(0), b"ready\n")),
+                path,
+                replacement,
+            };
+            assert_eq!(
+                session
+                    .command_with("printf 'ready\\n'", Duration::from_secs(2), &mut command)
+                    .unwrap_err()
+                    .code,
+                Code::DeviceChanged
+            );
+        }
+    }
+
+    #[test]
+    fn private_file_read_rejects_a_named_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("private-record");
+        fs::write(&path, b"first").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let error = read_private_file_with(&path, 64, |path| {
+            let replacement = path.with_extension("replacement");
+            fs::write(&replacement, b"later").unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(replacement, path).unwrap();
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.code, Code::DeviceChanged);
     }
 
     #[test]
@@ -2349,6 +2578,31 @@ mod tests {
         let error = capture_group(&argv, &[], Duration::MAX, 64, 64).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn process_runner_rejects_unrepresentable_deadlines_before_spawn() {
+        let directory = tempfile::tempdir().unwrap();
+        let run_marker = directory.path().join("run-spawned");
+        let run_argv = vec![
+            OsString::from("/usr/bin/touch"),
+            run_marker.as_os_str().to_owned(),
+        ];
+        let mut runner = ProcessRunner;
+        let error = runner.run(&run_argv, false, Duration::MAX).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(!run_marker.exists());
+
+        let master_marker = directory.path().join("master-spawned");
+        let master_argv = vec![
+            OsString::from("/usr/bin/touch"),
+            master_marker.as_os_str().to_owned(),
+        ];
+        let error = runner
+            .open_master(&master_argv, &run_argv, Duration::MAX)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(!master_marker.exists());
     }
 
     #[test]
