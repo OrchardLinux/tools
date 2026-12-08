@@ -11,6 +11,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard build` takes orchard's recipes from the newest build's own source
+  (`orchard-source.tar.gz`), so it reuses that build's kernel and m1n1 instead
+  of compiling them: a dev build's source names the kernel and m1n1 it built.
 - `orchard install --orchard dev|latest|v0.3.25` chooses which build of
   orchard the device gets: its kernel, boot files, board data and install
   tools, all from that one build. dev, the default, is the newest dev build
@@ -33,6 +36,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Orchard has a new icon: the winking pear, light on dark (installer-app.pen's
+  "App icon nouveau"), on macOS, in Linux menus, and on the iPad and iPhone
+  for the in-app installer and the storage companion.
 - Orchard asks what you want once it finds your device: Install, or Start a
   system. Install leads to "Choose a system", the systems orchard lists
   (Omarchy A, Minimal Linux) with a Stable or Dev switch where a system
