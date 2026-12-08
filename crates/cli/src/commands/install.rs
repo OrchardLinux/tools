@@ -382,6 +382,9 @@ impl BootOnlyFlags {
 
 #[derive(clap::Args)]
 pub struct LaunchArgs {
+    /// Release index whose pinned loader and readiness contract to use.
+    #[arg(long, conflicts_with = "disk")]
+    pub index: Option<String>,
     /// Only list the installed systems (with --disk FILE: that file's)
     #[arg(long, conflicts_with = "entry")]
     pub list: bool,
@@ -2661,7 +2664,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, autonomous_launch(args), None, args.demo) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, autonomous_launch(args), None, args.demo) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));

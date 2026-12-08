@@ -727,6 +727,10 @@ impl Executor {
         self
     }
 
+    pub fn has_release_index(&self) -> bool {
+        !self.index.is_empty()
+    }
+
     /// Installs a local release build instead of the published one: its
     /// directory (with `index.toml`), or its `index.toml`. Files are read
     /// where they are and checked like downloads.

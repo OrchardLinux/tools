@@ -66,3 +66,10 @@ must be in DFU mode; `--wait SECONDS` waits for it.
   does; the disk file's hook has not run on one.
 
 Events and exit statuses: [reference.md](reference.md#install-and-launch).
+
+## Pinning a development release
+
+`orchard launch --index /path/to/index.toml --ecid ECID` uses the release's
+source-bound ARMv7 loader and readiness record for an autonomous start. It
+does not list or select entries through the host proxy. The installed disk
+remains the source of the BLS entry, kernel, DTB and initrd.

@@ -406,7 +406,11 @@ fn wait_for_identity(
 /// Starts the installed default entry without opening BootManager, then waits
 /// for the exact installed identity and the release's ready record.
 pub fn launch(executor: &Executor, device: &Device) -> Result<LaunchReceipt, Failure> {
-    let loader = loader(executor)?;
+    let loader = if executor.has_release_index() {
+        release_loader(executor, &device.board)?
+    } else {
+        loader(executor)?
+    };
     let ready_path = executor
         .release_for(&device.board)
         .map_err(|error| Failure::new(Class::Loader, error.to_string()))?
@@ -415,6 +419,38 @@ pub fn launch(executor: &Executor, device: &Device) -> Result<LaunchReceipt, Fai
             Failure::new(Class::Loader, "the installed release names no ready record")
         })?;
     launch_with_loader(executor, device, loader, ready_path)
+}
+
+fn release_loader(executor: &Executor, board: &str) -> Result<Loader, Failure> {
+    let result = (|| -> orchard_cache::Result<Loader> {
+        let release = executor.release_for(board)?;
+        let artifact = release.m1n1.as_ref().ok_or_else(|| orchard_cache::Error::new(
+            orchard_cache::Code::Format, "the release has no autonomous ARMv7 loader"))?;
+        let read = |receipt: &orchard_boards::release::Receipt, limit: u64| -> orchard_cache::Result<Vec<u8>> {
+            if receipt.bytes == 0 || receipt.bytes > limit {
+                return Err(orchard_cache::Error::new(orchard_cache::Code::TooLarge, "release loader input exceeds its bound"));
+            }
+            let bytes = std::fs::read(executor.download(receipt)?)?;
+            if bytes.len() as u64 != receipt.bytes || store::sha256(&bytes) != receipt.sha256 {
+                return Err(orchard_cache::Error::new(orchard_cache::Code::DeviceChanged, "release loader input changed"));
+            }
+            Ok(bytes)
+        };
+        let tools = read(&release.install_tools, 64 << 20)?;
+        let (_, source) = orchard_boards::install_env::p105_resize_tools(&tools)?;
+        let layer = release.platform_for(board).ok_or_else(|| orchard_cache::Error::new(
+            orchard_cache::Code::Format, "the release does not cover the launch board"))?;
+        if source.schema != 1 || !git_revision(&source.orchard_revision)
+            || source.layers.get(&layer.name) != Some(&layer.layer.sha256)
+        {
+            return Err(orchard_cache::Error::new(orchard_cache::Code::DeviceChanged, "release platform provenance does not match"));
+        }
+        let bytes = read(artifact, 64 << 20)?;
+        pack_loader(format!("release:{}", release.version), &source.m1n1.revision,
+            &source.m1n1.key, &source.m1n1.sha256, &bytes)
+            .map_err(|e| orchard_cache::Error::new(orchard_cache::Code::Format, e.to_string()))
+    })();
+    result.map_err(|e| Failure::new(Class::Loader, e.to_string()))
 }
 
 /// Starts the installed system with the exact m1n1 receipt retained by the
@@ -803,3 +839,16 @@ mod tests {
         assert_eq!(error.class, Class::Loader);
     }
 }
+    #[test]
+    #[ignore = "needs ORCHARD_P105_LOCAL_RELEASE_INDEX"]
+    fn pinned_release_prepares_an_autonomous_loader_without_usb() {
+        let index = std::path::PathBuf::from(std::env::var_os("ORCHARD_P105_LOCAL_RELEASE_INDEX").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let executor = Executor::new(None, temp.path(), events).with_local_release(&index).unwrap();
+        let loaded = release_loader(&executor, "p105").unwrap();
+        let release = executor.release_for("p105").unwrap();
+        assert_eq!(loaded.artifact_sha256, release.m1n1.unwrap().sha256);
+        assert!(!loaded.autoboot.is_empty());
+        assert_ne!(loaded.autoboot_macho_sha256, loaded.artifact_sha256);
+    }
