@@ -36,7 +36,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - Options > Orchard version (Dev or Latest) on the screens before the
   install, including the pwned DFU screen for a usbliter8 board. Dev, the
   default, installs the newest device support; the choice is kept for the
-  next run. A new install always gets the newest kernel of its channel,
+  next run, and the launcher then starts devices with that Orchard's Pongo
+  and m1n1. A new install always gets the newest kernel of its channel,
   instead of the one the distribution release was built with.
 
 - Starting an installed system no longer ends at "Nothing to start" when

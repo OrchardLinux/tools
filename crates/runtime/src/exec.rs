@@ -477,9 +477,9 @@ impl Executor {
         Ok(b)
     }
 
-    /// Orchard's tools (Pongo, m1n1, board data): the installer's from the
-    /// chosen Orchard's build, the launcher's from orchard's newest release;
-    /// looked up once per run.
+    /// Orchard's tools (Pongo, m1n1, board data) from the chosen Orchard:
+    /// the installer's from its build, the launcher's the last set fetched
+    /// for it (refreshed in the background); looked up once per run.
     pub fn orchard_tools(&self) -> Result<crate::orchard_tools::Tools> {
         let mut slot = self.tools.lock().expect("tools lock");
         if let Some(t) = slot.as_ref() {
@@ -488,7 +488,8 @@ impl Executor {
         // The launcher starts with what it has and refreshes in the background.
         let t = if self.index.is_empty() {
             let me = self.clone();
-            crate::orchard_tools::latest(&self.cache, move |r| {
+            let orchard = self.orchard.lock().expect("orchard lock").clone();
+            crate::orchard_tools::latest(&self.cache, &orchard, move |r| {
                 let _ = me.download(r);
             })?
         } else {
