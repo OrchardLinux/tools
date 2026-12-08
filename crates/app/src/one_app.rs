@@ -218,22 +218,20 @@ fn actions() -> Div {
     div().flex().flex_row().items_center().gap(px(12.))
 }
 
-/// Found (one app): the device, then Install or Start a system. A link's:
-/// the device, its system's version, and Install alone.
-pub fn install_or_start(device: &Device, mode: UsbMode, version: Option<Div>, cx: &mut Context<Installer>) -> AnyElement {
+/// Found (one app): the device, then Install or Start a system; a link's:
+/// the device and Continue (into "Choose a system" with its system).
+pub fn install_or_start(device: &Device, mode: UsbMode, link: bool, cx: &mut Context<Installer>) -> AnyElement {
     let (name, _) = kind(device);
     let mut line = div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(model_text(device))).child(badge("supported", BLUE));
     if let Some(word) = mode_word(mode) {
         line = line.child(badge(word, AMBER));
     }
-    let link = version.is_some();
-    let mut buttons = actions().child(primary("install", "Install", 18., 9., Event::Install, cx));
+    let mut buttons = actions().child(primary("install", if link { "Continue" } else { "Install" }, 18., 9., Event::Install, cx));
     if !link {
         buttons = buttons.child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx));
     }
     column()
         .child(div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line))
-        .children(version)
         .child(buttons)
         .into_any_element()
 }
@@ -294,17 +292,6 @@ pub fn nothing_installed(device: &Device, cx: &mut Context<Installer>) -> AnyEle
         .into_any_element()
 }
 
-/// A link's Found: its system's channels in the Setting Row and the
-/// switch, as "Choose a system" has them (one segment for one channel).
-pub fn link_version(installer: &Installer, cx: &mut Context<Installer>) -> Option<Div> {
-    let flow = &installer.flow;
-    flow.only_system.as_ref()?;
-    let system = flow.systems.first()?;
-    let channel = flow.system.as_ref().map(|c| c.channel).unwrap_or_default();
-    let choices = system.channels.iter().map(|&ch| (ch_id(ch), ch_label(ch), ch == channel, true, Event::SetChannel(ch))).collect();
-    Some(div().w(px(342.)).child(setting_row("Version", segmented(choices, cx))))
-}
-
 /// The one app's screens, where the state is one of them.
 pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option<AnyElement> {
     if !installer.flow.one_app {
@@ -313,8 +300,7 @@ pub fn text_column(installer: &Installer, cx: &mut Context<Installer>) -> Option
     let state = installer.flow.state.clone();
     Some(match &state {
         State::Found { device, mode, confirm_skip: false, restart: false } if installer.flow.asks_install_or_start() => {
-            let version = link_version(installer, cx);
-            install_or_start(device, *mode, version, cx)
+            install_or_start(device, *mode, installer.flow.only_system.is_some(), cx)
         }
         State::ChooseDistribution { selected, channel, .. } => choose_distribution(installer, *selected, *channel, cx),
         State::ChooseSystem { entries, selected, .. } => start_a_system(installer, entries, *selected, cx),

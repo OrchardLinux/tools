@@ -961,8 +961,9 @@ impl Flow {
     /// Whether Found asks Install or Start a system (the one app, before
     /// the user chose, a device out of DFU mode).
     pub fn asks_install_or_start(&self) -> bool {
-        // A link's Found offers Install alone (with its system's version), in
-        // any mode; otherwise a device in DFU mode starts what's installed.
+        // A link's Found offers Continue alone, in any mode (into "Choose a
+        // system" with its system); otherwise a device in DFU mode starts
+        // what's installed.
         self.one_app
             && self.app.is_none()
             && matches!(self.state, State::Found { mode, .. } if self.only_system.is_some() || !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu))
@@ -1260,13 +1261,6 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             let device = flow.state.device().cloned().expect("a device");
             let mode = flow.ctx().at.unwrap_or(UsbMode::Normal);
             flow.app = Some(App::Installer);
-            // A link's system is chosen already: making room comes next.
-            if flow.only_system.is_some() {
-                let (state, effects) = found(device, mode);
-                flow.state = state;
-                out.extend(effects);
-                return (flow, out);
-            }
             let (selected, channel) = flow.distribution_start();
             flow.state = State::ChooseDistribution { device, mode, selected, channel };
             return (flow, out);
@@ -1290,15 +1284,6 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 *c = channel;
             }
             return (flow, out);
-        }
-        // A link's Found: its channel, until the work starts.
-        Event::SetChannel(wanted) if flow.only_system.is_some() && matches!(flow.state, State::Found { .. }) => {
-            let Some(chosen) = flow.system.clone() else { return (flow, out) };
-            let offered = flow.systems.first().is_some_and(|s| s.channels.contains(&wanted));
-            if !offered || chosen.channel == wanted {
-                return (flow, out);
-            }
-            return use_system(flow, Chosen { channel: wanted, ..chosen });
         }
         Event::SetChannel(wanted) => {
             let at = match &flow.state {
