@@ -476,6 +476,35 @@ impl SshTransport {
         }
     }
 
+    /// Opens or reuses the iOS master while one caller-owned deadline covers
+    /// every control check, prompt and read-only probe.
+    pub fn admit_ios_bounded(&self, timeout: Duration) -> Result<Admission> {
+        self.admit_ios_bounded_with(timeout, &mut ProcessRunner)
+    }
+
+    pub fn admit_ios_bounded_with(
+        &self,
+        timeout: Duration,
+        runner: &mut impl SshRunner,
+    ) -> Result<Admission> {
+        if self.kind != Kind::Ios {
+            return Err(Error::new(
+                Code::Refused,
+                "this SSH transport is not the selected iOS endpoint",
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(Error::new(
+                Code::InvalidInput,
+                "the iOS SSH deadline is zero",
+            ));
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::new(Code::InvalidInput, "the iOS SSH deadline is invalid"))?;
+        self.admit_ios_before(deadline, runner)
+    }
+
     /// Admits a provider-pinned native recovery endpoint within the caller's
     /// remaining deadline. Other SSH roles keep their own admission flows.
     pub fn admit_pinned(&self, timeout: Duration) -> Result<Admission> {
@@ -722,6 +751,38 @@ impl SshTransport {
         })
     }
 
+    /// Creates or verifies the private per-run directory used for direct iOS
+    /// kloader inputs. The path remains fixed for the transaction.
+    pub fn prepare_private_stage(&self, path: &str, timeout: Duration) -> Result<()> {
+        self.prepare_private_stage_with(path, timeout, &mut ProcessRunner)
+    }
+
+    pub fn prepare_private_stage_with(
+        &self,
+        path: &str,
+        timeout: Duration,
+        runner: &mut impl SshCommandRunner,
+    ) -> Result<()> {
+        if self.kind != Kind::Ios {
+            return Err(Error::new(
+                Code::Refused,
+                "only the selected iOS endpoint may stage kloader inputs",
+            ));
+        }
+        validate_remote_path(path)?;
+        let command = format!(
+            "set -eu; if [ -L {path} ]; then exit 73; elif [ -e {path} ] && [ ! -d {path} ]; then exit 73; elif [ ! -d {path} ]; then umask 077; mkdir {path}; fi; test -d {path}; test ! -L {path}; m=$(/usr/bin/stat -f %Lp {path} 2>/dev/null || /usr/bin/stat -c %a {path} 2>/dev/null || stat -c %a {path}); u=$(/usr/bin/stat -f %u {path} 2>/dev/null || /usr/bin/stat -c %u {path} 2>/dev/null || stat -c %u {path}); test \"$m\" = 700; test \"$u\" = 0; printf 'ready\\n'"
+        );
+        let output = self.command_with(&command, timeout, runner)?;
+        if output.stdout != b"ready\n" || !output.stderr.is_empty() {
+            return Err(Error::new(
+                Code::Refused,
+                "the iOS kloader staging directory failed verification",
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_remote_file(
         &self,
         path: &str,
@@ -868,6 +929,70 @@ impl SshTransport {
             "probe iOS SSH master",
         )? {
             let _ = runner.run(&self.control("exit"), false, COMMAND_TIMEOUT);
+            return Err(Error::new(
+                Code::Refused,
+                "the admitted iOS SSH session did not pass its read-only probe",
+            ));
+        }
+        Ok(Admission::Opened)
+    }
+
+    fn admit_ios_before(
+        &self,
+        deadline: Instant,
+        runner: &mut impl SshRunner,
+    ) -> Result<Admission> {
+        if checked_run(
+            runner,
+            &self.control("check"),
+            false,
+            remaining_admission_time(deadline)?,
+            "check iOS SSH master",
+        )? {
+            require_known_host(&self.known_hosts, &self.alias)?;
+            if checked_run(
+                runner,
+                &self.probe(false),
+                false,
+                remaining_admission_time(deadline)?,
+                "probe reused iOS SSH master",
+            )? {
+                return Ok(Admission::Reused);
+            }
+            if let Ok(timeout) = remaining_admission_time(deadline) {
+                let _ = runner.run(&self.control("exit"), false, timeout);
+            }
+            return Err(Error::new(
+                Code::Refused,
+                "the reused iOS SSH master failed its read-only probe",
+            ));
+        }
+        if !checked_open(
+            runner,
+            &self.open(),
+            &self.control("check"),
+            remaining_admission_time(deadline)?,
+            "open iOS SSH master",
+        )? {
+            return Err(Error::new(
+                Code::Refused,
+                "iOS refused the SSH password or host-key approval",
+            )
+            .hint(
+                "confirm the restored jailbreak is active, then enter its current root password",
+            ));
+        }
+        require_known_host(&self.known_hosts, &self.alias)?;
+        if !checked_run(
+            runner,
+            &self.probe(false),
+            false,
+            remaining_admission_time(deadline)?,
+            "probe iOS SSH master",
+        )? {
+            if let Ok(timeout) = remaining_admission_time(deadline) {
+                let _ = runner.run(&self.control("exit"), false, timeout);
+            }
             return Err(Error::new(
                 Code::Refused,
                 "the admitted iOS SSH session did not pass its read-only probe",
@@ -1273,6 +1398,13 @@ fn remaining_upload_time(deadline: Instant) -> Result<Duration> {
                 "the remote file upload exceeded its deadline",
             )
         })
+}
+
+fn remaining_admission_time(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| Error::new(Code::Timeout, "the iOS SSH admission deadline expired"))
 }
 
 fn validate_remote_path(path: &str) -> Result<()> {
@@ -2207,6 +2339,36 @@ mod tests {
     }
 
     #[test]
+    fn bounded_ios_admission_shares_one_caller_deadline() {
+        let (_directory, transport) = made();
+        pin(&transport);
+        let mut fake = Fake {
+            answers: vec![
+                CommandOutcome::Failed,
+                CommandOutcome::Success,
+                CommandOutcome::Success,
+            ],
+            ..Fake::default()
+        };
+        let timeout = Duration::from_secs(7);
+        assert_eq!(
+            transport
+                .admit_ios_bounded_with(timeout, &mut fake)
+                .unwrap(),
+            Admission::Opened
+        );
+        assert_eq!(fake.calls.len(), 3);
+        assert!(fake.calls.iter().all(|call| call.timeout <= timeout));
+        assert_eq!(
+            transport
+                .admit_ios_bounded_with(Duration::ZERO, &mut fake)
+                .unwrap_err()
+                .code,
+            Code::InvalidInput
+        );
+    }
+
+    #[test]
     fn transport_evidence_binds_private_config_and_decoded_host_key() {
         let (_directory, transport) = made();
         pin(&transport);
@@ -2877,6 +3039,50 @@ mod tests {
             .contains("set -C; cat > /private/var/tmp/orchard/ibss.raw"));
         assert_eq!(fake.calls[3].stdout_limit, bytes.len());
         assert_eq!(fake.calls[3].stderr_limit, MAX_REMOTE_STDERR);
+    }
+
+    #[test]
+    fn private_stage_requires_the_ios_role_and_exact_remote_proof() {
+        let (_directory, transport) = made();
+        pin(&transport);
+        let mut fake = CaptureFake {
+            answers: vec![captured(CapturedStatus::Exited(0), b"ready\n")],
+            ..CaptureFake::default()
+        };
+        transport
+            .prepare_private_stage_with(
+                "/private/var/tmp/orchard-p105-native-prove-123456789abc",
+                Duration::from_secs(2),
+                &mut fake,
+            )
+            .unwrap();
+        assert_eq!(fake.calls.len(), 1);
+        assert!(fake.calls[0].argv.last().unwrap().contains("test ! -L"));
+        assert!(fake.calls[0]
+            .argv
+            .last()
+            .unwrap()
+            .contains("test \"$u\" = 0"));
+
+        let mut noisy = CaptureFake {
+            answers: vec![CapturedCommand {
+                status: CapturedStatus::Exited(0),
+                stdout: b"ready\n".to_vec(),
+                stderr: b"unexpected".to_vec(),
+            }],
+            ..CaptureFake::default()
+        };
+        assert_eq!(
+            transport
+                .prepare_private_stage_with(
+                    "/private/var/tmp/orchard-p105-native-prove-123456789abc",
+                    Duration::from_secs(2),
+                    &mut noisy,
+                )
+                .unwrap_err()
+                .code,
+            Code::Refused
+        );
     }
 
     #[test]
