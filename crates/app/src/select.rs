@@ -23,8 +23,11 @@ pub struct Open {
 
 type Pick = Rc<dyn Fn(&mut Installer, usize)>;
 
-/// The open menu's width.
-const MENU_WIDTH: f32 = 240.;
+/// What a menu row needs beside its text more than the Select does: the
+/// inset and padding before the check, the check and its gap, the padding
+/// and inset after (4 + 12 + 14 + 10 + 12 + 4), less the Select's own
+/// padding, chevron and gap (10 + 8 + 14 + 10).
+const MENU_EXTRA: f32 = 56. - 42.;
 
 impl Installer {
     fn open_select(&mut self, id: &'static str, highlight: usize, count: usize) {
@@ -57,10 +60,11 @@ pub fn select(
     let count = labels.len();
     let open = installer.select_open.filter(|o| o.id == id).map(|o| o.highlight);
     // The current value, with every choice beside it at no height: the
-    // frame is as wide as the widest.
+    // Select is as wide as its widest choice in the menu, where the check
+    // and the menu's inset take MENU_EXTRA more than the Select gives.
     let mut value = div().flex().flex_col().child(div().child(labels.get(selected).cloned().unwrap_or_default()));
     for label in &labels {
-        value = value.child(div().h(px(0.)).overflow_hidden().whitespace_nowrap().child(label.clone()));
+        value = value.child(div().h(px(0.)).overflow_hidden().whitespace_nowrap().pl(px(MENU_EXTRA)).child(label.clone()));
     }
     let mut trigger = div()
         .id(id)
@@ -170,15 +174,13 @@ pub fn select(
                 }));
             rows = rows.child(row);
         }
-        // Under the Select, its right edge on the Select's: a fixed width
-        // (never narrower than the Select), so every row and its highlight
-        // spans it and the scrollbar floats over the rows.
+        // Under the Select and exactly as wide: every row and its highlight
+        // span it, and the scrollbar floats over the rows.
         let mut menu = div()
             .absolute()
             .top(px(36.))
-            .right(px(0.))
-            .w(px(MENU_WIDTH))
-            .min_w(gpui::relative(1.))
+            .left(px(0.))
+            .w(gpui::relative(1.))
             .px(px(INSET))
             .bg(c(0x16161e))
             .border_1()
