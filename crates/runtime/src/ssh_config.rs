@@ -185,6 +185,8 @@ mod tests {
         assert_eq!(add("aaaaaaaaaaaa", "iPad7,5"), "ipad");
         assert_eq!(add("bbbbbbbbbbbb", "iPad6,11"), "ipad-2");
         assert_eq!(add("cccccccccccc", "iPhone 8 Plus (Global)"), "iphone");
+        assert_eq!(kind("iPod touch (7th generation)"), "ipod");
+        assert_eq!(kind("iPod9,1"), "ipod");
         // A reinstall of the first iPad keeps its name.
         assert_eq!(add("aaaaaaaaaaaa", "iPad7,5"), "ipad");
         let conf = std::fs::read_to_string(home.join(".ssh/orchard.conf")).unwrap();

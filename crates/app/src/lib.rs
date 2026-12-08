@@ -424,15 +424,15 @@ pub struct Installer {
     /// A quit request waiting for an answer (installer only).
     pub quitting: Option<QuitAsk>,
     /// Since when the companion is unreachable while the split screen or the
-    /// split watches it (after 20 s: tell the user to replug).
+    /// split watches it (after 15 s: tell the user to replug).
     pub companion_lost_at: Option<Instant>,
 }
 
 impl Installer {
-    /// The companion stayed unreachable for 20 s: a stuck USB link, which a
+    /// The companion stayed unreachable for 15 s: a stuck USB link, which a
     /// replug at the iPad clears (seen once, 2026-11-22).
     pub fn link_stuck(&self) -> bool {
-        self.companion_lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(20))
+        self.companion_lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
     }
 
     /// ⌘Q or the window's close button. The launcher quits; the installer
@@ -807,6 +807,7 @@ fn model_order(model: orchard_flow::Model) -> u8 {
         orchard_flow::Model::IpadNoHome => 1,
         orchard_flow::Model::IphoneHome => 2,
         orchard_flow::Model::IphoneNoHome => 3,
+        orchard_flow::Model::Ipod => 4,
     }
 }
 

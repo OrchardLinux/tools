@@ -24,10 +24,6 @@ const SETTLE_SECONDS: u64 = 15;
 /// How long Pongo may take to show up on USB once palera1n has ended (seen
 /// 40–42 s on an iPad Air with a Raspberry Pi 4 host, orchard#239).
 const PONGO_SECONDS: u64 = 60;
-/// How long a device may take to come back after checkm8 before the person
-/// is asked to reconnect it (it came back by itself after 7 and 8 s on a
-/// j71b over a direct USB-C cable).
-const BACK_SECONDS: Duration = Duration::from_secs(12);
 /// A full boot uploads the patchfinder, ramdisk and overlay before iPadOS starts.
 const IPADOS_SECONDS: u64 = 240;
 
@@ -495,7 +491,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     }
     let follow = Follow::start(log_path.clone(), label.to_owned());
     let replug = control.filter(|_| !reset_off).map(|c| crate::replug::Watcher::start(log_path.clone(), c));
-    let progress = Progress::start(log_path.clone(), executor.events(), replug.as_ref().map(|w| w.done.clone()));
+    let progress = Progress::start(log_path.clone(), executor.events());
     // An earlier run's tool still running takes the device away at once.
     for line in crate::leftovers::stop(&executor.cache().join("tools")) {
         step(&line);
@@ -732,9 +728,12 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
     }
 }
 
-/// How long a start goes without the device, counted over the tool's
-/// attempts, before "Reconnect the cable" comes up.
-const STALLED: Duration = Duration::from_secs(30);
+/// How long a start goes without the device after checkm8, counted over the
+/// tool's attempts, before "Reconnect the cable" comes up, on every host and
+/// while Linux's port resets still run (a device that comes back by itself
+/// takes 7 to 8 s; a host that never brings it back needs the replug,
+/// orchard#686).
+const STALLED: Duration = Duration::from_secs(15);
 /// A stall this old belongs to an earlier start.
 const STALL_FORGOTTEN: Duration = Duration::from_secs(180);
 static STALLED_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -749,9 +748,9 @@ struct Progress {
 
 impl Progress {
     /// Follows palera1n's log: the replug dialog when the device doesn't come
-    /// back after checkm8 (the same reading and wait as the Linux port reset;
-    /// with a port reset running, only once it gave up), and "Booting".
-    fn start(log: std::path::PathBuf, events: std::sync::mpsc::Sender<orchard_flow::Event>, resetting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Progress {
+    /// back after checkm8 (the same reading as the Linux port reset; the
+    /// dialog does not wait for the resets to give up), and "Booting".
+    fn start(log: std::path::PathBuf, events: std::sync::mpsc::Sender<orchard_flow::Event>) -> Progress {
         use crate::replug::{dropped, returned};
         use orchard_flow::Event;
         use std::sync::atomic::Ordering;
@@ -759,7 +758,7 @@ impl Progress {
         let flag = stop.clone();
         crate::replug::clear_notes();
         let thread = std::thread::spawn(move || {
-            let (mut wait, mut stalled, mut booting) = (None::<(Instant, Duration)>, false, false);
+            let (mut dropped_off, mut stalled, mut booting) = (false, false, false);
             let mut shown: Vec<String> = Vec::new();
             while !flag.load(Ordering::Relaxed) {
                 // The Details panel's lines, when they changed.
@@ -770,26 +769,20 @@ impl Progress {
                         let _ = events.send(Event::StartLog(lines));
                     }
                 }
-                if wait.is_none() {
-                    // Without a port reset to try first, the notice asks the
-                    // person to act: only once the device is clearly late.
-                    let late = |settle: Duration| if resetting.is_none() { settle.max(BACK_SECONDS) } else { settle };
-                    wait = dropped(&log, crate::replug::timing()).map(|settle| (Instant::now(), late(settle)));
-                }
+                dropped_off = dropped_off || dropped(&log, crate::replug::timing()).is_some();
                 let back = returned(&log);
-                let gave_up = resetting.as_ref().is_none_or(|done| done.load(Ordering::Relaxed));
                 // How long the start has been without the device, over the
                 // tool's attempts: the notice comes only after STALLED.
                 let long = {
                     let mut since = STALLED_SINCE.lock().expect("stall clock");
                     if back || since.is_some_and(|at| at.elapsed() > STALL_FORGOTTEN) {
                         *since = None;
-                    } else if since.is_none() && wait.is_some() {
+                    } else if since.is_none() && dropped_off {
                         *since = Some(Instant::now());
                     }
                     since.is_some_and(|at| at.elapsed() >= STALLED)
                 };
-                if !stalled && !back && gave_up && long && wait.is_some_and(|(at, settle)| at.elapsed() >= settle) {
+                if !stalled && !back && long {
                     stalled = true;
                     let _ = events.send(Event::BootStalled);
                 }

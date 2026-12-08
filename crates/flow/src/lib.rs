@@ -36,6 +36,9 @@ pub enum Model {
     IpadNoHome,
     IphoneHome,
     IphoneNoHome,
+    /// iPod touch: named as such, drawn as the iPad with a Home button,
+    /// whose buttons (Home and Top) it has.
+    Ipod,
 }
 
 /// The DFU button sequence; the tabs on the waiting screen.
@@ -1177,30 +1180,40 @@ pub fn start_stage(lines: &[String]) -> Option<&'static str> {
     })
 }
 
-/// The kind of device on the cable (0 iPad, 1 iPhone, 2 not known yet), for
-/// the words: set whenever the flow knows its device.
+/// The kind of device on the cable (0 iPad, 1 iPhone, 2 not known yet, 3
+/// iPod touch), for the words: set whenever the flow knows its device.
 static DEVICE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 pub fn set_device_model(model: Model) {
-    let kind = if matches!(model, Model::IphoneHome | Model::IphoneNoHome) { 1 } else { 0 };
+    let kind = match model {
+        Model::IphoneHome | Model::IphoneNoHome => 1,
+        Model::Ipod => 3,
+        Model::IpadHome | Model::IpadNoHome => 0,
+    };
     DEVICE_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// "iPad" or "iPhone".
+/// "iPad", "iPhone" or "iPod touch".
 pub fn device_word() -> &'static str {
-    if DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) == 1 { "iPhone" } else { "iPad" }
+    match DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => "iPhone",
+        3 => "iPod touch",
+        _ => "iPad",
+    }
 }
 
 /// "iPadOS" or "iOS".
 pub fn device_os() -> &'static str {
-    if DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) == 1 { "iOS" } else { "iPadOS" }
+    if matches!(DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed), 1 | 3) { "iOS" } else { "iPadOS" }
 }
 
-/// TEXT for the device kind: iPad words, or iPhone and iOS for kind 1.
+/// TEXT for the device kind: iPad words, or iPhone (kind 1) or iPod touch
+/// (kind 3) and iOS.
 fn words_for(kind: u8, text: &str) -> String {
     // Before a device is known it is "your device" (and its system iOS).
     let (word, os) = match kind {
         1 => ("iPhone", "iOS"),
+        3 => ("iPod touch", "iOS"),
         2 => ("device", "iOS"),
         _ => ("iPad", "iPadOS"),
     };
@@ -1208,7 +1221,7 @@ fn words_for(kind: u8, text: &str) -> String {
 }
 
 /// TEXT, written for an iPad, for the device on the cable: "iPadOS" and
-/// "iPad" become "iOS" and "iPhone" for an iPhone. Each distinct result is
+/// "iPad" become "iOS" and "iPhone" for an iPhone (or "iPod touch"). Each distinct result is
 /// kept for the program's life, so it serves where a &'static str is due.
 pub fn for_device(text: &str) -> &'static str {
     use std::collections::HashMap;
@@ -2509,5 +2522,6 @@ mod device_words {
     fn texts_follow_the_device() {
         assert_eq!(words_for(1, "Your iPad restarts into iPadOS."), "Your iPhone restarts into iOS.");
         assert_eq!(words_for(0, "Your iPad restarts into iPadOS."), "Your iPad restarts into iPadOS.");
+        assert_eq!(words_for(3, "Reconnect the cable at your iPad. iPadOS starts."), "Reconnect the cable at your iPod touch. iOS starts.");
     }
 }

@@ -407,6 +407,7 @@ pub(crate) fn kind(device: &Device) -> (&'static str, &'static str) {
     match device.model {
         Model::IpadHome | Model::IpadNoHome => ("iPad", "iPadOS"),
         Model::IphoneHome | Model::IphoneNoHome => ("iPhone", "iOS"),
+        Model::Ipod => ("iPod touch", "iOS"),
     }
 }
 
@@ -1310,7 +1311,7 @@ pub(crate) fn restart_steps(device: &orchard_flow::Device) -> &'static str {
 /// What quitting asks, where it leaves the device in a state worth saying;
 /// None where it just quits.
 pub fn quit_copy(state: &State) -> Option<(&'static str, String)> {
-    let kind = |d: &orchard_flow::Device| if matches!(d.model, orchard_flow::Model::IpadHome | orchard_flow::Model::IpadNoHome) { "iPad" } else { "iPhone" };
+    let kind = |d: &orchard_flow::Device| kind(d).0;
     Some(match state {
         // The temporary iPadOS: quitting restarts the iPad into normal iPadOS.
         State::WaitingForIpados { device, .. } | State::ChooseSplit { device, .. } => {

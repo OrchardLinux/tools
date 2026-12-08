@@ -249,12 +249,13 @@ fn ios_answer(version: &str) -> Option<orchard_flow::OsVersion> {
     Some(if major < 15 { orchard_flow::OsVersion::Below15 } else { orchard_flow::OsVersion::AtLeast15 })
 }
 
-/// "iPad" or "iPhone".
+/// "iPad", "iPhone" or "iPod touch".
 fn kind_of(device: &orchard_flow::Device) -> &'static str {
     use orchard_flow::Model;
     match device.model {
         Model::IpadHome | Model::IpadNoHome => "iPad",
         Model::IphoneHome | Model::IphoneNoHome => "iPhone",
+        Model::Ipod => "iPod touch",
     }
 }
 
