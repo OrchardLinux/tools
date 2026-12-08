@@ -635,7 +635,9 @@ impl Installer {
             self.guide = None;
             self.focus_before_dialog = None;
             // Back when the screen goes back in the flow.
-            let back = (content as u8) < (shown.content as u8);
+            // Installing from the launcher's last screens goes on, not back.
+            let onward = content == ScreenKind::ChooseDistribution && matches!(shown.content, ScreenKind::ChooseSystem | ScreenKind::NothingInstalled);
+            let back = !onward && (content as u8) < (shown.content as u8);
             shown.content = content;
             shown.content_at = now;
             shown.content_direction = if back { -1. } else { 1. };

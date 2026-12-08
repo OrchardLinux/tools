@@ -55,6 +55,14 @@ pub enum ScreenKind {
     Connect,
     Several,
     Unsupported,
+    // In the order the flow goes (the window slides a later screen in from
+    // the right): the one app's Found, then "Choose a system", then Found
+    // as the installer's ("Make room").
+    /// The one app's Found: Install, or Start a system.
+    InstallOrStart,
+    /// The one app's "Choose a system": which system to install, and its
+    /// channel.
+    ChooseDistribution,
     /// One screen for every mode a device is found in; what it says comes
     /// from [`rules::found`].
     Found,
@@ -91,11 +99,6 @@ pub enum ScreenKind {
     Launching,
     ChooseSystem,
     NothingInstalled,
-    /// The one app's Found: Install, or Start a system.
-    InstallOrStart,
-    /// The one app's "Choose a system": which system to install, and its
-    /// channel.
-    ChooseDistribution,
 }
 
 /// What the window shows for `flow`: Welcome until Get started, the "more

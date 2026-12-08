@@ -908,7 +908,8 @@ pub fn options_link(kind: orchard_flow::rules::OptionsFor, cx: &mut Context<Inst
         this.options_open = Some(kind);
         cx.notify();
     });
-    link_look(frame, "sliders-horizontal", "Options", Tone::Muted)
+    // Text only: no icon.
+    frame.py(px(4.)).child(div().font_family(MONO).text_size(px(12.)).text_color(Tone::Muted.color()).child("Options"))
 }
 
 /// 2.4 and 10.3: how the helper, or the system, is started. A choice that
