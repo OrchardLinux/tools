@@ -210,6 +210,14 @@ impl Store {
         &self.stored.receipt_sha256
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn run_binding(&self) -> &RunBinding {
+        &self.binding
+    }
+
     /// Returns the one durable entry record for an operation, creating its
     /// preparation record when this run has never entered that environment.
     pub fn start(&mut self, operation: Operation) -> Result<EntryHandle> {

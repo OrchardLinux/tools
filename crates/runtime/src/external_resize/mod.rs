@@ -9,6 +9,7 @@ pub mod launch_receipt;
 pub mod mode_transition;
 pub mod native_dispatch;
 pub mod native_dispatch_ledger;
+pub mod native_entry;
 pub mod native_materialization;
 pub mod native_materializer;
 pub mod native_provider;

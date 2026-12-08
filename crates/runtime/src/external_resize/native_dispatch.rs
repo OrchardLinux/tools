@@ -934,7 +934,7 @@ fn sealed_entry_proof(handoff: &HandoffReceipt) -> EntryProof {
     }
 }
 
-fn validate_materialization_route(
+pub(crate) fn validate_materialization_route(
     provider: &Provider,
     materialization: &Materialization,
     route: &NativeRouteBinding,
@@ -1676,6 +1676,13 @@ fn read_member(
     phase: Phase,
 ) -> Result<Vec<u8>> {
     read_member_inner(materialization, member, phase, |_| {})
+}
+
+pub(crate) fn read_entry_member(
+    materialization: &Materialization,
+    member: &Member,
+) -> Result<Vec<u8>> {
+    read_member_inner(materialization, member, Phase::EntryProof, |_| {})
 }
 
 fn read_member_inner<F>(
