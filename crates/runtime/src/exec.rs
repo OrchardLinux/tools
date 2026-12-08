@@ -694,11 +694,12 @@ impl Executor {
             let text = String::from_utf8(bytes).map_err(|_| Error::new(Code::Format, "release is not UTF-8"))?;
             release::parse_release(&text, release::base_of(&manifest.url))?
         };
-        // A published release: everything but the root from the chosen
-        // Orchard's build (the platforms' layers, the install tools, the
-        // board data, the loaders), so they fit each other and the device
-        // gets that Orchard. A local release build installs as it was built.
-        if !self.index.starts_with("file://") {
+        // Everything but the root from the chosen Orchard's build (the
+        // platforms' layers, the install tools, the board data, the
+        // loaders), so they fit each other and the device gets that Orchard.
+        // A local release build that carries its own installs as it was built.
+        let carries_own = self.index.starts_with("file://") && !rel.platforms.is_empty() && rel.install_tools.is_some();
+        if !carries_own {
             let build = self.orchard_build(arm)?;
             rel.platforms = build.platforms;
             rel.install_tools = Some(build.install_tools);
