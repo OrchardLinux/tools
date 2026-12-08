@@ -121,7 +121,10 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
             system: orchard_flow::System {
                 id: (*id).into(),
                 name: (*name).into(),
-                channels: if i == 0 { vec![orchard_flow::Channel::Stable, orchard_flow::Channel::Dev] } else { vec![orchard_flow::Channel::Stable] },
+                channels: {
+                    let offer = |channel| orchard_flow::Offer { channel, orchard: orchard_flow::Orchard::Dev };
+                    if i == 0 { vec![offer(orchard_flow::Channel::Stable), offer(orchard_flow::Channel::Dev)] } else { vec![offer(orchard_flow::Channel::Stable)] }
+                },
             },
             repository: format!("OrchardLinux/{id}"),
             wordmark: (i == 0).then(|| wordmark.trim().to_owned()),

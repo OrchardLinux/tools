@@ -858,6 +858,9 @@ fn start(app: App, global: &Global, index: Option<String>, system: Option<(Strin
         orchard_runtime::flags::set_busy_cpu();
     }
     let mut options = Options::new(app);
+    // An orchard given (--orchard, ORCHARD_VERSION) holds from the start: a
+    // system's channel doesn't replace it.
+    options.orchard_pinned = flow_options.orchard != orchard_flow::Orchard::default() || std::env::var_os("ORCHARD_VERSION").is_some();
     options.flow_options = flow_options;
     options.index = index.filter(|i| !i.is_empty());
     if let Some((id, channel)) = system {
@@ -1605,7 +1608,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), args.system.clone().map(|id| (id, args.channel.as_deref().and_then(orchard_flow::Channel::parse))), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, orchard_flow::Options::default()) {
+    // The orchard given, from the start (Options sent later can't change it).
+    let given = flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
+    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
+    let (handle, rx) = match start(App::Installer, global, Some(index), args.system.clone().map(|id| (id, args.channel.as_deref().and_then(orchard_flow::Channel::parse))), args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, first) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));

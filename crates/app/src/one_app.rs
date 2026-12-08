@@ -263,7 +263,7 @@ pub fn choose_system(installer: &Installer, selected: usize, channel: Channel, c
     };
     // The selected system's channels, in the switch: two where it has both,
     // the one it has otherwise (every system has at least one).
-    let choices = system.channels.iter().map(|&ch| (ch_id(ch), ch_label(ch), ch == channel, true, Event::SetChannel(ch))).collect();
+    let choices = system.channels.iter().map(|o| (ch_id(o.channel), ch_label(o.channel), o.channel == channel, true, Event::SetChannel(o.channel))).collect();
     next = next.child(setting_row("Version", segmented(choices, cx)));
     column()
         .child(title("Choose a system"))

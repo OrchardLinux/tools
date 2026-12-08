@@ -39,7 +39,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   has both, then to making room as before; a distribution's install link
   opens with its system chosen. Start a system starts what is installed,
   and leads into installing when nothing is. In DFU mode, Continue starts
-  what is installed. `orchard install --system NAME --channel stable|dev`
+  what is installed.
+  Each channel of a system brings the orchard its devices follow (orchard's
+  dev builds or its releases), as orchard's list says; a system's first
+  channel is fetched ahead while you decide, and choosing another stops what
+  only the first one needed (it resumes if you come back). `orchard install --system NAME --channel stable|dev`
   does the same on the terminal.
 - DFU mode's notes (the Mac asking to restore the device, why a start
   didn't work) sit right under the device's line instead of far apart.

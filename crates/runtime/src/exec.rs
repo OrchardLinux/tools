@@ -69,6 +69,26 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
     tools
 }
 
+/// How often the system (with its channel) and the orchard have changed.
+#[derive(Default)]
+struct Epochs {
+    system: std::sync::atomic::AtomicU64,
+    orchard: std::sync::atomic::AtomicU64,
+}
+
+impl Epochs {
+    fn now(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.system.load(SeqCst), self.orchard.load(SeqCst))
+    }
+}
+
+thread_local! {
+    /// On a fetch's thread: whether a newer choice no longer needs it.
+    static STALE: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+
 #[derive(Clone)]
 pub struct Executor {
     /// A board data directory given for development (`--data`).
@@ -85,6 +105,9 @@ pub struct Executor {
     /// a system of orchard's list and its channel (`system:` + repository
     /// `#` channel, read when the release is), as the user chose it.
     index: Arc<Mutex<String>>,
+    /// How often the system (with its channel) and the orchard have changed:
+    /// a download started for an earlier one is no longer needed.
+    epochs: Arc<Epochs>,
     /// A companion built into a directory, until the installer embeds it.
     companion: Option<PathBuf>,
     /// The built overlay and the token in it.
@@ -130,7 +153,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -167,7 +190,26 @@ impl Executor {
         }
         let Effect::Fetch(asset) = effect else { return };
         let (me, asset, board) = (self.clone(), *asset, device.map(|d| d.board.clone()));
+        // What the asset is for: the system and channel (its root), the
+        // orchard (the board's layer, firmware, Pongo and m1n1), both (the
+        // kernel package), or neither (the tools, the overlay).
+        let (system, orchard) = match asset {
+            Asset::RootImage => (true, false),
+            Asset::KernelPackage => (true, true),
+            Asset::PlatformLayer | Asset::Firmware | Asset::Chain => (false, true),
+            Asset::Palera1n | Asset::Overlay => (false, false),
+        };
+        let epochs = self.epochs.clone();
+        let started = epochs.now();
+        let stale = move || {
+            let now = epochs.now();
+            (system && now.0 != started.0) || (orchard && now.1 != started.1)
+        };
         std::thread::spawn(move || {
+            // A newer choice stops it: its download ends between two chunks,
+            // keeping what it got (it resumes if that choice comes back), and
+            // nothing is reported for it.
+            STALE.with(|s| *s.borrow_mut() = Some(Box::new(stale.clone())));
             // Network trouble is normal: tried again quietly, waiting a
             // little longer each time. Only what retrying can't fix (a file
             // that doesn't match, a board the release lacks) or a network
@@ -175,7 +217,15 @@ impl Executor {
             const WAITS: [u64; 9] = [2, 3, 5, 10, 15, 30, 30, 60, 60];
             let mut waits = WAITS.iter();
             let event = loop {
+                if stale() {
+                    eprintln!("fetch {asset:?}: no longer needed (another system, channel or orchard)");
+                    return;
+                }
                 match me.fetch(asset, board.as_deref()) {
+                    _ if stale() => {
+                        eprintln!("fetch {asset:?}: stopped, no longer needed");
+                        return;
+                    }
                     Ok(()) => break Event::AssetReady(asset),
                     Err(e) if matches!(e.code, Code::Network | Code::Io | Code::Timeout) => match waits.next() {
                         Some(&secs) => {
@@ -461,6 +511,7 @@ impl Executor {
         }
         eprintln!("orchard: {}", orchard.name());
         *current = orchard.clone();
+        self.epochs.orchard.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.builds.lock().expect("builds lock").clear();
         *self.release.lock().expect("release lock") = None;
         *self.release_arm.lock().expect("release lock") = None;
@@ -659,6 +710,7 @@ impl Executor {
         }
         *slot = index;
         drop(slot);
+        self.epochs.system.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.release.lock().expect("release lock") = None;
         *self.release_arm.lock().expect("release lock") = None;
         self.kernel.lock().expect("kernel lock").clear();
@@ -791,6 +843,10 @@ impl Executor {
         };
         let mut http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
         while offset < receipt.bytes {
+            // A newer choice no longer needs it: what came so far stays.
+            if STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale())) {
+                return Err(Error::new(Code::Io, "stopped: no longer needed"));
+            }
             let len = CHUNK.min((receipt.bytes - offset) as usize);
             let chunk = http.fetch(offset, len)?;
             hash.update(&chunk);

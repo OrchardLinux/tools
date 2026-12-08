@@ -6,7 +6,7 @@
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
-use orchard_flow::{Channel, System};
+use orchard_flow::{Channel, Offer, Orchard, System};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,11 +38,25 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
         let (Some(id), Some(name), Some(repository)) = (text("id"), text("name"), text("repository")) else {
             return Err(format("an entry lacks its id, name or repository"));
         };
-        let channels: Vec<Channel> = row
+        // In order, the first the default; each with the orchard it gets
+        // (dev where it says nothing).
+        let channels: Vec<Offer> = row
             .get("channels")
             .and_then(toml::Value::as_array)
-            .map(|a| a.iter().filter_map(|c| c.as_str().and_then(Channel::parse)).collect())
-            .unwrap_or_else(|| vec![Channel::Stable]);
+            .map(|a| {
+                a.iter()
+                    .filter_map(toml::Value::as_table)
+                    .filter_map(|c| {
+                        let channel = c.get("name").and_then(toml::Value::as_str).and_then(Channel::parse)?;
+                        let orchard = match c.get("orchard").and_then(toml::Value::as_str) {
+                            None => Orchard::Dev,
+                            Some(o) => Orchard::parse(o)?,
+                        };
+                        Some(Offer { channel, orchard })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if channels.is_empty() {
             continue;
         }
@@ -99,7 +113,7 @@ mod tests {
 id = "omarchy-a"
 name = "Omarchy A"
 repository = "OrchardLinux/omarchy-a"
-channels = ["stable", "dev"]
+channels = [{ name = "stable", orchard = "dev" }, { name = "dev" }]
 wordmark = '''
 <svg/>
 '''
@@ -107,15 +121,15 @@ wordmark = '''
 id = "minimal-linux"
 name = "Minimal Linux"
 repository = "OrchardLinux/minimal-linux"
-channels = ["stable"]
+channels = [{ name = "stable", orchard = "latest" }]
 "#;
 
     #[test]
     fn the_list_reads_in_its_order_with_channels_and_wordmark() {
         let list = parse(LIST).unwrap();
         assert_eq!(list.iter().map(|d| d.system.id.as_str()).collect::<Vec<_>>(), ["omarchy-a", "minimal-linux"]);
-        assert_eq!(list[0].system.channels, [Channel::Stable, Channel::Dev]);
-        assert_eq!(list[1].system.channels, [Channel::Stable]);
+        assert_eq!(list[0].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Dev }, Offer { channel: Channel::Dev, orchard: Orchard::Dev }]);
+        assert_eq!(list[1].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Latest }]);
         assert_eq!(list[0].wordmark.as_deref(), Some("<svg/>"));
         assert!(parse("schema = 2\n").is_err());
     }

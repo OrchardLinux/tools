@@ -2093,10 +2093,14 @@ fn without_dfu_enter_orchard_linux_is_left_running() {
 
 // ---- The one app: Install or Start, Choose a system ----
 
+fn offer(channel: Channel, orchard: Orchard) -> Offer {
+    Offer { channel, orchard }
+}
+
 fn systems() -> Vec<System> {
     vec![
-        System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![Channel::Stable, Channel::Dev] },
-        System { id: "minimal-linux".into(), name: "Minimal Linux".into(), channels: vec![Channel::Stable] },
+        System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![offer(Channel::Stable, Orchard::Dev), offer(Channel::Dev, Orchard::Dev)] },
+        System { id: "minimal-linux".into(), name: "Minimal Linux".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)] },
     ]
 }
 
@@ -2131,15 +2135,18 @@ fn install_chooses_a_system_then_makes_room_with_its_release() {
     let (flow, e) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
     assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
     assert!(matches!(flow.state, State::ChooseSystem { selected: 0, channel: Channel::Stable, .. }));
-    assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(_))));
+    // The selected system's first channel is fetched ahead while the user decides.
+    assert!(e.contains(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Stable })));
+    for asset in assets::FROM_SYSTEM {
+        assert!(fetches(&e).contains(&asset), "{asset:?} ahead of the choice");
+    }
+    // The switch only shows the choice; Continue takes it, and fetches
+    // what differs: the dev build's root.
     let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     assert!(e.is_empty());
     let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
-    let fetched = fetches(&e);
-    for asset in assets::FROM_SYSTEM {
-        assert!(fetched.contains(&asset), "{asset:?} once the system is chosen");
-    }
+    assert_eq!(fetches(&e), [Asset::RootImage]);
     // Found as the installer's: making room comes next, the device lit
     // without the check (that confirmed Found only).
     let (device, kind) = view_flow(App::Installer, &flow);
@@ -2255,4 +2262,48 @@ fn a_greyed_choice_says_whether_the_model_the_version_or_pwned_dfu_is_why() {
     assert_eq!(start_unavailable(&xr(), Start::Palera1n, false), Some(Unavailable::Device));
     assert_eq!(start_unavailable(&ipad6(), Start::Palera1n, true), Some(Unavailable::PwnedDfu));
     assert_eq!(start_unavailable(&ipad6(), Start::Ibss, true), None);
+}
+
+#[test]
+fn the_first_channel_is_the_default_and_a_channel_brings_its_orchard() {
+    // A system whose stable follows orchard's releases and whose dev follows dev.
+    let split = System {
+        id: "split".into(),
+        name: "Split".into(),
+        channels: vec![offer(Channel::Dev, Orchard::Dev), offer(Channel::Stable, Orchard::Latest)],
+    };
+    let mut flow = Flow { one_app: true, ..Flow::new() };
+    for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install] {
+        flow = step(App::Installer, flow, event).0;
+    }
+    // Its first channel, dev, is the one it starts with.
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Dev, .. }));
+    assert_eq!(flow.options.orchard, Orchard::Dev);
+    // Stable brings orchard's releases: orchard's parts are fetched again for it.
+    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Stable));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(flow.options.orchard, Orchard::Latest);
+    let fetched = fetches(&e);
+    for asset in [Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::KernelPackage] {
+        assert!(fetched.contains(&asset), "{asset:?} for orchard's releases");
+    }
+    // An orchard given on the command line stays.
+    let mut pinned = Flow { one_app: true, orchard_pinned: true, ..Flow::new() };
+    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Stable, Orchard::Latest)] };
+    for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::Continue] {
+        pinned = step(App::Installer, pinned, event).0;
+    }
+    assert_eq!(pinned.options.orchard, Orchard::Dev);
+}
+
+#[test]
+fn selecting_another_system_fetches_its_first_channel_ahead() {
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
+    let (flow, e) = step(App::Installer, flow, Event::SelectSystem(1));
+    assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "minimal-linux".into(), channel: Channel::Stable })));
+    assert!(fetches(&e).contains(&Asset::RootImage) && fetches(&e).contains(&Asset::KernelPackage));
+    // Continue with it: nothing more to fetch.
+    let (_, e) = step(App::Installer, flow, Event::Continue);
+    assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(_))));
+    assert!(fetches(&e).is_empty());
 }

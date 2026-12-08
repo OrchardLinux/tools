@@ -35,8 +35,11 @@ pub struct Options {
     /// The system of orchard's list to install (`--system`): the one app
     /// lists only it; the terminal installs it.
     pub system: Option<String>,
-    /// Its channel (`--channel`); None: stable.
+    /// Its channel (`--channel`); None: the system's first.
     pub channel: Option<orchard_flow::Channel>,
+    /// The orchard was given (ORCHARD_VERSION, --orchard): a channel's own
+    /// orchard doesn't replace it.
+    pub orchard_pinned: bool,
     /// A local release build instead of the published one.
     pub local: Option<PathBuf>,
     /// A companion directory instead of the built-in one (development).
@@ -75,6 +78,7 @@ impl Options {
             one_app: false,
             system: None,
             channel: None,
+            orchard_pinned: false,
             local: None,
             companion: None,
             pongo: None,
@@ -186,17 +190,23 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     // The terminal names its system: orchard's list says where it is.
     let mut observer = observer;
     let mut listed = Vec::new();
+    let mut flow_options = options.flow_options.clone();
     if let (false, Some(id)) = (options.one_app, &options.system) {
         listed = crate::distributions::fetch(&executor)?;
         let found = listed.iter().find(|d| d.system.id == *id).ok_or_else(|| {
             let known: Vec<&str> = listed.iter().map(|d| d.system.id.as_str()).collect();
             orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("orchard lists no system {id} (it lists {})", known.join(", ")))
         })?;
-        let channel = options.channel.unwrap_or_default();
-        if !found.system.channels.contains(&channel) {
-            return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, channel.name())));
+        let channel = found.system.pick(options.channel);
+        if options.channel.is_some_and(|c| c != channel) {
+            return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, options.channel.unwrap_or_default().name())));
         }
         executor.set_system(&found.repository, channel);
+        // The channel's orchard, unless one was given.
+        if !options.orchard_pinned {
+            flow_options.orchard = found.system.orchard_of(channel);
+            executor.set_orchard(&flow_options.orchard);
+        }
         orchard_flow::set_system_name(&found.system.name);
         observer.system(found);
     }
@@ -218,7 +228,8 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         udids: Default::default(),
         linux_at: Default::default(),
         cache: options.cache.clone(),
-        app_options: options.flow_options,
+        app_options: flow_options,
+        orchard_pinned: options.orchard_pinned,
         login: Default::default(),
         checkra1n: Default::default(),
         executor,
@@ -297,6 +308,7 @@ fn restart_linux(cache: std::path::PathBuf, location: Option<String>, events: Se
 struct Driver<O: Observer> {
     app: App,
     one_app: bool,
+    orchard_pinned: bool,
     only_system: Option<String>,
     channel: Option<orchard_flow::Channel>,
     /// orchard's list of systems, once read.
@@ -623,6 +635,7 @@ impl<O: Observer> Driver<O> {
         let mut start = Flow::new();
         start.options = self.app_options.clone();
         start.one_app = self.one_app;
+        start.orchard_pinned = self.orchard_pinned;
         start.only_system = self.only_system.clone().filter(|_| self.one_app);
         start.channel = self.channel;
         let mut flow = self.feed(start, Event::Started);

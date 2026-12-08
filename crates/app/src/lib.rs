@@ -1140,6 +1140,7 @@ fn options(app: Kind) -> Options {
     // The Orchard: dev, unless ORCHARD_VERSION says otherwise (development).
     if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
         options.flow_options.orchard = orchard;
+        options.orchard_pinned = true;
     }
     let _ = LOGS.set(options.cache.join("logs"));
     options
