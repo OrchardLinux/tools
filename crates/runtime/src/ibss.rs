@@ -365,24 +365,93 @@ fn checkm8_ibec(images: &boot_firmware::Images) -> Result<&[u8]> {
     pack::file(images, "ibec.encrypted.img3").or_else(|_| pack::file(images, "ibec.plain.img3"))
 }
 
-/// Whether a run on the 32-bit `board` has an m1n1 that starts on it: the
-/// caller's (--m1n1), the release's, or Orchard's published one (checked,
-/// and kept in the cache, before the device leaves iOS for kDFU).
-pub fn arm_m1n1_ready(executor: &Executor, board: &str) -> Result<()> {
-    if executor.given_m1n1()?.is_some() {
-        return Ok(());
-    }
+/// What a 32-bit m1n1 is sent for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmUse {
+    /// Starting the installed system from its boot entries (`orchard launch`):
+    /// only a build that starts `architecture arm` entries will do.
+    Launch,
+    /// Carrying the install system behind it.
+    Install,
+}
+
+/// Which m1n1 this run chose last, and from where: said when a start fails.
+static CHOSEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Where the m1n1 this run chose for a 32-bit board came from ("the
+/// release's build", "the build kept from …"), once one was chosen.
+pub fn chosen_m1n1() -> Option<String> {
+    CHOSEN.lock().expect("chosen m1n1").clone()
+}
+
+/// The 32-bit m1n1 for `board` and where it came from; None on a chip that
+/// is not a 32-bit one. In order: the caller's (--m1n1); the release's, when
+/// the run reads one (kept for the device, `ecid`, as the one that starts its
+/// system); for a launch, the one kept for the device, else the newest
+/// downloaded release build for the board; Orchard's published build. A
+/// launch takes only a build that starts the system's 32-bit entries
+/// ([`crate::installed::starts_arm_entries`]); an m1n1 named explicitly
+/// (--m1n1, --index) that can't is refused rather than passed over.
+pub fn arm_m1n1(executor: &Executor, board: &str, ecid: Option<&str>, purpose: ArmUse) -> Result<Option<(Vec<u8>, String)>> {
+    use crate::installed;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(board)?;
     let chip = catalog.chip(board.chip)?;
     if chip.image_format != "img3" {
-        return Ok(());
+        return Ok(None);
     }
-    if executor.has_index() && crate::chain::release_m1n1_armv7(executor, &board.name)?.is_some() {
-        return Ok(());
+    let starts = |m1n1: &[u8]| purpose == ArmUse::Install || installed::starts_arm_entries(m1n1);
+    let predates = "its boot manager predates 32-bit entries (it lists them as \"architecture is not aa64\")";
+    let chosen = |m1n1: Vec<u8>, from: String| {
+        eprintln!("{} ibss: m1n1 for {}: {from}", crate::install::stamp(), board.name);
+        *CHOSEN.lock().expect("chosen m1n1") = Some(from.clone());
+        Ok(Some((m1n1, from)))
+    };
+    if let Some(given) = executor.given_m1n1()? {
+        if !starts(&given) {
+            return Err(Error::new(Code::InvalidInput, format!("the m1n1 given with --m1n1 can't start the installed system: {predates}"))
+                .hint("give a build with 32-bit boot entries (OrchardLinux/m1n1 \"bls: accept the 32-bit build's own architecture\"), or leave --m1n1 out"));
+        }
+        return chosen(given, "the one given with --m1n1".into());
+    }
+    if executor.has_index() {
+        if let Some(release) = crate::chain::release_m1n1_armv7(executor, &board.name)? {
+            if !starts(&release) {
+                return Err(Error::new(Code::InvalidInput, format!("the release's m1n1 can't start the installed system: {predates}")).hint("launch with a newer release (--index), or leave --index out"));
+            }
+            if let Some(ecid) = ecid {
+                if let Err(e) = installed::remember(executor.cache(), ecid, &board.name, &release, &executor.index()) {
+                    eprintln!("{} ibss: the release's m1n1 was not kept for this device: {e}", crate::install::stamp());
+                }
+            }
+            return chosen(release, "the release's build".into());
+        }
+    }
+    if purpose == ArmUse::Launch {
+        if let Some((kept, index)) = ecid.and_then(|ecid| installed::remembered(executor.cache(), ecid, &board.name)) {
+            return chosen(kept, format!("the build kept for this device from {}", if index.is_empty() { "its release" } else { &index }));
+        }
+        if let Some((downloaded, path)) = installed::downloaded(executor.cache(), &board.name) {
+            return chosen(downloaded, format!("the newest downloaded release build ({})", path.display()));
+        }
     }
     let store = Store::open(Some(executor.cache()))?;
-    published_arm_m1n1(&store, &board, &chip).map(drop)
+    let why = match published_arm_m1n1(&store, &board, &chip) {
+        Ok(published) if starts(&published) => return chosen(published, "Orchard's published build".into()),
+        Ok(_) => format!("Orchard's published m1n1 for the {} can't start it yet: {predates}", board.display_name),
+        Err(e) if purpose == ArmUse::Install => return Err(e),
+        Err(e) => e.to_string(),
+    };
+    Err(Error::new(Code::NotFound, format!("no m1n1 here starts the system installed on the {}. {why}", board.display_name))
+        .hint("launch once with the release the system came from: orchard launch --index SOURCE (its index.toml or URL); later launches keep its m1n1"))
+}
+
+/// Whether a run on the 32-bit `board` has an m1n1 that starts on it (and,
+/// for a launch, starts the installed system): checked, and kept in the
+/// cache, before the device leaves iOS for kDFU, so a run that can't go on
+/// stops with the phone still in iOS.
+pub fn arm_m1n1_ready(executor: &Executor, board: &str, ecid: Option<&str>, purpose: ArmUse) -> Result<()> {
+    arm_m1n1(executor, board, ecid, purpose).map(drop)
 }
 
 /// Orchard's published 32-bit m1n1 for `board`: the board's own build,

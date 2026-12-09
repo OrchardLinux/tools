@@ -23,6 +23,7 @@ pub mod handoff;
 pub mod ibss;
 pub mod kloader;
 pub mod install;
+pub mod installed;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
 mod leftovers;

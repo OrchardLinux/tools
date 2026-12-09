@@ -519,6 +519,8 @@ impl<O: Observer> Driver<O> {
                 // thread of its own; the flow waits for kDFU on USB.
                 Effect::EnterKdfu { ref id, ref password } => {
                     let (udid, board) = (self.udids.get(id).cloned(), next.state.device().map(|d| d.board.clone()));
+                    let ecid = id.0.clone();
+                    let purpose = if self.app == App::Launcher { crate::ibss::ArmUse::Launch } else { crate::ibss::ArmUse::Install };
                     let (executor, events, password) = (self.executor.clone(), self.events.clone(), password.clone());
                     std::thread::spawn(move || {
                         let (Some(udid), Some(board)) = (udid, board) else {
@@ -532,7 +534,7 @@ impl<O: Observer> Driver<O> {
                             lines.push(step.to_owned());
                             let _ = events.send(Event::StartLog(lines.clone()));
                         };
-                        let outcome = crate::kloader::enter(&executor, &udid, &board, password, &say);
+                        let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, purpose, password, &say);
                         eprintln!("{} kdfu: {outcome:?}", crate::install::stamp());
                         let _ = events.send(match outcome {
                             crate::kloader::Outcome::Launched => Event::KdfuLaunched,

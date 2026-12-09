@@ -34,9 +34,16 @@ kDFU is taken there from its own iOS
 ([install](install.md#kdfu-from-the-devices-own-ios)), with `--no-kloader`,
 `--kloader`, `--ios-key`, `--ios-password-file` and `--ios-password`
 (`--ios-resize` only matters to install).
-A 32-bit board starts the m1n1 of the release its system came from: the
-installer's own, or `--index SOURCE` (as install's SOURCE). Without one,
-Orchard's published build for the board is taken.
+A 32-bit board starts the m1n1 of the release its system came from, and
+only a build that starts the system's 32-bit entries (`architecture arm`).
+The choice is made while the phone is still in iOS: where there is none,
+the run ends there with the reason. In order:
+`--m1n1 FILE`; the release's, with `--index SOURCE` (as install's SOURCE);
+the one kept for this device by its last install or `--index` launch
+(`<cache>/private/installed/<ecid>/`); the newest release build for the
+board this computer downloaded; Orchard's published build for the board.
+An m1n1 named with `--m1n1` or `--index` that can't start 32-bit entries
+is refused, not passed over.
 That includes the guided run from recovery mode in a terminal, and the
 usual DFU steps without one.
 `--wait SECONDS` and `--log FILE` too.

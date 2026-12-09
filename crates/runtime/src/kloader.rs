@@ -499,19 +499,24 @@ fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
     Ok(())
 }
 
-pub fn enter(executor: &Executor, udid: &str, board: &str, password: Option<String>, say: &dyn Fn(&str)) -> Outcome {
-    match run(executor, udid, board, password, say) {
+pub fn enter(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate::ibss::ArmUse, password: Option<String>, say: &dyn Fn(&str)) -> Outcome {
+    match run(executor, udid, board, ecid, purpose, password, say) {
         Ok(outcome) => outcome,
         Err(e) => Outcome::Failed(e.to_string()),
     }
 }
 
-fn run(executor: &Executor, udid: &str, board: &str, password: Option<String>, say: &dyn Fn(&str)) -> Result<Outcome> {
+fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate::ibss::ArmUse, password: Option<String>, say: &dyn Fn(&str)) -> Result<Outcome> {
     say("Preparing the patched iBSS");
     let ibss = ibss(executor, board)?;
     // The m1n1 that follows kDFU, while the phone is still in iOS: without
-    // one that starts on the board the phone would only wait in kDFU.
-    crate::ibss::arm_m1n1_ready(executor, board)?;
+    // one that starts on the board (and, for a launch, starts the installed
+    // system) the phone would only wait in kDFU or m1n1.
+    say("Choosing m1n1");
+    crate::ibss::arm_m1n1_ready(executor, board, Some(ecid), purpose)?;
+    if let Some(from) = crate::ibss::chosen_m1n1() {
+        say(&format!("m1n1: {from}"));
+    }
     let kloader = kloader()?;
 
     say("Connecting to iOS over the cable");
