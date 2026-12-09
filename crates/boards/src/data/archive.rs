@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 const MAX_DIRECTORY: u64 = 64 << 20;
 /// Bytes per read while streaming a member: few round trips, bounded memory.
 const CHUNK: u64 = 8 << 20;
+/// Bytes per read for a member's first bytes: a deflate stream's first
+/// block starts well within this.
+const HEAD_CHUNK: u64 = 64 << 10;
 
 pub struct Archive<S> {
     source: S,
@@ -92,6 +95,30 @@ impl<S: Source> Archive<S> {
         self.copy_from(&entry, start, out).context(name)
     }
 
+    /// The first `bytes` bytes of a member (fewer if it is shorter), without
+    /// reading or inflating the rest: enough to tell what kind of file it is
+    /// before committing to a large download.
+    pub fn head(&mut self, name: &str, bytes: usize) -> Result<Vec<u8>> {
+        let (entry, start) = self.locate(name)?;
+        let mut chunks = Chunks {
+            source: &mut self.source,
+            next: start,
+            end: start + entry.compressed_size,
+            buffer: io::Cursor::new(Vec::new()),
+            chunk: HEAD_CHUNK,
+        };
+        let mut out = Vec::with_capacity(bytes);
+        let read = match entry.method {
+            Method::Stored => (&mut chunks).take(bytes as u64).read_to_end(&mut out),
+            Method::Deflate => flate2::read::DeflateDecoder::new(&mut chunks)
+                .take(bytes as u64)
+                .read_to_end(&mut out),
+            Method::Other(_) => unreachable!("rejected by locate"),
+        };
+        read.map_err(|e| Error::new(Code::Format, e.to_string()).context(name))?;
+        Ok(out)
+    }
+
     /// Random access to any member, for disk images. A stored member is read
     /// in place. A compressed one is inflated once into `dir`, its size and
     /// CRC-32 checked, and read from there; later calls, in this process or
@@ -139,6 +166,7 @@ impl<S: Source> Archive<S> {
             next: start,
             end: start + entry.compressed_size,
             buffer: io::Cursor::new(Vec::new()),
+            chunk: CHUNK,
         };
         let (written, crc) = match entry.method {
             Method::Stored => copy_checked(&mut chunks, out, entry.size)?,
@@ -269,12 +297,14 @@ struct Chunks<'a, S> {
     next: u64,
     end: u64,
     buffer: io::Cursor<Vec<u8>>,
+    /// Bytes per read.
+    chunk: u64,
 }
 
 impl<S: Source> Read for Chunks<'_, S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.buffer.position() == self.buffer.get_ref().len() as u64 {
-            let len = (self.end - self.next).min(CHUNK) as usize;
+            let len = (self.end - self.next).min(self.chunk) as usize;
             if len == 0 {
                 return Ok(0);
             }
@@ -290,12 +320,12 @@ impl<S: Source> Read for Chunks<'_, S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
     /// A minimal ZIP writer: (name, data, deflate) per member.
-    fn zip(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    pub(crate) fn zip(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let (mut out, mut directory) = (Vec::new(), Vec::new());
         for (name, data, deflate) in members {
             let stored = if *deflate {
@@ -387,6 +417,21 @@ mod tests {
         (0..300_000u32)
             .flat_map(|i| (i.wrapping_mul(2_654_435_761) >> 7).to_le_bytes())
             .collect()
+    }
+
+    #[test]
+    fn head_reads_the_start_of_stored_and_deflated_members() {
+        let data = image();
+        let bytes = zip(&[
+            ("a.dmg", &data, false),
+            ("b.dmg", &data, true),
+            ("short", b"abc", true),
+        ]);
+        let mut archive = Archive::open(bytes).unwrap();
+        assert_eq!(archive.head("a.dmg", 8).unwrap(), data[..8]);
+        assert_eq!(archive.head("b.dmg", 8).unwrap(), data[..8]);
+        assert_eq!(archive.head("short", 8).unwrap(), b"abc");
+        assert!(archive.head("missing", 8).is_err());
     }
 
     #[test]

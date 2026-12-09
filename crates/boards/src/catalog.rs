@@ -136,6 +136,10 @@ pub struct Input {
     pub location: Location,
     /// SHA-256 of the file, where the recipe records one.
     pub sha256: Option<String>,
+    /// The file's absolute path on the device's own iOS (the recipe's
+    /// `"device"`), where it can be copied from there. Only a hash-pinned
+    /// input is taken from a device.
+    pub device: Option<String>,
 }
 
 /// Where a recipe input lives in the firmware.
@@ -891,6 +895,17 @@ impl OutputFile {
 struct InputFile {
     ipsw: InputLocation,
     sha256: Option<String>,
+    device: Option<DevicePath>,
+}
+
+/// `"device": "/usr/sbin/BlueTool"` (a file on the device's iOS), or a
+/// form tools doesn't copy from a device (`{"kernelcache": "active"}`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DevicePath {
+    Path(String),
+    #[allow(dead_code)]
+    Other(serde_json::Value),
 }
 
 #[derive(Deserialize)]
@@ -979,6 +994,12 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
         name,
         Input {
             location,
+            device: match input.device {
+                Some(DevicePath::Path(path)) if path.starts_with('/') && input.sha256.is_some() => {
+                    Some(path)
+                }
+                _ => None,
+            },
             sha256: input.sha256,
         },
     ))
@@ -1008,6 +1029,33 @@ impl RecipeFile {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_device_path_counts_only_when_it_is_a_hash_pinned_file() {
+        let input = |json: &str| {
+            let file: InputFile = serde_json::from_str(json).unwrap();
+            convert_input(("x".into(), file)).unwrap().1.device
+        };
+        let rootfs = r#""ipsw": {"rootfs": "usr/sbin/BlueTool"}"#;
+        assert_eq!(
+            input(&format!(
+                r#"{{{rootfs}, "device": "/usr/sbin/BlueTool", "sha256": "ab"}}"#
+            )),
+            Some("/usr/sbin/BlueTool".into())
+        );
+        // No hash to check it against, or not a file path: from the IPSW only.
+        assert_eq!(
+            input(&format!(r#"{{{rootfs}, "device": "/usr/sbin/BlueTool"}}"#)),
+            None
+        );
+        assert_eq!(
+            input(
+                r#"{"ipsw": {"kernelcache": true}, "device": {"kernelcache": "active"}, "sha256": "ab"}"#
+            ),
+            None
+        );
+        assert_eq!(input(&format!(r#"{{{rootfs}, "sha256": "ab"}}"#)), None);
+    }
 
     const CASCADIA: &str = r#""loaders":{"cascadia":{"load_address":"0x80000000","kernel_offset":"0x8000",
         "watchdog_address":"0x0f103020","l2_address":"0x3e000000","ram_start":"0x80000000",

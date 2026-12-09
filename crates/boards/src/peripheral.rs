@@ -854,6 +854,7 @@ mod tests {
                         Input {
                             location: Location::Member(name.to_string()),
                             sha256: Some(sha256(data)),
+                            device: None,
                         },
                     )
                 })
