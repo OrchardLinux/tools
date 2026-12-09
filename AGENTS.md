@@ -36,5 +36,10 @@ A tag pushed by hand still releases the same way.
 The version is never compiled in: read it with `orchard_version::get()`, not
 `CARGO_PKG_VERSION`. A build carries an empty version slot that promotion
 fills (`packaging/set-version.sh`). Anything new a build reads goes into the
-build key's paths. Rehearse a release without publishing it: run the
+build key's paths, and into the programs' paths (`build-key.sh --part
+programs`) when it reaches a program or app bundle: a main run whose
+programs' key is the nightly's compiles nothing and publishes the nightly's
+programs again. The iPad companion is not built in: a programs' slot holds
+the pin of its published file (`packaging/set-companion.sh`,
+`crates/runtime/src/companion_asset.rs`), built only when its sources change. Rehearse a release without publishing it: run the
 workflow by hand with `rehearse` set to a version.

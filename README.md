@@ -12,7 +12,8 @@ curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/instal
 
 installs Orchard, one app: the installer and the launcher in its window, and
 `orchard`, the command line. On macOS it is `Orchard.app` in
-`~/Applications`, with `~/.local/bin/orchard` leading into it; on Linux with a
+`~/Applications`, built for your Mac (Apple silicon or Intel), with
+`~/.local/bin/orchard` leading into it; on Linux with a
 display, `~/.local/bin/orchard` with a menu entry. The latest release,
 checked against its checksums (`sh -s -- --nightly` takes the newest build of
 main instead; `sh -s -- --cli` the command line on its own, without the
@@ -97,9 +98,13 @@ cargo test --workspace
 Linux needs libxkbcommon and the Wayland, X11 (xcb), Vulkan, fontconfig,
 FreeType, ALSA and OpenSSL headers for the windows
 (`packaging/linux/Containerfile` lists the packages); the command line alone
-needs none of them, and nothing needs libusb. The companion needs Xcode (`companion/build.sh`). Release artifacts:
-`packaging/build-macos.sh`, `packaging/build-linux.sh <arch>` (Podman) and
-`packaging/package-linux.sh <arch>`.
+needs none of them, and nothing needs libusb. The companion needs Xcode
+(`companion/build.sh`); it is not built into Orchard: a published build pins
+one companion and downloads it when the storage split needs it (from the
+`companion` release, `packaging/companion.sh`), and a build of your own takes
+`companion/out` from its checkout (`orchard app --companion DIR`: another). Release artifacts:
+`packaging/build-macos.sh ZIP PROGRAM`, `packaging/build-linux.sh <arch>`
+(Podman) and `packaging/package-linux.sh <arch>`.
 
 ## License
 

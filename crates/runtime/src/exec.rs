@@ -108,7 +108,7 @@ pub struct Executor {
     /// How often the system (with its channel) and the orchard have changed:
     /// a download started for an earlier one is no longer needed.
     epochs: Arc<Epochs>,
-    /// A companion built into a directory, until the installer embeds it.
+    /// A companion built into a directory, in place of the pinned one.
     companion: Option<PathBuf>,
     /// The built overlay and the token in it.
     overlay: Arc<Mutex<Option<(PathBuf, String)>>>,
@@ -364,11 +364,7 @@ impl Executor {
                 Ok(())
             }
             Asset::Overlay => {
-                // A companion directory given for development, else the built-in one.
-                let companion = match &self.companion {
-                    Some(dir) => crate::overlay::Companion::from_dir(dir)?,
-                    None => crate::overlay::Companion::embedded()?,
-                };
+                let companion = self.companion()?;
                 let pin = palera1n_pin(std::env::consts::OS, std::env::consts::ARCH)
                     .ok_or_else(|| Error::new(Code::NotFound, "palera1n publishes no build for this computer"))?;
                 let receipt = Receipt { url: format!("{PALERA1N_RELEASE}/{}", pin.asset), bytes: pin.size, sha256: pin.sha256.into(), expanded_bytes: None };
@@ -571,6 +567,32 @@ impl Executor {
     pub fn with_companion(mut self, dir: &Path) -> Executor {
         self.companion = Some(dir.to_owned());
         self
+    }
+
+    /// The companion built into a directory that is taken: the one given,
+    /// else in a build without a pin the checkout's.
+    fn companion_dir(&self) -> Option<PathBuf> {
+        self.companion.clone().or_else(crate::companion_asset::checkout)
+    }
+
+    /// The iPad companion's archive (a tar, see [`crate::companion_asset`]):
+    /// from the directory given, else the pinned one, downloaded into the
+    /// cache once and checked against its checksum.
+    pub fn companion_archive(&self) -> Result<Vec<u8>> {
+        if let Some(dir) = self.companion_dir() {
+            return crate::companion_asset::archive_of_dir(&dir);
+        }
+        let pin = crate::companion_asset::pinned().ok_or_else(crate::companion_asset::missing)?;
+        let file = self.download(&pin.receipt())?;
+        crate::companion_asset::unpack(&std::fs::read(&file)?)
+    }
+
+    /// The iPad companion, as [`Executor::companion_archive`] finds it.
+    pub fn companion(&self) -> Result<crate::overlay::Companion> {
+        match self.companion_dir() {
+            Some(dir) => crate::overlay::Companion::from_dir(&dir),
+            None => crate::overlay::Companion::from_archive(&self.companion_archive()?),
+        }
     }
 
     /// The overlay the Overlay asset built.

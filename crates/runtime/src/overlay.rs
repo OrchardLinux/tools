@@ -25,7 +25,6 @@ use orchard_cache::{Code, Error, Result};
 use orchard_formats::hfs::{Entry, Kind, Meta, Volume};
 use orchard_formats::{hfs_write, udif};
 use plist::Value;
-use std::io::Read;
 
 /// Where the binpack is mounted on the device.
 const BINPACK: &str = "/cores/binpack";
@@ -58,56 +57,30 @@ pub struct Companion {
     pub entry: Vec<u8>,
 }
 
-/// The companion built into this installer (see build.rs), if it was:
-/// a zstd-compressed tar archive.
-static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/companion.tar.zst"));
-
-/// The companion as it was built into this installer: a tar archive, empty
-/// where there was none. Decompressed once, on first use.
-pub(crate) fn embedded() -> Result<&'static [u8]> {
-    static ARCHIVE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    if let Some(archive) = ARCHIVE.get() {
-        return Ok(archive);
-    }
-    let archive = unpack(EMBEDDED)?;
-    Ok(ARCHIVE.get_or_init(|| archive))
-}
-
-/// A zstd-compressed archive's contents; nothing for nothing.
-fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
-    let mut archive = Vec::new();
-    if !packed.is_empty() {
-        let fail = |e: &dyn std::fmt::Display| format(format!("the embedded companion: {e}"));
-        ruzstd::decoding::StreamingDecoder::new(packed).map_err(|e| fail(&e))?.read_to_end(&mut archive).map_err(|e| fail(&e))?;
-    }
-    Ok(archive)
-}
-
 impl Companion {
-    /// The companion built into the installer.
-    pub fn embedded() -> Result<Companion> {
-        let embedded = embedded()?;
-        if embedded.is_empty() {
-            return Err(Error::new(Code::NotFound, "this installer was built without the iPad companion"));
-        }
-        let archive = orchard_formats::tar::read(embedded)?;
+    /// The companion from its published archive's tar (see
+    /// [`crate::companion_asset`]).
+    pub fn from_archive(tar: &[u8]) -> Result<Companion> {
+        let archive = orchard_formats::tar::read(tar)?;
         let file = |name: &str| archive.files.iter().find(|f| f.path == name).map(|f| f.data.to_vec());
         let prefix = "OrchardCompanion.app/";
-        let app: Vec<(String, Vec<u8>, u16)> = archive
+        let mut app: Vec<(String, Vec<u8>, u16)> = archive
             .files
             .iter()
             .filter_map(|f| f.path.strip_prefix(prefix).map(|p| (p.to_owned(), f.data.to_vec(), 0o644)))
             .collect();
-        let info = file("OrchardCompanion.app/Info.plist").ok_or_else(|| format("the embedded companion has no Info.plist"))?;
+        // In path order, as from a directory: the same overlay either way.
+        app.sort();
+        let info = file("OrchardCompanion.app/Info.plist").ok_or_else(|| format("the companion has no Info.plist"))?;
         let app_executable = Value::from_reader(std::io::Cursor::new(info))
             .ok()
             .and_then(|v| v.as_dictionary()?.get("CFBundleExecutable")?.as_string().map(str::to_owned))
-            .ok_or_else(|| format("the embedded companion names no executable"))?;
+            .ok_or_else(|| format("the companion names no executable"))?;
         Ok(Companion {
             app,
             app_executable,
-            helper: file("orchard-companion").ok_or_else(|| format("the embedded companion has no helper"))?,
-            entry: file("orchard-companion-entry").ok_or_else(|| format("the embedded companion has no entry program"))?,
+            helper: file("orchard-companion").ok_or_else(|| format("the companion has no helper"))?,
+            entry: file("orchard-companion-entry").ok_or_else(|| format("the companion has no entry program"))?,
         })
     }
 
@@ -473,24 +446,23 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_companion_matches_its_build() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../companion/out");
-        let Ok(built) = Companion::from_dir(&dir) else { return };
-        let embedded = Companion::embedded().unwrap();
-        assert_eq!(embedded.helper, built.helper);
-        assert_eq!(embedded.app_executable, built.app_executable);
+    fn the_archive_holds_the_built_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("OrchardCompanion.app");
+        std::fs::create_dir_all(app.join("Fonts")).unwrap();
+        let mut info = Vec::new();
+        plist::to_writer_xml(&mut info, &plist::Value::Dictionary([("CFBundleExecutable".to_owned(), plist::Value::from("OrchardCompanion"))].into_iter().collect())).unwrap();
+        std::fs::write(app.join("Info.plist"), &info).unwrap();
+        std::fs::write(app.join("OrchardCompanion"), b"app").unwrap();
+        std::fs::write(app.join("Fonts/a.ttf"), b"font").unwrap();
+        std::fs::write(dir.path().join("orchard-companion"), b"helper").unwrap();
+        std::fs::write(dir.path().join("orchard-companion-entry"), b"entry").unwrap();
+        let built = Companion::from_dir(dir.path()).unwrap();
+        let archived = Companion::from_archive(&crate::companion_asset::archive_of_dir(dir.path()).unwrap()).unwrap();
+        assert_eq!((&archived.helper, &archived.entry, &archived.app_executable), (&built.helper, &built.entry, &built.app_executable));
         let names = |c: &Companion| c.app.iter().map(|(p, d, _)| (p.clone(), d.clone())).collect::<Vec<_>>();
-        assert_eq!(names(&embedded), names(&built));
-    }
-
-    #[test]
-    fn the_embedded_archive_unpacks() {
-        let tar = orchard_formats::tar::write(&[orchard_formats::tar::Entry { path: "orchard-companion", mode: 0o644, data: b"helper" }]).unwrap();
-        let mut packed = Vec::new();
-        ruzstd::encoding::compress(tar.as_slice(), &mut packed, ruzstd::encoding::CompressionLevel::Fastest);
-        assert_eq!(unpack(&packed).unwrap(), tar);
-        assert!(unpack(&[]).unwrap().is_empty());
-        assert!(unpack(b"not zstd").is_err());
+        assert_eq!(names(&archived), names(&built));
+        assert!(Companion::from_archive(&[]).is_err());
     }
 
     #[test]

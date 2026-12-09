@@ -2,7 +2,8 @@
 //! `install.sh` installs (or, with `--nightly`, the newest build of main),
 //! checked against the published checksums:
 //! - the command line on its own: its file (orchard-macos, orchard-linux-<arch>);
-//! - Orchard, the app, on macOS: the whole Orchard.app (Orchard-macOS.zip);
+//! - Orchard, the app, on macOS: the whole Orchard.app, built for this Mac
+//!   (Orchard-macOS-arm64.zip, Orchard-macOS-x86_64.zip);
 //! - Orchard, the app, on Linux: its program, desktop entry and icons
 //!   (Orchard-linux-<arch>.tar.gz).
 //!
@@ -40,9 +41,22 @@ fn asset(program: Program) -> Option<String> {
     Some(match (program, arch) {
         (Program::Cli, None) => "orchard-macos".into(),
         (Program::Cli, Some(arch)) => format!("orchard-linux-{arch}"),
-        (Program::App, None) => "Orchard-macOS.zip".into(),
+        (Program::App, None) => format!("Orchard-macOS-{}.zip", mac_arch()),
         (Program::App, Some(arch)) => format!("Orchard-linux-{arch}.tar.gz"),
     })
+}
+
+/// The Mac's kind as the app's downloads name it. An Intel build that
+/// Rosetta runs takes Apple silicon's: the update makes it native.
+fn mac_arch() -> &'static str {
+    let translated = || {
+        Command::new("/usr/sbin/sysctl").args(["-n", "sysctl.proc_translated"]).output().is_ok_and(|o| o.stdout.trim_ascii() == b"1")
+    };
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ if translated() => "arm64",
+        _ => "x86_64",
+    }
 }
 
 /// The program's name as people see it.
@@ -244,7 +258,7 @@ fn run(command: &mut Command) -> Result<()> {
     }
 }
 
-/// Orchard-macOS.zip in place of the app bundle `app`: unpacked beside it,
+/// Orchard-macOS-<arch>.zip in place of the app bundle `app`: unpacked beside it,
 /// checked, then swapped in by rename; the running app keeps running.
 fn put_bundle(zip: &[u8], app: &Path) -> Result<()> {
     let scratch = scratch_beside(app)?;
@@ -254,7 +268,7 @@ fn put_bundle(zip: &[u8], app: &Path) -> Result<()> {
     run(Command::new("ditto").arg("-x").arg("-k").arg(&archive).arg(&unpacked))?;
     let new = unpacked.join("Orchard.app");
     if !new.join("Contents/MacOS/orchard").is_file() {
-        return Err(Error::new(Code::Format, "Orchard-macOS.zip holds no Orchard.app"));
+        return Err(Error::new(Code::Format, "the app's download holds no Orchard.app"));
     }
     let old = scratch.path().join("old.app");
     std::fs::rename(app, &old).context(app.display())?;
@@ -364,7 +378,8 @@ mod tests {
     fn this_computer_has_published_files() {
         let (cli, app) = (asset(Program::Cli).unwrap(), asset(Program::App).unwrap());
         assert!(cli.starts_with("orchard-"), "{cli}");
-        assert!(app == "Orchard-macOS.zip" || app.starts_with("Orchard-linux-") && app.ends_with(".tar.gz"), "{app}");
+        let mac = format!("Orchard-macOS-{}.zip", if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" });
+        assert!(app == mac || cfg!(target_os = "macos") && app == "Orchard-macOS-arm64.zip" || app.starts_with("Orchard-linux-") && app.ends_with(".tar.gz"), "{app}");
     }
 
     #[test]
