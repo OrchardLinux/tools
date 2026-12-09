@@ -97,3 +97,22 @@ must be in DFU mode; `--wait SECONDS` waits for it.
   does; the disk file's hook has not run on one.
 
 Events and exit statuses: [reference.md](reference.md#install-and-launch).
+
+## Development kernels
+
+```sh
+orchard kernel add --kernel arch/arm/boot/zImage --modules out/lib/modules/RELEASE
+orchard launch --entry dev-TOKEN-RELEASE
+orchard kernel remove RELEASE
+```
+
+puts a kernel you built beside the installed system's own, over SSH as the
+user the install let this computer sign in as (`--user`, `--host` as for
+`orchard shell`); sudo asks for that user's password at a terminal. Its
+entry, `dev-TOKEN-RELEASE`, takes the system's own initrd and device tree
+unless `--initrd` or `--dtb` give others, and the system's kernel arguments
+with `--options ARGS` after them. The system's own entry stays the default:
+a plain `orchard launch`, or a restart, starts it as before. The entry stays
+out of the system's kernel updates (`boot-entries sync`), and its modules
+directory is marked as its own: a release the system installed itself, and
+the running one, are refused. `orchard kernel list` lists them.
