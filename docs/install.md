@@ -249,13 +249,14 @@ The same holds for `launch`.
 - The sign-in tries a key first: `--ios-key FILE` (or `ORCHARD_IOS_KEY`),
   Orchard's key for this computer, and ssh's own. Then iOS's root password:
   `--ios-password-file FILE` (or `-` for the next line of stdin, after the
-  account's), `--ios-password PASSWORD`, else it is asked (`alpine` unless
-  it was changed). Without a terminal and without one the run ends with
-  exit status 5.
+  account's), `--ios-password PASSWORD`, else `alpine`, iOS's default. Only
+  when iOS turns that down is the password asked; without a terminal the
+  run then ends with exit status 5.
 - Orchard carries the kloader copied to the device: Orchard's reproducible
   build of winocm's and xerub's kloader (GPL-2.0-or-later) with the wake
-  patch. `--kloader FILE` or `ORCHARD_KLOADER` overrides the embedded build
-  for development.
+  patch. `--kloader FILE` or `ORCHARD_KLOADER` (the file, or the folder
+  `ios-kloader/build.sh` built it into) overrides the embedded build for
+  development.
 - `--no-kloader` leaves it to you: the run waits for the device in kDFU.
 - Where iOS still holds the whole disk, `--split` is the consent to shrink
   iOS's Data to 3 GiB first: over the same sign-in, `--ios-resize FILE` (or

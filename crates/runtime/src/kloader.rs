@@ -137,12 +137,25 @@ pub fn is_raw_arm_image(data: &[u8]) -> bool {
     data.len() > 0x1000 && data.get(..4) == Some(&[0x0e, 0x00, 0x00, 0xea])
 }
 
-/// The kloader to copy: the one given, else ORCHARD_KLOADER, else Orchard's
-/// embedded, signed ARMv7 build.
+/// The kloader file a given path names: the file, or `kloader` in the folder
+/// (ios-kloader/build.sh's output folder); None when neither is there.
+pub fn binary_at(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_owned());
+    }
+    let inside = path.join("kloader");
+    (path.is_dir() && inside.is_file()).then_some(inside)
+}
+
+/// The kloader to copy: the one given, else ORCHARD_KLOADER (each a file or
+/// its folder), else Orchard's embedded ARMv7 build.
 fn kloader() -> Result<Vec<u8>> {
     let given = BINARY.lock().expect("kloader binary").clone().or_else(|| std::env::var_os("ORCHARD_KLOADER").map(PathBuf::from));
     let bytes = match given {
-        Some(path) => std::fs::read(&path).map_err(|e| Error::from(e).context(&path.display().to_string()))?,
+        Some(path) => {
+            let file = binary_at(&path).ok_or_else(|| Error::new(Code::NotFound, format!("{}: no kloader there (a file, or a folder with kloader in it)", path.display())))?;
+            std::fs::read(&file).map_err(|e| Error::from(e).context(&file.display().to_string()))?
+        }
         None => EMBEDDED.to_vec(),
     };
     if !is_armv7_macho(&bytes) {
@@ -513,9 +526,18 @@ fn run(executor: &Executor, udid: &str, board: &str, password: Option<String>, s
     let ssh = match password.is_none().then(|| Ssh::open(&cache, udid, None)).transpose()? {
         Some(Ok(ssh)) => ssh,
         _ => {
-            let Some(known) = PASSWORD.lock().expect("kloader password").clone() else { return Ok(Outcome::NeedsPassword) };
+            // The password given or typed; else iOS's default, alpine, which
+            // a jailbreak keeps until the person changes it. Only when that is
+            // turned down is the person asked.
+            let given = PASSWORD.lock().expect("kloader password").clone();
+            let default = given.is_none();
+            let known = given.unwrap_or_else(|| DEFAULT_PASSWORD.to_owned());
             match Ssh::open(&cache, udid, Some(&known))? {
                 Ok(ssh) => ssh,
+                Err(why) if refused(&why) && default => {
+                    eprintln!("{} kloader: iOS turned down its default root password", crate::install::stamp());
+                    return Ok(Outcome::NeedsPassword);
+                }
                 Err(why) if refused(&why) => {
                     set_password(None);
                     return Ok(Outcome::Refused("iOS didn't take the root password".into()));
@@ -598,6 +620,7 @@ mod tests {
         assert!(script.starts_with("cd /tmp/orchard-kdfu || exit 4\n"));
         assert!(script.contains("*'RTC wakes scheduled'*"), "waits for the patch's own line");
         assert!(!script.contains("grep"), "only sh builtins and coreutils");
+        assert!(!script.contains("nohup"), "EverPwnage's iOS 8 has no nohup");
     }
 
     #[test]
@@ -628,6 +651,19 @@ mod tests {
         ibss[..4].copy_from_slice(&[0x0e, 0x00, 0x00, 0xea]);
         assert!(is_raw_arm_image(&ibss));
         assert!(!is_raw_arm_image(b"3gmI"), "an IMG3 is not what kloader takes");
+    }
+
+    #[test]
+    fn kloader_is_a_file_or_the_folder_it_was_built_into() {
+        let dir = std::env::temp_dir().join(format!("orchard-kloader-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(binary_at(&dir), None, "an empty folder");
+        std::fs::write(dir.join("kloader"), b"x").unwrap();
+        assert_eq!(binary_at(&dir), Some(dir.join("kloader")));
+        assert_eq!(binary_at(&dir.join("kloader")), Some(dir.join("kloader")));
+        assert_eq!(binary_at(&dir.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

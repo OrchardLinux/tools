@@ -156,12 +156,13 @@ pub struct KdfuFlags {
     /// Don't take a device running iOS into kDFU; wait for it in kDFU instead
     #[arg(long)]
     pub no_kloader: bool,
-    /// A kloader to copy to the device instead of Orchard's embedded build
-    /// (ios-kloader/build.sh's output)
-    #[arg(long, value_name = "FILE")]
+    /// A kloader to copy to the device instead of Orchard's embedded build:
+    /// the file, or the folder ios-kloader/build.sh built it into
+    #[arg(long, value_name = "FILE|DIR")]
     pub kloader: Option<PathBuf>,
-    /// iOS's root password (alpine unless it was changed): a file, or - for
-    /// the first line of stdin; tried when no key signs in, asked when needed
+    /// iOS's root password: a file, or - for the first line of stdin. Tried
+    /// when no key signs in; without it alpine (iOS's default) is tried, and
+    /// the password is asked only when iOS turns that down
     #[arg(long, value_name = "FILE", conflicts_with = "ios_password")]
     pub ios_password_file: Option<PathBuf>,
     /// iOS's root password on the command line (other users can see it;
@@ -184,10 +185,10 @@ impl KdfuFlags {
     fn apply(&self) -> Result<(), String> {
         use orchard_runtime::kloader;
         if let Some(path) = &self.kloader {
-            if !path.is_file() {
-                return Err(format!("--kloader {}: no such file", path.display()));
-            }
-            kloader::set_binary(Some(path.clone()));
+            let Some(file) = kloader::binary_at(path) else {
+                return Err(format!("--kloader {}: no kloader there (a file, or a folder with kloader in it)", path.display()));
+            };
+            kloader::set_binary(Some(file));
         }
         if let Some(path) = &self.ios_key {
             kloader::set_key(Some(path.clone()));
@@ -1452,14 +1453,14 @@ impl Shared {
                 }
                 self.kdfu.asked += 1;
                 let typed = if self.kdfu.asked <= 3 && out.term.tty {
-                    out.sub("iOS's root password signs in over the cable: alpine, unless it was changed.");
+                    out.sub("iOS's root password signs in over the cable. Neither a key nor alpine (iOS's default) did.");
                     out.term.ask(vec![s(format!("  {:<19}", "Root password"), SUB)], true).filter(|p| !p.is_empty())
                 } else {
                     None
                 };
                 let Some(password) = typed else {
                     out.event(json!({"event": "needs", "action": "input", "flag": "--ios-password-file"}));
-                    out.fail("Run again with --ios-password-file FILE (or - for stdin): iOS's root password, alpine unless it was changed");
+                    out.fail("iOS turned down its default root password (alpine) and no key signs in. Run again with --ios-password-file FILE (or - for stdin), or add Orchard's key to root's authorized_keys");
                     return Some(finish(out, Exit::NeedsInput, "needs-input", "--ios-password-file"));
                 };
                 send(Event::EditIosPassword(password));

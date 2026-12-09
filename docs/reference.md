@@ -133,7 +133,7 @@ to the run's log.
 | Variable | Does |
 | --- | --- |
 | `ORCHARD_BOOT=ROUTE` | the boot route, as `--boot ROUTE` ([install.md](install.md#how-the-device-is-entered)); `--boot` counts over it |
-| `ORCHARD_KLOADER=FILE` | the kloader for kDFU from the device's own iOS, as `--kloader FILE` ([install.md](install.md#kdfu-from-the-devices-own-ios)) |
+| `ORCHARD_KLOADER=FILE` | the kloader for kDFU from the device's own iOS (a file or its folder), as `--kloader FILE` ([install.md](install.md#kdfu-from-the-devices-own-ios)) |
 | `ORCHARD_IOS_KEY=FILE` | a key that signs in to that iOS as root, as `--ios-key FILE` |
 | `ORCHARD_PALERA1N_BETA=0` | palera1n v2.4 instead of the 3.0 beta |
 | `ORCHARD_DISK_GB=N` | the size of a new disk file for `install --disk`, sparse (32) |
