@@ -7,7 +7,7 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
-## [Unreleased]
+## [0.4.3] - 2026-12-09
 
 ### Command line
 
@@ -21,6 +21,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   take the newest build of main (the release `dev`). Builds and the app's
   dev and edge channels find the newest builds of orchard and of each
   system through their `dev` releases.
+- Installing on the 32-bit boards over the m1n1 route: the installer sends
+  its data in frames the 32-bit USB controller takes and keeps the session
+  alive, checks the device by the ECID on its USB connection, and plans the
+  LwVM split byte for byte before anything is written.
 
 ### Installer and launcher
 
