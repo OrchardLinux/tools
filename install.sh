@@ -16,7 +16,7 @@
 # `orchard setup --ask` then offers what this computer lacks for installing
 # (usbmuxd; in WSL usbipd-win; the window's libraries), asking first.
 # `orchard update` replaces it later, and the app updates itself.
-#   sh -s -- --nightly          the newest build of main instead of the release
+#   sh -s -- --dev              the newest build of main instead of the release
 #   sh -s -- --cli              the command line on its own
 #   sh -s -- --system ID        then install that system (a distribution's
 #                               install.sh passes it): in the window, or with
@@ -27,17 +27,17 @@ BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/late
 bin=${ORCHARD_BIN:-$HOME/.local/bin}
 apps=${ORCHARD_APPLICATIONS:-$HOME/Applications}
 share=${XDG_DATA_HOME:-$HOME/.local/share}
-nightly=
+dev=
 cli=
 system=
 channel=
 
 say() { printf '%s\n' "$*"; }
 fail() { say "$*" >&2; exit 1; }
-usage="(--nightly, --cli, --system ID, --channel stable|edge)"
+usage="(--dev, --cli, --system ID, --channel stable|edge)"
 while [ $# -gt 0 ]; do
     case "$1" in
-        --nightly) nightly=1; BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/download/nightly} ;;
+        --dev) dev=1; BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/download/dev} ;;
         --cli) cli=1 ;;
         # Distributions' install.sh before the one app passed it.
         --window) ;;
@@ -164,9 +164,9 @@ put_program() {
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# What is installed already: as new as the release, or newer (a nightly), it
-# stays; --nightly always takes the newest build of main.
-want=$([ -n "$nightly" ] || curl -fsSL "$BUILDS/VERSION" 2>/dev/null || true)
+# What is installed already: as new as the release, or newer (a dev build), it
+# stays; --dev always takes the newest build of main.
+want=$([ -n "$dev" ] || curl -fsSL "$BUILDS/VERSION" 2>/dev/null || true)
 version_of() { "$1" --version 2>/dev/null | awk '{print $2}' || true; }
 case "$os:$cli" in
     *:1)
@@ -178,7 +178,7 @@ case "$os:$cli" in
         # The app's program, if its desktop entry says it is the app.
         have=$(grep -qs '^Exec=.* app$' "$share/applications/orchard.desktop" && [ -x "$bin/orchard" ] && version_of "$bin/orchard" || true) ;;
 esac
-if [ -z "$nightly" ] && at_least "$have" "$want"; then
+if [ -z "$dev" ] && at_least "$have" "$want"; then
     say "Orchard $have is installed already (the latest release is $want)."
 else
     download

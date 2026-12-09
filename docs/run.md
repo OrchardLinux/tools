@@ -10,10 +10,10 @@ RAM on the device in DFU mode. Nothing is installed.
 
 DIRECTORY can also be the name of one of orchard's examples:
 `orchard run hardware-check` builds and boots `examples/hardware-check` of the
-recipes in use (the newest nightly's, or `--data`'s), with no checkout. A name
+recipes in use (the newest dev build's, or `--data`'s), with no checkout. A name
 is a word without a `/`; a directory of that name here wins, and the first
 line says which one is used. The example's build stays in the cached copy of
-the nightly and goes when that copy is replaced. An unknown name lists the
+the dev build and goes when that copy is replaced. An unknown name lists the
 examples. `orchard build NAME` builds one the same way.
 
 The device is started by its boot route

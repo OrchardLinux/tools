@@ -3,7 +3,7 @@
 # written into every program's version slot (packaging/set-version.sh) and
 # into the app's Info.plist, the macOS programs and apps signed again ad hoc
 # as packaging signed them, the archives packed again. Nothing is compiled.
-# FROM is a nightly's files (or a run's builds) as the release workflow
+# FROM is a dev build's files (or a run's builds) as the release workflow
 # publishes them, checked against their SHA256SUMS first; OUT receives the
 # release's programs, apps and archives, VERSION and BUILD (the commit the
 # programs were compiled from, unchanged). macOS only: codesign, ditto.

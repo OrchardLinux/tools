@@ -88,7 +88,7 @@ pub enum Command {
     /// Resolve what a distribution build takes from orchard finished
     /// (kernels, m1n1, Pongo, tools) into one JSON document
     Inputs(crate::commands::build::InputsArgs),
-    /// Write the source keys of the components a nightly publishes
+    /// Write the source keys of the components a dev build publishes
     /// (component-keys.json), from the data's files alone
     #[command(hide = true)]
     ComponentKeys {
@@ -224,7 +224,7 @@ pub enum Command {
     Update {
         /// The newest build of main instead of the latest release
         #[arg(long)]
-        nightly: bool,
+        dev: bool,
     },
     /// Show what this computer has of what orchard uses, and what each is
     /// needed for; changes nothing

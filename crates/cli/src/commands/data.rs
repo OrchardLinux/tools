@@ -42,7 +42,7 @@ pub fn run(global: &Global, command: Option<&DataCommand>) -> Result<Output> {
     let (data, loaders) = match command {
         Some(DataCommand::Update) => {
             // The recipes `build` runs are a copy of their own, of the
-            // newest nightly; it follows once a build has fetched one.
+            // newest dev build; it follows once a build has fetched one.
             if orchard_build::snapshot::existing(&store).is_some() {
                 orchard_build::snapshot::update(&store, &|line| eprintln!("{line}"))?;
             }

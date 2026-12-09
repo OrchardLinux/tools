@@ -1,7 +1,7 @@
 //! orchard's recipes for a build: the data directory the person names, or a
-//! copy of orchard's newest nightly kept in the cache.
+//! copy of orchard's newest dev build kept in the cache.
 //!
-//! The nightly's source is the state its published kernels, m1n1 and tools
+//! The dev build's source is the state its published kernels, m1n1 and tools
 //! were built from, so a build from it finds them by key instead of
 //! compiling. A copy that is there is used as it is; [`update`] fetches the
 //! newest.
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Inside a copy: the nightly and commit it is.
+/// Inside a copy: the dev build and commit it is.
 pub const RECORD: &str = ".orchard-snapshot";
 /// The build's own source (`git archive` of the tree it built, with the
 /// kernel and m1n1 locks a dev build followed), checked against its
@@ -49,11 +49,11 @@ pub fn record(root: &Path) -> Option<Value> {
     serde_json::from_str(&read_text(&root.join(RECORD)).ok()?).ok()
 }
 
-/// Makes the newest nightly's source the copy in use.
+/// Makes the newest dev build's source the copy in use.
 pub fn update(store: &Store, say: &dyn Fn(&str)) -> Result<PathBuf> {
     let pointer =
-        published::fetch(&format!("{RELEASES}/nightly/latest.json"), 64 << 10).map_err(|e| {
-            e.context("orchard's newest nightly")
+        published::fetch(&format!("{RELEASES}/dev/latest.json"), 64 << 10).map_err(|e| {
+            e.context("orchard's newest dev build")
                 .hint("connect to the network once, or point --data at an orchard checkout")
         })?;
     let pointer: Value =
@@ -67,7 +67,7 @@ pub fn update(store: &Store, say: &dyn Fn(&str)) -> Result<PathBuf> {
     if !plain {
         return Err(Error::new(
             Code::Format,
-            "the nightly pointer names no build",
+            "the dev pointer names no build",
         ));
     }
     let directory = directory(store);

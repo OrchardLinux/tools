@@ -14,7 +14,7 @@ features.
 
 `install` and `launch` differ: without `--data` they use the board data of
 orchard's newest release, with its Pongo and m1n1. `build` takes its
-recipes from the newest nightly ([build.md](build.md#recipes)).
+recipes from the newest dev build ([build.md](build.md#recipes)).
 
 ```sh
 orchard data            # where the data comes from: main at which commit, or local
@@ -22,7 +22,7 @@ orchard data update     # fetch main now
 ```
 
 `data` also names the loaders that are current: the m1n1, Pongo and
-Cascadia loader of orchard's newest nightly, each by its key. `data update`
+Cascadia loader of orchard's newest dev build, each by its key. `data update`
 refreshes that record, and the build's recipes when there is a copy of
 them.
 

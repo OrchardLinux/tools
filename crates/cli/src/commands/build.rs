@@ -171,7 +171,7 @@ impl BuildArgs {
     }
 
     /// Reads a bare name that is no directory here as orchard's example of
-    /// that name, in the recipes in use (the nightly's, or `--data`). A
+    /// that name, in the recipes in use (the dev build's, or `--data`). A
     /// directory here wins; when an example has its name too, the line
     /// said tells which one is used.
     pub fn locate(mut self, global: &Global, say: &dyn Fn(&str)) -> Result<BuildArgs> {
@@ -191,7 +191,7 @@ impl BuildArgs {
         let root = snapshot::resolve(global.data.as_deref(), &store, say)?;
         self.directory = examples::find(&root, &name)?;
         match snapshot::record(&root).and_then(|record| record["tag"].as_str().map(str::to_owned)) {
-            Some(tag) => say(&format!("{name}: the nightly's example ({tag})")),
+            Some(tag) => say(&format!("{name}: the dev build's example ({tag})")),
             None => say(&format!("{name}: the example in {}", root.display())),
         }
         Ok(self)

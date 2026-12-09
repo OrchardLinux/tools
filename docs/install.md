@@ -102,20 +102,20 @@ orchard --json install NAME --yes --no-ssh \
 
 ## A preview of the next release
 
-Every merge to main publishes the `nightly`: Orchard, the app (on macOS one
+Every merge to main publishes the `dev` build: Orchard, the app (on macOS one
 for Apple silicon and one for Intel Macs), and the command line on its own,
 everything a release carries; what a merge didn't change is taken from the
-nightly before it instead of built again. The next release is
-that nightly, promoted: the same files with only the version written in.
-To try it before it is one, this installs the nightly app, which then opens
+dev build before it instead of built again. The next release is
+that dev build, promoted: the same files with only the version written in.
+To try it before it is one, this installs the dev build app, which then opens
 to install the newest Omarchy A release:
 
 ```sh
-curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/nightly/install.sh sh
+curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/dev/install.sh sh
 ```
 
-`--cli` after `sh -s --` installs the nightly command line on its own and
-installs in the terminal instead. `orchard update` (without `--nightly`)
+`--cli` after `sh -s --` installs the dev build command line on its own and
+installs in the terminal instead. `orchard update` (without `--dev`)
 later returns to the release, as the window does at its next start once a
 newer release is out.
 
@@ -336,7 +336,7 @@ DIR: the release's root image as it is, and in place of its platform layer
   ends and asks for one. A device of another platform that then shows up is
   refused.
 - **The build** comes first and is [`build`](build.md#the-kernel)'s: the
-  same cache, the same recipes (`--data DIR`, else orchard's nightly), the
+  same cache, the same recipes (`--data DIR`, else orchard's newest dev build), the
   tree built as it is, inside itself. What the recipes print goes to
   stderr. The layer is then made by the recipe a release's layers come from
   and kept in the cache (`work/platform-layer/`).

@@ -1,7 +1,7 @@
 #!/bin/bash
 # The build key of a commit: a hash of everything the published files are
-# built from, without the workspace's version. The nightly records it
-# (BUILD-KEY); a release whose key is the nightly's promotes that nightly's
+# built from, without the workspace's version. The dev build records it
+# (BUILD-KEY); a release whose key is the dev build's promotes that dev build's
 # files instead of building them again (.github/workflows/release.yml).
 #
 # What counts: the sources, the vendored crates, the iPad companion, the
@@ -18,8 +18,8 @@
 #   (the sources, the vendored crates, the toolchain, the build and bundle
 #   scripts, the icons, the companion, whose pin packaging writes into
 #   them, and of the workflow its env block and build jobs, from `macos:` to
-#   the nightly's "Take the nightly's programs", less comments and blank
-#   lines). The same as the nightly's (PROGRAMS-KEY): its programs are
+#   the dev job's "Take the dev build's programs", less comments and blank
+#   lines). The same as the dev build's (PROGRAMS-KEY): its programs are
 #   published again instead of compiled. Not the install scripts, the rest
 #   of the workflow or the tests: those reach no program.
 # - companion: what the iPad companion is built from (companion/, with the
@@ -55,7 +55,7 @@ git rev-parse --verify --quiet "$commit^{commit}" >/dev/null || { echo "build-ke
   if [[ $part == programs ]]; then
     git show "$commit:.github/workflows/release.yml" | awk '
       /^env:/ || /^  macos:$/ { on = 1; seen++ }
-      /^jobs:/ || /- name: Take the nightly.s programs$/ { on = 0 }
+      /^jobs:/ || /- name: Take the dev build.s programs$/ { on = 0 }
       on && !/^[[:space:]]*(#|$)/ { print }
       END { if (seen != 2) { print "build-key.sh: the workflow has no env block or macos job" > "/dev/stderr"; exit 1 } }'
   fi

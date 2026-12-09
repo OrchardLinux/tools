@@ -2,7 +2,7 @@
 //! published with every build of orchard, so a new system or channel
 //! reaches every app without a new app. Each system is a repository's
 //! GitHub releases: `stable` is its latest release, `dev` (or `edge`, as the
-//! system names it) the build its `nightly` release names (latest.json), as
+//! system names it) the build its `dev` release names (latest.json), as
 //! orchard's own dev builds.
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
@@ -87,7 +87,7 @@ pub fn resolve(index: &str) -> Result<String> {
     let releases = format!("https://github.com/{repository}/releases");
     match Channel::parse(channel) {
         Some(c) if c.is_newest() => {
-            let url = format!("{releases}/download/nightly/latest.json");
+            let url = format!("{releases}/download/dev/latest.json");
             let mut http = Http::probe(&url, TIMEOUT).map_err(|e| e.context(format!("{repository}'s newest build")))?;
             let size = http.size() as usize;
             if size > 64 << 10 {

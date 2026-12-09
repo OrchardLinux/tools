@@ -1,5 +1,5 @@
 //! `update`: replaces this program with its latest release, the one
-//! `install.sh` installs (or, with `--nightly`, the newest build of main),
+//! `install.sh` installs (or, with `--dev`, the newest build of main),
 //! checked against the published checksums:
 //! - the command line on its own: its file (orchard-macos, orchard-linux-<arch>);
 //! - Orchard, the app, on macOS: the whole Orchard.app, built for this Mac
@@ -21,8 +21,8 @@ use std::process::Command;
 
 /// Where the latest release is published: `install.sh` reads the same.
 const RELEASE: &str = "https://github.com/OrchardLinux/tools/releases/latest/download";
-/// Where the newest build of main is published (`--nightly`).
-const NIGHTLY: &str = "https://github.com/OrchardLinux/tools/releases/download/nightly";
+/// Where the newest build of main is published (`--dev`).
+const DEV: &str = "https://github.com/OrchardLinux/tools/releases/download/dev";
 /// Where install.sh is: how to get the app (`orchard app` in the command line on its own).
 const INSTALL: &str = "curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh";
 /// The commit this program was built from, in a published build.
@@ -77,7 +77,7 @@ struct Updated {
     to: String,
     /// False: it was the newest already.
     changed: bool,
-    /// The release it now is, or already was (none for a nightly).
+    /// The release it now is, or already was (none for a dev build).
     version: Option<String>,
     #[serde(skip)]
     program: Option<Program>,
@@ -152,8 +152,8 @@ fn target() -> Result<Target> {
     Ok(Target { program, path, asset })
 }
 
-pub fn update(_: &Global, nightly: bool) -> Result<Output> {
-    Ok(replace(&target()?, nightly)?.into())
+pub fn update(_: &Global, dev: bool) -> Result<Output> {
+    Ok(replace(&target()?, dev)?.into())
 }
 
 /// The window's look for a newer release, when it starts: in the
@@ -173,8 +173,8 @@ pub fn in_background() {
     });
 }
 
-fn replace(target: &Target, nightly: bool) -> Result<Updated> {
-    let builds = if nightly { NIGHTLY } else { RELEASE };
+fn replace(target: &Target, dev: bool) -> Result<Updated> {
+    let builds = if dev { DEV } else { RELEASE };
     let report = |to: String, changed: bool, version: Option<String>| Updated {
         path: target.path.display().to_string(),
         from: BUILT_FROM,
@@ -183,9 +183,9 @@ fn replace(target: &Target, nightly: bool) -> Result<Updated> {
         version,
         program: Some(target.program),
     };
-    // A program as new as the release, or newer (a nightly), stays: only
-    // --nightly takes the newest build of main.
-    let version = match nightly {
+    // A program as new as the release, or newer (a dev build), stays: only
+    // --dev takes the newest build of main.
+    let version = match dev {
         true => None,
         false => Some(String::from_utf8_lossy(&published::fetch(&format!("{builds}/VERSION"), 1 << 10)?).trim().to_owned()),
     };
@@ -195,10 +195,10 @@ fn replace(target: &Target, nightly: bool) -> Result<Updated> {
         }
     }
     let to = String::from_utf8_lossy(&published::fetch(&format!("{builds}/BUILD"), 1 << 10)?).trim().to_owned();
-    // The same build of main stays a nightly. A release is a promoted
-    // nightly: the same commit, with the version written in, so an older
+    // The same build of main stays a dev build. A release is a promoted
+    // dev build: the same commit, with the version written in, so an older
     // version of it is still replaced.
-    if nightly && BUILT_FROM == Some(to.as_str()) {
+    if dev && BUILT_FROM == Some(to.as_str()) {
         return Ok(report(to, false, version));
     }
     let asset = &target.asset;

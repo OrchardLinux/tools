@@ -157,7 +157,7 @@ impl<'a> Build<'a> {
         if !root.join("kernel/build").is_file() {
             return Err(Error::new(Code::NotFound, "no kernel/build: not orchard's recipes")
                 .context(root.display())
-                .hint("point --data at an orchard checkout, or leave it out to use orchard's nightly"));
+                .hint("point --data at an orchard checkout, or leave it out to use orchard's newest dev build"));
         }
         let cache_root = store.dir().canonicalize().context(store.dir().display())?;
         Ok(Build {

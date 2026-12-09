@@ -92,7 +92,7 @@ fn tool_paths(tools: &Path) -> Result<Value> {
 }
 
 /// A platform's kernel bundle: the one given, one built from the kernel
-/// tree, the nightly's when its source key matches, else built here.
+/// tree, the dev build's when its source key matches, else built here.
 fn bundle(build: &Build, name: &str, request: &Request) -> Result<String> {
     if let Some(given) = request.kernels.get(name) {
         return absolute(given);

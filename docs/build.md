@@ -106,7 +106,7 @@ inputs = ["kernel", "m1n1", "pongo", "tools"]
 The parts are `kernel`, `m1n1`, `m1n1-armv7` (m1n1's 32-bit build),
 `pongo`, `cascadia` (the 32-bit boards' loaders) and `tools`; `build` gets
 those that apply to the platforms built (from the cache, built, or the
-nightly's; `--kernel DIR` builds the kernels from a tree) and writes them
+dev build's; `--kernel DIR` builds the kernels from a tree) and writes them
 as one document, `out/releases/VERSION.inputs.json`, in the form `orchard
 inputs` writes (below). The script never runs this tool: run by itself,
 it takes the same document from orchard's `orchard.inputs` with every
@@ -137,7 +137,7 @@ where it differs from the published repository.
 
 The recipes (`kernel/build`, `boot/m1n1/build`, the assembly scripts in
 `producers/` …) come from `--data DIR`, an orchard checkout, else from a
-copy of orchard's newest nightly in the cache (`recipes/TAG`), fetched once
+copy of orchard's newest dev build in the cache (`recipes/TAG`), fetched once
 and refreshed by `orchard data update`. They are Python scripts and need
 Python 3.11 or newer: `ORCHARD_PYTHON`, else `python3`, else the newest
 `python3.N` on PATH. Most build in Podman containers; a failed recipe says
@@ -157,8 +157,8 @@ stored once.
 
 - **A hit** reuses the entry. **A miss** says which inputs differ from the
   newest entry, and builds.
-- **Nightly components**: orchard's CI publishes kernels, m1n1 and the
-  static tools under the same keys. A build takes the nightly's m1n1 and
+- **Dev build components**: orchard's CI publishes kernels, m1n1 and the
+  static tools under the same keys. A build takes the dev build's m1n1 and
   tools when its own key matches, and the kernel too: a payload's unless
   a kernel tree is given (or, with data from before the kernel key covered
   them, its board has modules of its own), and every kernel bundle of `inputs`. `ORCHARD_PUBLISHED=off` builds
