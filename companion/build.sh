@@ -35,6 +35,9 @@ if [ "${1:-}" = "--simulator" ] || [ "${1:-}" = "--check-layout" ]; then
   exec ./check-layout.sh "$app" org.orchardlinux.companion
 fi
 RESIZE_APFS_COMMIT=819d635b48b6a2a4bc0db06d3b9cab665b4c08fc
+# The Xcode (iOS SDK, compilers, Swift runtime) the release builds this with:
+# the companion job selects it, and this line is in the companion's source key.
+XCODE=16.4
 resize=${RESIZE_APFS:-$PWD/../../worktrees/resize-shared-access}
 [ -d "$resize" ] || { echo "No resize-apfs checkout at $resize (set RESIZE_APFS)" >&2; exit 1; }
 resize=$(cd "$resize" && pwd)
