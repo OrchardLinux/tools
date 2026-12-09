@@ -18,7 +18,7 @@ pub const SCHEMA: i64 = 1;
 /// `kernel/series.py` and the build environment. Their text is not part of
 /// a key, so a refactor rebuilds nothing; the recipes raise their number
 /// when a change alters what they produce.
-pub const KERNEL_PRODUCER: u32 = 3; // 3: strip module debug sections from staged outputs
+pub const KERNEL_PRODUCER: u32 = 4; // 4: config from the kernel commit's defconfig
 
 /// Stands for the board's profile in the Cascadia loader's inputs.
 const PROFILE: &str = "{profile}";

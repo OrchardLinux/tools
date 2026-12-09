@@ -388,13 +388,15 @@ fn build_device(
             "cached kernel source identity differs; rebuild the base",
         ));
     }
-    // A developer's tree brings its own defconfig; orchard's config is for its own tree.
+    // A developer's tree brings its own defconfig; orchard's config copy, in
+    // older data, is for its own tree.
     let config = |path: PathBuf| std::fs::read(&path).context(path.display());
-    if tree.is_none() && config(base.join("sdk/.config"))? != config(root.join(&described.config))?
-    {
-        return Err(invalid(
-            "cached kernel configuration differs; rebuild the base",
-        ));
+    if let Some(copy) = described.config.as_ref().filter(|_| tree.is_none()) {
+        if config(base.join("sdk/.config"))? != config(root.join(copy))? {
+            return Err(invalid(
+                "cached kernel configuration differs; rebuild the base",
+            ));
+        }
     }
     let release = release(base)?;
     if read_text(&base.join("sdk/include/config/kernel.release"))?.trim() != release {
@@ -532,8 +534,8 @@ pub fn base_inputs(build: &Build, device: &str, tree: Option<&Path>) -> Result<s
         }),
         None => json!({
             "platform": described.platform,
-            "build": described.build_fields(false),
-            "recipes": recipes::object(root, &[described.config.as_str(), toolchain[0], toolchain[1]])?,
+            "build": described.build_fields(described.config.is_none()),
+            "recipes": recipes::object(root, &described.config.iter().map(String::as_str).chain(toolchain).collect::<Vec<_>>())?,
             "producer": build.contract.kernel_producer,
             "tree": source_tree(build, device)?,
             "mode": mode(),
