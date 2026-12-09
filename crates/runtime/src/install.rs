@@ -354,12 +354,12 @@ impl Worker {
             let _ = events.send(event);
         });
         let info = session.info()?;
-        if info.ecid.as_deref().map(crate::ecid_key).as_deref() != Some(device.id.0.as_str()) || !same_board(&info.board, &device.board) {
+        if !same_install_system(&info, usb, &device.id.0, &device.board) {
             return Err(Fail::Other(Error::new(
                 Code::Format,
                 format!(
-                    "the install system answers for another device (it says ECID {:?} board {:?}; this is ECID {} board {})",
-                    info.ecid, info.board, device.id.0, device.board
+                    "the install system answers for another device (it says protocol ECID {:?}, USB ECID {:?}, board {:?}; this is ECID {} board {})",
+                    info.ecid, usb.identity.ecid, info.board, device.id.0, device.board
                 ),
             )));
         }
@@ -783,12 +783,118 @@ fn same_board(reported: &str, board: &str) -> bool {
     reported == board || reported.strip_suffix("ap") == Some(board)
 }
 
+/// New install systems name the device in the protocol. Older systems omit
+/// that field, so the ECID already bound to this USB session supplies it.
+/// Every ECID a session does report must identify the expected device.
+fn same_ecid(protocol: Option<&str>, usb: Option<&str>, expected: &str) -> bool {
+    let expected = crate::ecid_key(expected);
+    let protocol = protocol.map(crate::ecid_key);
+    let usb = usb.map(crate::ecid_key);
+    let matches = |ecid: &String| ecid == &expected;
+    match (protocol.as_ref(), usb.as_ref()) {
+        (None, None) => false,
+        (protocol, usb) => protocol.is_none_or(matches) && usb.is_none_or(matches),
+    }
+}
+
+fn same_install_system(info: &proto::Info, usb: &orchard_usb::Device, ecid: &str, board: &str) -> bool {
+    same_ecid(info.ecid.as_deref(), usb.identity.ecid.as_deref(), ecid) && same_board(&info.board, board)
+}
+
 #[cfg(test)]
-mod same_board_tests {
+mod install_system_tests {
+    use super::*;
+
+    fn info(ecid: Option<&str>, board: &str) -> proto::Info {
+        proto::Info {
+            protocol: 1,
+            ecid: ecid.map(str::to_owned),
+            board: board.into(),
+            boot_id: "boot".into(),
+            phase: Phase::Ready,
+            staged: Vec::new(),
+            stream: None,
+            record: None,
+            error: None,
+        }
+    }
+
+    fn usb(location: &str, ecid: Option<&str>) -> orchard_usb::Device {
+        orchard_usb::Device {
+            mode: orchard_usb::Mode::Linux,
+            system: Some(orchard_usb::System::Install),
+            location: location.into(),
+            address: 1,
+            product: None,
+            identity: orchard_usb::Identity { ecid: ecid.map(str::to_owned), ..Default::default() },
+        }
+    }
+
     #[test]
     fn apple_target_names_are_the_board() {
         assert!(super::same_board("n42ap", "n42"));
         assert!(super::same_board("j71b", "j71b"));
         assert!(!super::same_board("n41ap", "n42"));
+    }
+
+    #[test]
+    fn protocol_ecid_names_the_device() {
+        assert!(same_install_system(&info(Some("aaaabbbbccc"), "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105"));
+    }
+
+    #[test]
+    fn usb_ecid_supplies_an_older_protocol() {
+        assert!(same_install_system(
+            &info(None, "p105ap"),
+            &usb("port-1", Some("00000AAAABBBBCCC")),
+            "aaaabbbbccc",
+            "p105"
+        ));
+    }
+
+    #[test]
+    fn conflicting_ecid_sources_fail_closed() {
+        assert!(!same_install_system(
+            &info(Some("aaaabbbbccc"), "p105ap"),
+            &usb("port-1", Some("1234")),
+            "aaaabbbbccc",
+            "p105"
+        ));
+        assert!(!same_install_system(
+            &info(Some("1234"), "p105ap"),
+            &usb("port-1", Some("aaaabbbbccc")),
+            "aaaabbbbccc",
+            "p105"
+        ));
+    }
+
+    #[test]
+    fn an_install_system_without_either_ecid_fails_closed() {
+        assert!(!same_install_system(&info(None, "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105"));
+    }
+
+    #[test]
+    fn a_reconnect_at_another_location_keeps_the_bound_identity() {
+        let old = usb("port-1", Some("aaaabbbbccc"));
+        let reconnected = usb("port-2", Some("00000aaaabbbbccc"));
+        let reply = info(None, "p105ap");
+        assert!(same_install_system(&reply, &old, "aaaabbbbccc", "p105"));
+        assert!(same_install_system(&reply, &reconnected, "aaaabbbbccc", "p105"));
+    }
+
+    #[test]
+    fn matching_identity_works_for_another_board() {
+        assert!(same_install_system(
+            &info(Some("11223344556677"), "j71b"),
+            &usb("port-3", Some("0011223344556677")),
+            "11223344556677",
+            "j71b"
+        ));
+        assert!(!same_install_system(
+            &info(Some("11223344556677"), "j274ap"),
+            &usb("port-3", Some("11223344556677")),
+            "11223344556677",
+            "j71b"
+        ));
     }
 }
