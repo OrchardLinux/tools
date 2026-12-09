@@ -3034,6 +3034,105 @@ fn restart_linux(global: &Global, tty: bool) -> Result<(), String> {
     }
 }
 
+/// What a launch that names no device (--ecid, --location) finds on USB:
+/// every Apple device, in whatever state it is (iOS, DFU or kDFU, recovery,
+/// Pongo, m1n1, a running system).
+#[derive(Debug)]
+enum OnUsb {
+    Nothing,
+    One(orchard_usb::Device),
+    Several(Vec<orchard_usb::Device>),
+}
+
+fn on_usb(listed: &[orchard_usb::Device]) -> OnUsb {
+    let mut apple: Vec<orchard_usb::Device> = listed.iter().filter(|d| orchard_usb::apple_device(d)).cloned().collect();
+    match apple.len() {
+        0 => OnUsb::Nothing,
+        1 => OnUsb::One(apple.remove(0)),
+        _ => OnUsb::Several(apple),
+    }
+}
+
+/// A device as the "more than one device" list shows it before any is
+/// asked anything: its USB name, what it runs, its port and ECID where USB
+/// says it.
+fn usb_line(d: &orchard_usb::Device) -> String {
+    let name = d.product.clone().filter(|p| !p.is_empty() && !p.starts_with("Apple Mobile Device")).unwrap_or_else(|| "Apple device".into());
+    let mode = match d.mode {
+        orchard_usb::Mode::Normal => "ios",
+        mode => mode.as_str(),
+    };
+    let mut line = format!("{name} · {mode} · at {}", d.location);
+    if let Some(ecid) = &d.identity.ecid {
+        line.push_str(&format!(" · ECID {}", orchard_usb::ecid_key(ecid)));
+    }
+    line
+}
+
+/// Before any device is touched or held: the one Apple device a launch
+/// that names none is for. From then on the run is for that device alone,
+/// at its USB port (the same through all its modes): a device that shows up
+/// or changes state elsewhere is neither taken nor waited for. With several
+/// on USB the run ends at once, touching none and holding none: it can't
+/// know which is meant, and one that left USB for a moment (restarting, or
+/// worked on by other work) must not make another the only one.
+/// Ok(None): USB can't be listed here; the flow says why.
+fn one_device(out: &mut Out, wait: u64) -> Result<Option<String>, ExitCode> {
+    let since = Instant::now();
+    let mut connect_said = false;
+    // The lone device and since when it has been alone: it counts once it
+    // stays so for a moment (a second one may be coming up with it).
+    let mut alone: Option<(String, Instant)> = None;
+    loop {
+        if INTERRUPTS.load(Ordering::SeqCst) > 0 {
+            return Err(finish(out, Exit::Interrupted, "interrupted", "Ctrl-C"));
+        }
+        let listed = match orchard_usb::list() {
+            Ok(listed) => listed,
+            Err(_) => return Ok(None),
+        };
+        match on_usb(&listed) {
+            OnUsb::Several(devices) => {
+                out.term.live(None);
+                let shown: Vec<_> = devices
+                    .iter()
+                    .map(|d| json!({"name": d.product, "mode": d.mode.as_str(), "location": d.location, "ecid": d.identity.ecid.as_deref().map(orchard_usb::ecid_key)}))
+                    .collect();
+                out.event(json!({"event": "needs", "action": "name-device", "devices": shown}));
+                out.warn(orchard_flow::SEVERAL_TITLE);
+                for d in &devices {
+                    out.sub(usb_line(d));
+                }
+                out.sub("Orchard can't tell which one is meant, so it touches none of them.");
+                out.sub("Name it: orchard launch --ecid ECID (orchard devices lists them; --location works too), or unplug the others and run this again.");
+                return Err(finish(out, Exit::NeedsInput, "several-devices", "more than one device connected; name one with --ecid"));
+            }
+            OnUsb::One(d) => match &alone {
+                Some((at, from)) if *at == d.location && from.elapsed() >= Duration::from_secs(1) => return Ok(Some(d.location)),
+                Some((at, _)) if *at == d.location => {}
+                _ => alone = Some((d.location, Instant::now())),
+            },
+            OnUsb::Nothing => {
+                alone = None;
+                if !connect_said && since.elapsed() > Duration::from_millis(1500) {
+                    connect_said = true;
+                    out.event(json!({"event": "needs", "action": "connect"}));
+                    out.term.blank();
+                    out.heading("Connect your device", None);
+                    out.sub("Plug your iPad or iPhone into this computer with a USB cable. Then unlock it and tap Trust.");
+                    out.term.live_restart(vec![s("Looking for a device", SUB)]);
+                }
+                if wait > 0 && since.elapsed() > Duration::from_secs(wait) {
+                    out.fail("No device showed up in time");
+                    return Err(finish(out, Exit::NoDevice, "timeout", "no device"));
+                }
+            }
+        }
+        out.term.tick();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     if let Some(file) = &args.disk {
         return super::disk_launch::launch(global, args, file.as_deref());
@@ -3044,6 +3143,36 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         return finish(&mut out, Exit::Usage, "usage", &e);
     }
     out.term.line(vec![s("Orchard", TITLE)]);
+    // No device named: the one on USB, found before any is touched, and
+    // the run is for it alone from here on, as with --location.
+    let pinned;
+    let global = if args.demo || global.device.ecid.is_some() || global.device.location.is_some() {
+        global
+    } else {
+        catch_interrupts();
+        let found = one_device(&mut out, args.wait);
+        // Ctrl-C works as before for what follows until the flow starts.
+        // SAFETY: restores the default disposition.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+        match found {
+            Err(code) => return code,
+            Ok(None) => global,
+            Ok(Some(location)) => {
+                out.term.live(None);
+                out.muted(format!("One device is connected (at {location}): this run works on it alone."));
+                out.event(json!({"event": "device", "location": location}));
+                pinned = Global {
+                    json: global.json,
+                    data: global.data.clone(),
+                    cache: global.cache.clone(),
+                    device: crate::args::DeviceArgs { ecid: None, location: Some(location) },
+                };
+                &pinned
+            }
+        }
+    };
     if args.from_proxy {
         if let Some(code) = launch_connected(global, args, &mut out) {
             return code;
@@ -3822,5 +3951,51 @@ mod tests {
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);
+    }
+
+    fn on_port(mode: orchard_usb::Mode, location: &str, product: &str, ecid: Option<&str>, system: Option<orchard_usb::System>) -> orchard_usb::Device {
+        orchard_usb::Device {
+            mode,
+            system,
+            location: location.into(),
+            product: Some(product.into()),
+            identity: orchard_usb::Identity { ecid: ecid.map(str::to_owned), ..Default::default() },
+            approval_pending: false,
+            address: 0,
+        }
+    }
+
+    #[test]
+    fn a_launch_that_names_no_device_counts_every_state_before_it_touches_one() {
+        use orchard_usb::{Mode, System};
+        let phone = on_port(Mode::Normal, "0x1100000", "iPhone", None, None);
+        // The matrix's three: a phone in iOS, a phone in DFU mode, an iPad
+        // running its installed system. None is taken: the run can't know.
+        let dfu = on_port(Mode::Dfu, "0x2100000", "Apple Mobile Device (DFU Mode)", Some("000012345678ABCD"), None);
+        let ipad = on_port(Mode::Linux, "0x3100000", "Omarchy", None, Some(System::Installed));
+        match on_usb(&[phone.clone(), dfu.clone(), ipad.clone()]) {
+            OnUsb::Several(devices) => assert_eq!(devices.len(), 3),
+            other => panic!("{other:?}"),
+        }
+        // m1n1, recovery and Pongo count as much as iOS does.
+        for mode in [Mode::M1n1, Mode::Recovery, Mode::Pongo, Mode::Dfu, Mode::Linux] {
+            let other = on_port(mode, "0x2100000", "x", None, (mode == Mode::Linux).then_some(System::Installed));
+            assert!(matches!(on_usb(&[phone.clone(), other]), OnUsb::Several(_)), "{mode:?}");
+        }
+        // One Apple device: that one (its port pins the run).
+        let one = |listed: &[orchard_usb::Device]| match on_usb(listed) {
+            OnUsb::One(d) => Some(d.location),
+            _ => None,
+        };
+        assert_eq!(one(std::slice::from_ref(&phone)).as_deref(), Some("0x1100000"));
+        // A Linux gadget that is not an Orchard system is no Apple device.
+        let gadget = on_port(Mode::Linux, "0x4100000", "Gadget", None, None);
+        assert_eq!(one(&[phone.clone(), gadget.clone()]).as_deref(), Some("0x1100000"));
+        assert!(matches!(on_usb(&[gadget]), OnUsb::Nothing));
+        assert!(matches!(on_usb(&[]), OnUsb::Nothing));
+        // The list says what each runs, where, and the ECID where USB says it.
+        assert_eq!(usb_line(&phone), "iPhone · ios · at 0x1100000");
+        assert_eq!(usb_line(&dfu), "Apple device · dfu · at 0x2100000 · ECID 12345678abcd");
+        assert_eq!(usb_line(&ipad), "Omarchy · linux · at 0x3100000");
     }
 }
