@@ -164,10 +164,16 @@ pub fn layout(product: &str) -> (Model, Sequence) {
     if generation("iPod").is_some() {
         return (Model::Ipod, Sequence::HomePower);
     }
-    // Apple TV (AppleTV5,3 to AppleTV11,1): no buttons on the box; its DFU
-    // steps are still the Home-button ones until it has its own.
+    // Apple TV: no buttons on the box. The Apple TV 4K (1st generation,
+    // AppleTV6,2: devices/j105a) reaches USB only through a cable at its
+    // hidden diagnostics port, which brings it back in DFU mode after a
+    // restart from recovery mode; the Apple TV HD (AppleTV5,3: devices/j42d)
+    // enters DFU mode with Menu and Play/Pause held on the Siri Remote.
+    if product == "AppleTV6,2" {
+        return (Model::AppleTvCable, Sequence::Cable);
+    }
     if generation("AppleTV").is_some() {
-        return (Model::AppleTv, Sequence::HomePower);
+        return (Model::AppleTvRemote, Sequence::MenuPlayPause);
     }
     // iPads without a Home button: the 2018 and 2020 iPad Pros (iPad8,x) and every iPad from iPad13,x on
     // (iPad Air 4 and later, iPad mini 6, iPad 10). They enter DFU with the volume sequence and Top.
@@ -642,8 +648,8 @@ mod tests {
         assert_eq!(layout("iPhone12,8"), (Model::IphoneHome, Sequence::VolumeSequence));
         assert_eq!(layout("iPod9,1"), (Model::Ipod, Sequence::HomePower));
         assert_eq!(layout("iPod5,1"), (Model::Ipod, Sequence::HomePower));
-        assert_eq!(layout("AppleTV6,2"), (Model::AppleTv, Sequence::HomePower));
-        assert_eq!(layout("AppleTV5,3"), (Model::AppleTv, Sequence::HomePower));
+        assert_eq!(layout("AppleTV6,2"), (Model::AppleTvCable, Sequence::Cable));
+        assert_eq!(layout("AppleTV5,3"), (Model::AppleTvRemote, Sequence::MenuPlayPause));
     }
 
     #[test]

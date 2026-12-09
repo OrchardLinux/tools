@@ -13,6 +13,13 @@
 //! hold ends after LET_GO; then the user lets go, and the installer waits,
 //! with no buttons held, for what comes back: recovery or iPadOS, after up
 //! to about 40 s of silence.
+//!
+//! The Apple TV (5.15–5.22) runs palera1n's timings (src/dfuhelper.c): the
+//! Apple TV HD holds Menu and Play/Pause 2 s, the restart goes out, and both
+//! stay held about 8 s more; the Apple TV 4K (1st generation) needs no
+//! buttons: 2 s after Start the installer restarts it, and the diagnostics
+//! cable brings it back in DFU mode by itself (its button pressed, if it has
+//! one) within seconds.
 use crate::{Device, Effect, Event, Sequence, UsbMode};
 use std::time::Duration;
 
@@ -43,22 +50,49 @@ pub const RESTARTED: Duration = Duration::from_secs(2);
 pub const LET_GO: Duration = Duration::from_secs(12);
 /// No buttons: a failed run can stay silent for about 40 s before it shows.
 pub const WAITING: Duration = Duration::from_secs(40);
+/// Apple TV HD: both held this long after the restart (palera1n's 8 s).
+pub const KEEP_HOLDING: Duration = Duration::from_secs(8);
+/// Apple TV 4K: DFU mode shows about 4 s after the restart (palera1n
+/// waits 4 s); three times that before the run calls it a failure.
+pub const CABLE_WAIT: Duration = Duration::from_secs(12);
+
+/// How a device's run goes, from its DFU sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// iPads and iPhones: hold two buttons, then let go of Power (R.1–R.5).
+    Buttons,
+    /// Apple TV HD: hold Menu and Play/Pause on the remote throughout
+    /// (5.15–5.18).
+    Remote,
+    /// Apple TV 4K (1st generation): no buttons, the cable does it (5.19–5.21).
+    Cable,
+}
+
+pub fn way(sequence: Sequence) -> Way {
+    match sequence {
+        Sequence::MenuPlayPause => Way::Remote,
+        Sequence::Cable => Way::Cable,
+        Sequence::HomePower | Sequence::VolumeDownSide | Sequence::VolumeSequence => Way::Buttons,
+    }
+}
 
 impl Phase {
     pub fn ready() -> Phase {
         Phase::Ready { again: false, problem: None }
     }
 
-    /// The phase's timer: its name, which changes with every phase, and how
-    /// long it runs.
-    pub fn timer(&self) -> Option<(&'static str, Duration)> {
-        match self {
-            Phase::Ready { .. } => None,
-            Phase::GetReady => Some(("recovery-get-ready", GET_READY)),
-            Phase::Hold => Some(("recovery-hold", HOLD)),
-            Phase::Restarted => Some(("recovery-restarted", RESTARTED)),
-            Phase::LetGo => Some(("recovery-let-go", LET_GO)),
-            Phase::Waiting => Some(("recovery-waiting", WAITING)),
+    /// The phase's timer for a run the `way` goes: its name, which changes
+    /// with every phase, and how long it runs.
+    pub fn timer(&self, way: Way) -> Option<(&'static str, Duration)> {
+        match (self, way) {
+            (Phase::Ready { .. }, _) => None,
+            (Phase::GetReady, _) => Some(("recovery-get-ready", GET_READY)),
+            (Phase::Hold, _) => Some(("recovery-hold", HOLD)),
+            (Phase::Restarted, Way::Cable) => Some(("recovery-restarted", CABLE_WAIT)),
+            (Phase::Restarted, _) => Some(("recovery-restarted", RESTARTED)),
+            (Phase::LetGo, Way::Remote) => Some(("recovery-let-go", KEEP_HOLDING)),
+            (Phase::LetGo, _) => Some(("recovery-let-go", LET_GO)),
+            (Phase::Waiting, _) => Some(("recovery-waiting", WAITING)),
         }
     }
 
@@ -72,14 +106,15 @@ impl Phase {
         !matches!(self, Phase::Ready { .. })
     }
 
-    /// The step row lit (0-based, as R.1i lists them), if any.
-    pub fn row(&self) -> Option<usize> {
-        match self {
-            Phase::Ready { .. } => None,
-            Phase::GetReady => Some(1),
-            Phase::Hold | Phase::Restarted => Some(2),
-            Phase::LetGo => Some(3),
-            Phase::Waiting => None,
+    /// The step row lit (0-based, as R.1i, 5.17 and 5.21 list them), if any.
+    pub fn row(&self, way: Way) -> Option<usize> {
+        match (self, way) {
+            (Phase::Ready { .. } | Phase::Waiting, _) => None,
+            // "Press the button on your cable, if it has one".
+            (_, Way::Cable) => Some(1),
+            (Phase::GetReady, _) => Some(1),
+            (Phase::Hold | Phase::Restarted, _) => Some(2),
+            (Phase::LetGo, _) => Some(3),
         }
     }
 }
@@ -92,12 +127,117 @@ pub struct Run {
     pub phase: Phase,
 }
 
+impl Run {
+    pub fn way(&self) -> Way {
+        way(self.device.sequence)
+    }
+
+    /// The run's timer.
+    pub fn timer(&self) -> Option<(&'static str, Duration)> {
+        self.phase.timer(self.way())
+    }
+
+    /// The step row lit, if any.
+    pub fn row(&self) -> Option<usize> {
+        self.phase.row(self.way())
+    }
+
+    /// Whether Stop can be pressed: until the restart goes out, for a run
+    /// where buttons are held (the cable's has no Stop, 5.21).
+    pub fn stoppable(&self) -> bool {
+        self.way() != Way::Cable && matches!(self.phase, Phase::GetReady | Phase::Hold)
+    }
+}
+
 /// The buttons of the run for a button layout: Home and Power, or Volume
-/// Down and Power (the iPhone 7 and later have no Home button to hold).
+/// Down and Power (the iPhone 7 and later have no Home button to hold), or
+/// on the Siri Remote Menu and Play/Pause. The cable's run holds none.
 pub fn buttons(sequence: Sequence) -> (&'static str, &'static str) {
     match sequence {
         Sequence::HomePower => ("Home", "Power"),
         Sequence::VolumeDownSide | Sequence::VolumeSequence => ("Volume Down", "Power"),
+        Sequence::MenuPlayPause => ("Menu", "Play/Pause"),
+        Sequence::Cable => ("", ""),
+    }
+}
+
+/// The steps of a run, as words with the buttons named apart (the screens
+/// colour them), and the duration shown before the step runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Text(&'static str),
+    Button(&'static str),
+    /// "Click Start" in the window, "Press Enter to start" on the terminal.
+    Start,
+}
+
+/// The step rows of a run of `sequence` (R.1i, 5.16, 5.20), the last
+/// "Let go/Wait until this window changes".
+pub fn rows(sequence: Sequence) -> Vec<(Vec<Part>, Option<&'static str>)> {
+    use Part::*;
+    let (hold, power) = buttons(sequence);
+    match way(sequence) {
+        Way::Buttons => vec![
+            (vec![Start], None),
+            (vec![Text("Get ready")], Some("3 s")),
+            (vec![Text("Hold "), Button(hold), Text(" and "), Button(power)], Some("4 s")),
+            (vec![Text("Let go of "), Button(power), Text(", keep holding "), Button(hold)], Some("12 s")),
+            (vec![Text("Let go when this window changes")], None),
+        ],
+        Way::Remote => vec![
+            (vec![Start], None),
+            (vec![Text("Get ready")], Some("3 s")),
+            (vec![Text("Hold "), Button(hold), Text(" and "), Button(power)], Some("2 s")),
+            (vec![Text("Keep holding "), Button(hold), Text(" and "), Button(power)], Some("~8 s")),
+            (vec![Text("Let go when this window changes")], None),
+        ],
+        Way::Cable => vec![
+            (vec![Start], None),
+            (vec![Text("Press the button on your "), Button("cable"), Text(", if it has one")], None),
+            (vec![Text("Wait until this window changes")], None),
+        ],
+    }
+}
+
+/// The power cord steps (5.22): where tvOS can't be reached, the cable
+/// stays connected and the power cord goes out and back in.
+pub fn power_cord_rows() -> Vec<(Vec<Part>, Option<&'static str>)> {
+    use Part::*;
+    vec![
+        (vec![Text("Unplug the "), Button("power cord")], None),
+        (vec![Text("Plug the "), Button("power cord"), Text(" back in")], None),
+        (vec![Text("Wait until this window changes")], None),
+    ]
+}
+
+/// The lit step's countdown, `seconds` into the phase: how many seconds are
+/// left and how far it is (0 to 1). The Buttons' step 3 runs through two
+/// phases (the restart goes out in its middle). The cable's step counts
+/// nothing down.
+pub fn countdown(run: &Run, seconds: f32) -> Option<(f32, f32)> {
+    let s = |d: Duration| d.as_secs_f32();
+    let (done, total) = match (&run.phase, run.way()) {
+        (_, Way::Cable) => return None,
+        (Phase::GetReady, _) => (seconds, s(GET_READY)),
+        (Phase::Hold, Way::Remote) => (seconds, s(HOLD)),
+        (Phase::LetGo, Way::Remote) => (seconds, s(KEEP_HOLDING)),
+        (Phase::Hold, _) => (seconds, s(HOLD + RESTARTED)),
+        (Phase::Restarted, _) => (s(HOLD) + seconds, s(HOLD + RESTARTED)),
+        (Phase::LetGo, _) => (seconds, s(LET_GO)),
+        (Phase::Ready { .. } | Phase::Waiting, _) => return None,
+    };
+    Some(((total - done).max(0.), (done / total).clamp(0., 1.)))
+}
+
+/// How lit each of the run's two buttons is now (held, power): both while
+/// held, the one still held while letting go; the remote's both throughout.
+pub fn held(run: &Run) -> (f32, f32) {
+    match (&run.phase, run.way()) {
+        (Phase::Ready { .. } | Phase::GetReady | Phase::Waiting, _) => (0., 0.),
+        (_, Way::Cable) => (1., 0.),
+        (Phase::Hold | Phase::Restarted, _) => (1., 1.),
+        (Phase::LetGo, Way::Remote) => (1., 1.),
+        (Phase::LetGo, _) => (1., 0.),
     }
 }
 
@@ -120,8 +260,16 @@ pub enum Next {
 pub fn next(phase: Phase, device: &Device, event: &Event) -> Next {
     let id = &device.id;
     let none = Vec::new;
+    let way = way(device.sequence);
     match (phase, event) {
+        // The cable's run: no countdown to get ready, nobody to stop it.
+        (Phase::Ready { .. }, Event::Continue) if way == Way::Cable => Next::Run(Phase::Hold, vec![Effect::PrepareRecovery(id.clone())]),
         (Phase::Ready { .. }, Event::Continue) => Next::Run(Phase::GetReady, vec![Effect::PrepareRecovery(id.clone())]),
+        (Phase::Hold, Event::Cancel) if way == Way::Cable => Next::Run(Phase::Hold, none()),
+        // The remote's buttons stay held after the restart (step 4).
+        (Phase::Hold, Event::Timeout) if way == Way::Remote => Next::Run(Phase::LetGo, vec![Effect::RestartFromRecovery(id.clone())]),
+        // The cable's: the restart, then the wait for DFU mode.
+        (Phase::Restarted, Event::Timeout) if way == Way::Cable => Next::Run(Phase::Waiting, none()),
         // Stop, before the restart went out.
         (Phase::GetReady | Phase::Hold, Event::Cancel) => Next::Run(Phase::ready(), none()),
         (Phase::GetReady, Event::Timeout) => Next::Run(Phase::Hold, none()),

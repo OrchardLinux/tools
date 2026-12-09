@@ -302,7 +302,9 @@ pub fn event_link(id: &'static str, icon_name: &str, label: impl Into<SharedStri
 
 /// The header of a round into DFU mode: "Put your iPad in DFU mode", the
 /// model and where the device is on its way there.
-pub fn dfu_header(device: &Device, at: &'static str) -> Div {
+/// `at`: the mode badge after the device's name, if any (none while the
+/// power cord goes out and back in, 5.22).
+pub fn dfu_header(device: &Device, at: Option<&'static str>) -> Div {
     let (name, _) = kind(device);
     div()
         .flex()
@@ -310,7 +312,7 @@ pub fn dfu_header(device: &Device, at: &'static str) -> Div {
         .gap(px(12.))
         .w_full()
         .child(title(format!("Put your {name} in DFU mode")))
-        .child(div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(device.name.clone())).child(badge(at, AMBER)))
+        .child(div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(device.name.clone())).children(at.map(|at| badge(at, AMBER))))
 }
 
 pub fn primary(id: &'static str, label: &'static str, padding_x: f32, padding_y: f32, event: Event, cx: &mut Context<Installer>) -> impl IntoElement {
@@ -408,7 +410,7 @@ pub(crate) fn kind(device: &Device) -> (&'static str, &'static str) {
         Model::IpadHome | Model::IpadNoHome => ("iPad", "iPadOS"),
         Model::IphoneHome | Model::IphoneNoHome => ("iPhone", "iOS"),
         Model::Ipod => ("iPod touch", "iOS"),
-        Model::AppleTv => ("Apple TV", "tvOS"),
+        Model::AppleTvRemote | Model::AppleTvCable => ("Apple TV", "tvOS"),
     }
 }
 
@@ -686,6 +688,7 @@ fn unsupported(device: &Device, cx: &mut Context<Installer>) -> Div {
         Sequence::HomePower => "To leave this mode, hold Home and Power until the Apple logo appears.",
         Sequence::VolumeDownSide => "To leave this mode, hold Volume Down and Power until the Apple logo appears.",
         Sequence::VolumeSequence => "To leave this mode, press Volume Up, then Volume Down, then hold Power until the Apple logo appears.",
+        Sequence::MenuPlayPause | Sequence::Cable => "To leave this mode, hold Menu and TV on the Siri Remote until the light on your Apple TV flashes.",
     };
     let header = div()
         .flex()

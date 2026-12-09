@@ -31,7 +31,9 @@ pub const AMBER: u32 = 0xe0af68;
 pub const ON_BLUE: u32 = 0x16161e;
 
 /// The DFU buttons' colours, the same in the drawing and the steps: Power
-/// (Top, Side) pink, Volume Up teal, Home and Volume Down blue.
+/// (Top, Side) pink, Volume Up teal, Home and Volume Down blue. On the Apple
+/// TV Play/Pause and the power cord take Power's pink, Menu and the cable
+/// the blue.
 pub const BUTTON_POWER: u32 = 0xbb9af7;
 pub const BUTTON_VOLUME_UP: u32 = 0x73daca;
 pub const BUTTON_OTHER: u32 = BLUE;
@@ -39,7 +41,7 @@ pub const BUTTON_OTHER: u32 = BLUE;
 /// The colour of a button named in the steps.
 pub fn button_color(name: &str) -> u32 {
     match name {
-        "Power" => BUTTON_POWER,
+        "Power" | "Play/Pause" | "power cord" => BUTTON_POWER,
         "Volume Up" => BUTTON_VOLUME_UP,
         _ => BUTTON_OTHER,
     }

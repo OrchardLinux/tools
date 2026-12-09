@@ -7,7 +7,20 @@ use orchard_flow::{step, Access, App, Device, DeviceId, Effect, Event, Flow, Hel
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+/// The demo's device: the iPad 6, or ORCHARD_DEMO_DEVICE=appletv-hd or
+/// appletv-4k, an Apple TV HD or 4K (1st generation), with the same routes.
 fn ipad() -> Device {
+    let device = ipad6();
+    let (board, name, product) = match std::env::var("ORCHARD_DEMO_DEVICE").ok().as_deref() {
+        Some("appletv-hd") => ("j42d", "Apple TV HD", "AppleTV5,3"),
+        Some("appletv-4k") => ("j105a", "Apple TV 4K (1st generation)", "AppleTV6,2"),
+        _ => return device,
+    };
+    let (model, sequence) = crate::layout(product);
+    Device { board: board.into(), name: name.into(), model, sequence, ..device }
+}
+
+fn ipad6() -> Device {
     Device {
         id: DeviceId("de30".into()),
         board: "j71b".into(),
@@ -173,6 +186,14 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
                     due.push((at(7.), attached(mode)));
                 }
                 // Into recovery mode: off USB, then there.
+                // ORCHARD_DEMO_TVOS=unreachable: the restart into recovery
+                // mode doesn't go (the Apple TV 4K's power cord steps).
+                Effect::EnterRecovery(_) if std::env::var("ORCHARD_DEMO_TVOS").as_deref() == Ok("unreachable") => {
+                    due.push((at(1.), Event::RecoveryFailed("the device has not trusted this computer".into())));
+                    // The power cord out, then back in: DFU mode.
+                    due.push((at(12.), Event::Detached { id: ipad().id }));
+                    due.push((at(16.), attached(UsbMode::Dfu)));
+                }
                 Effect::EnterRecovery(_) | Effect::RestartLinuxIntoRecovery(_) => {
                     due.push((at(0.6), Event::Detached { id: ipad().id }));
                     due.push((at(4.), attached(UsbMode::Recovery)));

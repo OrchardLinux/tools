@@ -34,6 +34,22 @@ tv_plist() {
   done
 }
 
+# The tvOS app icon ($1 the app, $2 the platform): the layered image stack of
+# App/TVAssets.xcassets (installer-app.pen's "App icon · tvOS", its back,
+# middle and front layers at 400x240 pt @1x and @2x, and 1280x768), compiled
+# into the app's Assets.car, its name in the Info.plist. Fails on any
+# warning or error actool prints.
+tv_icon() {
+  local partial said
+  partial=$(mktemp -t tv-icon) || return 1
+  said=$(xcrun actool --compile "$1" --platform "$2" --minimum-deployment-target 12.0 --target-device tv \
+    --app-icon "App Icon & Top Shelf Image" --output-partial-info-plist "$partial" \
+    --output-format human-readable-text --warnings --errors App/TVAssets.xcassets)
+  if grep -qiE '(warning|error):' <<<"$said"; then echo "$said" >&2; rm -f "$partial"; return 1; fi
+  plutil -replace CFBundleIcons -xml "$(plutil -extract CFBundleIcons xml1 -o - "$partial")" "$1/Info.plist"
+  rm -f "$partial"
+}
+
 # --simulator: only the app, for the iOS simulator, to check the screens;
 # --tv-simulator: the same for the tvOS simulator.
 # --check-layout: the app's layout check (App/LayoutCheck.swift) in an iOS and a
@@ -44,7 +60,7 @@ simulator_app() { # SDK TARGET PLATFORM FOLDER
   xcrun --sdk "$1" swiftc -target "$(uname -m)-apple-$2-simulator" -sdk "$(xcrun --sdk "$1" --show-sdk-path)" \
     -swift-version 5 -O -parse-as-library App/App.swift App/AppDelegate.swift App/LayoutCheck.swift -o "$app/OrchardCompanion"
   cp App/Info.plist "$app/" && plutil -replace CFBundleSupportedPlatforms -json "[\"$3\"]" "$app/Info.plist"
-  [ "$1" = iphonesimulator ] || tv_plist "$app/Info.plist" "$3"
+  [ "$1" = iphonesimulator ] || { tv_plist "$app/Info.plist" "$3"; tv_icon "$app" "$1"; }
   cp ../crates/app/assets/fonts/*.ttf "$app/Fonts/" && cp App/Icons/*.png "$app/Icons/"
   codesign --force --sign - --timestamp=none "$app"
   echo "Built $app"
@@ -111,7 +127,7 @@ xcrun ibtool --minimum-deployment-target 12.0 --target-device iphone --target-de
   --compile "$app/LaunchScreen.storyboardc" App/Launch/LaunchScreen.storyboard
 
 # The same app for tvOS: its screens, fonts and icons (App.swift words and sizes
-# them for the TV), built with the tvOS SDK.
+# them for the TV) and its layered app icon, built with the tvOS SDK.
 tv_app="$out/OrchardCompanionTV.app"
 mkdir -p "$tv_app/Fonts" "$tv_app/Icons"
 xcrun --sdk appletvos swiftc -target arm64-apple-tvos12.0 -sdk "$(xcrun --sdk appletvos --show-sdk-path)" -swift-version 5 -O \
@@ -119,6 +135,7 @@ xcrun --sdk appletvos swiftc -target arm64-apple-tvos12.0 -sdk "$(xcrun --sdk ap
   -o "$tv_app/OrchardCompanion"
 cp App/Info.plist "$tv_app/Info.plist"
 tv_plist "$tv_app/Info.plist" AppleTVOS
+tv_icon "$tv_app" appletvos
 plutil -convert binary1 "$tv_app/Info.plist"
 cp ../crates/app/assets/fonts/*.ttf "$tv_app/Fonts/"
 cp App/Icons/*.png "$tv_app/Icons/"

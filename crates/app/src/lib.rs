@@ -808,7 +808,8 @@ fn model_order(model: orchard_flow::Model) -> u8 {
         orchard_flow::Model::IphoneHome => 2,
         orchard_flow::Model::IphoneNoHome => 3,
         orchard_flow::Model::Ipod => 4,
-        orchard_flow::Model::AppleTv => 5,
+        orchard_flow::Model::AppleTvRemote => 5,
+        orchard_flow::Model::AppleTvCable => 6,
     }
 }
 

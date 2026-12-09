@@ -2307,3 +2307,115 @@ fn selecting_another_system_fetches_its_first_channel_ahead() {
     assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(_))));
     assert!(fetches(&e).is_empty());
 }
+
+// ---- The Apple TV (5.15–5.22) ----
+
+/// An Apple TV HD (J42d, 0x7000/0x34): Menu and Play/Pause on the remote.
+fn apple_tv_hd() -> Device {
+    Device { id: DeviceId("0x42D".into()), board: "j42d".into(), name: "Apple TV HD".into(), model: Model::AppleTvRemote, sequence: Sequence::MenuPlayPause, ..ipad6() }
+}
+
+/// An Apple TV 4K (1st generation) (J105a, 0x8011/0x02): the cable.
+fn apple_tv_4k() -> Device {
+    Device { id: DeviceId("0x105A".into()), board: "j105a".into(), name: "Apple TV 4K (1st generation)".into(), model: Model::AppleTvCable, sequence: Sequence::Cable, ..ipad6() }
+}
+
+#[test]
+fn the_apple_tv_hd_holds_menu_and_play_pause_through_the_restart() {
+    use recovery::Phase;
+    let app = App::Installer;
+    let tv = apple_tv_hd();
+    let s = run(app, State::start(), vec![recovery(tv.clone()), Event::Continue]).0;
+    assert_eq!(s.recovery().map(|r| r.row()), Some(None));
+    let rows = recovery::rows(tv.sequence);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[2], (vec![recovery::Part::Text("Hold "), recovery::Part::Button("Menu"), recovery::Part::Text(" and "), recovery::Part::Button("Play/Pause")], Some("2 s")));
+    assert_eq!(rows[3].1, Some("~8 s"));
+    let (s, e) = update(app, s, Event::Continue);
+    assert_eq!((phase(&s), e), (Some(Phase::GetReady), vec![Effect::PrepareRecovery(tv.id.clone())]));
+    let (s, _) = update(app, s, Event::Timeout);
+    // Hold: 2 s (palera1n's), Stop until then, step 3 lit.
+    assert_eq!(crate::timer(&s), Some(("recovery-hold", recovery::HOLD)));
+    assert!(s.recovery().unwrap().stoppable());
+    assert_eq!(s.recovery().unwrap().row(), Some(2));
+    // The restart at 2 s; both stay held about 8 s (step 4).
+    let (s, e) = update(app, s, Event::Timeout);
+    assert_eq!(e, vec![Effect::RestartFromRecovery(tv.id.clone())]);
+    assert_eq!(phase(&s), Some(Phase::LetGo));
+    assert_eq!(crate::timer(&s), Some(("recovery-let-go", recovery::KEEP_HOLDING)));
+    let r = s.recovery().unwrap().clone();
+    assert_eq!((r.row(), recovery::held(&r), r.stoppable()), (Some(3), (1., 1.), false));
+    let (s, _) = update(app, s, Event::Detached { id: tv.id.clone() });
+    let (s, e) = update(app, s, dfu(tv.clone()));
+    assert_eq!(e, vec![Effect::BootIpadosWithOverlay(tv.id)]);
+    assert_eq!(kind(app, &s), ScreenKind::WaitingForIpados);
+}
+
+#[test]
+fn the_apple_tv_4k_restarts_into_dfu_mode_through_its_cable() {
+    use recovery::Phase;
+    let app = App::Installer;
+    let tv = apple_tv_4k();
+    let s = run(app, State::start(), vec![recovery(tv.clone()), Event::Continue]).0;
+    assert_eq!(recovery::rows(tv.sequence).len(), 3);
+    // Start: no countdown to get ready, no Stop, the cable step lit.
+    let (s, e) = update(app, s, Event::Continue);
+    assert_eq!((phase(&s), e), (Some(Phase::Hold), vec![Effect::PrepareRecovery(tv.id.clone())]));
+    let r = s.recovery().unwrap().clone();
+    assert_eq!((r.row(), r.stoppable(), recovery::countdown(&r, 0.5)), (Some(1), false, None));
+    assert_eq!(phase(&update(app, s.clone(), Event::Cancel).0), Some(Phase::Hold));
+    let (s, e) = update(app, s, Event::Timeout);
+    assert_eq!(e, vec![Effect::RestartFromRecovery(tv.id.clone())]);
+    assert_eq!(crate::timer(&s), Some(("recovery-restarted", recovery::CABLE_WAIT)));
+    // Nothing for long: the installer waits for what comes back.
+    let waiting = update(app, s.clone(), Event::Timeout).0;
+    assert_eq!(phase(&waiting), Some(Phase::Waiting));
+    let (s, e) = update(app, s, dfu(tv.clone()));
+    assert_eq!(e, vec![Effect::BootIpadosWithOverlay(tv.id)]);
+    assert_eq!(kind(app, &s), ScreenKind::WaitingForIpados);
+}
+
+#[test]
+fn the_apple_tv_4k_takes_the_power_cord_where_tvos_cannot_be_reached() {
+    let app = App::Installer;
+    let tv = on(apple_tv_4k(), "17.0");
+    let mut flow = Flow::new();
+    for event in [seen(tv.clone(), UsbMode::Normal), Event::Continue, Event::RecoveryFailed("the device has not trusted this computer".into())] {
+        flow = step(app, flow, event).0;
+    }
+    assert!(flow.power_cord);
+    let (device, kind) = view_flow(app, &flow);
+    assert_eq!(kind, ScreenKind::DfuAgain);
+    assert!(device.cord && device.rings && device.glyph == Glyph::None);
+    // Unplugged: still the power cord steps.
+    let (flow, _) = step(app, flow, Event::Detached { id: tv.id.clone() });
+    assert!(flow.power_cord && view_flow(app, &flow).0.cord);
+    // Plugged back in, in DFU mode: on with the start, the steps gone.
+    let (flow, _) = step(app, flow, dfu(apple_tv_4k()));
+    assert!(!flow.power_cord && !view_flow(app, &flow).0.cord);
+    // The Apple TV HD's way never is the power cord.
+    let hd = on(apple_tv_hd(), "17.0");
+    let mut flow = Flow::new();
+    for event in [seen(hd, UsbMode::Normal), Event::Continue, Event::RecoveryFailed("no".into())] {
+        flow = step(app, flow, event).0;
+    }
+    assert!(!flow.power_cord);
+}
+
+#[test]
+fn an_apple_tv_drawing_has_no_screen_and_no_glyph() {
+    let app = App::Installer;
+    for tv in [apple_tv_hd(), apple_tv_4k()] {
+        // Busy while it restarts into recovery mode (5.15, 5.19).
+        let s = run(app, State::start(), vec![seen(on(tv.clone(), "17.0"), UsbMode::Normal), Event::Continue]).0;
+        let (d, _) = view(app, &s);
+        assert_eq!((d.glyph, d.screen, d.model), (Glyph::None, Screen::Off, tv.model));
+        // Waiting for Start in recovery mode (5.16, 5.20): rings, its buttons.
+        let s = run(app, State::start(), vec![recovery(tv.clone()), Event::Continue]).0;
+        let (d, _) = view(app, &s);
+        assert_eq!((d.rings, d.buttons, d.glyph), (true, Some(tv.sequence), Glyph::None));
+        // An error tints it, still without a glyph.
+        let (d, _) = view(app, &State::InstallFailed { device: tv.clone() });
+        assert_eq!((d.tint, d.glyph), (Tint::Error, Glyph::None));
+    }
+}
