@@ -9,8 +9,11 @@
 //! - the companion's helper, its launchd job and a small entry program go
 //!   into the outer image; palera1n's daemon job starts the entry program,
 //!   which bootstraps the helper's job and then runs palera1n's daemon;
-//! - the TV loader is removed, and the SSH, telnet and debug-shell jobs are
-//!   disabled;
+//! - palera1n's TV loader (`tvloader.dmg`, its tvOS app) stays as it is:
+//!   palera1n's boot code mounts `loader.dmg` on iPadOS and `tvloader.dmg` on
+//!   tvOS, and stops the boot for good when that image is missing, so the
+//!   same overlay boots iPads and the Apple TV;
+//! - the SSH, telnet and debug-shell jobs are disabled;
 //! - palera1n's boot screen (`/usr/share/boot.jp2`, the pastel "palera1n"
 //!   picture its boot code shows while iPadOS starts) is replaced by
 //!   Orchard's: the black pear on white, between the two white Apple screens
@@ -338,7 +341,6 @@ pub fn build_with(palera1n: &[u8], companion: &Payload, identity: &Identity) -> 
     // The outer image.
     let entries = &mut outer.entries;
     put(entries, "/loader.dmg", loader, 0o644, time);
-    entries.retain(|e| e.path != "/tvloader.dmg");
     if let Some(picture) = companion.boot_screen {
         put(entries, BOOT_IMAGE, picture.to_vec(), 0o644, time);
     }
@@ -376,10 +378,56 @@ mod tests {
     use super::*;
 
     fn palera1n() -> Option<Vec<u8>> {
-        // The Linux arm64 build in the installer-app folder, when present.
+        // The Linux arm64 build in the installer-app folder, when present,
+        // else an executable with an overlay laid out like palera1n's.
         let tgz = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../installer-app/palera1n-linux-arm64.tar.gz");
-        let pin = orchard_flow::assets::palera1n_pin("linux", "aarch64")?;
-        crate::tools::executable(&tgz, pin).ok()
+        let real = orchard_flow::assets::palera1n_pin("linux", "aarch64").and_then(|pin| crate::tools::executable(&tgz, pin).ok());
+        Some(real.unwrap_or_else(like_palera1n))
+    }
+
+    /// An executable carrying an overlay as palera1n's is laid out: the
+    /// loader images (iPadOS's and tvOS's), palera1n's daemon and listener
+    /// jobs, its boot screen.
+    fn like_palera1n() -> Vec<u8> {
+        let meta = |mode| root_owned(mode, 100);
+        let folder = |path: &str| Entry { path: path.into(), meta: meta(0o755), kind: Kind::Folder };
+        let image = |entries: &[Entry], segment| {
+            let options = hfs_write::Options { name: "Test".into(), block_size: 4096, created: 1, modified: 2, finder: [0; 32], min_size: 0, slack: 0 };
+            udif::write(&hfs_write::write(entries, &options).unwrap(), &udif::WriteOptions { name: PARTITION, segment_id: [segment; 16] }).unwrap()
+        };
+        let loader = |app: &str| {
+            let entries = [folder("/"), folder(app), Entry { path: format!("{app}/Info.plist"), meta: meta(0o644), kind: Kind::File(app.as_bytes().to_vec()) }];
+            image(&entries, app.len() as u8)
+        };
+        let job = |label: &str, sockets: bool| {
+            let mut d = plist::Dictionary::new();
+            d.insert("Label".into(), label.into());
+            d.insert("ProgramArguments".into(), Value::Array(vec!["/cores/binpack/usr/sbin/palera1nd".into()]));
+            if sockets {
+                d.insert("Sockets".into(), Value::Dictionary(plist::Dictionary::new()));
+            }
+            plist_bytes(&Value::Dictionary(d)).unwrap()
+        };
+        let file = |path: &str, data: Vec<u8>| Entry { path: path.into(), meta: meta(0o644), kind: Kind::File(data) };
+        let entries = vec![
+            folder("/"),
+            file("/loader.dmg", loader("/palera1nLoader.app")),
+            file("/tvloader.dmg", loader("/palera1nLoaderTV.app")),
+            folder("/Library"),
+            folder("/Library/LaunchDaemons"),
+            file("/Library/LaunchDaemons/palera1nd.plist", job("in.palera.palera1nd", false)),
+            file("/Library/LaunchDaemons/dropbear-2.plist", job("dropbear-2", true)),
+            file("/Library/LaunchDaemons/telnetd.plist", job("telnetd", true)),
+            folder("/usr"),
+            folder("/usr/sbin"),
+            Entry { path: "/usr/sbin/palera1nd".into(), meta: meta(0o755), kind: Kind::Symlink(b"../../../payload".to_vec()) },
+            folder("/usr/share"),
+            file(BOOT_IMAGE, b"palera1n's boot screen".to_vec()),
+        ];
+        let mut executable = b"\xcf\xfa\xed\xfe palera1n".to_vec();
+        executable.extend(image(&entries, 1));
+        executable.extend(b"more of palera1n");
+        executable
     }
 
     fn companion() -> Companion {
@@ -419,15 +467,18 @@ mod tests {
         let daemon = read_plist(e, "/Library/LaunchDaemons/palera1nd.plist").unwrap();
         assert_eq!(daemon["Program"].as_string(), Some("/cores/binpack/usr/libexec/orchard-companion-entry"));
         assert_eq!(file(e, "/usr/sbin/palera1nd").0, b"../../../payload", "palera1n's daemon stays");
-        assert!(!e.iter().any(|x| x.path == "/tvloader.dmg"));
+        // tvOS mounts palera1n's TV loader, and its boot stops without it (tools#226).
+        assert_eq!(file(e, "/tvloader.dmg"), file(&original.entries, "/tvloader.dmg"), "palera1n's TV loader stays");
         assert_eq!(file(e, BOOT_IMAGE).0, BOOT_SCREEN, "Orchard's boot screen in place of palera1n's");
-        for x in e.iter().filter(|x| x.path.starts_with("/Library/LaunchDaemons/dropbear-")) {
+        let listeners: Vec<_> = e.iter().filter(|x| x.path.starts_with("/Library/LaunchDaemons/dropbear-") || x.path.ends_with("/telnetd.plist")).collect();
+        assert!(!listeners.is_empty());
+        for x in listeners {
             let job = read_plist(e, &x.path).unwrap();
             assert_eq!(job.get("Disabled").and_then(Value::as_boolean), Some(true));
             assert!(!job.contains_key("Sockets"));
         }
         // Everything else is palera1n's, unchanged.
-        let changed = ["/loader.dmg", "/Library/LaunchDaemons/palera1nd.plist", "/tvloader.dmg", BOOT_IMAGE];
+        let changed = ["/loader.dmg", "/Library/LaunchDaemons/palera1nd.plist", BOOT_IMAGE];
         for o in &original.entries {
             let disabled = o.path.starts_with("/Library/LaunchDaemons/") && ["dropbear-", "telnetd", "debug-shell"].iter().any(|p| o.path[23..].starts_with(p));
             if changed.contains(&o.path.as_str()) || disabled || o.kind == Kind::Folder {
