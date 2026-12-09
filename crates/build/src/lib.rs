@@ -11,6 +11,7 @@ pub mod distro;
 pub mod examples;
 pub mod explain;
 pub mod inputs;
+pub mod install_tools;
 pub mod json;
 pub mod kernel;
 pub mod layer;
