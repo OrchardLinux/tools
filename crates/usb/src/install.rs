@@ -28,13 +28,14 @@ pub const VERSION: u64 = 1;
 pub const MAX_PAYLOAD: usize = 1 << 20;
 /// The largest bulk OUT transfer used to carry a framed message.
 pub const TRANSFER_MAX: usize = 128 << 10;
-/// P105's DWC2 endpoint loses framing with large FunctionFS requests. Keep
-/// each framed Data message below the recovery receiver's 16 KiB read.
-const P105_DATA: usize = 8 << 10;
-/// P105 verifies reclaimed native flash synchronously on its single A5 CPU.
-/// The receiver keeps sending heartbeats while its input pipe is backpressured,
-/// so let that verified write finish without replacing the USB session.
-const P105_STALLED: Duration = Duration::from_secs(3 * 60 * 60);
+/// The 32-bit boards' DWC2 endpoint loses framing with large FunctionFS
+/// requests. Keep each framed Data message below their receiver's 16 KiB read.
+const ARM32_DATA: usize = 8 << 10;
+/// A 32-bit board (one A4 to A6 CPU) verifies reclaimed native flash
+/// synchronously. The receiver keeps sending heartbeats while its input pipe
+/// is backpressured, so let that verified write finish without replacing the
+/// USB session.
+const ARM32_STALLED: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long the device may stay silent before the link counts as lost; it
 /// sends a heartbeat every second. Generous, because a slow board (the iPhone
 /// 5, one CPU, a kernel that polls its NAND) may run its heartbeat late.
@@ -306,10 +307,10 @@ pub struct Session {
 impl Session {
     #[cfg(test)]
     pub(crate) fn new(out: impl Outbound + 'static, input: impl Inbound) -> Session {
-        Session::new_for_board(out, input, None)
+        Session::new_for(out, input, false)
     }
 
-    fn new_for_board(out: impl Outbound + 'static, input: impl Inbound, board: Option<&str>) -> Session {
+    fn new_for(out: impl Outbound + 'static, input: impl Inbound, arm32: bool) -> Session {
         let (tx, rx) = mpsc::channel();
         let on_event: OnEvent = std::sync::Arc::new(std::sync::Mutex::new(Box::new(|_: &Event| {})));
         let handler = on_event.clone();
@@ -318,14 +319,13 @@ impl Session {
         let running = Arc::new(AtomicBool::new(true));
         let reader_running = running.clone();
         let reader = std::thread::spawn(move || reader(input, tx, handler, reader_heard, reader_running));
-        let p105 = matches!(board, Some("p105" | "p105ap"));
         Session {
             out: Box::new(out),
             incoming: rx,
             on_event,
             heard,
-            data_chunk: if p105 { P105_DATA } else { MAX_PAYLOAD },
-            stalled: if p105 { P105_STALLED } else { STALLED },
+            data_chunk: if arm32 { ARM32_DATA } else { MAX_PAYLOAD },
+            stalled: if arm32 { ARM32_STALLED } else { STALLED },
             running,
             reader: Some(reader),
         }
@@ -334,9 +334,15 @@ impl Session {
     /// Opens the receiver of the install system that `device` is, checking
     /// its ECID before claiming it.
     pub fn open(device: &Device) -> Result<Session, Failure> {
+        Session::open_for(device, false)
+    }
+
+    /// [`Session::open`] for a board of `arm32`, a 32-bit chip: smaller Data
+    /// messages and a longer stall limit (see [`ARM32_DATA`]).
+    pub fn open_for(device: &Device, arm32: bool) -> Result<Session, Failure> {
         let (out, input) = crate::error::denied_a_while(|| usb_link::open(device))
             .map_err(|f| usb("opening the install system", f))?;
-        Ok(Session::new_for_board(out, input, device.identity.board.as_deref()))
+        Ok(Session::new_for(out, input, arm32))
     }
 
     /// Called for every event, also while a request waits for its answer.
@@ -436,8 +442,8 @@ impl Session {
 
     fn transfer(&mut self, action: &'static str, kind: Type, body: &Value, bytes: u64, data: &mut dyn Read) -> Result<(), Failure> {
         self.request(action, kind, body)?;
-        // Compatibility mode also keeps Data messages small. P105 selects the
-        // same bound in open while retaining the current combined frame.
+        // Compatibility mode also keeps Data messages small. A 32-bit board
+        // gets its smaller bound in open while keeping the combined frame.
         let data_chunk = if compat() { self.data_chunk.min(64 << 10) } else { self.data_chunk };
         let mut chunk = vec![0u8; data_chunk];
         let mut left = bytes;

@@ -74,10 +74,10 @@ fn reply(to: &Sender<Vec<u8>>, kind: u8, body: &Value) {
 }
 
 fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
-    fake_for_board(script, None)
+    fake_for(script, false)
 }
 
-fn fake_for_board(script: Script, board: Option<&str>) -> (Session, Arc<Mutex<Seen>>) {
+fn fake_for(script: Script, arm32: bool) -> (Session, Arc<Mutex<Seen>>) {
     let (host_tx, dev_rx) = mpsc::channel::<Vec<u8>>();
     let (dev_tx, host_rx) = mpsc::channel::<Vec<u8>>();
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -144,7 +144,7 @@ fn fake_for_board(script: Script, board: Option<&str>) -> (Session, Arc<Mutex<Se
             }
         }
     });
-    (Session::new_for_board(FakeOut(host_tx), FakeIn(host_rx), board), seen)
+    (Session::new_for(FakeOut(host_tx), FakeIn(host_rx), arm32), seen)
 }
 
 fn ok() -> Script {
@@ -193,29 +193,29 @@ fn one_mib_data_message_uses_bounded_transfers() {
 }
 
 #[test]
-fn p105_transfers_keep_complete_data_frames_below_the_receiver_read() {
-    for board in ["p105", "p105ap"] {
-        let (mut session, seen) = fake_for_board(ok(), Some(board));
-        let data = vec![7; P105_DATA * 2 + 123];
+fn arm32_transfers_keep_complete_data_frames_below_the_receiver_read() {
+    {
+        let (mut session, seen) = fake_for(ok(), true);
+        let data = vec![7; ARM32_DATA * 2 + 123];
         session.put("x", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
 
         let seen = seen.lock().unwrap();
         let frames = &seen.data_frames;
-        assert_eq!(frames, &[HEADER + P105_DATA, HEADER + P105_DATA, HEADER + 123]);
-        assert!(frames.iter().all(|&len| len < 16 << 10), "{board}: {frames:?}");
+        assert_eq!(frames, &[HEADER + ARM32_DATA, HEADER + ARM32_DATA, HEADER + 123]);
+        assert!(frames.iter().all(|&len| len < 16 << 10), "{frames:?}");
         let data_writes: Vec<usize> = seen
             .writes
             .iter()
             .filter_map(|&(kind, len)| (kind == Type::Data as u8).then_some(len))
             .collect();
         assert_eq!(data_writes.as_slice(), frames.as_slice());
-        assert_eq!(session.stalled, P105_STALLED);
+        assert_eq!(session.stalled, ARM32_STALLED);
     }
 }
 
 #[test]
 fn other_boards_keep_the_protocols_default_data_messages() {
-    let (mut session, seen) = fake_for_board(ok(), Some("j71b"));
+    let (mut session, seen) = fake_for(ok(), false);
     let data = vec![9; MAX_PAYLOAD + 123];
     session.put("x", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
 

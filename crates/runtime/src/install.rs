@@ -37,15 +37,19 @@ const STAGING: &str = "/run/orchard";
 const LAYER: &str = "platform.tar.gz";
 const FIRMWARE: &str = "firmware.tar.gz";
 const SECRETS: &str = "secrets.json";
-/// P105's FunctionFS OUT side loses framing after an idle account screen.
-const P105_KEEPALIVE: Duration = Duration::from_secs(1);
+/// The 32-bit boards' FunctionFS OUT side (their DWC2 controller) loses
+/// framing after an idle account screen.
+const ARM32_KEEPALIVE: Duration = Duration::from_secs(1);
 
-fn idle_keepalive(board: Option<&str>) -> Option<Duration> {
-    matches!(board, Some("p105" | "p105ap")).then_some(P105_KEEPALIVE)
+fn idle_keepalive(arm32: bool) -> Option<Duration> {
+    arm32.then_some(ARM32_KEEPALIVE)
 }
 
 fn same_enumeration(current: &orchard_usb::Device, next: &orchard_usb::Device) -> bool {
-    current.location == next.location && current.system == next.system && current.identity.ecid == next.identity.ecid
+    current.location == next.location
+        && current.address == next.address
+        && current.system == next.system
+        && current.identity.ecid == next.identity.ecid
 }
 
 pub enum Job {
@@ -62,7 +66,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, arm32: false, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
     tx
 }
 
@@ -73,6 +77,9 @@ struct Worker {
     events: Sender<Event>,
     session: Option<Session>,
     device: Option<Device>,
+    /// The device's chip is a 32-bit one (A4 to A6), whose USB link needs
+    /// smaller messages and keep-alives.
+    arm32: bool,
     gpt: Option<Gpt>,
     /// A fresh session was already tried after a protocol error.
     protocol_retried: bool,
@@ -133,10 +140,7 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
 impl Worker {
     fn run(mut self, jobs: Receiver<Job>) {
         loop {
-            let keepalive = self
-                .session
-                .as_ref()
-                .and_then(|_| idle_keepalive(self.device.as_ref().map(|device| device.board.as_str())));
+            let keepalive = self.session.as_ref().and_then(|_| idle_keepalive(self.arm32));
             let job = match keepalive {
                 Some(every) => match jobs.recv_timeout(every) {
                     Ok(job) => job,
@@ -314,7 +318,8 @@ impl Worker {
     fn connect(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<orchard_usb::install::Info, Fail> {
         // The disk file first: the install system looks at its disk once the session asks.
         self.attach_disk(usb, &device)?;
-        let mut session = Session::open(usb)?;
+        let arm32 = self.executor.is_arm(&device.board);
+        let mut session = Session::open_for(usb, arm32)?;
         let events = self.events.clone();
         let disk_stop = self.disk.as_ref().map(|(_, stop)| stop.clone());
         // A release that names a ready file: once installed and started, the
@@ -361,6 +366,7 @@ impl Worker {
         self.usb = Some(usb.clone());
         self.session = Some(session);
         self.device = Some(device);
+        self.arm32 = arm32;
         Ok(info)
     }
 
@@ -694,6 +700,7 @@ mod tests {
             mode: orchard_usb::Mode::Linux,
             system: Some(orchard_usb::System::Install),
             location: location.into(),
+            address: 7,
             product: None,
             identity: orchard_usb::Identity { ecid: Some(ecid.into()), board: Some("p105".into()), ..Default::default() },
         }
@@ -708,6 +715,9 @@ mod tests {
         changed.location = "port-2".into();
         assert!(!same_enumeration(&current, &changed));
         changed = current.clone();
+        changed.address = 8;
+        assert!(!same_enumeration(&current, &changed));
+        changed = current.clone();
         changed.system = Some(orchard_usb::System::Ram);
         assert!(!same_enumeration(&current, &changed));
         changed = current.clone();
@@ -716,11 +726,9 @@ mod tests {
     }
 
     #[test]
-    fn idle_keepalive_is_only_for_p105() {
-        assert_eq!(idle_keepalive(Some("p105")), Some(P105_KEEPALIVE));
-        assert_eq!(idle_keepalive(Some("p105ap")), Some(P105_KEEPALIVE));
-        assert_eq!(idle_keepalive(Some("j71b")), None);
-        assert_eq!(idle_keepalive(None), None);
+    fn idle_keepalive_is_only_for_32_bit_boards() {
+        assert_eq!(idle_keepalive(true), Some(ARM32_KEEPALIVE));
+        assert_eq!(idle_keepalive(false), None);
     }
 
     #[test]
