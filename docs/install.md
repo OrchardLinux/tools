@@ -14,7 +14,7 @@ questions, and takes an option where a script cannot answer.
 
 | SOURCE | Is |
 | --- | --- |
-| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them): its first channel, or `--channel stable\|dev` (asked where it has both); stable is its latest release, dev its newest build of main. The channel names the orchard the device gets |
+| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them): its first channel, or `--channel stable\|edge` (asked where it has both); stable is its latest release, edge its newest build of main (called dev by systems that name it so; either name works). The channel names the orchard the device gets |
 | an `https://` URL | a release index, or one release's manifest |
 | a file | the same, with the files it names read from beside it |
 | nothing, in a distribution checkout | the release its last `orchard build` made |

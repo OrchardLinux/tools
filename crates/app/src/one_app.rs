@@ -200,17 +200,11 @@ fn info_row(label: &'static str, value: SharedString) -> Div {
         .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
 }
 
-fn ch_label(channel: Channel) -> &'static str {
-    match channel {
-        Channel::Stable => "Stable",
-        Channel::Dev => "Dev",
-    }
-}
-
 fn ch_id(channel: Channel) -> &'static str {
     match channel {
         Channel::Stable => "channel-stable",
         Channel::Dev => "channel-dev",
+        Channel::Edge => "channel-edge",
     }
 }
 
@@ -263,7 +257,7 @@ pub fn choose_system(installer: &Installer, selected: usize, channel: Channel, c
     };
     // The selected system's channels, in the switch: two where it has both,
     // the one it has otherwise (every system has at least one).
-    let choices = system.channels.iter().map(|o| (ch_id(o.channel), ch_label(o.channel), o.channel == channel, true, Event::SetChannel(o.channel))).collect();
+    let choices = system.channels.iter().map(|o| (ch_id(o.channel), o.channel.label(), o.channel == channel, true, Event::SetChannel(o.channel))).collect();
     next = next.child(setting_row("Version", segmented(choices, cx)));
     column()
         .child(title("Choose a system"))

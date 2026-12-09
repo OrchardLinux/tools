@@ -7,6 +7,14 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Installer and launcher
+
+- Systems can name their newest-build channel edge, as Omarchy A does: the
+  Version switch shows "Edge", and `orchard install omarchy-a --channel edge`
+  and `install.sh --channel edge` take it. dev keeps working as before.
+
 ## [0.4.1] - 2026-12-09
 
 ### Command line
