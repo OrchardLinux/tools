@@ -819,19 +819,24 @@ pub struct Flow {
 }
 
 /// A system's channel: its latest release, or its newest build of main.
+/// The newest build goes by the name the system gives it: `dev`, or `edge`
+/// (upstream Omarchy's word, as Omarchy A calls it); both are the same
+/// build and stand in for each other where a system has only one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Channel {
     #[default]
     Stable,
     Dev,
+    Edge,
 }
 
 impl Channel {
-    /// `stable` or `dev`.
+    /// `stable`, `dev` or `edge`.
     pub fn parse(text: &str) -> Option<Channel> {
         match text.trim() {
             "stable" | "latest" => Some(Channel::Stable),
             "dev" => Some(Channel::Dev),
+            "edge" => Some(Channel::Edge),
             _ => None,
         }
     }
@@ -840,7 +845,28 @@ impl Channel {
         match self {
             Channel::Stable => "stable",
             Channel::Dev => "dev",
+            Channel::Edge => "edge",
         }
+    }
+
+    /// The system's name for it as the app and the terminal show it:
+    /// "Stable", "Dev", "Edge".
+    pub fn label(self) -> &'static str {
+        match self {
+            Channel::Stable => "Stable",
+            Channel::Dev => "Dev",
+            Channel::Edge => "Edge",
+        }
+    }
+
+    /// Whether it is the system's newest build of main (dev or edge).
+    pub fn is_newest(self) -> bool {
+        matches!(self, Channel::Dev | Channel::Edge)
+    }
+
+    /// The same build: equal, or both the newest build under either name.
+    pub fn same(self, other: Channel) -> bool {
+        self == other || (self.is_newest() && other.is_newest())
     }
 }
 
@@ -864,17 +890,20 @@ pub struct Offer {
 impl System {
     /// Whether it has `channel`.
     pub fn has(&self, channel: Channel) -> bool {
-        self.channels.iter().any(|o| o.channel == channel)
+        self.channels.iter().any(|o| o.channel.same(channel))
     }
 
-    /// `wanted` where it has it, else its first channel.
+    /// `wanted` where it has it (under the system's own name for it), else
+    /// its first channel.
     pub fn pick(&self, wanted: Option<Channel>) -> Channel {
-        wanted.filter(|w| self.has(*w)).or_else(|| self.channels.first().map(|o| o.channel)).unwrap_or_default()
+        let own = |w: Channel| self.channels.iter().find(|o| o.channel == w).or_else(|| self.channels.iter().find(|o| o.channel.same(w)));
+        wanted.and_then(own).or_else(|| self.channels.first()).map(|o| o.channel).unwrap_or_default()
     }
 
     /// The orchard of its `channel` (dev where it says nothing).
     pub fn orchard_of(&self, channel: Channel) -> Orchard {
-        self.channels.iter().find(|o| o.channel == channel).map(|o| o.orchard.clone()).unwrap_or_default()
+        let own = self.pick(Some(channel));
+        self.channels.iter().find(|o| o.channel == own).map(|o| o.orchard.clone()).unwrap_or_default()
     }
 }
 

@@ -43,9 +43,9 @@ pub struct InstallArgs {
     #[arg(long)]
     pub index: Option<String>,
     /// With a system's name: which of its builds, stable (its latest
-    /// release) or dev (its newest build of main); asked where it has both,
-    /// else its first
-    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev"], requires = "source")]
+    /// release) or dev/edge (its newest build of main, by either name);
+    /// asked where it has both, else its first
+    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev", "edge"], requires = "source")]
     pub channel: Option<String>,
     /// Resize iPadOS first (opt-in): the system's space in GB, or leave the
     /// number out to see the storage and choose. Without --split the system
@@ -445,14 +445,10 @@ fn which_channel(out: &mut Out, global: &Global, args: &InstallArgs, system: &st
     if system.channels.len() < 2 || !out.term.tty || out.json {
         return Some(first);
     }
-    let label = |c: orchard_flow::Channel| match c {
-        orchard_flow::Channel::Stable => "Stable",
-        orchard_flow::Channel::Dev => "Dev",
-    };
     let mut prompt = vec![s(format!("  Which version of {}? ", system.name), FG)];
     for (i, offer) in system.channels.iter().enumerate() {
         prompt.push(s(format!("{}", i + 1), BLUE));
-        prompt.push(s(format!(" {}  ", label(offer.channel)), MUTED));
+        prompt.push(s(format!(" {}  ", offer.channel.label()), MUTED));
     }
     prompt.push(s("[1] ", MUTED));
     let answer = out.term.ask(prompt, false).unwrap_or_default();
@@ -2926,6 +2922,10 @@ mod tests {
         assert_eq!(named_system(&args).as_deref(), Some("omarchy-a"));
         assert_eq!(named_system(&install_args(&["https://x/index.toml"]).unwrap()), None);
         assert!(install_args(&["--channel", "dev"]).is_none(), "--channel goes with a system's name");
+        // edge, as Omarchy A names its newest build, is taken as dev is.
+        let args = install_args(&["omarchy-a", "--channel", "edge"]).unwrap();
+        assert_eq!(args.channel.as_deref().and_then(orchard_flow::Channel::parse), Some(orchard_flow::Channel::Edge));
+        assert!(install_args(&["omarchy-a", "--channel", "beta"]).is_none());
     }
 
     #[test]
