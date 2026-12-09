@@ -114,6 +114,20 @@ struct Bridge {
 static EXECUTOR: std::sync::OnceLock<orchard_runtime::exec::Executor> = std::sync::OnceLock::new();
 /// The flow quit: the window's loop ends the app on the main thread.
 static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// --demo: the title bar's update states are shown too ([`update_state`]).
+static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the title bar shows of the update: the background look's state; in
+/// the demo, "Updating…" for its first 4 s, then "Restart to update".
+fn update_state(started: Instant) -> orchard_cli::UpdateState {
+    if !DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+        return orchard_cli::update_state();
+    }
+    match started.elapsed() < Duration::from_secs(4) {
+        true => orchard_cli::UpdateState::Downloading,
+        false => orchard_cli::UpdateState::Ready,
+    }
+}
 
 impl Observer for Bridge {
     fn stepped(&mut self, flow: &Flow) {
@@ -426,6 +440,8 @@ pub struct Installer {
     /// Since when the companion is unreachable while the split screen or the
     /// split watches it (after 15 s: tell the user to replug).
     pub companion_lost_at: Option<Instant>,
+    /// The newer release's download, as the title bar shows it.
+    update: orchard_cli::UpdateState,
 }
 
 impl Installer {
@@ -435,12 +451,23 @@ impl Installer {
         self.companion_lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
     }
 
+    /// Whether quitting is refused now: while m1n1 still loads the entry
+    /// over USB (the launcher), while the iPad is splitting or installing
+    /// (the installer). "Restart to update" waits for the same.
+    pub fn quit_refused(&self) -> bool {
+        match self.app {
+            orchard_flow::App::Launcher => matches!(self.flow.state, orchard_flow::State::Starting { .. }) && !self.flow.entry_started,
+            _ => matches!(self.flow.state, orchard_flow::State::Splitting { .. } | orchard_flow::State::Installing { .. }),
+        }
+    }
+
     /// ⌘Q or the window's close button. The launcher quits; the installer
     /// asks first, and refuses while the iPad is splitting or installing.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        let refused = self.quit_refused();
         if self.app == orchard_flow::App::Launcher {
             // Not while m1n1 still loads the entry over USB: that cuts the start off.
-            if matches!(self.flow.state, orchard_flow::State::Starting { .. }) && !self.flow.entry_started {
+            if refused {
                 self.quitting = Some(QuitAsk::Blocked);
                 cx.notify();
             } else {
@@ -448,16 +475,65 @@ impl Installer {
             }
             return;
         }
-        let busy = matches!(self.flow.state, orchard_flow::State::Splitting { .. } | orchard_flow::State::Installing { .. });
         // Asked only where quitting leaves the device in a state worth
         // saying (the temporary iPadOS, DFU mode, the install system);
         // anywhere else it just quits, as any app.
-        if !busy && screens::quit_copy(&self.flow.state).is_none() {
+        if !refused && screens::quit_copy(&self.flow.state).is_none() {
             self.send(Event::Quit);
             return;
         }
-        self.quitting = Some(if busy { QuitAsk::Blocked } else { QuitAsk::Confirm });
+        self.quitting = Some(if refused { QuitAsk::Blocked } else { QuitAsk::Confirm });
         cx.notify();
+    }
+
+    /// "Restart to update": quits as the quit dialog's Quit does (the flow
+    /// restarts the iPad first where it should) and starts the newer
+    /// release once this program has exited. Not while quitting is refused.
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if self.quit_refused() {
+            return;
+        }
+        if DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("demo: Restart to update pressed");
+            return;
+        }
+        if let Err(e) = orchard_cli::restart_into_update() {
+            eprintln!("update: can't restart into the newer release: {e}");
+            return;
+        }
+        match self.app {
+            orchard_flow::App::Launcher => cx.quit(),
+            _ => self.send(Event::Quit),
+        }
+    }
+
+    /// The title bar's right end: "Updating…" while a newer release
+    /// downloads, then "Restart to update" (disabled while quitting is
+    /// refused); nothing otherwise.
+    fn update_corner(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let element = match self.update {
+            orchard_cli::UpdateState::Idle => return None,
+            orchard_cli::UpdateState::Downloading => screens::status_small("Updating…", self.seconds()).into_any_element(),
+            orchard_cli::UpdateState::Ready => {
+                let enabled = !self.quit_refused();
+                screens::secondary_small("restart-to-update", "Restart to update", enabled, cx, |this, _, cx| this.restart_to_update(cx))
+            }
+        };
+        // Placed over the title bar's right end, so nothing moves when it
+        // appears; a press on it doesn't move the window.
+        Some(
+            div()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .right(px(16.))
+                .flex()
+                .items_center()
+                .font_family(SANS)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(element)
+                .into_any_element(),
+        )
     }
 
     pub fn send(&self, event: Event) {
@@ -776,6 +852,8 @@ impl Installer {
             || (!self.flow.welcome && (self.flow.refusing() || self.waiting_line()))
             // Waiting to show the replug hint.
             || (self.companion_lost_at.is_some() && !self.link_stuck())
+            // The title bar's "Updating…" spinner.
+            || self.update == orchard_cli::UpdateState::Downloading
     }
 
     /// Whether the screen shows "Looking for a device…" or "Waiting for
@@ -914,7 +992,9 @@ impl Installer {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             // Where the window manager draws its own title bar (Linux with
             // server-side decorations), the title isn't shown a second time.
-            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.window_title()));
+            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.window_title()))
+            .relative()
+            .children(self.update_corner(cx));
         let visual = div()
             .w(px(360.))
             .h_full()
@@ -1172,6 +1252,7 @@ pub fn run(app: Kind) {
     let latest = Latest::default();
     // --demo: a scripted device to click through every screen; no hardware.
     let demo = std::env::args().any(|a| a == "--demo");
+    DEMO.store(demo, std::sync::atomic::Ordering::Relaxed);
     // Our own messages also in logs/<date>-<time>-app.log (…-launcher for
     // Orchard): there's no terminal when started from the app menu.
     if !demo {
@@ -1263,6 +1344,11 @@ pub fn run(app: Kind) {
                     cx.background_executor().timer(Duration::from_millis(33)).await;
                     let next = latest.0.lock().unwrap().take();
                     let alive = this.update(cx, |installer: &mut Installer, cx| {
+                        let update = update_state(installer.started);
+                        if update != installer.update {
+                            installer.update = update;
+                            cx.notify();
+                        }
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
                         } else if let Some(flow) = next {
@@ -1351,6 +1437,7 @@ pub fn run(app: Kind) {
                     download_shown: None,
                     quitting: None,
                     companion_lost_at: None,
+                    update: orchard_cli::UpdateState::Idle,
                 }
             });
             let root = view.read(cx).root_focus.clone();

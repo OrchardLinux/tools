@@ -31,11 +31,25 @@ pub(crate) fn program() -> Program {
 }
 
 /// The window's look for a newer release of `program` at its start: in the
-/// background, put in place for the next start, with a log line
-/// (`update` replaces it the same way).
+/// background, put in place for the next start; [`update_state`] says where
+/// it is (`update` replaces it the same way).
 pub fn update_in_background(program: Program) {
     let _ = PROGRAM.set(program);
     commands::update::in_background();
+}
+
+/// What the window's look for a newer release found (the title bar shows it).
+pub use commands::update::State as UpdateState;
+
+/// Where the window's look for a newer release is now.
+pub fn update_state() -> UpdateState {
+    commands::update::state()
+}
+
+/// Starts the newer release that was put in place as soon as this program
+/// has exited: the window quits right after.
+pub fn restart_into_update() -> orchard_cache::Result<()> {
+    commands::update::restart()
 }
 
 /// Runs the command line on `args` (the program's name first, as
