@@ -41,9 +41,12 @@ let maxLine = 1 << 20
 @_silgen_name("oc_springboard_launch") func oc_springboard_launch(_ bundleID: UnsafePointer<CChar>) -> Int32
 @_silgen_name("oc_restart") func oc_restart() -> Int32
 
-/// The overlay's app, which the helper registers with iPadOS itself.
+/// The overlay's app, which the helper registers with iPadOS itself: at
+/// palera1n's loader path, or on tvOS at its TV loader path (the image
+/// palera1n mounts there holds the companion's tvOS app).
 let overlayBundleID = "org.orchardlinux.companion"
-let appPath = overlay + "/Applications/palera1nLoader.app"
+let appPath = [overlay + "/Applications/palera1nLoader.app", overlay + "/Applications/palera1nLoaderTV.app"]
+    .first { FileManager.default.fileExists(atPath: $0 + "/OrchardCompanion") } ?? overlay + "/Applications/palera1nLoader.app"
 let uicache = overlay + "/usr/bin/uicache"
 let started = Date()
 /// When the helper started; operations before it belong to an earlier boot.

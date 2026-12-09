@@ -351,7 +351,8 @@ jobs:
           grep -q "$PLATFORM kernel: its source key matches" build.log
 
   # Every screen of the companion and the in-app installer at the size of every
-  # iPhone, iPod touch and iPad (companion/App/LayoutCheck.swift): fails on a
+  # iPhone, iPod touch and iPad, and the companion's tvOS screens at the Apple
+  # TV's 1920x1080 in a tvOS simulator (companion/App/LayoutCheck.swift): fails on a
   # width the layout leaves to iOS (iOS 12 drew such a page two letters wide),
   # broken or cut-off text and anything off the screen. Only when their code or
   # the fonts change.

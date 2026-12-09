@@ -9,10 +9,12 @@
 //! - the companion's helper, its launchd job and a small entry program go
 //!   into the outer image; palera1n's daemon job starts the entry program,
 //!   which bootstraps the helper's job and then runs palera1n's daemon;
-//! - palera1n's TV loader (`tvloader.dmg`, its tvOS app) stays as it is:
-//!   palera1n's boot code mounts `loader.dmg` on iPadOS and `tvloader.dmg` on
-//!   tvOS, and stops the boot for good when that image is missing, so the
-//!   same overlay boots iPads and the Apple TV;
+//! - `tvloader.dmg` holds only the companion's tvOS app, as
+//!   `palera1nLoaderTV.app`: palera1n's boot code mounts `loader.dmg` on
+//!   iPadOS and `tvloader.dmg` on tvOS, stops the boot for good when that
+//!   image is missing, and on tvOS registers the app at that path (until it
+//!   is registered), so the same overlay boots iPads and the Apple TV. A
+//!   companion without a tvOS app leaves palera1n's TV loader as it is;
 //! - the SSH, telnet and debug-shell jobs are disabled;
 //! - palera1n's boot screen (`/usr/share/boot.jp2`, the pastel "palera1n"
 //!   picture its boot code shows while iPadOS starts) is replaced by
@@ -32,6 +34,10 @@ use plist::Value;
 /// Where the binpack is mounted on the device.
 const BINPACK: &str = "/cores/binpack";
 const LOADER_APP: &str = "/palera1nLoader.app";
+/// The app palera1n's boot code registers on tvOS.
+const TV_LOADER_APP: &str = "/palera1nLoaderTV.app";
+/// The tvOS app's folder in the built companion.
+pub const TV_APP_DIR: &str = "OrchardCompanionTV.app";
 const DAEMONS: &str = "/Library/LaunchDaemons";
 const HELPER: &str = "/usr/libexec/orchard-companion";
 const ENTRY: &str = "/usr/libexec/orchard-companion-entry";
@@ -58,6 +64,18 @@ pub struct Companion {
     pub helper: Vec<u8>,
     /// The entry program palera1n's daemon job starts.
     pub entry: Vec<u8>,
+    /// The tvOS app (its files and executable, as `app` and
+    /// `app_executable`), where the companion has one.
+    pub tv_app: Option<App>,
+}
+
+/// An app bundle's files (path inside the bundle, contents, mode) and its
+/// executable.
+pub type App = (Vec<(String, Vec<u8>, u16)>, String);
+
+/// The executable an app's Info.plist names.
+fn executable_of(info: &[u8]) -> Option<String> {
+    Value::from_reader(std::io::Cursor::new(info)).ok()?.as_dictionary()?.get("CFBundleExecutable")?.as_string().map(str::to_owned)
 }
 
 impl Companion {
@@ -66,88 +84,96 @@ impl Companion {
     pub fn from_archive(tar: &[u8]) -> Result<Companion> {
         let archive = orchard_formats::tar::read(tar)?;
         let file = |name: &str| archive.files.iter().find(|f| f.path == name).map(|f| f.data.to_vec());
-        let prefix = "OrchardCompanion.app/";
-        let mut app: Vec<(String, Vec<u8>, u16)> = archive
-            .files
-            .iter()
-            .filter_map(|f| f.path.strip_prefix(prefix).map(|p| (p.to_owned(), f.data.to_vec(), 0o644)))
-            .collect();
-        // In path order, as from a directory: the same overlay either way.
-        app.sort();
+        let files_in = |folder: &str| {
+            let prefix = format!("{folder}/");
+            let mut app: Vec<(String, Vec<u8>, u16)> = archive
+                .files
+                .iter()
+                .filter_map(|f| f.path.strip_prefix(&prefix).map(|p| (p.to_owned(), f.data.to_vec(), 0o644)))
+                .collect();
+            // In path order, as from a directory: the same overlay either way.
+            app.sort();
+            app
+        };
         let info = file("OrchardCompanion.app/Info.plist").ok_or_else(|| format("the companion has no Info.plist"))?;
-        let app_executable = Value::from_reader(std::io::Cursor::new(info))
-            .ok()
-            .and_then(|v| v.as_dictionary()?.get("CFBundleExecutable")?.as_string().map(str::to_owned))
-            .ok_or_else(|| format("the companion names no executable"))?;
+        let app_executable = executable_of(&info).ok_or_else(|| format("the companion names no executable"))?;
+        let tv_app = match file(&format!("{TV_APP_DIR}/Info.plist")) {
+            Some(info) => Some((files_in(TV_APP_DIR), executable_of(&info).ok_or_else(|| format("the companion's tvOS app names no executable"))?)),
+            None => None,
+        };
         Ok(Companion {
-            app,
+            app: files_in("OrchardCompanion.app"),
             app_executable,
             helper: file("orchard-companion").ok_or_else(|| format("the companion has no helper"))?,
             entry: file("orchard-companion-entry").ok_or_else(|| format("the companion has no entry program"))?,
+            tv_app,
         })
     }
 
     /// A companion built into a directory: `OrchardCompanion.app/` (the app
     /// bundle, its executable named in Info.plist's CFBundleExecutable),
-    /// `orchard-companion` (the helper) and `orchard-companion-entry`.
+    /// `orchard-companion` (the helper) and `orchard-companion-entry`, and
+    /// where built, `OrchardCompanionTV.app/` (the tvOS app).
     pub fn from_dir(dir: &std::path::Path) -> Result<Companion> {
-        use std::os::unix::fs::PermissionsExt;
-        let bundle = dir.join("OrchardCompanion.app");
-        let info = Value::from_file(bundle.join("Info.plist")).map_err(|e| format(format!("the companion's Info.plist: {e}")))?;
-        let app_executable = info
-            .as_dictionary()
-            .and_then(|d| d.get("CFBundleExecutable"))
-            .and_then(Value::as_string)
-            .ok_or_else(|| format("the companion's Info.plist names no executable"))?
-            .to_owned();
-        let mut app = Vec::new();
-        let mut stack = vec![bundle.clone()];
-        while let Some(folder) = stack.pop() {
-            for entry in std::fs::read_dir(&folder)? {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                if kind.is_symlink() {
-                    return Err(format("symbolic links in the companion's app are not supported"));
-                }
-                if kind.is_dir() {
-                    stack.push(entry.path());
-                } else {
-                    let path = entry.path();
-                    let relative = path.strip_prefix(&bundle).unwrap().to_string_lossy().into_owned();
-                    let mode = (entry.metadata()?.permissions().mode() & 0o7777) as u16;
-                    app.push((relative, std::fs::read(&path)?, mode));
-                }
-            }
-        }
-        app.sort();
+        let (app, app_executable) = app_dir(&dir.join("OrchardCompanion.app"))?;
+        let tv = dir.join(TV_APP_DIR);
         Ok(Companion {
             app,
             app_executable,
             helper: std::fs::read(dir.join("orchard-companion"))?,
             entry: std::fs::read(dir.join("orchard-companion-entry"))?,
+            tv_app: if tv.is_dir() { Some(app_dir(&tv)?) } else { None },
         })
     }
+}
+
+/// An app bundle built into a directory, its files in path order.
+fn app_dir(bundle: &std::path::Path) -> Result<App> {
+    use std::os::unix::fs::PermissionsExt;
+    let info = std::fs::read(bundle.join("Info.plist")).map_err(|e| format(format!("the companion's Info.plist: {e}")))?;
+    let app_executable = executable_of(&info).ok_or_else(|| format("the companion's Info.plist names no executable"))?;
+    let mut app = Vec::new();
+    let mut stack = vec![bundle.to_path_buf()];
+    while let Some(folder) = stack.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(format("symbolic links in the companion's app are not supported"));
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else {
+                let path = entry.path();
+                let relative = path.strip_prefix(bundle).unwrap().to_string_lossy().into_owned();
+                let mode = (entry.metadata()?.permissions().mode() & 0o7777) as u16;
+                app.push((relative, std::fs::read(&path)?, mode));
+            }
+        }
+    }
+    app.sort();
+    Ok((app, app_executable))
 }
 
 /// What makes each built overlay unique.
 pub struct Identity {
     /// The secret the host proves itself with to the helper.
     pub token: [u8; 32],
-    /// Volume identifiers, outer then inner.
-    pub volumes: [[u8; 8]; 2],
-    /// Image segment identifiers, outer then inner.
-    pub segments: [[u8; 16]; 2],
+    /// Volume identifiers: the outer image, the inner one, then tvOS's inner one.
+    pub volumes: [[u8; 8]; 3],
+    /// Image segment identifiers, in the same order.
+    pub segments: [[u8; 16]; 3],
 }
 
 impl Identity {
     pub fn random() -> Identity {
-        let mut bytes = [0u8; 32 + 16 + 32];
+        let mut bytes = [0u8; 32 + 3 * 8 + 3 * 16];
         getrandom::fill(&mut bytes).expect("system randomness");
         let at = |i: usize| bytes[i];
         Identity {
             token: bytes[..32].try_into().unwrap(),
-            volumes: [std::array::from_fn(|i| at(32 + i)), std::array::from_fn(|i| at(40 + i))],
-            segments: [std::array::from_fn(|i| at(48 + i)), std::array::from_fn(|i| at(64 + i))],
+            volumes: std::array::from_fn(|v| std::array::from_fn(|i| at(32 + 8 * v + i))),
+            segments: std::array::from_fn(|s| std::array::from_fn(|i| at(56 + 16 * s + i))),
         }
     }
 
@@ -285,6 +311,9 @@ pub struct Payload<'a> {
     pub app: &'a [(String, Vec<u8>, u16)],
     /// The app's executable, a path inside the bundle.
     pub app_executable: &'a str,
+    /// The tvOS app in place of palera1n's TV loader app, as `app` and
+    /// `app_executable`; none leaves palera1n's as it is.
+    pub tv_app: Option<(&'a [(String, Vec<u8>, u16)], &'a str)>,
     /// The helper and the entry program, each with its path in the overlay.
     pub helper: (&'a str, &'a [u8]),
     pub entry: (&'a str, &'a [u8]),
@@ -301,6 +330,7 @@ pub fn build(palera1n: &[u8], companion: &Companion, identity: &Identity) -> Res
     let payload = Payload {
         app: &companion.app,
         app_executable: &companion.app_executable,
+        tv_app: companion.tv_app.as_ref().map(|(files, executable)| (files.as_slice(), executable.as_str())),
         helper: (HELPER, &companion.helper),
         entry: (ENTRY, &companion.entry),
         job: (JOB, plist_bytes(&job())?),
@@ -317,30 +347,19 @@ pub fn build(palera1n: &[u8], companion: &Companion, identity: &Identity) -> Res
 pub fn build_with(palera1n: &[u8], companion: &Payload, identity: &Identity) -> Result<Vec<u8>> {
     let mut outer = open(binpack(palera1n)?)?;
     let time = outer.modified;
-    let loader = match outer.entries.iter().find(|e| e.path == "/loader.dmg").map(|e| &e.kind) {
-        Some(Kind::File(data)) => data.clone(),
-        _ => return Err(format("the overlay has no loader.dmg")),
+    // The inner images: only the companion's app, under the loader's name.
+    let loader = inner_image(&outer.entries, "loader.dmg", LOADER_APP, (companion.app, companion.app_executable), time, (identity.volumes[1], identity.segments[1]))?;
+    let tv_loader = match companion.tv_app {
+        Some(app) => Some(inner_image(&outer.entries, "tvloader.dmg", TV_LOADER_APP, app, time, (identity.volumes[2], identity.segments[2]))?),
+        None => None,
     };
-
-    // The inner image: only the companion's app, under the loader's name.
-    let mut inner = open(&loader)?;
-    let root = inner.entries.iter().find(|e| e.path == "/").cloned().ok_or_else(|| format("loader.dmg has no root"))?;
-    inner.entries = vec![root, Entry { path: LOADER_APP.into(), meta: root_owned(0o755, time), kind: Kind::Folder }];
-    if !companion.app.iter().any(|(p, _, _)| *p == companion.app_executable) {
-        return Err(format("the app has no executable"));
-    }
-    for (path, data, mode) in companion.app {
-        if path.is_empty() || path.starts_with('/') || path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
-            return Err(format(format!("not a plain path in the app: {path}")));
-        }
-        let mode = if *path == companion.app_executable { mode | 0o755 } else { *mode };
-        put(&mut inner.entries, &format!("{LOADER_APP}/{path}"), data.clone(), mode & 0o7777, time);
-    }
-    let loader = close(inner, identity.volumes[1], identity.segments[1])?;
 
     // The outer image.
     let entries = &mut outer.entries;
     put(entries, "/loader.dmg", loader, 0o644, time);
+    if let Some(tv_loader) = tv_loader {
+        put(entries, "/tvloader.dmg", tv_loader, 0o644, time);
+    }
     if let Some(picture) = companion.boot_screen {
         put(entries, BOOT_IMAGE, picture.to_vec(), 0o644, time);
     }
@@ -371,6 +390,29 @@ pub fn build_with(palera1n: &[u8], companion: &Payload, identity: &Identity) -> 
         put(entries, &path, plist_bytes(&Value::Dictionary(job))?, 0o644, time);
     }
     close(outer, identity.volumes[0], identity.segments[0])
+}
+
+/// The overlay's loader image `image` with only `app` (files, executable) in
+/// it, as the app palera1n's boot code registers at `app_path`.
+fn inner_image(outer: &[Entry], image: &str, app_path: &str, (files, executable): (&[(String, Vec<u8>, u16)], &str), time: u32, (volume, segment): ([u8; 8], [u8; 16])) -> Result<Vec<u8>> {
+    let loader = match outer.iter().find(|e| e.path.strip_prefix('/') == Some(image)).map(|e| &e.kind) {
+        Some(Kind::File(data)) => data.clone(),
+        _ => return Err(format(format!("the overlay has no {image}"))),
+    };
+    let mut inner = open(&loader)?;
+    let root = inner.entries.iter().find(|e| e.path == "/").cloned().ok_or_else(|| format(format!("{image} has no root")))?;
+    inner.entries = vec![root, Entry { path: app_path.into(), meta: root_owned(0o755, time), kind: Kind::Folder }];
+    if !files.iter().any(|(p, _, _)| *p == executable) {
+        return Err(format("the app has no executable"));
+    }
+    for (path, data, mode) in files {
+        if path.is_empty() || path.starts_with('/') || path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            return Err(format(format!("not a plain path in the app: {path}")));
+        }
+        let mode = if *path == executable { mode | 0o755 } else { *mode };
+        put(&mut inner.entries, &format!("{app_path}/{path}"), data.clone(), mode & 0o7777, time);
+    }
+    close(inner, volume, segment)
 }
 
 #[cfg(test)]
@@ -440,6 +482,7 @@ mod tests {
             app_executable: "OrchardCompanion".into(),
             helper: b"\xcf\xfa\xed\xfe helper".to_vec(),
             entry: b"\xcf\xfa\xed\xfe entry".to_vec(),
+            tv_app: Some((vec![("Info.plist".into(), b"<plist/>".to_vec(), 0o644), ("OrchardCompanion".into(), b"\xcf\xfa\xed\xfe tv app".to_vec(), 0o644)], "OrchardCompanion".into())),
         }
     }
 
@@ -467,8 +510,6 @@ mod tests {
         let daemon = read_plist(e, "/Library/LaunchDaemons/palera1nd.plist").unwrap();
         assert_eq!(daemon["Program"].as_string(), Some("/cores/binpack/usr/libexec/orchard-companion-entry"));
         assert_eq!(file(e, "/usr/sbin/palera1nd").0, b"../../../payload", "palera1n's daemon stays");
-        // tvOS mounts palera1n's TV loader, and its boot stops without it (tools#226).
-        assert_eq!(file(e, "/tvloader.dmg"), file(&original.entries, "/tvloader.dmg"), "palera1n's TV loader stays");
         assert_eq!(file(e, BOOT_IMAGE).0, BOOT_SCREEN, "Orchard's boot screen in place of palera1n's");
         let listeners: Vec<_> = e.iter().filter(|x| x.path.starts_with("/Library/LaunchDaemons/dropbear-") || x.path.ends_with("/telnetd.plist")).collect();
         assert!(!listeners.is_empty());
@@ -478,7 +519,7 @@ mod tests {
             assert!(!job.contains_key("Sockets"));
         }
         // Everything else is palera1n's, unchanged.
-        let changed = ["/loader.dmg", "/Library/LaunchDaemons/palera1nd.plist", BOOT_IMAGE];
+        let changed = ["/loader.dmg", "/tvloader.dmg", "/Library/LaunchDaemons/palera1nd.plist", BOOT_IMAGE];
         for o in &original.entries {
             let disabled = o.path.starts_with("/Library/LaunchDaemons/") && ["dropbear-", "telnetd", "debug-shell"].iter().any(|p| o.path[23..].starts_with(p));
             if changed.contains(&o.path.as_str()) || disabled || o.kind == Kind::Folder {
@@ -494,6 +535,33 @@ mod tests {
         assert_eq!(paths, ["/", "/palera1nLoader.app", "/palera1nLoader.app/Assets", "/palera1nLoader.app/Assets/icon.png", "/palera1nLoader.app/Info.plist", "/palera1nLoader.app/OrchardCompanion"]);
         assert_eq!(file(&inner.entries, "/palera1nLoader.app/OrchardCompanion").1.mode & 0o777, 0o755);
         assert!(inner.entries.iter().all(|x| x.meta.owner == 0 && x.meta.group == 0));
+
+        // tvOS mounts the TV loader image (its boot stops without it,
+        // tools#226) and registers the app at palera1n's TV loader path.
+        let tv = open(&file(e, "/tvloader.dmg").0).unwrap();
+        let paths: Vec<&str> = tv.entries.iter().map(|x| x.path.as_str()).collect();
+        assert_eq!(paths, ["/", "/palera1nLoaderTV.app", "/palera1nLoaderTV.app/Info.plist", "/palera1nLoaderTV.app/OrchardCompanion"]);
+        let (app, meta) = file(&tv.entries, "/palera1nLoaderTV.app/OrchardCompanion");
+        assert_eq!((app.as_slice(), meta.mode & 0o777), (&b"\xcf\xfa\xed\xfe tv app"[..], 0o755));
+        assert!(tv.entries.iter().all(|x| x.meta.owner == 0 && x.meta.group == 0));
+        assert_ne!(tv.finder[24..32], inner.finder[24..32], "each image has its own identity");
+    }
+
+    /// A companion published before it had a tvOS app leaves palera1n's TV
+    /// loader as it is: tvOS still boots with it (tools#226).
+    #[test]
+    fn without_a_tv_app_palera1ns_tv_loader_stays() {
+        let Some(palera1n) = palera1n() else { return };
+        let image = build(&palera1n, &Companion { tv_app: None, ..companion() }, &Identity::random()).unwrap();
+        let original = open(binpack(&palera1n).unwrap()).unwrap();
+        assert_eq!(file(&open(&image).unwrap().entries, "/tvloader.dmg"), file(&original.entries, "/tvloader.dmg"));
+    }
+
+    #[test]
+    fn the_tv_app_needs_its_executable() {
+        let Some(palera1n) = palera1n() else { return };
+        let tv_app = Some((vec![("Info.plist".to_owned(), b"<plist/>".to_vec(), 0o644)], "OrchardCompanion".to_owned()));
+        assert!(build(&palera1n, &Companion { tv_app, ..companion() }, &Identity::random()).is_err());
     }
 
     #[test]
@@ -506,6 +574,10 @@ mod tests {
         std::fs::write(app.join("Info.plist"), &info).unwrap();
         std::fs::write(app.join("OrchardCompanion"), b"app").unwrap();
         std::fs::write(app.join("Fonts/a.ttf"), b"font").unwrap();
+        let tv = dir.path().join(TV_APP_DIR);
+        std::fs::create_dir_all(&tv).unwrap();
+        std::fs::write(tv.join("Info.plist"), &info).unwrap();
+        std::fs::write(tv.join("OrchardCompanion"), b"tv app").unwrap();
         std::fs::write(dir.path().join("orchard-companion"), b"helper").unwrap();
         std::fs::write(dir.path().join("orchard-companion-entry"), b"entry").unwrap();
         let built = Companion::from_dir(dir.path()).unwrap();
@@ -513,6 +585,9 @@ mod tests {
         assert_eq!((&archived.helper, &archived.entry, &archived.app_executable), (&built.helper, &built.entry, &built.app_executable));
         let names = |c: &Companion| c.app.iter().map(|(p, d, _)| (p.clone(), d.clone())).collect::<Vec<_>>();
         assert_eq!(names(&archived), names(&built));
+        let tv_names = |c: &Companion| c.tv_app.as_ref().map(|(files, executable)| (files.iter().map(|(p, d, _)| (p.clone(), d.clone())).collect::<Vec<_>>(), executable.clone()));
+        assert_eq!(tv_names(&archived), tv_names(&built));
+        assert_eq!(tv_names(&built), Some((vec![("Info.plist".to_owned(), info.clone()), ("OrchardCompanion".to_owned(), b"tv app".to_vec())], "OrchardCompanion".to_owned())));
         assert!(Companion::from_archive(&[]).is_err());
     }
 
