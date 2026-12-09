@@ -22,6 +22,27 @@ pub fn ecid_key(ecid: &str) -> String {
     if trimmed.is_empty() { "0".into() } else { trimmed }
 }
 
+/// The ECIDs (as [`ecid_key`]s) that an ECID a person typed can mean. Orchard
+/// prints ECIDs in hex; ideviceinfo prints UniqueChipID in decimal. `0x` or a
+/// letter makes it hex; digits alone are read both ways (the two readings of
+/// one number never name two devices plugged into one computer).
+pub fn ecid_keys(typed: &str) -> Vec<String> {
+    let typed = typed.trim();
+    let hex = ecid_key(typed);
+    let digits = !typed.is_empty() && typed.bytes().all(|b| b.is_ascii_digit());
+    let decimal = digits.then(|| typed.parse::<u64>().ok()).flatten().map(|n| format!("{n:x}"));
+    match decimal {
+        Some(decimal) if decimal != hex => vec![hex, decimal],
+        _ => vec![hex],
+    }
+}
+
+/// Whether a device's own ECID (`known`, hex as the device says it) is the
+/// one a person typed, in hex or decimal ([`ecid_keys`]).
+pub fn ecid_named(known: &str, typed: &str) -> bool {
+    ecid_keys(typed).contains(&ecid_key(known))
+}
+
 /// Whether this listed device is an iPhone, iPad or iPod (or one of
 /// Orchard's systems on one), not some other USB gadget.
 pub fn apple_device(device: &Device) -> bool {
@@ -86,6 +107,19 @@ mod tests {
     const ECID: &str = "000011223344556677";
     fn target() -> Option<Target<'static>> {
         Some(Target { ecid: Some("11223344556677"), location: Some("0x1100000") })
+    }
+
+    #[test]
+    fn a_typed_ecid_is_hex_or_ideviceinfos_decimal() {
+        // A made-up ECID: 0x5f6e7d8c9b in hex is 409_875_614_875 in decimal.
+        assert!(ecid_named("0000005f6e7d8c9b", "0x5F6E7D8C9B"));
+        assert!(ecid_named("0000005f6e7d8c9b", "5f6e7d8c9b"));
+        assert!(ecid_named("0000005f6e7d8c9b", "409875614875"), "ideviceinfo's UniqueChipID");
+        assert!(ecid_named("409875614875", "409875614875"), "the same digits as hex still match");
+        assert!(!ecid_named("0000005f6e7d8c9b", "0x409875614875"), "0x makes it hex only");
+        assert_eq!(ecid_keys("0x00ab"), ["ab"]);
+        assert_eq!(ecid_keys("12"), ["12", "c"]);
+        assert_eq!(ecid_keys("7"), ["7"], "one digit reads the same both ways");
     }
 
     #[test]

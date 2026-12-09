@@ -1260,8 +1260,8 @@ struct Shared {
     stage_said: Option<&'static str>,
     /// --wait, for what is asked of the person.
     wait: u64,
-    /// The run is for one named device (--ecid, --location).
-    named: bool,
+    /// The run is for one named device: how it was named ("--ecid 5f6e…").
+    named: Option<String>,
     /// The guided run from recovery mode, while it shows.
     guided: Option<Guided>,
     /// The guided run went away with this flow: the DFU steps show again.
@@ -1301,7 +1301,11 @@ enum Next {
 
 impl Shared {
     fn new(app: App, wait: u64, global: &Global) -> Shared {
-        let named = global.device.ecid.is_some() || global.device.location.is_some();
+        let named = match (&global.device.ecid, &global.device.location) {
+            (Some(ecid), _) => Some(format!("--ecid {ecid}")),
+            (None, Some(location)) => Some(format!("--location {location}")),
+            (None, None) => None,
+        };
         Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default() }
     }
 
@@ -1631,7 +1635,7 @@ impl Shared {
                 let devices: Vec<_> = flow.others.iter().map(|o| json!({"name": o.name, "mode": o.mode})).collect();
                 // With a device named (--ecid, --location) and not there,
                 // what is connected is only not it.
-                let absent = self.named && flow.state.device().is_none();
+                let absent = self.named.is_some() && flow.state.device().is_none();
                 // Nothing but devices that other work holds: this run waits
                 // for that to finish.
                 let in_use = flow.in_use();
@@ -1641,10 +1645,10 @@ impl Shared {
                     (false, false) => "disconnect-others",
                 };
                 out.event(json!({"event": "needs", "action": action, "devices": devices}));
-                out.warn(match (&in_use, absent) {
-                    (Some(said), _) => said.title,
-                    (None, true) => "The device you named is not connected",
-                    (None, false) => orchard_flow::SEVERAL_TITLE,
+                out.warn(match (&in_use, &self.named) {
+                    (Some(said), _) => said.title.to_owned(),
+                    (None, Some(named)) if absent => format!("The device {named} names is not among these"),
+                    _ => orchard_flow::SEVERAL_TITLE.to_owned(),
                 });
                 for other in &flow.others {
                     out.sub(format!("{} · {}", other.name, other.mode));
@@ -1653,7 +1657,7 @@ impl Shared {
                     out.sub(said.hint.clone());
                     out.term.live_restart(vec![s("Waiting for it to be free", SUB)]);
                 } else if absent {
-                    out.sub("Connect the one --ecid or --location names; orchard devices lists what is there.");
+                    out.sub("Connect it, or check the number: orchard devices lists the ECIDs (hex; ideviceinfo's decimal UniqueChipID works too).");
                     out.term.live_restart(vec![s("Waiting for the named device", SUB)]);
                 } else {
                     out.sub(self.unplug_hint());

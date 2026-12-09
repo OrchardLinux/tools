@@ -204,7 +204,8 @@ impl Only {
     /// its ECID. A device that has not told its ECID yet is not it yet.
     pub fn is(&self, usb: &orchard_usb::Device, ecid: Option<&str>) -> bool {
         let named = match self.ecid.as_deref() {
-            Some(wanted) => ecid.is_some_and(|known| ecid_key(known) == ecid_key(wanted)),
+            // Typed in hex, or in decimal as ideviceinfo prints it.
+            Some(wanted) => ecid.is_some_and(|known| orchard_usb::ecid_named(known, wanted)),
             None => true,
         };
         self.at_requested_port(usb) && named
@@ -640,6 +641,16 @@ mod tests {
     fn ecids_compare_without_padding() {
         assert_eq!(ecid_key("0011223344556677"), ecid_key("11223344556677"));
         assert_eq!(ecid_key("0x1A2B"), "1a2b");
+    }
+
+    #[test]
+    fn a_named_ecid_may_be_typed_in_decimal() {
+        // Made up: 0x5f6e7d8c9b, as ideviceinfo prints it.
+        let only = Only { ecid: Some("409875614875".into()), location: None };
+        let phone = usb(orchard_usb::Mode::Normal, "2222222222222222222222222222222222222222");
+        assert!(only.is(&phone, Some("0000005f6e7d8c9b")));
+        assert!(!only.is(&phone, Some("0000005f6e7d8c9c")));
+        assert!(!only.is(&phone, None), "a device that has not told its ECID is not it yet");
     }
 
     #[test]

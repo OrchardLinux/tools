@@ -22,10 +22,10 @@ impl Selector {
     /// belongs to: a device that names no ECID (m1n1, an Orchard system)
     /// matches by that unit.
     pub fn matches_with(&self, d: &Device, unit_of: impl Fn(&str) -> Option<String>) -> bool {
-        let ecid = self.ecid.as_deref().map(normalize_ecid);
-        ecid.is_none_or(|e| match d.identity.ecid.as_deref() {
-            Some(own) => normalize_ecid(own) == e,
-            None => d.identity.unit.is_some() && d.identity.unit == unit_of(&e),
+        // Typed in hex, or in decimal as ideviceinfo prints it.
+        self.ecid.as_deref().is_none_or(|typed| match d.identity.ecid.as_deref() {
+            Some(own) => orchard_usb::ecid_named(own, typed),
+            None => d.identity.unit.is_some() && orchard_usb::ecid_keys(typed).iter().any(|key| d.identity.unit == unit_of(&normalize_ecid(key))),
         }) && self.location.as_ref().is_none_or(|l| *l == d.location)
             && self.mode.is_none_or(|m| m == d.mode)
     }
@@ -164,6 +164,9 @@ mod tests {
             ecid: Some("0xAB".into()),
             ..Selector::default()
         };
+        assert_eq!(one(&mut two(), &s).unwrap().location, "0x200000");
+        // 0xab in decimal, as ideviceinfo prints a UniqueChipID.
+        let s = Selector { ecid: Some("171".into()), ..Selector::default() };
         assert_eq!(one(&mut two(), &s).unwrap().location, "0x200000");
     }
 

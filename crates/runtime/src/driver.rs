@@ -782,6 +782,10 @@ impl<O: Observer> Driver<O> {
                                 && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
                                 && watcher.ecid(d).is_none()
                         };
+                        // A device in iOS that has yet to tell its ECID may be the
+                        // named one: until it has, the others are not reported as
+                        // all there is ("the device you named is not among these").
+                        let unidentified = devices.iter().any(|d| asked(d));
                         // With the device named (--ecid, --location) the flow never
                         // waits for other devices to go: it knows which one is its own,
                         // and everything of ours is addressed to it (its ECID, its port).
@@ -850,7 +854,7 @@ impl<O: Observer> Driver<O> {
                         // stop it.
                         {
                             let target = flow.state.device().map(|d| d.id.clone());
-                            let mut others = if self.only.is_some() && target.is_some() {
+                            let mut others = if self.only.is_some() && (target.is_some() || unidentified) {
                                 Vec::new()
                             } else if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.

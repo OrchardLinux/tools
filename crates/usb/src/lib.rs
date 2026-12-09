@@ -30,7 +30,7 @@ pub use error::{Error, Kind};
 pub use identity::{classify, Identity, Mode, System};
 pub use network::{interface_name as network_interface_name, network_interfaces};
 pub use serial_port::serial_ports;
-pub use others::{apple_device, ecid_key, others, Target};
+pub use others::{apple_device, ecid_key, ecid_keys, ecid_named, others, Target};
 
 use serde::Serialize;
 
