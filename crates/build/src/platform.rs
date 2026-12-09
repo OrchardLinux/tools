@@ -1,7 +1,7 @@
 //! Kernel platforms: one kernel build shared by every board that names the
 //! platform in its `device.toml`. A platform is described by
-//! `platforms/<name>.toml`: its architecture, image, upstream base, patch
-//! config. Which loader a payload is for follows from the boot route
+//! `platforms/<name>.toml`: its architecture, image, upstream base and
+//! defconfig. Which loader a payload is for follows from the boot route
 //! (`routes.toml`), not from the platform.
 use crate::{invalid, plain_name, read_text};
 use orchard_boards::catalog::Catalog;
@@ -21,7 +21,9 @@ pub struct Descriptor {
     pub image: String,
     pub dtbs: String,
     pub upstream: String,
-    pub config: String,
+    /// The expanded copy of the defconfig older orchards keep; newer ones
+    /// make the config from the kernel commit's defconfig.
+    pub config: Option<String>,
     pub defconfig: String,
     pub branch: String,
 }
@@ -118,7 +120,7 @@ pub fn descriptor(root: &Path, name: &str) -> Result<Descriptor> {
         image: text(kernel, "image"),
         dtbs: text(kernel, "dtbs"),
         upstream: text(kernel, "upstream"),
-        config: text(kernel, "config"),
+        config: kernel.contains_key("config").then(|| text(kernel, "config")),
         defconfig: text(kernel, "defconfig"),
         branch: text(kernel, "branch"),
     };
@@ -134,11 +136,8 @@ pub fn descriptor(root: &Path, name: &str) -> Result<Descriptor> {
     if !word(&descriptor.image, "_.-") {
         return Err(bad("invalid kernel.image"));
     }
-    for (key, value) in [
-        ("dtbs", &descriptor.dtbs),
-        ("upstream", &descriptor.upstream),
-        ("config", &descriptor.config),
-    ] {
+    let paths = [("dtbs", &descriptor.dtbs), ("upstream", &descriptor.upstream)];
+    for (key, value) in paths.into_iter().chain(descriptor.config.iter().map(|c| ("config", c))) {
         inside(root, value).map_err(|_| bad(&format!("invalid kernel.{key}")))?;
         if key != "dtbs" && !root.join(value).is_file() {
             return Err(bad(&format!("kernel.{key} {value} does not exist")));

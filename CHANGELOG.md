@@ -7,6 +7,15 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- `orchard build` makes a kernel's configuration from the kernel's own
+  defconfig, as orchard's builds now do (orchard#730), and still takes
+  orchard's published kernels both from dev builds made that way and from
+  older ones that keep a config copy.
+
 ## [0.4.3] - 2026-12-09
 
 ### Command line
