@@ -27,6 +27,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - An Apple TV is called an Apple TV in every text that names the device,
   with tvOS, no longer an iPad; the steps and notes about unlocking it are
   left out, as it has no Lock Screen (tools#226).
+- During the split on the Apple TV, the TV shows the installer's own app with
+  the iPad's screens ("Waiting for your computer" to "Done on your Apple TV"),
+  sized for the TV, in place of palera1n's TV loader app.
 
 ## [0.4.2] - 2026-12-09
 
