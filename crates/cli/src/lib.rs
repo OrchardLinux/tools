@@ -87,7 +87,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>, program: Program) -> ExitC
     let result = match cli.command {
         args::Command::Install(_) | args::Command::Launch(_) => unreachable!("handled above"),
         args::Command::Build(args) => args
-            .locate(&cli.global, &|line| eprintln!("{line}"))
+            .locate(&cli.global, &output::stderr_line)
             .and_then(|args| commands::build::build(&cli.global, &args)),
         args::Command::Inputs(args) => commands::build::inputs(&cli.global, &args),
         args::Command::ComponentKeys { output, platform } => {

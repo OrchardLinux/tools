@@ -24,6 +24,7 @@ use orchard_formats::{cpio, fdt, m1n1};
 use orchard_runtime::driver::Options;
 use orchard_usb::{Device, Host, Mode};
 use serde::Serialize;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -257,7 +258,9 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         true => {
             let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
             match global.json {
-                true => println!("{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"})),
+                true => {
+                    let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"}));
+                }
                 false => say("Waiting for the device in pwned DFU mode"),
             }
             wait_pwned(&found, most, || orchard_usb::list().map_err(usb::error))?
