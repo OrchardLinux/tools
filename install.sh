@@ -198,6 +198,10 @@ else
             [ ! -e "$apps/Orchard.app" ] || mv "$apps/Orchard.app" "$apps/.Orchard.app.old-$$"
             mv "$apps/.Orchard.app.new-$$" "$apps/Orchard.app"
             rm -rf "$apps/.Orchard.app.old-$$"
+            # Finder and the Dock show the new icon straight away; they
+            # keep the old one cached otherwise.
+            touch "$apps/Orchard.app"
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$apps/Orchard.app" >/dev/null 2>&1 || true
             say "Installed Orchard in $apps." ;;
         Linux:)
             mkdir "$work/app"

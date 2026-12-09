@@ -367,6 +367,34 @@ pub fn secondary(id: &'static str, label: &'static str, padding_x: f32, padding_
     pressable(button, |s| s.border_color(c(BLUE)), cx, move |this, _, _| this.send(event.clone()))
 }
 
+/// The small outlined button (the title bar's "Restart to update"): 12 px,
+/// as the designs' secondary small Button. Disabled, it is the same at 40 %
+/// and takes no clicks.
+pub fn secondary_small(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    cx: &mut Context<Installer>,
+    act: impl Fn(&mut Installer, &mut gpui::Window, &mut Context<Installer>) + 'static,
+) -> AnyElement {
+    // The design's 2 × 12 padding includes the 1 px border.
+    let button = div()
+        .id(id)
+        .px(px(11.))
+        .py(px(1.))
+        .border_1()
+        .border_color(c(0x3b4261))
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(c(TEXT))
+        .child(label);
+    if !enabled {
+        return button.opacity(0.4).into_any_element();
+    }
+    let button = button.cursor_pointer().hover(|s| s.border_color(c(0x565f89)).bg(c(PANEL)));
+    pressable(button, |s| s.border_color(c(BLUE)), cx, act).into_any_element()
+}
+
 /// A small mono label in a 1 px frame of its color.
 pub fn badge(label: impl Into<SharedString>, color: u32) -> Div {
     div()
@@ -438,6 +466,11 @@ pub(crate) fn mode_word(mode: UsbMode) -> Option<&'static str> {
 /// waiting state shows it.
 pub fn status(text: impl Into<SharedString>, seconds: f32) -> Div {
     waiting_line(text, seconds)
+}
+
+/// The same Status at 12 px (the title bar's "Updating…").
+pub fn status_small(text: impl Into<SharedString>, seconds: f32) -> Div {
+    div().flex().flex_row().items_center().gap(px(10.)).child(crate::device::ring(16., seconds)).child(div().text_size(px(12.)).line_height(px(17.)).text_color(c(MUTED)).child(text.into()))
 }
 
 /// What the window waits for, with a small spinner.

@@ -16,6 +16,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   orchard's published kernels both from dev builds made that way and from
   older ones that keep a config copy.
 
+### Installer and launcher
+
+- The window shows when an update is downloading and offers Restart to
+  update (disabled while an install or start can't be interrupted).
+- After an install or an update on macOS, Finder and the Dock show
+  Orchard's new icon straight away instead of the old cached one.
+
 ## [0.4.3] - 2026-12-09
 
 ### Command line
