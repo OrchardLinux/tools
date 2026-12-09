@@ -1,4 +1,4 @@
-//! Published components: a build takes orchard's nightly kernel, m1n1 and
+//! Published components: a build takes orchard's newest dev build kernel, m1n1 and
 //! static tools instead of building them, when they were built from the
 //! same state.
 //!
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 pub const KEYS: &str = "component-keys.json";
 const SUMS: &str = "SHA256SUMS";
-const NIGHTLY: &str = "nightly";
+const POINTER: &str = "dev";
 const LIMIT: u64 = 2 << 30;
 
 /// What decides a platform's compiled kernel, from the data's files alone.
@@ -136,7 +136,7 @@ pub fn sums(text: &str) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-/// The nightly's row for a component, when it is of the state `key` names:
+/// The dev build's row for a component, when it is of the state `key` names:
 /// `(tag, asset, sha256)`.
 fn offered(
     what: &str,
@@ -146,12 +146,12 @@ fn offered(
 ) -> Option<(String, String, String)> {
     let found = (|| -> Result<Option<(String, String, String)>> {
         let pointer: Value = parse(&fetch(
-            &format!("{RELEASES}/{NIGHTLY}/latest.json"),
+            &format!("{RELEASES}/{POINTER}/latest.json"),
             64 << 10,
         )?)?;
         let tag = pointer["name"]
             .as_str()
-            .ok_or_else(|| Error::new(Code::Format, "the nightly pointer has no name"))?;
+            .ok_or_else(|| Error::new(Code::Format, "the dev pointer has no name"))?;
         let listed = sums(&String::from_utf8_lossy(&fetch(
             &format!("{RELEASES}/{tag}/{SUMS}"),
             1 << 20,
@@ -428,10 +428,10 @@ pub fn extract(archive: &Path, prefix: &str, into: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The keys orchard's nightly publishes (`ci/keys.py`) are the ones
+    /// The keys orchard's newest dev build publishes (`ci/keys.py`) are the ones
     /// computed here, for an orchard checkout that `ORCHARD_TEST_DATA`
     /// names. Where they differed nothing would fail: every build would
-    /// only stop finding the nightly's components and make its own.
+    /// only stop finding the dev build's components and make its own.
     #[test]
     fn the_published_keys_are_the_ones_computed_here() {
         let Ok(dir) = std::env::var("ORCHARD_TEST_DATA") else {

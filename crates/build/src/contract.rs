@@ -59,10 +59,10 @@ impl Contract {
 pub fn read(root: &Path) -> Result<Contract> {
     let path = root.join(NAME);
     if !path.is_file() {
-        // A copy of a nightly is refreshed by the tool, a checkout by its owner.
+        // A copy of a dev build is refreshed by the tool, a checkout by its owner.
         let hint = match crate::snapshot::record(root) {
             Some(_) => "orchard data update fetches orchard's newest recipes",
-            None => "update this orchard checkout, or leave --data out to use orchard's nightly",
+            None => "update this orchard checkout, or leave --data out to use orchard's newest dev build",
         };
         return Err(Error::new(
             Code::Unsupported,
@@ -236,7 +236,7 @@ mod tests {
         assert!(error.hint.as_deref().unwrap().contains("checkout"));
         std::fs::write(
             dir.path().join(crate::snapshot::RECORD),
-            "{\"tag\": \"nightly-x\"}",
+            "{\"tag\": \"dev-x\"}",
         )
         .unwrap();
         let error = read(dir.path()).unwrap_err();

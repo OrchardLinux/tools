@@ -45,9 +45,9 @@ fn get(url: &str, limit: usize) -> Result<Vec<u8>> {
 /// Where a choice's files are, and the build's name.
 pub fn base(orchard: &Orchard) -> Result<(String, String)> {
     match orchard {
-        // orchard's `nightly` release names the newest dev build (latest.json).
+        // orchard's `dev` release names the newest dev build (latest.json).
         Orchard::Dev => {
-            let pointer = get(&format!("{RELEASES}/download/nightly/latest.json"), 64 << 10)
+            let pointer = get(&format!("{RELEASES}/download/dev/latest.json"), 64 << 10)
                 .map_err(|e| e.context("orchard's newest dev build"))?;
             let doc: serde_json::Value =
                 serde_json::from_slice(&pointer).map_err(|_| Error::new(Code::Format, "orchard's latest.json is not JSON"))?;

@@ -26,7 +26,7 @@ that `prep`, `load` and `boot` ran on is gone. Still to do:
 - **The USB session files' old place.** `build` reads `usb-session` and
   `usb-identity` from `boot/session/` in the data and still falls back to
   `src/orchard/` (`crates/build/src/ram.rs`). Drop the fallback once a
-  nightly has them in `boot/session/`.
+  dev build has them in `boot/session/`.
 
 ## macOS asks before a new accessory connects
 

@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RELEASES: &str = "https://github.com/OrchardLinux/orchard/releases/download";
 /// The release whose `latest.json` names the newest build.
-const POINTER: &str = "nightly";
+const POINTER: &str = "dev";
 const SUMS: &str = "SHA256SUMS";
 const KEYS: &str = "component-keys.json";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -54,7 +54,7 @@ const LOADERS: [&str; 3] = ["m1n1", "pongo", "cascadia"];
 /// Which loaders are current, and the build that names them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
-    /// The orchard build the record was read from, such as `nightly-…`.
+    /// The orchard build the record was read from, such as `dev-…`.
     pub release: String,
     /// When the record was last fetched, in Unix seconds.
     pub checked: u64,
@@ -363,7 +363,7 @@ mod tests {
         .unwrap();
         assert_eq!(got, b"MACHO");
         assert_eq!(requested.len(), 2);
-        assert!(requested.iter().all(|url| url.contains("/nightly-1/")));
+        assert!(requested.iter().all(|url| url.contains("/dev-1/")));
         assert_eq!(
             file_with(&store, &record, "m1n1", "m1n1-idevice.macho", |_| panic!(
                 "cached"
@@ -405,13 +405,13 @@ mod tests {
 
     fn sample() -> Record {
         let keys = KEYS_FILE.as_bytes();
-        record("nightly-1", &sums(b"M1N1", b"PONGO", keys), keys, 7).unwrap()
+        record("dev-1", &sums(b"M1N1", b"PONGO", keys), keys, 7).unwrap()
     }
 
     #[test]
     fn reads_the_loaders_with_key_files_and_checksums() {
         let record = sample();
-        assert_eq!(record.release, "nightly-1");
+        assert_eq!(record.release, "dev-1");
         let names: Vec<&str> = record.loaders.keys().map(String::as_str).collect();
         assert_eq!(names, ["cascadia", "m1n1", "pongo"]);
         // m1n1 is three files under one key.
@@ -471,14 +471,14 @@ mod tests {
         assert_eq!(e.code, Code::NotFound);
         assert_eq!(
             e.message,
-            "orchard's build nightly-1 publishes no pongo.macho for pongo"
+            "orchard's build dev-1 publishes no pongo.macho for pongo"
         );
     }
 
     #[test]
     fn a_build_without_a_loaders_key_has_no_such_loader() {
         let keys = br#"{"schema": 1, "shared": {"m1n1": {"key": "aa11", "asset": "m1n1.bin"}}}"#;
-        let record = record("nightly-1", &sums(b"M1N1", b"PONGO", keys), keys, 0).unwrap();
+        let record = record("dev-1", &sums(b"M1N1", b"PONGO", keys), keys, 0).unwrap();
         assert!(!record.loaders.contains_key("pongo"));
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(Some(dir.path())).unwrap();
@@ -516,12 +516,12 @@ mod tests {
         assert_eq!(bytes.unwrap(), b"M1N1");
         assert_eq!(
             asked,
-            ["https://github.com/OrchardLinux/orchard/releases/download/nightly-1/m1n1.bin"]
+            ["https://github.com/OrchardLinux/orchard/releases/download/dev-1/m1n1.bin"]
         );
 
         // A later build with the same key, even with other bytes: nothing is fetched.
         let mut later = first.clone();
-        later.release = "nightly-2".into();
+        later.release = "dev-2".into();
         later.loaders.get_mut("m1n1").unwrap().files[0].sha256 = store::sha256(b"REBUILT");
         let bytes = file_with(&store, &later, "m1n1", "m1n1.bin", |_| {
             unreachable!("the key is cached")

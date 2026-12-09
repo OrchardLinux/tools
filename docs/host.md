@@ -19,7 +19,7 @@ with a desktop entry and icons in `~/.local/share`. `sh -s -- --cli`, and
 Linux without a display, install `orchard`, the command line on its own,
 into `~/.local/bin` instead (`ORCHARD_BIN` names another directory). It
 takes the files for this computer from the latest release (`sh -s --
---nightly`: the newest build of main that passed its tests), checks them
+--dev`: the newest build of main that passed its tests), checks them
 against the published checksums, and replaces an older install in one step.
 What the earlier installers left (`Orchard Installer.app`, a stamped
 `Install <system>.app`, `orchard-launcher`) is removed. `--system NAME
@@ -30,7 +30,7 @@ Linux it then runs `orchard setup --ask usbmuxd`: what installing on a device
 needs from this computer, installed with the system's package manager (apt,
 dnf, pacman, zypper, apk or xbps) only after you say yes; without a terminal
 it says the command instead. `orchard update` follows releases the same way
-(`--nightly`: main), and replaces what it runs in: the whole `Orchard.app`,
+(`--dev`: main), and replaces what it runs in: the whole `Orchard.app`,
 the Linux app's program with its desktop entry and icons, or the command
 line on its own. Orchard's window looks for a newer release each time it
 opens and puts it in place for the next start.

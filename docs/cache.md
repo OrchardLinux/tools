@@ -38,7 +38,7 @@ the first time it is used, when no `orchard` is there yet.
 | --- | --- |
 | `files/` | downloads, by SHA-256 |
 | `components/`, `work/`, `kernel-work/`, `git/`, `ccache/` | the build's ([build.md](build.md)) |
-| `recipes/` | the build's copy of orchard's nightly recipes |
+| `recipes/` | the build's copy of orchard's dev build recipes |
 | `data/`, `board-data/` | board data |
 | `tools/` | palera1n and checkra1n, unpacked |
 | `firmware/`, `firmware-keys/`, `store/` | built firmware, keys, and Apple firmware it is built from |

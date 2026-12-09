@@ -17,6 +17,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - An Apple TV is called an Apple TV, with tvOS, no longer an iPad, and its
   `ssh` name is `appletv`; the lines about unlocking it are left out, as it
   has no Lock Screen (tools#226).
+- "Nightly" is now "dev": `orchard update --dev` and `install.sh --dev`
+  take the newest build of main (the release `dev`). Builds and the app's
+  dev and edge channels find the newest builds of orchard and of each
+  system through their `dev` releases.
 
 ### Installer and launcher
 

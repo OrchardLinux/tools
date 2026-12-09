@@ -2,14 +2,14 @@
 # The release's two halves, with stand-ins for the built programs:
 # - build-key.sh: a version pull request (Cargo.toml's version, the workspace
 #   crates' versions in Cargo.lock, CHANGELOG.md) keeps the key, so the
-#   release promotes the nightly; a change to a source changes it. An
+#   release promotes the dev build; a change to a source changes it. An
 #   install script's change keeps the programs' key (they are published
 #   again, not compiled), as does a workflow change outside its build steps
 #   or in their comments; a build step's change changes it. The companion's
 #   changes its key and the programs'.
-# - promote.sh (macOS): every program, the app and its archives of a nightly get the
+# - promote.sh (macOS): every program, the app and its archives of a dev build get the
 #   version in its slot and Info.plist, signatures stay valid, and a file
-#   that doesn't match the nightly's checksums stops it.
+#   that doesn't match the dev build's checksums stops it.
 #   packaging/test-release.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -63,13 +63,13 @@ echo "ok: build key"
 [[ "$(uname -s)" == Darwin ]] || exit 0
 # A stand-in program: a script that stops before its version slot.
 program() { { printf '#!/bin/sh\necho program\nexit 0\n@@ORCHARD-VERSION-SLOT@@'; head -c 40 /dev/zero; } > "$1"; chmod 755 "$1"; }
-nightly=$work/nightly stage=$work/stage
-mkdir -p "$nightly" "$stage"
-for name in orchard-macos orchard-linux-{x86_64,aarch64}; do program "$nightly/$name"; done
-codesign --force --sign - "$nightly/orchard-macos"
+dev=$work/dev stage=$work/stage
+mkdir -p "$dev" "$stage"
+for name in orchard-macos orchard-linux-{x86_64,aarch64}; do program "$dev/$name"; done
+codesign --force --sign - "$dev/orchard-macos"
 for arch in x86_64 aarch64; do
   rm -rf "$stage"/* && program "$stage/orchard" && mkdir "$stage/applications"
-  tar -C "$stage" -czf "$nightly/Orchard-linux-$arch.tar.gz" .
+  tar -C "$stage" -czf "$dev/Orchard-linux-$arch.tar.gz" .
 done
 # The app: Orchard.app, its program orchard, for each kind of Mac and universal.
 bundle=Orchard.app exe=orchard zips=(Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip)
@@ -78,12 +78,12 @@ program "$stage/$bundle/Contents/MacOS/$exe"
 printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>0.1.0</string></dict></plist>\n' "$exe" > "$stage/$bundle/Contents/Info.plist"
 codesign --force --sign - --timestamp=none "$stage/$bundle"
 for zip in "${zips[@]}"; do
-  (cd "$stage" && ditto -c -k --sequesterRsrc --keepParent "$bundle" "$nightly/$zip")
+  (cd "$stage" && ditto -c -k --sequesterRsrc --keepParent "$bundle" "$dev/$zip")
 done
-echo 0123456789abcdef > "$nightly/BUILD"
-(cd "$nightly" && shasum -a 256 ./* | sed 's|  \./|  |' > SHA256SUMS)
+echo 0123456789abcdef > "$dev/BUILD"
+(cd "$dev" && shasum -a 256 ./* | sed 's|  \./|  |' > SHA256SUMS)
 
-"$here/promote.sh" 12.34.56 "$nightly" "$work/out" >/dev/null
+"$here/promote.sh" 12.34.56 "$dev" "$work/out" >/dev/null
 out=$work/out
 has() { LC_ALL=C grep -aq "@@ORCHARD-VERSION-SLOT@@12.34.56" "$1" || { echo "$1 has no version" >&2; exit 1; }; }
 for name in orchard-macos orchard-linux-{x86_64,aarch64}; do has "$out/$name"; done
@@ -102,9 +102,9 @@ done
 [[ "$(cat "$out/VERSION")" == 12.34.56 && "$(cat "$out/BUILD")" == 0123456789abcdef ]]
 echo "ok: promote"
 
-# A changed nightly file is refused.
-printf x >> "$nightly/orchard-linux-aarch64"
-if "$here/promote.sh" 12.34.56 "$nightly" "$work/bad" >/dev/null 2>&1; then
+# A changed dev build file is refused.
+printf x >> "$dev/orchard-linux-aarch64"
+if "$here/promote.sh" 12.34.56 "$dev" "$work/bad" >/dev/null 2>&1; then
   echo 'promote.sh took a file that does not match the checksums' >&2
   exit 1
 fi

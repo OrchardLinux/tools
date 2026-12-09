@@ -15,12 +15,12 @@ installs Orchard, one app: the installer and the launcher in its window, and
 `~/Applications`, built for your Mac (Apple silicon or Intel), with
 `~/.local/bin/orchard` leading into it; on Linux with a
 display, `~/.local/bin/orchard` with a menu entry. The latest release,
-checked against its checksums (`sh -s -- --nightly` takes the newest build of
+checked against its checksums (`sh -s -- --dev` takes the newest build of
 main instead; `sh -s -- --cli` the command line on its own, without the
 window, as on Linux without a display). On Linux it then offers what this
 computer lacks for installing (usbmuxd), asking first. Orchard updates itself:
 the window takes a newer release for its next start, and `orchard update`
-replaces it at once (`--nightly`: main). A distribution's own install.sh
+replaces it at once (`--dev`: main). A distribution's own install.sh
 (`curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | sh`)
 is the same, and then opens the window to install that system. With
 an iPad or iPhone connected, unlocked and trusted:
