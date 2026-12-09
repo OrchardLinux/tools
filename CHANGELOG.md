@@ -7,7 +7,7 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
-## [Unreleased]
+## [0.4.4] - 2026-12-09
 
 ### Command line
 
@@ -36,9 +36,6 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   the 4K's power cord steps where tvOS can't be reached.
 - The installer's app on the Apple TV has its own layered tvOS icon, the
   pear with its wink, in place of a blank one.
-
-### Installer and launcher
-
 - The window shows when an update is downloading and offers Restart to
   update (disabled while an install or start can't be interrupted).
 - After an install or an update on macOS, Finder and the Dock show
