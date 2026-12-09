@@ -9,7 +9,9 @@ use orchard_cache::store::sha256;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::kernelcache::{self, Kernelcache};
 use orchard_formats::z2fw::{self, Bootloader, Gen1, Profile, N1};
-use orchard_formats::{aop, bluetool, cs42l75, dyld_cache, h4isp, im4p, isp_setfile, sgx, trx};
+use orchard_formats::{
+    aop, bluetool, brcm_nvram, cs42l75, dyld_cache, h4isp, im4p, isp_setfile, sgx, trx,
+};
 use std::collections::HashMap;
 use std::path::{Component, Path};
 
@@ -39,6 +41,8 @@ enum Step {
     TrxAddNvram {
         nvram: String,
     },
+    /// A text NVRAM with the placeholder address added when it has none.
+    NvramAddMacaddr,
     Im4pPayload,
     /// A gzip file, inflated: the A10 camera ISP's firmware is one in the
     /// system volume.
@@ -399,6 +403,7 @@ fn run(
             Step::TrxAddNvram { nvram } => {
                 trx::add_nvram(&data, &inputs.get(nvram, MAX_FILE)?.bytes, PLACEHOLDER_MAC)?
             }
+            Step::NvramAddMacaddr => brcm_nvram::add_macaddr(&data, PLACEHOLDER_MAC)?,
             Step::Cs42l75Clp => cs42l75::clp_firmware(&data)?,
             Step::Im4pPayload => {
                 let payload = im4p::payload(&data)?;
@@ -763,6 +768,15 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
                 },
                 &["nvram", "placeholder_mac"],
             )
+        }
+        "nvram-add-macaddr@1" => {
+            if string("placeholder_mac")? != PLACEHOLDER_MAC {
+                return Err(Error::new(
+                    Code::Format,
+                    format!("Wi-Fi NVRAM must carry the address {PLACEHOLDER_MAC}"),
+                ));
+            }
+            (Step::NvramAddMacaddr, &["placeholder_mac"])
         }
         _ => return Ok(None),
     };
@@ -1135,6 +1149,52 @@ mod tests {
         assert!(with("hidspi-from-mtfw@1", &[("hbpp_version", 0x103)]).is_err());
         assert!(with("hidspi-from-mtfw@2", &[("hbpp_version", 0x103)]).is_err());
         assert!(with("hidspi-from-mtfw@2", &[("blob_size", 0x3f0)]).is_err());
+    }
+
+    #[test]
+    fn the_nvram_address_step_takes_the_placeholder() {
+        let recipe = recipe(&[("nvram", b"a=1\n")], vec![]);
+        let with = |params: &[(&str, &str)]| {
+            parse(&step("nvram-add-macaddr@1", Some("nvram"), params), &recipe)
+        };
+        assert_eq!(
+            with(&[("placeholder_mac", PLACEHOLDER_MAC)]).unwrap(),
+            Some(Step::NvramAddMacaddr)
+        );
+        assert!(with(&[]).is_err());
+        assert!(with(&[("placeholder_mac", "00:11:22:33:44:55")]).is_err());
+        assert!(with(&[("placeholder_mac", PLACEHOLDER_MAC), ("nvram", "nvram")]).is_err());
+    }
+
+    #[test]
+    fn builds_a_wifi_nvram_with_the_placeholder_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let nvram = b"boardtype=0x1\n";
+        store.put(&Key::Sha256(sha256(nvram)), nvram).unwrap();
+        let built = b"boardtype=0x1\nmacaddr=02:00:00:00:00:00\n";
+        let recipe = recipe(
+            &[("second.txt", nvram)],
+            vec![output(
+                "lib/firmware/brcm/brcmfmac4329-sdio.txt",
+                built,
+                vec![step(
+                    "nvram-add-macaddr@1",
+                    Some("second.txt"),
+                    &[("placeholder_mac", PLACEHOLDER_MAC)],
+                )],
+            )],
+        );
+        let board = board(dir.path());
+        let root = dir.path().join("out");
+        Plan::new(&recipe)
+            .unwrap()
+            .build(&mut Inputs::new(&store, &board, &recipe), &root)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("lib/firmware/brcm/brcmfmac4329-sdio.txt")).unwrap(),
+            built
+        );
     }
 
     #[test]

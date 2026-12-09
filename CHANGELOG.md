@@ -7,6 +7,14 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- Firmware recipes can add the placeholder Wi-Fi address to a text NVRAM
+  that has none (`nvram-add-macaddr@1`), for the iPad 2's BCM4329, whose
+  firmware never brings Wi-Fi up without it.
+
 ## [0.4.2] - 2026-12-09
 
 ### Installer and launcher
