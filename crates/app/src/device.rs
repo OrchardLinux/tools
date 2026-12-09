@@ -53,7 +53,7 @@ enum Button {
 fn pressed(sequence: Option<Sequence>, model: Model) -> &'static [Button] {
     match (sequence, model) {
         (None, _) => &[],
-        (Some(Sequence::HomePower), Model::IpadHome | Model::Ipod) => &[Button::Home, Button::Top],
+        (Some(Sequence::HomePower), Model::IpadHome | Model::Ipod | Model::AppleTv) => &[Button::Home, Button::Top],
         (Some(Sequence::HomePower), _) => &[Button::Home, Button::Side],
         (Some(Sequence::VolumeDownSide), _) => &[Button::VolumeDown, Button::Side],
         (Some(Sequence::VolumeSequence), Model::IpadNoHome) => &[Button::VolumeUp, Button::VolumeDown, Button::Top],
@@ -125,7 +125,7 @@ fn glyph(glyph: Glyph, left: f32, width: f32, step: usize) -> Option<Div> {
 fn shadow(model: Model, left: f32, width: f32) -> Div {
     const MARGIN: f32 = 80.;
     let name = match model {
-        Model::IpadHome | Model::Ipod => "ipad-home",
+        Model::IpadHome | Model::Ipod | Model::AppleTv => "ipad-home",
         Model::IpadNoHome => "ipad-no-home",
         Model::IphoneHome => "iphone-home",
         Model::IphoneNoHome => "iphone-no-home",
@@ -204,7 +204,7 @@ pub fn screen_only(view: &DeviceView, seconds: f32) -> Div {
     // Inside the body, the screen sits within its 1 px border: one more.
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x + 1., y + 16. + 1., w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (left, width) = match view.model {
-        Model::IpadHome | Model::Ipod => {
+        Model::IpadHome | Model::Ipod | Model::AppleTv => {
             frame = frame.child(screen(15. + 17., 33., 226., 301., 1.));
             (15., 260.)
         }
@@ -284,7 +284,7 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     };
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x, y, w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (body_left, body_width) = match view.model {
-        Model::IpadHome | Model::Ipod => {
+        Model::IpadHome | Model::Ipod | Model::AppleTv => {
             frame = frame.child(shadow(Model::IpadHome, 15., 260.));
             frame = frame
                 .child(

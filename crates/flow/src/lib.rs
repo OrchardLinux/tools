@@ -39,6 +39,9 @@ pub enum Model {
     /// iPod touch: named as such, drawn as the iPad with a Home button,
     /// whose buttons (Home and Top) it has.
     Ipod,
+    /// Apple TV: named as such, with tvOS. Drawn as the iPad with a Home
+    /// button until it has a drawing of its own.
+    AppleTv,
 }
 
 /// The DFU button sequence; the tabs on the waiting screen.
@@ -1210,42 +1213,70 @@ pub fn start_stage(lines: &[String]) -> Option<&'static str> {
 }
 
 /// The kind of device on the cable (0 iPad, 1 iPhone, 2 not known yet, 3
-/// iPod touch), for the words: set whenever the flow knows its device.
+/// iPod touch, 4 Apple TV), for the words: set whenever the flow knows its
+/// device.
 static DEVICE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 pub fn set_device_model(model: Model) {
     let kind = match model {
         Model::IphoneHome | Model::IphoneNoHome => 1,
         Model::Ipod => 3,
+        Model::AppleTv => 4,
         Model::IpadHome | Model::IpadNoHome => 0,
     };
     DEVICE_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// "iPad", "iPhone" or "iPod touch".
+/// "iPad", "iPhone", "iPod touch" or "Apple TV".
 pub fn device_word() -> &'static str {
     match DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
         1 => "iPhone",
         3 => "iPod touch",
+        4 => "Apple TV",
         _ => "iPad",
     }
 }
 
-/// "iPadOS" or "iOS".
+/// "iPadOS", "iOS" or "tvOS".
 pub fn device_os() -> &'static str {
-    if matches!(DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed), 1 | 3) { "iOS" } else { "iPadOS" }
+    match DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+        1 | 3 => "iOS",
+        4 => "tvOS",
+        _ => "iPadOS",
+    }
 }
 
+/// Whether the device on the cable has a Lock Screen to unlock (an Apple TV
+/// has none).
+pub fn device_locks() -> bool {
+    DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) != 4
+}
+
+/// What an Apple TV, which has no Lock Screen, leaves out of the sentences
+/// about unlocking: those words dropped, nothing said in their place.
+const WITHOUT_LOCK_SCREEN: &[(&str, &str)] = &[
+    (" and unlock your iPad when the Lock Screen appears", ""),
+    ("the Lock Screen or Home Screen", "the Home Screen"),
+    ("Unlock your iPad and tap Trust, so the installer can restart it.", ""),
+];
+
 /// TEXT for the device kind: iPad words, or iPhone (kind 1) or iPod touch
-/// (kind 3) and iOS.
+/// (kind 3) and iOS, or Apple TV and tvOS (kind 4).
 fn words_for(kind: u8, text: &str) -> String {
     // Before a device is known it is "your device" (and its system iOS).
     let (word, os) = match kind {
         1 => ("iPhone", "iOS"),
         3 => ("iPod touch", "iOS"),
+        4 => ("Apple TV", "tvOS"),
         2 => ("device", "iOS"),
         _ => ("iPad", "iPadOS"),
     };
+    let mut text = text.to_owned();
+    if kind == 4 {
+        for (locked, plain) in WITHOUT_LOCK_SCREEN {
+            text = text.replace(locked, plain);
+        }
+    }
     text.replace("iPadOS", "\u{0}").replace("iPad", word).replace('\u{0}', os)
 }
 
@@ -2552,5 +2583,17 @@ mod device_words {
         assert_eq!(words_for(1, "Your iPad restarts into iPadOS."), "Your iPhone restarts into iOS.");
         assert_eq!(words_for(0, "Your iPad restarts into iPadOS."), "Your iPad restarts into iPadOS.");
         assert_eq!(words_for(3, "Reconnect the cable at your iPad. iPadOS starts."), "Reconnect the cable at your iPod touch. iOS starts.");
+        assert_eq!(words_for(4, "Reconnect the cable at your iPad. iPadOS starts."), "Reconnect the cable at your Apple TV. tvOS starts.");
+        // An Apple TV has no Lock Screen: the words about it are dropped.
+        assert_eq!(
+            words_for(4, "Your iPad hasn't answered yet. If it shows the Lock Screen or Home Screen and nothing happens, start over."),
+            "Your Apple TV hasn't answered yet. If it shows the Home Screen and nothing happens, start over."
+        );
+        assert_eq!(words_for(4, "Leave it connected and unlock your iPad when the Lock Screen appears."), "Leave it connected.");
+        assert_eq!(words_for(4, "Unlock your iPad and tap Trust, so the installer can restart it."), "");
+        assert_eq!(
+            words_for(0, "Your iPad hasn't answered yet. If it shows the Lock Screen or Home Screen and nothing happens, start over."),
+            "Your iPad hasn't answered yet. If it shows the Lock Screen or Home Screen and nothing happens, start over."
+        );
     }
 }

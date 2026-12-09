@@ -408,6 +408,7 @@ pub(crate) fn kind(device: &Device) -> (&'static str, &'static str) {
         Model::IpadHome | Model::IpadNoHome => ("iPad", "iPadOS"),
         Model::IphoneHome | Model::IphoneNoHome => ("iPhone", "iOS"),
         Model::Ipod => ("iPod touch", "iOS"),
+        Model::AppleTv => ("Apple TV", "tvOS"),
     }
 }
 
@@ -1169,7 +1170,7 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         }
         (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {
-            let rows: Vec<(String, String)> = devices.iter().map(|s| (s.device.name.clone(), mode_word(s.mode).unwrap_or(if matches!(s.device.model, Model::IpadHome | Model::IpadNoHome) { "iPadOS" } else { "iOS" }).to_owned())).collect();
+            let rows: Vec<(String, String)> = devices.iter().map(|s| (s.device.name.clone(), mode_word(s.mode).unwrap_or(self::kind(&s.device).1).to_owned())).collect();
             several(&rows, installer.app, None, installer.started.elapsed().as_secs_f32()).into_any_element()
         }
         // Not drawn yet: the screen's name, so the flow can be followed.

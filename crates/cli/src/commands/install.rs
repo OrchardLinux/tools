@@ -249,13 +249,14 @@ fn ios_answer(version: &str) -> Option<orchard_flow::OsVersion> {
     Some(if major < 15 { orchard_flow::OsVersion::Below15 } else { orchard_flow::OsVersion::AtLeast15 })
 }
 
-/// "iPad", "iPhone" or "iPod touch".
+/// "iPad", "iPhone", "iPod touch" or "Apple TV".
 fn kind_of(device: &orchard_flow::Device) -> &'static str {
     use orchard_flow::Model;
     match device.model {
         Model::IpadHome | Model::IpadNoHome => "iPad",
         Model::IphoneHome | Model::IphoneNoHome => "iPhone",
         Model::Ipod => "iPod touch",
+        Model::AppleTv => "Apple TV",
     }
 }
 
@@ -1276,7 +1277,9 @@ impl Shared {
         }
         if slow && !self.slow_said {
             self.slow_said = true;
-            out.event(json!({"event": "needs", "action": "unlock"}));
+            if orchard_flow::device_locks() {
+                out.event(json!({"event": "needs", "action": "unlock"}));
+            }
             out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. If it shows the Lock Screen or Home Screen and nothing happens, start over."));
             self.offer_retry(out, "start over");
         }
@@ -1315,7 +1318,8 @@ impl Shared {
             return;
         }
         // Locked, or not trusted yet: the installer keeps asking meanwhile.
-        if flow.enter_problem.is_some() && !from_linux && !self.trust_said {
+        // An Apple TV has no Lock Screen to unlock: nothing to say.
+        if flow.enter_problem.is_some() && !from_linux && !self.trust_said && orchard_flow::device_locks() {
             self.trust_said = true;
             out.event(json!({"event": "needs", "action": "unlock"}));
             out.warn(orchard_flow::for_device("Unlock your iPad and tap Trust, so the installer can restart it."));
