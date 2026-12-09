@@ -79,6 +79,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   # Every program a release carries, the app's and the command line's.
+  # Orchard-macOS.zip only for apps up to 0.4.1 (packaging/build-macos.sh).
   PROGRAMS: >-
     Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip
     Orchard-linux-x86_64.tar.gz Orchard-linux-aarch64.tar.gz
@@ -396,10 +397,10 @@ jobs:
         run: ios-installer/build-simulator.sh --check-layout
 
   # Only when these sources' companion isn't published yet (companion/, the
-  # pinned resize-apfs commit, the fonts it carries): built, then added to
-  # the `companion` release under its source key's name. A name published
-  # once is never replaced (no --clobber): a run that finds it there takes
-  # that one. Runs beside the program builds; only packaging waits for it.
+  # pinned resize-apfs commit and Xcode, the fonts it carries): built, then
+  # added to the `companion` release under its source key's name. A name
+  # published once is never replaced (no --clobber): a run that finds it
+  # there takes that one. Runs beside the program builds; only packaging waits for it.
   companion:
     name: Build the iPad companion
     needs: plan
@@ -420,9 +421,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read the pinned resize-apfs commit
+      - name: Read the pinned resize-apfs commit and Xcode
         id: pin
-        run: echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
+          echo "xcode=$(sed -n 's/^XCODE=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -434,7 +437,9 @@ jobs:
       - name: Build
         env:
           RESIZE_APFS: ${{ github.workspace }}/resize-apfs
+          DEVELOPER_DIR: /Applications/Xcode_${{ steps.pin.outputs.xcode }}.app/Contents/Developer
         run: |
+          xcodebuild -version
           brew install ldid
           command -v zstd >/dev/null || brew install zstd
           companion/build.sh

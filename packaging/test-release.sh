@@ -4,7 +4,9 @@
 #   crates' versions in Cargo.lock, CHANGELOG.md) keeps the key, so the
 #   release promotes the nightly; a change to a source changes it. An
 #   install script's change keeps the programs' key (they are published
-#   again, not compiled); the companion's changes its key and the programs'.
+#   again, not compiled), as does a workflow change outside its build steps
+#   or in their comments; a build step's change changes it. The companion's
+#   changes its key and the programs'.
 # - promote.sh (macOS): every program, the app and its archives of a nightly get the
 #   version in its slot and Info.plist, signatures stay valid, and a file
 #   that doesn't match the nightly's checksums stops it.
@@ -17,8 +19,9 @@ trap 'rm -rf "$work"' EXIT
 # build-key.sh in a repository of this one's manifests, changelog and a source.
 repo=$work/repo
 mkdir -p "$repo/packaging" "$repo/crates/cli/src"
-mkdir -p "$repo/companion"
-for file in Cargo.toml Cargo.lock CHANGELOG.md install.sh packaging/build-key.sh crates/cli/src/main.rs companion/build.sh; do
+mkdir -p "$repo/companion" "$repo/.github/workflows"
+for file in Cargo.toml Cargo.lock CHANGELOG.md install.sh packaging/build-key.sh crates/cli/src/main.rs companion/build.sh \
+  .github/workflows/release.yml; do
   cp "$here/../$file" "$repo/$file"
 done
 git -C "$repo" init -q && git -C "$repo" add -A
@@ -38,6 +41,15 @@ grep -q '"99.0.0"' "$repo/Cargo.lock"
 echo '# changed' >> "$repo/install.sh"
 [[ "$(commit install)" != "$base" ]] || { echo 'an install script change kept the build key' >&2; exit 1; }
 [[ "$(part programs)" == "$programs" && "$(part companion)" == "$companion" ]] || { echo "an install script change changed the programs' key" >&2; exit 1; }
+workflow=$repo/.github/workflows/release.yml
+sed -i.bak -e 's/^\(    timeout-minutes: \)5$/\16/' -e 's/^\(    # Built for an explicit target\)/\1 (changed)/' "$workflow"
+rm "$workflow.bak" && [[ "$(git -C "$repo" diff --numstat | cut -f1)" == 2 ]]
+commit workflow >/dev/null
+[[ "$(part programs)" == "$programs" ]] || { echo "a workflow change outside the build steps changed the programs' key" >&2; exit 1; }
+sed -i.bak 's|packaging/ci-build.sh |packaging/ci-build.sh --changed |' "$workflow" && rm "$workflow.bak"
+commit build-step >/dev/null
+[[ "$(part programs)" != "$programs" ]] || { echo "a build step's change kept the programs' key" >&2; exit 1; }
+programs=$(part programs)
 echo '# changed' >> "$repo/companion/build.sh"
 commit companion >/dev/null
 [[ "$(part companion)" != "$companion" ]] || { echo "a companion change kept its key" >&2; exit 1; }

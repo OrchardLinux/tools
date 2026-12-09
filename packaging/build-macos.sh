@@ -8,7 +8,9 @@
 # the window when Finder or the Dock start it without arguments.
 # The release publishes one per kind of Mac, Orchard-macOS-arm64.zip and
 # Orchard-macOS-x86_64.zip, and the universal Orchard-macOS.zip that apps
-# from before that split update through.
+# up to 0.4.1 update through (0.4.2 on take their own). It goes in the first
+# release after 2027-03-01: an older app not started by then is installed
+# again with install.sh.
 # Orchard's own version (the workspace's), also in out/generic/VERSION.
 #   packaging/build-macos.sh ZIP PROGRAM
 set -euo pipefail

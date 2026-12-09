@@ -16,13 +16,15 @@
 # changed:
 # - programs: what the compiled programs and the app bundles are made of
 #   (the sources, the vendored crates, the toolchain, the build and bundle
-#   scripts, the icons, and the companion, whose pin packaging writes into
-#   them). The same as the nightly's (PROGRAMS-KEY): its programs are
-#   published again instead of compiled. Not the install scripts, the
-#   workflow or the tests: those reach no program.
+#   scripts, the icons, the companion, whose pin packaging writes into
+#   them, and of the workflow its env block and build jobs, from `macos:` to
+#   the nightly's "Take the nightly's programs", less comments and blank
+#   lines). The same as the nightly's (PROGRAMS-KEY): its programs are
+#   published again instead of compiled. Not the install scripts, the rest
+#   of the workflow or the tests: those reach no program.
 # - companion: what the iPad companion is built from (companion/, with the
-#   pinned resize-apfs commit in its build.sh, the fonts it carries and its
-#   packing). Its first 16 digits name the published file
+#   pinned resize-apfs commit and Xcode in its build.sh, the fonts it
+#   carries and its packing). Its first 16 digits name the published file
 #   (orchard-companion-<key>.tar.zst), built once per key.
 # The programs key covers the companion's, so a build key names exactly one
 # companion.
@@ -50,6 +52,13 @@ git rev-parse --verify --quiet "$commit^{commit}" >/dev/null || { echo "build-ke
   if [[ $part == all ]]; then echo 'orchard tools build key 1'; else echo "orchard tools $part key 1"; fi
   # Every file by its blob hash and mode.
   git ls-tree -r "$commit" -- "${paths[@]}"
+  if [[ $part == programs ]]; then
+    git show "$commit:.github/workflows/release.yml" | awk '
+      /^env:/ || /^  macos:$/ { on = 1; seen++ }
+      /^jobs:/ || /- name: Take the nightly.s programs$/ { on = 0 }
+      on && !/^[[:space:]]*(#|$)/ { print }
+      END { if (seen != 2) { print "build-key.sh: the workflow has no env block or macos job" > "/dev/stderr"; exit 1 } }'
+  fi
   if [[ -n $manifests ]]; then
     # The manifests, less the workspace's version and the workspace crates'.
     git show "$commit:Cargo.toml" | sed '/^\[workspace\.package\]/,/^\[/{/^version = /d;}'
