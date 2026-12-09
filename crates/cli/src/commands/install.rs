@@ -1874,6 +1874,16 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             return finish(&mut out, exit, "kernel", &e.to_string());
         }
     };
+    // An install starts from the device's own iOS: a device that runs
+    // m1n1's proxy (where a start ended) or the installed system goes back
+    // there first, instead of the run waiting for someone to restart it.
+    if args.disk.is_none() && !args.demo {
+        if let Some(usb) = running_ours(global) {
+            if let Some(code) = restart_running(global, &mut out, &usb, "the install") {
+                return code;
+            }
+        }
+    }
     catch_interrupts();
     // The orchard given, from the start (Options sent later can't change it).
     let given = flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
@@ -2959,19 +2969,33 @@ fn linux_running(global: &Global, args: &LaunchArgs, out: &mut Out, usb: &orchar
         out.sub("To start another entry: orchard launch --entry ID (it restarts the system first).");
         return Some(finish(out, Exit::Done, "done", ""));
     }
+    restart_running(global, out, usb, "the launch")
+}
+
+/// Takes a device that runs something of ours back to its own iOS before a
+/// run that starts from there: m1n1's proxy through its restart, the
+/// installed system with `sudo systemctl reboot` over SSH. None when it
+/// restarts and `what` goes on; else the run ends with why.
+fn restart_running(global: &Global, out: &mut Out, usb: &orchard_usb::Device, what: &str) -> Option<ExitCode> {
+    if usb.mode == orchard_usb::Mode::M1n1 {
+        out.ok(format!("The device waits in m1n1's proxy: restarting it into iOS; {what} goes on from there"));
+        orchard_runtime::launcher::restart_at(usb);
+        wait_gone(&usb.location, orchard_usb::Mode::M1n1, Duration::from_secs(15));
+        return None;
+    }
     out.warn(format!("{} is running on it: restarting it into iOS first", orchard_flow::system_name()));
-    if let Err(why) = restart_linux(global, out.term.tty) {
+    let failed = |out: &mut Out, why: &str| {
         out.fail(format!("It could not be restarted: {why}"));
         out.sub("Restart it from its menu, then run this again.");
-        return Some(finish(out, Exit::Failed, "linux-running", &why));
+        Some(finish(out, Exit::Failed, "linux-running", why))
+    };
+    if let Err(why) = restart_linux(global, out.term.tty) {
+        return failed(out, &why);
     }
     if !wait_gone(&usb.location, orchard_usb::Mode::Linux, Duration::from_secs(90)) {
-        let why = "it did not restart within 90 s";
-        out.fail(format!("It could not be restarted: {why}"));
-        out.sub("Restart it from its menu, then run this again.");
-        return Some(finish(out, Exit::Failed, "linux-running", why));
+        return failed(out, "it did not restart within 90 s");
     }
-    out.ok("It restarts; the launch goes on once iOS is up");
+    out.ok(format!("It restarts; {what} goes on once iOS is up"));
     None
 }
 

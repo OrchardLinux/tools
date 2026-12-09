@@ -128,7 +128,13 @@ newer release is out.
   or later, or 12 to 14; `--ios VERSION` answers that.
 - **In pwned DFU mode**: the install comes next. With `--split` the run asks
   for a normal restart first, since resizing needs iPadOS.
-- **Running Linux, or in a loader**: the run says how to restart it normally
+- **Waiting in m1n1's proxy** (where a start ended): the run restarts it
+  into its own system and goes on from there.
+- **Running the installed system**: the run restarts it into its own system
+  first (`sudo systemctl reboot` over SSH, as the user the install let this
+  computer sign in as; at a terminal sudo may ask that user's password) and
+  goes on from there. Where that fails it ends with the reason.
+- **In another loader** (Pongo): the run says how to restart it normally
   and goes on once it runs iPadOS.
 - **A device that needs a board of its own to start** (iPhone XR and the
   other A12 devices): the run says so, and later waits for the
