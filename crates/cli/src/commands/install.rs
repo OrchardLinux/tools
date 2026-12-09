@@ -267,7 +267,7 @@ fn helper_steps(helper: Option<orchard_flow::Helper>) -> (&'static [&'static str
 
 /// The flow's Options from the flags; None when none of them was given, so
 /// the environment's switches count as before.
-fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool, kloader: bool) -> Result<Option<orchard_flow::Options>, String> {
+fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool, kloader: bool) -> Result<Option<orchard_flow::Options>, String> {
     use orchard_flow::Palera1n;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let orchard = match (orchard, env("ORCHARD_VERSION")) {
@@ -275,7 +275,7 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard
         (None, Some(text)) => Some(parse_orchard(&text).map_err(|e| format!("ORCHARD_VERSION: {e}"))?),
         (None, None) => None,
     };
-    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && orchard.is_none() && kloader {
+    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && orchard.is_none() && boot.is_none() && kloader {
         return Ok(None);
     }
     let helper = match access {
@@ -291,8 +291,10 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard
         helper,
         // The route named with --boot (or its short forms, or ORCHARD_BOOT):
         // the flow has to know it too, since it decides by it whether other
-        // devices on USB hold a start up (the ibss route is addressed).
-        start: orchard_runtime::flags::chosen_boot().or_else(|| env("ORCHARD_BOOT")).and_then(|b| match b.as_str() {
+        // devices on USB hold a start up (the ibss route is addressed), and
+        // which tool it fetches: on a board whose default is ibss,
+        // --palera1n must reach the flow as much as the start.
+        start: boot.map(str::to_owned).or_else(orchard_runtime::flags::chosen_boot).or_else(|| env("ORCHARD_BOOT")).and_then(|b| match b.as_str() {
             "ibss" => Some(orchard_flow::Start::Ibss),
             "checkra1n" => Some(orchard_flow::Start::Checkra1n),
             "palera1n" => Some(orchard_flow::Start::Palera1n),
@@ -1897,7 +1899,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
     catch_interrupts();
     // The orchard given, from the start (Options sent later can't change it).
-    let given = flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
+    let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
     let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
     // A system by its name: which of its channels, asked where it has more than one.
     let system = named_system(args).map(|id| {
@@ -1939,7 +1941,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    match flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu, !args.kdfu.no_kloader) {
+    match flow_options(args.access.as_deref(), args.boot.as_deref().or(args.short.route()), &args.tool, args.orchard.as_ref(), args.busy_cpu, !args.kdfu.no_kloader) {
         Ok(Some(options)) => send(Event::SetOptions(options)),
         Ok(None) => {}
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
@@ -3204,7 +3206,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         // starts only the entry it names.
         send(Event::AskEntry);
     }
-    if let Ok(Some(options)) = flow_options(None, &args.tool, None, args.busy_cpu, !args.kdfu.no_kloader) {
+    if let Ok(Some(options)) = flow_options(None, args.boot.as_deref().or(args.short.route()), &args.tool, None, args.busy_cpu, !args.kdfu.no_kloader) {
         send(Event::SetOptions(options));
     }
     let mut shared = Shared::new(App::Launcher, args.wait, global);
@@ -3660,17 +3662,21 @@ mod tests {
     #[test]
     fn the_flags_are_the_windows_options() {
         let tool = |palera1n_version: Option<&str>, port_reset| ToolFlags { palera1n_version: palera1n_version.map(str::to_owned), port_reset };
-        assert!(flow_options(None, &tool(None, None), None, true, true).unwrap().is_none());
-        let o = flow_options(None, &tool(None, None), None, false, false).unwrap().unwrap();
+        assert!(flow_options(None, None, &tool(None, None), None, true, true).unwrap().is_none());
+        let o = flow_options(None, None, &tool(None, None), None, false, false).unwrap().unwrap();
         assert!(!o.kloader, "--no-kloader");
-        let o = flow_options(Some("dopamine"), &tool(Some("2.4"), Some(0)), None, false, true).unwrap().unwrap();
+        let o = flow_options(Some("dopamine"), None, &tool(Some("2.4"), Some(0)), None, false, true).unwrap().unwrap();
         assert!(o.kloader);
         assert_eq!((o.helper, o.palera1n, o.port_reset), (Some(orchard_flow::Helper::Dopamine), orchard_flow::Palera1n::Two, None));
-        let o = flow_options(Some("checkra1n"), &tool(Some("3"), Some(15)), None, true, true).unwrap().unwrap();
+        let o = flow_options(Some("checkra1n"), None, &tool(Some("3"), Some(15)), None, true, true).unwrap().unwrap();
         assert_eq!((o.helper, o.palera1n, o.port_reset, o.busy_cpu), (Some(orchard_flow::Helper::Checkra1n), orchard_flow::Palera1n::Three, Some(15), true));
+        // --palera1n alone: the flow starts by it too, not by the board's
+        // default route (ibss on the iPad 5 and the iPhone 7).
+        let o = flow_options(None, Some("palera1n"), &tool(None, None), None, false, true).unwrap().unwrap();
+        assert_eq!(o.start, Some(orchard_flow::Start::Palera1n));
         // --orchard alone is an option of the run, and reads every form.
         let dev = orchard_flow::Orchard::Dev;
-        assert_eq!(flow_options(None, &tool(None, None), Some(&dev), false, true).unwrap().unwrap().orchard, dev);
+        assert_eq!(flow_options(None, None, &tool(None, None), Some(&dev), false, true).unwrap().unwrap().orchard, dev);
         assert_eq!(parse_orchard("latest"), Ok(orchard_flow::Orchard::Latest));
         assert_eq!(parse_orchard("0.3.25"), Ok(orchard_flow::Orchard::Version("v0.3.25".into())));
         assert!(parse_orchard("nightly").is_err());
@@ -3689,9 +3695,9 @@ mod tests {
             let helper = access_helper(route).unwrap_or_else(|| panic!("--access {route} has no helper"));
             assert!(!helpers.contains(&helper), "--access {route} runs as another route");
             helpers.push(helper);
-            assert_eq!(flow_options(Some(route), &tool, None, false, true).unwrap().unwrap().helper, Some(helper));
+            assert_eq!(flow_options(Some(route), None, &tool, None, false, true).unwrap().unwrap().helper, Some(helper));
         }
-        let refused = flow_options(Some("unknown"), &tool, None, false, true).unwrap_err();
+        let refused = flow_options(Some("unknown"), None, &tool, None, false, true).unwrap_err();
         assert!(refused.contains("does not run the unknown access route"), "{refused}");
         use clap::Parser;
         assert!(crate::args::Cli::try_parse_from(["orchard", "install", "--access", "unknown"]).is_err());
@@ -3706,7 +3712,7 @@ mod tests {
         let Ok(crate::args::Command::Install(args)) = parsed else { panic!("--access amethyst does not parse") };
         assert_eq!(args.access.as_deref(), Some("amethyst"));
         let tool = ToolFlags { palera1n_version: None, port_reset: None };
-        assert_eq!(flow_options(Some("amethyst"), &tool, None, false, true).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
+        assert_eq!(flow_options(Some("amethyst"), None, &tool, None, false, true).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
         let (steps, note) = helper_steps(Some(orchard_flow::Helper::Amethyst));
         assert!(!steps.iter().any(|s| s.contains("Developer Mode")));
         assert_eq!(note, "Your iPad restarts once. Open Orchard Installer again when it's back.");

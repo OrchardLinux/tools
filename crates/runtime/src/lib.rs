@@ -127,10 +127,17 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 Some(Access { helper, versions })
             })
             .collect();
-        let boot = all
+        // In preference order: the chip's default routes first, then those
+        // it takes only when asked for (`--palera1n` on a board whose
+        // default is ibss), which a start may still name.
+        let (asked, default): (Vec<_>, Vec<_>) = all
             .offers(Kind::Boot, &chip, None)
             .into_iter()
             .filter(|offer| !offer.route.named && !on_chip(offer.route).is_empty())
+            .partition(|offer| offer.route.asked_only(&chip));
+        let boot = default
+            .into_iter()
+            .chain(asked)
             .filter_map(|offer| match offer.route.name.as_str() {
                 "palera1n" => Some(Start::Palera1n),
                 "checkra1n" => Some(Start::Checkra1n),

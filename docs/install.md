@@ -281,7 +281,9 @@ The same holds for `launch`.
 
 A **boot route** takes the device from DFU mode to the install system. Which
 routes a device has follows from its chip, by `routes.toml` in the board
-data; the first that fits is taken.
+data; the first that fits is taken. A route the data marks `named = true`,
+for the whole route or for a chip's fit, is taken there only when asked
+for (`--boot ROUTE` or its short form, such as `--palera1n`).
 
 | Route | Is |
 | --- | --- |

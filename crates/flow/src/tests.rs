@@ -2645,3 +2645,14 @@ fn a_phone_known_only_by_its_udid_is_found_again_in_kdfu_by_its_board() {
     let (s, e) = update(App::Installer, entering(by_udid), seen(other, UsbMode::PwnedDfu));
     assert!(e.is_empty() && matches!(s, State::EnteringKdfu { .. }));
 }
+
+#[test]
+fn a_board_whose_default_is_ibss_starts_by_it_and_still_takes_palera1n_when_asked() {
+    // routes.toml for the iPad 5 and the iPhone 7: palera1n and checkra1n
+    // are taken there only when asked for, so they come after ibss.
+    let ipad5 = Device { routes: Routes { boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n], ..a10() }, ..ipad6() };
+    assert!(!ipad5.routes.needs_pwned());
+    assert_eq!(rules::start(&Options::default(), &ipad5, false), Some(Start::Ibss));
+    let asked = Options { start: Some(Start::Palera1n), ..Options::default() };
+    assert_eq!(rules::start(&asked, &ipad5, false), Some(Start::Palera1n));
+}
