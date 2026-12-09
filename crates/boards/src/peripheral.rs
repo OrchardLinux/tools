@@ -178,17 +178,12 @@ impl<'a> Plan<'a> {
             if let Check::Pending(_) = output.check {
                 // Its result is what gets measured and pinned, so it may
                 // only be made from inputs that are pinned themselves.
-                let reads = output.steps.iter().flat_map(|step| {
-                    let also = match step.name.as_str() {
-                        "trx-add-nvram@1" => step.params.get("nvram"),
-                        "isp-setfiles-from-dyld-cache@1" => step.params.get("data"),
-                        _ => None,
-                    }
-                    .and_then(|v| v.as_str());
-                    step.input.as_deref().into_iter().chain(also)
-                });
-                for name in reads {
-                    if recipe.inputs.get(name).is_some_and(|input| input.sha256.is_none()) {
+                for name in reads(output) {
+                    if recipe
+                        .inputs
+                        .get(name)
+                        .is_some_and(|input| input.sha256.is_none())
+                    {
                         return Err(Error::new(
                             Code::Format,
                             format!("a pending output reads the unpinned input {name}"),
@@ -240,6 +235,107 @@ impl<'a> Plan<'a> {
             written.push(write(root, dest, &bytes)?);
         }
         Ok(written)
+    }
+}
+
+/// The inputs an output's steps read: each step's input, and the second
+/// input a step names in a parameter.
+fn reads(output: &Output) -> impl Iterator<Item = &str> {
+    output.steps.iter().flat_map(|step| {
+        let also = match step.name.as_str() {
+            "trx-add-nvram@1" => step.params.get("nvram"),
+            "isp-setfiles-from-dyld-cache@1" => step.params.get("data"),
+            _ => None,
+        }
+        .and_then(|v| v.as_str());
+        step.input.as_deref().into_iter().chain(also)
+    })
+}
+
+/// The outputs made from input `name`: those that read it, and those that
+/// read a range input cut from the same system file.
+pub(crate) fn derived_outputs<'r>(recipe: &'r Recipe, name: &str) -> Vec<&'r Output> {
+    let mut names = vec![name];
+    if let Some(catalog::Location::System(path)) = recipe.inputs.get(name).map(|i| &i.location) {
+        names.extend(recipe.inputs.iter().filter_map(|(other, input)| {
+            matches!(&input.location, catalog::Location::SystemRange { path: p, restore: None, .. } if p == path)
+                .then_some(other.as_str())
+        }));
+    }
+    recipe
+        .outputs
+        .iter()
+        .filter(|output| reads(output).any(|read| names.contains(&read)))
+        .collect()
+}
+
+/// Builds every output made from input `name` (see [`derived_outputs`])
+/// from `inputs`, without writing it, and checks each against the recipe's
+/// hash. Gives their destinations when all match; an error naming each one
+/// that doesn't (or isn't pinned, or can't be built by this version)
+/// otherwise, and when no output is made from it at all.
+pub(crate) fn check_derived(
+    recipe: &Recipe,
+    name: &str,
+    inputs: &mut Inputs,
+) -> Result<Vec<String>> {
+    let derived = derived_outputs(recipe, name);
+    if derived.is_empty() {
+        return Err(Error::new(
+            Code::Format,
+            "no firmware file the recipe pins is made from it",
+        ));
+    }
+    let plan = Plan::new(recipe)?;
+    let (mut kernels, mut cameras) = (HashMap::new(), HashMap::new());
+    let mut setfiles = Setfiles::new(&plan.build);
+    let mut wrong = Vec::new();
+    for output in &derived {
+        let dest = output.destination.as_str();
+        let why = if plan.pending.contains(&dest) {
+            Some("its hash is not pinned yet".to_owned())
+        } else if let Some((_, step)) = plan.unsupported.iter().find(|(d, _)| *d == dest) {
+            Some(format!("this version can't run its step {step}"))
+        } else if let Some((_, steps)) = plan.build.iter().find(|(o, _)| o.destination == dest) {
+            match run(
+                output,
+                steps,
+                inputs,
+                &mut kernels,
+                &mut setfiles,
+                &mut cameras,
+            ) {
+                Err(e) => Some(e.to_string()),
+                Ok(bytes) => match &output.check {
+                    Check::Sha256(expected) if sha256(&bytes).eq_ignore_ascii_case(expected) => {
+                        None
+                    }
+                    Check::Sha256(expected) => Some(format!(
+                        "SHA-256 {}, the recipe's is {expected}",
+                        sha256(&bytes)
+                    )),
+                    Check::Pending(_) => Some("its hash is not pinned yet".to_owned()),
+                },
+            }
+        } else {
+            Some("not built".to_owned())
+        };
+        if let Some(why) = why {
+            wrong.push(format!("{dest} ({why})"));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(derived.iter().map(|o| o.destination.clone()).collect())
+    } else {
+        Err(Error::new(
+            Code::Format,
+            format!(
+                "{} of the {} firmware files made from it don't match the recipe: {}",
+                wrong.len(),
+                derived.len(),
+                wrong.join("; ")
+            ),
+        ))
     }
 }
 

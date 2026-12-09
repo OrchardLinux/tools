@@ -74,6 +74,14 @@ pub trait DeviceFiles {
     /// The file at the absolute `path` on the device, refusing more than
     /// `limit` bytes. Its hash is checked by the caller.
     fn read(&mut self, path: &str, limit: u64) -> Result<Vec<u8>>;
+
+    /// The file's SHA-256 (lower-case hex) as the device itself computes
+    /// it, for checking a copy against; `None` when the device has no tool
+    /// for it.
+    fn sha256(&mut self, path: &str) -> Result<Option<String>> {
+        let _ = path;
+        Ok(None)
+    }
 }
 
 /// The largest input copied from a device: the dyld shared cache.
@@ -81,8 +89,12 @@ pub const MAX_DEVICE_FILE: u64 = 1 << 30;
 
 /// Copies the board's peripheral inputs that have a device path and a
 /// SHA-256, and that the cache lacks, from `device` into the cache. Each
-/// file is checked against the recipe: a wrong one ends it with an error
-/// naming it; one the device can't give is reported and left to the IPSW.
+/// copy is checked against the device's own hash of the file (made again
+/// once when they differ), then against the recipe: a file that isn't the
+/// recipe's is taken only when every output made from it matches the
+/// recipe, and kept under its own hash; otherwise it ends the copy with an
+/// error naming it and those outputs. One the device can't give is
+/// reported and left to the IPSW.
 pub fn copy_device_inputs(
     data: &Path,
     cache: Option<&Path>,

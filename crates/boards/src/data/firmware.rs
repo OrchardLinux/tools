@@ -94,6 +94,9 @@ pub struct Inputs<'a> {
     firmware: HashMap<String, Firmware>,
     /// The device's own iOS, for inputs with a device path.
     device: Option<&'a mut dyn DeviceFiles>,
+    /// A device's file being tried in place of the recipe's input of that
+    /// name, while the outputs made from it are checked.
+    trial: HashMap<String, Vec<u8>>,
 }
 
 /// An input's bytes, and whether they came from the cache.
@@ -117,13 +120,24 @@ pub enum Copied {
     Cached,
     /// Copied now, this many bytes, and its hash checked.
     Now(u64),
+    /// Copied now, this many bytes with this SHA-256, which is not the
+    /// recipe's (the device's iOS changed the file); taken because every
+    /// one of the `outputs` firmware files made from it matches the recipe.
+    Differs {
+        bytes: u64,
+        sha256: String,
+        outputs: usize,
+    },
     /// The device couldn't give it (why): the IPSW is tried when it's built.
     Failed(String),
 }
 
 /// What asking the device for an input gave.
 enum FromDevice {
-    Got(Vec<u8>),
+    /// Its bytes, kept in the cache already, and the SHA-256 they were
+    /// kept under: the recipe's, or, for a file the device's iOS changed,
+    /// their own (see [`Inputs::differing`]).
+    Got(Vec<u8>, String),
     /// No device, no device path, or no hash to check it against.
     NotAsked,
     /// Not readable there.
@@ -138,6 +152,7 @@ impl<'a> Inputs<'a> {
             recipe,
             firmware: HashMap::new(),
             device: None,
+            trial: HashMap::new(),
         }
     }
 
@@ -170,7 +185,16 @@ impl<'a> Inputs<'a> {
             // from and its place in it.
             None => Key::Origin(format!("ipsw {}, {}", ipsw.sha256, input.location)),
         };
-        if let Some(bytes) = self.store.get(&key)? {
+        if let Some(bytes) = self.trial.get(name) {
+            if bytes.len() as u64 > limit {
+                return Err(Error::new(Code::TooLarge, "input exceeds size limit").context(name));
+            }
+            return Ok(Fetched {
+                bytes: bytes.clone(),
+                cached: false,
+            });
+        }
+        if let Some(bytes) = self.stored(name, input, &key)? {
             if bytes.len() as u64 > limit {
                 return Err(
                     Error::new(Code::TooLarge, "cached input exceeds size limit").context(name),
@@ -192,7 +216,12 @@ impl<'a> Inputs<'a> {
             return fresh(self.store, bytes);
         }
         let device_failed = match self.ask_device(name, input, limit)? {
-            FromDevice::Got(bytes) => return fresh(self.store, bytes),
+            FromDevice::Got(bytes, _) => {
+                return Ok(Fetched {
+                    bytes,
+                    cached: false,
+                })
+            }
             FromDevice::NotAsked => None,
             FromDevice::Failed(why) => Some(why),
         };
@@ -241,7 +270,8 @@ impl<'a> Inputs<'a> {
 
     /// Copies every input with a device path and a hash that the cache
     /// lacks from the device into the cache (see [`Copied`]). A file whose
-    /// hash is wrong ends it with an error naming the file.
+    /// hash is wrong, and that doesn't make every output the recipe makes
+    /// from it, ends it with an error naming the file and those outputs.
     pub fn copy_from_device(&mut self, limit: u64) -> Result<Vec<DeviceCopy>> {
         let recipe = self.recipe;
         let mut done = Vec::new();
@@ -249,14 +279,21 @@ impl<'a> Inputs<'a> {
             let (Some(path), Some(hex)) = (&input.device, &input.sha256) else {
                 continue;
             };
-            let copied = if self.store.get(&Key::Sha256(hex.clone()))?.is_some() {
+            let copied = if self
+                .stored(name, input, &Key::Sha256(hex.clone()))?
+                .is_some()
+            {
                 Copied::Cached
             } else {
                 match self.ask_device(name, input, limit)? {
-                    FromDevice::Got(bytes) => {
-                        self.store.put(&Key::Sha256(hex.clone()), &bytes)?;
+                    FromDevice::Got(bytes, kept) if kept.eq_ignore_ascii_case(hex) => {
                         Copied::Now(bytes.len() as u64)
                     }
+                    FromDevice::Got(bytes, kept) => Copied::Differs {
+                        bytes: bytes.len() as u64,
+                        sha256: kept,
+                        outputs: crate::peripheral::derived_outputs(recipe, name).len(),
+                    },
                     FromDevice::Failed(why) => Copied::Failed(why.to_string()),
                     FromDevice::NotAsked => Copied::Failed("no device to copy it from".into()),
                 }
@@ -275,7 +312,10 @@ impl<'a> Inputs<'a> {
         let mut missing = Vec::new();
         for (name, input) in &self.recipe.inputs {
             if let (Some(_), Some(hex)) = (&input.device, &input.sha256) {
-                if self.store.get(&Key::Sha256(hex.clone()))?.is_none() {
+                if self
+                    .stored(name, input, &Key::Sha256(hex.clone()))?
+                    .is_none()
+                {
                     missing.push(name.clone());
                 }
             }
@@ -283,15 +323,60 @@ impl<'a> Inputs<'a> {
         Ok(missing)
     }
 
-    /// The input from the device, checked against its hash. A wrong file is
-    /// an error; one the device can't give is [`FromDevice::Failed`].
+    /// The cached input under `key`; for an input with a device path, else
+    /// the device's own file taken in its place earlier (see
+    /// [`Inputs::differing`]).
+    fn stored(&self, name: &str, input: &Input, key: &Key) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.store.get(key)? {
+            return Ok(Some(bytes));
+        }
+        let Some(origin) = self.differing(name, input) else {
+            return Ok(None);
+        };
+        let Some(hex) = self.store.get(&Key::Origin(origin))? else {
+            return Ok(None);
+        };
+        let hex = String::from_utf8_lossy(&hex).trim().to_ascii_lowercase();
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        self.store.get(&Key::Sha256(hex))
+    }
+
+    /// The cache key of the note that names the SHA-256 of a device's file
+    /// taken in place of the recipe's input `name`. It covers the input's
+    /// recipe hash and every output made from it with its hash, so a recipe
+    /// that changes either checks the file anew.
+    fn differing(&self, name: &str, input: &Input) -> Option<String> {
+        let (Some(_), Some(expected)) = (&input.device, &input.sha256) else {
+            return None;
+        };
+        let outputs: Vec<String> = crate::peripheral::derived_outputs(self.recipe, name)
+            .iter()
+            .map(|o| format!("{}={:?}", o.destination, o.check))
+            .collect();
+        Some(format!(
+            "device file for input {name} (recipe sha256 {}), outputs {}",
+            expected.to_ascii_lowercase(),
+            sha256(outputs.join("\n").as_bytes())
+        ))
+    }
+
+    /// The input from the device, checked against its hash, and kept in the
+    /// cache. A device's iOS may have changed a file (a jailbroken one
+    /// rebuilds its dyld cache): one whose hash isn't the recipe's is taken
+    /// only when every output the recipe makes from it comes out with the
+    /// recipe's hash, and is kept under its own hash; otherwise it is an
+    /// error naming the outputs that differ. One the device can't give is
+    /// [`FromDevice::Failed`].
     fn ask_device(&mut self, name: &str, input: &Input, limit: u64) -> Result<FromDevice> {
-        let (Some(path), Some(expected), Some(device)) =
-            (&input.device, &input.sha256, self.device.as_deref_mut())
-        else {
+        let (Some(path), Some(expected)) = (&input.device, &input.sha256) else {
             return Ok(FromDevice::NotAsked);
         };
-        let bytes = match device.read(path, limit) {
+        let Some(device) = self.device.as_deref_mut() else {
+            return Ok(FromDevice::NotAsked);
+        };
+        let bytes = match read_checked(device, path, limit).context(format!("input {name}"))? {
             Ok(bytes) => bytes,
             Err(e) => {
                 return Ok(FromDevice::Failed(
@@ -300,20 +385,36 @@ impl<'a> Inputs<'a> {
             }
         };
         let actual = sha256(&bytes);
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(Error::new(
+        if actual.eq_ignore_ascii_case(expected) {
+            self.store.put(&Key::Sha256(actual.clone()), &bytes)?;
+            return Ok(FromDevice::Got(bytes, actual));
+        }
+        self.trial.insert(name.to_owned(), bytes);
+        let checked = crate::peripheral::check_derived(self.recipe, name, self);
+        let bytes = self.trial.remove(name).unwrap_or_default();
+        match checked {
+            Ok(_) => {
+                self.store.put(&Key::Sha256(actual.clone()), &bytes)?;
+                if let Some(origin) = self.differing(name, input) {
+                    self.store.put(&Key::Origin(origin), actual.as_bytes())?;
+                }
+                Ok(FromDevice::Got(bytes, actual))
+            }
+            Err(e) => Err(Error::new(
                 Code::Format,
-                format!("{path} on the device has SHA-256 {actual}, the recipe expects {expected}"),
+                format!(
+                    "{path} on the device has SHA-256 {actual}, the recipe expects {expected}, and it can't be used in its place: {}",
+                    e.message
+                ),
             )
             .context(format!("input {name}"))
-            .hint("the device's iOS is not the version the recipe was made from, or the file was changed there"));
+            .hint("the device's iOS is not the version the recipe was made from, or the file was changed there")),
         }
-        Ok(FromDevice::Got(bytes))
     }
 
     /// A hash-pinned range of a system file, cut from that whole file where
-    /// another input of the same image brings it (cached, or from the
-    /// device): the image itself is never opened for it.
+    /// another input of the same image brings it (being tried, cached, or
+    /// from the device): the image itself is never opened for it.
     fn range_of_whole(&mut self, name: &str, input: &Input, limit: u64) -> Result<Option<Vec<u8>>> {
         let Location::SystemRange {
             path,
@@ -334,15 +435,18 @@ impl<'a> Inputs<'a> {
             return Ok(None);
         };
         let whole_key = Key::Sha256(whole.sha256.clone().unwrap_or_default());
-        let file = match self.store.get(&whole_key)? {
-            Some(file) => file,
-            None => match self.ask_device(whole_name, whole, MAX_WHOLE)? {
-                FromDevice::Got(file) => {
-                    self.store.put(&whole_key, &file)?;
-                    file
-                }
-                FromDevice::NotAsked | FromDevice::Failed(_) => return Ok(None),
-            },
+        let owned;
+        let file: &[u8] = if self.trial.contains_key(whole_name.as_str()) {
+            &self.trial[whole_name.as_str()]
+        } else {
+            owned = match self.stored(whole_name, whole, &whole_key)? {
+                Some(file) => file,
+                None => match self.ask_device(whole_name, whole, MAX_WHOLE)? {
+                    FromDevice::Got(file, _) => file,
+                    FromDevice::NotAsked | FromDevice::Failed(_) => return Ok(None),
+                },
+            };
+            &owned
         };
         let end = offset.saturating_add(*bytes);
         let Some(range) = usize::try_from(*offset)
@@ -365,6 +469,45 @@ impl<'a> Inputs<'a> {
         }
         Ok(Some(range.to_vec()))
     }
+}
+
+/// A file from the device, checked against the SHA-256 the device itself
+/// computes for it where it has a tool for that: a copy that comes out
+/// different is made once more, and a second wrong copy is the (outer) error,
+/// naming the hashes. The inner error is that the device couldn't give the
+/// file, or its hash.
+fn read_checked(
+    device: &mut dyn DeviceFiles,
+    path: &str,
+    limit: u64,
+) -> Result<std::result::Result<Vec<u8>, Error>> {
+    let mut tries = Vec::new();
+    for _ in 0..2 {
+        let bytes = match device.read(path, limit) {
+            Ok(bytes) => bytes,
+            Err(e) => return Ok(Err(e)),
+        };
+        let copied = sha256(&bytes);
+        let on_device = match device.sha256(path) {
+            // No tool for it there: the recipe's hashes are all the check.
+            Ok(None) => return Ok(Ok(bytes)),
+            Ok(Some(hex)) => hex,
+            Err(e) => return Ok(Err(e.context("its SHA-256 on the device"))),
+        };
+        if on_device.eq_ignore_ascii_case(&copied) {
+            return Ok(Ok(bytes));
+        }
+        tries.push(format!(
+            "the copy has SHA-256 {copied}, the device's file {on_device}"
+        ));
+    }
+    Err(Error::new(
+        Code::Io,
+        format!(
+            "{path}: copying it from the device gave other bytes than the device has, twice: {}",
+            tries.join("; ")
+        ),
+    ))
 }
 
 type Filesystem<'a> = Container<Slice<DiskImage<Box<dyn Source + 'a>>>>;
@@ -611,10 +754,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     /// A device that serves files from a map, counting what it was asked.
+    /// With `hashes`, it computes a file's SHA-256 itself; the first
+    /// `garbled` copies come through a transport that swaps two of its
+    /// bytes (the length stays, the bytes don't).
     #[derive(Default)]
     struct FakeDevice {
         files: BTreeMap<String, Vec<u8>>,
         asked: Vec<String>,
+        hashes: bool,
+        garbled: usize,
     }
 
     impl DeviceFiles for FakeDevice {
@@ -624,9 +772,24 @@ mod tests {
                 Some(bytes) if bytes.len() as u64 > limit => {
                     Err(Error::new(Code::TooLarge, "too large"))
                 }
-                Some(bytes) => Ok(bytes.clone()),
+                Some(bytes) => {
+                    let mut copy = bytes.clone();
+                    if self.garbled > 0 && copy.len() > 1 {
+                        self.garbled -= 1;
+                        let last = copy.len() - 1;
+                        copy.swap(0, last);
+                    }
+                    Ok(copy)
+                }
                 None => Err(Error::new(Code::NotFound, "No such file or directory")),
             }
+        }
+
+        fn sha256(&mut self, path: &str) -> Result<Option<String>> {
+            Ok(self
+                .hashes
+                .then(|| self.files.get(path).map(|b| sha256(b)))
+                .flatten())
         }
     }
 
@@ -636,7 +799,7 @@ mod tests {
                 .iter()
                 .map(|(p, b)| (p.to_string(), b.to_vec()))
                 .collect(),
-            asked: Vec::new(),
+            ..FakeDevice::default()
         }
     }
 
@@ -909,6 +1072,254 @@ mod tests {
             .get("piece", 64)
             .unwrap();
         assert_eq!((got.bytes.as_slice(), got.cached), (&b"3456"[..], false));
+    }
+
+    #[test]
+    fn a_copy_that_differs_from_the_devices_file_is_made_again_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, store) = (
+            board(dir.path()),
+            Store::open(Some(&dir.path().join("cache"))).unwrap(),
+        );
+        let recipe = recipe(vec![("fw", system("usr/fw", b"firmware", Some("/usr/fw")))]);
+        // The first copy is garbled on the way (same length, two bytes
+        // swapped), the second is right: the device's own hash tells them
+        // apart and the second is taken.
+        let mut dev = FakeDevice {
+            hashes: true,
+            garbled: 1,
+            ..device(&[("/usr/fw", b"firmware")])
+        };
+        let got = Inputs::new(&store, &board, &recipe)
+            .with_device(&mut dev)
+            .get("fw", 1 << 20)
+            .unwrap();
+        assert_eq!(got.bytes, b"firmware");
+        assert_eq!(dev.asked, ["/usr/fw", "/usr/fw"]);
+        // Garbled every time: an error naming both hashes, nothing cached,
+        // and the IPSW is not tried in its place.
+        let fresh = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(fresh.path())).unwrap();
+        let mut dev = FakeDevice {
+            hashes: true,
+            garbled: 5,
+            ..device(&[("/usr/fw", b"firmware")])
+        };
+        let e = Inputs::new(&store, &board, &recipe)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .err()
+            .unwrap();
+        assert_eq!(e.code, Code::Io);
+        assert!(
+            e.message.contains("input fw") && e.message.contains("twice"),
+            "{e}"
+        );
+        assert!(e.message.contains(&sha256(b"firmware")), "{e}");
+        assert!(e.message.contains(&sha256(b"eirmwarf")), "{e}");
+        assert_eq!(dev.asked.len(), 2);
+        assert_eq!(
+            Inputs::new(&store, &board, &recipe)
+                .missing_from_device()
+                .unwrap(),
+            ["fw"]
+        );
+        // A device without a tool for the hash: the copy is checked against
+        // the recipe alone, as before.
+        let mut dev = device(&[("/usr/fw", b"firmware")]);
+        let copies = Inputs::new(&store, &board, &recipe)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .unwrap();
+        assert_eq!(copies[0].copied, Copied::Now(8));
+    }
+
+    fn gzip(data: &[u8], mtime: u32) -> Vec<u8> {
+        use std::io::Write;
+        let mut gz = flate2::GzBuilder::new()
+            .mtime(mtime)
+            .write(Vec::new(), flate2::Compression::default());
+        gz.write_all(data).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn made_from(dest: &str, input: &str, data: &[u8], step: &str) -> crate::catalog::Output {
+        crate::catalog::Output {
+            destination: dest.into(),
+            check: crate::catalog::Check::Sha256(sha256(data)),
+            steps: vec![crate::catalog::Step {
+                name: step.into(),
+                input: Some(input.into()),
+                params: Default::default(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_changed_device_file_is_taken_when_every_output_from_it_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, store) = (
+            board(dir.path()),
+            Store::open(Some(&dir.path().join("cache"))).unwrap(),
+        );
+        // The stock file and the device's differ (here: a gzip header's
+        // time), what is made from them doesn't.
+        let stock = gzip(b"isp firmware", 1);
+        let changed = gzip(b"isp firmware", 2);
+        assert_ne!(stock, changed);
+        let mut recipe = recipe(vec![
+            ("isp.gz", system("sys/isp.gz", &stock, Some("/sys/isp.gz"))),
+            (
+                "piece",
+                Input {
+                    location: Location::SystemRange {
+                        path: "sys/isp.gz".into(),
+                        offset: 0,
+                        bytes: 3,
+                        restore: None,
+                    },
+                    sha256: Some(sha256(&stock[..3])),
+                    device: None,
+                },
+            ),
+        ]);
+        recipe.outputs = vec![
+            made_from(
+                "lib/firmware/isp.bin",
+                "isp.gz",
+                b"isp firmware",
+                "gunzip@1",
+            ),
+            made_from("lib/firmware/piece", "piece", &stock[..3], "copy@1"),
+        ];
+        let mut dev = device(&[("/sys/isp.gz", &changed)]);
+        let copies = Inputs::new(&store, &board, &recipe)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .unwrap();
+        assert_eq!(
+            copies[0].copied,
+            Copied::Differs {
+                bytes: changed.len() as u64,
+                sha256: sha256(&changed),
+                outputs: 2,
+            }
+        );
+        assert_eq!(dev.asked, ["/sys/isp.gz"]);
+        // Kept under its own hash, never under the stock one, and found
+        // again without the device: nothing is missing, the build runs.
+        assert!(store.get(&Key::Sha256(sha256(&changed))).unwrap().is_some());
+        assert!(store.get(&Key::Sha256(sha256(&stock))).unwrap().is_none());
+        assert!(Inputs::new(&store, &board, &recipe)
+            .missing_from_device()
+            .unwrap()
+            .is_empty());
+        let root = dir.path().join("out");
+        crate::peripheral::Plan::new(&recipe)
+            .unwrap()
+            .build(&mut Inputs::new(&store, &board, &recipe), &root)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("lib/firmware/isp.bin")).unwrap(),
+            b"isp firmware"
+        );
+        // Asked again, the cache answers.
+        let copies = Inputs::new(&store, &board, &recipe)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .unwrap();
+        assert_eq!(copies[0].copied, Copied::Cached);
+        // A recipe whose outputs change checks the file anew.
+        recipe.outputs[0].destination = "lib/firmware/isp2.bin".into();
+        assert_eq!(
+            Inputs::new(&store, &board, &recipe)
+                .missing_from_device()
+                .unwrap(),
+            ["isp.gz"]
+        );
+    }
+
+    #[test]
+    fn a_changed_device_file_is_refused_naming_the_outputs_that_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, store) = (
+            board(dir.path()),
+            Store::open(Some(&dir.path().join("cache"))).unwrap(),
+        );
+        let stock = gzip(b"isp firmware", 1);
+        let mut recipe = recipe(vec![(
+            "isp.gz",
+            system("sys/isp.gz", &stock, Some("/sys/isp.gz")),
+        )]);
+        recipe.outputs = vec![made_from(
+            "lib/firmware/isp.bin",
+            "isp.gz",
+            b"isp firmware",
+            "gunzip@1",
+        )];
+        // Other content: its output is not the recipe's.
+        let other = gzip(b"isp firmwarf", 1);
+        let mut dev = device(&[("/sys/isp.gz", &other)]);
+        let e = Inputs::new(&store, &board, &recipe)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .err()
+            .unwrap();
+        assert_eq!(e.code, Code::Format);
+        assert!(e.message.contains("input isp.gz"), "{e}");
+        assert!(
+            e.message.contains(&sha256(&other)) && e.message.contains(&sha256(&stock)),
+            "{e}"
+        );
+        assert!(e.message.contains("lib/firmware/isp.bin (SHA-256"), "{e}");
+        assert!(store.get(&Key::Sha256(sha256(&other))).unwrap().is_none());
+        // Same output, but the range cut from it differs: refused too.
+        let changed = gzip(b"isp firmware", 2);
+        let mut with_range = recipe.clone();
+        with_range.inputs.insert(
+            "head".into(),
+            Input {
+                location: Location::SystemRange {
+                    path: "sys/isp.gz".into(),
+                    offset: 4,
+                    bytes: 4,
+                    restore: None,
+                },
+                sha256: Some(sha256(&stock[4..8])),
+                device: None,
+            },
+        );
+        with_range.outputs.push(made_from(
+            "lib/firmware/head",
+            "head",
+            &stock[4..8],
+            "copy@1",
+        ));
+        let mut dev = device(&[("/sys/isp.gz", &changed)]);
+        let e = Inputs::new(&store, &board, &with_range)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .err()
+            .unwrap();
+        assert!(e.message.contains("lib/firmware/head"), "{e}");
+        assert!(!e.message.contains("lib/firmware/isp.bin"), "{e}");
+        // An output that isn't pinned can't vouch for it, nor can none.
+        let mut pending = recipe.clone();
+        pending.outputs[0].check = crate::catalog::Check::Pending("new".into());
+        let e = Inputs::new(&store, &board, &pending)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .err()
+            .unwrap();
+        assert!(e.message.contains("not pinned"), "{e}");
+        let mut none = recipe.clone();
+        none.outputs.clear();
+        let e = Inputs::new(&store, &board, &none)
+            .with_device(&mut dev)
+            .copy_from_device(1 << 20)
+            .err()
+            .unwrap();
+        assert!(e.message.contains("no firmware file"), "{e}");
     }
 
     #[test]
