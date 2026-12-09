@@ -3003,7 +3003,7 @@ mod tests {
                 hardware_model: "p105ap".into(),
                 product: "iPad2,5".into(),
                 ios_build: "13G36".into(),
-                ecid: "0x1f5e41c7da8".into(),
+                ecid: "0xaaaabbbbccc".into(),
                 capacity_bytes: 64_000_000_000,
             },
             release: ReleaseBinding {
@@ -3133,7 +3133,7 @@ mod tests {
                 && command.ends_with("printf 'ready\\n'")
             {
                 b"ready\n".to_vec()
-            } else if command.ends_with(" identity-bound 1f5e41c7da8") {
+            } else if command.ends_with(" identity-bound aaaabbbbccc") {
                 serde_json::to_vec(&json!({
                     "schemaVersion": 1,
                     "scope": "device_identity",
@@ -3186,7 +3186,7 @@ mod tests {
     }
 
     fn fake_ios(run: &Path) -> FakeIos {
-        let alias = "orchard-resize-ios-1f5e41c7da8".to_string();
+        let alias = "orchard-resize-ios-aaaabbbbccc".to_string();
         FakeIos {
             config: run.join("ios-ssh-config"),
             evidence: TransportEvidence {
@@ -3200,7 +3200,7 @@ mod tests {
             fail: false,
             product: "iPad2,5".into(),
             build: "13G36".into(),
-            bound_ecid: "0x1f5e41c7da8".into(),
+            bound_ecid: "0xaaaabbbbccc".into(),
             uploads: 0,
             commands: 0,
             replace_evidence_after_command: None,
@@ -3780,7 +3780,7 @@ mod tests {
             identity: Identity {
                 chip: Some("8942".into()),
                 board_id: Some("0a".into()),
-                ecid: Some("000001f5e41c7da8".into()),
+                ecid: Some("00000aaaabbbbccc".into()),
                 ..Identity::default()
             },
         }
@@ -3840,7 +3840,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ready.session.name, "locked-session");
-        assert_eq!(ready.observation.ecid, "000001f5e41c7da8");
+        assert_eq!(ready.observation.ecid, "00000aaaabbbbccc");
         assert_eq!(
             transport.calls.into_inner(),
             [

@@ -839,7 +839,7 @@ mod tests {
             hardware_model: "p105ap".into(),
             product: "iPad2,5".into(),
             ios_build: "13G36".into(),
-            ecid: "0x1f5e41c7da8".into(),
+            ecid: "0xaaaabbbbccc".into(),
             capacity_bytes: 64_000_000_000,
         }
     }
@@ -1028,7 +1028,7 @@ mod tests {
     fn info(phase: ReceiverPhase, digest: Option<&str>, record: Option<Value>) -> Info {
         Info {
             protocol: 1,
-            ecid: Some("1f5e41c7da8".into()),
+            ecid: Some("aaaabbbbccc".into()),
             board: "p105ap".into(),
             boot_id: "boot-a".into(),
             phase,

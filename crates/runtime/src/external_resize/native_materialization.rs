@@ -2102,7 +2102,7 @@ mod tests {
             product: "iPad2,5".into(),
             ios_build: "13G36".into(),
             capacity_bytes: 64_000_000_000,
-            ecid: 0x1f5e41c7da8,
+            ecid: 0xaaaabbbbccc,
         };
         let request = request_with_pins(&provider, RUN_ID, target, sources, keys, &pins).unwrap();
 
@@ -2308,7 +2308,7 @@ mod tests {
         let fixture = fixture();
         let value: serde_json::Value = serde_json::from_slice(&fixture.request.bytes).unwrap();
         assert_eq!(value["kind"], REQUEST_KIND);
-        assert_eq!(value["target"]["ecid"], 0x1f5e41c7da8u64);
+        assert_eq!(value["target"]["ecid"], 0xaaaabbbbcccu64);
         assert_eq!(
             value["provider"]["launch_contract_sha256"],
             fixture.provider.launch.sha256()
@@ -2556,7 +2556,7 @@ mod tests {
                 product: "iPad2,5".into(),
                 ios_build: "13G36".into(),
                 capacity_bytes: 64_000_000_000,
-                ecid: 0x1f5e41c7da8,
+                ecid: 0xaaaabbbbccc,
             },
             sources: BTreeMap::new(),
             keys,
@@ -2583,7 +2583,7 @@ mod tests {
         };
         assert_eq!(
             boot_payload_hash(&provider, &request, &inputs).unwrap(),
-            "b3d722d97499d2fa697757186a498a2599ab20a5eaf9cfef48639399bfc7935c"
+            "969a86e495ba2faa9bc986d1399b0a8c715e1397976e75259ce894cd478cf594"
         );
     }
 

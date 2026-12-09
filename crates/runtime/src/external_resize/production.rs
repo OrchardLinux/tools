@@ -496,7 +496,7 @@ mod tests {
             hardware_model: HARDWARE_MODEL.into(),
             product: PRODUCT.into(),
             ios_build: IOS_BUILD.into(),
-            ecid: "0x1f5e41c7da8".into(),
+            ecid: "0xaaaabbbbccc".into(),
             capacity_bytes: CAPACITY_BYTES,
         }
     }
@@ -738,7 +738,7 @@ sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             Code::DeviceChanged
         );
         let mut other_target = selected_target;
-        other_target.ecid = "0x1f5e41c7da9".into();
+        other_target.ecid = "0xaaaabbbbccd".into();
         assert_eq!(
             require_selected_run(run_id, &other_target, run_id, &target())
                 .unwrap_err()
@@ -757,7 +757,7 @@ sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         changed.routes.as_mut().unwrap().linux = "another-linux-route".into();
         assert!(!qualified_resize_policy(&changed));
         let mut changed_target = target();
-        changed_target.ecid = "0x01f5e41c7da8".into();
+        changed_target.ecid = "0x0aaaabbbbccc".into();
         assert!(validate_target(&changed_target).is_err());
     }
 

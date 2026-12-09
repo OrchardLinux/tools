@@ -2079,7 +2079,7 @@ mod tests {
                 hardware_model: "p105ap".into(),
                 product: "iPad2,5".into(),
                 ios_build: "13G36".into(),
-                ecid: "0x1f5e41c7da8".into(),
+                ecid: "0xaaaabbbbccc".into(),
                 capacity_bytes: 64_000_000_000,
             },
             board_data: crate::external_resize::journal::test_board_data_binding(),
@@ -2151,7 +2151,7 @@ mod tests {
             hardware_model: "p105ap".into(),
             product: "iPad2,5".into(),
             ios_build: "13G36".into(),
-            ecid: "0x1f5e41c7da8".into(),
+            ecid: "0xaaaabbbbccc".into(),
             capacity_bytes: 64_000_000_000,
         };
         fixture.route.boot_payload_sha256 =
@@ -2228,7 +2228,7 @@ mod tests {
             },
         };
         let target = TargetIdentity {
-            ecid: "000001f5e41c7da8".into(),
+            ecid: "00000aaaabbbbccc".into(),
             location: "0x2110000".into(),
             serial_number: "F4KJQ5SNF195".into(),
         };
@@ -2242,7 +2242,7 @@ mod tests {
             hardware_model: "p105ap".into(),
             product: "iPad2,5".into(),
             ios_build: "13G36".into(),
-            ecid: "0x1f5e41c7da8".into(),
+            ecid: "0xaaaabbbbccc".into(),
             capacity_bytes: 64_000_000_000,
         };
         let mut route = NativeRouteBinding {

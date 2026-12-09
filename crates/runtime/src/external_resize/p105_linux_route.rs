@@ -1557,7 +1557,7 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
 
-    const ECID: u64 = 0x1f5e41c7da8;
+    const ECID: u64 = 0xaaaabbbbccc;
     const BOOT_A: &str = "11111111-1111-4111-8111-111111111111";
     const BOOT_B: &str = "22222222-2222-4222-8222-222222222222";
     const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1966,7 +1966,7 @@ mod tests {
                 .map(|name| name.map(str::to_owned))
                 .collect(),
             admission: SshAdmissionEvidence {
-                alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111".into(),
+                alias: "orchard-resize-linux-aaaabbbbccc-11111111111141118111111111111111".into(),
                 host_key_blob_sha256: "b".repeat(64),
                 ssh_config_sha256: "c".repeat(64),
                 known_hosts_sha256: "d".repeat(64),
@@ -2307,7 +2307,7 @@ mod tests {
                 receiver_ecid: format!("{ECID:x}"),
                 usb_location: "0x2110000".into(),
                 interface: "en7".into(),
-                ssh_alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111"
+                ssh_alias: "orchard-resize-linux-aaaabbbbccc-11111111111141118111111111111111"
                     .into(),
                 retained_boot_payload_sha256: H.into(),
                 boot_payload_sha256: H.into(),
@@ -2360,7 +2360,7 @@ mod tests {
             receiver_ecid: format!("{ECID:x}"),
             usb_location: "0x2110000".into(),
             interface: "en7".into(),
-            ssh_alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111".into(),
+            ssh_alias: "orchard-resize-linux-aaaabbbbccc-11111111111141118111111111111111".into(),
             retained_boot_payload_sha256: H.into(),
             boot_payload_sha256: H.into(),
             host_key_blob_sha256: "b".repeat(64),
@@ -2400,7 +2400,7 @@ mod tests {
             receiver_ecid: format!("{ECID:x}"),
             usb_location: "0x2110000".into(),
             interface: "en7".into(),
-            ssh_alias: "orchard-resize-linux-1f5e41c7da8-11111111111141118111111111111111".into(),
+            ssh_alias: "orchard-resize-linux-aaaabbbbccc-11111111111141118111111111111111".into(),
             retained_boot_payload_sha256: H.into(),
             boot_payload_sha256: H.into(),
             host_key_blob_sha256: "b".repeat(64),

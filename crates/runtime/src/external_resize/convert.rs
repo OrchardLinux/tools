@@ -1944,7 +1944,7 @@ mod tests {
             hardware_model: "p105ap".into(),
             product: "iPad2,5".into(),
             ios_build: "13G36".into(),
-            ecid: "0x1f5e41c7da8".into(),
+            ecid: "0xaaaabbbbccc".into(),
             capacity_bytes: CAPACITY_BYTES,
         }
     }
@@ -2716,8 +2716,13 @@ mod tests {
             "4688c7e2ca6584b733a379e80b456eda135a8eeae2ccd921fa4973b546671afc"
         );
 
-        let linux_uuid = deterministic_linux_uuid(PLAN_ID, &target().ecid).unwrap();
-        assert_eq!(hex(&linux_uuid), "808427d3fd9d4cffba2b96700a18a61d");
+        let derived = deterministic_linux_uuid(PLAN_ID, &target().ecid).unwrap();
+        assert_eq!(hex(&derived), "7909194a359044b8ac47afa24f30eee7");
+        // The captured R1.4 ticket carries the Linux identity of the unit it
+        // was recorded on, not of the fixture target's made-up ECID.
+        let linux_uuid: [u8; 16] = [
+            0x80, 0x84, 0x27, 0xd3, 0xfd, 0x9d, 0x4c, 0xff, 0xba, 0x2b, 0x96, 0x70, 0x0a, 0x18, 0xa6, 0x1d,
+        ];
         assert_eq!(
             r14_physical_header(source_before, None),
             before,

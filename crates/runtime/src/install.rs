@@ -891,15 +891,15 @@ mod install_system_tests {
 
     #[test]
     fn protocol_ecid_names_the_device() {
-        assert!(same_install_system(&info(Some("1f5e41c7da8"), "p105ap"), &usb("port-1", None), "1f5e41c7da8", "p105"));
+        assert!(same_install_system(&info(Some("aaaabbbbccc"), "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105"));
     }
 
     #[test]
     fn usb_ecid_supplies_an_older_protocol() {
         assert!(same_install_system(
             &info(None, "p105ap"),
-            &usb("port-1", Some("000001F5E41C7DA8")),
-            "1f5e41c7da8",
+            &usb("port-1", Some("00000AAAABBBBCCC")),
+            "aaaabbbbccc",
             "p105"
         ));
     }
@@ -907,31 +907,31 @@ mod install_system_tests {
     #[test]
     fn conflicting_ecid_sources_fail_closed() {
         assert!(!same_install_system(
-            &info(Some("1f5e41c7da8"), "p105ap"),
+            &info(Some("aaaabbbbccc"), "p105ap"),
             &usb("port-1", Some("1234")),
-            "1f5e41c7da8",
+            "aaaabbbbccc",
             "p105"
         ));
         assert!(!same_install_system(
             &info(Some("1234"), "p105ap"),
-            &usb("port-1", Some("1f5e41c7da8")),
-            "1f5e41c7da8",
+            &usb("port-1", Some("aaaabbbbccc")),
+            "aaaabbbbccc",
             "p105"
         ));
     }
 
     #[test]
     fn an_install_system_without_either_ecid_fails_closed() {
-        assert!(!same_install_system(&info(None, "p105ap"), &usb("port-1", None), "1f5e41c7da8", "p105"));
+        assert!(!same_install_system(&info(None, "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105"));
     }
 
     #[test]
     fn a_reconnect_at_another_location_keeps_the_bound_identity() {
-        let old = usb("port-1", Some("1f5e41c7da8"));
-        let reconnected = usb("port-2", Some("000001f5e41c7da8"));
+        let old = usb("port-1", Some("aaaabbbbccc"));
+        let reconnected = usb("port-2", Some("00000aaaabbbbccc"));
         let reply = info(None, "p105ap");
-        assert!(same_install_system(&reply, &old, "1f5e41c7da8", "p105"));
-        assert!(same_install_system(&reply, &reconnected, "1f5e41c7da8", "p105"));
+        assert!(same_install_system(&reply, &old, "aaaabbbbccc", "p105"));
+        assert!(same_install_system(&reply, &reconnected, "aaaabbbbccc", "p105"));
     }
 
     #[test]

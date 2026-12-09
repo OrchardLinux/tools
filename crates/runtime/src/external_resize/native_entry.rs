@@ -964,7 +964,7 @@ mod tests {
                 hardware_model: "p105ap".into(),
                 product: "iPad2,5".into(),
                 ios_build: "13G36".into(),
-                ecid: "0x1f5e41c7da8".into(),
+                ecid: "0xaaaabbbbccc".into(),
                 capacity_bytes: 64_000_000_000,
             },
             release: ReleaseBinding {
@@ -1042,7 +1042,7 @@ mod tests {
 
     fn target() -> TargetIdentity {
         TargetIdentity {
-            ecid: "000001f5e41c7da8".into(),
+            ecid: "00000aaaabbbbccc".into(),
             location: "0x2110000".into(),
             serial_number: "F4KJQ5SNF195".into(),
         }
@@ -1142,7 +1142,7 @@ mod tests {
         let handle = store.start(Operation::NativeProve).unwrap();
         let mut prepared = prepared(&store);
         let target = TargetIdentity {
-            ecid: "000001f5e41c7da8".into(),
+            ecid: "00000aaaabbbbccc".into(),
             location: "0x2110000".into(),
             serial_number: "QUALIFICATION".into(),
         };
@@ -1304,7 +1304,7 @@ mod tests {
         let binding = binding();
         let mut store = Store::open_or_create(&run, &binding).unwrap();
         let mut swapped_target = target();
-        swapped_target.ecid = "000001f5e41c7da9".into();
+        swapped_target.ecid = "00000aaaabbbbccd".into();
         assert_eq!(
             validate_target(&store, &swapped_target).unwrap_err().code,
             Code::DeviceChanged
@@ -1349,7 +1349,7 @@ mod tests {
             identity: orchard_usb::Identity::default(),
         };
         let identity = orchard_usb::Identity {
-            ecid: Some("0x1f5e41c7da8".into()),
+            ecid: Some("0xaaaabbbbccc".into()),
             chip: Some("8942".into()),
             board_id: Some("0A".into()),
             serial_number: Some(target.serial_number.clone()),

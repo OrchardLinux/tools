@@ -871,7 +871,7 @@ pub(crate) mod tests {
             "ssh": {"alias": "p105-ios", "config": "/private/tmp/ssh-config"},
             "target": {
                 "board": "p105", "build": "13G36", "capacity_bytes": 64000000000u64,
-                "ecid": "0x1f5e41c7da8", "product": "iPad2,5"
+                "ecid": "0xaaaabbbbccc", "product": "iPad2,5"
             }
         })
     }

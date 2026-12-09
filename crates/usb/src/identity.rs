@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn orchard_boot_ids_are_retained_only_when_canonical() {
-        let parsed = Identity::parse("ECID:1F5E41C7DA8 BOOT:11111111-1111-4111-8111-111111111111 BOARD:p105ap");
+        let parsed = Identity::parse("ECID:AAAABBBBCCC BOOT:11111111-1111-4111-8111-111111111111 BOARD:p105ap");
         assert_eq!(parsed.boot_id.as_deref(), Some("11111111-1111-4111-8111-111111111111"));
         for invalid in [
             "11111111-1111-1111-8111-111111111111",

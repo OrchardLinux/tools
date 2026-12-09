@@ -2938,7 +2938,7 @@ mod tests {
             "--device",
             "p105",
             "--ecid",
-            "0x1f5e41c7da8",
+            "0xaaaabbbbccc",
             "--resize",
             "auto",
             "--launch",
@@ -3025,7 +3025,7 @@ mod tests {
             "--device",
             "p105",
             "--ecid",
-            "0x1f5e41c7da8",
+            "0xaaaabbbbccc",
             "--resize",
             "auto",
             "--launch",
@@ -3047,7 +3047,7 @@ mod tests {
             "--device",
             "p105",
             "--ecid",
-            "0x1f5e41c7da8",
+            "0xaaaabbbbccc",
             "--resize",
             "auto",
             "--launch",
@@ -3055,7 +3055,7 @@ mod tests {
         let (global, args) = install_cli(&valid).unwrap();
         validate_automatic_resize_target(&global, &args).unwrap();
 
-        for ecid in ["1f5e41c7da8", "0x01f5e41c7da8", "0x1F5E41C7DA8", "0x0"] {
+        for ecid in ["aaaabbbbccc", "0x0aaaabbbbccc", "0xAAAABBBBCCC", "0x0"] {
             let mut changed = valid;
             changed[4] = ecid;
             let (global, args) = install_cli(&changed).unwrap();

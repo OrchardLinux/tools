@@ -140,7 +140,7 @@ mod tests {
     fn info(phase: Phase, digest: Option<&str>) -> Info {
         Info {
             protocol: 1,
-            ecid: Some("1f5e41c7da8".into()),
+            ecid: Some("aaaabbbbccc".into()),
             board: "p105ap".into(),
             boot_id: "boot-a".into(),
             phase,
@@ -261,7 +261,7 @@ mod tests {
     fn legacy_parsed_info_can_omit_the_field() {
         let parsed: Info = serde_json::from_value(serde_json::json!({
             "protocol": 1,
-            "ecid": "1f5e41c7da8",
+            "ecid": "aaaabbbbccc",
             "board": "p105ap",
             "boot_id": "boot-a",
             "phase": "ready",

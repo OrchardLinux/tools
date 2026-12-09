@@ -2004,7 +2004,7 @@ mod tests {
                 hardware_model: "p105ap".into(),
                 product: "iPad2,5".into(),
                 ios_build: "13G36".into(),
-                ecid: "0x1f5e41c7da8".into(),
+                ecid: "0xaaaabbbbccc".into(),
                 capacity_bytes: 64_000_000_000,
             },
             board_data: crate::external_resize::journal::test_board_data_binding(),
@@ -2106,10 +2106,10 @@ mod tests {
                 boot_id: "12345678-1234-4234-8234-123456789abc".into(),
                 receiver_protocol: 1,
                 receiver_board: "p105ap".into(),
-                receiver_ecid: "1f5e41c7da8".into(),
+                receiver_ecid: "aaaabbbbccc".into(),
                 usb_location: "0x2110000".into(),
                 interface: "en7".into(),
-                ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc"
+                ssh_alias: "orchard-resize-linux-aaaabbbbccc-12345678123442348234123456789abc"
                     .into(),
                 retained_boot_payload_sha256: D.into(),
                 boot_payload_sha256: A.into(),
@@ -2272,7 +2272,7 @@ mod tests {
         let recovery = NativeRecoveryObservation {
             mode: "recovery".into(),
             product: "Apple Mobile Device (Recovery Mode)".into(),
-            ecid: "000001f5e41c7da8".into(),
+            ecid: "00000aaaabbbbccc".into(),
             location: "0x2110000".into(),
             chip_id: "8942".into(),
             board_id: "0a".into(),
@@ -2357,7 +2357,7 @@ mod tests {
         let observation = NativeRecoveryObservation {
             mode: "recovery".into(),
             product: "Apple Mobile Device (Recovery Mode)".into(),
-            ecid: "000001f5e41c7da8".into(),
+            ecid: "00000aaaabbbbccc".into(),
             location: "0x2110000".into(),
             chip_id: "8942".into(),
             board_id: "0a".into(),
@@ -2443,7 +2443,7 @@ mod tests {
         let recovery = NativeRecoveryObservation {
             mode: "recovery".into(),
             product: "Apple Mobile Device (Recovery Mode)".into(),
-            ecid: "000001f5e41c7da8".into(),
+            ecid: "00000aaaabbbbccc".into(),
             location: "0x2110000".into(),
             chip_id: "8942".into(),
             board_id: "0a".into(),
@@ -2500,7 +2500,7 @@ mod tests {
                 usb_location: "0x2110000".into(),
                 identity_receipt_sha256: D.into(),
                 provider_worker_sha256: A.into(),
-                alias: "orchard-resize-ios-1f5e41c7da8".into(),
+                alias: "orchard-resize-ios-aaaabbbbccc".into(),
                 ssh_config_sha256: B.into(),
                 known_hosts_sha256: A.into(),
                 host_key_blob_sha256: C.into(),
@@ -2532,10 +2532,10 @@ mod tests {
                 boot_id: "12345678-1234-4234-8234-123456789abc".into(),
                 receiver_protocol: 1,
                 receiver_board: "p105ap".into(),
-                receiver_ecid: "1f5e41c7da8".into(),
+                receiver_ecid: "aaaabbbbccc".into(),
                 usb_location: "0x2110000".into(),
                 interface: "en7".into(),
-                ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc"
+                ssh_alias: "orchard-resize-linux-aaaabbbbccc-12345678123442348234123456789abc"
                     .into(),
                 retained_boot_payload_sha256: D.into(),
                 boot_payload_sha256: A.into(),
@@ -2584,7 +2584,7 @@ mod tests {
                 usb_location: "0x2110000".into(),
                 identity_receipt_sha256: D.into(),
                 provider_worker_sha256: C.into(),
-                alias: "orchard-resize-ios-1f5e41c7da8".into(),
+                alias: "orchard-resize-ios-aaaabbbbccc".into(),
                 ssh_config_sha256: A.into(),
                 known_hosts_sha256: D.into(),
                 host_key_blob_sha256: B.into(),
@@ -2594,7 +2594,7 @@ mod tests {
         assert_eq!(ios.binding().boot_sha256, None);
         assert_eq!(
             ios.binding().session_sha256,
-            "b573fd48d8364c9555e7e50383a2a2de011be6f2282c471ee3f2ea91e28c0177"
+            "67eb65fbc96a2157cc95c61de5d31b46b0d4fe5563723f2929547bb30e7d8ab0"
         );
 
         let native = native_identity(
@@ -2612,11 +2612,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             native.binding().boot_sha256.as_deref(),
-            Some("6c964d55579ed42a8ca7ab69867b6dbf9b8ce0c105d946e2a687f792b9fb7a90")
+            Some("0a10e51e326a6ccd477fe3bb74d840d74c9b2d923b56ac828ff4cbc7af51860a")
         );
         assert_eq!(
             native.binding().session_sha256,
-            "89218d18f7111b4ab8b4e8d8e8c79ec6293860e07452c0e7c257581b5c8298ff"
+            "8e3ff4d48c21662d678e778d9e83629a5255c277c84293a537f9f5e1ee42173e"
         );
 
         let linux = linux_identity(
@@ -2625,10 +2625,10 @@ mod tests {
                 boot_id: "12345678-1234-4234-8234-123456789abc".into(),
                 receiver_protocol: 1,
                 receiver_board: "p105ap".into(),
-                receiver_ecid: "1f5e41c7da8".into(),
+                receiver_ecid: "aaaabbbbccc".into(),
                 usb_location: "0x2110000".into(),
                 interface: "en7".into(),
-                ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc"
+                ssh_alias: "orchard-resize-linux-aaaabbbbccc-12345678123442348234123456789abc"
                     .into(),
                 retained_boot_payload_sha256: D.into(),
                 boot_payload_sha256: D.into(),
@@ -2640,11 +2640,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             linux.binding().boot_sha256.as_deref(),
-            Some("3e018b54e8c6281b420e3b1ad7343cae81944607f4d45fe7313f12286198674e")
+            Some("119f0f8c96906fe107f0e0bb9ddb7e121461b876c4385f6f9908ac9e852146a5")
         );
         assert_eq!(
             linux.binding().session_sha256,
-            "59dd9825ba716dba025279c0d5112b1ea1e648d12b50ca0fb18e465fd513be12"
+            "c26560506203b3f2c2467f38fbfdef5300977aceff3ebcbd5134cb3e6b124639"
         );
     }
 
@@ -2655,10 +2655,10 @@ mod tests {
             boot_id: "12345678-1234-4234-8234-123456789abc".into(),
             receiver_protocol: 1,
             receiver_board: "p105ap".into(),
-            receiver_ecid: "1f5e41c7da8".into(),
+            receiver_ecid: "aaaabbbbccc".into(),
             usb_location: "0x2110000".into(),
             interface: "en7".into(),
-            ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc".into(),
+            ssh_alias: "orchard-resize-linux-aaaabbbbccc-12345678123442348234123456789abc".into(),
             retained_boot_payload_sha256: D.into(),
             boot_payload_sha256: D.into(),
             host_key_blob_sha256: B.into(),
@@ -2712,10 +2712,10 @@ mod tests {
             boot_id: "12345678-1234-4234-8234-123456789abc".into(),
             receiver_protocol: 1,
             receiver_board: "p105ap".into(),
-            receiver_ecid: "1f5e41c7da8".into(),
+            receiver_ecid: "aaaabbbbccc".into(),
             usb_location: "0x2110000".into(),
             interface: "en7".into(),
-            ssh_alias: "orchard-resize-linux-1f5e41c7da8-12345678123442348234123456789abc".into(),
+            ssh_alias: "orchard-resize-linux-aaaabbbbccc-12345678123442348234123456789abc".into(),
             retained_boot_payload_sha256: D.into(),
             boot_payload_sha256: A.into(),
             host_key_blob_sha256: B.into(),

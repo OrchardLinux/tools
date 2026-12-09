@@ -208,7 +208,7 @@ mod tests {
 
     fn device() -> Device {
         Device {
-            id: orchard_flow::DeviceId("1f5e41c7da8".into()),
+            id: orchard_flow::DeviceId("aaaabbbbccc".into()),
             board: "p105".into(),
             name: "iPad mini".into(),
             model: orchard_flow::Model::IpadHome,

@@ -3343,7 +3343,7 @@ mod tests {
                 hardware_model: "p105ap".into(),
                 product: "iPad2,5".into(),
                 ios_build: "13G36".into(),
-                ecid: "0x1f5e41c7da8".into(),
+                ecid: "0xaaaabbbbccc".into(),
                 capacity_bytes: 64_000_000_000,
             },
             board_data: test_board_data_binding(),
@@ -4173,7 +4173,7 @@ mod tests {
         assert_eq!(canonical_bytes(&value).unwrap(), bytes);
 
         let mut other = expected.clone();
-        other.target.ecid = "0x1f5e41c7da9".into();
+        other.target.ecid = "0xaaaabbbbccd".into();
         other.routes.native.boot_payload_sha256 = native_boot_payload_sha256(&other).unwrap();
         other.routes.linux.boot_payload_sha256 = linux_boot_payload_sha256(&other).unwrap();
         assert_eq!(
@@ -4192,7 +4192,7 @@ mod tests {
         );
 
         let mut value: Value = serde_json::from_slice(&bytes).unwrap();
-        value["journal"]["binding"]["target"]["ecid"] = Value::String("0x1f5e41c7da9".into());
+        value["journal"]["binding"]["target"]["ecid"] = Value::String("0xaaaabbbbccd".into());
         fs::write(&path, canonical_bytes(&value).unwrap()).unwrap();
         assert!(Store::open(&directory, &expected).is_err());
     }
@@ -4314,11 +4314,11 @@ mod tests {
     fn mutation_ledger_keys_match_python_driver_vectors() {
         assert_eq!(
             mutation_ledger_key(&binding(), Operation::IosShrink, B).unwrap(),
-            "85cce1adc01c81b19fc78cc6cae827f285daaf4b6f0a6d19273870c093a6ce37"
+            "799c0ac4cebd46cef612d1e2438e9b7d84e3701a7bf22b9cc0684c0f6d87f92f"
         );
         assert_eq!(
             mutation_ledger_key(&binding(), Operation::LinuxApply, E).unwrap(),
-            "0713eb269e79e9bfa9c5cb2631a004dd5a7207bc1cb1b5fc052fa9535fde25d0"
+            "c6977f4ed160191a449db147c11b718d392279000296a2a9763ea78cf8fda8cd"
         );
     }
 
@@ -4694,11 +4694,11 @@ mod tests {
         let expected = binding();
         assert_eq!(
             expected.routes.native.boot_payload_sha256,
-            "1f9af0b3618cdf1be266fca26fe86f954d39921bff6e0d075b95f57601725d88"
+            "8c3e390dfb1a3781ca7cfab8d99b0c7f9548cae1a1c05909b2a49cad21fb6d75"
         );
         assert_eq!(
             expected.routes.linux.boot_payload_sha256,
-            "45044d1943404204e1d9de3ea4063549bafacc6574f4441d31f2d1496e727cca"
+            "65269fcb601bc84ec0467c757f9cf189d579e7f59deed5612ecef69d7c3c4289"
         );
 
         let mut invalid = binding();

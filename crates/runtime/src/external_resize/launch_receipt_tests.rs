@@ -150,7 +150,7 @@ fn binding(run_id: &str) -> RunBinding {
             hardware_model: "p105ap".into(),
             product: "iPad2,5".into(),
             ios_build: "13G36".into(),
-            ecid: "0x1f5e41c7da8".into(),
+            ecid: "0xaaaabbbbccc".into(),
             capacity_bytes: MEDIA_BYTES,
         },
         board_data: crate::external_resize::journal::test_board_data_binding(),

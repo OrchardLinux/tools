@@ -2225,7 +2225,7 @@ mod tests {
         fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).unwrap();
         let transport = SshTransport::ios(
             &records,
-            0x1f5e41c7da8,
+            0xaaaabbbbccc,
             "af73dd5a34c97619915b3befa86654b54b97b1be",
             &orchard,
         )
@@ -2279,7 +2279,7 @@ mod tests {
     fn ios_config_is_private_target_bound_and_driver_compatible() {
         let (_directory, transport) = made();
         let config = fs::read_to_string(&transport.config).unwrap();
-        assert!(config.contains("Host orchard-resize-ios-1f5e41c7da8\n"));
+        assert!(config.contains("Host orchard-resize-ios-aaaabbbbccc\n"));
         assert!(config.contains("StrictHostKeyChecking yes\n"));
         assert!(config.contains("BatchMode yes\n"));
         assert!(config.contains("ControlMaster auto\n"));
@@ -2483,7 +2483,7 @@ mod tests {
                 fs::set_permissions(&orchard, fs::Permissions::from_mode(0o700)).unwrap();
                 let transport = SshTransport::ios(
                     &records,
-                    0x1f5e41c7da8 + index,
+                    0xaaaabbbbccc + index,
                     &format!("af73dd5a34c97619915b3befa86654b54b97b{index:02x}"),
                     &orchard,
                 )
@@ -2502,7 +2502,7 @@ mod tests {
         let (_directory, records, orchard, identity) = recovery_fixture();
         let transport = SshTransport::native_recovery(
             &records,
-            0x1f5e41c7da8,
+            0xaaaabbbbccc,
             BOOT,
             RecoveryEndpoint::UsbMux {
                 udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
@@ -2563,7 +2563,7 @@ mod tests {
             let (_directory, records, orchard, identity) = recovery_fixture();
             let transport = SshTransport::native_recovery(
                 &records,
-                0x1f5e41c7da8,
+                0xaaaabbbbccc,
                 BOOT,
                 RecoveryEndpoint::UsbMux {
                     udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
@@ -2607,7 +2607,7 @@ mod tests {
             let (_directory, records, orchard, identity) = recovery_fixture();
             let transport = SshTransport::native_recovery(
                 &records,
-                0x1f5e41c7da8,
+                0xaaaabbbbccc,
                 BOOT,
                 RecoveryEndpoint::UsbMux {
                     udid: "af73dd5a34c97619915b3befa86654b54b97b1be".into(),
@@ -2659,7 +2659,7 @@ mod tests {
         let (_directory, records, orchard, identity) = recovery_fixture();
         let transport = SshTransport::linux_recovery_after_identity(
             &records,
-            0x1f5e41c7da8,
+            0xaaaabbbbccc,
             BOOT,
             "en7",
             &orchard,
@@ -2702,7 +2702,7 @@ mod tests {
         let (_directory, records, orchard, identity) = recovery_fixture();
         let first = SshTransport::native_recovery(
             &records,
-            0x1f5e41c7da8,
+            0xaaaabbbbccc,
             BOOT,
             RecoveryEndpoint::UsbNetwork {
                 interface: "en7".into(),
@@ -2714,7 +2714,7 @@ mod tests {
         .unwrap();
         let second = SshTransport::native_recovery(
             &records,
-            0x1f5e41c7da8,
+            0xaaaabbbbccc,
             "87654321-4321-4abc-8def-cba987654321",
             RecoveryEndpoint::UsbNetwork {
                 interface: "en7".into(),
@@ -2743,7 +2743,7 @@ mod tests {
         assert_eq!(
             SshTransport::linux_recovery_after_identity(
                 &records,
-                0x1f5e41c7da8,
+                0xaaaabbbbccc,
                 "12345678-1234-4ABC-8def-123456789abc",
                 "en7",
                 &orchard,
@@ -2756,7 +2756,7 @@ mod tests {
         assert_eq!(
             SshTransport::linux_recovery_after_identity(
                 &records,
-                0x1f5e41c7da8,
+                0xaaaabbbbccc,
                 BOOT,
                 "en7 -oX",
                 &orchard,
@@ -2770,7 +2770,7 @@ mod tests {
         assert_eq!(
             SshTransport::linux_recovery_after_identity(
                 &records,
-                0x1f5e41c7da8,
+                0xaaaabbbbccc,
                 BOOT,
                 "en7",
                 &orchard,

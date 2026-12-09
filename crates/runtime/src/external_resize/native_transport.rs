@@ -926,7 +926,7 @@ mod tests {
         let host_key = normalized_host_key(host_public_line(7).as_bytes()).unwrap();
         let transport = SshTransport::native_recovery(
             &records,
-            0x1f5e41c7da8,
+            0xaaaabbbbccc,
             "12345678-1234-4abc-8def-123456789abc",
             RecoveryEndpoint::UsbMux {
                 udid: endpoint().udid,
@@ -1127,7 +1127,7 @@ mod tests {
     #[test]
     fn process_contract_rejects_changed_endpoint_and_paths() {
         let target = TargetIdentity {
-            ecid: "000001f5e41c7da8".into(),
+            ecid: "00000aaaabbbbccc".into(),
             location: "0x2110000".into(),
             serial_number: "F4KJQ5SNF195".into(),
         };
