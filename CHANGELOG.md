@@ -14,6 +14,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - Firmware recipes can add the placeholder Wi-Fi address to a text NVRAM
   that has none (`nvram-add-macaddr@1`), for the iPad 2's BCM4329, whose
   firmware never brings Wi-Fi up without it.
+- An Apple TV is called an Apple TV, with tvOS, no longer an iPad, and its
+  `ssh` name is `appletv`; the lines about unlocking it are left out, as it
+  has no Lock Screen (tools#226).
 
 ### Installer and launcher
 
@@ -21,6 +24,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   split install that keeps tvOS can run there (tools#226). The helper's boot
   image left out palera1n's Apple TV loader, which tvOS needs, and the TV
   stayed black; iPads are unchanged.
+- An Apple TV is called an Apple TV in every text that names the device,
+  with tvOS, no longer an iPad; the steps and notes about unlocking it are
+  left out, as it has no Lock Screen (tools#226).
 
 ## [0.4.2] - 2026-12-09
 

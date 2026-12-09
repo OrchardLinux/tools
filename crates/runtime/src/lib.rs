@@ -164,6 +164,11 @@ pub fn layout(product: &str) -> (Model, Sequence) {
     if generation("iPod").is_some() {
         return (Model::Ipod, Sequence::HomePower);
     }
+    // Apple TV (AppleTV5,3 to AppleTV11,1): no buttons on the box; its DFU
+    // steps are still the Home-button ones until it has its own.
+    if generation("AppleTV").is_some() {
+        return (Model::AppleTv, Sequence::HomePower);
+    }
     // iPads without a Home button: the 2018 and 2020 iPad Pros (iPad8,x) and every iPad from iPad13,x on
     // (iPad Air 4 and later, iPad mini 6, iPad 10). They enter DFU with the volume sequence and Top.
     match generation("iPad") {
@@ -637,6 +642,8 @@ mod tests {
         assert_eq!(layout("iPhone12,8"), (Model::IphoneHome, Sequence::VolumeSequence));
         assert_eq!(layout("iPod9,1"), (Model::Ipod, Sequence::HomePower));
         assert_eq!(layout("iPod5,1"), (Model::Ipod, Sequence::HomePower));
+        assert_eq!(layout("AppleTV6,2"), (Model::AppleTv, Sequence::HomePower));
+        assert_eq!(layout("AppleTV5,3"), (Model::AppleTv, Sequence::HomePower));
     }
 
     #[test]

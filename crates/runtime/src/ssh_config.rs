@@ -22,10 +22,10 @@ struct Entry {
 }
 
 /// The kind a name starts with, from the model or product (`iPad7,5`,
-/// `iPhone 8 Plus`).
+/// `iPhone 8 Plus`, `Apple TV 4K`).
 pub fn kind(model: &str) -> &'static str {
-    let model = model.to_ascii_lowercase();
-    ["iphone", "ipad", "ipod"].into_iter().find(|k| model.starts_with(k)).unwrap_or("device")
+    let model = model.to_ascii_lowercase().replace(' ', "");
+    ["iphone", "ipad", "ipod", "appletv"].into_iter().find(|k| model.starts_with(k)).unwrap_or("device")
 }
 
 /// The names this computer gave, by unit: `UNIT NAME USER` lines.
@@ -187,6 +187,8 @@ mod tests {
         assert_eq!(add("cccccccccccc", "iPhone 8 Plus (Global)"), "iphone");
         assert_eq!(kind("iPod touch (7th generation)"), "ipod");
         assert_eq!(kind("iPod9,1"), "ipod");
+        assert_eq!(kind("Apple TV 4K (1st generation)"), "appletv");
+        assert_eq!(kind("AppleTV6,2"), "appletv");
         // A reinstall of the first iPad keeps its name.
         assert_eq!(add("aaaaaaaaaaaa", "iPad7,5"), "ipad");
         let conf = std::fs::read_to_string(home.join(".ssh/orchard.conf")).unwrap();

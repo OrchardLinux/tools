@@ -674,6 +674,8 @@ fn starting_ipad(installer: &mut Installer, slow: bool, details: bool, cx: &mut 
         Step { parts: &[Part::Text("Leave it connected")], duration: None },
         Step { parts: &[Part::Text("Unlock your iPad when the Lock Screen appears")], duration: None },
     ];
+    // An Apple TV has no Lock Screen: its step is left out.
+    let steps = if orchard_flow::device_locks() { STEPS } else { &STEPS[..1] };
     let attempt = installer.flow.start_attempt;
     let mut panel = div().w_full().flex().flex_col().gap(px(16.));
     if slow {
@@ -687,7 +689,7 @@ fn starting_ipad(installer: &mut Installer, slow: bool, details: bool, cx: &mut 
     }
     let mut column = column()
         .child(header(orchard_flow::for_device("Starting your iPad"), "This takes about a minute. This window moves on as soon as it's ready.", TITLE))
-        .child(panel.child(steps_natural(STEPS)));
+        .child(panel.child(steps_natural(steps)));
     if slow {
         column = column.child(actions().child(secondary("start-over", "Start over", 16., 9., Event::Retry, cx)));
     }
@@ -723,8 +725,9 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
         div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(&format!("Starting your iPad didn't work. {text}")))
     });
     // Locked, or not trusted yet: the installer keeps asking it meanwhile.
+    // An Apple TV has no Lock Screen to unlock: nothing to say.
     let reason = reason.or_else(|| {
-        installer.flow.enter_problem.as_ref().map(|_| {
+        installer.flow.enter_problem.as_ref().filter(|_| orchard_flow::device_locks()).map(|_| {
             div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Unlock your iPad and tap Trust, so the installer can restart it."))
         })
     });

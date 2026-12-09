@@ -101,8 +101,8 @@ fn main() {
         system: Some("Omarchy A".into()),
         index: args.get(3).cloned().unwrap_or_else(|| "https://github.com/OrchardLinux/omarchy-a/releases/latest/download/index.toml".into()),
         machine: machine.clone(),
-        kind: if machine.starts_with("iPad") { "iPad" } else if machine.starts_with("iPod") { "iPod touch" } else { "iPhone" }.into(),
-        os: if machine.starts_with("iPad") { "iPadOS" } else { "iOS" }.into(),
+        kind: if machine.starts_with("iPad") { "iPad" } else if machine.starts_with("iPod") { "iPod touch" } else if machine.starts_with("AppleTV") { "Apple TV" } else { "iPhone" }.into(),
+        os: if machine.starts_with("iPad") { "iPadOS" } else if machine.starts_with("AppleTV") { "tvOS" } else { "iOS" }.into(),
         timezone: Some("Europe/Berlin".into()),
         allow_unsupported: std::env::var_os("ALLOW_UNSUPPORTED").is_some(),
     };
