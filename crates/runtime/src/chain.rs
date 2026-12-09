@@ -825,6 +825,8 @@ pub fn boot_ipados(executor: &Executor, device: &Device) -> Result<()> {
 pub fn boot_ipados_with(executor: &Executor, session: &mut Session<Host>, overlay: &std::path::Path) -> Result<()> {
     // Orchard's Pongo (or `--pongo`'s), as every other boot.
     let ours = executor.pongo_image()?;
+    // From the exploit until palera1n has handed iPadOS its boot.
+    let _handoff = crate::handoff::begin();
     // palera1n goes on from its own Pongo start.
     into_pongo(executor, session, &ours, Tool::Palera1n)?;
     let second = vec![std::ffi::OsString::from("-l"), "-o".into(), overlay.as_os_str().to_owned(), "-k".into(), ours.into_os_string()];
@@ -840,12 +842,14 @@ pub fn start_m1n1(executor: &Executor, device: &Device) -> Result<orchard_usb::D
     let ibss = executor.boot_route(&device.board)?.name == "ibss";
     let given = given_m1n1(executor, ibss)?;
     if ibss {
+        let _handoff = crate::handoff::begin();
         crate::ibss::start(executor, &mut session, &device.board, None, |m1n1| Ok(given.unwrap_or_else(|| m1n1.to_vec())))?;
     } else {
         let m1n1 = match given {
             Some(m1n1) => m1n1,
             None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
         };
+        let _handoff = crate::handoff::begin();
         start_image(executor, &mut session, &device.board, &m1n1)?;
     }
     match session.wait_for(Mode::M1n1, Duration::from_secs(30)) {
@@ -868,13 +872,16 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
     let route = executor.boot_route(&device.board)?;
     if route.name == "ibss" {
         let given = given_m1n1(executor, true)?;
+        let _handoff = crate::handoff::begin();
         return crate::ibss::start(executor, session, &device.board, None, |m1n1| payload_behind(executor, device, given.as_deref().unwrap_or(m1n1)));
     }
     if route.ends.as_deref() == Some("cascadia") {
         let bundle = install_bundle(executor, session, device)?;
+        let _handoff = crate::handoff::begin();
         return crate::autogo::start(executor, session, &device.board, None, &bundle);
     }
     let payload = payload(executor, device)?;
+    let _handoff = crate::handoff::begin();
     start_image(executor, session, &device.board, &payload)
 }
 

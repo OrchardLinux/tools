@@ -18,6 +18,7 @@ path = "src/bin/orchard-app.rs"
 
 [dependencies]
 orchard-version.workspace = true
+orchard-cache.workspace = true
 orchard-flow = { path = "../flow" }
 orchard-runtime = { path = "../runtime" }
 orchard-cli = { path = "../cli" }

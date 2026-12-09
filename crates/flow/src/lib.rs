@@ -1045,14 +1045,17 @@ impl Flow {
     }
 
     /// Whether Found asks Install or Start a system (the one app, before
-    /// the user chose, a device out of DFU mode).
+    /// the user chose), in any mode: installing from DFU mode is as valid
+    /// as starting what's installed (into a split made before, or the
+    /// split's round through iPadOS from there); there the window offers
+    /// Start and Install a new system. A link's Found offers Continue alone
+    /// (into "Choose a system" with its system).
     pub fn asks_install_or_start(&self) -> bool {
-        // A link's Found offers Continue alone, in any mode (into "Choose a
-        // system" with its system); otherwise a device in DFU mode starts
-        // what's installed.
+        // Not a device that only starts from pwned DFU mode, in plain DFU
+        // mode: nothing starts from there (Found says to restart it).
         self.one_app
             && self.app.is_none()
-            && matches!(self.state, State::Found { mode, .. } if self.only_system.is_some() || !matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu))
+            && matches!(&self.state, State::Found { device, mode, .. } if !(*mode == UsbMode::Dfu && device.routes.needs_pwned()))
     }
 
     /// The system the list shows selected on "Choose a system", and the
@@ -1325,12 +1328,33 @@ pub fn for_device(text: &str) -> &'static str {
 
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let (flow, effects) = step_inner(app, flow, event);
+    let (flow, effects) = system_first(flow, effects);
     match flow.state.device() {
         Some(device) => set_device_model(device.model),
         // Nothing connected: the words are for no device in particular.
         None if matches!(flow.state, State::Connect) => DEVICE_KIND.store(2, std::sync::atomic::Ordering::Relaxed),
         None => {}
     }
+    (flow, effects)
+}
+
+/// The one app never starts the install system without a system chosen
+/// (after a reopen the choice is gone, and the start failed at once, over
+/// and over, with "no system is chosen to install"): "Choose a system"
+/// comes first, as Install on Found leads there, then Found as the
+/// installer's with the device where it is.
+fn system_first(mut flow: Flow, mut effects: Vec<Effect>) -> (Flow, Vec<Effect>) {
+    if !flow.one_app || flow.system.is_some() || !effects.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))) {
+        return (flow, effects);
+    }
+    let Some(device) = flow.state.device().cloned() else { return (flow, effects) };
+    effects.retain(|e| !matches!(e, Effect::BootInstallEnv(_)));
+    let mode = flow.ctx().at.unwrap_or(UsbMode::Dfu);
+    flow.app = Some(App::Installer);
+    let (selected, channel) = flow.system_start();
+    flow.state = State::ChooseSystem { device, mode, selected, channel };
+    let (flow, more) = ahead(flow, selected);
+    effects.extend(more);
     (flow, effects)
 }
 

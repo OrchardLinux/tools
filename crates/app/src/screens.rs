@@ -1387,7 +1387,15 @@ fn quit_dialog(state: &State, focus: &gpui::FocusHandle, cx: &mut Context<Instal
                 .gap(px(10.))
                 .pt(px(4.))
                 // The flow quits (restarting the iPad first where it should).
-                .child(dialog_button("quit-confirm", "Quit", false, None, cx, |this, _| this.send(Event::Quit)))
+                // A start handed to the device since the dialog opened: not now.
+                .child(dialog_button("quit-confirm", "Quit", false, None, cx, |this, cx| {
+                    if this.quit_refused() {
+                        this.quitting = Some(crate::QuitAsk::Blocked);
+                        cx.notify();
+                    } else {
+                        this.send(Event::Quit);
+                    }
+                }))
                 .child(dialog_button("quit-cancel", "Cancel", true, Some(focus), cx, |this, cx| {
                     this.quitting = None;
                     cx.notify();
@@ -1422,15 +1430,19 @@ fn download_dialog(
         )))
 }
 
-/// ⌘Q / close while the iPad splits or installs: not now (draft copy).
+/// ⌘Q / close while the iPad splits, installs or a start is handed to it:
+/// not now (draft copy).
 fn quit_blocked_dialog(state: &State, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
     let (title, body) = match state {
         State::Splitting { .. } => ("Wait until the split is done".to_owned(), orchard_flow::for_device("Your iPad is splitting its storage. Quit once it's done.").to_owned()),
         State::Starting { title: name, .. } => (format!("Wait until {name} has started"), orchard_flow::for_device("Your iPad is still loading it. Quit once it's starting.").to_owned()),
-        _ => {
+        State::Installing { .. } => {
             let name = orchard_flow::system_name();
             (format!("Wait until {name} is installed"), orchard_flow::for_device(&format!("{name} is being installed on your iPad. Quit once it's done.")).to_owned())
         }
+        // A start handed to the device before anything names it (the
+        // launcher's, the install system's, iPadOS with the helper).
+        _ => (orchard_flow::for_device("Wait until your iPad has started").to_owned(), orchard_flow::for_device("Your iPad is still loading it. Quit once it's starting.").to_owned()),
     };
     dialog(440.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(title))

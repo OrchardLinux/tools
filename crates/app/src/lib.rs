@@ -250,6 +250,26 @@ pub enum DialogKind {
     Download,
 }
 
+/// Whether `leaving` (the screen fading out, if any) draws the account
+/// form, whose fields must still exist then.
+pub(crate) fn account_screen_leaving(leaving: Option<&orchard_flow::State>) -> bool {
+    matches!(leaving, Some(orchard_flow::State::CreateAccount { .. } | orchard_flow::State::ConfirmErase { .. }))
+}
+
+/// Whether quitting is refused: while a start is handed to the device
+/// (`handing_off`: from the first byte sent until the boot command is all
+/// out, either app), while the launcher's start runs until m1n1 took the
+/// entry, while the iPad is splitting or installing (the installer).
+/// Quitting in any of these leaves the device stuck halfway.
+pub fn quit_refused(app: orchard_flow::App, flow: &Flow, handing_off: bool) -> bool {
+    use orchard_flow::State;
+    handing_off
+        || match app {
+            orchard_flow::App::Launcher => matches!(flow.state, State::Launching { .. }) || (matches!(flow.state, State::Starting { .. }) && !flow.entry_started),
+            _ => matches!(flow.state, State::Splitting { .. } | State::Installing { .. }),
+        }
+}
+
 /// What a quit request (⌘Q, the close button) shows in the installer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QuitAsk {
@@ -451,14 +471,10 @@ impl Installer {
         self.companion_lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
     }
 
-    /// Whether quitting is refused now: while m1n1 still loads the entry
-    /// over USB (the launcher), while the iPad is splitting or installing
-    /// (the installer). "Restart to update" waits for the same.
+    /// Whether quitting is refused now (see [`quit_refused`]). "Restart to
+    /// update" waits for the same.
     pub fn quit_refused(&self) -> bool {
-        match self.app {
-            orchard_flow::App::Launcher => matches!(self.flow.state, orchard_flow::State::Starting { .. }) && !self.flow.entry_started,
-            _ => matches!(self.flow.state, orchard_flow::State::Splitting { .. } | orchard_flow::State::Installing { .. }),
-        }
+        quit_refused(self.app, &self.flow, orchard_runtime::handoff::busy())
     }
 
     /// ⌘Q or the window's close button. The launcher quits; the installer
@@ -603,7 +619,12 @@ impl Installer {
             // typed stays.
             orchard_flow::State::ConfirmErase { .. } => return,
             _ => {
-                self.inputs = None;
+                // The account screen still fades out as the old screen: its
+                // fields stay until it is gone (dropping them as the state
+                // left aborted the app, tools 0.4.3 and 0.4.4).
+                if !account_screen_leaving(self.leaving.as_ref().map(|(flow, _, _)| &flow.state)) {
+                    self.inputs = None;
+                }
                 return;
             }
         };
@@ -1463,6 +1484,53 @@ pub fn run(app: Kind) {
 mod tests {
     use super::*;
     use orchard_flow::{Device, DeviceId, Link, Model, Sequence, State, Support};
+
+    fn ipad() -> Device {
+        Device {
+            id: DeviceId("1a2b".into()),
+            board: "j71b".into(),
+            name: "iPad (6th generation)".into(),
+            model: Model::IpadHome,
+            sequence: Sequence::HomePower,
+            support: Support::Supported,
+            os: orchard_flow::OsVersion::Unknown,
+            routes: orchard_flow::Routes::default(),
+        }
+    }
+
+    /// "Starting the installed system…" (the launcher's start, in the one
+    /// app too): quitting there left the iPad stuck halfway. Refused from
+    /// the start until m1n1 took the entry, and wherever a start is being
+    /// handed to the device, in either app.
+    #[test]
+    fn quitting_is_refused_while_a_start_is_handed_to_the_device() {
+        use orchard_flow::App;
+        let flow = |state| Flow { state, ..Flow::new() };
+        let launching = flow(State::Launching { device: ipad() });
+        assert!(quit_refused(App::Launcher, &launching, false));
+        let starting = flow(State::Starting { device: ipad(), title: "Omarchy A".into() });
+        assert!(quit_refused(App::Launcher, &starting, false));
+        assert!(!quit_refused(App::Launcher, &Flow { entry_started: true, ..starting }, false));
+        let found = flow(State::Found { device: ipad(), mode: orchard_flow::UsbMode::Dfu, confirm_skip: false, restart: false });
+        assert!(!quit_refused(App::Launcher, &found, false));
+        assert!(!quit_refused(App::Installer, &found, false));
+        // The install system's start, iPadOS with the helper: while handed off.
+        let booting = flow(State::CreateAccount { device: ipad(), account: Default::default(), env: None, erase_approved: false, slow: false });
+        assert!(!quit_refused(App::Installer, &booting, false));
+        assert!(quit_refused(App::Installer, &booting, true));
+        assert!(quit_refused(App::Launcher, &found, true));
+        assert!(quit_refused(App::Installer, &flow(State::Installing { device: ipad(), percent: 3, link: Link::Up, streamed: false, step: None }), false));
+    }
+
+    /// The account form fading out as the old screen (tools 0.4.3 and
+    /// 0.4.4 aborted there: its fields were dropped as the state left).
+    #[test]
+    fn the_account_fields_stay_while_the_form_fades_out() {
+        let account = State::CreateAccount { device: ipad(), account: Default::default(), env: None, erase_approved: false, slow: false };
+        assert!(account_screen_leaving(Some(&account)));
+        assert!(!account_screen_leaving(Some(&State::InstallFailed { device: ipad() })));
+        assert!(!account_screen_leaving(None));
+    }
 
     #[test]
     fn the_stopwatch_runs_from_install_to_done() {

@@ -7,6 +7,33 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- A crash now leaves its message and stack in the run log (or in
+  `~/Library/Logs/Orchard/orchard.log`, `$XDG_STATE_HOME/orchard/orchard.log`
+  where no run log is started) before the program ends, and the reason an
+  install failed is in the run log too.
+
+### Installer and launcher
+
+- The window no longer closes by itself when the account step gives way to
+  another screen (an install that failed, the iPad back in DFU mode): the
+  account form vanished while it was still fading out, and Orchard aborted.
+- In DFU mode, Found your iPad offers Start (the system installed on it,
+  straight away) and Install a new system, with Options, in place of
+  Continue alone.
+- Reopened with no system chosen yet (after a crash, say), an install from
+  DFU mode asks Choose a system first, in place of failing at once with "No
+  system is chosen to install" every time Start was pressed.
+- A round into DFU mode for the install, from Linux, says the iPad can go
+  straight into DFU mode with its buttons, not only restart normally first.
+- Quitting (⌘Q, the close button, the menu) waits while a start is being
+  handed to the iPad (Starting the installed system, the install system's
+  or iPadOS's start), as during an install: quitting there left the iPad
+  stuck halfway.
+
 ## [0.4.4] - 2026-12-09
 
 ### Command line

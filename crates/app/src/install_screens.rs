@@ -735,9 +735,13 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
     let stuck = run.is_none() && seen.is_some_and(orchard_flow::rules::user_restarts);
     let reason = if stuck {
         let steps = crate::screens::restart_steps(device);
-        Some(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(&format!(
-            "Restart your iPad normally first: {steps}. The installer goes on by itself."
-        ))))
+        // A round that installs needs no iPadOS: DFU mode straight away is
+        // as good (it goes on from there by itself either way).
+        let text = match why.installs() {
+            true => format!("Put your iPad in DFU mode with its buttons, or restart it normally: {steps}. The installer goes on by itself."),
+            false => format!("Restart your iPad normally first: {steps}. The installer goes on by itself."),
+        };
+        Some(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(&text)))
     } else {
         reason
     };
@@ -926,7 +930,9 @@ fn helper_steps(amethyst: bool, cx: &mut Context<Installer>) -> Div {
 
 /// 3.2: create the account while the install system starts.
 fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mut Context<Installer>) -> Div {
-    let inputs = installer.inputs.as_ref().expect("account inputs");
+    // The fields exist while the form shows and while it fades out; drawn
+    // without them (never expected: it aborted the app), nothing shows.
+    let Some(inputs) = installer.inputs.as_ref() else { return div() };
     let username = installer.username.clone();
     let row = |label: &'static str, value: gpui::AnyElement, first: bool| {
         let mut r = div()

@@ -2219,19 +2219,79 @@ fn start_a_system_takes_the_launchers_way_into_dfu_mode() {
 }
 
 #[test]
-fn a_device_found_in_dfu_mode_starts_what_is_installed_on_continue() {
+fn a_device_found_in_dfu_mode_is_asked_to_start_or_install_a_new_system() {
     let (flow, _) = one_app(vec![dfu(ipad6())]);
-    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::Found);
-    assert_eq!(rules::found(flow.app_for(App::Installer), &flow.options, &ipad6(), UsbMode::Dfu, false).next, rules::Next::StartSystem);
-    let (flow, e) = step(App::Installer, flow, Event::Continue);
-    assert_eq!(flow.app, Some(App::Launcher));
+    assert!(flow.asks_install_or_start());
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::InstallOrStart);
+    // Start: what is installed, straight away (no round, no list first).
+    let (started, e) = step(App::Installer, flow.clone(), Event::StartSystem);
+    assert_eq!(started.app, Some(App::Launcher));
+    assert!(matches!(started.state, State::Launching { .. }));
+    assert_eq!(e, vec![Effect::ListEntries(ipad6().id)]);
+    // Install a new system: "Choose a system", then making room from DFU
+    // mode, where the split made before can be skipped.
+    let (chose, _) = step(App::Installer, flow, Event::Install);
+    assert_eq!(view_flow(App::Installer, &chose).1, ScreenKind::ChooseSystem);
+    let (found, _) = step(App::Installer, chose, Event::Continue);
+    assert!(matches!(found.state, State::Found { mode: UsbMode::Dfu, .. }));
+    let view = rules::found(found.app_for(App::Installer), &found.options, &ipad6(), UsbMode::Dfu, false);
+    assert_eq!(view.next, rules::Next::RoomFromDfu);
+    assert!(view.can_skip);
+    let (account, e) = steps_from(found, vec![Event::Skip, Event::ConfirmSkip]);
+    assert!(matches!(account.state, State::CreateAccount { env: None, .. }));
+    assert_eq!(e, vec![Effect::BootInstallEnv(ipad6().id)]);
+    // Continue still starts what is installed (as before the question).
+    let (flow, _) = one_app(vec![dfu(ipad6())]);
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
     assert!(matches!(flow.state, State::Launching { .. }));
-    assert!(!e.is_empty());
+}
+
+#[test]
+fn a_device_that_only_starts_from_pwned_dfu_is_not_asked_in_plain_dfu_mode() {
+    let (flow, _) = one_app(vec![dfu(xr())]);
+    assert!(!flow.asks_install_or_start());
+    let (flow, _) = one_app(vec![seen(xr(), UsbMode::PwnedDfu)]);
+    assert!(flow.asks_install_or_start());
+}
+
+/// Reopened after a crash with the install system up (no system chosen in
+/// this window yet): the install system's failure, Retry, the iPad put in
+/// DFU mode. The start failed at once, over and over ("no system is chosen
+/// to install"), and Start seemed to do nothing; now "Choose a system"
+/// comes first.
+#[test]
+fn reopened_without_a_system_the_install_asks_for_one_instead_of_failing() {
+    let (flow, _) = one_app(vec![seen(ipad6(), UsbMode::Install), Event::InstallRefused("The install system stopped.".into())]);
+    assert!(matches!(flow.state, State::InstallFailed { .. }));
+    let (flow, _) = step(App::Installer, flow, Event::Retry);
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Retry, .. }));
+    let (flow, e) = step(App::Installer, flow, dfu(ipad6()));
+    assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{e:?}");
+    assert!(matches!(flow.state, State::ChooseSystem { mode: UsbMode::Dfu, .. }));
+    assert_eq!(flow.app, Some(App::Installer));
+    // Chosen: Found as the installer's, in DFU mode, and the install from there.
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(e.iter().any(|e| matches!(e, Effect::UseSystem(_))) || flow.system.is_some());
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Dfu, .. }));
+    let (flow, e) = steps_from(flow, vec![Event::Skip, Event::ConfirmSkip]);
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }));
+    assert_eq!(e, vec![Effect::BootInstallEnv(ipad6().id)]);
+}
+
+/// `events` on `flow`, in the window (the installer program).
+fn steps_from(mut flow: Flow, events: Vec<Event>) -> (Flow, Vec<Effect>) {
+    let mut effects = Vec::new();
+    for event in events {
+        let (next, mut e) = step(App::Installer, flow, event);
+        flow = next;
+        effects.append(&mut e);
+    }
+    (flow, effects)
 }
 
 #[test]
 fn nothing_installed_offers_to_install_a_system() {
-    let (flow, _) = one_app(vec![dfu(ipad6()), Event::Continue, Event::EntriesListed(vec![])]);
+    let (flow, _) = one_app(vec![dfu(ipad6()), Event::StartSystem, Event::EntriesListed(vec![])]);
     assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::NothingInstalled);
     let (flow, _) = step(App::Installer, flow, Event::Install);
     assert_eq!(flow.app, Some(App::Installer));
