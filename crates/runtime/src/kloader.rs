@@ -42,6 +42,11 @@ use std::time::{Duration, Instant};
 
 /// The device's SSH server (OpenSSH from Cydia).
 pub const SSH_PORT: u16 = 22;
+/// How long the SSH server may take to answer: right after iOS starts the
+/// device is on USB well before the jailbreak has started sshd.
+pub const SSH_WAIT: Duration = Duration::from_secs(90);
+/// The step shown while the SSH server is waited for.
+pub const SSH_WAITING: &str = "Waiting for iOS's SSH server (iOS may still be starting, up to 90 s)";
 /// Seconds after kloader's start at which the device is woken: the iPhone 5
 /// agent's schedule (powerd programs the earliest one still ahead when the
 /// system sleeps; kDFU showed up 12 to 100 s after kloader).
@@ -381,6 +386,21 @@ fn ssh_answers(udid: &str) -> bool {
     stream.read_exact(&mut greeting).is_ok() && &greeting == b"SSH-"
 }
 
+/// Asks `probe` every `step` until it says yes or `limit` has passed (the
+/// last ask comes at or after the limit).
+fn wait_until(limit: Duration, step: Duration, mut probe: impl FnMut() -> bool) -> bool {
+    let since = Instant::now();
+    loop {
+        if probe() {
+            return true;
+        }
+        if since.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(step.min(limit.saturating_sub(since.elapsed())));
+    }
+}
+
 /// Whether ssh's complaint is the server turning the sign-in down.
 pub fn refused(stderr: &str) -> bool {
     stderr.contains("Permission denied") || stderr.contains("Too many authentication failures")
@@ -521,7 +541,17 @@ fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate:
 
     say("Connecting to iOS over the cable");
     if !ssh_answers(udid) {
-        return Ok(Outcome::Failed("no SSH server answers on the device's port 22: install OpenSSH from Cydia and unlock the device".into()));
+        // A phone that just came up in iOS is on USB before sshd runs:
+        // wait for it a while before saying it isn't there.
+        say(SSH_WAITING);
+        eprintln!("{} kloader: no SSH greeting yet; waiting up to {} s", crate::install::stamp(), SSH_WAIT.as_secs());
+        if !wait_until(SSH_WAIT, Duration::from_secs(2), || ssh_answers(udid)) {
+            return Ok(Outcome::Failed(format!(
+                "no SSH server answered on the device's port 22 within {} s: install OpenSSH from Cydia and unlock the device",
+                SSH_WAIT.as_secs()
+            )));
+        }
+        say("iOS's SSH server answers");
     }
     if let Some(typed) = &password {
         set_password(Some(typed.clone()));
@@ -585,6 +615,27 @@ fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ssh_server_is_waited_for_a_bounded_time() {
+        // sshd starts a while after iOS shows up on USB: the third ask answers.
+        let mut asked = 0;
+        assert!(wait_until(Duration::from_secs(5), Duration::from_millis(1), || {
+            asked += 1;
+            asked == 3
+        }));
+        assert_eq!(asked, 3);
+        // Never answering: given up once the limit has passed, not before.
+        let since = Instant::now();
+        let mut asked = 0;
+        assert!(!wait_until(Duration::from_millis(50), Duration::from_millis(5), || {
+            asked += 1;
+            false
+        }));
+        assert!(since.elapsed() >= Duration::from_millis(50));
+        assert!(asked > 1);
+        assert!(SSH_WAIT >= Duration::from_secs(60) && SSH_WAIT <= Duration::from_secs(120));
+    }
 
     #[test]
     fn the_helpers_json_fields_are_read() {
