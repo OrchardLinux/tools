@@ -12,7 +12,9 @@ use crate::{Device, Error};
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const VENDOR: u16 = 0x05ac;
@@ -26,6 +28,14 @@ pub const VERSION: u64 = 1;
 pub const MAX_PAYLOAD: usize = 1 << 20;
 /// The largest bulk OUT transfer used to carry a framed message.
 pub const TRANSFER_MAX: usize = 128 << 10;
+/// The 32-bit boards' DWC2 endpoint loses framing with large FunctionFS
+/// requests. Keep each framed Data message below their receiver's 16 KiB read.
+const ARM32_DATA: usize = 8 << 10;
+/// A 32-bit board (one A4 to A6 CPU) verifies reclaimed native flash
+/// synchronously. The receiver keeps sending heartbeats while its input pipe
+/// is backpressured, so let that verified write finish without replacing the
+/// USB session.
+const ARM32_STALLED: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long the device may stay silent before the link counts as lost; it
 /// sends a heartbeat every second. Generous, because a slow board (the iPhone
 /// 5, one CPU, a kernel that polls its NAND) may run its heartbeat late.
@@ -38,6 +48,8 @@ pub const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 
 const STALLED: Duration = Duration::from_secs(600);
 /// How often a waiting write looks at whether the device still shows life.
 const WRITE_SLICE: Duration = Duration::from_secs(1);
+/// The reader checks for session shutdown at this interval.
+const READ_SLICE: Duration = Duration::from_millis(500);
 const HEADER: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,15 +233,29 @@ type Heard = std::sync::Arc<std::sync::Mutex<Instant>>;
 /// Reads continuously: events go to the handler at once (also when no
 /// request is in flight, e.g. the finishing steps and `done` after the
 /// stream), answers to the session.
-fn reader(mut input: impl Inbound, to_session: mpsc::Sender<Result<Incoming, Fault>>, on_event: OnEvent, heard: Heard) {
+fn reader(
+    mut input: impl Inbound,
+    to_session: mpsc::Sender<Result<Incoming, Fault>>,
+    on_event: OnEvent,
+    heard: Heard,
+    running: Arc<AtomicBool>,
+) {
     let mut buffer: Vec<u8> = Vec::new();
     loop {
-        match input.read(Duration::from_millis(500)) {
+        if !running.load(Ordering::Acquire) {
+            return;
+        }
+        match input.read(READ_SLICE) {
             Ok(bytes) => {
                 *heard.lock().unwrap() = Instant::now();
                 buffer.extend_from_slice(&bytes)
             }
-            Err(f) if f.kind == Kind::Timeout => continue,
+            Err(f) if f.kind == Kind::Timeout => {
+                if running.load(Ordering::Acquire) {
+                    continue;
+                }
+                return;
+            }
             Err(f) => {
                 let _ = to_session.send(Err(f));
                 return;
@@ -272,25 +298,51 @@ pub struct Session {
     incoming: Receiver<Result<Incoming, Fault>>,
     on_event: OnEvent,
     heard: Heard,
+    data_chunk: usize,
+    stalled: Duration,
+    running: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Session {
+    #[cfg(test)]
     pub(crate) fn new(out: impl Outbound + 'static, input: impl Inbound) -> Session {
+        Session::new_for(out, input, false)
+    }
+
+    fn new_for(out: impl Outbound + 'static, input: impl Inbound, arm32: bool) -> Session {
         let (tx, rx) = mpsc::channel();
         let on_event: OnEvent = std::sync::Arc::new(std::sync::Mutex::new(Box::new(|_: &Event| {})));
         let handler = on_event.clone();
         let heard: Heard = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
         let reader_heard = heard.clone();
-        std::thread::spawn(move || reader(input, tx, handler, reader_heard));
-        Session { out: Box::new(out), incoming: rx, on_event, heard }
+        let running = Arc::new(AtomicBool::new(true));
+        let reader_running = running.clone();
+        let reader = std::thread::spawn(move || reader(input, tx, handler, reader_heard, reader_running));
+        Session {
+            out: Box::new(out),
+            incoming: rx,
+            on_event,
+            heard,
+            data_chunk: if arm32 { ARM32_DATA } else { MAX_PAYLOAD },
+            stalled: if arm32 { ARM32_STALLED } else { STALLED },
+            running,
+            reader: Some(reader),
+        }
     }
 
     /// Opens the receiver of the install system that `device` is, checking
     /// its ECID before claiming it.
     pub fn open(device: &Device) -> Result<Session, Failure> {
+        Session::open_for(device, false)
+    }
+
+    /// [`Session::open`] for a board of `arm32`, a 32-bit chip: smaller Data
+    /// messages and a longer stall limit (see [`ARM32_DATA`]).
+    pub fn open_for(device: &Device, arm32: bool) -> Result<Session, Failure> {
         let (out, input) = crate::error::denied_a_while(|| usb_link::open(device))
             .map_err(|f| usb("opening the install system", f))?;
-        Ok(Session::new(out, input))
+        Ok(Session::new_for(out, input, arm32))
     }
 
     /// Called for every event, also while a request waits for its answer.
@@ -303,8 +355,8 @@ impl Session {
         // The device takes a message when it has room for it, which on a slow
         // disk is when it has written what came before. So the wait is judged
         // by life (heartbeats), not by a clock on the transfer.
-        let (heard, started) = (self.heard.clone(), Instant::now());
-        let alive = move || heard.lock().unwrap().elapsed() < SILENCE && started.elapsed() < STALLED;
+        let (heard, started, stalled) = (self.heard.clone(), Instant::now(), self.stalled);
+        let alive = move || heard.lock().unwrap().elapsed() < SILENCE && started.elapsed() < stalled;
         if !compat() {
             for piece in message.chunks(TRANSFER_MAX) {
                 self.out.write(piece, &alive).map_err(|f| usb(action, f))?;
@@ -390,9 +442,9 @@ impl Session {
 
     fn transfer(&mut self, action: &'static str, kind: Type, body: &Value, bytes: u64, data: &mut dyn Read) -> Result<(), Failure> {
         self.request(action, kind, body)?;
-        // Data in messages of the most the protocol allows; 64 KiB for older
-        // receivers, whose framing broke on longer transfers.
-        let data_chunk = if compat() { 64 << 10 } else { MAX_PAYLOAD };
+        // Compatibility mode also keeps Data messages small. A 32-bit board
+        // gets its smaller bound in open while keeping the combined frame.
+        let data_chunk = if compat() { self.data_chunk.min(64 << 10) } else { self.data_chunk };
         let mut chunk = vec![0u8; data_chunk];
         let mut left = bytes;
         while left > 0 {
@@ -417,6 +469,15 @@ impl Session {
             }
         }
         self.answer(action).map(drop)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 

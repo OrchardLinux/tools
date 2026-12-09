@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A wall-clock stamp for timing lines (HH:MM:SS.mmm, UTC), so the
 /// installer's and the app's lines line up.
@@ -36,6 +37,20 @@ const STAGING: &str = "/run/orchard";
 const LAYER: &str = "platform.tar.gz";
 const FIRMWARE: &str = "firmware.tar.gz";
 const SECRETS: &str = "secrets.json";
+/// The 32-bit boards' FunctionFS OUT side (their DWC2 controller) loses
+/// framing after an idle account screen.
+const ARM32_KEEPALIVE: Duration = Duration::from_secs(1);
+
+fn idle_keepalive(arm32: bool) -> Option<Duration> {
+    arm32.then_some(ARM32_KEEPALIVE)
+}
+
+fn same_enumeration(current: &orchard_usb::Device, next: &orchard_usb::Device) -> bool {
+    current.location == next.location
+        && current.address == next.address
+        && current.system == next.system
+        && current.identity.ecid == next.identity.ecid
+}
 
 pub enum Job {
     /// The install system of `device` showed up: open it and report.
@@ -51,7 +66,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, arm32: false, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
     tx
 }
 
@@ -62,6 +77,9 @@ struct Worker {
     events: Sender<Event>,
     session: Option<Session>,
     device: Option<Device>,
+    /// The device's chip is a 32-bit one (A4 to A6), whose USB link needs
+    /// smaller messages and keep-alives.
+    arm32: bool,
     gpt: Option<Gpt>,
     /// A fresh session was already tried after a protocol error.
     protocol_retried: bool,
@@ -121,7 +139,27 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
 
 impl Worker {
     fn run(mut self, jobs: Receiver<Job>) {
-        for job in jobs {
+        loop {
+            let keepalive = self.session.as_ref().and_then(|_| idle_keepalive(self.arm32));
+            let job = match keepalive {
+                Some(every) => match jobs.recv_timeout(every) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // A read-only request keeps both directions active.
+                        if let Some(session) = self.session.as_mut() {
+                            if let Err(error) = session.info() {
+                                self.report_failure(Fail::Proto(error));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                None => match jobs.recv() {
+                    Ok(job) => job,
+                    Err(_) => break,
+                },
+            };
             let result = match job {
                 Job::Open { usb, device } => self.open(&usb, device),
                 Job::Prepare => {
@@ -256,6 +294,11 @@ impl Worker {
 
     /// Opens the session and reports by the device's phase.
     fn open(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<(), Fail> {
+        // Selecting the receiver interface starts a new protocol session. A
+        // repeated Attached event for this enumeration keeps its live owner.
+        if self.session.is_some() && self.usb.as_ref().is_some_and(|current| same_enumeration(current, usb)) {
+            return Ok(());
+        }
         let info = self.connect(usb, device)?;
         if info.phase == Phase::Ready {
             return self.inspect();
@@ -275,7 +318,8 @@ impl Worker {
     fn connect(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<orchard_usb::install::Info, Fail> {
         // The disk file first: the install system looks at its disk once the session asks.
         self.attach_disk(usb, &device)?;
-        let mut session = Session::open(usb)?;
+        let arm32 = self.executor.is_arm(&device.board);
+        let mut session = Session::open_for(usb, arm32)?;
         let events = self.events.clone();
         let disk_stop = self.disk.as_ref().map(|(_, stop)| stop.clone());
         // A release that names a ready file: once installed and started, the
@@ -322,6 +366,7 @@ impl Worker {
         self.usb = Some(usb.clone());
         self.session = Some(session);
         self.device = Some(device);
+        self.arm32 = arm32;
         Ok(info)
     }
 
@@ -649,6 +694,42 @@ impl std::fmt::Display for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install_usb(location: &str, ecid: &str) -> orchard_usb::Device {
+        orchard_usb::Device {
+            mode: orchard_usb::Mode::Linux,
+            system: Some(orchard_usb::System::Install),
+            location: location.into(),
+            address: 7,
+            product: None,
+            identity: orchard_usb::Identity { ecid: Some(ecid.into()), board: Some("p105".into()), ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn a_duplicate_attached_enumeration_keeps_the_open_session() {
+        let current = install_usb("port-1", "1a2b");
+        assert!(same_enumeration(&current, &current.clone()));
+
+        let mut changed = current.clone();
+        changed.location = "port-2".into();
+        assert!(!same_enumeration(&current, &changed));
+        changed = current.clone();
+        changed.address = 8;
+        assert!(!same_enumeration(&current, &changed));
+        changed = current.clone();
+        changed.system = Some(orchard_usb::System::Ram);
+        assert!(!same_enumeration(&current, &changed));
+        changed = current.clone();
+        changed.identity.ecid = Some("3c4d".into());
+        assert!(!same_enumeration(&current, &changed));
+    }
+
+    #[test]
+    fn idle_keepalive_is_only_for_32_bit_boards() {
+        assert_eq!(idle_keepalive(true), Some(ARM32_KEEPALIVE));
+        assert_eq!(idle_keepalive(false), None);
+    }
 
     #[test]
     fn flow_layout_counts_linux_and_boot_as_omarchys_and_the_rest_as_ipados() {
