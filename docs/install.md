@@ -252,6 +252,10 @@ iBSS. The phone leaves iOS within seconds and shows up in kDFU 12 to 100 s
 later; the run waits up to 10 minutes, then goes on as from pwned DFU mode.
 The same holds for `launch`.
 
+- Right after iOS starts, the phone is on USB before the jailbreak has
+  started its SSH server: the run says "Waiting for iOS's SSH server" and
+  waits up to 90 s for it. Only then does it end the try with the advice to
+  install OpenSSH from Cydia.
 - The sign-in tries a key first: `--ios-key FILE` (or `ORCHARD_IOS_KEY`),
   Orchard's key for this computer, and ssh's own. Then iOS's root password:
   `--ios-password-file FILE` (or `-` for the next line of stdin, after the

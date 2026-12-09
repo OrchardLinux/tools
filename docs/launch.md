@@ -22,6 +22,14 @@ the device's own boot partition and starts one.
 - `--entry ID` starts exactly that entry. An unknown id ends the run with
   exit status 2.
 - **Nothing installed**: exit status 6.
+- **More than one Apple device on USB** and none named with `--ecid` or
+  `--location`: before it touches or holds any, the run lists them all, in
+  whatever state each is (iOS, DFU or kDFU, recovery, Pongo, m1n1, a
+  running system), and ends with exit status 5: it can't know which one is
+  meant. Name it with `--ecid` (`orchard devices` lists them) or unplug the
+  others. With one device the run is for that one alone, at its USB port, as
+  with `--location`: a device that shows up or changes state elsewhere while
+  it runs is neither taken nor waited for.
 - **None of the entries can start** (each has a problem, such as an m1n1
   that predates 32-bit entries): the run says each entry's problem and which
   m1n1 read them.

@@ -824,15 +824,7 @@ impl<O: Observer> Driver<O> {
                         // commands there: it is taken from then on too.
                         let run_at = flow.state.recovery().filter(|r| r.phase.running()).and_then(|r| watcher.location(&r.device.id)).map(str::to_owned);
                         let working_at = flow.state.working().and_then(|d| watcher.location(&d.id)).map(str::to_owned).or(run_at.clone());
-                        // With no device named and several on USB the flow goes on
-                        // with none of them (it waits for one): none is held but the
-                        // one it already works on, so other work can have the rest.
-                        let undecided = self.only.is_none() && devices.iter().filter(|d| orchard_usb::apple_device(d)).count() > 1;
-                        let mut in_dfu: Vec<&str> = if undecided {
-                            Vec::new()
-                        } else {
-                            named.iter().filter(|d| d.mode == orchard_usb::Mode::Dfu).map(|d| d.location.as_str()).collect()
-                        };
+                        let mut in_dfu: Vec<&str> = named.iter().filter(|d| d.mode == orchard_usb::Mode::Dfu).map(|d| d.location.as_str()).collect();
                         in_dfu.extend(run_at.as_deref().filter(|port| named.iter().any(|d| d.location == *port)));
                         let look = held.look(&in_dfu, working_at.as_deref());
                         // A device the flow took up as it found it running.
