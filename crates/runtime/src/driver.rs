@@ -366,7 +366,7 @@ impl<O: Observer> Driver<O> {
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         // Failures carry their reason only in the event: keep it.
-        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
+        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
             self.observer.problem(&format!("failed: {event:?}"));
         }
         // A link's system: its name and wordmark as soon as the list is in.

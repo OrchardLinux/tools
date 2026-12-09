@@ -35,7 +35,10 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
                         // launch` ends on EntryStarted, and quitting mid-command
                         // left m1n1 in its proxy with a black screen.
                         let sent = std::time::Instant::now();
-                        m.send_start(&id).map_err(|e| e.to_string()).and_then(|()| {
+                        let handoff = crate::handoff::begin();
+                        let command = m.send_start(&id);
+                        drop(handoff);
+                        command.map_err(|e| e.to_string()).and_then(|()| {
                             eprintln!("{} launcher: start command sent for {id}", crate::install::stamp());
                             let _ = events.send(Event::EntryStarted);
                             m.started().map_err(|e| e.to_string()).map(|()| {

@@ -12,6 +12,8 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // A panic aborts (release builds): its message and stack into the log first.
+    orchard_cache::panic_log::install();
     let args: Vec<OsString> = std::env::args_os().collect();
     let first = args.get(1).and_then(|a| a.to_str());
     if first == Some("usbmux-proxy") {

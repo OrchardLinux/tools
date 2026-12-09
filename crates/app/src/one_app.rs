@@ -212,18 +212,28 @@ fn actions() -> Div {
     div().flex().flex_row().items_center().gap(px(12.))
 }
 
-/// Found (one app): the device, then Install or Start a system; a link's:
-/// the device and Continue (into "Choose a system" with its system).
+/// Found (one app): the device, then Install or Start a system; in DFU
+/// mode Start and Install a new system; a link's: the device and Continue
+/// (into "Choose a system" with its system).
 pub fn install_or_start(device: &Device, mode: UsbMode, link: bool, cx: &mut Context<Installer>) -> AnyElement {
     let (name, _) = kind(device);
     let mut line = div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(model_text(device))).child(badge("supported", BLUE));
     if let Some(word) = mode_word(mode) {
         line = line.child(badge(word, AMBER));
     }
-    let mut buttons = actions().child(primary("install", if link { "Continue" } else { "Install" }, 18., 9., Event::Install, cx));
-    if !link {
-        buttons = buttons.child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx));
-    }
+    // In DFU mode: Start (what's installed, straight away; the list only
+    // where more than one is), Install a new system, and how it starts.
+    let dfu = matches!(mode, UsbMode::Dfu | UsbMode::PwnedDfu);
+    let buttons = if link {
+        actions().child(primary("install", "Continue", 18., 9., Event::Install, cx))
+    } else if dfu {
+        actions()
+            .child(primary("start", "Start", 18., 9., Event::StartSystem, cx))
+            .child(secondary("install-new", "Install a new system", 16., 9., Event::Install, cx))
+            .child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))
+    } else {
+        actions().child(primary("install", "Install", 18., 9., Event::Install, cx)).child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx))
+    };
     column()
         .child(div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line))
         .child(buttons)

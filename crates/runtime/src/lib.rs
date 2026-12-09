@@ -19,6 +19,7 @@ pub mod distributions;
 pub mod driver;
 pub mod exec;
 pub mod flags;
+pub mod handoff;
 pub mod ibss;
 pub mod install;
 pub use orchard_boards::kernel_package;

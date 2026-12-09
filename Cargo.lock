@@ -3940,6 +3940,7 @@ version = "0.4.4"
 dependencies = [
  "gpui",
  "orchard-boards",
+ "orchard-cache",
  "orchard-cli",
  "orchard-flow",
  "orchard-runtime",
