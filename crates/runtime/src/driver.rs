@@ -163,6 +163,20 @@ pub struct Handle {
     /// Send user input (Continue, Skip, the account …) here.
     pub events: Sender<Event>,
     pub executor: Executor,
+    launcher: Option<Sender<crate::launcher::Job>>,
+}
+
+impl Handle {
+    /// The launcher ends without starting an entry: a device that m1n1 holds
+    /// with its entries listed restarts into its own system instead of
+    /// waiting in the proxy. Returns once the restart is out (or after 10 s).
+    pub fn leave_m1n1(&self) {
+        let Some(jobs) = &self.launcher else { return };
+        let (done, out) = mpsc::channel();
+        if jobs.send(crate::launcher::Job::Leave(done)).is_ok() {
+            let _ = out.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
 }
 
 /// Starts the demo script instead of the driver: no USB, no work, no device
@@ -177,7 +191,7 @@ pub fn start_demo(_options: Options, _observer: impl Observer) -> Result<Handle>
 pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
-    let handle = Handle { events: tx.clone(), executor };
+    let handle = Handle { events: tx.clone(), executor, launcher: None };
     let (app, one_app, system) = (options.app, options.one_app, options.system.clone());
     std::thread::spawn(move || crate::demo::run(app, one_app, system, observer, rx, tx));
     Ok(handle)
@@ -214,7 +228,8 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     }
     let catalog = Catalog::open(&executor.data()?)?;
     executor.check_boot()?;
-    let handle = Handle { events: tx.clone(), executor: executor.clone() };
+    let launcher_jobs = crate::launcher::spawn(executor.clone(), tx.clone());
+    let handle = Handle { events: tx.clone(), executor: executor.clone(), launcher: Some(launcher_jobs.clone()) };
     let driver = Driver {
         app: options.app,
         one_app: options.one_app,
@@ -225,7 +240,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         live: options.live,
         only: options.only.clone(),
         jobs: installing::spawn(executor.clone(), tx.clone()),
-        launcher_jobs: crate::launcher::spawn(executor.clone(), tx.clone()),
+        launcher_jobs,
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
         linux_at: Default::default(),

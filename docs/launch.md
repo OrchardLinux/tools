@@ -17,9 +17,25 @@ the device's own boot partition and starts one.
   starts nothing. The device stays in m1n1.
 - `--from-proxy` uses an already connected m1n1. Run `orchard launch --from-proxy --list`, then
   `orchard launch --from-proxy --entry ID` to start the chosen entry in the same session.
+  With `--m1n1 FILE` or `--index SOURCE` the device restarts into iOS and
+  starts again with that m1n1.
 - `--entry ID` starts exactly that entry. An unknown id ends the run with
   exit status 2.
 - **Nothing installed**: exit status 6.
+- **None of the entries can start** (each has a problem, such as an m1n1
+  that predates 32-bit entries): the run says each entry's problem and which
+  m1n1 read them.
+- **Waiting in m1n1's proxy** (where an earlier start ended): a plain launch
+  goes on from it when the m1n1 that runs can start the entry; otherwise it
+  restarts the device into iOS and goes on from there.
+- **The installed system runs already**: a plain launch says so and ends
+  (status 0). With `--entry ID` or `--list` it restarts the system into
+  iOS first (`sudo systemctl reboot` over SSH, as the user the install let
+  this computer sign in as; at a terminal sudo may ask that user's password).
+- Whenever m1n1 came up and the start can't go on, the device restarts into
+  its own system rather than waiting in the proxy. On a board entered by
+  kDFU a failed start ends the run with the reason (status 6), the phone
+  taken back to iOS where it waits in m1n1 or recovery mode.
 
 The run ends when the start command is out; the system continues on the
 device by itself.

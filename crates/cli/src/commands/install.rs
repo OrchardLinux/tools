@@ -438,7 +438,9 @@ impl BootOnlyFlags {
 #[derive(clap::Args)]
 pub struct LaunchArgs {
     /// Use the m1n1 proxy already connected on USB.
-    #[arg(long, conflicts_with_all = ["boot", "m1n1", "demo", "disk", "ibss", "autogo", "palera1n", "checkra1n"])]
+    /// With --m1n1 or --index, or where the m1n1 that runs can't start the
+    /// system, the device restarts into iOS and starts again from there.
+    #[arg(long, conflicts_with_all = ["boot", "demo", "disk", "ibss", "autogo", "palera1n", "checkra1n"])]
     pub from_proxy: bool,
     /// Only list the installed systems (with --disk FILE: that file's)
     #[arg(long, conflicts_with = "entry")]
@@ -481,7 +483,7 @@ pub struct LaunchArgs {
     /// The release the system was installed from (a URL, an index.toml or a
     /// distribution name, as install's SOURCE): a 32-bit board starts that
     /// release's m1n1
-    #[arg(long, value_name = "SOURCE", conflicts_with_all = ["from_proxy", "m1n1"])]
+    #[arg(long, value_name = "SOURCE", conflicts_with = "m1n1")]
     pub index: Option<String>,
     /// Start the system installed into a disk file on this computer
     /// (install --disk), and serve the file until it shuts down: FILE, else
@@ -2846,34 +2848,155 @@ fn choose_entry(out: &mut Out, args: &LaunchArgs, entries: &[orchard_flow::Entry
     Ok(index)
 }
 
-fn launch_connected(global: &Global, args: &LaunchArgs, out: &mut Out) -> ExitCode {
-    let session = match super::session(global, orchard_usb::Mode::M1n1) {
-        Ok(session) => session,
-        Err(e) => {
-            out.fail(e.to_string());
-            return finish(out, Exit::NoDevice, "proxy", &e.to_string());
+/// `--from-proxy`: the device waits in m1n1's proxy already.
+fn launch_connected(global: &Global, args: &LaunchArgs, out: &mut Out) -> Option<ExitCode> {
+    let usb = match running_ours(global) {
+        Some(usb) if usb.mode == orchard_usb::Mode::M1n1 => usb,
+        _ => {
+            let e = "no device in m1n1's proxy on USB (orchard devices lists what is there)";
+            out.fail(e);
+            return Some(finish(out, Exit::NoDevice, "proxy", e));
         }
     };
-    let (mut manager, entries) = match orchard_runtime::launcher::list_connected(session.device()) {
-        Ok(list) => list,
+    parked(args, out, &usb)
+}
+
+/// The one device the run means (all of them without --ecid or --location)
+/// that runs something of ours already: m1n1's proxy, where an earlier
+/// start ended, or the installed system. None when there is not exactly one.
+fn running_ours(global: &Global) -> Option<orchard_usb::Device> {
+    use orchard_usb::{Mode, System};
+    let listed = orchard_usb::list().ok()?;
+    let selector = global.device.selector(None);
+    let named = global.device.ecid.is_some() || global.device.location.is_some();
+    let apple: Vec<&orchard_usb::Device> = listed.iter().filter(|d| orchard_usb::apple_device(d) && selector.matches(d)).collect();
+    // Without a device named, only a lone device is the one meant.
+    if !named && apple.len() != 1 {
+        return None;
+    }
+    let ours: Vec<&orchard_usb::Device> =
+        apple.into_iter().filter(|d| d.mode == Mode::M1n1 || (d.mode == Mode::Linux && d.system == Some(System::Installed))).collect();
+    match ours[..] {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// Waits up to `limit` for the device at `location` to leave USB in `mode`
+/// (a restart under way).
+fn wait_gone(location: &str, mode: orchard_usb::Mode, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        match orchard_usb::list() {
+            Ok(listed) if !listed.iter().any(|d| d.location == location && d.mode == mode) => return true,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    false
+}
+
+/// A device waiting in m1n1's proxy (an earlier start ended there, or
+/// `--from-proxy`): the entry starts from it where the m1n1 that runs can
+/// start it. Otherwise the device restarts into its own iOS and None lets
+/// the launch go on from there, with an m1n1 that can; where there is
+/// nothing to start it restarts too and the run ends.
+fn parked(args: &LaunchArgs, out: &mut Out, usb: &orchard_usb::Device) -> Option<ExitCode> {
+    use orchard_runtime::launcher;
+    out.ok("The device waits in m1n1's proxy (where an earlier start ended)");
+    let restart_from = |out: &mut Out, why: &str| {
+        out.sub(format!("{why}: restarting it into its own system; the launch goes on from there."));
+        launcher::restart_at(usb);
+        wait_gone(&usb.location, orchard_usb::Mode::M1n1, Duration::from_secs(15));
+    };
+    if args.m1n1.is_some() || args.index.is_some() {
+        restart_from(out, "Another m1n1 was asked for");
+        return None;
+    }
+    let (mut manager, entries) = match launcher::list_connected(usb, Some("the m1n1 already running")) {
+        Ok(listed) => listed,
         Err(e) => {
-            out.fail(&e);
-            return finish(out, Exit::Failed, "list", &e);
+            out.warn(&e);
+            restart_from(out, "It can't start the system");
+            return None;
         }
     };
+    if entries.is_empty() {
+        launcher::restart(&mut manager);
+        out.fail(orchard_flow::for_device("Nothing to start on this iPad"));
+        out.sub("No installed system was found on it. Install one first. It restarts into its own system.");
+        return Some(finish(out, Exit::Failed, "nothing-installed", "no installed system"));
+    }
     let default = entries.iter().position(|entry| entry.default).unwrap_or(0);
     let index = match choose_entry(out, args, &entries, default) {
         Ok(index) => index,
-        Err(status) => return status,
+        Err(status) => {
+            // --list leaves it where it is: --from-proxy --entry ID starts one.
+            if !args.list {
+                launcher::restart(&mut manager);
+            }
+            return Some(status);
+        }
     };
     let entry = &entries[index];
     if let Err(e) = manager.start(&entry.id) {
+        launcher::restart(&mut manager);
         out.fail(e.to_string());
-        return finish(out, Exit::Failed, "boot", &e.to_string());
+        out.sub("It restarts into its own system.");
+        return Some(finish(out, Exit::Failed, "boot", &e.to_string()));
     }
     out.event(json!({"event": "done", "started": entry.title}));
     out.ok(format!("Starting {}", entry.title));
-    finish(out, Exit::Done, "done", "")
+    Some(finish(out, Exit::Done, "done", ""))
+}
+
+/// The installed system runs on the device already. A plain launch is done;
+/// one that names an entry (or lists them) restarts the system into iOS
+/// first, over SSH, and None lets it go on from there.
+fn linux_running(global: &Global, args: &LaunchArgs, out: &mut Out, usb: &orchard_usb::Device) -> Option<ExitCode> {
+    if args.entry.is_none() && !args.list {
+        out.event(json!({"event": "done", "running": orchard_flow::system_name()}));
+        out.ok(format!("{} is running on it already", orchard_flow::system_name()));
+        out.sub("To start another entry: orchard launch --entry ID (it restarts the system first).");
+        return Some(finish(out, Exit::Done, "done", ""));
+    }
+    out.warn(format!("{} is running on it: restarting it into iOS first", orchard_flow::system_name()));
+    if let Err(why) = restart_linux(global, out.term.tty) {
+        out.fail(format!("It could not be restarted: {why}"));
+        out.sub("Restart it from its menu, then run this again.");
+        return Some(finish(out, Exit::Failed, "linux-running", &why));
+    }
+    if !wait_gone(&usb.location, orchard_usb::Mode::Linux, Duration::from_secs(90)) {
+        let why = "it did not restart within 90 s";
+        out.fail(format!("It could not be restarted: {why}"));
+        out.sub("Restart it from its menu, then run this again.");
+        return Some(finish(out, Exit::Failed, "linux-running", why));
+    }
+    out.ok("It restarts; the launch goes on once iOS is up");
+    None
+}
+
+/// `sudo systemctl reboot` on the installed system, as the user its install
+/// let this computer sign in as. At a terminal sudo may ask for that user's
+/// password; without one it must not need it.
+fn restart_linux(global: &Global, tty: bool) -> Result<(), String> {
+    let cache = orchard_cache::store::Store::open(global.cache.as_deref()).map_err(|e| e.to_string())?.dir().to_owned();
+    let reach = orchard_remote::Reach { device: global.device.selector(None), ..Default::default() };
+    let argv = orchard_remote::connect(&cache, &reach).map_err(|e| e.to_string())?;
+    let (address, options) = argv.split_last().expect("ssh and its address");
+    let mut ssh = std::process::Command::new(&options[0]);
+    ssh.args(&options[1..]);
+    if tty {
+        ssh.arg("-t").arg(address).arg("sudo systemctl reboot");
+    } else {
+        ssh.arg(address).arg("sudo -n systemctl reboot");
+    }
+    // The connection drops as the system goes down: no status to trust.
+    let status = ssh.status().map_err(|e| format!("ssh: {e}"))?;
+    match status.code() {
+        Some(0) | Some(255) | None => Ok(()),
+        Some(1) if !tty => Err("sudo needs a password; run this at a terminal".into()),
+        Some(code) => Err(format!("sudo systemctl reboot ended with status {code}")),
+    }
 }
 
 pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
@@ -2885,8 +3008,21 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         out.fail(&e);
         return finish(&mut out, Exit::Usage, "usage", &e);
     }
+    out.term.line(vec![s("Orchard", TITLE)]);
     if args.from_proxy {
-        return launch_connected(global, args, &mut out);
+        if let Some(code) = launch_connected(global, args, &mut out) {
+            return code;
+        }
+    } else if let Some(usb) = (!args.demo).then(|| running_ours(global)).flatten() {
+        // Started already, or parked in m1n1's proxy by a start that ended
+        // there: go on from it, or take it back to iOS and go on from there.
+        let ended = match usb.mode {
+            orchard_usb::Mode::M1n1 => parked(args, &mut out, &usb),
+            _ => linux_running(global, args, &mut out, &usb),
+        };
+        if let Some(code) = ended {
+            return code;
+        }
     }
     catch_interrupts();
     let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
@@ -2896,7 +3032,6 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             return finish(&mut out, Exit::Failed, "start", &e);
         }
     };
-    out.term.line(vec![s("Orchard", TITLE)]);
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
@@ -2976,11 +3111,32 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                     pwned_since = Some(Instant::now());
                 }
             }
+            // A board that enters kDFU from its own iOS would only go round
+            // again (kloader, kDFU, the same failure): the run ends with the
+            // reason, the device back in iOS where Orchard can take it there.
+            State::DfuAgain { device, why: Again::Retry | Again::RetryPrepare, .. } if device.routes.kdfu => {
+                out.term.live(None);
+                let why = flow.start_problem.clone().unwrap_or_else(|| "the start did not finish".into());
+                out.fail(format!("Starting {} didn't work", orchard_flow::system_name()));
+                out.sub(&why);
+                match back_to_ios(global, &device.id.0) {
+                    Some(said) => out.sub(said),
+                    None => out.sub(format!("Restart it normally: {}.", orchard_flow::restart_steps(device.sequence))),
+                }
+                return finish(&mut out, Exit::Failed, "start-failed", &why);
+            }
             State::DfuAgain { device, why, .. } => shared.dfu_again(&mut out, &flow, device, *why, "", args.wait, first),
             State::ChooseEntry { entries, selected, .. } if !chosen => {
                 let index = match choose_entry(&mut out, args, entries, *selected) {
                     Ok(index) => index,
-                    Err(status) => return status,
+                    Err(status) => {
+                        // --list leaves it in m1n1 (a launch goes on from
+                        // there); anything else takes it back to its system.
+                        if !args.list {
+                            handle.leave_m1n1();
+                        }
+                        return status;
+                    }
                 };
                 chosen = true;
                 send(Event::SelectEntry(index));
@@ -3006,6 +3162,37 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             }
             _ => {}
         }
+    }
+}
+
+/// After a failed start on a board that enters kDFU from its own iOS: takes
+/// the device, where it waits in m1n1's proxy or in iBoot's recovery mode,
+/// back to iOS, and says so. None where it is somewhere else (iOS already,
+/// or a mode only the buttons leave).
+fn back_to_ios(global: &Global, ecid: &str) -> Option<&'static str> {
+    use orchard_usb::Mode;
+    let listed = orchard_usb::list().ok()?;
+    let mut selector = global.device.selector(None);
+    if selector.ecid.is_none() && selector.location.is_none() {
+        selector.ecid = Some(ecid.to_owned());
+    }
+    let device = listed.iter().find(|d| selector.matches(d)).or_else(|| match &listed.iter().filter(|d| orchard_usb::apple_device(d)).collect::<Vec<_>>()[..] {
+        [one] => Some(*one),
+        _ => None,
+    })?;
+    match device.mode {
+        Mode::Normal => Some("It is back in iOS."),
+        Mode::M1n1 => {
+            orchard_runtime::launcher::restart_at(device);
+            Some("It restarts into iOS.")
+        }
+        Mode::Recovery => {
+            let mut session = orchard_device::session::Session::start(orchard_usb::Host, &orchard_device::select::Selector { location: Some(device.location.clone()), ..Default::default() }, None).ok()?;
+            let mut recovery = session.recovery().ok()?;
+            recovery.command("reboot", Duration::from_secs(5)).ok()?;
+            Some("It restarts into iOS.")
+        }
+        _ => None,
     }
 }
 
@@ -3101,6 +3288,25 @@ mod tests {
             Ok(crate::args::Command::Install(args)) => Some(args),
             _ => None,
         }
+    }
+
+    fn launch_args(given: &[&str]) -> Option<LaunchArgs> {
+        use clap::Parser;
+        match crate::args::Cli::try_parse_from([&["orchard", "launch"], given].concat()).map(|cli| cli.command) {
+            Ok(crate::args::Command::Launch(args)) => Some(args),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_device_in_the_proxy_can_restart_with_another_m1n1() {
+        let args = launch_args(&["--from-proxy", "--m1n1", "m1n1.macho"]).unwrap();
+        assert!(args.from_proxy && args.m1n1.is_some());
+        assert!(launch_args(&["--from-proxy", "--index", "omarchy-a"]).is_some());
+        assert!(launch_args(&["--index", "omarchy-a", "--m1n1", "m"]).is_none(), "one m1n1 or the other");
+        assert!(launch_args(&["--from-proxy", "--ibss"]).is_none(), "the proxy is past the boot route");
+        // The folder ios-kloader/build.sh built kloader into.
+        assert!(launch_args(&["--kloader", "bin/ios-kloader"]).is_some());
     }
 
     #[test]
