@@ -15,6 +15,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   that has none (`nvram-add-macaddr@1`), for the iPad 2's BCM4329, whose
   firmware never brings Wi-Fi up without it.
 
+### Installer and launcher
+
+- The Apple TV 4K (J105a) starts tvOS with the installer's helper, so the
+  split install that keeps tvOS can run there (tools#226). The helper's boot
+  image left out palera1n's Apple TV loader, which tvOS needs, and the TV
+  stayed black; iPads are unchanged.
+
 ## [0.4.2] - 2026-12-09
 
 ### Installer and launcher
