@@ -184,8 +184,9 @@ jobs:
           echo "build key $key; the nightly's: ${nightly_key:-none} (built from ${nightly_build:-?})"
           echo "programs' key $programs; the nightly's: ${nightly_programs:-none}"
           # The companion of these sources, if it is published: "NAME BYTES SHA256".
+          # A failed call (no `companion` release yet) prints GitHub's error on stdout: not a pin.
           pin=$(timeout 60 gh api "repos/$GH_REPO/releases/tags/companion" \
-            --jq ".assets[] | select(.name == \"$companion\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"" 2>/dev/null || true)
+            --jq ".assets[] | select(.name == \"$companion\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"" 2>/dev/null) || pin=
           echo "companion $companion: ${pin:-not published yet}"
           same=false programs_same=false
           [[ -n "$nightly_key" && "$nightly_key" == "$key" ]] && same=true
