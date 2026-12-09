@@ -39,9 +39,20 @@ pub enum Model {
     /// iPod touch: named as such, drawn as the iPad with a Home button,
     /// whose buttons (Home and Top) it has.
     Ipod,
-    /// Apple TV: named as such, with tvOS. Drawn as the iPad with a Home
-    /// button until it has a drawing of its own.
-    AppleTv,
+    /// Apple TV HD: named as such, with tvOS. Drawn as the box with the
+    /// Siri Remote, whose Menu and Play/Pause take it into DFU mode.
+    AppleTvRemote,
+    /// Apple TV 4K (1st generation): drawn as the box with the cable at its
+    /// hidden diagnostics port (its only USB), and the power cord.
+    AppleTvCable,
+}
+
+impl Model {
+    /// Whether this is an Apple TV, which has no screen of its own: its
+    /// drawing carries no screen and no glyph.
+    pub fn is_apple_tv(self) -> bool {
+        matches!(self, Model::AppleTvRemote | Model::AppleTvCable)
+    }
 }
 
 /// The DFU button sequence; the tabs on the waiting screen.
@@ -53,6 +64,13 @@ pub enum Sequence {
     VolumeDownSide,
     /// Volume Up, Volume Down, Side: no Home button, iPhone 8 and later.
     VolumeSequence,
+    /// Menu and Play/Pause on the Siri Remote, held while the installer
+    /// restarts it from recovery mode: Apple TV HD.
+    MenuPlayPause,
+    /// No buttons: the installer restarts it from recovery mode and it comes
+    /// back in DFU mode by itself, through the diagnostics cable (whose
+    /// button, if it has one, is pressed): Apple TV 4K (1st generation).
+    Cable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,6 +817,10 @@ pub struct Flow {
     /// Why the device couldn't be sent into recovery mode (locked, or it
     /// hasn't trusted this computer): shown until it gets there.
     pub enter_problem: Option<String>,
+    /// tvOS couldn't be reached on a device that enters DFU mode through its
+    /// cable (Sequence::Cable): the round shows the power cord steps (out
+    /// and back in, the cable connected) until it ends.
+    pub power_cord: bool,
     /// The one app (the window): Found asks whether to install or start a
     /// system, and the system to install is chosen in the flow. False: the
     /// program decides (the terminal's commands).
@@ -1076,7 +1098,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false }
+        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1123,7 +1145,7 @@ pub fn timeout(state: &State) -> Option<std::time::Duration> {
 pub fn timer(state: &State) -> Option<(&'static str, std::time::Duration)> {
     use std::time::Duration;
     if let Some(run) = state.recovery() {
-        return run.phase.timer();
+        return run.timer();
     }
     match state {
         // The helper answers about 20 s after palera1n is done; well past that
@@ -1148,12 +1170,15 @@ pub fn set_system_name(name: &str) {
 }
 
 /// The system's name, or a neutral stand-in before the release is known.
-/// How to force-restart a device, as a sentence ending in "appears".
+/// How to force-restart a device, as a sentence ending in what shows it
+/// restarting ("…until the Apple logo appears").
 pub fn restart_steps(sequence: Sequence) -> &'static str {
     match sequence {
         Sequence::HomePower => "hold the Home and power buttons until the Apple logo appears",
         Sequence::VolumeDownSide => "hold the volume down and power buttons until the Apple logo appears",
         Sequence::VolumeSequence => "press volume up, then volume down, then hold the power button until the Apple logo appears",
+        // The Apple TV has no buttons: Menu and TV on the Siri Remote restart it.
+        Sequence::MenuPlayPause | Sequence::Cable => "hold Menu and TV on the Siri Remote until the light on your Apple TV flashes",
     }
 }
 
@@ -1221,7 +1246,7 @@ pub fn set_device_model(model: Model) {
     let kind = match model {
         Model::IphoneHome | Model::IphoneNoHome => 1,
         Model::Ipod => 3,
-        Model::AppleTv => 4,
+        Model::AppleTvRemote | Model::AppleTvCable => 4,
         Model::IpadHome | Model::IpadNoHome => 0,
     };
     DEVICE_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
@@ -1444,6 +1469,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         // The restart into recovery mode didn't go out (no run from there yet).
         Event::RecoveryFailed(why) if matches!(flow.state, State::DfuAgain { recovery: None, .. }) => {
+            flow.power_cord |= matches!(&flow.state, State::DfuAgain { device, seen: Some(UsbMode::Normal), .. } if device.sequence == Sequence::Cable);
             flow.enter_problem = Some(why);
             return (flow, out);
         }
@@ -1713,6 +1739,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if !matches!(flow.state, State::DfuAgain { .. }) {
         flow.start_problem = None;
+        flow.power_cord = false;
     }
     if !matches!(flow.state, State::DfuAgain { recovery: None, seen: Some(UsbMode::Normal), .. }) {
         flow.enter_problem = None;

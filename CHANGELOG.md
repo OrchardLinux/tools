@@ -15,6 +15,27 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   defconfig, as orchard's builds now do (orchard#730), and still takes
   orchard's published kernels both from dev builds made that way and from
   older ones that keep a config copy.
+- The Apple TV's DFU steps are its own: on the Apple TV HD, hold Menu and
+  Play/Pause on the Siri Remote while Orchard restarts it from recovery
+  mode, and keep holding about 8 s; the Apple TV 4K (1st generation) needs
+  no buttons, Orchard restarts it and its diagnostics cable brings it back
+  in DFU mode (press the cable's button, if it has one). Where tvOS can't
+  be reached, the 4K's steps are to unplug the power cord and plug it back
+  in. Before, both were told to hold Home and Power, which they don't have.
+
+### Installer and launcher
+
+- The Apple TV is drawn as itself: the box with the Siri Remote (Apple TV
+  HD), or the box with the diagnostics cable and the power cord (Apple TV
+  4K), with the remote's buttons, the cable or the power cord lit in the
+  steps that use them, and red outlines when something went wrong, in place
+  of an iPad.
+- The Apple TV's DFU steps, as on the command line: Start, then hold Menu
+  and Play/Pause 2 s and keep holding until the window changes (Apple TV
+  HD), or press the cable's button, if it has one, and wait (Apple TV 4K);
+  the 4K's power cord steps where tvOS can't be reached.
+- The installer's app on the Apple TV has its own layered tvOS icon, the
+  pear with its wink, in place of a blank one.
 
 ### Installer and launcher
 

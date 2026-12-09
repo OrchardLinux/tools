@@ -45,6 +45,9 @@ pub struct DeviceView {
     /// The no-Home-button tab before a device is known: an iPhone with a
     /// Home button drawn in front of the iPad, both taking these steps.
     pub pair: bool,
+    /// The power cord is highlighted: it goes out and back in (the Apple TV
+    /// 4K's way into DFU mode where tvOS can't be reached, 5.22).
+    pub cord: bool,
 }
 
 /// Which screen design the state shows; the text column's key.
@@ -122,6 +125,11 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
         }
     }
     let (mut device, kind) = view_with(app, &flow.options, &flow.state);
+    // tvOS couldn't be reached: the power cord out and back in (5.22),
+    // waiting for DFU mode, until a run from recovery mode takes over.
+    if flow.power_cord && matches!(flow.state, State::DfuAgain { recovery: None, seen: None | Some(UsbMode::Normal), .. }) {
+        device = DeviceView { cord: true, rings: true, buttons: None, ..device };
+    }
     // The one app's Make room: the device was found two screens ago; the
     // check confirms only that (Found), so here it is lit with nothing on
     // it, as on "Choose a system".
@@ -142,6 +150,17 @@ pub fn view(app: App, state: &State) -> (DeviceView, ScreenKind) {
 }
 
 pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceView, ScreenKind) {
+    let (device, kind) = view_state(app, options, state);
+    // An Apple TV has no screen: no glyph and no lit screen on its drawing,
+    // only the states its outlines, buttons and cables show (Device states ·
+    // Apple TV in installer-app.pen).
+    if device.model.is_apple_tv() {
+        return (DeviceView { glyph: Glyph::None, screen: Screen::Off, ..device }, kind);
+    }
+    (device, kind)
+}
+
+fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView, ScreenKind) {
     use Glyph as G;
     use State as S;
     let model = |s: &State| s.device().map(|d| d.model);
@@ -154,6 +173,7 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         buttons: None,
         rings: false,
         pair: false,
+        cord: false,
     };
     let lit = |m: Model, glyph: Glyph| DeviceView { screen: Screen::Lit, glyph, ..off(m) };
     let error = |m: Model, glyph: Glyph| DeviceView { tint: Tint::Error, glyph, ..off(m) };

@@ -748,6 +748,16 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
             div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Your Mac may ask to update or restore your iPad. Click Cancel there."))
         })
     });
+    // tvOS couldn't be reached (an Apple TV 4K): the power cord out and
+    // back in, the cable connected (5.22), until DFU mode or a run from
+    // recovery mode.
+    if installer.flow.power_cord && run.is_none() && matches!(seen, None | Some(UsbMode::Normal)) {
+        // No note: the Finder's offer and the unlock words are about
+        // recovery mode and tvOS, which this way skips.
+        let header = crate::screens::dfu_header(device, None);
+        let links = div().w(px(440.)).mt(px(-20.)).flex().flex_row().child(crate::screens::trouble(cx));
+        return column().child(header).child(crate::recovery_screen::power_cord_steps()).child(links);
+    }
     let at = match (&run, seen) {
         (Some(_), _) | (_, Some(UsbMode::Recovery)) => "recovery mode",
         (_, Some(UsbMode::Dfu)) => "DFU mode",
@@ -762,7 +772,7 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
     let shown = run.unwrap_or(Run { device: device.clone(), phase: Phase::ready() });
     // A note belongs to the header: 12 px under the device's line, not a
     // block of its own with the column's 44 px around it.
-    let header = div().flex().flex_col().gap(px(12.)).w_full().child(crate::screens::dfu_header(device, at)).children(reason);
+    let header = div().flex().flex_col().gap(px(12.)).w_full().child(crate::screens::dfu_header(device, Some(at))).children(reason);
     let header = crate::recovery_screen::dim_while_running(header, &shown);
     // How the start goes is chosen before it: the helper's for the split,
     // the system's otherwise.

@@ -256,7 +256,7 @@ fn kind_of(device: &orchard_flow::Device) -> &'static str {
         Model::IpadHome | Model::IpadNoHome => "iPad",
         Model::IphoneHome | Model::IphoneNoHome => "iPhone",
         Model::Ipod => "iPod touch",
-        Model::AppleTv => "Apple TV",
+        Model::AppleTvRemote | Model::AppleTvCable => "Apple TV",
     }
 }
 
@@ -565,6 +565,11 @@ fn steps(sequence: Sequence) -> Vec<(Vec<Span>, &'static str)> {
     let t = |x: &str| s(x, FG);
     // The buttons in the app's colours: Power pink, Volume Up teal, others blue.
     let k = |x: &str| s(x, match x { "Power" => 0xbb9af7, "Volume Up" => 0x73daca, _ => BLUE });
+    // The Apple TV 4K: the cable at its diagnostics port is its only USB,
+    // and with it connected the power cord takes it into DFU mode (5.22).
+    if sequence == Sequence::Cable {
+        return recovery::power_cord_rows().iter().map(|(parts, _)| (step_words(parts).into_iter().map(|(x, c)| (x.replace("this window", "this"), c)).collect(), "")).collect();
+    }
     let mut out = vec![(vec![t("Connect it to this computer with a USB cable")], "")];
     out.extend(match sequence {
         Sequence::HomePower => vec![
@@ -581,6 +586,13 @@ fn steps(sequence: Sequence) -> Vec<(Vec<Span>, &'static str)> {
             (vec![t("Hold "), k("Volume Down"), t(" and "), k("Power"), t(" together")], "~10 s"),
             (vec![t("Let go of "), k("Power"), t(", keep holding "), k("Volume Down")], "~10 s"),
         ],
+        // The Apple TV HD by hand: Menu and TV restart it, then Menu and
+        // Play/Pause held as it starts take it into DFU mode.
+        Sequence::MenuPlayPause => vec![
+            (vec![t("Hold "), k("Menu"), t(" and "), k("TV"), t(" until the light flashes")], "~6 s"),
+            (vec![t("Let go of "), k("TV"), t(", hold "), k("Menu"), t(" and "), button("Play/Pause")], "~8 s"),
+        ],
+        Sequence::Cable => unreachable!("returned above"),
     });
     out.push((vec![t("Let go when this changes")], ""));
     out
@@ -713,9 +725,10 @@ fn erase_consent(out: &mut Out, layout: &Layout, yes: bool, title: &str, intro: 
 }
 
 /// The flow's state name, as the GUI's log and --json say it.
-/// A button's name in the app's colours: Power pink, others blue.
+/// A button's name in the app's colours: Power (and the Apple TV's
+/// Play/Pause and power cord) pink, others blue.
 fn button(name: &str) -> Span {
-    s(name, if name == "Power" { 0xbb9af7 } else { BLUE })
+    s(name, if matches!(name, "Power" | "Play/Pause" | "power cord") { 0xbb9af7 } else { BLUE })
 }
 
 /// The guided run's phase, as --json names it.
@@ -735,8 +748,14 @@ fn phase_name(phase: &Phase) -> &'static str {
 /// device is restarting after one that didn't work, or why the installer
 /// couldn't reach it (muted).
 fn recovery_note(run: &Run) -> Option<Span> {
+    let cable = run.way() == recovery::Way::Cable;
     if run.phase == Phase::Waiting {
-        return Some(s(orchard_flow::for_device("That didn't work. Let go of all buttons. Your iPad is restarting, which can take up to a minute."), YELLOW));
+        let said = if cable {
+            "That didn't work. Your iPad is restarting, which can take up to a minute."
+        } else {
+            "That didn't work. Let go of all buttons. Your iPad is restarting, which can take up to a minute."
+        };
+        return Some(s(orchard_flow::for_device(said), YELLOW));
     }
     let Phase::Ready { again, problem } = &run.phase else { return None };
     match problem {
@@ -747,23 +766,28 @@ fn recovery_note(run: &Run) -> Option<Span> {
             }
             Some(s(text, MUTED))
         }
+        None if *again && cable => Some(s(orchard_flow::for_device("That didn't work. Your iPad is in recovery mode again. Press Enter to try again."), YELLOW)),
         None if *again => Some(s(orchard_flow::for_device("That didn't work. Your iPad is in recovery mode again. Start holding as soon as step 3 lights up."), YELLOW)),
         None => None,
     }
 }
 
 /// The lit step's countdown SECONDS into the phase: whole seconds left, and
-/// how far it is (0 to 1). Step 3 runs through two phases (the restart goes
-/// out in its middle), as in the window.
-fn countdown(phase: &Phase, seconds: f32) -> Option<(u32, f32)> {
-    let (done, total) = match phase {
-        Phase::GetReady => (seconds, recovery::GET_READY.as_secs_f32()),
-        Phase::Hold => (seconds, (recovery::HOLD + recovery::RESTARTED).as_secs_f32()),
-        Phase::Restarted => (recovery::HOLD.as_secs_f32() + seconds, (recovery::HOLD + recovery::RESTARTED).as_secs_f32()),
-        Phase::LetGo => (seconds, recovery::LET_GO.as_secs_f32()),
-        Phase::Ready { .. } | Phase::Waiting => return None,
-    };
-    Some(((total - done).max(0.).ceil() as u32, (done / total).clamp(0., 1.)))
+/// how far it is (0 to 1), as in the window.
+fn countdown(run: &Run, seconds: f32) -> Option<(u32, f32)> {
+    recovery::countdown(run, seconds).map(|(left, progress)| (left.ceil() as u32, progress))
+}
+
+/// A run's or the power cord's step words, the buttons in their colours.
+fn step_words(parts: &[recovery::Part]) -> Vec<Span> {
+    parts
+        .iter()
+        .flat_map(|part| match *part {
+            recovery::Part::Text(t) => vec![s(orchard_flow::for_device(t), FG)],
+            recovery::Part::Button(b) => vec![button(b)],
+            recovery::Part::Start => vec![s("Press ", FG), s("Enter", BLUE), s(" to start", FG)],
+        })
+        .collect()
 }
 
 /// Cells of the countdown's bar.
@@ -773,17 +797,12 @@ const COUNT_BAR: usize = 10;
 /// SECONDS into its phase: the note, the five steps with the lit one's
 /// countdown, and the keys.
 fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
-    let (hold, power) = recovery::buttons(run.device.sequence);
     let running = run.phase.running();
-    let lit = run.phase.row();
-    let t = |x: &str| s(orchard_flow::for_device(x), FG);
-    let rows: [(Vec<Span>, &str); 5] = [
-        (vec![t("Press "), s("Enter", BLUE), t(" to start")], ""),
-        (vec![t("Get ready")], "3 s"),
-        (vec![t("Hold "), button(hold), t(" and "), button(power)], "4 s"),
-        (vec![t("Let go of "), button(power), t(", keep holding "), button(hold)], "12 s"),
-        (vec![t("Let go when this changes")], ""),
-    ];
+    let lit = run.row();
+    let rows: Vec<(Vec<Span>, &str)> = recovery::rows(run.device.sequence)
+        .into_iter()
+        .map(|(parts, duration)| (step_words(&parts).into_iter().map(|(t, c)| (t.replace("this window", "this"), c)).collect(), duration.unwrap_or("")))
+        .collect();
     let mut out = Vec::new();
     if let Some(note) = recovery_note(run) {
         out.push(vec![s("  ", MUTED), note]);
@@ -795,7 +814,7 @@ fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
         let mut l = vec![s(format!("  {}  ", i + 1), if is_lit { BLUE } else { MUTED })];
         // While it runs only the lit step stands out.
         l.extend(parts.into_iter().map(|(text, color)| (text, if running && !is_lit { MUTED } else { color })));
-        match countdown(&run.phase, seconds).filter(|_| is_lit) {
+        match countdown(run, seconds).filter(|_| is_lit) {
             Some((left, progress)) => {
                 l.push(s(format!("{pad}{left:>2} s  "), SUB));
                 l.extend(bar((progress * COUNT_BAR as f32).round() as usize, COUNT_BAR));
@@ -809,7 +828,7 @@ fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
     match run.phase {
         Phase::Ready { .. } => out.push(vec![s("  Having trouble? Press ", MUTED), s("t", BLUE), s(" for tips", MUTED)]),
         // Until the restart goes out, as the window's Stop.
-        Phase::GetReady | Phase::Hold => out.push(vec![s("  Esc", BLUE), s(" Stop", MUTED)]),
+        _ if run.stoppable() => out.push(vec![s("  Esc", BLUE), s(" Stop", MUTED)]),
         _ => {}
     }
     out
@@ -1200,7 +1219,7 @@ impl Shared {
     fn draw_guided(&mut self, out: &mut Out) {
         let Some(g) = self.guided.as_mut() else { return };
         let seconds = g.since.elapsed().as_secs_f32();
-        let now = countdown(&g.run.phase, seconds).map(|(left, progress)| (left, (progress * COUNT_BAR as f32).round() as usize));
+        let now = countdown(&g.run, seconds).map(|(left, progress)| (left, (progress * COUNT_BAR as f32).round() as usize));
         if g.drawn == Some(now) {
             return;
         }
@@ -1315,6 +1334,16 @@ impl Shared {
                 wait,
             );
             self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: true };
+            return;
+        }
+        // tvOS couldn't be reached (an Apple TV 4K): the power cord out and
+        // back in, the cable connected (the window's 5.22).
+        if flow.power_cord && run.is_none() && matches!(seen, None | Some(UsbMode::Normal)) && !self.trust_said {
+            self.trust_said = true;
+            out.term.live(None);
+            out.event(json!({"event": "needs", "action": "power-cord", "device": device.name, "why": flow.enter_problem}));
+            dfu_block(out, orchard_flow::for_device("Put your iPad in DFU mode"), None, Sequence::Cable, Some(&device.name), wait);
+            self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: false };
             return;
         }
         // Locked, or not trusted yet: the installer keeps asking meanwhile.
@@ -1473,7 +1502,7 @@ impl Shared {
                     Phase::Ready { again, problem } => (*again, problem.clone()),
                     _ => (false, None),
                 };
-                out.event(json!({"event": "recovery", "phase": phase_name(&run.phase), "device": run.device.name, "seconds": run.phase.timer().map(|(_, d)| d.as_secs()), "again": again, "problem": problem}));
+                out.event(json!({"event": "recovery", "phase": phase_name(&run.phase), "device": run.device.name, "seconds": run.timer().map(|(_, d)| d.as_secs()), "again": again, "problem": problem}));
             }
             Some(_) => {}
             None => self.phase_said = None,
@@ -3166,13 +3195,35 @@ mod tests {
         // The bar is as wide whatever it shows.
         let width = |said: &str| said.chars().filter(|c| matches!(c, '█' | '░')).count();
         assert_eq!((width(&lit(Phase::GetReady, 0.).1), width(&lit(Phase::GetReady, 3.).1)), (COUNT_BAR, COUNT_BAR));
-        assert_eq!(countdown(&Phase::LetGo, 30.), Some((0, 1.)));
-        assert_eq!(countdown(&Phase::Waiting, 1.), None);
+        assert_eq!(countdown(&run(Sequence::HomePower, Phase::LetGo), 30.), Some((0, 1.)));
+        assert_eq!(countdown(&run(Sequence::HomePower, Phase::Waiting), 1.), None);
         // Stop only until the restart went out.
         for (phase, stop) in [(Phase::GetReady, true), (Phase::Hold, true), (Phase::Restarted, false), (Phase::LetGo, false), (Phase::Waiting, false)] {
             let said = rows(&run(Sequence::HomePower, phase.clone()), 0.);
             assert_eq!(said.last().unwrap() == "  Esc Stop", stop, "{phase:?}");
         }
+    }
+
+    #[test]
+    fn the_apple_tvs_guided_runs_are_their_own() {
+        // The Apple TV HD: Menu and Play/Pause held 2 s, then about 8 s more.
+        let said = rows(&run(Sequence::MenuPlayPause, Phase::ready()), 0.);
+        assert!(said[2].starts_with("  3  Hold Menu and Play/Pause ") && said[2].ends_with(" 2 s"), "{}", said[2]);
+        assert!(said[3].starts_with("  4  Keep holding Menu and Play/Pause ") && said[3].ends_with("~8 s"), "{}", said[3]);
+        assert_eq!(said[4], "  5  Let go when this changes");
+        let hold = rows(&run(Sequence::MenuPlayPause, Phase::Hold), 0.5);
+        assert!(hold[2].contains(" 2 s  "), "{}", hold[2]);
+        assert_eq!(hold.last().unwrap(), "  Esc Stop");
+        let keep = rows(&run(Sequence::MenuPlayPause, Phase::LetGo), 0.5);
+        assert!(keep[3].contains(" 8 s  "), "{}", keep[3]);
+        // The Apple TV 4K: three steps, no countdown, no Stop.
+        let said = rows(&run(Sequence::Cable, Phase::ready()), 0.);
+        assert_eq!(&said[..3], ["  1  Press Enter to start", "  2  Press the button on your cable, if it has one", "  3  Wait until this changes"]);
+        let restarting = rows(&run(Sequence::Cable, Phase::Hold), 0.5);
+        assert_eq!(restarting.last().unwrap(), "");
+        // By hand, where tvOS can't be reached: the power cord.
+        let steps: Vec<String> = steps(Sequence::Cable).iter().map(|(p, _)| plain(p)).collect();
+        assert_eq!(steps, ["Unplug the power cord", "Plug the power cord back in", "Wait until this changes"]);
     }
 
     #[test]
