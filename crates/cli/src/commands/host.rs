@@ -11,6 +11,7 @@ use orchard_cache::store::Store;
 use orchard_cache::{Code, Error, Result};
 use serde::Serialize;
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -377,7 +378,7 @@ pub fn doctor(global: &Global) -> Result<Output> {
 fn run(argv: &[String], done: &mut Vec<String>) -> Result<()> {
     let line = argv.join(" ");
     // Said before it runs: it may ask for a password.
-    eprintln!("+ {line}");
+    let _ = writeln!(std::io::stderr(), "+ {line}");
     let status = Command::new(&argv[0])
         .args(&argv[1..])
         .status()
@@ -410,7 +411,9 @@ fn ask_setup(known: &[Check], names: &[String]) -> ! {
                 argv.extend(found.into_iter().map(str::to_owned));
                 missing.push(check);
             }
-            _ => eprintln!("{}: {} (needed for {})", check.name, check.detail, check.needed_for),
+            _ => {
+                let _ = writeln!(std::io::stderr(), "{}: {} (needed for {})", check.name, check.detail, check.needed_for);
+            }
         }
     }
     if missing.is_empty() {
@@ -418,7 +421,7 @@ fn ask_setup(known: &[Check], names: &[String]) -> ! {
     }
     let line = argv.join(" ");
     for check in &missing {
-        eprintln!("{} is missing: needed for {}.", check.name, check.needed_for);
+        let _ = writeln!(std::io::stderr(), "{} is missing: needed for {}.", check.name, check.needed_for);
     }
     let answer = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok().and_then(|mut tty| {
         use std::io::{BufRead, Write};
@@ -431,10 +434,12 @@ fn ask_setup(known: &[Check], names: &[String]) -> ! {
     match answer.as_deref() {
         Some("" | "y" | "yes") => {
             if let Err(e) = run(&argv, &mut Vec::new()) {
-                eprintln!("{e}. Install it yourself: {line}");
+                let _ = writeln!(std::io::stderr(), "{e}. Install it yourself: {line}");
             }
         }
-        _ => eprintln!("Install it later with: {line}"),
+        _ => {
+            let _ = writeln!(std::io::stderr(), "Install it later with: {line}");
+        }
     }
     std::process::exit(0)
 }
@@ -446,7 +451,7 @@ fn ask_usbipd(check: &Check) {
         return;
     }
     let line = "winget.exe install usbipd";
-    eprintln!("usbipd is missing: needed for {}.", check.needed_for);
+    let _ = writeln!(std::io::stderr(), "usbipd is missing: needed for {}.", check.needed_for);
     let answer = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok().and_then(|mut tty| {
         use std::io::{BufRead, Write};
         write!(tty, "Install it now with: {line}  [Y/n] ").ok()?;
@@ -458,10 +463,12 @@ fn ask_usbipd(check: &Check) {
     match answer.as_deref() {
         Some("" | "y" | "yes") => {
             if let Err(e) = run(&usbipd_install(), &mut Vec::new()) {
-                eprintln!("{e}. Install it yourself: {line}");
+                let _ = writeln!(std::io::stderr(), "{e}. Install it yourself: {line}");
             }
         }
-        _ => eprintln!("Install it later with: {line}"),
+        _ => {
+            let _ = writeln!(std::io::stderr(), "Install it later with: {line}");
+        }
     }
 }
 
@@ -488,7 +495,7 @@ pub fn setup(global: &Global, names: &[String], ask: bool) -> Result<Output> {
             State::Yours => return Err(Error::new(Code::Unsupported, format!("{name}: {}", check.detail)).hint("orchard cannot do this one for you")),
             State::Missing => match name.as_str() {
                 "usb" => {
-                    eprintln!("+ install {} (asks for your password)", orchard_runtime::usb_access::RULES);
+                    let _ = writeln!(std::io::stderr(), "+ install {} (asks for your password)", orchard_runtime::usb_access::RULES);
                     orchard_runtime::usb_access::request()?;
                     done.push(format!("installed {}; reconnect a device that is plugged in", orchard_runtime::usb_access::RULES));
                 }
@@ -496,7 +503,7 @@ pub fn setup(global: &Global, names: &[String], ask: bool) -> Result<Output> {
                     if check.detail == "usbipd-win is not installed" {
                         run(&usbipd_install(), &mut done)?;
                     }
-                    eprintln!("+ usbipd policy add … (Windows asks once)");
+                    let _ = writeln!(std::io::stderr(), "+ usbipd policy add … (Windows asks once)");
                     let shared = orchard_usb::wsl::share_now().map_err(|e| Error::new(Code::Refused, e))?;
                     done.push(shared);
                 }

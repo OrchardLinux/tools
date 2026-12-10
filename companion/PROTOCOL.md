@@ -93,8 +93,12 @@ Answers are `{"ok": …}` or `{"error": {"message": "…"}}`.
   below `minimumContainerBytes`. The user approves it on the split screen.
   resize-apfs's engine refuses it unless `revision` is the current layout's,
   the name is the one it reports, it is `removable` (iPadOS neither runs from
-  it nor reverts to it) and no operation runs; afterwards it asks APFS for the
-  new minimum. The answer can take two minutes: the installer waits that long,
+  it nor reverts to it) and no operation runs; afterwards it reads the
+  storage again (once the snapshot is gone from the system volume and its
+  on-disk metadata) and asks APFS for the new minimum, which the split uses.
+  The installer shows every snapshot reported present, with
+  `systemSnapshot.exclusiveBytes` (the blocks only it uses, as the engine
+  counted them) as its only number, where the engine reports it. The answer can take two minutes: the installer waits that long,
   and reads the layout again after a dropped connection.
 - `rename_snapshot` → the new snapshot, then the iPad restarts. iPadOS 12-14
   runs from its update snapshot (`layout.systemSnapshot.mountedAsSystem`):

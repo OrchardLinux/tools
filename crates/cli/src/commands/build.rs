@@ -2,7 +2,7 @@
 //! distribution's build takes from orchard finished. Both stream what the
 //! producers print to stderr; the result is one document at the end.
 use crate::args::Global;
-use crate::output::{Output, Report};
+use crate::output::{stderr_line as say, Output, Report};
 use orchard_boards::catalog::Catalog;
 use orchard_build::components::Given;
 use orchard_build::project::{self, Choice};
@@ -126,10 +126,6 @@ impl Report for Built {
             .into_bytes(),
         }
     }
-}
-
-fn say(text: &str) {
-    eprintln!("{text}");
 }
 
 /// The board of the one device attached in DFU or Pongo mode, if the data
