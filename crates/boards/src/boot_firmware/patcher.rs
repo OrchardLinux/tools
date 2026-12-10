@@ -48,6 +48,9 @@ impl Patcher {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
         }
+        // Written by a quarantined Orchard app, it would carry the flag and
+        // Gatekeeper would refuse it: it is our own program.
+        orchard_cache::quarantine::clear(&tool)?;
         fs::write(&input, data)?;
         let log = fs::File::create(dir.path().join("log"))?;
         let mut command = Command::new(tool);

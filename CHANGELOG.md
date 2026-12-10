@@ -7,6 +7,17 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Installer and launcher
+
+- On a Mac, installing on a device with iOS 12 or 13 no longer stops at
+  macOS saying "xtool" is damaged or can't be verified: xtool is unpacked
+  with its app intact, as its developer signed and notarized it, and the
+  tools Orchard downloads and checks itself (xtool, palera1n, checkra1n)
+  no longer carry macOS's quarantine flag, which made Gatekeeper refuse
+  them when the Orchard app was downloaded with a browser.
+
 ## [0.4.5] - 2026-12-09
 
 ### Command line
