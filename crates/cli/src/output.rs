@@ -31,12 +31,16 @@ impl<R: Report> From<R> for Output {
     }
 }
 
+/// Writes a diagnostic even when the reader may have gone away.
+pub(crate) fn stderr_line(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
 /// Tells people what a long command is doing now. The result still comes
 /// once, at the end; with `--json` it is all there is.
 pub fn progress(global: &Global, text: &str) {
     if !global.json {
-        // Ignored when stderr is gone (ssh closes it before a ProxyCommand ends).
-        let _ = writeln!(std::io::stderr(), "{text}");
+        stderr_line(text);
     }
 }
 
@@ -60,7 +64,7 @@ pub fn finish(global: &Global, result: Result<Output, Error>) -> ExitCode {
         }
         Err(e) => {
             if global.json {
-                println!("{}", serde_json::json!({ "error": e }));
+                let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({ "error": e }));
             } else {
                 // A closed stderr must not turn the error into a panic: as
                 // `ssh`'s ProxyCommand (`orchard net-proxy`), ssh has often
@@ -78,5 +82,39 @@ pub fn finish(global: &Global, result: Result<Output, Error>) -> ExitCode {
                 false => ExitCode::from(e.code.exit_status()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchard_cache::Code;
+    use std::io::ErrorKind;
+    use std::process::Command;
+
+    #[test]
+    fn timeout_with_broken_stderr() {
+        const CHILD: &str = "ORCHARD_TEST_BROKEN_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            let err = std::io::stderr().write_all(b"probe\n").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+            let global = Global { json: false, data: None, cache: None, device: Default::default() };
+            progress(&global, "Connecting to the device");
+            let timeout = Error::new(Code::Io, "172.16.42.1:22 through lo: timed out");
+            assert_eq!(finish(&global, Err(timeout)), ExitCode::from(Code::Io.exit_status()));
+            return;
+        }
+
+        // Redirect only the child and bypass the test harness's output capture.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "output::tests::timeout_with_broken_stderr", "--nocapture"])
+            .env(CHILD, "1")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && report.contains("1 passed"), "{}: {report}", child.status);
     }
 }

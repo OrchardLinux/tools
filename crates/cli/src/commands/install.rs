@@ -13,7 +13,7 @@ use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
 use orchard_runtime::release::{Platform, Receipt};
 use serde_json::{json, Value};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -512,7 +512,7 @@ struct Out {
 impl Out {
     fn event(&self, value: Value) {
         if self.json {
-            println!("{value}");
+            let _ = writeln!(std::io::stdout(), "{value}");
         }
     }
     fn ok(&mut self, text: impl Into<String>) {
@@ -637,6 +637,27 @@ fn dfu_block(out: &mut Out, title: &str, sub: Option<&str>, sequence: Sequence, 
 }
 
 /// The layout as a row: iPadOS's used and free part, then what follows it.
+/// The cells of the splitting line's bar.
+const SHRINK_BAR: usize = 20;
+
+/// T.4b in the live line: the step, the bar with the released part in the
+/// gradient and the running step lighter after it, the percent and what is
+/// released ("Shrink iPadOS  ████▒░░░  38%  12.4 of 32 GB released").
+fn shrink_line(step: &str, p: &orchard_flow::SplitProgress) -> Vec<Span> {
+    let (done, running) = p.fractions();
+    let filled = ((done * SHRINK_BAR as f32) as usize).min(SHRINK_BAR);
+    let lighter = ((running * SHRINK_BAR as f32).round() as usize).min(SHRINK_BAR - filled);
+    let mut l = vec![s(format!("{step}  "), FG)];
+    let mut cells = gradient(&"█".repeat(filled.max(1)));
+    cells.truncate(filled);
+    l.extend(cells);
+    l.push(s("▒".repeat(lighter), BLUE));
+    l.push(s("░".repeat(SHRINK_BAR - filled - lighter), TRACK));
+    l.push(s(format!("  {}%", p.percent()), FG));
+    l.push(s(format!("  {}", p.released_text()), SUB));
+    l
+}
+
 fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: usize) -> Vec<Span> {
     let cells = |gb: u32| ((gb as f32 / layout.total_gb.max(1) as f32) * width as f32).round() as usize;
     let used = cells(layout.ipados_used_gb).clamp(1, width);
@@ -654,16 +675,17 @@ fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: us
     row
 }
 
-/// T.3c / T.3g / T.3i: what the system snapshot holds and what removing it
-/// gives, before the question.
-fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOffer, name: &str) {
+/// T.3c / T.3g / T.3i: the system snapshot, with the space it frees at
+/// least where the engine counted it, before the question; for one that
+/// can't go, why (no question follows).
+fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOffer) {
     out.term.blank();
-    out.heading("A system snapshot holds space", Some(format!("{} GB", layout.snapshot_held_gb())));
-    let mut text = orchard_flow::snapshot_body(offer).to_owned();
-    if let Some(gb) = layout.max_omarchy_gb_without_snapshot().filter(|&gb| gb > layout.max_omarchy_gb()) {
-        text.push_str(orchard_flow::for_device(&format!(" iPadOS can then give {name} up to {gb} GB.")));
+    let frees = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
+    out.heading("A system snapshot holds space", frees.map(|gb| format!("{gb} GB")));
+    let mut text = orchard_flow::snapshot_body(layout, offer);
+    if offer != orchard_flow::SnapshotOffer::Kept {
+        text.push_str(" It can't be brought back.");
     }
-    text.push_str(" It can't be brought back.");
     out.para(&text);
     out.term.blank();
 }
@@ -675,9 +697,6 @@ fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     out.sub("Your apps and data stay where they are.");
     out.term.blank();
     let mut note = orchard_flow::for_device(&format!("iPadOS {} GB, {} GB used", layout.ipados_gb, layout.ipados_used_gb)).to_owned();
-    if layout.held_gb() > 0 {
-        note.push_str(&format!(", {} GB held", layout.held_gb()));
-    }
     for p in &layout.outside {
         note.push_str(&format!(" · {} {} GB", p.name, p.gb));
     }
@@ -903,7 +922,7 @@ impl Observer for Relay {
     }
     fn problem(&mut self, message: &str) {
         // stderr is the log now (Term::new).
-        eprintln!("problem: {message}");
+        let _ = writeln!(std::io::stderr(), "problem: {message}");
     }
     fn quit(&mut self) {}
 }
@@ -1746,6 +1765,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut writing_at: Option<Instant> = None;
     let mut download_shown: Option<String> = None;
     let mut reported = 0u8;
+    // The split's percent said last without a terminal (every 10).
+    let mut split_reported: Option<u32> = None;
     let mut step_said: Option<String> = None;
     let mut ssh_chosen = false;
     let mut slow_said = false;
@@ -2104,7 +2125,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.ok(orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"));
                     }
                     let max = layout.max_omarchy_gb();
-                    let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "held_gb": s.held_gb, "removable": s.removable, "runs_from": s.runs_from, "max_gb_without": layout.max_omarchy_gb_without_snapshot()}));
+                    let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "frees_gb": s.frees_gb, "removable": s.removable, "runs_from": s.runs_from, "reason": s.reason}));
                     out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "ipados_floor_gb": layout.ipados_kept_gb(), "snapshot": snapshot, "suggested_gb": omarchy_gb, "min_gb": MIN_OMARCHY_GB, "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
                     let shown = args.split.flatten().map(|g| g.min(max)).unwrap_or(*omarchy_gb);
                     split_overview(&mut out, layout, shown, &name);
@@ -2113,14 +2134,17 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     // scripts; without a terminal and either, it stays.
                     if let Some((_, offer)) = layout.snapshot_offer().filter(|_| !snapshot_offered) {
                         snapshot_offered = true;
-                        snapshot_note(&mut out, layout, offer, &name);
+                        snapshot_note(&mut out, layout, offer);
                         let (question, act) = match offer {
                             orchard_flow::SnapshotOffer::Remove => ("  Remove the snapshot? Type ", " to remove it, or press Enter to keep it: "),
                             orchard_flow::SnapshotOffer::RestartAndRemove => ("  Restart and remove it? Type ", " to restart, or press Enter to keep it: "),
+                            // Nothing to ask: the note said why it stays.
+                            orchard_flow::SnapshotOffer::Kept => ("", ""),
                         };
-                        let approved = args.remove_snapshot
+                        let approved = offer != orchard_flow::SnapshotOffer::Kept
+                            && (args.remove_snapshot
                             || args.yes
-                            || out.term.ask(vec![s(question, FG), s("yes", BLUE), s(act, FG)], false).is_some_and(|a| matches!(a.trim(), "yes" | "y" | "Y" | "YES" | "Yes"));
+                            || out.term.ask(vec![s(question, FG), s("yes", BLUE), s(act, FG)], false).is_some_and(|a| matches!(a.trim(), "yes" | "y" | "Y" | "YES" | "Yes")));
                         if approved {
                             let restart = offer == orchard_flow::SnapshotOffer::RestartAndRemove;
                             out.event(json!({"event": if restart { "restart-remove-snapshot" } else { "remove-snapshot" }}));
@@ -2132,15 +2156,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.fail(orchard_flow::for_device(&format!("{name} needs at least {MIN_OMARCHY_GB} GB, and iPadOS can spare {max} GB right now")).to_owned());
                         match orchard_flow::no_room_hint(layout) {
                             Some(hint) => out.para(&hint),
-                            // Kept snapshot: what removing it would give, no
-                            // option to learn (the question was the offer).
-                            None => {
-                                let mut text = orchard_flow::snapshot_title(layout) + ".";
-                                if let Some(gb) = layout.max_omarchy_gb_without_snapshot().filter(|&gb| gb > max) {
-                                    text.push_str(orchard_flow::for_device(&format!(" Without it iPadOS can give {name} up to {gb} GB.")));
-                                }
-                                out.para(&text);
-                            }
+                            // A kept snapshot: its title (the note above said
+                            // the rest; the question was the offer).
+                            None => out.para(&(orchard_flow::snapshot_title(layout) + ".")),
                         }
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));
@@ -2185,7 +2203,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                 }
             }
-            State::Splitting { omarchy_gb, link, .. } => {
+            State::Splitting { omarchy_gb, link, progress, .. } => {
                 if first {
                     let (grow, ipados) = match &split_layout {
                         Some((l, gb)) => (l.total_gb.saturating_sub(*gb) > l.ipados_gb, l.total_gb.saturating_sub(*gb)),
@@ -2193,13 +2211,25 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     };
                     out.term.blank();
                     out.heading("Splitting the storage", None);
-                    out.sub(if grow { orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned() } else { orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB. This can take around 30 minutes.")).to_owned() });
+                    out.sub(if grow { orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned() } else { orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB.")).to_owned() });
                     out.term.blank();
                     out.warn(orchard_flow::for_device("Keep your iPad connected and leave it alone."));
                     out.sub("It may freeze or look idle for a long time. That doesn't mean it's finished or failed.");
                     out.term.blank();
                     out.term.line(vec![s("  ✓ ", GREEN), s("Check storage", MUTED)]);
                     out.term.live_restart(vec![s(if grow { orchard_flow::for_device("Grow iPadOS") } else { orchard_flow::for_device("Shrink iPadOS") }, FG), s(format!("  {name} gets {omarchy_gb} GB"), MUTED)]);
+                }
+                // How far the shrink has got, once the companion said (T.4b).
+                if let Some(p) = progress {
+                    out.term.live(Some(shrink_line(orchard_flow::for_device("Shrink iPadOS"), p)));
+                    let percent = p.percent();
+                    if split_reported.is_none_or(|r| percent >= r + 10) {
+                        split_reported = Some(percent / 10 * 10);
+                        out.event(json!({"event": "progress", "split_percent": percent, "released_bytes": p.released_bytes(), "total_bytes": p.total_bytes()}));
+                        if !out.term.tty {
+                            out.sub(format!("{} {percent}% · {}", orchard_flow::for_device("Shrink iPadOS"), p.released_text()));
+                        }
+                    }
                 }
                 if matches!(link, Link::Lost) && !lost_said {
                     lost_said = true;
@@ -3279,5 +3309,33 @@ mod tests {
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);
+    }
+
+    #[test]
+    fn the_splitting_line_shows_the_released_part_the_running_step_and_the_rest() {
+        // T.4b's moment: 25.8 of 68 GB released, a step of about 5 GB running.
+        let gb = 1_000_000_000u64;
+        let p = orchard_flow::SplitProgress {
+            before_bytes: 128 * gb,
+            target_bytes: 60 * gb,
+            measured_bytes: 128 * gb - 25_800_000_000,
+            step_target_bytes: Some(128 * gb - 30_800_000_000),
+            confirmed_at: None,
+            started_at: None,
+        };
+        let line = shrink_line("Shrink iPadOS", &p);
+        let text: String = line.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(text, "Shrink iPadOS  ███████▒░░░░░░░░░░░░  37%  25.8 of 68 GB released");
+        let cells = text.chars().filter(|c| matches!(c, '█' | '▒' | '░')).count();
+        assert_eq!(cells, SHRINK_BAR);
+        // With the spinner and the time it still fits 80 columns.
+        assert!(text.chars().count() + "⠹ ".len() + "  74:03".len() <= 80);
+        // Nothing released yet; all of it released.
+        let start = orchard_flow::SplitProgress { measured_bytes: 128 * gb, ..p };
+        let text: String = shrink_line("Shrink iPadOS", &start).iter().map(|(t, _)| t.as_str()).collect();
+        assert!(text.starts_with("Shrink iPadOS  ▒▒▒▒▒▒▒▒▒░") && text.contains("  0%  0 of 68 GB released"), "{text}");
+        let done = orchard_flow::SplitProgress { measured_bytes: 60 * gb, step_target_bytes: None, ..p };
+        let text: String = shrink_line("Shrink iPadOS", &done).iter().map(|(t, _)| t.as_str()).collect();
+        assert!(text.contains(&"█".repeat(SHRINK_BAR)) && text.contains("100%  68 of 68 GB released"), "{text}");
     }
 }

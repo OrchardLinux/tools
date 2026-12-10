@@ -97,6 +97,27 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
 
+/// How far a running shrink has got, from the engine's operation record: the
+/// container's size before, its latest measured size, the target and the
+/// running step's target. The engine runs on this device, so its times are
+/// this clock's (CONFIRMED and STARTED, Unix seconds). None for a growth, a
+/// finished split or an older record without the sizes.
+fn shrink_progress(op: &Value, status: OperationStatus, confirmed: Option<f64>, started: Option<f64>) -> Option<orchard_flow::SplitProgress> {
+    if status != OperationStatus::Running {
+        return None;
+    }
+    let before = op["plan"]["before"]["containerBytes"].as_u64()?;
+    let target = op["plan"]["targetBytes"].as_u64().filter(|&t| t > 0 && t < before)?;
+    Some(orchard_flow::SplitProgress {
+        before_bytes: before,
+        target_bytes: target,
+        measured_bytes: op["observedCapacityBytes"].as_u64().unwrap_or(before),
+        step_target_bytes: op["apfsStep"]["targetBytes"].as_u64(),
+        confirmed_at: confirmed.map(|t| t.max(0.) as u64),
+        started_at: started.map(|t| t.max(0.) as u64),
+    })
+}
+
 impl Engine {
     /// Starts the engine and its downloads. `foreign` is called with the
     /// effects the helper carries out, as JSON (`{"split": …}`, `{"refresh": {}}`).
@@ -300,6 +321,7 @@ impl Engine {
                     },
                     elapsed_seconds: unix("startedAt").map_or(0.0, |t| (now() - t).max(0.0)),
                     confirmed_seconds_ago: unix("lastConfirmedAt").map(|t| (now() - t).max(0.0)),
+                    progress: shrink_progress(op, status, unix("lastConfirmedAt"), unix("startedAt")),
                 })
             }
         };
@@ -607,6 +629,30 @@ use sha2::Digest as _;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_shrink_reads_its_progress_from_the_record() {
+        let op = json!({
+            "status": "running", "observedCapacityBytes": 115_600_000_000u64,
+            "apfsStep": {"number": 3, "plannedCount": 9, "fromBytes": 115_600_000_000u64, "targetBytes": 113_500_000_000u64},
+            "plan": {"targetBytes": 96_000_000_000u64, "before": {"containerBytes": 128_000_000_000u64}}
+        });
+        let p = shrink_progress(&op, OperationStatus::Running, Some(1_000.4), Some(280.0)).unwrap();
+        assert_eq!(p.released_text(), "12.4 of 32 GB released");
+        assert_eq!((p.step_target_bytes, p.confirmed_at, p.started_at), (Some(113_500_000_000), Some(1_000), Some(280)));
+        assert!(shrink_progress(&op, OperationStatus::Completed, None, None).is_none());
+        // Growing, or a record without the size before: none.
+        let mut grow = op.clone();
+        grow["plan"]["targetBytes"] = json!(140_000_000_000u64);
+        assert!(shrink_progress(&grow, OperationStatus::Running, None, None).is_none());
+        let mut old = op.clone();
+        old["plan"].as_object_mut().unwrap().remove("before");
+        assert!(shrink_progress(&old, OperationStatus::Running, None, None).is_none());
+        // Nothing measured yet.
+        let mut fresh = op;
+        fresh.as_object_mut().unwrap().remove("observedCapacityBytes");
+        assert_eq!(shrink_progress(&fresh, OperationStatus::Running, None, None).unwrap().percent(), 0);
+    }
 
     #[test]
     fn an_unknown_outcome_keeps_its_reason_and_asks_for_a_restart() {

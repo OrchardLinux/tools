@@ -87,7 +87,9 @@ user is typing or dragging.
               {"title": "Check the result", "state": "pending"}],
     "confirmed_seconds_ago": 4,
     "elapsed_seconds": 720,
-    "reconnecting": false
+    "reconnecting": false,
+    "progress": {"released_fraction": 0.3875, "running_fraction": 0.0656, "percent": 38,
+                 "released": "12.4 of 32 GB released"}
   },
   "account": {"user": "tablet", "download": "downloading",
               "erases": [{"name": "BOOT", "filesystem": "FAT32", "bytes": 1073741824}]},
@@ -120,6 +122,11 @@ screen needs is set, the rest are `null`.
 - `splitting.steps[].state` is `done`, `active` or `pending`;
   `confirmed_seconds_ago` is null before the first confirmation;
   `reconnecting` is true while the helper has not heard from the split for 15
-  seconds.
+  seconds. `progress` is null until the engine measured a shrink (and for a
+  growth): then `released_fraction` is the bar's part already released (the
+  container's size before less its latest measured size, of before less the
+  target), `running_fraction` the running step's lighter part after it (the
+  measured size less the step's target), `percent` the released part rounded
+  down, and `released` the line under the bar.
 - `account.download` is `downloading`, `ready` or `offline`.
 - `installing.phase` is `writing` (with `percent`) or `finishing`.

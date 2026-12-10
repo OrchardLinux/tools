@@ -87,10 +87,10 @@ fn ipados_layout() -> Layout {
             ipados_floor_gb: if gone { used } else { used + held },
             snapshot: (!gone).then(|| orchard_flow::HeldSnapshot {
                 name: if renamed { "orig-fs".into() } else { "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483".into() },
-                held_gb: Some(held),
+                frees_gb: Some(held),
                 removable: !running,
                 runs_from: running,
-                floor_after_gb: Some(used),
+                reason: None,
             }),
             outside: Vec::new(),
             outside_bytes: 0,
@@ -252,7 +252,34 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
                         due.push((at(2.), Event::IpadosReady { layout: ipados_layout() }));
                     } else {
                         SPLIT.store(true, std::sync::atomic::Ordering::Relaxed);
-                        due.push((at(8.), Event::SplitFinished { ok: true }));
+                        // The companion's progress every few seconds: steps of
+                        // a fifth of the shrink, each confirmed as it ends.
+                        // ORCHARD_DEMO_SPLIT=held: it stays at 8.11b's moment
+                        // (12 minutes in, 12.4 of 32 GB released) and doesn't end.
+                        let layout = ipados_layout();
+                        let before = u64::from(layout.ipados_gb) * 1_000_000_000;
+                        let target = u64::from(layout.total_gb.saturating_sub(gb)) * 1_000_000_000;
+                        let now = orchard_flow::progress::unix_now();
+                        let progress = |measured: u64, step: u64, ran: u64| orchard_flow::SplitProgress {
+                            before_bytes: before,
+                            target_bytes: target,
+                            measured_bytes: measured,
+                            step_target_bytes: Some(step.max(target)),
+                            confirmed_at: Some(now + ran.saturating_sub(4)),
+                            started_at: Some(now),
+                        };
+                        if before > target && std::env::var("ORCHARD_DEMO_SPLIT").as_deref() == Ok("held") {
+                            let measured = before - (before - target) * 31 / 80;
+                            due.push((at(1.), Event::SplitProgress(orchard_flow::SplitProgress { started_at: Some(now - 12 * 60), confirmed_at: Some(now - 3), ..progress(measured, measured - (before - target) * 21 / 320, 0) })));
+                        } else {
+                            if before > target {
+                                let fifth = (before - target) / 5;
+                                for i in 0..4u64 {
+                                    due.push((at(1. + 1.75 * i as f32), Event::SplitProgress(progress(before - fifth * i, before - fifth * (i + 1), 2 * i))));
+                                }
+                            }
+                            due.push((at(8.), Event::SplitFinished { ok: true }));
+                        }
                     }
                 }
                 Effect::BootInstallEnv(_) => {

@@ -647,47 +647,104 @@ fn xtool(executor: &Executor) -> Result<PathBuf> {
     let pin = xtool_pin().ok_or_else(|| Error::new(Code::Unsupported, "xtool publishes no build for this computer"))?;
     let receipt = Receipt { url: format!("{XTOOL}/{}", pin.asset), bytes: pin.bytes, sha256: pin.sha256.into(), expanded_bytes: None };
     let package = executor.download(&receipt)?;
-    let home = executor.cache().join("tools").join(format!("xtool-{}", &pin.sha256[..16]));
+    let tools = executor.cache().join("tools");
     let Some((member, checksum)) = pin.member else {
         // An AppImage: the file is the executable.
-        let path = home.with_extension("AppImage");
+        let path = tools.join(format!("xtool-{}.AppImage", &pin.sha256[..16]));
         if !path.is_file() {
-            std::fs::create_dir_all(executor.cache().join("tools"))?;
+            std::fs::create_dir_all(&tools)?;
             std::fs::copy(&package, &path)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
         }
         return Ok(path);
     };
+    // Earlier versions unpacked the app's links as plain files, which broke
+    // its signature: that copy is never used again.
+    let _ = std::fs::remove_dir_all(tools.join(format!("xtool-{}", &pin.sha256[..16])));
+    let home = tools.join(format!("xtool-app-{}", &pin.sha256[..16]));
     let executable = home.join(member);
     if !executable.is_file() {
-        // The whole app: its executable loads what is beside it.
         let partial = home.with_extension("partial");
         let _ = std::fs::remove_dir_all(&partial);
-        let mut archive = Archive::open(std::fs::read(&package)?)?;
-        let entries: Vec<(String, u32)> = archive.entries().map(|e| (e.name.clone(), e.mode)).collect();
-        for (name, mode) in entries {
-            if name.starts_with('/') || name.split('/').any(|part| part == "..") {
-                return Err(format("an unsafe path in xtool's package"));
-            }
-            if name.ends_with('/') {
-                continue;
-            }
-            let path = partial.join(&name);
-            write(&path, &archive.read(&name, MEMBER)?)?;
-            if mode & 0o111 != 0 {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-            }
-        }
+        unpack_app(&std::fs::read(&package)?, &partial)?;
         use sha2::Digest;
         let found: String = sha2::Sha256::digest(std::fs::read(partial.join(member))?).iter().map(|b| std::format!("{b:02x}")).collect();
-        if found != checksum {
+        let app = partial.join(member.split('/').next().unwrap_or_default());
+        let checked = match found == checksum {
+            true => verify_app(&app, &home.with_extension("verify")),
+            false => Err(format("xtool's executable is not the pinned one")),
+        };
+        if let Err(e) = checked {
             let _ = std::fs::remove_dir_all(&partial);
-            return Err(format("xtool's executable is not the pinned one"));
+            return Err(e);
         }
         let _ = std::fs::remove_dir_all(&home);
         std::fs::rename(&partial, &home)?;
     }
+    // Notarized, the app starts even with the quarantine flag, but the
+    // pinned checksum is the trust anchor, as for every tool Orchard unpacks.
+    orchard_cache::quarantine::clear(&home)?;
     Ok(executable)
+}
+
+/// Unpacks a ZIP of a macOS app into `into` as the app was made: files with
+/// their modes, and the frameworks' symbolic links as links (pointing inside
+/// the app), which the app's signature covers. Links are made after every
+/// file, so no file is written through one.
+fn unpack_app(zip: &[u8], into: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    const KIND: u32 = 0o170000;
+    const LINK: u32 = 0o120000;
+    let mut archive = Archive::open(zip.to_vec())?;
+    let entries: Vec<(String, u32)> = archive.entries().map(|e| (e.name.clone(), e.mode)).collect();
+    let mut links = Vec::new();
+    for (name, mode) in entries {
+        if name.starts_with('/') || name.split('/').any(|part| part == "..") {
+            return Err(format("an unsafe path in xtool's package"));
+        }
+        if name.ends_with('/') {
+            continue;
+        }
+        let data = archive.read(&name, MEMBER)?;
+        if mode & KIND == LINK {
+            links.push((name, data));
+            continue;
+        }
+        let path = into.join(&name);
+        write(&path, &data)?;
+        if mode & 0o111 != 0 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    for (name, target) in links {
+        let target = std::str::from_utf8(&target).map_err(|_| format("a link in xtool's package is not a path"))?;
+        // Up some folders, then down by name (as every framework link is),
+        // never above the app's own folder.
+        let ups = target.split('/').take_while(|part| *part == "..").count();
+        let down: Vec<&str> = target.split('/').skip(ups).collect();
+        if target.starts_with('/') || down.iter().any(|part| matches!(*part, "" | "." | "..")) || ups >= name.matches('/').count() {
+            return Err(format("a link in xtool's package points outside it"));
+        }
+        let path = into.join(&name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(target, &path)?;
+    }
+    Ok(())
+}
+
+/// Checks the unpacked app's signature with macOS's own codesign: a copy
+/// that does not match what its developer signed is refused by Gatekeeper
+/// as damaged, so it is never kept.
+fn verify_app(app: &Path, work: &Path) -> Result<()> {
+    std::fs::create_dir_all(work)?;
+    let ran = run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app), work, Duration::from_secs(120));
+    let _ = std::fs::remove_dir_all(work);
+    match ran?.code {
+        Some(0) => Ok(()),
+        _ => Err(format("xtool's app is not as its developer signed it")),
+    }
 }
 
 /// Gives the app `identifier` in its Info.plist, and returns its executable.
@@ -1257,5 +1314,53 @@ mod tests {
     #[test]
     fn the_identifier_is_one_per_team() {
         assert_eq!(identifier("ABCDE12345"), "org.orchardlinux.resize-apfs.abcde12345");
+    }
+
+    fn app_zip(link: &str) -> Vec<u8> {
+        let m = |name: &str, data: &[u8], mode: u32| (name.to_owned(), data.to_vec(), mode);
+        orchard_formats::zip::write(&[
+            m("x.app/", b"", 0o40755),
+            m("x.app/Contents/MacOS/x", b"program", 0o100755),
+            m("x.app/Contents/Frameworks/p.framework/Versions/A/p", b"library", 0o100755),
+            m("x.app/Contents/Frameworks/p.framework/Versions/Current", b"A", 0o120755),
+            m("x.app/Contents/Frameworks/p.framework/p", link.as_bytes(), 0o120755),
+        ])
+        .unwrap()
+    }
+
+    /// xtool's frameworks hold links that its signature covers: they stay
+    /// links, as in the package ("damaged" in Gatekeeper's words otherwise).
+    #[test]
+    fn an_app_keeps_its_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        unpack_app(&app_zip("Versions/Current/p"), dir.path()).unwrap();
+        let framework = dir.path().join("x.app/Contents/Frameworks/p.framework");
+        assert_eq!(std::fs::read_link(framework.join("p")).unwrap(), Path::new("Versions/Current/p"));
+        assert_eq!(std::fs::read_link(framework.join("Versions/Current")).unwrap(), Path::new("A"));
+        assert_eq!(std::fs::read(framework.join("p")).unwrap(), b"library");
+        assert_eq!(std::fs::metadata(dir.path().join("x.app/Contents/MacOS/x")).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn an_app_link_never_points_outside_it() {
+        for link in ["/etc/passwd", "../../../../x", "../../../../../x", "Versions/../../../../../x", "./p", "Versions//p"] {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(unpack_app(&app_zip(link), dir.path()).is_err(), "{link}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        unpack_app(&app_zip("../../MacOS/x"), dir.path()).unwrap();
+    }
+
+    /// The pinned xtool app, unpacked as Orchard does, is the one its
+    /// developer signed and notarized. Needs the 47 MB package: run with
+    /// ORCHARD_XTOOL_ZIP=<path to xtool.app.zip>.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_pinned_xtool_keeps_its_signature() {
+        let Ok(zip) = std::env::var("ORCHARD_XTOOL_ZIP") else { return };
+        let dir = tempfile::tempdir().unwrap();
+        unpack_app(&std::fs::read(zip).unwrap(), dir.path()).unwrap();
+        verify_app(&dir.path().join("xtool.app"), &dir.path().join("verify")).unwrap();
     }
 }
