@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-10
+
 ### Installer and launcher
 
 - On iPadOS 12 to 14, the split screens show the system snapshot box with
