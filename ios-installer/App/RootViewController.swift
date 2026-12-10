@@ -488,7 +488,7 @@ final class RootViewController: UIViewController {
                    partitions: storage.outside, action: "Split storage", confirm: split)
     }
 
-    /// I2.1 and I2.2
+    /// I2.1, I2.1b and I2.2
     private func splitting() -> [UIView] {
         let m = metrics
         guard let splitting = current?.splitting else { return [] }
@@ -511,13 +511,17 @@ final class RootViewController: UIViewController {
         var line = status(short: m.size == .pod)
         let width = (line as NSString).size(withAttributes: [.font: Theme.mono(m.monoSize)]).width
         if width + 14 > m.column { line = status(short: true) }
-        // The design's "This can take around 30 minutes." is left out: the app doesn't know how long.
         let subtitle = reconnecting ? "This app lost touch with the split for a moment. The split keeps going on its own."
                                     : "\(os) is shrinking to \(Capacity.text(splitting.targetIosBytes))."
         let tint = reconnecting ? Theme.yellow : Theme.blue
+        // I2.1b: how far the shrink has got, once the engine measured it.
+        let bar = splitting.progress.map {
+            progress(m, fraction: CGFloat($0.releasedFraction), running: CGFloat($0.runningFraction), label: $0.released, percent: "\($0.percent)%")
+        }
         return [
             badge(m, tint: tint, fill: 0.08, Spinner()),
             header(m, title: "Splitting the storage", subtitle: subtitle, centered: true),
+        ] + (bar.map { [$0] } ?? []) + [
             stepList(m, splitting.steps, reconnecting: reconnecting),
             liveness(m, line, dot: reconnecting ? Theme.yellow : Theme.green),
             notice(m, icon: .plugZap, head: "Keep your \(kind) charging and leave it alone",

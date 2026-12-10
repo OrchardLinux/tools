@@ -1,5 +1,5 @@
 use crate::args::{CacheCommand, Global};
-use crate::output::{Output, Report};
+use crate::output::{stderr_line as say, Output, Report};
 use orchard_build::manage::{self, human};
 use orchard_cache::component::{on_disk, Components};
 use orchard_cache::store::{Entry, Store};
@@ -141,10 +141,6 @@ impl Report for Cache {
         );
         text.into_bytes()
     }
-}
-
-fn say(text: &str) {
-    eprintln!("{text}");
 }
 
 pub fn run(global: &Global, command: &CacheCommand) -> Result<Output> {

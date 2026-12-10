@@ -203,7 +203,8 @@ fn notice(tone: NoticeTone, head: impl Into<SharedString>, body: impl Into<Share
 
 /// The system snapshot's box on the split screens (8.1b to 8.1e, 8.3b to
 /// 8.3j), whatever the room: what it holds and the way to remove it, its
-/// progress, or why the iPad refused. None without a snapshot that can go.
+/// progress, or why the iPad refused; for one that can't go, why. None
+/// only without a snapshot.
 fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Installer>) -> Option<Div> {
     let (_, offer) = layout.snapshot_offer()?;
     let mut boxed = match &flow.snapshot_problem {
@@ -211,10 +212,12 @@ fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Ins
             let (title, body) = orchard_flow::snapshot_failure(layout, offer, reason);
             notice(NoticeTone::Danger, title, body)
         }
-        None => notice(NoticeTone::Warning, orchard_flow::snapshot_title(layout), orchard_flow::snapshot_body(offer)),
+        None => notice(NoticeTone::Warning, orchard_flow::snapshot_title(layout), orchard_flow::snapshot_body(layout, offer)),
     };
     let row = div().flex().flex_row().pt(px(4.));
-    boxed = if flow.removing_snapshot {
+    boxed = if offer == SnapshotOffer::Kept {
+        boxed
+    } else if flow.removing_snapshot {
         boxed.child(row.child(status("Removing the snapshot…", seconds)))
     } else if flow.renaming_snapshot {
         boxed.child(row.child(status(orchard_flow::for_device("Renaming the snapshot and restarting your iPad…"), seconds)))
@@ -222,6 +225,7 @@ fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Ins
         let link = match offer {
             SnapshotOffer::Remove => event_link("remove-snapshot", "trash-2", "Remove snapshot…", Tone::Danger, Event::AskRemoveSnapshot(true), cx),
             SnapshotOffer::RestartAndRemove => event_link("restart-snapshot", "rotate-ccw", "Restart and remove…", Tone::Danger, Event::AskRestartSnapshot(true), cx),
+            SnapshotOffer::Kept => unreachable!("handled above"),
         };
         boxed.child(row.child(link))
     };
@@ -230,10 +234,10 @@ fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Ins
 
 /// 8.1c / 8.3g: before the snapshot goes (it can't be brought back).
 /// Cancel is the safe way out; Remove or Restart takes the step.
-pub fn snapshot_dialog(layout: &Layout, offer: SnapshotOffer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
-    let (title, body) = orchard_flow::snapshot_confirm(layout, offer, sys());
+pub fn snapshot_dialog(offer: SnapshotOffer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    let (title, body) = orchard_flow::snapshot_confirm(offer);
     let (cancel, label, go) = match offer {
-        SnapshotOffer::Remove => (Event::AskRemoveSnapshot(false), "Remove", Event::RemoveSnapshot),
+        SnapshotOffer::Remove | SnapshotOffer::Kept => (Event::AskRemoveSnapshot(false), "Remove", Event::RemoveSnapshot),
         SnapshotOffer::RestartAndRemove => (Event::AskRestartSnapshot(false), "Restart", Event::RestartSnapshot),
     };
     crate::screens::dialog(480.)
@@ -293,13 +297,10 @@ enum OmarchyNote {
 fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Option<(&gpui::FocusHandle, bool)>, cx: &mut Context<Installer>) -> impl IntoElement {
     let total = layout.total_gb.max(1) as f32;
     let ipados_w = SPLIT_WIDTH * (total - omarchy_gb) / total;
-    // The used part keeps its true size, and what a snapshot holds follows
-    // it 4 px on (the designs' Split Bar): labels always inside their part,
+    // The used part keeps its true size: its label always inside it,
     // clipped when it is too narrow (the flow never lets iPadOS go below
     // what it keeps).
-    let held_gb = if layout.snapshot.is_some() { layout.held_gb() } else { 0 };
-    let used_w = (SPLIT_WIDTH * layout.ipados_used_gb as f32 / total - if held_gb > 0 { 16. } else { 24. }).max(0.);
-    let held_w = (SPLIT_WIDTH * held_gb as f32 / total - 12.).max(0.);
+    let used_w = (SPLIT_WIDTH * layout.ipados_used_gb as f32 / total - 24.).max(0.);
     let part = |w: f32, fill: u32, label: String, color: u32| {
         div()
             .w(px(w))
@@ -313,7 +314,7 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
             .bg(c(fill))
             .child(div().flex_none().font_family(MONO).text_size(px(11.)).text_color(c(color)).whitespace_nowrap().child(label))
     };
-    let mut ipados = div()
+    let ipados = div()
         .h_full()
         .w(px(ipados_w))
         .flex_none()
@@ -327,9 +328,6 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
         .border_1()
         .border_color(c(PANEL_LINE))
         .child(part(used_w, LINE, format!("{} GB used", layout.ipados_used_gb), FAINT));
-    if held_gb > 0 {
-        ipados = ipados.child(part(held_w, PANEL_LINE, format!("{held_gb} GB held"), MUTED));
-    }
     let mut omarchy = div().flex_1().min_w(px(0.)).h_full().overflow_hidden().flex().flex_row().items_center().justify_end().px(px(12.));
     if omarchy_gb > 0. {
         omarchy = omarchy.bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.)));
@@ -399,7 +397,7 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, flow: &Flow, stu
     let replaces = !layout.outside.is_empty();
     let snapshot = snapshot_box(layout, flow, seconds, cx);
     // Little room, and no snapshot box that offers more: say how to get more.
-    let little = max < orchard_flow::RECOMMENDED_OMARCHY_GB && snapshot.is_none();
+    let little = max < orchard_flow::RECOMMENDED_OMARCHY_GB && !layout.offers_snapshot_removal();
     let slider = div()
         .w_full()
         .flex()
@@ -559,13 +557,35 @@ fn split_steps(lost: bool, grow: Option<bool>, seconds: f32) -> Div {
         .child(row("Check the result", 2, false))
 }
 
-fn minutes(since: Instant) -> u64 {
-    since.elapsed().as_secs() / 60
+/// 8.11b: how far the shrink has got: the released part of the bar in the
+/// gradient, the running step lighter after it, what is released and the
+/// percent below.
+fn shrink_progress(p: &orchard_flow::SplitProgress) -> Div {
+    let (done, running) = p.fractions();
+    let track = div()
+        .w_full()
+        .h(px(6.))
+        .relative()
+        .bg(c(PANEL))
+        .border_1()
+        .border_color(c(PANEL_LINE))
+        .child(div().absolute().left(px(0.)).top(px(0.)).h(px(4.)).w(gpui::relative(done)).bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.))))
+        .child(div().absolute().left(gpui::relative(done)).top(px(0.)).h(px(4.)).w(gpui::relative(running)).bg(ca(0x7aa2f759)));
+    div().w_full().flex().flex_col().gap(px(10.)).child(track).child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .child(div().text_size(px(13.)).text_color(c(MUTED)).child(p.released_text()))
+            .child(div().font_family(MONO).text_size(px(12.)).text_color(c(MUTED)).child(format!("{}%", p.percent()))),
+    )
 }
 
 /// 2.4 / 2.4b / 2.5: splitting, after a relaunch, or the link lost.
 /// `ipados`: iPadOS's size (GB) after and before the split, when known.
-fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, stuck: bool, since: Instant, seconds: f32) -> Div {
+/// `progress`: how far the shrink has got, once the companion said (8.11b).
+fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, progress_now: Option<&orchard_flow::SplitProgress>, stuck: bool, since: Instant, seconds: f32) -> Div {
     let lost = link == Link::Lost;
     // Growing into removed partitions is quick; shrinking APFS takes long.
     // None: the same size, only the old partitions go.
@@ -586,17 +606,18 @@ fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, stuck: bool
     } else {
         match (ipados, grow) {
             (Some((gb, _)), Some(true)) => orchard_flow::for_device(&format!("iPadOS is growing to {gb} GB. This takes a moment.")).to_owned(),
-            (Some((gb, _)), Some(false)) => orchard_flow::for_device(&format!("iPadOS is shrinking to {gb} GB. This can take around 30 minutes.")).to_owned(),
+            (Some((gb, _)), Some(false)) => orchard_flow::for_device(&format!("iPadOS is shrinking to {gb} GB.")).to_owned(),
             (Some(_), None) => format!("Removing the old {} partitions. This takes a moment.", sys()),
-            (None, _) => "This can take around 30 minutes.".to_owned(),
+            (None, _) => orchard_flow::for_device("iPadOS is shrinking.").to_owned(),
         }
     };
-    // Not designed beyond the example line: only what the window knows.
-    let status = format!("still working · {} min so far", minutes(since));
+    // The engine's times once the companion sent them (8.11b), else only
+    // what the window knows.
+    let status = orchard_flow::progress::liveness_text(progress_now, orchard_flow::progress::unix_now(), since.elapsed().as_secs());
     // Only after a minute (fading in), its place kept from the start so
-    // nothing moves (after a relaunch too).
+    // nothing moves (after a relaunch too); at once with the engine's word.
     let after = since.elapsed().as_secs_f32();
-    let visible = ((after - 60.) / 0.4).clamp(0., 1.);
+    let visible = if progress_now.and_then(|p| p.confirmed_at).is_some() { 1. } else { ((after - 60.) / 0.4).clamp(0., 1.) };
     let liveness = div()
         .opacity(visible)
         .flex()
@@ -614,6 +635,7 @@ fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, stuck: bool
     column()
         .gap(px(24.))
         .child(header("Splitting the storage", subtitle, TITLE))
+        .children(progress_now.filter(|_| grow == Some(false)).map(shrink_progress))
         .child(progress.child(liveness))
         .child(notice(
             NoticeTone::Warning,
@@ -1468,10 +1490,10 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
                 choose_split(layout, shown, *approved, &flow, stuck, seconds, &focus, ring, cx).into_any_element()
             }
         }
-        State::Splitting { link, reopened, omarchy_gb, .. } => {
+        State::Splitting { link, reopened, omarchy_gb, progress, .. } => {
             let ipados = installer.layout.as_ref().map(|l| (l.total_gb - omarchy_gb, l.ipados_gb));
             let seconds = installer.started.elapsed().as_secs_f32();
-            splitting(*link, *reopened, ipados, installer.link_stuck(), installer.since, seconds).into_any_element()
+            splitting(*link, *reopened, ipados, progress.as_ref(), installer.link_stuck(), installer.since, seconds).into_any_element()
         }
         State::SplitDone { omarchy_gb, .. } => {
             let layout = installer.layout.clone();

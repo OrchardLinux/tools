@@ -6,10 +6,12 @@
 //! See the README for the non-goals.
 
 pub mod assets;
+pub mod progress;
 pub mod recovery;
 pub mod rules;
 mod view;
 pub use assets::{Asset, AssetState, Assets, Cause};
+pub use progress::SplitProgress;
 pub use rules::{Options, Orchard, Palera1n};
 
 pub use view::{view, view_flow, view_with, DeviceView, Glyph, Screen, ScreenKind, Tint};
@@ -205,20 +207,25 @@ pub struct Partition {
 }
 
 /// A system snapshot of iPadOS 12-14 (its update snapshot, or checkra1n's
-/// orig-fs): its blocks stay where they are, so APFS can't shrink below them
-/// even though iPadOS doesn't use that space.
+/// orig-fs), as the companion reports it. Its blocks stay where they are, so
+/// it can keep APFS from shrinking. Whenever the companion reports one, the
+/// split screens show it: nothing is derived to hide it, and APFS's minimum
+/// without it is measured after its removal, never estimated before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSnapshot {
     pub name: String,
-    /// What it holds above what iPadOS uses, where that is known.
-    pub held_gb: Option<u32>,
+    /// At least what removing it frees, in whole GB (rounded down): the
+    /// blocks only it uses, as resize-apfs's engine counted them. None where
+    /// the engine didn't count them, or they are under 1 GB: the box then
+    /// names no number.
+    pub frees_gb: Option<u32>,
     /// It may be removed now (iPadOS neither runs from it nor reverts to it).
     pub removable: bool,
     /// iPadOS runs from it (a stock checkra1n boot): it is renamed and the
     /// device restarted before it can go, which resize-apfs's app does.
     pub runs_from: bool,
-    /// What iPadOS can't shrink below once it is gone, where that is known.
-    pub floor_after_gb: Option<u32>,
+    /// Why it can't be removed, in the engine's words, where it can't.
+    pub reason: Option<String>,
 }
 
 /// The storage as iPadOS (split) or the install environment (install) reads it.
@@ -251,34 +258,25 @@ impl Layout {
     pub fn max_omarchy_gb(&self) -> u32 {
         self.total_gb.saturating_sub(self.ipados_kept_gb() + HEADROOM_GB)
     }
-    /// The most iPadOS could give up once its system snapshot is gone;
-    /// None without one, or where what it frees isn't known.
-    pub fn max_omarchy_gb_without_snapshot(&self) -> Option<u32> {
-        let snapshot = self.snapshot.as_ref().filter(|s| s.removable || s.runs_from)?;
-        let kept = self.ipados_used_gb.max(snapshot.floor_after_gb?);
-        Some(self.total_gb.saturating_sub(kept + HEADROOM_GB))
-    }
-    /// What the split screens offer about the system snapshot, whatever the
-    /// room: remove it now, or (iPadOS runs from it) restart without it and
-    /// remove it then. None where it can't go.
+    /// What the split screens show about the system snapshot, whatever the
+    /// room, whenever the companion reports one: remove it now, or (iPadOS
+    /// runs from it) restart without it and remove it then, or (neither) why
+    /// it stays. None only without a snapshot.
     pub fn snapshot_offer(&self) -> Option<(&HeldSnapshot, SnapshotOffer)> {
         let snapshot = self.snapshot.as_ref()?;
-        if snapshot.removable {
-            Some((snapshot, SnapshotOffer::Remove))
+        let offer = if snapshot.removable {
+            SnapshotOffer::Remove
         } else if snapshot.runs_from {
-            Some((snapshot, SnapshotOffer::RestartAndRemove))
+            SnapshotOffer::RestartAndRemove
         } else {
-            None
-        }
+            SnapshotOffer::Kept
+        };
+        Some((snapshot, offer))
     }
-    /// What the system snapshot holds, in GB, for the copy.
-    pub fn snapshot_held_gb(&self) -> u32 {
-        self.snapshot.as_ref().and_then(|s| s.held_gb).unwrap_or_else(|| self.held_gb())
-    }
-    /// Space APFS can't give up although iPadOS doesn't use it (a snapshot
-    /// holds it), in GB.
-    pub fn held_gb(&self) -> u32 {
-        self.ipados_floor_gb.saturating_sub(self.ipados_used_gb)
+    /// Whether the snapshot box offers a way to remove the snapshot (now, or
+    /// after a restart without it).
+    pub fn offers_snapshot_removal(&self) -> bool {
+        matches!(self.snapshot_offer(), Some((_, SnapshotOffer::Remove | SnapshotOffer::RestartAndRemove)))
     }
     pub fn outside_gb(&self) -> u32 {
         self.total_gb - self.ipados_gb
@@ -301,76 +299,67 @@ pub enum SnapshotOffer {
     /// iPadOS runs from it: renamed, the iPad restarts without it, and it
     /// goes once the installer's app runs again.
     RestartAndRemove,
+    /// It can't go (iPadOS boots or would revert to it, or its metadata
+    /// couldn't be read): the box says why, with nothing to press.
+    Kept,
 }
 
-/// The snapshot box's title (both apps).
+/// The snapshot box's title (both apps): with the space it frees at least,
+/// where the engine counted it.
 pub fn snapshot_title(layout: &Layout) -> String {
-    format!("System snapshot holds {} GB", layout.snapshot_held_gb())
-}
-
-/// The snapshot box's text (both apps).
-pub fn snapshot_body(offer: SnapshotOffer) -> &'static str {
-    match offer {
-        SnapshotOffer::Remove => for_device("iPadOS doesn't run from it, so the installer can remove it now, without a restart."),
-        SnapshotOffer::RestartAndRemove => {
-            for_device("iPadOS runs from it, so it can't be removed while iPadOS is running. The installer can restart your iPad without it, then remove it.")
-        }
+    match layout.snapshot.as_ref().and_then(|s| s.frees_gb) {
+        Some(gb) => format!("System snapshot holds {gb} GB"),
+        None => "A system snapshot holds space".to_owned(),
     }
 }
 
-/// What iPadOS could give `system` without the snapshot, as the end of a
-/// sentence; empty where that isn't known.
-fn snapshot_gain(layout: &Layout, system: &str) -> String {
-    match layout.max_omarchy_gb_without_snapshot() {
-        Some(gb) if gb > layout.max_omarchy_gb() => format!(" can give {system} up to {gb} GB."),
-        _ => String::new(),
+/// The snapshot box's text (both apps).
+pub fn snapshot_body(layout: &Layout, offer: SnapshotOffer) -> String {
+    match offer {
+        SnapshotOffer::Remove => for_device("iPadOS doesn't run from it, so the installer can remove it now, without a restart.").to_owned(),
+        SnapshotOffer::RestartAndRemove => {
+            for_device("iPadOS runs from it, so it can't be removed while iPadOS is running. The installer can restart your iPad without it, then remove it.").to_owned()
+        }
+        // The engine's own reason (there is always one for a kept snapshot).
+        SnapshotOffer::Kept => layout.snapshot.as_ref().and_then(|s| s.reason.as_deref()).map(str::trim).unwrap_or_default().to_owned(),
     }
 }
 
 /// The confirmation before the snapshot goes: title and text (both apps).
-pub fn snapshot_confirm(layout: &Layout, offer: SnapshotOffer, system: &str) -> (&'static str, String) {
-    let gain = snapshot_gain(layout, system);
+/// It promises nothing about the space: APFS's minimum without the snapshot
+/// is measured once it is gone.
+pub fn snapshot_confirm(offer: SnapshotOffer) -> (&'static str, String) {
     match offer {
-        SnapshotOffer::Remove => {
-            let then = if gain.is_empty() { "iPadOS then starts without it.".to_owned() } else { format!("iPadOS then starts without it and{gain}") };
-            ("Remove system snapshot?", for_device(&format!("{then} It can't be brought back.")).to_owned())
-        }
-        SnapshotOffer::RestartAndRemove => {
-            let then = if gain.is_empty() { "Then it removes the snapshot.".to_owned() } else { format!("Then it removes the snapshot, and iPadOS{gain}") };
-            (
-                "Restart and remove the snapshot?",
-                for_device(&format!("Your iPad restarts without the snapshot, and the installer walks you through starting it again. {then} It can't be brought back.")).to_owned(),
-            )
-        }
+        SnapshotOffer::Remove | SnapshotOffer::Kept => ("Remove system snapshot?", for_device("iPadOS then starts without it. It can't be brought back.").to_owned()),
+        SnapshotOffer::RestartAndRemove => (
+            "Restart and remove the snapshot?",
+            for_device("Your iPad restarts without the snapshot, and the installer walks you through starting it again. Then it removes the snapshot. It can't be brought back.").to_owned(),
+        ),
     }
 }
 
 /// The snapshot box when the iPad refused (both apps): title and text.
 pub fn snapshot_failure(layout: &Layout, offer: SnapshotOffer, reason: &str) -> (&'static str, String) {
     let title = match offer {
-        SnapshotOffer::Remove => for_device("Your iPad didn't remove the snapshot"),
+        SnapshotOffer::Remove | SnapshotOffer::Kept => for_device("Your iPad didn't remove the snapshot"),
         SnapshotOffer::RestartAndRemove => for_device("Your iPad didn't restart"),
     };
     let reason = reason.trim().trim_end_matches('.');
-    (title, format!("{reason}. The snapshot still holds {} GB.", layout.snapshot_held_gb()))
+    let body = match layout.snapshot.as_ref().and_then(|s| s.frees_gb) {
+        Some(gb) => format!("{reason}. The snapshot still holds {gb} GB."),
+        None => format!("{reason}."),
+    };
+    (title, body)
 }
 
-/// What to do when iPadOS can't spare enough (both apps), where the snapshot
-/// box doesn't already say it: free space, unless APFS keeps more than
-/// iPadOS uses for a reason no box names. Deleting apps doesn't help then.
+/// What to do when iPadOS can't spare enough (both apps), where no snapshot
+/// box offers its removal already: free space. Only the companion's report
+/// decides whether there is a snapshot; nothing is guessed from the numbers.
 pub fn no_room_hint(layout: &Layout) -> Option<String> {
-    if layout.snapshot_offer().is_some() {
+    if layout.offers_snapshot_removal() {
         return None;
     }
-    Some(if layout.held_gb() > 0 {
-        for_device(&format!(
-            "APFS can't shrink iPadOS below {} GB right now, most likely because of a system snapshot. Resize APFS (orchard resize) shows what holds it.",
-            layout.ipados_kept_gb()
-        ))
-        .to_owned()
-    } else {
-        for_device("Delete some apps or files on your iPad, then check again.").to_owned()
-    })
+    Some(for_device("Delete some apps or files on your iPad, then check again.").to_owned())
 }
 
 /// Space iPadOS keeps free on top of what it uses.
@@ -481,7 +470,8 @@ pub enum State {
     HelperSteps { device: Device },
     WaitingForIpados { device: Device, slow: bool },
     ChooseSplit { device: Device, layout: Layout, omarchy_gb: u32, approved: bool },
-    Splitting { device: Device, omarchy_gb: u32, link: Link, reopened: bool },
+    /// `progress`: how far the shrink has got, once the companion said.
+    Splitting { device: Device, omarchy_gb: u32, link: Link, reopened: bool, progress: Option<SplitProgress> },
     SplitDone { device: Device, omarchy_gb: u32 },
     // A round into DFU mode
     /// `seen`: the mode the device was last seen in. `recovery`: it is in
@@ -621,6 +611,9 @@ pub enum Event {
     /// It is back.
     CompanionBack,
     SplitFinished { ok: bool },
+    /// How far the running split's shrink has got (the companion's
+    /// operation record, every few seconds).
+    SplitProgress(SplitProgress),
     /// The companion refused the split or it stopped, with the reason: as
     /// a failed split, and the reason shows on the split screen.
     SplitRefused(String),
@@ -2234,21 +2227,24 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, E::Continue)
             if omarchy_gb >= MIN_OMARCHY_GB && omarchy_gb <= layout.max_omarchy_gb() =>
         {
-            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false }, vec![Effect::StartSplit { omarchy_gb }])
+            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false, progress: None }, vec![Effect::StartSplit { omarchy_gb }])
         }
         (S::ChooseSplit { device, .. }, E::IpadosReady { layout }) => {
             // "Check again" after the user freed up space.
             let omarchy_gb = suggested_size(&layout);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
-        (S::Splitting { device, omarchy_gb, reopened, .. }, E::Detached { id }) if device.id == id => {
-            (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened }, none())
+        (S::Splitting { device, omarchy_gb, reopened, progress, .. }, E::Detached { id }) if device.id == id => {
+            (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened, progress }, none())
         }
-        (S::Splitting { device: d, omarchy_gb, reopened, .. }, E::Attached { device, mode }) if d.id == device.id => {
+        (S::Splitting { device, omarchy_gb, link, reopened, .. }, E::SplitProgress(progress)) => {
+            (S::Splitting { device, omarchy_gb, link, reopened, progress: Some(progress) }, none())
+        }
+        (S::Splitting { device: d, omarchy_gb, reopened, progress, .. }, E::Attached { device, mode }) if d.id == device.id => {
             let device = carried(&d, device);
             match mode {
                 // Still running iPadOS: re-attach, never restart the chain.
-                UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened }, none()),
+                UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened, progress }, none()),
                 // It reset: the result is unknown until the installer looks.
                 _ => (dfu_round(device, Again::CheckSplit, Some(mode)), none()),
             }
@@ -2272,7 +2268,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::WaitPwned { device, why: Again::Install, failed: 0, left: false, restarting: true }, vec![Effect::RestartIpad])
         }
         (S::SplitDone { device, .. }, E::Continue) => to_dfu(ctx, device, Again::Install, ctx.at),
-        (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened: true }, none()),
+        (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened: true, progress: None }, none()),
 
         // ---- A round into DFU mode ----
         // A helper app chosen in its Options (palera1n's start didn't work,

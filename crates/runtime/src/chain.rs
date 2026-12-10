@@ -3,8 +3,10 @@
 //! install system then shows up on USB by itself, and the watcher opens it.
 //!
 //! Continuity: a session follows the device from DFU mode on, at the port
-//! it is on, and refuses another device there; the install system's
-//! receiver checks the ECID again when it is opened.
+//! it is on, and refuses another device there; plugged into another port,
+//! the device is followed there only when its own port is empty and it is
+//! the one Apple device in that mode. The install system's receiver checks
+//! the ECID again when it is opened.
 use crate::exec::Executor;
 use orchard_boards::install_env;
 use orchard_cache::{Code, Error, Result};
@@ -56,7 +58,16 @@ fn alone(session: &Session<Host>) -> Result<()> {
 
 /// Whether the session's device is in `mode` right now.
 fn now_in(session: &mut Session<Host>, mode: Mode) -> Result<bool> {
-    alone(session)?;
+    if let Err(another) = alone(session) {
+        // The device itself, plugged into another port (one without an
+        // ECID passes for another device there): the session follows it
+        // only when nothing else can be meant, and then nothing else may
+        // be on USB either.
+        return match session.wait_for(mode, Duration::from_millis(1)) {
+            Ok(_) => alone(session).map(|()| true),
+            Err(_) => Err(another),
+        };
+    }
     match session.wait_for(mode, Duration::from_millis(1)) {
         Ok(_) => Ok(true),
         Err(e) if e.code == Code::Timeout => Ok(false),
