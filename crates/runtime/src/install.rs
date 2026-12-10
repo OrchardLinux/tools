@@ -953,6 +953,18 @@ mod install_system_tests {
     }
 
     #[test]
+    fn a_device_followed_to_another_port_is_still_checked_before_any_write() {
+        // The boot chain follows a device to another port by its being the
+        // only one there (Pongo may report no ECID); nothing is claimed on
+        // that: the install system it starts must still name this device.
+        let followed = |ecid| usb("0x120000", ecid);
+        assert!(same_install_system(&info(Some("aaaabbbbccc"), "j71"), &followed(Some("aaaabbbbccc")), "aaaabbbbccc", "j71"));
+        assert!(!same_install_system(&info(Some("1234"), "j71"), &followed(None), "aaaabbbbccc", "j71"));
+        assert!(!same_install_system(&info(None, "j71"), &followed(Some("1234")), "aaaabbbbccc", "j71"));
+        assert!(!same_install_system(&info(None, "j71"), &followed(None), "aaaabbbbccc", "j71"));
+    }
+
+    #[test]
     fn matching_identity_works_for_another_board() {
         assert!(same_install_system(
             &info(Some("11223344556677"), "j71b"),

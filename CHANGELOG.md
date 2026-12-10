@@ -9,6 +9,16 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- A device plugged back into another port of the computer after the
+  exploit (as the "Reconnect the cable" hint invites) is found there: the
+  installer and launcher follow it instead of failing with "Pongo did not
+  appear on USB". They do so only when nothing is left at the old port and
+  it is the one Apple device in the mode they wait for, with its own ECID
+  where it reports one; the install system still has to name the device by
+  its ECID before anything is written.
+
 ## [0.4.8] - 2026-12-10
 
 ### Installer and launcher
