@@ -18,6 +18,7 @@ pub mod disk_file;
 pub mod distributions;
 pub mod driver;
 pub mod exec;
+pub mod external_resize;
 pub mod flags;
 pub mod handoff;
 pub mod ibss;

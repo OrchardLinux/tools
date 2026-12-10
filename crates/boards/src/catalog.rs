@@ -34,8 +34,99 @@ pub struct Board {
     /// where its own jailbroken iOS starts a patched iBSS (kloader), so its
     /// DFU mode carries no PWND mark yet the loader is already ours.
     pub entries: Vec<String>,
+    /// A filesystem resize performed by a separately released driver before
+    /// the ordinary install flow, where this board needs one.
+    pub resize: Option<Resize>,
     dir: PathBuf,
     peripheral_recipe: Option<String>,
+}
+
+/// A board's external filesystem-resize contract. Board data selects the
+/// driver protocol and binds its release index; the driver owns the operation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resize {
+    pub filesystem: String,
+    pub tool: String,
+    pub ticket_kind: String,
+    #[serde(default)]
+    pub builds: Vec<String>,
+    #[serde(default = "resize_protocol_v1")]
+    pub protocol: u32,
+    #[serde(default)]
+    pub routes: Option<ResizeRoutes>,
+    #[serde(default)]
+    pub driver_index: Option<ResizeDriverIndex>,
+}
+
+/// The two recovery systems an external resize driver uses around its table
+/// mutation. Route names are entries in Orchard's boot-route catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResizeRoutes {
+    pub native: String,
+    pub linux: String,
+}
+
+/// A content-addressed driver index. The index selects an archive for the
+/// current host, so board data stays independent of the installer's host.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResizeDriverIndex {
+    pub url: String,
+    #[serde(rename = "bytes")]
+    pub size: u64,
+    pub sha256: String,
+}
+
+fn resize_protocol_v1() -> u32 {
+    1
+}
+
+impl Resize {
+    fn check(mut self) -> Result<Self> {
+        let slug = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !slug(&self.filesystem) {
+            return Err(Error::new(Code::Format, "resize filesystem is not a lowercase name"));
+        }
+        if !slug(&self.tool) {
+            return Err(Error::new(Code::Format, "resize tool is not a lowercase name"));
+        }
+        let dotted = |value: &str| !value.is_empty() && value.split('.').all(slug) && value.bytes().any(|b| b == b'.');
+        if !dotted(&self.ticket_kind) {
+            return Err(Error::new(Code::Format, "resize ticket_kind is not a dotted lowercase name"));
+        }
+        if self.builds.is_empty() || self.builds.iter().any(|build| build.is_empty() || !build.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())) {
+            return Err(Error::new(Code::Format, "resize builds must name at least one Apple build"));
+        }
+        let mut unique = self.builds.clone();
+        unique.sort();
+        unique.dedup();
+        if unique.len() != self.builds.len() {
+            return Err(Error::new(Code::Format, "resize builds contain a duplicate"));
+        }
+        if self.protocol != 1 {
+            return Err(Error::new(Code::Unsupported, format!("resize driver protocol {} is not supported", self.protocol)));
+        }
+        if let Some(routes) = &self.routes {
+            if !slug(&routes.native) || !slug(&routes.linux) || routes.native == routes.linux {
+                return Err(Error::new(Code::Format, "resize recovery routes must be different lowercase names"));
+            }
+        }
+        if let Some(index) = &mut self.driver_index {
+            if !(index.url.starts_with("https://") || index.url.starts_with("file://")) {
+                return Err(Error::new(Code::Format, "resize driver index URL must use HTTPS or file://"));
+            }
+            if index.size == 0 {
+                return Err(Error::new(Code::Format, "resize driver index has zero bytes"));
+            }
+            if index.sha256.len() != 64 || !index.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::new(Code::Format, "resize driver index sha256 is not 64 hex digits"));
+            }
+            index.sha256.make_ascii_lowercase();
+        }
+        Ok(self)
+    }
 }
 
 /// A chip, from `chips/*.toml`.
@@ -563,6 +654,8 @@ struct DeviceFile {
     features: toml::Table,
     #[serde(default)]
     boot: BootSection,
+    #[serde(default)]
+    resize: Option<Resize>,
 }
 
 #[derive(Deserialize, Default)]
@@ -610,6 +703,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
     let text = std::fs::read_to_string(dir.join("device.toml"))?;
     let file: DeviceFile =
         toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned()))?;
+    let resize = file.resize.map(Resize::check).transpose()?;
     Ok(Board {
         name: name.to_owned(),
         display_name: file.device.name,
@@ -625,6 +719,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
             .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
             .collect(),
         entries: file.boot.entries,
+        resize,
         dir: dir.to_owned(),
         peripheral_recipe: file.firmware.recipe,
     })
@@ -1128,6 +1223,64 @@ mod tests {
         .unwrap();
         let catalog = Catalog::open(root.path()).unwrap();
         (root, catalog)
+    }
+
+    fn resize_board(tail: &str) -> Result<Board> {
+        let root = tempfile::tempdir().unwrap();
+        board(root.path(), "p105", 0x8942, 0x0a, false);
+        let path = root.path().join("devices/p105/device.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&format!(
+            "[resize]\nfilesystem = \"hfs\"\ntool = \"resize-hfs\"\n\
+             ticket_kind = \"resize-hfs.recovery.v1\"\n{tail}\n"
+        ));
+        fs::write(path, text).unwrap();
+        Catalog::open(root.path()).unwrap().board("p105")
+    }
+
+    #[test]
+    fn reads_a_typed_external_resize_policy() {
+        let resize = resize_board(
+            "builds = [\"13G36\"]\nprotocol = 1\n\
+             [resize.routes]\nnative = \"p105-resize-native\"\nlinux = \"p105-resize-linux\"\n\
+             [resize.driver_index]\nurl = \"file:///tmp/driver-index.json\"\nbytes = 91\n\
+             sha256 = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"",
+        ).unwrap().resize.unwrap();
+        assert_eq!(resize.filesystem, "hfs");
+        assert_eq!(resize.tool, "resize-hfs");
+        assert_eq!(resize.ticket_kind, "resize-hfs.recovery.v1");
+        assert_eq!(resize.builds, ["13G36"]);
+        assert_eq!(resize.protocol, 1);
+        assert_eq!(resize.routes.unwrap().native, "p105-resize-native");
+        let index = resize.driver_index.unwrap();
+        assert_eq!(index.size, 91);
+        assert_eq!(index.sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn the_existing_resize_policy_defaults_to_protocol_one() {
+        let resize = resize_board("builds = [\"13G36\"]").unwrap().resize.unwrap();
+        assert_eq!(resize.protocol, 1);
+        assert!(resize.routes.is_none());
+        assert!(resize.driver_index.is_none());
+    }
+
+    #[test]
+    fn refuses_unsafe_or_incomplete_resize_policies() {
+        let cases = [
+            ("builds = []", Code::Format),
+            ("builds = [\"13G36\", \"13G36\"]", Code::Format),
+            ("builds = [\"13g36\"]", Code::Format),
+            ("builds = [\"13G36\"]\nprotocol = 2", Code::Unsupported),
+            ("builds = [\"13G36\"]\nunknown = true", Code::Format),
+            ("builds = [\"13G36\"]\n[resize.routes]\nnative = \"same\"\nlinux = \"same\"", Code::Format),
+            ("builds = [\"13G36\"]\n[resize.driver_index]\nurl = \"http://example.test/index\"\nbytes = 1\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", Code::Format),
+            ("builds = [\"13G36\"]\n[resize.driver_index]\nurl = \"file:///tmp/index\"\nbytes = 0\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", Code::Format),
+            ("builds = [\"13G36\"]\n[resize.driver_index]\nurl = \"file:///tmp/index\"\nbytes = 1\nsha256 = \"bad\"", Code::Format),
+        ];
+        for (tail, code) in cases {
+            assert_eq!(resize_board(tail).unwrap_err().code, code, "{tail}");
+        }
     }
 
     #[test]
