@@ -203,7 +203,8 @@ fn notice(tone: NoticeTone, head: impl Into<SharedString>, body: impl Into<Share
 
 /// The system snapshot's box on the split screens (8.1b to 8.1e, 8.3b to
 /// 8.3j), whatever the room: what it holds and the way to remove it, its
-/// progress, or why the iPad refused. None without a snapshot that can go.
+/// progress, or why the iPad refused; for one that can't go, why. None
+/// only without a snapshot.
 fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Installer>) -> Option<Div> {
     let (_, offer) = layout.snapshot_offer()?;
     let mut boxed = match &flow.snapshot_problem {
@@ -211,10 +212,12 @@ fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Ins
             let (title, body) = orchard_flow::snapshot_failure(layout, offer, reason);
             notice(NoticeTone::Danger, title, body)
         }
-        None => notice(NoticeTone::Warning, orchard_flow::snapshot_title(layout), orchard_flow::snapshot_body(offer)),
+        None => notice(NoticeTone::Warning, orchard_flow::snapshot_title(layout), orchard_flow::snapshot_body(layout, offer)),
     };
     let row = div().flex().flex_row().pt(px(4.));
-    boxed = if flow.removing_snapshot {
+    boxed = if offer == SnapshotOffer::Kept {
+        boxed
+    } else if flow.removing_snapshot {
         boxed.child(row.child(status("Removing the snapshot…", seconds)))
     } else if flow.renaming_snapshot {
         boxed.child(row.child(status(orchard_flow::for_device("Renaming the snapshot and restarting your iPad…"), seconds)))
@@ -222,6 +225,7 @@ fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Ins
         let link = match offer {
             SnapshotOffer::Remove => event_link("remove-snapshot", "trash-2", "Remove snapshot…", Tone::Danger, Event::AskRemoveSnapshot(true), cx),
             SnapshotOffer::RestartAndRemove => event_link("restart-snapshot", "rotate-ccw", "Restart and remove…", Tone::Danger, Event::AskRestartSnapshot(true), cx),
+            SnapshotOffer::Kept => unreachable!("handled above"),
         };
         boxed.child(row.child(link))
     };
@@ -230,10 +234,10 @@ fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Ins
 
 /// 8.1c / 8.3g: before the snapshot goes (it can't be brought back).
 /// Cancel is the safe way out; Remove or Restart takes the step.
-pub fn snapshot_dialog(layout: &Layout, offer: SnapshotOffer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
-    let (title, body) = orchard_flow::snapshot_confirm(layout, offer, sys());
+pub fn snapshot_dialog(offer: SnapshotOffer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    let (title, body) = orchard_flow::snapshot_confirm(offer);
     let (cancel, label, go) = match offer {
-        SnapshotOffer::Remove => (Event::AskRemoveSnapshot(false), "Remove", Event::RemoveSnapshot),
+        SnapshotOffer::Remove | SnapshotOffer::Kept => (Event::AskRemoveSnapshot(false), "Remove", Event::RemoveSnapshot),
         SnapshotOffer::RestartAndRemove => (Event::AskRestartSnapshot(false), "Restart", Event::RestartSnapshot),
     };
     crate::screens::dialog(480.)
@@ -293,13 +297,10 @@ enum OmarchyNote {
 fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Option<(&gpui::FocusHandle, bool)>, cx: &mut Context<Installer>) -> impl IntoElement {
     let total = layout.total_gb.max(1) as f32;
     let ipados_w = SPLIT_WIDTH * (total - omarchy_gb) / total;
-    // The used part keeps its true size, and what a snapshot holds follows
-    // it 4 px on (the designs' Split Bar): labels always inside their part,
+    // The used part keeps its true size: its label always inside it,
     // clipped when it is too narrow (the flow never lets iPadOS go below
     // what it keeps).
-    let held_gb = if layout.snapshot.is_some() { layout.held_gb() } else { 0 };
-    let used_w = (SPLIT_WIDTH * layout.ipados_used_gb as f32 / total - if held_gb > 0 { 16. } else { 24. }).max(0.);
-    let held_w = (SPLIT_WIDTH * held_gb as f32 / total - 12.).max(0.);
+    let used_w = (SPLIT_WIDTH * layout.ipados_used_gb as f32 / total - 24.).max(0.);
     let part = |w: f32, fill: u32, label: String, color: u32| {
         div()
             .w(px(w))
@@ -313,7 +314,7 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
             .bg(c(fill))
             .child(div().flex_none().font_family(MONO).text_size(px(11.)).text_color(c(color)).whitespace_nowrap().child(label))
     };
-    let mut ipados = div()
+    let ipados = div()
         .h_full()
         .w(px(ipados_w))
         .flex_none()
@@ -327,9 +328,6 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
         .border_1()
         .border_color(c(PANEL_LINE))
         .child(part(used_w, LINE, format!("{} GB used", layout.ipados_used_gb), FAINT));
-    if held_gb > 0 {
-        ipados = ipados.child(part(held_w, PANEL_LINE, format!("{held_gb} GB held"), MUTED));
-    }
     let mut omarchy = div().flex_1().min_w(px(0.)).h_full().overflow_hidden().flex().flex_row().items_center().justify_end().px(px(12.));
     if omarchy_gb > 0. {
         omarchy = omarchy.bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.)));
@@ -399,7 +397,7 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, flow: &Flow, stu
     let replaces = !layout.outside.is_empty();
     let snapshot = snapshot_box(layout, flow, seconds, cx);
     // Little room, and no snapshot box that offers more: say how to get more.
-    let little = max < orchard_flow::RECOMMENDED_OMARCHY_GB && snapshot.is_none();
+    let little = max < orchard_flow::RECOMMENDED_OMARCHY_GB && !layout.offers_snapshot_removal();
     let slider = div()
         .w_full()
         .flex()

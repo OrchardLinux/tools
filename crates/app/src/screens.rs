@@ -820,8 +820,8 @@ pub fn overlay(installer: &Installer, cx: &mut Context<Installer>) -> Option<Any
             crate::install_screens::split_erase_dialog(&layout, approved, connected, stuck, installer.seconds(), &focus, cx)
         }
         crate::DialogKind::Snapshot => {
-            let (layout, offer) = installer.snapshot_shown.clone()?;
-            crate::install_screens::snapshot_dialog(&layout, offer, &focus, cx)
+            let (_, offer) = installer.snapshot_shown.clone()?;
+            crate::install_screens::snapshot_dialog(offer, &focus, cx)
         }
         crate::DialogKind::Erase => {
             let (layout, approved) = installer.erase_shown.clone()?;

@@ -1917,7 +1917,7 @@ fn snapshot_layout(removable: bool) -> Layout {
         ipados_gb: 32,
         ipados_used_gb: 13,
         ipados_floor_gb: 32,
-        snapshot: Some(HeldSnapshot { name: "com.apple.os.update-AB".into(), held_gb: Some(18), removable, runs_from: !removable, floor_after_gb: Some(13) }),
+        snapshot: Some(HeldSnapshot { name: "com.apple.os.update-AB".into(), frees_gb: Some(18), removable, runs_from: !removable, reason: None }),
         outside: vec![],
         outside_bytes: 0,
     }
@@ -1926,9 +1926,7 @@ fn snapshot_layout(removable: bool) -> Layout {
 #[test]
 fn a_held_floor_limits_the_split_not_the_used_space() {
     let l = snapshot_layout(true);
-    assert_eq!((l.ipados_kept_gb(), l.held_gb(), l.max_omarchy_gb()), (32, 19, 0));
-    assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17));
-    assert_eq!(snapshot_layout(false).max_omarchy_gb_without_snapshot(), Some(17), "after the restart without it");
+    assert_eq!((l.ipados_kept_gb(), l.max_omarchy_gb()), (32, 0));
     // The suggestion leaves iPadOS what it keeps, not only what it uses.
     let roomy = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 20, ipados_floor_gb: 60, snapshot: None, outside: vec![], outside_bytes: 0 };
     assert!(matches!(choose_split(roomy), State::ChooseSplit { omarchy_gb: 58, .. }), "128 - 60 - 10");
@@ -1973,20 +1971,30 @@ fn a_refused_removal_says_why_in_the_box_and_a_running_snapshot_is_not_removed_d
 #[test]
 fn the_offer_does_not_depend_on_the_room() {
     // Room enough as it is: the snapshot is still offered.
-    let roomy = Layout { total_gb: 64, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 39, snapshot: Some(HeldSnapshot { name: "u".into(), held_gb: Some(19), removable: true, runs_from: false, floor_after_gb: Some(20) }), outside: vec![], outside_bytes: 0 };
+    let roomy = Layout { total_gb: 64, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 39, snapshot: Some(HeldSnapshot { name: "u".into(), frees_gb: Some(19), removable: true, runs_from: false, reason: None }), outside: vec![], outside_bytes: 0 };
     assert_eq!(roomy.max_omarchy_gb(), 23);
     assert_eq!(roomy.snapshot_offer().map(|(_, o)| o), Some(SnapshotOffer::Remove));
-    assert_eq!(roomy.max_omarchy_gb_without_snapshot(), Some(42));
-    let (title, body) = snapshot_confirm(&roomy, SnapshotOffer::Remove, "Omarchy A");
+    let (title, body) = snapshot_confirm(SnapshotOffer::Remove);
     assert_eq!(title, "Remove system snapshot?");
+    // No promise about the space: APFS measures it once the snapshot is gone.
     // (The device word follows the device: other tests change it.)
-    assert!(body.ends_with(" then starts without it and can give Omarchy A up to 42 GB. It can't be brought back."), "{body}");
+    assert!(body.ends_with(" then starts without it. It can't be brought back."), "{body}");
+    assert!(!body.contains("GB"), "{body}");
     assert_eq!(snapshot_title(&roomy), "System snapshot holds 19 GB");
     assert_eq!(snapshot_layout(false).snapshot_offer().map(|(_, o)| o), Some(SnapshotOffer::RestartAndRemove));
-    assert_eq!(snapshot_layout(false).max_omarchy_gb_without_snapshot(), Some(17));
-    // Neither removable nor run from (unidentified): nothing offered.
-    let unknown = Layout { snapshot: Some(HeldSnapshot { removable: false, runs_from: false, ..snapshot_layout(true).snapshot.unwrap() }), ..snapshot_layout(true) };
-    assert!(unknown.snapshot_offer().is_none());
+    // Neither removable nor run from: still shown, with the engine's reason.
+    let kept = Layout {
+        snapshot: Some(HeldSnapshot { removable: false, runs_from: false, reason: Some("Its metadata could not be read: no report.".into()), ..snapshot_layout(true).snapshot.unwrap() }),
+        ..snapshot_layout(true)
+    };
+    assert_eq!(kept.snapshot_offer().map(|(_, o)| o), Some(SnapshotOffer::Kept));
+    assert!(!kept.offers_snapshot_removal());
+    assert_eq!(snapshot_body(&kept, SnapshotOffer::Kept), "Its metadata could not be read: no report.");
+    // Without the engine's count, no number.
+    let uncounted = Layout { snapshot: Some(HeldSnapshot { frees_gb: None, ..snapshot_layout(true).snapshot.unwrap() }), ..snapshot_layout(true) };
+    assert_eq!(snapshot_title(&uncounted), "A system snapshot holds space");
+    let (_, b) = snapshot_failure(&uncounted, SnapshotOffer::Remove, "Storage changed.");
+    assert_eq!(b, "Storage changed.");
 }
 
 #[test]
@@ -2056,20 +2064,22 @@ fn the_approval_goes_on_a_refusal_start_over_and_when_it_still_runs_from_it() {
 fn no_room_says_what_holds_the_space_where_no_box_does() {
     let roomless = Layout { ipados_used_gb: 25, ..layout_of(32, 25) };
     assert!(no_room_hint(&roomless).unwrap().starts_with("Delete some apps"));
+    // APFS keeps more than iPadOS uses but no snapshot is reported: nothing
+    // is guessed, and nothing points to the command line.
     let held = Layout { ipados_floor_gb: 31, ..layout_of(32, 13) };
     let hint = no_room_hint(&held).unwrap();
-    assert!(hint.contains("below 31 GB") && hint.contains("orchard resize"), "{hint}");
+    assert!(hint.starts_with("Delete some apps") && !hint.contains("orchard resize"), "{hint}");
     // A snapshot that can go: its box says it all.
     assert!(no_room_hint(&snapshot_layout(true)).is_none());
     assert!(no_room_hint(&snapshot_layout(false)).is_none());
-    let (title, body) = snapshot_confirm(&snapshot_layout(false), SnapshotOffer::RestartAndRemove, "Omarchy A");
+    let (title, body) = snapshot_confirm(SnapshotOffer::RestartAndRemove);
     assert_eq!(title, "Restart and remove the snapshot?");
-    assert!(body.contains(" restarts without the snapshot, and the installer walks you through starting it again. Then it removes the snapshot, and ") && body.ends_with(" can give Omarchy A up to 17 GB. It can't be brought back."), "{body}");
+    assert!(body.contains(" restarts without the snapshot, and the installer walks you through starting it again. Then it removes the snapshot. It can't be brought back."), "{body}");
     let (t, b) = snapshot_failure(&snapshot_layout(true), SnapshotOffer::Remove, "The system volume could not be made writable.");
     assert!(t.ends_with(" didn't remove the snapshot"), "{t}");
     assert_eq!(b, "The system volume could not be made writable. The snapshot still holds 18 GB.");
     // No raw snapshot names and no Cydia in what the user reads.
-    for text in [snapshot_body(SnapshotOffer::Remove), snapshot_body(SnapshotOffer::RestartAndRemove), &body, &snapshot_title(&snapshot_layout(true))] {
+    for text in [&snapshot_body(&snapshot_layout(true), SnapshotOffer::Remove), &snapshot_body(&snapshot_layout(false), SnapshotOffer::RestartAndRemove), &body, &snapshot_title(&snapshot_layout(true))] {
         assert!(!text.contains("com.apple") && !text.contains("Cydia"), "{text}");
     }
 }

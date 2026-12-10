@@ -83,11 +83,20 @@ pub struct SystemSnapshot {
     pub name: String,
     pub present: bool,
     pub removable: bool,
-    /// How much it raises APFS's minimum, as resize-apfs estimates it.
+    /// How much it raises APFS's minimum, as resize-apfs estimates it. For
+    /// the run log only: the split screens don't use it.
     #[serde(default)]
     pub held_bytes: Option<i64>,
+    /// The blocks only this snapshot uses (none of iPadOS's live files
+    /// shares them), as resize-apfs's engine counted them: at least what its
+    /// removal frees. Absent where the engine couldn't count them.
+    #[serde(default)]
+    pub exclusive_bytes: Option<i64>,
     #[serde(default)]
     pub mounted_as_system: Option<bool>,
+    /// Why it can't be removed, where it can't.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// resize-apfs's `Operation`, the parts the installer uses. Its dates are
@@ -194,8 +203,8 @@ impl StorageLayout {
         let snapshot = match &self.system_snapshot {
             None => "none reported".to_owned(),
             Some(s) => format!(
-                "{} (present {}, removable {}, holds {:?} bytes, iPadOS runs from it {:?})",
-                s.name, s.present, s.removable, s.held_bytes, s.mounted_as_system
+                "{} (present {}, removable {}, holds {:?} bytes, only it uses {:?} bytes, iPadOS runs from it {:?}, reason {:?})",
+                s.name, s.present, s.removable, s.held_bytes, s.exclusive_bytes, s.mounted_as_system, s.reason
             ),
         };
         format!(
@@ -231,31 +240,23 @@ impl StorageLayout {
     }
 
     /// The flow's view: iPadOS uses what APFS has allocated, and keeps at
-    /// least what APFS reports as its smallest size (more than it uses where
-    /// a system snapshot holds blocks); everything after it becomes Omarchy A's.
+    /// least what APFS reports as its smallest size; everything after it
+    /// becomes Omarchy A's. A system snapshot the companion reports present
+    /// is always passed on, with only the figures the engine measured: the
+    /// space only it uses (rounded down, as "at least"), never a minimum
+    /// without it, which APFS reports once it is gone.
     pub fn flow_layout(&self) -> Layout {
         let gb = |b: i64| (b.max(0) as f64 / 1e9).round() as u32;
         let up = |b: i64| (b.max(0) as f64 / 1e9).ceil() as u32;
+        let down = |b: i64| (b.max(0) as f64 / 1e9).floor() as u32;
         let apfs = self.apfs().unwrap();
         let floor = self.allocated_bytes.max(self.minimum_container_bytes.unwrap_or(0));
-        // A snapshot can't hold more than APFS's minimum keeps above what is
-        // allocated. Reported so after its removal (resize-apfs's engine can
-        // answer its scan from before), it is gone: APFS's own minimum decides.
-        let stale = |s: &&SystemSnapshot| match (self.minimum_container_bytes, s.held_bytes) {
-            (Some(minimum), Some(held)) => held > minimum - self.allocated_bytes + 1_000_000_000,
-            _ => false,
-        };
-        let snapshot = self.system_snapshot.as_ref().filter(|s| s.present).filter(|s| !stale(s)).map(|s| HeldSnapshot {
+        let snapshot = self.system_snapshot.as_ref().filter(|s| s.present).map(|s| HeldSnapshot {
             name: s.name.clone(),
-            held_gb: s.held_bytes.map(gb),
+            frees_gb: s.exclusive_bytes.map(down).filter(|&gb| gb > 0),
             removable: s.removable,
             runs_from: s.mounted_as_system == Some(true),
-            // APFS's minimum without what the snapshot holds, never below
-            // what iPadOS has allocated (resize-apfs's estimate, rounded up).
-            floor_after_gb: match (self.minimum_container_bytes, s.held_bytes) {
-                (Some(minimum), Some(held)) => Some(up(self.allocated_bytes.max(minimum - held))),
-                _ => None,
-            },
+            reason: s.reason.clone().filter(|r| !r.trim().is_empty()),
         });
         let outside = self
             .partitions
@@ -803,19 +804,90 @@ mod tests {
     }
 
     #[test]
-    fn a_system_snapshot_is_held_space_not_used_space() {
+    fn a_reported_snapshot_is_passed_on_with_only_measured_figures() {
         let s = parse(j71_ios12());
         assert_eq!(s.layout.splittable_bytes(), 31_999_946_752);
         let l = s.layout.flow_layout();
-        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_kept_gb(), l.held_gb()), (32, 13, 32, 19), "13 GB used, the rest held");
+        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_kept_gb()), (32, 13, 32), "13 GB used, APFS keeps 32");
         assert_eq!(l.max_omarchy_gb(), 0, "no more than APFS can shrink to");
         let snap = l.snapshot.clone().unwrap();
         assert!(snap.removable && !snap.runs_from);
-        assert_eq!((snap.held_gb, snap.floor_after_gb), (Some(19), Some(13)));
-        assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17));
+        // heldBytes is no figure the split uses; without the engine's count
+        // of what only the snapshot uses, the box names no number.
+        assert_eq!(snap.frees_gb, None);
         // The split itself never goes below APFS's minimum while it is there.
         assert!(s.layout.apfs_bytes_for(10).is_err());
         assert!(s.layout.describe().contains("allocated 12638662656 bytes, APFS minimum Some(31711035392) bytes"));
+    }
+
+    #[test]
+    fn what_only_the_snapshot_uses_is_its_number_rounded_down() {
+        let mut raw = j71_ios12();
+        raw["layout"]["systemSnapshot"]["exclusiveBytes"] = json!(3_900_000_000u64);
+        assert_eq!(parse(raw.clone()).layout.flow_layout().snapshot.unwrap().frees_gb, Some(3), "at least 3 GB, not 4");
+        raw["layout"]["systemSnapshot"]["exclusiveBytes"] = json!(400_000_000u64);
+        assert_eq!(parse(raw).layout.flow_layout().snapshot.unwrap().frees_gb, None, "under 1 GB names no number");
+    }
+
+    /// La_JennyLove's iPad Air (16 GB, 15 GB used, 10 December 2026): APFS's
+    /// minimum is the whole container and the companion reports a snapshot
+    /// that holds more than the gap between allocated and minimum. It was
+    /// hidden as "stale" and the screen pointed to `orchard resize`; now the
+    /// snapshot box shows, with the engine's figure.
+    fn ipad_air_16gb_full() -> Value {
+        let mut raw = snapshot();
+        let layout = &mut raw["layout"];
+        layout["lastUsableLBA"] = json!(3_906_244);
+        layout["partitions"] = json!([
+            {"id": "B", "name": "Container", "bsdName": "disk0s1", "kind": "apfs", "firstLBA": 8, "lastLBA": 3_906_244, "typeGUID": "x", "contents": "APFS"}
+        ]);
+        layout["containerBytes"] = json!(15_999_946_752u64);
+        layout["allocatedBytes"] = json!(15_000_000_000u64);
+        layout["minimumContainerBytes"] = json!(15_999_946_752u64);
+        layout["systemSnapshot"] = json!({
+            "name": "orig-fs", "present": true, "removable": true,
+            "heldBytes": 6_200_000_000u64, "exclusiveBytes": 2_400_000_000u64
+        });
+        raw
+    }
+
+    #[test]
+    fn a_full_16_gb_ipad_with_a_snapshot_gets_the_snapshot_box() {
+        let s = parse(ipad_air_16gb_full());
+        let l = s.layout.flow_layout();
+        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (16, 15, 16, 0));
+        let snap = l.snapshot.clone().expect("a reported snapshot is never hidden");
+        assert_eq!((snap.removable, snap.frees_gb), (true, Some(2)));
+        assert_eq!(l.snapshot_offer().map(|(_, o)| o), Some(orchard_flow::SnapshotOffer::Remove));
+        assert_eq!(orchard_flow::no_room_hint(&l), None, "the box says it; no CLI pointer");
+        assert_eq!(orchard_flow::snapshot_title(&l), "System snapshot holds 2 GB");
+    }
+
+    #[test]
+    fn after_removal_the_split_uses_the_newly_reported_minimum() {
+        // The engine rescans after the removal: the snapshot is gone and APFS
+        // reports its new minimum, which the split uses as it is.
+        let mut raw = ipad_air_16gb_full();
+        raw["layout"]["allocatedBytes"] = json!(12_600_000_000u64);
+        raw["layout"]["minimumContainerBytes"] = json!(4_100_000_000u64);
+        raw["layout"]["systemSnapshot"] = json!({"name": "orig-fs", "present": false, "removable": false});
+        let s = parse(raw);
+        let l = s.layout.flow_layout();
+        assert!(l.snapshot.is_none());
+        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 13, 1));
+        assert!(orchard_flow::no_room_hint(&l).is_some_and(|h| h.starts_with("Delete some apps or files on your")));
+    }
+
+    #[test]
+    fn a_full_ipad_without_a_snapshot_is_asked_to_free_space() {
+        let mut raw = ipad_air_16gb_full();
+        raw["layout"]["systemSnapshot"] = Value::Null;
+        let l = parse(raw).layout.flow_layout();
+        assert!(l.snapshot.is_none());
+        let hint = orchard_flow::no_room_hint(&l).unwrap();
+        // (The device word follows the device: other tests change it.)
+        assert!(hint.starts_with("Delete some apps or files on your") && hint.ends_with(", then check again."), "{hint}");
+        assert!(!hint.contains("orchard resize"));
     }
 
     #[test]
@@ -830,17 +902,19 @@ mod tests {
         assert!(s.layout.apfs_bytes_for(17).is_ok());
     }
 
-    /// The J71's answer to remove_snapshot (3 December 2026): APFS's minimum
-    /// fell to 13.1 GB, but the engine still listed the snapshot as before.
+    /// Whatever its figures say, a snapshot reported present is shown: the
+    /// J71's answer to remove_snapshot (3 December 2026) listed it with 19 GB
+    /// under a 13.1 GB minimum. That was the engine answering from a scan
+    /// before the removal (fixed there); the installer shows what is reported.
     #[test]
-    fn a_removed_snapshot_reported_as_before_is_gone_by_apfs_minimum() {
+    fn a_reported_snapshot_is_never_hidden_by_its_figures() {
         let mut raw = j71_ios12();
         raw["layout"]["allocatedBytes"] = json!(12_642_488_320u64);
         raw["layout"]["minimumContainerBytes"] = json!(13_134_462_976u64);
         raw["layout"]["systemSnapshot"]["heldBytes"] = json!(18_981_322_752u64);
         let s = parse(raw);
         let l = s.layout.flow_layout();
-        assert!(l.snapshot.is_none(), "it can't hold 19 GB under a 13.1 GB minimum");
+        assert!(l.snapshot.is_some());
         assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 14, 16));
         assert!(s.layout.apfs_bytes_for(16).is_ok());
     }
@@ -853,7 +927,20 @@ mod tests {
         let l = parse(raw).layout.flow_layout();
         let snap = l.snapshot.clone().unwrap();
         assert!(snap.runs_from && !snap.removable);
-        assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17), "after the restart without it");
+        assert_eq!(l.snapshot_offer().map(|(_, o)| o), Some(orchard_flow::SnapshotOffer::RestartAndRemove));
+    }
+
+    #[test]
+    fn a_snapshot_kept_for_another_reason_is_shown_with_it() {
+        let mut raw = j71_ios12();
+        raw["layout"]["systemSnapshot"]["removable"] = json!(false);
+        raw["layout"]["systemSnapshot"]["reason"] = json!("iOS boots from orig-fs (the volume's boot marker names it).");
+        let l = parse(raw).layout.flow_layout();
+        let (_, offer) = l.snapshot_offer().unwrap();
+        assert_eq!(offer, orchard_flow::SnapshotOffer::Kept);
+        assert_eq!(orchard_flow::snapshot_body(&l, offer), "iOS boots from orig-fs (the volume's boot marker names it).");
+        // Nothing to remove there: freeing space is the way on.
+        assert!(orchard_flow::no_room_hint(&l).is_some_and(|h| h.starts_with("Delete some apps or files on your")));
     }
 
     #[test]
