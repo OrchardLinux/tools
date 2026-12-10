@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-10
+
 ### Installer and launcher
 
 - A device plugged back into another port of the computer after the
