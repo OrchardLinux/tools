@@ -650,10 +650,10 @@ fn a_version_dopamine_does_not_take_is_caught_once_ios_tells_it() {
 #[test]
 fn checkra1ns_helper_app_is_taken_off_after_the_split() {
     let app = App::Installer;
-    let splitting = State::Splitting { device: on(ipad6(), "14.8"), omarchy_gb: 64, link: Link::Up, reopened: false };
+    let splitting = State::Splitting { device: on(ipad6(), "14.8"), omarchy_gb: 64, link: Link::Up, reopened: false, progress: None };
     let (_, e) = update(app, splitting, Event::SplitFinished { ok: true });
     assert!(e.contains(&Effect::RemoveHelper(ipad6().id)), "{e:?}");
-    let splitting = State::Splitting { device: on(ipad6(), "16.5"), omarchy_gb: 64, link: Link::Up, reopened: false };
+    let splitting = State::Splitting { device: on(ipad6(), "16.5"), omarchy_gb: 64, link: Link::Up, reopened: false, progress: None };
     let (_, e) = update(app, splitting, Event::SplitFinished { ok: true });
     assert!(!e.iter().any(|e| matches!(e, Effect::RemoveHelper(_))), "{e:?}");
 }
@@ -1332,6 +1332,32 @@ fn no_split_starts_while_the_companion_reconnects() {
     let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert!(e.iter().any(|e| matches!(e, Effect::StartSplit { .. })));
     assert!(matches!(flow.state, State::Splitting { .. }));
+}
+
+#[test]
+fn the_splitting_screen_keeps_the_latest_progress() {
+    let progress = SplitProgress { before_bytes: 128_000_000_000, target_bytes: 96_000_000_000, measured_bytes: 115_600_000_000, step_target_bytes: Some(113_500_000_000), confirmed_at: Some(100), started_at: Some(10) };
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue]);
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: fresh() });
+    // Not splitting yet: nothing to show it on.
+    let (flow, e) = step(App::Installer, flow, Event::SplitProgress(progress));
+    assert!(e.is_empty() && matches!(flow.state, State::ChooseSplit { .. }));
+    let (flow, _) = step(App::Installer, flow, Event::Approve(true));
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::Splitting { progress: None, .. }), "nothing measured before the companion says");
+    let (flow, e) = step(App::Installer, flow, Event::SplitProgress(progress));
+    assert!(e.is_empty());
+    assert!(matches!(flow.state, State::Splitting { progress: Some(p), link: Link::Up, .. } if p == progress));
+    let later = SplitProgress { measured_bytes: 113_500_000_000, step_target_bytes: Some(111_000_000_000), ..progress };
+    let (flow, _) = step(App::Installer, flow, Event::SplitProgress(later));
+    assert!(matches!(flow.state, State::Splitting { progress: Some(p), .. } if p == later));
+    // The cable out and back in: the last numbers stay until new ones come.
+    let (flow, _) = step(App::Installer, flow, Event::Detached { id: ipad6().id });
+    assert!(matches!(flow.state, State::Splitting { link: Link::Lost, progress: Some(p), .. } if p == later));
+    let (flow, _) = step(App::Installer, flow, Event::Attached { device: ipad6(), mode: UsbMode::Normal });
+    assert!(matches!(flow.state, State::Splitting { link: Link::Up, progress: Some(p), .. } if p == later));
+    let (flow, _) = step(App::Installer, flow, Event::SplitFinished { ok: true });
+    assert!(matches!(flow.state, State::SplitDone { .. }));
 }
 
 #[test]

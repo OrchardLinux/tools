@@ -9,6 +9,16 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- While iPadOS (or iOS) shrinks for the split, the installer shows how far
+  it has got: a bar with the part already released and the step running
+  now, how many GB of how many are released and the percent, in the app, in
+  `orchard install` and in the installer app on the device itself. The app
+  also says when the device last confirmed the split and how long it has
+  run, from the device's own record, and the guess "This can take around 30
+  minutes." is gone.
+
 ## [0.4.6] - 2026-12-10
 
 ### Installer and launcher

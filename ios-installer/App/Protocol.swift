@@ -37,12 +37,21 @@ struct InstallerView: Codable, Equatable {
         var title: String
         var state: String
     }
+    /// How far the shrink has got (I2.1b): the bar's released part and the
+    /// running step after it (0 to 1), the percent and "12.4 of 32 GB released".
+    struct SplitProgress: Codable, Equatable {
+        var releasedFraction: Double
+        var runningFraction: Double
+        var percent: Int
+        var released: String
+    }
     struct Splitting: Codable, Equatable {
         var targetIosBytes: Int64
         var steps: [Step]
         var confirmedSecondsAgo: Double?
         var elapsedSeconds: Double
         var reconnecting: Bool
+        var progress: SplitProgress?
     }
     struct Account: Codable, Equatable {
         var user: String

@@ -6,10 +6,12 @@
 //! See the README for the non-goals.
 
 pub mod assets;
+pub mod progress;
 pub mod recovery;
 pub mod rules;
 mod view;
 pub use assets::{Asset, AssetState, Assets, Cause};
+pub use progress::SplitProgress;
 pub use rules::{Options, Orchard, Palera1n};
 
 pub use view::{view, view_flow, view_with, DeviceView, Glyph, Screen, ScreenKind, Tint};
@@ -478,7 +480,8 @@ pub enum State {
     HelperSteps { device: Device },
     WaitingForIpados { device: Device, slow: bool },
     ChooseSplit { device: Device, layout: Layout, omarchy_gb: u32, approved: bool },
-    Splitting { device: Device, omarchy_gb: u32, link: Link, reopened: bool },
+    /// `progress`: how far the shrink has got, once the companion said.
+    Splitting { device: Device, omarchy_gb: u32, link: Link, reopened: bool, progress: Option<SplitProgress> },
     SplitDone { device: Device, omarchy_gb: u32 },
     // A round into DFU mode
     /// `seen`: the mode the device was last seen in. `recovery`: it is in
@@ -610,6 +613,9 @@ pub enum Event {
     /// It is back.
     CompanionBack,
     SplitFinished { ok: bool },
+    /// How far the running split's shrink has got (the companion's
+    /// operation record, every few seconds).
+    SplitProgress(SplitProgress),
     /// The companion refused the split or it stopped, with the reason: as
     /// a failed split, and the reason shows on the split screen.
     SplitRefused(String),
@@ -2199,21 +2205,24 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, E::Continue)
             if omarchy_gb >= MIN_OMARCHY_GB && omarchy_gb <= layout.max_omarchy_gb() =>
         {
-            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false }, vec![Effect::StartSplit { omarchy_gb }])
+            (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false, progress: None }, vec![Effect::StartSplit { omarchy_gb }])
         }
         (S::ChooseSplit { device, .. }, E::IpadosReady { layout }) => {
             // "Check again" after the user freed up space.
             let omarchy_gb = suggested_size(&layout);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
-        (S::Splitting { device, omarchy_gb, reopened, .. }, E::Detached { id }) if device.id == id => {
-            (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened }, none())
+        (S::Splitting { device, omarchy_gb, reopened, progress, .. }, E::Detached { id }) if device.id == id => {
+            (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened, progress }, none())
         }
-        (S::Splitting { device: d, omarchy_gb, reopened, .. }, E::Attached { device, mode }) if d.id == device.id => {
+        (S::Splitting { device, omarchy_gb, link, reopened, .. }, E::SplitProgress(progress)) => {
+            (S::Splitting { device, omarchy_gb, link, reopened, progress: Some(progress) }, none())
+        }
+        (S::Splitting { device: d, omarchy_gb, reopened, progress, .. }, E::Attached { device, mode }) if d.id == device.id => {
             let device = carried(&d, device);
             match mode {
                 // Still running iPadOS: re-attach, never restart the chain.
-                UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened }, none()),
+                UsbMode::Normal => (S::Splitting { device, omarchy_gb, link: Link::Up, reopened, progress }, none()),
                 // It reset: the result is unknown until the installer looks.
                 _ => (dfu_round(device, Again::CheckSplit, Some(mode)), none()),
             }
@@ -2237,7 +2246,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::WaitPwned { device, why: Again::Install, failed: 0, left: false, restarting: true }, vec![Effect::RestartIpad])
         }
         (S::SplitDone { device, .. }, E::Continue) => to_dfu(device, Again::Install, ctx.at),
-        (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened: true }, none()),
+        (_, E::SplitRunning { device, omarchy_gb }) => (S::Splitting { device, omarchy_gb, link: Link::Lost, reopened: true, progress: None }, none()),
 
         // ---- A round into DFU mode ----
         // A helper app chosen in its Options (palera1n's start didn't work,
