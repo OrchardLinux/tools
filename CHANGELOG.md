@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-10
+
 ### Installer and launcher
 
 - On a Mac, installing on a device with iOS 12 or 13 no longer stops at
@@ -17,6 +19,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   tools Orchard downloads and checks itself (xtool, palera1n, checkra1n)
   no longer carry macOS's quarantine flag, which made Gatekeeper refuse
   them when the Orchard app was downloaded with a browser.
+- A finished install on an iPhone 5 (and the other 32-bit devices) no
+  longer ends with "failed" right after the system says it is starting.
 
 ## [0.4.5] - 2026-12-09
 
