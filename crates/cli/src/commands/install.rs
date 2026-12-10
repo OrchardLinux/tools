@@ -13,7 +13,7 @@ use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
 use orchard_runtime::release::{Platform, Receipt};
 use serde_json::{json, Value};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -512,7 +512,7 @@ struct Out {
 impl Out {
     fn event(&self, value: Value) {
         if self.json {
-            println!("{value}");
+            let _ = writeln!(std::io::stdout(), "{value}");
         }
     }
     fn ok(&mut self, text: impl Into<String>) {
@@ -924,7 +924,7 @@ impl Observer for Relay {
     }
     fn problem(&mut self, message: &str) {
         // stderr is the log now (Term::new).
-        eprintln!("problem: {message}");
+        let _ = writeln!(std::io::stderr(), "problem: {message}");
     }
     fn quit(&mut self) {}
 }

@@ -1,5 +1,5 @@
 use crate::args::{DataCommand, Global};
-use crate::output::{Output, Report};
+use crate::output::{stderr_line, Output, Report};
 use orchard_boards::data::{board_data, loaders};
 use orchard_cache::store::Store;
 use orchard_cache::Result;
@@ -44,7 +44,7 @@ pub fn run(global: &Global, command: Option<&DataCommand>) -> Result<Output> {
             // The recipes `build` runs are a copy of their own, of the
             // newest dev build; it follows once a build has fetched one.
             if orchard_build::snapshot::existing(&store).is_some() {
-                orchard_build::snapshot::update(&store, &|line| eprintln!("{line}"))?;
+                orchard_build::snapshot::update(&store, &stderr_line)?;
             }
             (board_data::update(&store)?, Some(loaders::update(&store)?))
         }

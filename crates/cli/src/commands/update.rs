@@ -16,6 +16,7 @@ use orchard_build::published;
 use orchard_cache::store;
 use orchard_cache::{Code, Context, Error, Result};
 use serde::Serialize;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -192,23 +193,23 @@ pub fn state() -> State {
 /// published (development).
 pub fn in_background() {
     if BUILT_FROM.is_none() {
-        eprintln!("update: a development build; no newer release looked for");
+        let _ = writeln!(std::io::stderr(), "update: a development build; no newer release looked for");
         return;
     }
     std::thread::spawn(|| {
         let found = target().and_then(|t| replace(&t, false, &|| set_state(State::Downloading)));
         match found {
             Ok(Updated { changed: true, version, path, .. }) => {
-                eprintln!("update: {} {} is in place in {path} for the next start", name(crate::program()), version.unwrap_or_default());
+                let _ = writeln!(std::io::stderr(), "update: {} {} is in place in {path} for the next start", name(crate::program()), version.unwrap_or_default());
                 let _ = READY.set(PathBuf::from(path));
                 set_state(State::Ready);
             }
             Ok(_) => {
-                eprintln!("update: {} is the newest release", orchard_version::get());
+                let _ = writeln!(std::io::stderr(), "update: {} is the newest release", orchard_version::get());
                 set_state(State::Idle);
             }
             Err(e) => {
-                eprintln!("update: no newer release taken: {e}");
+                let _ = writeln!(std::io::stderr(), "update: no newer release taken: {e}");
                 set_state(State::Idle);
             }
         }
