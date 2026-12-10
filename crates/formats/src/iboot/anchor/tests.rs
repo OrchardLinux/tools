@@ -176,6 +176,106 @@ fn failure_path_registers_follow_the_build() {
     assert!(patch(&data, "-v").is_err());
 }
 
+/// tvOS 26 and 27 allocate the authenticator call differently from the 18.x
+/// iPhones: the second move fills x3 from x25 or x28 instead of x21, the
+/// status adjustment sits one or two slots later, and the success continuation
+/// chains its second `add` off whatever register the first one used. The gate
+/// is the same code.
+#[test]
+fn matches_the_tvos_26_and_27_shapes() {
+    // 26.x: `mov x3, x25`, a call between the status test and the failure
+    // path's `sub`, and a continuation that chains off x8 into x20.
+    let mut data = sample(0);
+    put(&mut data, 0x304, 0xaa19_03e3); // mov x3, x25
+    put(&mut data, 0x314, 0xaa15_03e0); // mov x0, x21
+    put(&mut data, 0x318, 0x9400_0001); // bl
+    put(&mut data, 0x328, 0x1400_0001); // b, away from the failure path
+    put(&mut data, 0x384, 0x9100_6114); // add x20, x8, #0x18
+    assert_eq!(word(&patch(&data, "-v").unwrap(), 0x30c), Some(0x1400_001d));
+
+    // 27.x: `mov x3, x28`, the `sub` at call+0xc behind a call, and a
+    // continuation that opens x20 off the stack and chains into x28.
+    let mut data = sample(0);
+    put(&mut data, 0x304, 0xaa1c_03e3); // mov x3, x28
+    put(&mut data, 0x310, 0x9400_0001); // bl, so the sub moves to call+0xc
+    put(&mut data, 0x314, 0x5100_7b75); // sub w21, w27, #0x1e
+    put(&mut data, 0x328, 0x1400_0001); // b, away from the failure path
+    put(&mut data, 0x380, 0x9108_b3f4); // add x20, sp, #0x22c
+    put(&mut data, 0x388, 0x9100_629c); // add x28, x20, #0x18, one slot on
+    assert_eq!(word(&patch(&data, "-v").unwrap(), 0x30c), Some(0x1400_001d));
+}
+
+/// The destination of that move is the callee's argument register, not an
+/// arbitrary register: a move into x4 is a different call.
+#[test]
+fn rejects_a_move_into_a_register_other_than_x3() {
+    let mut data = sample(0);
+    put(&mut data, 0x304, 0xaa19_03e4); // mov x4, x25
+    assert!(patch(&data, "-v").is_err());
+}
+
+/// A move from xzr fills nothing: `mov x3, xzr` is not the argument move.
+#[test]
+fn rejects_a_move_from_xzr() {
+    let mut data = sample(0);
+    put(&mut data, 0x304, 0xaa1f_03e3); // mov x3, xzr
+    assert!(patch(&data, "-v").is_err());
+}
+
+/// A branch sitting on the success target itself is not the failure path
+/// leaving its block, which is why the scan stops at `target`.
+#[test]
+fn rejects_a_branch_at_the_success_target() {
+    let mut data = sample(0);
+    put(&mut data, 0x380, 0x1400_0001); // b, where the continuation should open
+    assert!(patch(&data, "-v").is_err());
+}
+
+/// `add sp, sp, #imm` is a frame adjustment, not a stack struct, and every
+/// later `add xM, sp` would otherwise look like a chained field.
+#[test]
+fn rejects_a_stack_pointer_success_target() {
+    let mut data = sample(0);
+    put(&mut data, 0x380, 0x9100_43ff); // add sp, sp, #0x10
+    put(&mut data, 0x384, 0x9100_43e0); // add x0, sp, #0x10
+    assert!(patch(&data, "-v").is_err());
+}
+
+/// Every build we have tests the status with CBZ. Rewriting CBNZ to an
+/// unconditional branch would force the opposite sense of the test, so it must
+/// not be accepted as a gate.
+#[test]
+fn rejects_a_cbnz_gate() {
+    let mut data = sample(0);
+    put(&mut data, 0x30c, 0x3500_03a0);
+    assert_eq!(
+        patch(&data, "-v"),
+        Err(Error(
+            "cascadia-anchor needs exactly one manifest-auth gate"
+        ))
+    );
+}
+
+/// The failure path must leave the block: a `ret` before any branch means the
+/// `sub` belongs to a block that returns, and the success target is elsewhere.
+#[test]
+fn rejects_a_failure_path_that_returns_instead_of_branching() {
+    let mut data = sample(0);
+    put(&mut data, 0x310, 0x5100_7b75); // sub w21, w27, #0x1e
+    put(&mut data, 0x314, 0xd65f_03c0); // ret
+    put(&mut data, 0x318, 0x1400_0001); // b after the ret, which must not count
+    assert!(patch(&data, "-v").is_err());
+}
+
+/// The success continuation must chain a second stack add off the first; a
+/// bare `add xN, sp` is not enough to identify it.
+#[test]
+fn rejects_a_success_target_that_does_not_chain() {
+    let mut data = sample(0);
+    put(&mut data, 0x384, 0xaa1f_03e3);
+    assert!(patch(&data, "-v").is_err());
+}
+
 #[test]
 fn requires_one_complete_bootargs_call_with_an_isolated_format_string() {
     for offset in [0x500, 0x504, 0x508, 0x50c, 0x510] {
