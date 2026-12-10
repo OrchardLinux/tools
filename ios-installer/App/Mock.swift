@@ -19,7 +19,7 @@ enum Mock {
     }
 
     /// The frames, in the design's order.
-    static let frames = ["A0.1", "A0.2", "A0.3", "I0.1", "I0.2"] + (1...8).map { "I1.\($0)" } + (1...3).map { "I2.\($0)" } + (1...8).map { "I3.\($0)" }
+    static let frames = ["A0.1", "A0.2", "A0.3", "I0.1", "I0.2"] + (1...8).map { "I1.\($0)" } + ["I2.1", "I2.1b", "I2.2", "I2.3"] + (1...8).map { "I3.\($0)" }
 
     /// The device the layout check words the frames for, at each size.
     static var kindOverride: String?
@@ -56,12 +56,12 @@ enum Mock {
                                 fits: fits, refused: refused)
         }
         var view = InstallerView(screen: "welcome", system: "Omarchy A", device: device, storage: storage(ios: 96))
-        func splitting(reconnecting: Bool) -> InstallerView.Splitting {
+        func splitting(reconnecting: Bool, progress: InstallerView.SplitProgress? = nil) -> InstallerView.Splitting {
             InstallerView.Splitting(targetIosBytes: 96 * gb,
                                     steps: [InstallerView.Step(title: "Check storage", state: "done"),
                                             InstallerView.Step(title: "Shrink \(device.os)", state: "active"),
                                             InstallerView.Step(title: "Check the result", state: "pending")],
-                                    confirmedSecondsAgo: reconnecting ? 40 : 4, elapsedSeconds: 720, reconnecting: reconnecting)
+                                    confirmedSecondsAgo: reconnecting ? 40 : 4, elapsedSeconds: 720, reconnecting: reconnecting, progress: progress)
         }
         switch frame {
         case "I0.1": view.screen = "welcome"; view.supported = true; view.storage = nil; view.welcome = InstallerView.Welcome(checked: false)
@@ -80,6 +80,10 @@ enum Mock {
             view.screen = "split"; view.storage = storage(ios: 128)
             view.split = split(suggested: 96, refused: "The requested size exceeds the contiguous space available after APFS.")
         case "I2.1": view.screen = "splitting"; view.storage = storage(ios: 128); view.splitting = splitting(reconnecting: false)
+        case "I2.1b":
+            view.screen = "splitting"; view.storage = storage(ios: 128)
+            view.splitting = splitting(reconnecting: false, progress: InstallerView.SplitProgress(releasedFraction: 12.4 / 32, runningFraction: 2.1 / 32,
+                                                                                                   percent: 38, released: "12.4 of 32 GB released"))
         case "I2.2": view.screen = "splitting"; view.storage = storage(ios: 128); view.splitting = splitting(reconnecting: true)
         case "I2.3": view.screen = "split_done"
         case "I3.1": view.screen = "account"; view.account = InstallerView.Account(user: "tablet", download: "downloading", erases: [])

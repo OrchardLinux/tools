@@ -637,6 +637,27 @@ fn dfu_block(out: &mut Out, title: &str, sub: Option<&str>, sequence: Sequence, 
 }
 
 /// The layout as a row: iPadOS's used and free part, then what follows it.
+/// The cells of the splitting line's bar.
+const SHRINK_BAR: usize = 20;
+
+/// T.4b in the live line: the step, the bar with the released part in the
+/// gradient and the running step lighter after it, the percent and what is
+/// released ("Shrink iPadOS  ████▒░░░  38%  12.4 of 32 GB released").
+fn shrink_line(step: &str, p: &orchard_flow::SplitProgress) -> Vec<Span> {
+    let (done, running) = p.fractions();
+    let filled = ((done * SHRINK_BAR as f32) as usize).min(SHRINK_BAR);
+    let lighter = ((running * SHRINK_BAR as f32).round() as usize).min(SHRINK_BAR - filled);
+    let mut l = vec![s(format!("{step}  "), FG)];
+    let mut cells = gradient(&"█".repeat(filled.max(1)));
+    cells.truncate(filled);
+    l.extend(cells);
+    l.push(s("▒".repeat(lighter), BLUE));
+    l.push(s("░".repeat(SHRINK_BAR - filled - lighter), TRACK));
+    l.push(s(format!("  {}%", p.percent()), FG));
+    l.push(s(format!("  {}", p.released_text()), SUB));
+    l
+}
+
 fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: usize) -> Vec<Span> {
     let cells = |gb: u32| ((gb as f32 / layout.total_gb.max(1) as f32) * width as f32).round() as usize;
     let used = cells(layout.ipados_used_gb).clamp(1, width);
@@ -1746,6 +1767,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut writing_at: Option<Instant> = None;
     let mut download_shown: Option<String> = None;
     let mut reported = 0u8;
+    // The split's percent said last without a terminal (every 10).
+    let mut split_reported: Option<u32> = None;
     let mut step_said: Option<String> = None;
     let mut ssh_chosen = false;
     let mut slow_said = false;
@@ -2185,7 +2208,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                 }
             }
-            State::Splitting { omarchy_gb, link, .. } => {
+            State::Splitting { omarchy_gb, link, progress, .. } => {
                 if first {
                     let (grow, ipados) = match &split_layout {
                         Some((l, gb)) => (l.total_gb.saturating_sub(*gb) > l.ipados_gb, l.total_gb.saturating_sub(*gb)),
@@ -2193,13 +2216,25 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     };
                     out.term.blank();
                     out.heading("Splitting the storage", None);
-                    out.sub(if grow { orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned() } else { orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB. This can take around 30 minutes.")).to_owned() });
+                    out.sub(if grow { orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned() } else { orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB.")).to_owned() });
                     out.term.blank();
                     out.warn(orchard_flow::for_device("Keep your iPad connected and leave it alone."));
                     out.sub("It may freeze or look idle for a long time. That doesn't mean it's finished or failed.");
                     out.term.blank();
                     out.term.line(vec![s("  ✓ ", GREEN), s("Check storage", MUTED)]);
                     out.term.live_restart(vec![s(if grow { orchard_flow::for_device("Grow iPadOS") } else { orchard_flow::for_device("Shrink iPadOS") }, FG), s(format!("  {name} gets {omarchy_gb} GB"), MUTED)]);
+                }
+                // How far the shrink has got, once the companion said (T.4b).
+                if let Some(p) = progress {
+                    out.term.live(Some(shrink_line(orchard_flow::for_device("Shrink iPadOS"), p)));
+                    let percent = p.percent();
+                    if split_reported.is_none_or(|r| percent >= r + 10) {
+                        split_reported = Some(percent / 10 * 10);
+                        out.event(json!({"event": "progress", "split_percent": percent, "released_bytes": p.released_bytes(), "total_bytes": p.total_bytes()}));
+                        if !out.term.tty {
+                            out.sub(format!("{} {percent}% · {}", orchard_flow::for_device("Shrink iPadOS"), p.released_text()));
+                        }
+                    }
                 }
                 if matches!(link, Link::Lost) && !lost_said {
                     lost_said = true;
@@ -3279,5 +3314,33 @@ mod tests {
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);
+    }
+
+    #[test]
+    fn the_splitting_line_shows_the_released_part_the_running_step_and_the_rest() {
+        // T.4b's moment: 25.8 of 68 GB released, a step of about 5 GB running.
+        let gb = 1_000_000_000u64;
+        let p = orchard_flow::SplitProgress {
+            before_bytes: 128 * gb,
+            target_bytes: 60 * gb,
+            measured_bytes: 128 * gb - 25_800_000_000,
+            step_target_bytes: Some(128 * gb - 30_800_000_000),
+            confirmed_at: None,
+            started_at: None,
+        };
+        let line = shrink_line("Shrink iPadOS", &p);
+        let text: String = line.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(text, "Shrink iPadOS  ███████▒░░░░░░░░░░░░  37%  25.8 of 68 GB released");
+        let cells = text.chars().filter(|c| matches!(c, '█' | '▒' | '░')).count();
+        assert_eq!(cells, SHRINK_BAR);
+        // With the spinner and the time it still fits 80 columns.
+        assert!(text.chars().count() + "⠹ ".len() + "  74:03".len() <= 80);
+        // Nothing released yet; all of it released.
+        let start = orchard_flow::SplitProgress { measured_bytes: 128 * gb, ..p };
+        let text: String = shrink_line("Shrink iPadOS", &start).iter().map(|(t, _)| t.as_str()).collect();
+        assert!(text.starts_with("Shrink iPadOS  ▒▒▒▒▒▒▒▒▒░") && text.contains("  0%  0 of 68 GB released"), "{text}");
+        let done = orchard_flow::SplitProgress { measured_bytes: 60 * gb, step_target_bytes: None, ..p };
+        let text: String = shrink_line("Shrink iPadOS", &done).iter().map(|(t, _)| t.as_str()).collect();
+        assert!(text.contains(&"█".repeat(SHRINK_BAR)) && text.contains("100%  68 of 68 GB released"), "{text}");
     }
 }

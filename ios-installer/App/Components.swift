@@ -294,7 +294,8 @@ final class GradientLabel: UIView {
 }
 
 /// The install's progress: a thin gradient bar over its label and percent.
-func progress(_ m: Metrics, fraction: CGFloat, label: String, percent: String) -> UIView {
+/// `running`: a lighter part after the gradient (the split's running step, I2.1b).
+func progress(_ m: Metrics, fraction: CGFloat, running: CGFloat = 0, label: String, percent: String) -> UIView {
     let track = UIView()
     track.backgroundColor = Theme.panel
     track.layer.borderWidth = 1
@@ -308,6 +309,16 @@ func progress(_ m: Metrics, fraction: CGFloat, label: String, percent: String) -
                                  fill.bottomAnchor.constraint(equalTo: track.bottomAnchor),
                                  part > 0 ? fill.widthAnchor.constraint(equalTo: track.widthAnchor, multiplier: part)
                                           : fill.widthAnchor.constraint(equalToConstant: 0)])
+    let lighter = min(max(running, 0), 1 - part)
+    if lighter > 0 {
+        let step = UIView()
+        step.translatesAutoresizingMaskIntoConstraints = false
+        step.backgroundColor = Theme.blue.withAlphaComponent(0x59 / 255)
+        track.addSubview(step)
+        NSLayoutConstraint.activate([step.leadingAnchor.constraint(equalTo: fill.trailingAnchor), step.topAnchor.constraint(equalTo: track.topAnchor),
+                                     step.bottomAnchor.constraint(equalTo: track.bottomAnchor),
+                                     step.widthAnchor.constraint(equalTo: track.widthAnchor, multiplier: lighter)])
+    }
     let name = text(label, Theme.sans(m.pick(15, 14, 13)), Theme.comment, lines: 1)
     let value = text(percent, Theme.mono(m.pick(13, 12, 12)), Theme.comment, lines: 1)
     value.setContentHuggingPriority(.required, for: .horizontal)

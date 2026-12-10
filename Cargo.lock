@@ -3926,6 +3926,7 @@ dependencies = [
  "libc",
  "orchard-boards",
  "orchard-cache",
+ "orchard-flow",
  "orchard-formats",
  "ruzstd",
  "serde",
