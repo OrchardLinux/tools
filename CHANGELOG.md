@@ -28,6 +28,60 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   system file is cut from that whole file when the cache has it, without
   opening the IPSW.
 
+## [0.4.9] - 2026-12-10
+
+### Installer and launcher
+
+- A device plugged back into another port of the computer after the
+  exploit (as the "Reconnect the cable" hint invites) is found there: the
+  installer and launcher follow it instead of failing with "Pongo did not
+  appear on USB". They do so only when nothing is left at the old port and
+  it is the one Apple device in the mode they wait for, with its own ECID
+  where it reports one; the install system still has to name the device by
+  its ECID before anything is written.
+
+## [0.4.8] - 2026-12-10
+
+### Installer and launcher
+
+- On iPadOS 12 to 14, the split screens show the system snapshot box with
+  Remove (or Restart and remove) whenever the iPad reports a system
+  snapshot. A full iPad (such as a 16 GB iPad Air with 15 GB used) could
+  get "APFS can't shrink iPadOS below 16 GB right now … Resize APFS (orchard
+  resize) shows what holds it" instead, because the installer hid the
+  snapshot when its estimates disagreed. The box names only a number the
+  iPad measured (the space only the snapshot uses), no longer promises how
+  much iPadOS can give once it is gone (the iPad measures that after the
+  removal), and the bar no longer shows a "GB held" part worked out from
+  other numbers. A snapshot that can't be removed is shown with the reason.
+  Without a snapshot, a full iPad is asked to delete apps or files, in the
+  app and in `orchard install`; nothing points to `orchard resize`.
+
+## [0.4.7] - 2026-12-10
+
+### Installer and launcher
+
+- While iPadOS (or iOS) shrinks for the split, the installer shows how far
+  it has got: a bar with the part already released and the step running
+  now, how many GB of how many are released and the percent, in the app, in
+  `orchard install` and in the installer app on the device itself. The app
+  also says when the device last confirmed the split and how long it has
+  run, from the device's own record, and the guess "This can take around 30
+  minutes." is gone.
+
+## [0.4.6] - 2026-12-10
+
+### Installer and launcher
+
+- On a Mac, installing on a device with iOS 12 or 13 no longer stops at
+  macOS saying "xtool" is damaged or can't be verified: xtool is unpacked
+  with its app intact, as its developer signed and notarized it, and the
+  tools Orchard downloads and checks itself (xtool, palera1n, checkra1n)
+  no longer carry macOS's quarantine flag, which made Gatekeeper refuse
+  them when the Orchard app was downloaded with a browser.
+- A finished install on an iPhone 5 (and the other 32-bit devices) no
+  longer ends with "failed" right after the system says it is starting.
+
 ## [0.4.5] - 2026-12-09
 
 ### Command line

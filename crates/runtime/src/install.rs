@@ -41,8 +41,10 @@ const SECRETS: &str = "secrets.json";
 /// framing after an idle account screen.
 const ARM32_KEEPALIVE: Duration = Duration::from_secs(1);
 
-fn idle_keepalive(arm32: bool) -> Option<Duration> {
-    arm32.then_some(ARM32_KEEPALIVE)
+/// Once the install system said done it restarts the device (into the
+/// installed system, or iOS): nothing is kept alive or asked any more.
+fn idle_keepalive(arm32: bool, done: bool) -> Option<Duration> {
+    (arm32 && !done).then_some(ARM32_KEEPALIVE)
 }
 
 fn same_enumeration(current: &orchard_usb::Device, next: &orchard_usb::Device) -> bool {
@@ -66,7 +68,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, arm32: false, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, arm32: false, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default() }.run(rx));
     tx
 }
 
@@ -93,6 +95,9 @@ struct Worker {
     current: Option<Interrupted>,
     /// The disk file being served, and what stops serving it (`--disk`).
     disk: Option<(std::path::PathBuf, Arc<AtomicBool>)>,
+    /// The session's install system said done (set from its events): the
+    /// device leaving after that is the restart, not a failure.
+    done: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -140,7 +145,7 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
 impl Worker {
     fn run(mut self, jobs: Receiver<Job>) {
         loop {
-            let keepalive = self.session.as_ref().and_then(|_| idle_keepalive(self.arm32));
+            let keepalive = self.session.as_ref().and_then(|_| idle_keepalive(self.arm32, self.done()));
             let job = match keepalive {
                 Some(every) => match jobs.recv_timeout(every) {
                     Ok(job) => job,
@@ -183,7 +188,19 @@ impl Worker {
         let _ = self.events.send(event);
     }
 
+    fn done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
     fn report_failure(&mut self, e: Fail) {
+        // After done the install system restarts the device, and a request
+        // still on its way (a 32-bit board's keep-alive) fails as it goes:
+        // the install succeeded, so nothing is reported or retried.
+        if self.done() {
+            eprintln!("install: after done, the device left: {e}");
+            self.session = None;
+            return;
+        }
         match e {
             // Silent while still on USB: one fresh session, then it is reported
             // (a cable pulled shows up on USB by itself; the device keeps going).
@@ -322,6 +339,9 @@ impl Worker {
         let mut session = Session::open_for(usb, arm32)?;
         let events = self.events.clone();
         let disk_stop = self.disk.as_ref().map(|(_, stop)| stop.clone());
+        // A new session: done is this one's to say.
+        self.done = Arc::default();
+        let done = self.done.clone();
         // A release that names a ready file: once installed and started, the
         // system says when it is ready (not a disk file: that system doesn't start).
         let ready_from = match (self.disk.is_none(), self.executor.release_for(&device.board).ok().and_then(|r| r.ready)) {
@@ -339,6 +359,7 @@ impl Worker {
                 }
                 proto::Event::Done(_) => {
                     eprintln!("{} timing: done", stamp());
+                    done.store(true, Ordering::SeqCst);
                     // The install system unmounted the disk before it said so: all of it is in the file.
                     if let Some(stop) = &disk_stop {
                         stop.store(true, Ordering::SeqCst);
@@ -429,6 +450,7 @@ impl Worker {
                 self.send(Event::Streamed);
             }
             Phase::Done => {
+                self.done.store(true, Ordering::SeqCst);
                 self.send(Event::InstallFinished { ok: true });
             }
             Phase::Failed => {
@@ -727,8 +749,56 @@ mod tests {
 
     #[test]
     fn idle_keepalive_is_only_for_32_bit_boards() {
-        assert_eq!(idle_keepalive(true), Some(ARM32_KEEPALIVE));
-        assert_eq!(idle_keepalive(false), None);
+        assert_eq!(idle_keepalive(true, false), Some(ARM32_KEEPALIVE));
+        assert_eq!(idle_keepalive(false, false), None);
+    }
+
+    #[test]
+    fn no_keepalive_after_done() {
+        assert_eq!(idle_keepalive(true, true), None);
+        assert_eq!(idle_keepalive(false, true), None);
+    }
+
+    fn worker(done: bool) -> (Worker, Receiver<Event>, tempfile::TempDir) {
+        let cache = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let executor = Executor::new(None, cache.path(), tx.clone());
+        let worker = Worker {
+            executor,
+            events: tx,
+            usb: None,
+            session: None,
+            device: None,
+            arm32: true,
+            gpt: None,
+            protocol_retried: false,
+            silence_retried: false,
+            lost_to: None,
+            current: None,
+            disk: None,
+            done: Arc::new(AtomicBool::new(done)),
+        };
+        (worker, rx, cache)
+    }
+
+    /// The iPhone 5's keep-alive after done, as the device restarted into
+    /// iOS: IOKit's 0xe00002ed (not responding) arrives as Other.
+    fn not_responding() -> Fail {
+        Fail::Proto(Failure::Usb(orchard_usb::Error { action: "info", kind: orchard_usb::Kind::Other, detail: "unknown (error 0xe00002ed)".into() }))
+    }
+
+    #[test]
+    fn a_failure_after_done_is_not_reported() {
+        let (mut worker, events, _cache) = worker(true);
+        worker.report_failure(not_responding());
+        assert!(events.try_recv().is_err(), "the install succeeded; nothing is refused");
+    }
+
+    #[test]
+    fn a_failure_before_done_is_still_reported() {
+        let (mut worker, events, _cache) = worker(false);
+        worker.report_failure(not_responding());
+        assert!(matches!(events.try_recv(), Ok(Event::InstallRefused(why)) if why.contains("0xe00002ed")));
     }
 
     #[test]
@@ -880,6 +950,18 @@ mod install_system_tests {
         let reply = info(None, "p105ap");
         assert!(same_install_system(&reply, &old, "aaaabbbbccc", "p105"));
         assert!(same_install_system(&reply, &reconnected, "aaaabbbbccc", "p105"));
+    }
+
+    #[test]
+    fn a_device_followed_to_another_port_is_still_checked_before_any_write() {
+        // The boot chain follows a device to another port by its being the
+        // only one there (Pongo may report no ECID); nothing is claimed on
+        // that: the install system it starts must still name this device.
+        let followed = |ecid| usb("0x120000", ecid);
+        assert!(same_install_system(&info(Some("aaaabbbbccc"), "j71"), &followed(Some("aaaabbbbccc")), "aaaabbbbccc", "j71"));
+        assert!(!same_install_system(&info(Some("1234"), "j71"), &followed(None), "aaaabbbbccc", "j71"));
+        assert!(!same_install_system(&info(None, "j71"), &followed(Some("1234")), "aaaabbbbccc", "j71"));
+        assert!(!same_install_system(&info(None, "j71"), &followed(None), "aaaabbbbccc", "j71"));
     }
 
     #[test]
