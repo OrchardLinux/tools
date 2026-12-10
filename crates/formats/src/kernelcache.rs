@@ -35,6 +35,23 @@ pub fn decode(im4p_bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(macho::arm64(&kernel)?.to_vec())
 }
 
+/// Decodes a legacy IMG3 kernelcache to its ARM Mach-O. The recipe hashes
+/// the decompressed bytes, just as it does for an IM4P input.
+pub fn decode_img3(
+    image: &crate::img3::Image<'_>,
+    key: Option<&crate::crypto::Key>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let payload = image.decode(key)?;
+    let (kernel, _) = lzss::decompress(&payload, limit.min(MAX_KERNEL as u64) as usize)?;
+    if !kernel.starts_with(&[0xce, 0xfa, 0xed, 0xfe, 12, 0, 0, 0])
+        || macho::parse(&kernel, 0)?.filetype != macho::MH_EXECUTE
+    {
+        return Err(Error("IMG3 kernelcache is not an ARM executable"));
+    }
+    Ok(kernel)
+}
+
 /// Wraps `kernel` as the restore kernelcache iBoot's `bootx` starts: LZSS
 /// compressed, in an IMG4 of type `rkrn` signed with `im4m`. `stub` follows
 /// the compressed stream in the same payload; iBoot on the chips that load
@@ -857,6 +874,22 @@ mod tests {
         shifted.extend(&table);
         assert!(agx_g4p_borders(&shifted).is_empty());
         assert!(agx_g4p_borders(&table[..G4P_BORDER_SIZE - 1]).is_empty());
+    }
+
+    #[test]
+    fn img3_requires_a_bounded_arm_executable() {
+        let mut kernel = [0; 28];
+        kernel[..4].copy_from_slice(&0xfeed_face_u32.to_le_bytes());
+        kernel[4..8].copy_from_slice(&12_u32.to_le_bytes());
+        kernel[12..16].copy_from_slice(&macho::MH_EXECUTE.to_le_bytes());
+        let wrap = |data: &[u8]| crate::img3::unsigned(b"krnl", &lzss::compress(data).unwrap());
+        let bytes = wrap(&kernel);
+        let image = crate::img3::Image::parse(&bytes).unwrap();
+        assert_eq!(decode_img3(&image, None, 28).unwrap(), kernel);
+        assert!(decode_img3(&image, None, 27).is_err());
+        kernel[4] = 7; // x86, also a valid 32-bit Mach-O
+        let bytes = wrap(&kernel);
+        assert!(decode_img3(&crate::img3::Image::parse(&bytes).unwrap(), None, 28).is_err());
     }
 
     #[test]
