@@ -9,6 +9,21 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- On iPadOS 12 to 14, the split screens show the system snapshot box with
+  Remove (or Restart and remove) whenever the iPad reports a system
+  snapshot. A full iPad (such as a 16 GB iPad Air with 15 GB used) could
+  get "APFS can't shrink iPadOS below 16 GB right now … Resize APFS (orchard
+  resize) shows what holds it" instead, because the installer hid the
+  snapshot when its estimates disagreed. The box names only a number the
+  iPad measured (the space only the snapshot uses), no longer promises how
+  much iPadOS can give once it is gone (the iPad measures that after the
+  removal), and the bar no longer shows a "GB held" part worked out from
+  other numbers. A snapshot that can't be removed is shown with the reason.
+  Without a snapshot, a full iPad is asked to delete apps or files, in the
+  app and in `orchard install`; nothing points to `orchard resize`.
+
 ## [0.4.7] - 2026-12-10
 
 ### Installer and launcher

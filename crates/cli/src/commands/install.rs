@@ -675,16 +675,17 @@ fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: us
     row
 }
 
-/// T.3c / T.3g / T.3i: what the system snapshot holds and what removing it
-/// gives, before the question.
-fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOffer, name: &str) {
+/// T.3c / T.3g / T.3i: the system snapshot, with the space it frees at
+/// least where the engine counted it, before the question; for one that
+/// can't go, why (no question follows).
+fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOffer) {
     out.term.blank();
-    out.heading("A system snapshot holds space", Some(format!("{} GB", layout.snapshot_held_gb())));
-    let mut text = orchard_flow::snapshot_body(offer).to_owned();
-    if let Some(gb) = layout.max_omarchy_gb_without_snapshot().filter(|&gb| gb > layout.max_omarchy_gb()) {
-        text.push_str(orchard_flow::for_device(&format!(" iPadOS can then give {name} up to {gb} GB.")));
+    let frees = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
+    out.heading("A system snapshot holds space", frees.map(|gb| format!("{gb} GB")));
+    let mut text = orchard_flow::snapshot_body(layout, offer);
+    if offer != orchard_flow::SnapshotOffer::Kept {
+        text.push_str(" It can't be brought back.");
     }
-    text.push_str(" It can't be brought back.");
     out.para(&text);
     out.term.blank();
 }
@@ -696,9 +697,6 @@ fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     out.sub("Your apps and data stay where they are.");
     out.term.blank();
     let mut note = orchard_flow::for_device(&format!("iPadOS {} GB, {} GB used", layout.ipados_gb, layout.ipados_used_gb)).to_owned();
-    if layout.held_gb() > 0 {
-        note.push_str(&format!(", {} GB held", layout.held_gb()));
-    }
     for p in &layout.outside {
         note.push_str(&format!(" · {} {} GB", p.name, p.gb));
     }
@@ -2127,7 +2125,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.ok(orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"));
                     }
                     let max = layout.max_omarchy_gb();
-                    let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "held_gb": s.held_gb, "removable": s.removable, "runs_from": s.runs_from, "max_gb_without": layout.max_omarchy_gb_without_snapshot()}));
+                    let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "frees_gb": s.frees_gb, "removable": s.removable, "runs_from": s.runs_from, "reason": s.reason}));
                     out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "ipados_floor_gb": layout.ipados_kept_gb(), "snapshot": snapshot, "suggested_gb": omarchy_gb, "min_gb": MIN_OMARCHY_GB, "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
                     let shown = args.split.flatten().map(|g| g.min(max)).unwrap_or(*omarchy_gb);
                     split_overview(&mut out, layout, shown, &name);
@@ -2136,14 +2134,17 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     // scripts; without a terminal and either, it stays.
                     if let Some((_, offer)) = layout.snapshot_offer().filter(|_| !snapshot_offered) {
                         snapshot_offered = true;
-                        snapshot_note(&mut out, layout, offer, &name);
+                        snapshot_note(&mut out, layout, offer);
                         let (question, act) = match offer {
                             orchard_flow::SnapshotOffer::Remove => ("  Remove the snapshot? Type ", " to remove it, or press Enter to keep it: "),
                             orchard_flow::SnapshotOffer::RestartAndRemove => ("  Restart and remove it? Type ", " to restart, or press Enter to keep it: "),
+                            // Nothing to ask: the note said why it stays.
+                            orchard_flow::SnapshotOffer::Kept => ("", ""),
                         };
-                        let approved = args.remove_snapshot
+                        let approved = offer != orchard_flow::SnapshotOffer::Kept
+                            && (args.remove_snapshot
                             || args.yes
-                            || out.term.ask(vec![s(question, FG), s("yes", BLUE), s(act, FG)], false).is_some_and(|a| matches!(a.trim(), "yes" | "y" | "Y" | "YES" | "Yes"));
+                            || out.term.ask(vec![s(question, FG), s("yes", BLUE), s(act, FG)], false).is_some_and(|a| matches!(a.trim(), "yes" | "y" | "Y" | "YES" | "Yes")));
                         if approved {
                             let restart = offer == orchard_flow::SnapshotOffer::RestartAndRemove;
                             out.event(json!({"event": if restart { "restart-remove-snapshot" } else { "remove-snapshot" }}));
@@ -2155,15 +2156,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.fail(orchard_flow::for_device(&format!("{name} needs at least {MIN_OMARCHY_GB} GB, and iPadOS can spare {max} GB right now")).to_owned());
                         match orchard_flow::no_room_hint(layout) {
                             Some(hint) => out.para(&hint),
-                            // Kept snapshot: what removing it would give, no
-                            // option to learn (the question was the offer).
-                            None => {
-                                let mut text = orchard_flow::snapshot_title(layout) + ".";
-                                if let Some(gb) = layout.max_omarchy_gb_without_snapshot().filter(|&gb| gb > max) {
-                                    text.push_str(orchard_flow::for_device(&format!(" Without it iPadOS can give {name} up to {gb} GB.")));
-                                }
-                                out.para(&text);
-                            }
+                            // A kept snapshot: its title (the note above said
+                            // the rest; the question was the offer).
+                            None => out.para(&(orchard_flow::snapshot_title(layout) + ".")),
                         }
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));

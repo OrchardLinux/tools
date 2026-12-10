@@ -87,10 +87,10 @@ fn ipados_layout() -> Layout {
             ipados_floor_gb: if gone { used } else { used + held },
             snapshot: (!gone).then(|| orchard_flow::HeldSnapshot {
                 name: if renamed { "orig-fs".into() } else { "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483".into() },
-                held_gb: Some(held),
+                frees_gb: Some(held),
                 removable: !running,
                 runs_from: running,
-                floor_after_gb: Some(used),
+                reason: None,
             }),
             outside: Vec::new(),
             outside_bytes: 0,
