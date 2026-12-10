@@ -3,7 +3,7 @@
 //! storage layout and the split's progress to the flow as events.
 use crate::usbmux;
 use orchard_cache::{Code, Error, Result};
-use orchard_flow::{Device, Event, HeldSnapshot, Layout, Partition};
+use orchard_flow::{Device, Event, HeldSnapshot, Layout, Partition, SplitProgress};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -83,33 +83,109 @@ pub struct SystemSnapshot {
     pub name: String,
     pub present: bool,
     pub removable: bool,
-    /// How much it raises APFS's minimum, as resize-apfs estimates it.
+    /// How much it raises APFS's minimum, as resize-apfs estimates it. For
+    /// the run log only: the split screens don't use it.
     #[serde(default)]
     pub held_bytes: Option<i64>,
+    /// The blocks only this snapshot uses (none of iPadOS's live files
+    /// shares them), as resize-apfs's engine counted them: at least what its
+    /// removal frees. Absent where the engine couldn't count them.
+    #[serde(default)]
+    pub exclusive_bytes: Option<i64>,
     #[serde(default)]
     pub mounted_as_system: Option<bool>,
+    /// Why it can't be removed, where it can't.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// resize-apfs's `Operation`, the parts the installer uses. Its dates are
+/// seconds since 2001 on the device's clock (Swift's default).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Operation {
     pub status: String,
     #[serde(default)]
     pub message: Option<String>,
-    /// The plan it carries out (only its target is read).
+    /// The plan it carries out.
     #[serde(default)]
     pub plan: Option<OperationPlan>,
+    /// The container's size as last measured; it changes only after a step
+    /// APFS confirmed.
+    #[serde(default)]
+    pub observed_capacity_bytes: Option<i64>,
+    #[serde(default)]
+    pub started_at: Option<f64>,
+    #[serde(default)]
+    pub last_confirmed_at: Option<f64>,
+    /// The shrink step running (or run last).
+    #[serde(default)]
+    pub apfs_step: Option<ApfsStep>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperationPlan {
     pub target_bytes: i64,
+    /// The layout it started from (only the container's size is read).
+    #[serde(default)]
+    pub before: Option<PlanBefore>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanBefore {
+    pub container_bytes: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApfsStep {
+    pub target_bytes: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub layout: StorageLayout,
     pub operation: Option<Operation>,
+    /// When the engine took it, on the device's clock.
+    #[serde(default)]
+    pub captured_at: Option<f64>,
+}
+
+/// Swift's reference date (2001-01-01) in Unix seconds.
+const REFERENCE_DATE: f64 = 978_307_200.;
+
+impl Snapshot {
+    /// How far a running shrink has got, with the engine's times put on
+    /// this computer's clock (NOW, Unix seconds) through the snapshot's own
+    /// time, so the two clocks needn't agree. None for anything but a
+    /// running shrink whose sizes the record names.
+    pub fn progress(&self, now: f64) -> Option<SplitProgress> {
+        let op = self.operation.as_ref().filter(|o| o.status == "running")?;
+        let plan = op.plan.as_ref()?;
+        let before = plan.before.as_ref()?.container_bytes;
+        if plan.target_bytes <= 0 || before <= plan.target_bytes {
+            return None;
+        }
+        let bytes = |b: i64| b.max(0) as u64;
+        // The device's "now": the snapshot's time, else this clock's.
+        let device_now = self.captured_at.unwrap_or(now - REFERENCE_DATE);
+        let here = |t: Option<f64>| t.filter(|t| t.is_finite()).map(|t| (now - (device_now - t).max(0.)).max(0.) as u64);
+        Some(SplitProgress {
+            before_bytes: bytes(before),
+            target_bytes: bytes(plan.target_bytes),
+            measured_bytes: bytes(op.observed_capacity_bytes.unwrap_or(before)),
+            step_target_bytes: op.apfs_step.as_ref().map(|s| bytes(s.target_bytes)),
+            confirmed_at: here(op.last_confirmed_at),
+            started_at: here(op.started_at),
+        })
+    }
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |d| d.as_secs_f64())
 }
 
 impl Snapshot {
@@ -127,8 +203,8 @@ impl StorageLayout {
         let snapshot = match &self.system_snapshot {
             None => "none reported".to_owned(),
             Some(s) => format!(
-                "{} (present {}, removable {}, holds {:?} bytes, iPadOS runs from it {:?})",
-                s.name, s.present, s.removable, s.held_bytes, s.mounted_as_system
+                "{} (present {}, removable {}, holds {:?} bytes, only it uses {:?} bytes, iPadOS runs from it {:?}, reason {:?})",
+                s.name, s.present, s.removable, s.held_bytes, s.exclusive_bytes, s.mounted_as_system, s.reason
             ),
         };
         format!(
@@ -164,31 +240,23 @@ impl StorageLayout {
     }
 
     /// The flow's view: iPadOS uses what APFS has allocated, and keeps at
-    /// least what APFS reports as its smallest size (more than it uses where
-    /// a system snapshot holds blocks); everything after it becomes Omarchy A's.
+    /// least what APFS reports as its smallest size; everything after it
+    /// becomes Omarchy A's. A system snapshot the companion reports present
+    /// is always passed on, with only the figures the engine measured: the
+    /// space only it uses (rounded down, as "at least"), never a minimum
+    /// without it, which APFS reports once it is gone.
     pub fn flow_layout(&self) -> Layout {
         let gb = |b: i64| (b.max(0) as f64 / 1e9).round() as u32;
         let up = |b: i64| (b.max(0) as f64 / 1e9).ceil() as u32;
+        let down = |b: i64| (b.max(0) as f64 / 1e9).floor() as u32;
         let apfs = self.apfs().unwrap();
         let floor = self.allocated_bytes.max(self.minimum_container_bytes.unwrap_or(0));
-        // A snapshot can't hold more than APFS's minimum keeps above what is
-        // allocated. Reported so after its removal (resize-apfs's engine can
-        // answer its scan from before), it is gone: APFS's own minimum decides.
-        let stale = |s: &&SystemSnapshot| match (self.minimum_container_bytes, s.held_bytes) {
-            (Some(minimum), Some(held)) => held > minimum - self.allocated_bytes + 1_000_000_000,
-            _ => false,
-        };
-        let snapshot = self.system_snapshot.as_ref().filter(|s| s.present).filter(|s| !stale(s)).map(|s| HeldSnapshot {
+        let snapshot = self.system_snapshot.as_ref().filter(|s| s.present).map(|s| HeldSnapshot {
             name: s.name.clone(),
-            held_gb: s.held_bytes.map(gb),
+            frees_gb: s.exclusive_bytes.map(down).filter(|&gb| gb > 0),
             removable: s.removable,
             runs_from: s.mounted_as_system == Some(true),
-            // APFS's minimum without what the snapshot holds, never below
-            // what iPadOS has allocated (resize-apfs's estimate, rounded up).
-            floor_after_gb: match (self.minimum_container_bytes, s.held_bytes) {
-                (Some(minimum), Some(held)) => Some(up(self.allocated_bytes.max(minimum - held))),
-                _ => None,
-            },
+            reason: s.reason.clone().filter(|r| !r.trim().is_empty()),
         });
         let outside = self
             .partitions
@@ -565,6 +633,11 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
                             announced = true;
                         }
+                        if splitting {
+                            if let Some(progress) = snapshot.progress(unix_now()) {
+                                let _ = events.send(Event::SplitProgress(progress));
+                            }
+                        }
                         session = Some(Session { client, layout: snapshot.layout.clone(), splitting });
                         // A split of ours: its state now, not in POLL.
                         last_poll = if split_pending { Instant::now() - POLL } else { Instant::now() };
@@ -622,7 +695,11 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         s.layout = fresh.layout;
                         let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(progress) = snapshot.progress(unix_now()) {
+                            let _ = events.send(Event::SplitProgress(progress));
+                        }
+                    }
                 }
             }
             Ok(())
@@ -727,19 +804,90 @@ mod tests {
     }
 
     #[test]
-    fn a_system_snapshot_is_held_space_not_used_space() {
+    fn a_reported_snapshot_is_passed_on_with_only_measured_figures() {
         let s = parse(j71_ios12());
         assert_eq!(s.layout.splittable_bytes(), 31_999_946_752);
         let l = s.layout.flow_layout();
-        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_kept_gb(), l.held_gb()), (32, 13, 32, 19), "13 GB used, the rest held");
+        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_kept_gb()), (32, 13, 32), "13 GB used, APFS keeps 32");
         assert_eq!(l.max_omarchy_gb(), 0, "no more than APFS can shrink to");
         let snap = l.snapshot.clone().unwrap();
         assert!(snap.removable && !snap.runs_from);
-        assert_eq!((snap.held_gb, snap.floor_after_gb), (Some(19), Some(13)));
-        assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17));
+        // heldBytes is no figure the split uses; without the engine's count
+        // of what only the snapshot uses, the box names no number.
+        assert_eq!(snap.frees_gb, None);
         // The split itself never goes below APFS's minimum while it is there.
         assert!(s.layout.apfs_bytes_for(10).is_err());
         assert!(s.layout.describe().contains("allocated 12638662656 bytes, APFS minimum Some(31711035392) bytes"));
+    }
+
+    #[test]
+    fn what_only_the_snapshot_uses_is_its_number_rounded_down() {
+        let mut raw = j71_ios12();
+        raw["layout"]["systemSnapshot"]["exclusiveBytes"] = json!(3_900_000_000u64);
+        assert_eq!(parse(raw.clone()).layout.flow_layout().snapshot.unwrap().frees_gb, Some(3), "at least 3 GB, not 4");
+        raw["layout"]["systemSnapshot"]["exclusiveBytes"] = json!(400_000_000u64);
+        assert_eq!(parse(raw).layout.flow_layout().snapshot.unwrap().frees_gb, None, "under 1 GB names no number");
+    }
+
+    /// La_JennyLove's iPad Air (16 GB, 15 GB used, 10 December 2026): APFS's
+    /// minimum is the whole container and the companion reports a snapshot
+    /// that holds more than the gap between allocated and minimum. It was
+    /// hidden as "stale" and the screen pointed to `orchard resize`; now the
+    /// snapshot box shows, with the engine's figure.
+    fn ipad_air_16gb_full() -> Value {
+        let mut raw = snapshot();
+        let layout = &mut raw["layout"];
+        layout["lastUsableLBA"] = json!(3_906_244);
+        layout["partitions"] = json!([
+            {"id": "B", "name": "Container", "bsdName": "disk0s1", "kind": "apfs", "firstLBA": 8, "lastLBA": 3_906_244, "typeGUID": "x", "contents": "APFS"}
+        ]);
+        layout["containerBytes"] = json!(15_999_946_752u64);
+        layout["allocatedBytes"] = json!(15_000_000_000u64);
+        layout["minimumContainerBytes"] = json!(15_999_946_752u64);
+        layout["systemSnapshot"] = json!({
+            "name": "orig-fs", "present": true, "removable": true,
+            "heldBytes": 6_200_000_000u64, "exclusiveBytes": 2_400_000_000u64
+        });
+        raw
+    }
+
+    #[test]
+    fn a_full_16_gb_ipad_with_a_snapshot_gets_the_snapshot_box() {
+        let s = parse(ipad_air_16gb_full());
+        let l = s.layout.flow_layout();
+        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (16, 15, 16, 0));
+        let snap = l.snapshot.clone().expect("a reported snapshot is never hidden");
+        assert_eq!((snap.removable, snap.frees_gb), (true, Some(2)));
+        assert_eq!(l.snapshot_offer().map(|(_, o)| o), Some(orchard_flow::SnapshotOffer::Remove));
+        assert_eq!(orchard_flow::no_room_hint(&l), None, "the box says it; no CLI pointer");
+        assert_eq!(orchard_flow::snapshot_title(&l), "System snapshot holds 2 GB");
+    }
+
+    #[test]
+    fn after_removal_the_split_uses_the_newly_reported_minimum() {
+        // The engine rescans after the removal: the snapshot is gone and APFS
+        // reports its new minimum, which the split uses as it is.
+        let mut raw = ipad_air_16gb_full();
+        raw["layout"]["allocatedBytes"] = json!(12_600_000_000u64);
+        raw["layout"]["minimumContainerBytes"] = json!(4_100_000_000u64);
+        raw["layout"]["systemSnapshot"] = json!({"name": "orig-fs", "present": false, "removable": false});
+        let s = parse(raw);
+        let l = s.layout.flow_layout();
+        assert!(l.snapshot.is_none());
+        assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 13, 1));
+        assert!(orchard_flow::no_room_hint(&l).is_some_and(|h| h.starts_with("Delete some apps or files on your")));
+    }
+
+    #[test]
+    fn a_full_ipad_without_a_snapshot_is_asked_to_free_space() {
+        let mut raw = ipad_air_16gb_full();
+        raw["layout"]["systemSnapshot"] = Value::Null;
+        let l = parse(raw).layout.flow_layout();
+        assert!(l.snapshot.is_none());
+        let hint = orchard_flow::no_room_hint(&l).unwrap();
+        // (The device word follows the device: other tests change it.)
+        assert!(hint.starts_with("Delete some apps or files on your") && hint.ends_with(", then check again."), "{hint}");
+        assert!(!hint.contains("orchard resize"));
     }
 
     #[test]
@@ -754,17 +902,19 @@ mod tests {
         assert!(s.layout.apfs_bytes_for(17).is_ok());
     }
 
-    /// The J71's answer to remove_snapshot (3 December 2026): APFS's minimum
-    /// fell to 13.1 GB, but the engine still listed the snapshot as before.
+    /// Whatever its figures say, a snapshot reported present is shown: the
+    /// J71's answer to remove_snapshot (3 December 2026) listed it with 19 GB
+    /// under a 13.1 GB minimum. That was the engine answering from a scan
+    /// before the removal (fixed there); the installer shows what is reported.
     #[test]
-    fn a_removed_snapshot_reported_as_before_is_gone_by_apfs_minimum() {
+    fn a_reported_snapshot_is_never_hidden_by_its_figures() {
         let mut raw = j71_ios12();
         raw["layout"]["allocatedBytes"] = json!(12_642_488_320u64);
         raw["layout"]["minimumContainerBytes"] = json!(13_134_462_976u64);
         raw["layout"]["systemSnapshot"]["heldBytes"] = json!(18_981_322_752u64);
         let s = parse(raw);
         let l = s.layout.flow_layout();
-        assert!(l.snapshot.is_none(), "it can't hold 19 GB under a 13.1 GB minimum");
+        assert!(l.snapshot.is_some());
         assert_eq!((l.ipados_used_gb, l.ipados_kept_gb(), l.max_omarchy_gb()), (13, 14, 16));
         assert!(s.layout.apfs_bytes_for(16).is_ok());
     }
@@ -777,7 +927,20 @@ mod tests {
         let l = parse(raw).layout.flow_layout();
         let snap = l.snapshot.clone().unwrap();
         assert!(snap.runs_from && !snap.removable);
-        assert_eq!(l.max_omarchy_gb_without_snapshot(), Some(17), "after the restart without it");
+        assert_eq!(l.snapshot_offer().map(|(_, o)| o), Some(orchard_flow::SnapshotOffer::RestartAndRemove));
+    }
+
+    #[test]
+    fn a_snapshot_kept_for_another_reason_is_shown_with_it() {
+        let mut raw = j71_ios12();
+        raw["layout"]["systemSnapshot"]["removable"] = json!(false);
+        raw["layout"]["systemSnapshot"]["reason"] = json!("iOS boots from orig-fs (the volume's boot marker names it).");
+        let l = parse(raw).layout.flow_layout();
+        let (_, offer) = l.snapshot_offer().unwrap();
+        assert_eq!(offer, orchard_flow::SnapshotOffer::Kept);
+        assert_eq!(orchard_flow::snapshot_body(&l, offer), "iOS boots from orig-fs (the volume's boot marker names it).");
+        // Nothing to remove there: freeing space is the way on.
+        assert!(orchard_flow::no_room_hint(&l).is_some_and(|h| h.starts_with("Delete some apps or files on your")));
     }
 
     #[test]
@@ -805,7 +968,7 @@ mod tests {
 
     #[test]
     fn an_unknown_outcome_keeps_its_reason_and_asks_for_a_restart() {
-        let op = |status: &str, message: Option<&str>| Operation { status: status.into(), message: message.map(Into::into), plan: None };
+        let op = |status: &str, message: Option<&str>| Operation { status: status.into(), message: message.map(Into::into), ..Default::default() };
         assert_eq!(
             unknown_outcome(&op("unknown", Some("The worker exited."))).as_deref(),
             Some("The worker exited. Restart your iPad, then try again.")
@@ -825,5 +988,63 @@ mod tests {
         // Both shrunk: done.
         raw["layout"]["partitions"][1]["lastLBA"] = json!(3_999_999);
         assert!(parse(raw).layout.split_as(bytes));
+    }
+
+    /// A running shrink as the helper sends it: the engine's whole record,
+    /// of which the progress reads the sizes and times.
+    fn running(observed: Option<i64>) -> Value {
+        let mut raw = snapshot();
+        let before = raw["layout"].clone();
+        raw["capturedAt"] = json!(786_000_100.5);
+        raw["operation"] = json!({
+            "id": "0B5E", "requestID": "1C6F", "status": "running", "stepIndex": 1, "completedSteps": ["checking"],
+            "startedAt": 786_000_100.5 - 720.0, "stepStartedAt": 786_000_000.0, "lastConfirmedAt": 786_000_096.5,
+            "observedCapacityBytes": observed, "observedAt": 786_000_090.0, "workerPID": 412, "message": null,
+            "apfsStep": {"number": 3, "plannedCount": 9, "fromBytes": 27_000_000_000i64, "targetBytes": 25_500_000_000i64,
+                         "dataBudgetBytes": null, "previousCallSeconds": 61.5},
+            "plan": {"id": "2D70", "request": {}, "before": before, "after": before, "targetBytes": 20_000_000_000i64,
+                     "steps": ["checking", "resizingContainer", "shrinkPartition", "verifyLayout"]}
+        });
+        raw
+    }
+
+    #[test]
+    fn a_running_shrink_reports_how_far_it_got() {
+        let s = parse(running(Some(27_000_000_000)));
+        // This computer's clock is an hour off the device's: only the
+        // differences count.
+        let now = 1_765_000_000.;
+        let p = s.progress(now).expect("a running shrink has progress");
+        assert_eq!((p.before_bytes, p.target_bytes, p.measured_bytes), (31_600_000_000, 20_000_000_000, 27_000_000_000));
+        assert_eq!(p.step_target_bytes, Some(25_500_000_000));
+        assert_eq!(p.released_text(), "4.6 of 11.6 GB released");
+        assert_eq!(p.percent(), 39);
+        assert_eq!(p.confirmed_ago(now as u64), Some(4));
+        assert_eq!(p.running_for(now as u64), Some(720));
+    }
+
+    #[test]
+    fn progress_needs_a_running_shrink_with_its_sizes() {
+        // Nothing measured yet: nothing released.
+        let p = parse(running(None)).progress(1e9).unwrap();
+        assert_eq!((p.measured_bytes, p.percent()), (31_600_000_000, 0));
+        // Older records without the before layout or times: none, or no times.
+        let mut raw = running(Some(27_000_000_000));
+        raw["operation"]["plan"].as_object_mut().unwrap().remove("before");
+        assert!(parse(raw).progress(1e9).is_none());
+        let mut raw = running(Some(27_000_000_000));
+        for key in ["lastConfirmedAt", "startedAt", "apfsStep"] {
+            raw["operation"].as_object_mut().unwrap().remove(key);
+        }
+        raw.as_object_mut().unwrap().remove("capturedAt");
+        let p = parse(raw).progress(1e9).unwrap();
+        assert_eq!((p.confirmed_at, p.started_at, p.step_target_bytes), (None, None, None));
+        // Finished, stopped, or growing: none.
+        let mut raw = running(Some(20_000_000_000));
+        raw["operation"]["status"] = json!("completed");
+        assert!(parse(raw).progress(1e9).is_none());
+        let mut raw = running(None);
+        raw["operation"]["plan"]["targetBytes"] = json!(40_000_000_000i64);
+        assert!(parse(raw).progress(1e9).is_none());
     }
 }
