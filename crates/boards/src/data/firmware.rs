@@ -138,7 +138,11 @@ impl<'a> Inputs<'a> {
         }
         let firmware = match self.firmware.entry(ipsw.url.clone()) {
             Entry::Occupied(f) => f.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Firmware::open_ipsw(ipsw)?),
+            Entry::Vacant(slot) => {
+                let mut firmware = Firmware::open_ipsw(ipsw)?;
+                firmware.use_cache(self.store.dir());
+                slot.insert(firmware)
+            }
         };
         let bytes = firmware.input(name, input, self.board, limit)?;
         self.store.put(&key, &bytes)?;
@@ -149,11 +153,14 @@ impl<'a> Inputs<'a> {
     }
 }
 
-type Filesystem<'a> = Container<Slice<DiskImage<Slice<&'a mut Box<dyn Source>>>>>;
+type Filesystem<'a> = Container<Slice<DiskImage<Box<dyn Source + 'a>>>>;
 
 pub struct Firmware {
     archive: Archive<Box<dyn Source>>,
     manifest: Manifest,
+    /// The cache a compressed disk image is inflated into; the default
+    /// cache when not set.
+    cache: Option<PathBuf>,
 }
 
 impl Firmware {
@@ -187,7 +194,17 @@ impl Firmware {
     fn from_source(source: Box<dyn Source>) -> Result<Firmware> {
         let mut archive = Archive::open(source)?;
         let manifest = Manifest::parse(&archive.read(MANIFEST, MAX_MANIFEST)?).context(MANIFEST)?;
-        Ok(Firmware { archive, manifest })
+        Ok(Firmware {
+            archive,
+            manifest,
+            cache: None,
+        })
+    }
+
+    /// Inflates compressed disk images into the cache at `dir` (the directory
+    /// a [`Store`] opens) in place of the default one.
+    pub fn use_cache(&mut self, dir: &Path) {
+        self.cache = Some(dir.to_owned());
     }
 
     /// Reads one recipe input for a board and checks it against the
@@ -332,7 +349,11 @@ impl Firmware {
                     ),
                 )
             })?;
-        let image = DiskImage::open(self.archive.stored(&name)?).context(&name)?;
+        // A disk image member that is compressed (as in old IPSWs) is
+        // inflated once into the cache, with the other cached files.
+        let files = Store::open(self.cache.as_deref())?.dir().join("files");
+        let member = self.archive.random_access(&name, &files)?;
+        let image = DiskImage::open(member).context(&name)?;
         let apfs: Vec<_> = image
             .partitions()
             .iter()

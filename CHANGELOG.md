@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Firmware files inside a disk image that the IPSW compresses (old iOS
+  releases, such as the iPhone 5's iOS 8.4.1 root filesystem) are read: the
+  image is inflated once into the cache, checked, and reused by later runs,
+  in place of failing with "compressed, so it can't be read at random".
+
 ## [0.4.9] - 2026-12-10
 
 ### Installer and launcher
