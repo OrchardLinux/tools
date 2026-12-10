@@ -9,6 +9,25 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Firmware files inside a disk image that the IPSW compresses (old iOS
+  releases, such as the iPhone 5's iOS 8.4.1 root filesystem) are read: the
+  image is inflated once into the cache, checked, and reused by later runs,
+  in place of failing with "compressed, so it can't be read at random".
+- An IPSW disk image that is encrypted (the root filesystem of iOS 8 and
+  older) is reported as such at once, before it is downloaded or inflated.
+  Firmware inputs the recipe names a `"device"` path for can be copied from
+  the device's own jailbroken iOS, each checked against the recipe's SHA-256
+  and kept in the cache. Each copy is checked against the SHA-256 the device
+  computes for its file (`openssl` on iOS) and made again once when it
+  differs. A device file that isn't the recipe's (a jailbroken iOS rebuilds
+  its dyld cache) is taken only when every firmware file the recipe makes
+  from it matches the recipe's hash, and is kept under its own hash;
+  otherwise the error names the files that differ. A recipe's range of a
+  system file is cut from that whole file when the cache has it, without
+  opening the IPSW.
+
 ## [0.4.9] - 2026-12-10
 
 ### Installer and launcher
