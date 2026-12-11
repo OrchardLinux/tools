@@ -209,8 +209,11 @@ instead: install Resize APFS from its package manager, make room there
 A board the orchard data marks supported. A board it does
 not know, or one it marks otherwise, is refused with exit status 4 before
 anything is started on it. The release must cover the board: for a 32-bit
-board (iPad mini, iPad 2) it needs a 32-bit root, which a release's index
-names beside the 64-bit one.
+board (iPad mini, iPad 2) it needs a 32-bit root. An index with two roots
+names it as `[releases.armv7]` beside the 64-bit one; an index of one
+release names it as `[release]`, which a 32-bit board takes only when its
+manifest is a 32-bit one (`architecture = "armv7"`, Cascadia loaders, or
+platforms for 32-bit boards).
 
 ### The 32-bit boards
 
