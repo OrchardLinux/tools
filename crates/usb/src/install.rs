@@ -209,6 +209,20 @@ impl Event {
 /// once it doesn't, the write is given up with [`Kind::Timeout`].
 pub(crate) trait Outbound: Send {
     fn write(&mut self, data: &[u8], alive: &dyn Fn() -> bool) -> Result<(), Fault>;
+    /// The OUT endpoint's largest packet (512 at high speed, 1024 at
+    /// SuperSpeed); 0 for a byte stream such as a socket. The disk carrier's
+    /// messages never fill their last packet, so it keeps the default.
+    fn packet(&self) -> usize {
+        0
+    }
+}
+
+/// Whether a message of `len` bytes needs a zero-length packet after it. The
+/// receiver's read is one USB request, which completes only when it is full
+/// or a short packet arrives: a message that is a whole number of packets
+/// would sit in the request while the host waits for the answer (tools#261).
+fn needs_zlp(len: usize, packet: usize) -> bool {
+    len > 0 && packet > 0 && len.is_multiple_of(packet)
 }
 
 /// The IN direction: whatever the next transfer brings. A timeout is not an
@@ -361,11 +375,16 @@ impl Session {
             for piece in message.chunks(TRANSFER_MAX) {
                 self.out.write(piece, &alive).map_err(|f| usb(action, f))?;
             }
+            if needs_zlp(message.len(), self.out.packet()) {
+                self.out.write(&[], &alive).map_err(|f| usb(action, f))?;
+            }
             return Ok(());
         }
         // Receivers before they read whole transfers: the header and the
         // payload as transfers of their own (functionfs dropped the rest of a
-        // transfer longer than one read).
+        // transfer longer than one read). Those receivers read exactly the
+        // announced length, so they get no zero-length packets: one would end
+        // their next read empty.
         let (header, body) = message.split_at(HEADER);
         self.out.write(header, &alive).map_err(|f| usb(action, f))?;
         if !body.is_empty() {
@@ -512,6 +531,10 @@ mod usb_link {
                 return Err(Fault::unexpected("incomplete write to the install system"));
             }
             Ok(())
+        }
+
+        fn packet(&self) -> usize {
+            self.0.max_packet_size()
         }
     }
 

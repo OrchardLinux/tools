@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- Installs no longer hang when a file ends exactly on a USB packet
+  boundary (about one file in 512, such as the iPad Pro 12.9-inch's
+  firmware archive): the installer now ends such a message with a
+  zero-length packet, so the device takes it at once.
+
 ## [0.4.10] - 2026-12-11
 
 ### Command line
