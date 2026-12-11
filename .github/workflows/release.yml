@@ -98,6 +98,7 @@ jobs:
       key: ${{ steps.builds.outputs.key }}
       build: ${{ steps.builds.outputs.build }}
       promote-dev: ${{ steps.builds.outputs.promote-dev }}
+      dev-files: ${{ steps.builds.outputs.dev-files }}
       programs-key: ${{ steps.builds.outputs.programs-key }}
       programs-build: ${{ steps.builds.outputs.programs-build }}
       companion-name: ${{ steps.builds.outputs.companion-name }}
@@ -168,6 +169,10 @@ jobs:
       # built, and a release promotes the dev build's files. Else whether its
       # programs were (then they are taken again, not compiled), and whether
       # the companion of these sources is published (else it is built).
+      # The dev build is read once, as a fixed list of files
+      # (packaging/dev-build.sh): what this run takes from it later is
+      # exactly those files, and only a complete dev build whose files match
+      # its checksums is taken at all; a half-published one is built anew.
       - name: Compare the build keys with the dev build's
         id: builds
         shell: bash
@@ -180,8 +185,12 @@ jobs:
           key=$(packaging/build-key.sh)
           programs=$(packaging/build-key.sh --part programs)
           companion=$(packaging/companion.sh name)
-          dev() { timeout 60 gh release download dev --pattern "$1" --output - 2>/dev/null || true; }
+          read -ra names <<< "$PROGRAMS"
+          files=$(packaging/dev-build.sh list)
+          dev() { packaging/dev-build.sh read "$files" "$1" || true; }
           dev_key=$(dev BUILD-KEY) dev_programs=$(dev PROGRAMS-KEY) dev_build=$(dev BUILD)
+          complete=true
+          packaging/dev-build.sh check "$files" "${names[@]}" BUILD || complete=false
           echo "build key $key; the dev build's: ${dev_key:-none} (built from ${dev_build:-?})"
           echo "programs' key $programs; the dev build's: ${dev_programs:-none}"
           # The companion of these sources, if it is published: "NAME BYTES SHA256".
@@ -190,9 +199,14 @@ jobs:
             --jq ".assets[] | select(.name == \"$companion\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"" 2>/dev/null) || pin=
           echo "companion $companion: ${pin:-not published yet}"
           same=false programs_same=false
-          [[ -n "$dev_key" && "$dev_key" == "$key" ]] && same=true
-          [[ -n "$dev_programs" && "$dev_programs" == "$programs" ]] && programs_same=true
+          if [[ "$complete" == true ]]; then
+            [[ -n "$dev_key" && "$dev_key" == "$key" ]] && same=true
+            [[ -n "$dev_programs" && "$dev_programs" == "$programs" ]] && programs_same=true
+          else
+            echo "::warning::The dev build is incomplete or a mix of builds: it is not taken, this run builds everything."
+          fi
           {
+            echo "dev-files=$(jq -c . <<< "$files")"
             echo "key=$key"
             echo "programs-key=$programs"
             echo "companion-name=$companion"
@@ -663,6 +677,7 @@ jobs:
     env:
       KEY: ${{ needs.plan.outputs.key }}
       PROGRAMS_KEY: ${{ needs.plan.outputs.programs-key }}
+      DEV_FILES: ${{ needs.plan.outputs.dev-files }}
       BUILT: ${{ needs.plan.outputs.programs-build }}
       PIN: ${{ needs.companion.outputs.pin || needs.plan.outputs.companion-pin }}
     steps:
@@ -685,6 +700,7 @@ jobs:
             install.sh
             packaging/distribution-install.sh
             packaging/set-companion.sh
+            packaging/dev-build.sh
             Cargo.toml
           sparse-checkout-cone-mode: false
           path: source
@@ -712,7 +728,8 @@ jobs:
           done
 
       # Nothing compiled: the dev build's programs, as it published them for
-      # these same programs' sources, and the commit they were built from.
+      # these same programs' sources, and the commit they were built from:
+      # the very files the plan saw, each checked against its digest.
       - name: Take the dev build's programs
         if: env.BUILT != 'true'
         timeout-minutes: 5
@@ -722,10 +739,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           read -ra programs <<< "$PROGRAMS"
-          mkdir -p dist && cd dist
-          patterns=()
-          for name in "${programs[@]}" SHA256SUMS BUILD PROGRAMS-KEY; do patterns+=(--pattern "$name"); done
-          gh release download dev "${patterns[@]}"
+          source/packaging/dev-build.sh fetch "$DEV_FILES" dist "${programs[@]}" SHA256SUMS BUILD PROGRAMS-KEY
+          cd dist
           [[ "$(cat PROGRAMS-KEY)" == "$PROGRAMS_KEY" ]] || { echo "The dev build's programs changed: their key is $(cat PROGRAMS-KEY), not $PROGRAMS_KEY" >&2; exit 1; }
           for name in "${programs[@]}"; do
             expected=$(awk -v name="$name" '$2 == name {print $1}' SHA256SUMS)
@@ -792,7 +807,8 @@ jobs:
         run: |
           read -ra programs <<< "$PROGRAMS"
           # Programs taken from the dev build are there already, unchanged.
-          assets=(VERSION BUILD PROGRAMS-KEY install.sh distribution-install.sh)
+          # The build keys come last (below).
+          assets=(VERSION BUILD install.sh distribution-install.sh)
           [[ "$BUILT" == true ]] && assets+=("${programs[@]}")
           base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/dev"
           {
@@ -801,26 +817,41 @@ jobs:
             printf 'Orchard, the app: `curl -fsSL %s/install.sh | sh` (`sh -s -- --cli`: the command line on its own).\n\n' "$base"
             printf '%s\n' 'With a distribution: the preview install in docs/install.md.'
           } > notes.md
-          # The tag moves with each build. The build key goes first and comes
-          # back last: while files are replaced the dev build can't be promoted,
-          # and a download in between fails its checksum instead of
-          # installing a mix.
+          # The tag moves with each build. The build keys go first and come
+          # back last: while files are replaced, or when a failed run left
+          # them half replaced, the dev build is neither promoted nor are its
+          # programs taken again (the plan requires BUILD-KEY and checks the
+          # files against SHA256SUMS), and a download in between fails its
+          # checksum instead of installing a mix. A passing server error
+          # (HTTP 502) is tried again rather than leaving it so.
           # The tag is moved directly; editing the release's target needs
           # more than this token may do since main takes no direct pushes.
+          retry() {
+            local try
+            for try in 1 2 3; do
+              timeout 300 "$@" && return 0
+              [[ $try == 3 ]] || { echo "Failed, trying again: $*" >&2; sleep 15; }
+            done
+            return 1
+          }
           if gh release view dev >/dev/null 2>&1; then
-            gh release delete-asset dev BUILD-KEY --yes 2>/dev/null || true
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/dev" -f sha="$COMMIT" -F force=true >/dev/null
-            gh release edit dev --title 'Orchard tools dev build' --notes-file notes.md --prerelease
+            present=$(retry gh release view dev --json assets --jq '.assets[].name')
+            for key in BUILD-KEY PROGRAMS-KEY; do
+              if grep -qx "$key" <<< "$present"; then retry gh release delete-asset dev "$key" --yes; fi
+            done
+            retry gh api -X PATCH "repos/$GH_REPO/git/refs/tags/dev" -f sha="$COMMIT" -F force=true >/dev/null
+            retry gh release edit dev --title 'Orchard tools dev build' --notes-file notes.md --prerelease
           else
             gh release create dev --target "$COMMIT" --title 'Orchard tools dev build' --notes-file notes.md --prerelease
           fi
-          gh release upload dev "${assets[@]}" --clobber
-          gh release upload dev SHA256SUMS --clobber
+          retry gh release upload dev "${assets[@]}" --clobber
+          retry gh release upload dev SHA256SUMS --clobber
           # Files earlier nightlies had and this one doesn't.
           gh release view dev --json assets --jq '.assets[].name' | while read -r old; do
-            [[ -e "$old" ]] || gh release delete-asset dev "$old" --yes
+            [[ -e "$old" ]] || retry gh release delete-asset dev "$old" --yes
           done
-          gh release upload dev BUILD-KEY --clobber
+          retry gh release upload dev PROGRAMS-KEY --clobber
+          retry gh release upload dev BUILD-KEY --clobber
 
   promote:
     name: Promote the build to ${{ needs.plan.outputs.version }}
@@ -835,6 +866,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       KEY: ${{ needs.plan.outputs.key }}
       FROM_DEV: ${{ needs.plan.outputs.promote-dev }}
+      DEV_FILES: ${{ needs.plan.outputs.dev-files }}
     steps:
       # From the dev build: only the plan has run. Otherwise this run's
       # dev build files, which required every test and build.
@@ -856,7 +888,8 @@ jobs:
           path: source
 
       # The dev build as it was tested, and only if it was built from these
-      # sources (its build key) and from no other.
+      # sources (its build key) and from no other: the files the plan saw,
+      # each checked against its digest, even if the dev build moved since.
       - name: Take the dev build
         if: needs.plan.outputs.promote-dev == 'true'
         # macOS has no timeout(1); the step bounds the download.
@@ -865,7 +898,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release download dev --dir build
+          source/packaging/dev-build.sh fetch "$DEV_FILES" build
           [[ "$(cat build/BUILD-KEY)" == "$KEY" ]] || { echo "The dev build changed: its key is $(cat build/BUILD-KEY), not $KEY" >&2; exit 1; }
           echo "::notice::Promoting the dev build built from $(cat build/BUILD) to $VERSION."
 
