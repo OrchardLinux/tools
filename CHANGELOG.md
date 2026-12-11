@@ -21,6 +21,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   tree, orchard keeps one of each in its cache. `orchard build` in a
   kernel tree likewise builds the board's kernel from it, as `--kernel .`
   does. The output says which tree it picked up, and `--explain` shows it.
+- `orchard dfu enter` on an A12 or A13 phone running Linux restarts it into
+  recovery mode, as on every other board, instead of waiting without a word
+  for pwned DFU mode. Where the phone refuses the restart, it says why and
+  shows the buttons.
+- An install started with `sudo` (on Linux, where checkra1n or palera1n can
+  need it) also imports the SSH keys of the user who ran `sudo`, so plain
+  `ssh` as that user signs in, not only as root.
 
 ## [0.4.12] - 2026-12-11
 

@@ -2148,6 +2148,22 @@ fn dfu_enter_restarts_orchard_linux_into_recovery_mode() {
 }
 
 #[test]
+fn dfu_enter_restarts_linux_on_a_board_that_needs_pwned_dfu_too() {
+    // An A12 phone a user's board puts in pwned DFU mode: `orchard dfu
+    // enter` still restarts its Linux into recovery mode instead of waiting
+    // for pwned DFU mode with nothing on screen.
+    let app = App::Launcher;
+    let phone = xr();
+    assert!(phone.routes.needs_pwned());
+    let mut flow = Flow::new();
+    flow.options = Options { stop_in_dfu: true, ..Options::default() };
+    let (flow, _) = step(app, flow, seen(phone.clone(), UsbMode::Installed));
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert_eq!(e, vec![Effect::RestartLinuxIntoRecovery(phone.id.clone())]);
+    assert!(!matches!(flow.state, State::WaitPwned { .. }), "{:?}", flow.state);
+}
+
+#[test]
 fn without_dfu_enter_orchard_linux_is_left_running() {
     let app = App::Launcher;
     let (flow, _) = step(app, Flow::new(), seen(ipad6(), UsbMode::Installed));

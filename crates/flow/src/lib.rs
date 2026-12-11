@@ -2864,7 +2864,9 @@ fn to_dfu(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>) -> (State,
     if why.installs() && at == Some(UsbMode::Normal) && rules::kdfu_from_ios(&ctx.options, &device, UsbMode::Normal) {
         return enter_kdfu(device, why);
     }
-    if why.installs() && device.routes.needs_pwned() {
+    // `orchard dfu enter` ends in plain DFU mode, where the user's board
+    // takes over: Linux is restarted into recovery mode as on any board.
+    if why.installs() && device.routes.needs_pwned() && !ctx.options.stop_in_dfu {
         // The user's board takes the device as it is, running iOS: nothing
         // is restarted. Back in iOS after a start that didn't work, that
         // try counts.
