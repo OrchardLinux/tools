@@ -34,6 +34,12 @@ orchard doctor                # what this computer has and lacks
 
 [`docs/`](docs/README.md) has every command.
 
+To try your own kernel or Mesa in a system, run `orchard build` in its
+source tree: in a kernel tree it builds the connected board's kernel, in a
+Mesa tree Omarchy A with that Mesa (`--device BOARD` names the board).
+After an edit only what changed compiles
+([docs/build.md](docs/build.md#mesa-and-kernel-trees)).
+
 To work on it, build it instead (Rust 1.98):
 
 ```sh

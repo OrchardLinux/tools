@@ -23,6 +23,7 @@ pub mod ram;
 pub mod recipes;
 pub mod snapshot;
 pub mod sources;
+pub mod upstream;
 
 use explain::Explain;
 use orchard_cache::component::{Components, Key};

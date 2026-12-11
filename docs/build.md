@@ -5,7 +5,8 @@ orchard build [DIRECTORY]
 ```
 
 builds a project: a RAM payload, or in a distribution checkout its release.
-It touches no device. It decides what is needed, looks each part up in the
+In a Mesa or kernel tree it builds with that tree
+([Mesa and kernel trees](#mesa-and-kernel-trees)). It touches no device. It decides what is needed, looks each part up in the
 cache, and has orchard's recipes make what is missing; it assembles nothing
 itself.
 
@@ -48,7 +49,9 @@ root, holds a developer's own choices and is never committed:
 device = "j71b"            # the board to build for
 platform = "apple-16k"     # or the platform
 kernel = "../linux"        # a kernel tree to build instead of orchard's
+mesa = "../mesa"           # distributions: a Mesa tree to build the image's Mesa from
 packages = "../packages"   # distributions: a checkout of OrchardLinux/packages; false: none
+distribution = "../omarchy-a"  # in a Mesa tree: the distribution checkout it builds
 ```
 
 `--kernel-tree` and the `kernel-tree` key, the older names of `--kernel` and
@@ -133,6 +136,52 @@ kernels from a tree.
 OrchardLinux/packages: the image's `[orchard]` packages are built from it
 where it differs from the published repository.
 
+`--mesa DIR` (or `mesa` in `orchard.local.toml`; `--mesa-tree` is the same)
+builds the image's Mesa from a Mesa tree as it is, such as a checkout of
+OrchardLinux/mesa, with the package repository's recipe: the build entry
+gets `ORCHARD_PACKAGE_SOURCE=mesa=DIR` beside `ORCHARD_PACKAGES`, and the
+packages checkout's `ci/build-package` builds it. Without a packages
+checkout (`--packages`, `packages`, or one beside the distribution's or the
+Mesa tree) the one orchard keeps in the cache is used (below).
+
+## Mesa and kernel trees
+
+Started in a Mesa tree (its `meson.build` is `project('mesa', …)`) or a
+kernel tree (`Kconfig`, `Makefile` and `arch/arm64` or `arch/arm`), or a
+directory inside one, with no `orchard.toml` on the way, `build` says
+which tree it picked up and builds with it:
+
+```sh
+cd ~/src/mesa && orchard build      # = orchard build --mesa . for the default distribution
+cd ~/src/linux && orchard build     # = the board's kernel from --kernel .
+```
+
+`--mesa`/`--kernel` or `orchard.local.toml` (in the tree) name another tree
+first. The board or platform is chosen as everywhere: `--device`,
+`--platform`, `orchard.local.toml`, else the attached device.
+
+- **A Mesa tree** builds the default distribution, Omarchy A, with that
+  Mesa: `distribution` in `orchard.local.toml`, else an `omarchy-a`
+  checkout beside the tree, else a checkout of OrchardLinux/omarchy-a
+  `main` that orchard keeps in its cache (`checkouts/omarchy-a`), moved to
+  the newest `main` at each build and keeping only its newest release. The
+  package repository the same way: `packages` in `orchard.local.toml`, one
+  beside the tree or the distribution, else `checkouts/packages`. The
+  result is that distribution's release, as in its checkout.
+- **A kernel tree** builds the chosen board's kernel from it, as
+  `--kernel DIR` builds it, and the platform layer installed systems take
+  (what `orchard install NAME --kernel DIR` installs); the result is the
+  layer, and `DIR/.orchard-out/PLATFORM/commands.sh` what ran.
+
+Mesa's build stays in the tree too, in `DIR/.orchard-out/packages/mesa-ARCH/`
+(which git ignores, by the `.gitignore` the build puts there): the build
+directory, where ninja compiles only what changed, and the compiler cache
+(at most 2 GiB). The first build compiles all of Mesa; after an edit only
+what changed compiles. The packages checkout keeps the builder image
+(`localhost/orchard-packages-builder:mesa-ARCH-…`, one per day and
+architecture). Deleting `DIR/.orchard-out` frees the space; a build checks
+the 10 GB of free space on the tree's disk too.
+
 ## Recipes
 
 The recipes (`kernel/build`, `boot/m1n1/build`, the assembly scripts in
@@ -187,7 +236,7 @@ against) and a board's layer (its external modules).
   whose locks name different commits share the tree and move it back and
   forth; `--kernel DIR` is for work that should keep its own.
 - **`--kernel DIR`** builds a developer's tree as it is, inside itself
-  (`DIR/.orchard-out/`), cached apart. `orchard install NAME --kernel DIR`
+  (`DIR/.orchard-out/`), cached apart, as `--mesa DIR` builds Mesa. `orchard install NAME --kernel DIR`
   installs a published release with such a kernel
   ([install.md](install.md#a-kernel-of-your-own)).
 
