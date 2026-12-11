@@ -132,34 +132,90 @@ fn validation_result(data: &[u8]) -> Result<usize> {
 }
 
 /// The manifest authenticator's CBZ and its existing success continuation.
+///
+/// The 18.x builds fill the callee's fourth argument register with
+/// `mov x3, x21` and continue through x8 into x25. tvOS 26/27 keep x3 but take
+/// it from x25 (26.x) or x28 (27.x); 26.x still opens the continuation with
+/// `add x8, sp` and chains into x20, while 27.x opens `add x20, sp` and chains
+/// into x28 two instructions later. The registers are not part of the
+/// contract; the shape is: call with the manifest in x0, test the status in
+/// w0, and a success continuation that builds a stack struct.
 fn manifest_gate(data: &[u8]) -> Result<(usize, usize)> {
     let mut candidates = Vec::new();
     for call in (8..data.len().saturating_sub(24)).step_by(4) {
         let at = call + 4;
-        let branch = word(data, at).unwrap();
-        if word(data, call - 8) != Some(MOV_X0_X20)
-            || word(data, call - 4) != Some(0xaa15_03e3)
-            || word(data, call).unwrap() & 0xfc00_0000 != 0x9400_0000
-            || branch & 0xff00_001f != 0x3400_0000
-            || word(data, call + 8).unwrap() & 0xffff_fc00 != SUB_W_30
-            || word(data, call + 12).unwrap() & 0xfc00_0000 != 0x1400_0000
+        let Some(branch) = word(data, at) else { continue };
+        // cbz w0 only: every build we have (18.x, tvOS 26.5/26.6/27.2.1) tests
+        // the authenticator's status with CBZ, and rewriting CBNZ to an
+        // unconditional branch would force the opposite sense of the test.
+        if branch & 0xff00_001f != 0x3400_0000 {
+            continue;
+        }
+        // `mov x0, x20`, then the move that fills x3, then the call. Only the
+        // source changes across builds (x21, x25, x28); the destination is the
+        // same argument register.
+        if word(data, call - 8) != Some(MOV_X0_X20) {
+            continue;
+        }
+        // The callee's fourth argument register is x3 in every build; only the
+        // source moves (x21 on 18.x, x25 on 26.x, x28 on 27.x). Requiring the
+        // destination keeps this from matching an unrelated register move, and
+        // xzr is not a source.
+        if !word(data, call - 4)
+            .is_some_and(|w| w & 0xffe0_ffff == 0xaa00_03e3 && (w >> 16) & 31 != 31)
         {
             continue;
         }
-        let Some(target) = branch19(branch, at) else {
+        if !word(data, call).is_some_and(|w| w & 0xfc00_0000 == 0x9400_0000) {
+            continue;
+        }
+        // The failure path adjusts the status by its error code (30) and then
+        // leaves the block, before the success continuation begins.
+        let Some(sub_at) = (call + 8..call + 0x10)
+            .step_by(4)
+            .find(|&p| word(data, p).is_some_and(|w| w & 0xffff_fc00 == SUB_W_30))
+        else {
             continue;
         };
+        let Some(target) = branch19(branch, at) else { continue };
         if target <= at {
             continue;
         }
-        if word(data, target).is_some_and(|w| w & 0xffc0_03ff == 0x9100_03e8)
-            && target
-                .checked_add(4)
-                .and_then(|p| word(data, p))
-                .is_some_and(|w| w & 0xffc0_03ff == 0x9100_0119)
-        {
-            candidates.push((at, target));
+        let mut leaves = false;
+        for p in (sub_at + 4..(sub_at + 0x30).min(target).min(data.len())).step_by(4) {
+            let Some(w) = word(data, p) else { break };
+            if matches!(w, 0xd65f_03c0 | 0xd65f_0bff | 0xd65f_0fff) {
+                break; // ret / retaa / retab: the block ended without a branch
+            }
+            if w & 0xfc00_0000 == 0x1400_0000 {
+                leaves = true;
+                break;
+            }
         }
+        if !leaves {
+            continue;
+        }
+        // The success continuation opens a stack struct: add xN, sp, #imm,
+        // then a second add that chains off that register. `add sp, sp` is a
+        // frame adjustment, not a struct.
+        let Some(first) = word(data, target) else { continue };
+        if first & 0xff80_0000 != 0x9100_0000 || (first >> 5) & 31 != 31 {
+            continue;
+        }
+        let base = first & 31;
+        if base == 31 {
+            continue;
+        }
+        if !(target + 4..(target + 0x14).min(data.len()))
+            .step_by(4)
+            .any(|p| {
+                word(data, p)
+                    .is_some_and(|w| w & 0xff80_0000 == 0x9100_0000 && (w >> 5) & 31 == base)
+            })
+        {
+            continue;
+        }
+        candidates.push((at, target));
     }
     unique(
         candidates,
