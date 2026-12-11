@@ -602,6 +602,10 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
     if profile.is_some() {
         run.insert("loader".into(), parts.loader.to_string_lossy().into_owned().into());
     }
+    // The 32-bit m1n1 this payload was packed behind, so `run` starts the same one.
+    if arm && !cascadia {
+        run.insert("m1n1".into(), parts.loader.to_string_lossy().into_owned().into());
+    }
     write_text(&output.join("run.toml"), &run.to_string())?;
     Ok(receipt)
 }

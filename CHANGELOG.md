@@ -7,6 +7,246 @@ program it changes. To release, rename `[Unreleased]` to the version and
 date and raise the version in Cargo.toml, in the same pull request: once it
 is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
 
+## [Unreleased]
+
+### Command line
+
+- Firmware recipes can take camera set-files from the A7 iPads and minis
+  and the iPhone 6 and 6 Plus, whose iOS 12 keeps them in one dyld cache
+  of 1.27 GB: the tool now reads a dyld cache in parts, only where the
+  camera code and its set-files are, about 4 MB of the restore image
+  instead of the whole cache. The iOS 15 caches of the A8X and A9 boards
+  are read the same way when they aren't cached yet: the iPad Air 2's
+  firmware takes 66 MB, where its caches alone were 750 MB. `orchard fw
+  build` says how much it downloaded.
+
+### Installer and launcher
+
+- When the iPad restarts while iPadOS is shrinking for the storage split, the
+  installer no longer waits forever: it finds the iPad back in iPadOS without
+  its helper, says so ("Next, finish the split"), gets the helper going again
+  by the way that works for that iPad (through DFU mode with palera1n or
+  checkra1n, or by opening the Orchard Installer app with Dopamine or
+  Amethyst, A12 and A13 included) and continues at the size the user
+  approved, without asking again. After two restarts at the same point it
+  stops and says so; where 10 GB or more are already free it offers to
+  install Omarchy A in that space. The iPad keeps the record of the split
+  (any computer sees the same), and its panic reports go into the run log.
+  The terminal installer does the same.
+- The terminal installer says why a split was refused and asks again,
+  instead of waiting without a word. An iPad restarted after "Restart your
+  iPad, then try again" is found again instead of the split screen waiting
+  for it, an iPad whose split is still running is never sent into recovery
+  mode when the installer is opened again (checkra1n), and a helper that
+  starts a second time in one run gets its storage shown.
+
+## [0.4.11] - 2026-12-11
+
+### Installer and launcher
+
+- Installs no longer hang when a file ends exactly on a USB packet
+  boundary (about one file in 512, such as the iPad Pro 12.9-inch's
+  firmware archive): the installer now ends such a message with a
+  zero-length packet, so the device takes it at once.
+
+## [0.4.10] - 2026-12-11
+
+### Command line
+
+- A board that enters kDFU from its own jailbroken iOS (the iPhone 5)
+  is taken there by the installer and the launcher: kloader over SSH,
+  then the ibss route, asking for iOS's root password where no key
+  signs in. Orchard carries the kloader executable; the user only needs a
+  supported jailbreak with OpenSSH (`--ios-key`, `--ios-password-file`,
+  `--no-kloader`; `--kloader` overrides the embedded build).
+- With more than one Apple device on USB and none named, `orchard launch`
+  lists them (in iOS, DFU mode, recovery, Pongo, m1n1 or a running system)
+  and stops with exit code 5 without touching or locking any. Before, it
+  could take one phone out of iOS and hold another device's port while
+  another orchard used it. Name the device with `--ecid` or `--location`.
+- `--ecid` also takes the decimal number `ideviceinfo` prints.
+- A launch goes on from where the device is: from m1n1's proxy it starts
+  the entry, and with the installed system running a plain launch is done.
+  Where it can't go on, it restarts the device into its own system instead
+  of waiting for it, and entries that can't start are each named with
+  their problem instead of "Nothing to start". An install from m1n1's
+  proxy or a running system also restarts the device into iOS first.
+- On the iPhone 5, a launch sends a 32-bit m1n1 that starts its installed
+  system (the release's, kept for that device), chosen while the phone is
+  still in iOS.
+- `orchard kernel add`, `remove` and `list` put a development kernel and
+  its modules next to an installed system's own, as an extra boot entry
+  that `orchard launch --entry` starts; the system's own entries stay the
+  default.
+
+### Installer and launcher
+
+- The "Not enough free space" screen shows the space Omarchy A needs again,
+  in a red box at the end of the storage bar, instead of a clipped "GB"
+  past the bar's end.
+- The system snapshot box reads "A system snapshot holds at least X GB"
+  where the space was counted (otherwise "A system snapshot holds space"),
+  in the apps and the terminal installer alike.
+- A locally built 32-bit release (one whose index lists only its 32-bit
+  system) installs on the 32-bit boards instead of failing with "this
+  release has no system for the 32-bit boards". A 64-bit-only release is
+  still refused on those boards with that message.
+
+## [0.4.9] - 2026-12-10
+
+### Installer and launcher
+
+- A device plugged back into another port of the computer after the
+  exploit (as the "Reconnect the cable" hint invites) is found there: the
+  installer and launcher follow it instead of failing with "Pongo did not
+  appear on USB". They do so only when nothing is left at the old port and
+  it is the one Apple device in the mode they wait for, with its own ECID
+  where it reports one; the install system still has to name the device by
+  its ECID before anything is written.
+
+## [0.4.8] - 2026-12-10
+
+### Installer and launcher
+
+- On iPadOS 12 to 14, the split screens show the system snapshot box with
+  Remove (or Restart and remove) whenever the iPad reports a system
+  snapshot. A full iPad (such as a 16 GB iPad Air with 15 GB used) could
+  get "APFS can't shrink iPadOS below 16 GB right now … Resize APFS (orchard
+  resize) shows what holds it" instead, because the installer hid the
+  snapshot when its estimates disagreed. The box names only a number the
+  iPad measured (the space only the snapshot uses), no longer promises how
+  much iPadOS can give once it is gone (the iPad measures that after the
+  removal), and the bar no longer shows a "GB held" part worked out from
+  other numbers. A snapshot that can't be removed is shown with the reason.
+  Without a snapshot, a full iPad is asked to delete apps or files, in the
+  app and in `orchard install`; nothing points to `orchard resize`.
+
+## [0.4.7] - 2026-12-10
+
+### Installer and launcher
+
+- While iPadOS (or iOS) shrinks for the split, the installer shows how far
+  it has got: a bar with the part already released and the step running
+  now, how many GB of how many are released and the percent, in the app, in
+  `orchard install` and in the installer app on the device itself. The app
+  also says when the device last confirmed the split and how long it has
+  run, from the device's own record, and the guess "This can take around 30
+  minutes." is gone.
+
+## [0.4.6] - 2026-12-10
+
+### Installer and launcher
+
+- On a Mac, installing on a device with iOS 12 or 13 no longer stops at
+  macOS saying "xtool" is damaged or can't be verified: xtool is unpacked
+  with its app intact, as its developer signed and notarized it, and the
+  tools Orchard downloads and checks itself (xtool, palera1n, checkra1n)
+  no longer carry macOS's quarantine flag, which made Gatekeeper refuse
+  them when the Orchard app was downloaded with a browser.
+- A finished install on an iPhone 5 (and the other 32-bit devices) no
+  longer ends with "failed" right after the system says it is starting.
+
+## [0.4.5] - 2026-12-09
+
+### Command line
+
+- A crash now leaves its message and stack in the run log (or in
+  `~/Library/Logs/Orchard/orchard.log`, `$XDG_STATE_HOME/orchard/orchard.log`
+  where no run log is started) before the program ends, and the reason an
+  install failed is in the run log too.
+
+### Installer and launcher
+
+- The window no longer closes by itself when the account step gives way to
+  another screen (an install that failed, the iPad back in DFU mode): the
+  account form vanished while it was still fading out, and Orchard aborted.
+- In DFU mode, Found your iPad offers Start (the system installed on it,
+  straight away) and Install a new system, with Options, in place of
+  Continue alone.
+- Reopened with no system chosen yet (after a crash, say), an install from
+  DFU mode asks Choose a system first, in place of failing at once with "No
+  system is chosen to install" every time Start was pressed.
+- A round into DFU mode for the install, from Linux, says the iPad can go
+  straight into DFU mode with its buttons, not only restart normally first.
+- Quitting (⌘Q, the close button, the menu) waits while a start is being
+  handed to the iPad (Starting the installed system, the install system's
+  or iPadOS's start), as during an install: quitting there left the iPad
+  stuck halfway.
+
+## [0.4.4] - 2026-12-09
+
+### Command line
+
+- `orchard build` makes a kernel's configuration from the kernel's own
+  defconfig, as orchard's builds now do (orchard#730), and still takes
+  orchard's published kernels both from dev builds made that way and from
+  older ones that keep a config copy.
+- The Apple TV's DFU steps are its own: on the Apple TV HD, hold Menu and
+  Play/Pause on the Siri Remote while Orchard restarts it from recovery
+  mode, and keep holding about 8 s; the Apple TV 4K (1st generation) needs
+  no buttons, Orchard restarts it and its diagnostics cable brings it back
+  in DFU mode (press the cable's button, if it has one). Where tvOS can't
+  be reached, the 4K's steps are to unplug the power cord and plug it back
+  in. Before, both were told to hold Home and Power, which they don't have.
+
+### Installer and launcher
+
+- The Apple TV is drawn as itself: the box with the Siri Remote (Apple TV
+  HD), or the box with the diagnostics cable and the power cord (Apple TV
+  4K), with the remote's buttons, the cable or the power cord lit in the
+  steps that use them, and red outlines when something went wrong, in place
+  of an iPad.
+- The Apple TV's DFU steps, as on the command line: Start, then hold Menu
+  and Play/Pause 2 s and keep holding until the window changes (Apple TV
+  HD), or press the cable's button, if it has one, and wait (Apple TV 4K);
+  the 4K's power cord steps where tvOS can't be reached.
+- The installer's app on the Apple TV has its own layered tvOS icon, the
+  pear with its wink, in place of a blank one.
+- The window shows when an update is downloading and offers Restart to
+  update (disabled while an install or start can't be interrupted).
+- After an install or an update on macOS, Finder and the Dock show
+  Orchard's new icon straight away instead of the old cached one.
+
+## [0.4.3] - 2026-12-09
+
+### Command line
+
+- Firmware recipes can add the placeholder Wi-Fi address to a text NVRAM
+  that has none (`nvram-add-macaddr@1`), for the iPad 2's BCM4329, whose
+  firmware never brings Wi-Fi up without it.
+- An Apple TV is called an Apple TV, with tvOS, no longer an iPad, and its
+  `ssh` name is `appletv`; the lines about unlocking it are left out, as it
+  has no Lock Screen (tools#226).
+- "Nightly" is now "dev": `orchard update --dev` and `install.sh --dev`
+  take the newest build of main (the release `dev`). Builds and the app's
+  dev and edge channels find the newest builds of orchard and of each
+  system through their `dev` releases.
+- Installing on the 32-bit boards over the m1n1 route: the installer sends
+  its data in frames the 32-bit USB controller takes and keeps the session
+  alive, checks the device by the ECID on its USB connection, and plans the
+  LwVM split byte for byte before anything is written.
+
+### Installer and launcher
+
+- The Apple TV 4K (J105a) starts tvOS with the installer's helper, so the
+  split install that keeps tvOS can run there (tools#226). The helper's boot
+  image left out palera1n's Apple TV loader, which tvOS needs, and the TV
+  stayed black; iPads are unchanged.
+- An Apple TV is called an Apple TV in every text that names the device,
+  with tvOS, no longer an iPad; the steps and notes about unlocking it are
+  left out, as it has no Lock Screen (tools#226).
+- During the split on the Apple TV, the TV shows the installer's own app with
+  the iPad's screens ("Waiting for your computer" to "Done on your Apple TV"),
+  sized for the TV, in place of palera1n's TV loader app.
+
+## [0.4.2] - 2026-12-09
+
+### Installer and launcher
+
+- Systems can name their newest-build channel edge, as Omarchy A does: the
+  Version switch shows "Edge", and `orchard install omarchy-a --channel edge`
+  and `install.sh --channel edge` take it. dev keeps working as before.
+
 ## [0.4.1] - 2026-12-09
 
 ### Command line
@@ -117,6 +357,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, quitting the installer no longer ends in a crash report with
   NVIDIA's graphics driver: the app closed itself from a background thread
   while its window was still drawing (orchard#413).
+- On macOS, Orchard now comes as one app for Apple silicon Macs and one for
+  Intel Macs instead of one for both, each about half the download;
+  install.sh and the app's own updates take the one for your Mac. Apps
+  installed before this update themselves as before.
+- Orchard is about 4.5 MB smaller (the Linux programs about half their size,
+  the macOS command line about 8 MB): the iPad companion that resizes
+  iPadOS is no longer built in. The first storage split downloads the
+  companion this Orchard was built and tested with (about 4.5 MB), checks it
+  against the checksum Orchard carries and keeps it in Orchard's cache.
 
 ## [0.3.23] - 2026-12-07
 

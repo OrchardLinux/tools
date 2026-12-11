@@ -13,7 +13,7 @@ use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
 use orchard_runtime::release::{Platform, Receipt};
 use serde_json::{json, Value};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,6 +34,7 @@ enum Exit {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("local").args(["kernel", "install_tools"]).multiple(true)))]
 pub struct InstallArgs {
     /// The distribution: its name on OrchardLinux, the URL of its release index or
     /// of one release's manifest, or such a file; in a distribution checkout
@@ -43,9 +44,9 @@ pub struct InstallArgs {
     #[arg(long)]
     pub index: Option<String>,
     /// With a system's name: which of its builds, stable (its latest
-    /// release) or dev (its newest build of main); asked where it has both,
-    /// else its first
-    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev"], requires = "source")]
+    /// release) or dev/edge (its newest build of main, by either name);
+    /// asked where it has both, else its first
+    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev", "edge"], requires = "source")]
     pub channel: Option<String>,
     /// Resize iPadOS first (opt-in): the system's space in GB, or leave the
     /// number out to see the storage and choose. Without --split the system
@@ -123,6 +124,8 @@ pub struct InstallArgs {
     pub orchard: Option<orchard_flow::Orchard>,
     #[command(flatten)]
     pub short: BootOnlyFlags,
+    #[command(flatten)]
+    pub kdfu: KdfuFlags,
     /// Seconds to wait for each step the person does (DFU mode, a cable); 0 waits for ever
     #[arg(long, default_value = "0")]
     pub wait: u64,
@@ -140,10 +143,105 @@ pub struct InstallArgs {
     /// build --kernel builds it, instead of the release's own
     #[arg(long, value_name = "DIR", conflicts_with = "demo")]
     pub kernel: Option<PathBuf>,
-    /// With --kernel: the board the kernel is built for (default: the
-    /// device attached in DFU mode)
-    #[arg(long, value_name = "BOARD", requires = "kernel")]
+    /// With --kernel or --install-tools: the board the kernel and install
+    /// tools are built for (default: the device attached in DFU mode)
+    #[arg(long, value_name = "BOARD", requires = "local")]
     pub device: Option<String>,
+    /// Where the install system's tools (its boot hook, the USB receiver,
+    /// install_device.py) come from: published, the chosen Orchard's build;
+    /// checkout, made from the orchard checkout ORCHARD_DATA or --data names,
+    /// as orchard's CI makes them. Default: checkout with --kernel when the
+    /// data is an orchard checkout, else published
+    #[arg(long, value_name = "FROM", value_enum, conflicts_with = "demo")]
+    pub install_tools: Option<ToolsFrom>,
+}
+
+/// Where the install system's tools come from (`--install-tools`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ToolsFrom {
+    /// The chosen Orchard's published build.
+    Published,
+    /// Made here from the orchard checkout the data is.
+    Checkout,
+}
+
+/// Where this install takes its install tools from: as asked, else from the
+/// checkout when a kernel of its own is installed with an orchard checkout's
+/// recipes (its tools then fit that checkout's layer), else the published
+/// ones. Asked for a checkout the data isn't, it is an error: the published
+/// tools are never taken in their place.
+fn install_tools_from(asked: Option<ToolsFrom>, kernel: bool, data: Option<&Path>) -> Result<ToolsFrom, String> {
+    let checkout = data.is_some_and(orchard_build::install_tools::is_checkout);
+    match asked {
+        Some(ToolsFrom::Checkout) if !checkout => Err(match data {
+            Some(path) => format!("--install-tools checkout: {} is not an orchard git checkout", path.display()),
+            None => "--install-tools checkout needs an orchard checkout: set ORCHARD_DATA or --data".to_owned(),
+        }),
+        Some(asked) => Ok(asked),
+        None if kernel && checkout => Ok(ToolsFrom::Checkout),
+        None => Ok(ToolsFrom::Published),
+    }
+}
+
+/// kDFU from the device's own jailbroken iOS (32-bit boards whose board
+/// data enters by `kdfu`, such as the iPhone 5): the installer signs in as
+/// root over the cable and runs kloader with the board's patched iBSS.
+#[derive(clap::Args)]
+pub struct KdfuFlags {
+    /// Don't take a device running iOS into kDFU; wait for it in kDFU instead
+    #[arg(long)]
+    pub no_kloader: bool,
+    /// A kloader to copy to the device instead of Orchard's embedded build:
+    /// the file, or the folder ios-kloader/build.sh built it into
+    #[arg(long, value_name = "FILE|DIR")]
+    pub kloader: Option<PathBuf>,
+    /// iOS's root password: a file, or - for the first line of stdin. Tried
+    /// when no key signs in; without it alpine (iOS's default) is tried, and
+    /// the password is asked only when iOS turns that down
+    #[arg(long, value_name = "FILE", conflicts_with = "ios_password")]
+    pub ios_password_file: Option<PathBuf>,
+    /// iOS's root password on the command line (other users can see it;
+    /// prefer --ios-password-file)
+    #[arg(long, value_name = "PASSWORD")]
+    pub ios_password: Option<String>,
+    /// A private key that signs in to iOS as root; otherwise ORCHARD_IOS_KEY,
+    /// Orchard's key for this computer and ssh's own
+    #[arg(long, value_name = "FILE")]
+    pub ios_key: Option<PathBuf>,
+    /// iPhone 5: the iOS-side resize helper (resize-hfs's device/ios8-n42
+    /// build) that shrinks iOS's Data to 3 GiB before the install; with
+    /// --split it runs, else the install stops where Data takes the flash
+    #[arg(long, value_name = "FILE", env = "ORCHARD_IOS_RESIZE")]
+    pub ios_resize: Option<PathBuf>,
+}
+
+impl KdfuFlags {
+    /// Hands the flags to the runtime.
+    fn apply(&self) -> Result<(), String> {
+        use orchard_runtime::kloader;
+        if let Some(path) = &self.kloader {
+            let Some(file) = kloader::binary_at(path) else {
+                return Err(format!("--kloader {}: no kloader there (a file, or a folder with kloader in it)", path.display()));
+            };
+            kloader::set_binary(Some(file));
+        }
+        if let Some(path) = &self.ios_key {
+            kloader::set_key(Some(path.clone()));
+        }
+        if let Some(path) = &self.ios_resize {
+            if !path.is_file() {
+                return Err(format!("--ios-resize {}: no such file", path.display()));
+            }
+            kloader::set_resize_helper(Some(path.clone()));
+        }
+        let password = match (&self.ios_password, &self.ios_password_file) {
+            (Some(p), _) => Some(p.clone()),
+            (None, Some(file)) => Some(read_secret(file)?),
+            (None, None) => None,
+        };
+        kloader::set_password(password.filter(|p| !p.is_empty()));
+        Ok(())
+    }
 }
 
 /// How the tools that start a device from DFU mode are run.
@@ -204,7 +302,7 @@ fn helper_steps(helper: Option<orchard_flow::Helper>) -> (&'static [&'static str
 
 /// The flow's Options from the flags; None when none of them was given, so
 /// the environment's switches count as before.
-fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool) -> Result<Option<orchard_flow::Options>, String> {
+fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool, kloader: bool) -> Result<Option<orchard_flow::Options>, String> {
     use orchard_flow::Palera1n;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let orchard = match (orchard, env("ORCHARD_VERSION")) {
@@ -212,7 +310,7 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard
         (None, Some(text)) => Some(parse_orchard(&text).map_err(|e| format!("ORCHARD_VERSION: {e}"))?),
         (None, None) => None,
     };
-    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && orchard.is_none() {
+    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && orchard.is_none() && boot.is_none() && kloader {
         return Ok(None);
     }
     let helper = match access {
@@ -228,8 +326,10 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard
         helper,
         // The route named with --boot (or its short forms, or ORCHARD_BOOT):
         // the flow has to know it too, since it decides by it whether other
-        // devices on USB hold a start up (the ibss route is addressed).
-        start: orchard_runtime::flags::chosen_boot().or_else(|| env("ORCHARD_BOOT")).and_then(|b| match b.as_str() {
+        // devices on USB hold a start up (the ibss route is addressed), and
+        // which tool it fetches: on a board whose default is ibss,
+        // --palera1n must reach the flow as much as the start.
+        start: boot.map(str::to_owned).or_else(orchard_runtime::flags::chosen_boot).or_else(|| env("ORCHARD_BOOT")).and_then(|b| match b.as_str() {
             "ibss" => Some(orchard_flow::Start::Ibss),
             "checkra1n" => Some(orchard_flow::Start::Checkra1n),
             "palera1n" => Some(orchard_flow::Start::Palera1n),
@@ -240,6 +340,7 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard
         busy_cpu: busy_cpu || orchard_runtime::flags::busy_cpu(),
         stop_in_dfu: false,
         orchard: orchard.unwrap_or_default(),
+        kloader,
     }))
 }
 
@@ -249,13 +350,14 @@ fn ios_answer(version: &str) -> Option<orchard_flow::OsVersion> {
     Some(if major < 15 { orchard_flow::OsVersion::Below15 } else { orchard_flow::OsVersion::AtLeast15 })
 }
 
-/// "iPad", "iPhone" or "iPod touch".
+/// "iPad", "iPhone", "iPod touch" or "Apple TV".
 fn kind_of(device: &orchard_flow::Device) -> &'static str {
     use orchard_flow::Model;
     match device.model {
         Model::IpadHome | Model::IpadNoHome => "iPad",
         Model::IphoneHome | Model::IphoneNoHome => "iPhone",
         Model::Ipod => "iPod touch",
+        Model::AppleTvRemote | Model::AppleTvCable => "Apple TV",
     }
 }
 
@@ -372,6 +474,11 @@ impl BootOnlyFlags {
 
 #[derive(clap::Args)]
 pub struct LaunchArgs {
+    /// Use the m1n1 proxy already connected on USB.
+    /// With --m1n1 or --index, or where the m1n1 that runs can't start the
+    /// system, the device restarts into iOS and starts again from there.
+    #[arg(long, conflicts_with_all = ["boot", "demo", "disk", "ibss", "autogo", "palera1n", "checkra1n"])]
+    pub from_proxy: bool,
     /// Only list the installed systems (with --disk FILE: that file's)
     #[arg(long, conflicts_with = "entry")]
     pub list: bool,
@@ -391,6 +498,8 @@ pub struct LaunchArgs {
     pub tool: ToolFlags,
     #[command(flatten)]
     pub short: BootFlags,
+    #[command(flatten)]
+    pub kdfu: KdfuFlags,
     /// Seconds to wait for DFU mode; 0 waits for ever
     #[arg(long, default_value = "0")]
     pub wait: u64,
@@ -408,6 +517,11 @@ pub struct LaunchArgs {
     /// palera1n and checkra1n, the Mach-O build for ibss
     #[arg(long, value_name = "FILE")]
     pub m1n1: Option<PathBuf>,
+    /// The release the system was installed from (a URL, an index.toml or a
+    /// distribution name, as install's SOURCE): a 32-bit board starts that
+    /// release's m1n1
+    #[arg(long, value_name = "SOURCE", conflicts_with = "m1n1")]
+    pub index: Option<String>,
     /// Start the system installed into a disk file on this computer
     /// (install --disk), and serve the file until it shuts down: FILE, else
     /// the disks folder's one made with this device. The device must be in
@@ -445,14 +559,10 @@ fn which_channel(out: &mut Out, global: &Global, args: &InstallArgs, system: &st
     if system.channels.len() < 2 || !out.term.tty || out.json {
         return Some(first);
     }
-    let label = |c: orchard_flow::Channel| match c {
-        orchard_flow::Channel::Stable => "Stable",
-        orchard_flow::Channel::Dev => "Dev",
-    };
     let mut prompt = vec![s(format!("  Which version of {}? ", system.name), FG)];
     for (i, offer) in system.channels.iter().enumerate() {
         prompt.push(s(format!("{}", i + 1), BLUE));
-        prompt.push(s(format!(" {}  ", label(offer.channel)), MUTED));
+        prompt.push(s(format!(" {}  ", offer.channel.label()), MUTED));
     }
     prompt.push(s("[1] ", MUTED));
     let answer = out.term.ask(prompt, false).unwrap_or_default();
@@ -515,7 +625,7 @@ struct Out {
 impl Out {
     fn event(&self, value: Value) {
         if self.json {
-            println!("{value}");
+            let _ = writeln!(std::io::stdout(), "{value}");
         }
     }
     fn ok(&mut self, text: impl Into<String>) {
@@ -568,6 +678,11 @@ fn steps(sequence: Sequence) -> Vec<(Vec<Span>, &'static str)> {
     let t = |x: &str| s(x, FG);
     // The buttons in the app's colours: Power pink, Volume Up teal, others blue.
     let k = |x: &str| s(x, match x { "Power" => 0xbb9af7, "Volume Up" => 0x73daca, _ => BLUE });
+    // The Apple TV 4K: the cable at its diagnostics port is its only USB,
+    // and with it connected the power cord takes it into DFU mode (5.22).
+    if sequence == Sequence::Cable {
+        return recovery::power_cord_rows().iter().map(|(parts, _)| (step_words(parts).into_iter().map(|(x, c)| (x.replace("this window", "this"), c)).collect(), "")).collect();
+    }
     let mut out = vec![(vec![t("Connect it to this computer with a USB cable")], "")];
     out.extend(match sequence {
         Sequence::HomePower => vec![
@@ -584,6 +699,13 @@ fn steps(sequence: Sequence) -> Vec<(Vec<Span>, &'static str)> {
             (vec![t("Hold "), k("Volume Down"), t(" and "), k("Power"), t(" together")], "~10 s"),
             (vec![t("Let go of "), k("Power"), t(", keep holding "), k("Volume Down")], "~10 s"),
         ],
+        // The Apple TV HD by hand: Menu and TV restart it, then Menu and
+        // Play/Pause held as it starts take it into DFU mode.
+        Sequence::MenuPlayPause => vec![
+            (vec![t("Hold "), k("Menu"), t(" and "), k("TV"), t(" until the light flashes")], "~6 s"),
+            (vec![t("Let go of "), k("TV"), t(", hold "), k("Menu"), t(" and "), button("Play/Pause")], "~8 s"),
+        ],
+        Sequence::Cable => unreachable!("returned above"),
     });
     out.push((vec![t("Let go when this changes")], ""));
     out
@@ -628,6 +750,27 @@ fn dfu_block(out: &mut Out, title: &str, sub: Option<&str>, sequence: Sequence, 
 }
 
 /// The layout as a row: iPadOS's used and free part, then what follows it.
+/// The cells of the splitting line's bar.
+const SHRINK_BAR: usize = 20;
+
+/// T.4b in the live line: the step, the bar with the released part in the
+/// gradient and the running step lighter after it, the percent and what is
+/// released ("Shrink iPadOS  ████▒░░░  38%  12.4 of 32 GB released").
+fn shrink_line(step: &str, p: &orchard_flow::SplitProgress) -> Vec<Span> {
+    let (done, running) = p.fractions();
+    let filled = ((done * SHRINK_BAR as f32) as usize).min(SHRINK_BAR);
+    let lighter = ((running * SHRINK_BAR as f32).round() as usize).min(SHRINK_BAR - filled);
+    let mut l = vec![s(format!("{step}  "), FG)];
+    let mut cells = gradient(&"█".repeat(filled.max(1)));
+    cells.truncate(filled);
+    l.extend(cells);
+    l.push(s("▒".repeat(lighter), BLUE));
+    l.push(s("░".repeat(SHRINK_BAR - filled - lighter), TRACK));
+    l.push(s(format!("  {}%", p.percent()), FG));
+    l.push(s(format!("  {}", p.released_text()), SUB));
+    l
+}
+
 fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: usize) -> Vec<Span> {
     let cells = |gb: u32| ((gb as f32 / layout.total_gb.max(1) as f32) * width as f32).round() as usize;
     let used = cells(layout.ipados_used_gb).clamp(1, width);
@@ -645,16 +788,16 @@ fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: us
     row
 }
 
-/// T.3c / T.3g / T.3i: what the system snapshot holds and what removing it
-/// gives, before the question.
-fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOffer, name: &str) {
+/// T.3c / T.3g / T.3i: the system snapshot, with the space it holds at
+/// least where the engine counted it (the apps' title), before the
+/// question; for one that can't go, why (no question follows).
+fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOffer) {
     out.term.blank();
-    out.heading("A system snapshot holds space", Some(format!("{} GB", layout.snapshot_held_gb())));
-    let mut text = orchard_flow::snapshot_body(offer).to_owned();
-    if let Some(gb) = layout.max_omarchy_gb_without_snapshot().filter(|&gb| gb > layout.max_omarchy_gb()) {
-        text.push_str(orchard_flow::for_device(&format!(" iPadOS can then give {name} up to {gb} GB.")));
+    out.heading(orchard_flow::snapshot_title(layout), None);
+    let mut text = orchard_flow::snapshot_body(layout, offer);
+    if offer != orchard_flow::SnapshotOffer::Kept {
+        text.push_str(" It can't be brought back.");
     }
-    text.push_str(" It can't be brought back.");
     out.para(&text);
     out.term.blank();
 }
@@ -666,9 +809,6 @@ fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     out.sub("Your apps and data stay where they are.");
     out.term.blank();
     let mut note = orchard_flow::for_device(&format!("iPadOS {} GB, {} GB used", layout.ipados_gb, layout.ipados_used_gb)).to_owned();
-    if layout.held_gb() > 0 {
-        note.push_str(&format!(", {} GB held", layout.held_gb()));
-    }
     for p in &layout.outside {
         note.push_str(&format!(" · {} {} GB", p.name, p.gb));
     }
@@ -716,9 +856,10 @@ fn erase_consent(out: &mut Out, layout: &Layout, yes: bool, title: &str, intro: 
 }
 
 /// The flow's state name, as the GUI's log and --json say it.
-/// A button's name in the app's colours: Power pink, others blue.
+/// A button's name in the app's colours: Power (and the Apple TV's
+/// Play/Pause and power cord) pink, others blue.
 fn button(name: &str) -> Span {
-    s(name, if name == "Power" { 0xbb9af7 } else { BLUE })
+    s(name, if matches!(name, "Power" | "Play/Pause" | "power cord") { 0xbb9af7 } else { BLUE })
 }
 
 /// The guided run's phase, as --json names it.
@@ -738,8 +879,14 @@ fn phase_name(phase: &Phase) -> &'static str {
 /// device is restarting after one that didn't work, or why the installer
 /// couldn't reach it (muted).
 fn recovery_note(run: &Run) -> Option<Span> {
+    let cable = run.way() == recovery::Way::Cable;
     if run.phase == Phase::Waiting {
-        return Some(s(orchard_flow::for_device("That didn't work. Let go of all buttons. Your iPad is restarting, which can take up to a minute."), YELLOW));
+        let said = if cable {
+            "That didn't work. Your iPad is restarting, which can take up to a minute."
+        } else {
+            "That didn't work. Let go of all buttons. Your iPad is restarting, which can take up to a minute."
+        };
+        return Some(s(orchard_flow::for_device(said), YELLOW));
     }
     let Phase::Ready { again, problem } = &run.phase else { return None };
     match problem {
@@ -750,23 +897,28 @@ fn recovery_note(run: &Run) -> Option<Span> {
             }
             Some(s(text, MUTED))
         }
+        None if *again && cable => Some(s(orchard_flow::for_device("That didn't work. Your iPad is in recovery mode again. Press Enter to try again."), YELLOW)),
         None if *again => Some(s(orchard_flow::for_device("That didn't work. Your iPad is in recovery mode again. Start holding as soon as step 3 lights up."), YELLOW)),
         None => None,
     }
 }
 
 /// The lit step's countdown SECONDS into the phase: whole seconds left, and
-/// how far it is (0 to 1). Step 3 runs through two phases (the restart goes
-/// out in its middle), as in the window.
-fn countdown(phase: &Phase, seconds: f32) -> Option<(u32, f32)> {
-    let (done, total) = match phase {
-        Phase::GetReady => (seconds, recovery::GET_READY.as_secs_f32()),
-        Phase::Hold => (seconds, (recovery::HOLD + recovery::RESTARTED).as_secs_f32()),
-        Phase::Restarted => (recovery::HOLD.as_secs_f32() + seconds, (recovery::HOLD + recovery::RESTARTED).as_secs_f32()),
-        Phase::LetGo => (seconds, recovery::LET_GO.as_secs_f32()),
-        Phase::Ready { .. } | Phase::Waiting => return None,
-    };
-    Some(((total - done).max(0.).ceil() as u32, (done / total).clamp(0., 1.)))
+/// how far it is (0 to 1), as in the window.
+fn countdown(run: &Run, seconds: f32) -> Option<(u32, f32)> {
+    recovery::countdown(run, seconds).map(|(left, progress)| (left.ceil() as u32, progress))
+}
+
+/// A run's or the power cord's step words, the buttons in their colours.
+fn step_words(parts: &[recovery::Part]) -> Vec<Span> {
+    parts
+        .iter()
+        .flat_map(|part| match *part {
+            recovery::Part::Text(t) => vec![s(orchard_flow::for_device(t), FG)],
+            recovery::Part::Button(b) => vec![button(b)],
+            recovery::Part::Start => vec![s("Press ", FG), s("Enter", BLUE), s(" to start", FG)],
+        })
+        .collect()
 }
 
 /// Cells of the countdown's bar.
@@ -776,17 +928,12 @@ const COUNT_BAR: usize = 10;
 /// SECONDS into its phase: the note, the five steps with the lit one's
 /// countdown, and the keys.
 fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
-    let (hold, power) = recovery::buttons(run.device.sequence);
     let running = run.phase.running();
-    let lit = run.phase.row();
-    let t = |x: &str| s(orchard_flow::for_device(x), FG);
-    let rows: [(Vec<Span>, &str); 5] = [
-        (vec![t("Press "), s("Enter", BLUE), t(" to start")], ""),
-        (vec![t("Get ready")], "3 s"),
-        (vec![t("Hold "), button(hold), t(" and "), button(power)], "4 s"),
-        (vec![t("Let go of "), button(power), t(", keep holding "), button(hold)], "12 s"),
-        (vec![t("Let go when this changes")], ""),
-    ];
+    let lit = run.row();
+    let rows: Vec<(Vec<Span>, &str)> = recovery::rows(run.device.sequence)
+        .into_iter()
+        .map(|(parts, duration)| (step_words(&parts).into_iter().map(|(t, c)| (t.replace("this window", "this"), c)).collect(), duration.unwrap_or("")))
+        .collect();
     let mut out = Vec::new();
     if let Some(note) = recovery_note(run) {
         out.push(vec![s("  ", MUTED), note]);
@@ -798,7 +945,7 @@ fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
         let mut l = vec![s(format!("  {}  ", i + 1), if is_lit { BLUE } else { MUTED })];
         // While it runs only the lit step stands out.
         l.extend(parts.into_iter().map(|(text, color)| (text, if running && !is_lit { MUTED } else { color })));
-        match countdown(&run.phase, seconds).filter(|_| is_lit) {
+        match countdown(run, seconds).filter(|_| is_lit) {
             Some((left, progress)) => {
                 l.push(s(format!("{pad}{left:>2} s  "), SUB));
                 l.extend(bar((progress * COUNT_BAR as f32).round() as usize, COUNT_BAR));
@@ -812,7 +959,7 @@ fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
     match run.phase {
         Phase::Ready { .. } => out.push(vec![s("  Having trouble? Press ", MUTED), s("t", BLUE), s(" for tips", MUTED)]),
         // Until the restart goes out, as the window's Stop.
-        Phase::GetReady | Phase::Hold => out.push(vec![s("  Esc", BLUE), s(" Stop", MUTED)]),
+        _ if run.stoppable() => out.push(vec![s("  Esc", BLUE), s(" Stop", MUTED)]),
         _ => {}
     }
     out
@@ -882,18 +1029,21 @@ fn kebab(debug: &str) -> String {
 struct Relay(mpsc::Sender<Flow>);
 
 impl Observer for Relay {
+    fn await_ios<'a>(&self, state: &'a State) -> Option<&'a orchard_flow::Device> {
+        returning_iphone(state)
+    }
     fn changed(&mut self, flow: &Flow) {
         let _ = self.0.send(flow.clone());
     }
     fn problem(&mut self, message: &str) {
         // stderr is the log now (Term::new).
-        eprintln!("problem: {message}");
+        let _ = writeln!(std::io::stderr(), "problem: {message}");
     }
     fn quit(&mut self) {}
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -911,6 +1061,7 @@ fn start(app: App, global: &Global, index: Option<String>, system: Option<(Strin
     options.boot = boot.map(str::to_owned);
     options.m1n1 = m1n1.map(Path::to_owned);
     options.platform = platform;
+    options.install_tools = install_tools;
     options.disk_file = disk;
     // The board data and cache the person names, as every other command.
     options.data = global.data.clone();
@@ -939,6 +1090,51 @@ fn finish(out: &mut Out, exit: Exit, code: &str, message: &str) -> ExitCode {
         }
     }
     ExitCode::from(exit as u8)
+}
+
+// InstallFailed comes from the install-system worker, after the install USB device appeared.
+fn returning_iphone(state: &State) -> Option<&orchard_flow::Device> {
+    match state {
+        State::InstallFailed { device } if device.board == "n42" => Some(device),
+        _ => None,
+    }
+}
+
+const PARTLY_WRITTEN: &str = "iOS and its data are untouched. The Linux partition is only partly written.";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IosReturn { Waiting, Back, StillAway }
+
+impl IosReturn {
+    fn step(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Waiting => ("waiting-for-ios", "The iPhone saves its flash state and restarts into iOS by itself (about 2 minutes). Run the install again when it is back in iOS."),
+            Self::Back => ("back-in-ios", "The iPhone is back in iOS."),
+            Self::StillAway => ("still-away", "The iPhone has not appeared in iOS."),
+        }
+    }
+
+    fn say(self, out: &mut Out) {
+        let (phase, message) = self.step();
+        out.sub(message);
+        out.event(json!({"event": "recovery", "phase": phase, "message": message}));
+    }
+}
+
+fn wait_for_ios(rx: &Receiver<Flow>, id: &orchard_flow::DeviceId, limit: Option<Duration>) -> IosReturn {
+    let start = Instant::now();
+    loop {
+        // Keep Ctrl-C responsive even for --wait 0.
+        let tick = Duration::from_millis(100);
+        let remaining = limit.map_or(tick, |d| d.saturating_sub(start.elapsed()).min(tick));
+        if remaining.is_zero() || INTERRUPTS.load(Ordering::SeqCst) > 0 {
+            return IosReturn::StillAway;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(flow) if matches!(flow.at, Some((ref at, UsbMode::Normal)) if at == id) => return IosReturn::Back,
+            Err(RecvTimeoutError::Disconnected) => return IosReturn::StillAway,
+            _ => {}
+        }
+    }
 }
 
 /// An asset that failed for good (after the runtime's own retries), if any:
@@ -1123,8 +1319,8 @@ struct Shared {
     stage_said: Option<&'static str>,
     /// --wait, for what is asked of the person.
     wait: u64,
-    /// The run is for one named device (--ecid, --location).
-    named: bool,
+    /// The run is for one named device: how it was named ("--ecid 5f6e…").
+    named: Option<String>,
     /// The guided run from recovery mode, while it shows.
     guided: Option<Guided>,
     /// The guided run went away with this flow: the DFU steps show again.
@@ -1141,6 +1337,19 @@ struct Shared {
     /// for this DFU round.
     trust_said: bool,
     stuck_said: bool,
+    /// What was said of the way into kDFU from the device's own iOS.
+    kdfu: KdfuSaid,
+}
+
+/// The way into kDFU from the device's own iOS, as shown so far.
+#[derive(Default)]
+struct KdfuSaid {
+    problem: Option<String>,
+    left: bool,
+    /// "Waiting for iOS's SSH server" was said for this try.
+    ssh_wait: bool,
+    /// How often iOS's root password was asked this run.
+    asked: u32,
 }
 
 enum Next {
@@ -1153,8 +1362,12 @@ enum Next {
 
 impl Shared {
     fn new(app: App, wait: u64, global: &Global) -> Shared {
-        let named = global.device.ecid.is_some() || global.device.location.is_some();
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false }
+        let named = match (&global.device.ecid, &global.device.location) {
+            (Some(ecid), _) => Some(format!("--ecid {ecid}")),
+            (None, Some(location)) => Some(format!("--location {location}")),
+            (None, None) => None,
+        };
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1203,7 +1416,7 @@ impl Shared {
     fn draw_guided(&mut self, out: &mut Out) {
         let Some(g) = self.guided.as_mut() else { return };
         let seconds = g.since.elapsed().as_secs_f32();
-        let now = countdown(&g.run.phase, seconds).map(|(left, progress)| (left, (progress * COUNT_BAR as f32).round() as usize));
+        let now = countdown(&g.run, seconds).map(|(left, progress)| (left, (progress * COUNT_BAR as f32).round() as usize));
         if g.drawn == Some(now) {
             return;
         }
@@ -1260,6 +1473,73 @@ impl Shared {
         }
     }
 
+    /// kDFU from the device's own iOS (kloader): the steps, what went wrong
+    /// and iOS's root password. Some: the run ends.
+    fn kdfu(&mut self, out: &mut Out, state: &State, log: &[String], first: bool, send: &dyn Fn(Event)) -> Option<ExitCode> {
+        match state {
+            State::EnteringKdfu { left, problem, .. } => {
+                if first || (problem.is_none() && self.kdfu.problem.is_some()) {
+                    self.kdfu = KdfuSaid { asked: self.kdfu.asked, ..KdfuSaid::default() };
+                    out.term.live(None);
+                    out.event(json!({"event": "kdfu", "step": "start"}));
+                    if first {
+                        out.sub(orchard_flow::for_device("Your iPad runs iPadOS: the installer takes it into kDFU mode from there, with kloader over SSH."));
+                    }
+                    out.term.live_restart(vec![s("Starting kloader", SUB)]);
+                }
+                // iOS just started: its SSH server is waited for, and that shows.
+                let ssh_wait = orchard_runtime::kloader::SSH_WAITING;
+                if !*left && problem.is_none() && !self.kdfu.ssh_wait && log.last().is_some_and(|l| l == ssh_wait) {
+                    self.kdfu.ssh_wait = true;
+                    out.term.live(None);
+                    out.event(json!({"event": "kdfu", "step": "ssh-wait"}));
+                    out.sub(ssh_wait);
+                    out.term.live_restart(vec![s("Waiting for iOS's SSH server", SUB)]);
+                }
+                if *left && problem.is_none() && !self.kdfu.left {
+                    self.kdfu.left = true;
+                    out.term.live(None);
+                    out.event(json!({"event": "kdfu", "step": "left"}));
+                    out.ok(orchard_flow::for_device("It left iPadOS"));
+                    out.term.live_restart(vec![s("Waiting for it in kDFU mode (up to 10 minutes)", SUB)]);
+                }
+                if let Some(problem) = problem.as_ref().filter(|p| self.kdfu.problem.as_ref() != Some(*p)) {
+                    self.kdfu.problem = Some(problem.clone());
+                    out.term.live(None);
+                    out.event(json!({"event": "kdfu", "step": "failed", "reason": problem}));
+                    out.fail("It didn't get into kDFU mode");
+                    out.sub(problem);
+                    if !out.term.tty {
+                        return Some(finish(out, Exit::Failed, "kdfu", problem));
+                    }
+                    self.offer_retry(out, orchard_flow::for_device("try again, with the iPad in iPadOS"));
+                }
+            }
+            State::KdfuPassword { problem, .. } if first => {
+                out.term.live(None);
+                if let Some(problem) = problem {
+                    out.warn(problem);
+                }
+                self.kdfu.asked += 1;
+                let typed = if self.kdfu.asked <= 3 && out.term.tty {
+                    out.sub("iOS's root password signs in over the cable. Neither a key nor alpine (iOS's default) did.");
+                    out.term.ask(vec![s(format!("  {:<19}", "Root password"), SUB)], true).filter(|p| !p.is_empty())
+                } else {
+                    None
+                };
+                let Some(password) = typed else {
+                    out.event(json!({"event": "needs", "action": "input", "flag": "--ios-password-file"}));
+                    out.fail("iOS turned down its default root password (alpine) and no key signs in. Run again with --ios-password-file FILE (or - for stdin), or add Orchard's key to root's authorized_keys");
+                    return Some(finish(out, Exit::NeedsInput, "needs-input", "--ios-password-file"));
+                };
+                send(Event::EditIosPassword(password));
+                send(Event::Continue);
+            }
+            _ => {}
+        }
+        None
+    }
+
     /// `r` does what the window's button does here; said only on a terminal.
     fn offer_retry(&mut self, out: &mut Out, what: &str) {
         if out.term.tty {
@@ -1280,7 +1560,9 @@ impl Shared {
         }
         if slow && !self.slow_said {
             self.slow_said = true;
-            out.event(json!({"event": "needs", "action": "unlock"}));
+            if orchard_flow::device_locks() {
+                out.event(json!({"event": "needs", "action": "unlock"}));
+            }
             out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. If it shows the Lock Screen or Home Screen and nothing happens, start over."));
             self.offer_retry(out, "start over");
         }
@@ -1318,8 +1600,19 @@ impl Shared {
             self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: true };
             return;
         }
+        // tvOS couldn't be reached (an Apple TV 4K): the power cord out and
+        // back in, the cable connected (the window's 5.22).
+        if flow.power_cord && run.is_none() && matches!(seen, None | Some(UsbMode::Normal)) && !self.trust_said {
+            self.trust_said = true;
+            out.term.live(None);
+            out.event(json!({"event": "needs", "action": "power-cord", "device": device.name, "why": flow.enter_problem}));
+            dfu_block(out, orchard_flow::for_device("Put your iPad in DFU mode"), None, Sequence::Cable, Some(&device.name), wait);
+            self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: false };
+            return;
+        }
         // Locked, or not trusted yet: the installer keeps asking meanwhile.
-        if flow.enter_problem.is_some() && !from_linux && !self.trust_said {
+        // An Apple TV has no Lock Screen to unlock: nothing to say.
+        if flow.enter_problem.is_some() && !from_linux && !self.trust_said && orchard_flow::device_locks() {
             self.trust_said = true;
             out.event(json!({"event": "needs", "action": "unlock"}));
             out.warn(orchard_flow::for_device("Unlock your iPad and tap Trust, so the installer can restart it."));
@@ -1364,6 +1657,8 @@ impl Shared {
                 orchard_flow::for_device("Put your iPad in DFU mode").to_owned(),
                 orchard_flow::for_device(&format!("The installer then starts your iPad to split the storage between iPadOS and {name}.")).to_owned(),
             ),
+            // T.15: the warning above said what happened and what follows.
+            Again::CheckSplit if flow.resume.is_some() => (orchard_flow::for_device("Put your iPad in DFU mode").to_owned(), String::new()),
             Again::CheckSplit => (
                 orchard_flow::for_device("Put your iPad in DFU mode").to_owned(),
                 orchard_flow::for_device("Your iPad restarted while the storage was being split. In DFU mode the installer can check it.").to_owned(),
@@ -1380,7 +1675,9 @@ impl Shared {
                 self.guide(out, &run, |out| {
                     out.term.blank();
                     out.heading(title, None);
-                    out.sub(sub);
+                    if !sub.is_empty() {
+                        out.sub(sub);
+                    }
                 });
             }
             // In a terminal the installer restarts it into recovery mode,
@@ -1388,10 +1685,12 @@ impl Shared {
             None if out.term.tty && seen != Some(UsbMode::Dfu) && !self.guide_ended => {
                 out.term.blank();
                 out.heading(title, None);
-                out.sub(sub);
+                if !sub.is_empty() {
+                    out.sub(sub);
+                }
                 out.term.live_restart(vec![s(orchard_flow::for_device("Restarting your iPad into recovery mode"), SUB)]);
             }
-            None => dfu_block(out, &title, Some(&sub), device.sequence, Some(&device.name), wait),
+            None => dfu_block(out, &title, Some(sub.as_str()).filter(|s| !s.is_empty()), device.sequence, Some(&device.name), wait),
         }
         self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: false };
     }
@@ -1405,14 +1704,14 @@ impl Shared {
         }
         // Other Apple devices on USB: nothing goes on until they're gone, then
         // the current step is shown again.
-        if flow.refusing() {
+        if flow.refusing() && returning_iphone(&flow.state).is_none() {
             if flow.others != self.others_said {
                 self.others_said = flow.others.clone();
                 out.term.live(None);
                 let devices: Vec<_> = flow.others.iter().map(|o| json!({"name": o.name, "mode": o.mode})).collect();
                 // With a device named (--ecid, --location) and not there,
                 // what is connected is only not it.
-                let absent = self.named && flow.state.device().is_none();
+                let absent = self.named.is_some() && flow.state.device().is_none();
                 // Nothing but devices that other work holds: this run waits
                 // for that to finish.
                 let in_use = flow.in_use();
@@ -1422,10 +1721,10 @@ impl Shared {
                     (false, false) => "disconnect-others",
                 };
                 out.event(json!({"event": "needs", "action": action, "devices": devices}));
-                out.warn(match (&in_use, absent) {
-                    (Some(said), _) => said.title,
-                    (None, true) => "The device you named is not connected",
-                    (None, false) => orchard_flow::SEVERAL_TITLE,
+                out.warn(match (&in_use, &self.named) {
+                    (Some(said), _) => said.title.to_owned(),
+                    (None, Some(named)) if absent => format!("The device {named} names is not among these"),
+                    _ => orchard_flow::SEVERAL_TITLE.to_owned(),
                 });
                 for other in &flow.others {
                     out.sub(format!("{} · {}", other.name, other.mode));
@@ -1434,7 +1733,7 @@ impl Shared {
                     out.sub(said.hint.clone());
                     out.term.live_restart(vec![s("Waiting for it to be free", SUB)]);
                 } else if absent {
-                    out.sub("Connect the one --ecid or --location names; orchard devices lists what is there.");
+                    out.sub("Connect it, or check the number: orchard devices lists the ECIDs (hex; ideviceinfo's decimal UniqueChipID works too).");
                     out.term.live_restart(vec![s("Waiting for the named device", SUB)]);
                 } else {
                     out.sub(self.unplug_hint());
@@ -1473,7 +1772,7 @@ impl Shared {
                     Phase::Ready { again, problem } => (*again, problem.clone()),
                     _ => (false, None),
                 };
-                out.event(json!({"event": "recovery", "phase": phase_name(&run.phase), "device": run.device.name, "seconds": run.phase.timer().map(|(_, d)| d.as_secs()), "again": again, "problem": problem}));
+                out.event(json!({"event": "recovery", "phase": phase_name(&run.phase), "device": run.device.name, "seconds": run.timer().map(|(_, d)| d.as_secs()), "again": again, "problem": problem}));
             }
             Some(_) => {}
             None => self.phase_said = None,
@@ -1604,13 +1903,24 @@ fn local_platform(layer: &orchard_build::layer::Layer) -> Platform {
     }
 }
 
+/// Install tools made on this computer, as the runtime installs them: for
+/// the root architecture they were made for.
+fn local_install_tools(tools: &orchard_build::install_tools::InstallTools) -> (bool, Receipt) {
+    let receipt = Receipt { url: format!("file://{}", tools.file.display()), bytes: tools.bytes, sha256: tools.sha256.clone(), expanded_bytes: None };
+    (tools.arm(), receipt)
+}
+
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let answers = answers(args);
-    // A kernel of the person's own is built before the terminal is taken
-    // over: the recipes print to stderr as they do for `build`, and stdout
-    // stays the events'.
-    let built = match (&answers, &args.kernel) {
-        (Ok(_), Some(tree)) => Some(super::build::platform_layer(global, args.device.as_deref(), tree)),
+    let tools_from = install_tools_from(args.install_tools, args.kernel.is_some(), global.data.as_deref());
+    // A kernel of the person's own, and install tools from a checkout, are
+    // built before the terminal is taken over: the recipes print to stderr
+    // as they do for `build`, and stdout stays the events'.
+    let local_tools = tools_from == Ok(ToolsFrom::Checkout);
+    let built = match (&answers, &tools_from) {
+        (Ok(_), Ok(_)) if args.kernel.is_some() || local_tools => {
+            Some(super::build::local_parts(global, args.device.as_deref(), args.kernel.as_deref(), local_tools))
+        }
         _ => None,
     };
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
@@ -1621,13 +1931,26 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             return finish(&mut out, Exit::Usage, "usage", &message);
         }
     };
+    if let Err(e) = &tools_from {
+        out.fail(e);
+        return finish(&mut out, Exit::Usage, "usage", e);
+    }
+    // After the account's secrets: with - for both, iOS's password is the
+    // next line of stdin.
+    if let Err(e) = args.kdfu.apply() {
+        out.fail(&e);
+        return finish(&mut out, Exit::Usage, "usage", &e);
+    }
+    // --split is the consent to shrink iOS's storage, on the 32-bit boards too.
+    orchard_runtime::kloader::set_shrink_allowed(args.split.is_some());
     // The cache's lock comes with the layer and is held to the end: the
     // layer is read from the cache while the system is installed.
-    let (kernel, _layer_kept) = match built {
-        None => (None, None),
-        Some(Ok((layer, kept))) => (Some(layer), Some(kept)),
-        Some(Err(e)) => {
-            out.fail(format!("Couldn't build the kernel: {}", e.message));
+    let (kernel, local_tools, _layer_kept) = match built {
+        None => (None, None, None),
+        Some(Ok((local, kept))) => (local.layer, local.install_tools, Some(kept)),
+        Some(Err((step, e))) => {
+            let what = if step == "kernel" { "the kernel" } else { "the install tools" };
+            out.fail(format!("Couldn't build {what}: {}", e.message));
             if let Some(hint) = &e.hint {
                 out.sub(hint);
             }
@@ -1637,12 +1960,22 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 orchard_cache::Code::Network => Exit::Network,
                 _ => Exit::Failed,
             };
-            return finish(&mut out, exit, "kernel", &e.to_string());
+            return finish(&mut out, exit, step, &e.to_string());
         }
     };
+    // An install starts from the device's own iOS: a device that runs
+    // m1n1's proxy (where a start ended) or the installed system goes back
+    // there first, instead of the run waiting for someone to restart it.
+    if args.disk.is_none() && !args.demo {
+        if let Some(usb) = running_ours(global) {
+            if let Some(code) = restart_running(global, &mut out, &usb, "the install") {
+                return code;
+            }
+        }
+    }
     catch_interrupts();
     // The orchard given, from the start (Options sent later can't change it).
-    let given = flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
+    let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
     let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
     // A system by its name: which of its channels, asked where it has more than one.
     let system = named_system(args).map(|id| {
@@ -1657,7 +1990,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, first) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -1681,10 +2014,24 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     if let (Some(layer), Some(tree)) = (&kernel, &args.kernel) {
         out.muted(format!("With kernel {} from {}, for {}", layer.kernel_release, tree.display(), layer.platform));
     }
+    // Which install tools the install system gets, said either way.
+    match &local_tools {
+        Some(tools) => {
+            out.event(json!({"event": "install_tools", "source": "checkout", "checkout": tools.checkout.display().to_string(),
+                "commit": tools.commit, "changed": tools.changed, "architecture": tools.architecture,
+                "file": tools.file.display().to_string(), "sha256": tools.sha256}));
+            out.muted(format!("Install tools from {} ({}, sha256 {})", tools.origin(), tools.file.display(), &tools.sha256[..12]));
+        }
+        None => {
+            let published = release.install_tools.as_ref().map(|r| r.url.rsplit_once('/').map_or(r.url.as_str(), |(base, _)| base).to_owned());
+            out.event(json!({"event": "install_tools", "source": "published", "from": published}));
+            out.muted(format!("Install tools published with {}", published.as_deref().unwrap_or("the chosen Orchard")));
+        }
+    }
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    match flow_options(args.access.as_deref(), &args.tool, args.orchard.as_ref(), args.busy_cpu) {
+    match flow_options(args.access.as_deref(), args.boot.as_deref().or(args.short.route()), &args.tool, args.orchard.as_ref(), args.busy_cpu, !args.kdfu.no_kloader) {
         Ok(Some(options)) => send(Event::SetOptions(options)),
         Ok(None) => {}
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
@@ -1698,6 +2045,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // --apple-password-file, read when the sign-in asks.
     let mut apple_password = args.apple_password_file.as_ref().map(read_secret);
     let mut split_done = false;
+    // The reason a split was refused, as last said (it is asked again after it),
+    // and whether "unlock your iPad" was said.
+    let mut split_problem_said: Option<String> = None;
+    let mut locked_said = false;
     // The system snapshot: whether its removal was offered, the one being
     // removed (its name) while the companion works on it, and whether the
     // iPadOS line was said.
@@ -1717,6 +2068,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut writing_at: Option<Instant> = None;
     let mut download_shown: Option<String> = None;
     let mut reported = 0u8;
+    // The split's percent said last without a terminal (every 10).
+    let mut split_reported: Option<u32> = None;
     let mut step_said: Option<String> = None;
     let mut ssh_chosen = false;
     let mut slow_said = false;
@@ -1828,9 +2181,55 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             ipados_said = false;
             split_done = false;
         }
+        // Locked since it started: the iPad's copy of a split can't be read yet.
+        let locked = matches!(flow.split_check, Some(orchard_flow::SplitCheck::Locked)) && matches!(flow.state, State::Found { .. });
+        if locked && !locked_said {
+            out.term.live(None);
+            out.warn(orchard_flow::for_device("Unlock your iPad and tap Trust."));
+        }
+        locked_said = locked;
         match &flow.state {
             State::Connect | State::Several { .. } | State::Unsupported { .. } | State::ChooseSystem { .. } => {}
+            // T.15: the split a restart interrupted, continued once the helper runs again.
+            State::SplitInterrupted { device, record } => {
+                if first {
+                    let app_helper = flow.helper().is_some_and(orchard_flow::Helper::is_app);
+                    out.term.live(None);
+                    out.term.blank();
+                    out.warn(orchard_flow::for_device("Your iPad restarted while the storage was being split"));
+                    out.para(orchard_flow::for_device(&orchard_flow::resume::interrupted_terminal_text(record, app_helper, &name)));
+                    out.event(json!({"event": "split-interrupted", "omarchy_gb": record.omarchy_gb(), "restarts": record.restarts_now(), "helper_app": app_helper}));
+                    if app_helper {
+                        out.term.live_restart(vec![s(orchard_flow::for_device("Waiting for Orchard Installer on your iPad…"), SUB)]);
+                    } else {
+                        let _ = device;
+                        send(Event::Continue);
+                    }
+                }
+            }
+            // T.15b: stopped after restarts at the same step.
+            State::SplitStopped { record, .. } => {
+                if first {
+                    out.term.live(None);
+                    out.term.blank();
+                    out.fail("The storage couldn't be split");
+                    let text = orchard_flow::resume::stopped_text(record, false, orchard_flow::resume::LogWord::Send, &name);
+                    out.para(orchard_flow::for_device(&text));
+                    if let Some(step) = record.step_text() {
+                        out.muted(step);
+                    }
+                    out.term.blank();
+                    send(Event::Quit);
+                    std::thread::sleep(Duration::from_secs(1));
+                    return finish(&mut out, Exit::Failed, "split-restarts", "the iPad restarted twice at the same point while iPadOS was shrinking");
+                }
+            }
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
+            State::EnteringKdfu { .. } | State::KdfuPassword { .. } => {
+                if let Some(code) = shared.kdfu(&mut out, &flow.state, &flow.start_log, first, &send) {
+                    return code;
+                }
+            }
             State::HelperInstalling { .. } => {
                 if first {
                     sign_in = Asked::default();
@@ -1978,10 +2377,13 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                     // --split or --no-split, else chosen here; without a
                     // terminal nothing is resized.
+                    // Into kDFU from its own iOS: no helper makes room there.
+                    let kdfu = orchard_flow::rules::kdfu_from_ios(&flow.options, device, *mode);
                     let resize = match resize_chosen {
                         Some(resize) => resize,
                         // A disk file: the device's storage isn't touched.
                         None if args.disk.is_some() => false,
+                        None if kdfu => false,
                         None if args.split.is_some() => true,
                         None if args.no_split || !out.term.tty => false,
                         None => {
@@ -2018,6 +2420,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         }
                     }
                     match (*mode, resize) {
+                        _ if kdfu => send(Event::Continue),
                         // In pwned DFU mode the install comes next; making
                         // room needs iPadOS first.
                         (UsbMode::PwnedDfu, true) => send(Event::MakeRoom),
@@ -2067,6 +2470,22 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                     split_done = false;
                 }
+                // The split was refused or stopped (no restart): say why, then
+                // ask again; with the size given on the command line, stop.
+                if flow.split_problem.is_some() && flow.split_problem != split_problem_said {
+                    split_problem_said = flow.split_problem.clone();
+                    let why = flow.split_problem.clone().unwrap_or_default();
+                    out.term.live(None);
+                    out.fail(orchard_flow::for_device("Your iPad didn't split the storage"));
+                    out.para(&why);
+                    out.event(json!({"event": "split-refused", "message": why}));
+                    if args.split.is_some() || !out.term.tty {
+                        send(Event::Quit);
+                        std::thread::sleep(Duration::from_secs(1));
+                        return finish(&mut out, Exit::Failed, "split-refused", &why);
+                    }
+                    split_done = false;
+                }
                 if !split_done {
                     split_done = true;
                     out.term.live(None);
@@ -2075,7 +2494,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.ok(orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"));
                     }
                     let max = layout.max_omarchy_gb();
-                    let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "held_gb": s.held_gb, "removable": s.removable, "runs_from": s.runs_from, "max_gb_without": layout.max_omarchy_gb_without_snapshot()}));
+                    let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "frees_gb": s.frees_gb, "removable": s.removable, "runs_from": s.runs_from, "reason": s.reason}));
                     out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "ipados_floor_gb": layout.ipados_kept_gb(), "snapshot": snapshot, "suggested_gb": omarchy_gb, "min_gb": MIN_OMARCHY_GB, "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
                     let shown = args.split.flatten().map(|g| g.min(max)).unwrap_or(*omarchy_gb);
                     split_overview(&mut out, layout, shown, &name);
@@ -2084,14 +2503,17 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     // scripts; without a terminal and either, it stays.
                     if let Some((_, offer)) = layout.snapshot_offer().filter(|_| !snapshot_offered) {
                         snapshot_offered = true;
-                        snapshot_note(&mut out, layout, offer, &name);
+                        snapshot_note(&mut out, layout, offer);
                         let (question, act) = match offer {
                             orchard_flow::SnapshotOffer::Remove => ("  Remove the snapshot? Type ", " to remove it, or press Enter to keep it: "),
                             orchard_flow::SnapshotOffer::RestartAndRemove => ("  Restart and remove it? Type ", " to restart, or press Enter to keep it: "),
+                            // Nothing to ask: the note said why it stays.
+                            orchard_flow::SnapshotOffer::Kept => ("", ""),
                         };
-                        let approved = args.remove_snapshot
+                        let approved = offer != orchard_flow::SnapshotOffer::Kept
+                            && (args.remove_snapshot
                             || args.yes
-                            || out.term.ask(vec![s(question, FG), s("yes", BLUE), s(act, FG)], false).is_some_and(|a| matches!(a.trim(), "yes" | "y" | "Y" | "YES" | "Yes"));
+                            || out.term.ask(vec![s(question, FG), s("yes", BLUE), s(act, FG)], false).is_some_and(|a| matches!(a.trim(), "yes" | "y" | "Y" | "YES" | "Yes")));
                         if approved {
                             let restart = offer == orchard_flow::SnapshotOffer::RestartAndRemove;
                             out.event(json!({"event": if restart { "restart-remove-snapshot" } else { "remove-snapshot" }}));
@@ -2103,15 +2525,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.fail(orchard_flow::for_device(&format!("{name} needs at least {MIN_OMARCHY_GB} GB, and iPadOS can spare {max} GB right now")).to_owned());
                         match orchard_flow::no_room_hint(layout) {
                             Some(hint) => out.para(&hint),
-                            // Kept snapshot: what removing it would give, no
-                            // option to learn (the question was the offer).
-                            None => {
-                                let mut text = orchard_flow::snapshot_title(layout) + ".";
-                                if let Some(gb) = layout.max_omarchy_gb_without_snapshot().filter(|&gb| gb > max) {
-                                    text.push_str(orchard_flow::for_device(&format!(" Without it iPadOS can give {name} up to {gb} GB.")));
-                                }
-                                out.para(&text);
-                            }
+                            // A kept snapshot: its title (the note above said
+                            // the rest; the question was the offer).
+                            None => out.para(&(orchard_flow::snapshot_title(layout) + ".")),
                         }
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));
@@ -2156,7 +2572,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                 }
             }
-            State::Splitting { omarchy_gb, link, .. } => {
+            State::Splitting { omarchy_gb, link, progress, .. } => {
                 if first {
                     let (grow, ipados) = match &split_layout {
                         Some((l, gb)) => (l.total_gb.saturating_sub(*gb) > l.ipados_gb, l.total_gb.saturating_sub(*gb)),
@@ -2164,13 +2580,30 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     };
                     out.term.blank();
                     out.heading("Splitting the storage", None);
-                    out.sub(if grow { orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned() } else { orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB. This can take around 30 minutes.")).to_owned() });
+                    out.sub(match flow.continuing {
+                        // A split a restart interrupted, at the approved size.
+                        Some(gb) => orchard_flow::for_device(&format!("Continuing after a restart: iPadOS is shrinking to {gb} GB.")).to_owned(),
+                        None if grow => orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned(),
+                        None => orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB.")).to_owned(),
+                    });
                     out.term.blank();
                     out.warn(orchard_flow::for_device("Keep your iPad connected and leave it alone."));
                     out.sub("It may freeze or look idle for a long time. That doesn't mean it's finished or failed.");
                     out.term.blank();
                     out.term.line(vec![s("  ✓ ", GREEN), s("Check storage", MUTED)]);
                     out.term.live_restart(vec![s(if grow { orchard_flow::for_device("Grow iPadOS") } else { orchard_flow::for_device("Shrink iPadOS") }, FG), s(format!("  {name} gets {omarchy_gb} GB"), MUTED)]);
+                }
+                // How far the shrink has got, once the companion said (T.4b).
+                if let Some(p) = progress {
+                    out.term.live(Some(shrink_line(orchard_flow::for_device("Shrink iPadOS"), p)));
+                    let percent = p.percent();
+                    if split_reported.is_none_or(|r| percent >= r + 10) {
+                        split_reported = Some(percent / 10 * 10);
+                        out.event(json!({"event": "progress", "split_percent": percent, "released_bytes": p.released_bytes(), "total_bytes": p.total_bytes()}));
+                        if !out.term.tty {
+                            out.sub(format!("{} {percent}% · {}", orchard_flow::for_device("Shrink iPadOS"), p.released_text()));
+                        }
+                    }
                 }
                 if matches!(link, Link::Lost) && !lost_said {
                     lost_said = true;
@@ -2361,8 +2794,16 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 out.term.live(None);
                 out.term.blank();
                 out.fail(format!("{name} couldn't be installed"));
-                out.sub(orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched."));
-                out.muted(&why);
+                if let Some(phone) = returning_iphone(&flow.state) {
+                    out.sub(PARTLY_WRITTEN);
+                    out.muted(&why);
+                    IosReturn::Waiting.say(&mut out);
+                    let limit = (args.wait != 0).then(|| Duration::from_secs(args.wait));
+                    wait_for_ios(&rx, &phone.id, limit).say(&mut out);
+                } else {
+                    out.sub(orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched."));
+                    out.muted(&why);
+                }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
             }
             State::Starting { .. } => {
@@ -2551,20 +2992,379 @@ fn secret_pair(out: &mut Out, label: &str, again: &str, flag: &str, given: Optio
     }
 }
 
+fn choose_entry(out: &mut Out, args: &LaunchArgs, entries: &[orchard_flow::Entry], selected: usize) -> Result<usize, ExitCode> {
+    out.term.live(None);
+    out.event(json!({"event": "systems", "entries": entries.iter().map(|e| json!({"id": e.id, "title": e.title, "kernel": e.kernel, "default": e.default})).collect::<Vec<_>>()}));
+    let count = entries.len();
+    if args.list {
+        out.term.blank();
+        for e in entries {
+            out.term.line(vec![s(format!("  {:<24} ", e.id), BLUE), s(format!("{:<16} {:<10}", e.title, e.kernel), FG), s(if e.default { " default" } else { "" }, GREEN)]);
+        }
+        return Err(finish(out, Exit::Done, "done", ""));
+    }
+    if entries.is_empty() {
+        out.fail("No installed system was found");
+        return Err(finish(out, Exit::Failed, "nothing-installed", "no installed system"));
+    }
+    let index = match &args.entry {
+        Some(id) => match entries.iter().position(|e| &e.id == id) {
+            Some(i) => i,
+            None => {
+                out.fail(format!("No boot entry {id}; orchard launch --list shows them"));
+                return Err(finish(out, Exit::Usage, "usage", "unknown entry"));
+            }
+        },
+        None if count == 1 => 0,
+        // Without a terminal the default starts, as the device
+        // does by itself.
+        None if !out.term.tty => selected,
+        None => {
+            out.term.blank();
+            out.heading("Choose a system", None);
+            let rows: Vec<Vec<Span>> = entries
+                .iter()
+                .map(|e| vec![s(format!("{:<18}", e.title), FG), s(format!("{:<10}", e.kernel), MUTED), s(if e.default { "default" } else { "" }, GREEN)])
+                .collect();
+            match out.term.pick(&rows, selected, "↑ ↓ choose · Enter start · Esc leave") {
+                Some(index) => index,
+                None => {
+                    out.muted(orchard_flow::for_device("Nothing started. To start a system, put your iPad in DFU mode and run this again."));
+                    return Err(finish(out, Exit::Interrupted, "interrupted", "left the list"));
+                }
+            }
+        }
+    };
+    Ok(index)
+}
+
+/// `--from-proxy`: the device waits in m1n1's proxy already.
+fn launch_connected(global: &Global, args: &LaunchArgs, out: &mut Out) -> Option<ExitCode> {
+    let usb = match running_ours(global) {
+        Some(usb) if usb.mode == orchard_usb::Mode::M1n1 => usb,
+        _ => {
+            let e = "no device in m1n1's proxy on USB (orchard devices lists what is there)";
+            out.fail(e);
+            return Some(finish(out, Exit::NoDevice, "proxy", e));
+        }
+    };
+    parked(args, out, &usb)
+}
+
+/// The one device the run means (all of them without --ecid or --location)
+/// that runs something of ours already: m1n1's proxy, where an earlier
+/// start ended, or the installed system. None when there is not exactly one.
+fn running_ours(global: &Global) -> Option<orchard_usb::Device> {
+    use orchard_usb::{Mode, System};
+    let listed = orchard_usb::list().ok()?;
+    let selector = global.device.selector(None);
+    let named = global.device.ecid.is_some() || global.device.location.is_some();
+    let apple: Vec<&orchard_usb::Device> = listed.iter().filter(|d| orchard_usb::apple_device(d) && selector.matches(d)).collect();
+    // Without a device named, only a lone device is the one meant.
+    if !named && apple.len() != 1 {
+        return None;
+    }
+    let ours: Vec<&orchard_usb::Device> =
+        apple.into_iter().filter(|d| d.mode == Mode::M1n1 || (d.mode == Mode::Linux && d.system == Some(System::Installed))).collect();
+    match ours[..] {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// Waits up to `limit` for the device at `location` to leave USB in `mode`
+/// (a restart under way).
+fn wait_gone(location: &str, mode: orchard_usb::Mode, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        match orchard_usb::list() {
+            Ok(listed) if !listed.iter().any(|d| d.location == location && d.mode == mode) => return true,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    false
+}
+
+/// A device waiting in m1n1's proxy (an earlier start ended there, or
+/// `--from-proxy`): the entry starts from it where the m1n1 that runs can
+/// start it. Otherwise the device restarts into its own iOS and None lets
+/// the launch go on from there, with an m1n1 that can; where there is
+/// nothing to start it restarts too and the run ends.
+fn parked(args: &LaunchArgs, out: &mut Out, usb: &orchard_usb::Device) -> Option<ExitCode> {
+    use orchard_runtime::launcher;
+    out.ok("The device waits in m1n1's proxy (where an earlier start ended)");
+    let restart_from = |out: &mut Out, why: &str| {
+        out.sub(format!("{why}: restarting it into its own system; the launch goes on from there."));
+        launcher::restart_at(usb);
+        wait_gone(&usb.location, orchard_usb::Mode::M1n1, Duration::from_secs(15));
+    };
+    if args.m1n1.is_some() || args.index.is_some() {
+        restart_from(out, "Another m1n1 was asked for");
+        return None;
+    }
+    let (mut manager, entries) = match launcher::list_connected(usb, Some("the m1n1 already running")) {
+        Ok(listed) => listed,
+        Err(e) => {
+            out.warn(&e);
+            restart_from(out, "It can't start the system");
+            return None;
+        }
+    };
+    if entries.is_empty() {
+        launcher::restart(&mut manager);
+        out.fail(orchard_flow::for_device("Nothing to start on this iPad"));
+        out.sub("No installed system was found on it. Install one first. It restarts into its own system.");
+        return Some(finish(out, Exit::Failed, "nothing-installed", "no installed system"));
+    }
+    let default = entries.iter().position(|entry| entry.default).unwrap_or(0);
+    let index = match choose_entry(out, args, &entries, default) {
+        Ok(index) => index,
+        Err(status) => {
+            // --list leaves it where it is: --from-proxy --entry ID starts one.
+            if !args.list {
+                launcher::restart(&mut manager);
+            }
+            return Some(status);
+        }
+    };
+    let entry = &entries[index];
+    if let Err(e) = manager.start(&entry.id) {
+        launcher::restart(&mut manager);
+        out.fail(e.to_string());
+        out.sub("It restarts into its own system.");
+        return Some(finish(out, Exit::Failed, "boot", &e.to_string()));
+    }
+    out.event(json!({"event": "done", "started": entry.title}));
+    out.ok(format!("Starting {}", entry.title));
+    Some(finish(out, Exit::Done, "done", ""))
+}
+
+/// The installed system runs on the device already. A plain launch is done;
+/// one that names an entry (or lists them) restarts the system into iOS
+/// first, over SSH, and None lets it go on from there.
+fn linux_running(global: &Global, args: &LaunchArgs, out: &mut Out, usb: &orchard_usb::Device) -> Option<ExitCode> {
+    if args.entry.is_none() && !args.list {
+        out.event(json!({"event": "done", "running": orchard_flow::system_name()}));
+        out.ok(format!("{} is running on it already", orchard_flow::system_name()));
+        out.sub("To start another entry: orchard launch --entry ID (it restarts the system first).");
+        return Some(finish(out, Exit::Done, "done", ""));
+    }
+    restart_running(global, out, usb, "the launch")
+}
+
+/// Takes a device that runs something of ours back to its own iOS before a
+/// run that starts from there: m1n1's proxy through its restart, the
+/// installed system with `sudo systemctl reboot` over SSH. None when it
+/// restarts and `what` goes on; else the run ends with why.
+fn restart_running(global: &Global, out: &mut Out, usb: &orchard_usb::Device, what: &str) -> Option<ExitCode> {
+    if usb.mode == orchard_usb::Mode::M1n1 {
+        out.ok(format!("The device waits in m1n1's proxy: restarting it into iOS; {what} goes on from there"));
+        orchard_runtime::launcher::restart_at(usb);
+        wait_gone(&usb.location, orchard_usb::Mode::M1n1, Duration::from_secs(15));
+        return None;
+    }
+    out.warn(format!("{} is running on it: restarting it into iOS first", orchard_flow::system_name()));
+    let failed = |out: &mut Out, why: &str| {
+        out.fail(format!("It could not be restarted: {why}"));
+        out.sub("Restart it from its menu, then run this again.");
+        Some(finish(out, Exit::Failed, "linux-running", why))
+    };
+    if let Err(why) = restart_linux(global, out.term.tty) {
+        return failed(out, &why);
+    }
+    if !wait_gone(&usb.location, orchard_usb::Mode::Linux, Duration::from_secs(90)) {
+        return failed(out, "it did not restart within 90 s");
+    }
+    out.ok(format!("It restarts; {what} goes on once iOS is up"));
+    None
+}
+
+/// `sudo systemctl reboot` on the installed system, as the user its install
+/// let this computer sign in as. At a terminal sudo may ask for that user's
+/// password; without one it must not need it.
+fn restart_linux(global: &Global, tty: bool) -> Result<(), String> {
+    let cache = orchard_cache::store::Store::open(global.cache.as_deref()).map_err(|e| e.to_string())?.dir().to_owned();
+    let reach = orchard_remote::Reach { device: global.device.selector(None), ..Default::default() };
+    let argv = orchard_remote::connect(&cache, &reach).map_err(|e| e.to_string())?;
+    let (address, options) = argv.split_last().expect("ssh and its address");
+    let mut ssh = std::process::Command::new(&options[0]);
+    ssh.args(&options[1..]);
+    if tty {
+        ssh.arg("-t").arg(address).arg("sudo systemctl reboot");
+    } else {
+        ssh.arg(address).arg("sudo -n systemctl reboot");
+    }
+    // The connection drops as the system goes down: no status to trust.
+    let status = ssh.status().map_err(|e| format!("ssh: {e}"))?;
+    match status.code() {
+        Some(0) | Some(255) | None => Ok(()),
+        Some(1) if !tty => Err("sudo needs a password; run this at a terminal".into()),
+        Some(code) => Err(format!("sudo systemctl reboot ended with status {code}")),
+    }
+}
+
+/// What a launch that names no device (--ecid, --location) finds on USB:
+/// every Apple device, in whatever state it is (iOS, DFU or kDFU, recovery,
+/// Pongo, m1n1, a running system).
+#[derive(Debug)]
+enum OnUsb {
+    Nothing,
+    One(orchard_usb::Device),
+    Several(Vec<orchard_usb::Device>),
+}
+
+fn on_usb(listed: &[orchard_usb::Device]) -> OnUsb {
+    let mut apple: Vec<orchard_usb::Device> = listed.iter().filter(|d| orchard_usb::apple_device(d)).cloned().collect();
+    match apple.len() {
+        0 => OnUsb::Nothing,
+        1 => OnUsb::One(apple.remove(0)),
+        _ => OnUsb::Several(apple),
+    }
+}
+
+/// A device as the "more than one device" list shows it before any is
+/// asked anything: its USB name, what it runs, its port and ECID where USB
+/// says it.
+fn usb_line(d: &orchard_usb::Device) -> String {
+    let name = d.product.clone().filter(|p| !p.is_empty() && !p.starts_with("Apple Mobile Device")).unwrap_or_else(|| "Apple device".into());
+    let mode = match d.mode {
+        orchard_usb::Mode::Normal => "ios",
+        mode => mode.as_str(),
+    };
+    let mut line = format!("{name} · {mode} · at {}", d.location);
+    if let Some(ecid) = &d.identity.ecid {
+        line.push_str(&format!(" · ECID {}", orchard_usb::ecid_key(ecid)));
+    }
+    line
+}
+
+/// Before any device is touched or held: the one Apple device a launch
+/// that names none is for. From then on the run is for that device alone,
+/// at its USB port (the same through all its modes): a device that shows up
+/// or changes state elsewhere is neither taken nor waited for. With several
+/// on USB the run ends at once, touching none and holding none: it can't
+/// know which is meant, and one that left USB for a moment (restarting, or
+/// worked on by other work) must not make another the only one.
+/// Ok(None): USB can't be listed here; the flow says why.
+fn one_device(out: &mut Out, wait: u64) -> Result<Option<String>, ExitCode> {
+    let since = Instant::now();
+    let mut connect_said = false;
+    // The lone device and since when it has been alone: it counts once it
+    // stays so for a moment (a second one may be coming up with it).
+    let mut alone: Option<(String, Instant)> = None;
+    loop {
+        if INTERRUPTS.load(Ordering::SeqCst) > 0 {
+            return Err(finish(out, Exit::Interrupted, "interrupted", "Ctrl-C"));
+        }
+        let listed = match orchard_usb::list() {
+            Ok(listed) => listed,
+            Err(_) => return Ok(None),
+        };
+        match on_usb(&listed) {
+            OnUsb::Several(devices) => {
+                out.term.live(None);
+                let shown: Vec<_> = devices
+                    .iter()
+                    .map(|d| json!({"name": d.product, "mode": d.mode.as_str(), "location": d.location, "ecid": d.identity.ecid.as_deref().map(orchard_usb::ecid_key)}))
+                    .collect();
+                out.event(json!({"event": "needs", "action": "name-device", "devices": shown}));
+                out.warn(orchard_flow::SEVERAL_TITLE);
+                for d in &devices {
+                    out.sub(usb_line(d));
+                }
+                out.sub("Orchard can't tell which one is meant, so it touches none of them.");
+                out.sub("Name it: orchard launch --ecid ECID (orchard devices lists them; --location works too), or unplug the others and run this again.");
+                return Err(finish(out, Exit::NeedsInput, "several-devices", "more than one device connected; name one with --ecid"));
+            }
+            OnUsb::One(d) => match &alone {
+                Some((at, from)) if *at == d.location && from.elapsed() >= Duration::from_secs(1) => return Ok(Some(d.location)),
+                Some((at, _)) if *at == d.location => {}
+                _ => alone = Some((d.location, Instant::now())),
+            },
+            OnUsb::Nothing => {
+                alone = None;
+                if !connect_said && since.elapsed() > Duration::from_millis(1500) {
+                    connect_said = true;
+                    out.event(json!({"event": "needs", "action": "connect"}));
+                    out.term.blank();
+                    out.heading("Connect your device", None);
+                    out.sub("Plug your iPad or iPhone into this computer with a USB cable. Then unlock it and tap Trust.");
+                    out.term.live_restart(vec![s("Looking for a device", SUB)]);
+                }
+                if wait > 0 && since.elapsed() > Duration::from_secs(wait) {
+                    out.fail("No device showed up in time");
+                    return Err(finish(out, Exit::NoDevice, "timeout", "no device"));
+                }
+            }
+        }
+        out.term.tick();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     if let Some(file) = &args.disk {
         return super::disk_launch::launch(global, args, file.as_deref());
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
+    if let Err(e) = args.kdfu.apply() {
+        out.fail(&e);
+        return finish(&mut out, Exit::Usage, "usage", &e);
+    }
+    out.term.line(vec![s("Orchard", TITLE)]);
+    // No device named: the one on USB, found before any is touched, and
+    // the run is for it alone from here on, as with --location.
+    let pinned;
+    let global = if args.demo || global.device.ecid.is_some() || global.device.location.is_some() {
+        global
+    } else {
+        catch_interrupts();
+        let found = one_device(&mut out, args.wait);
+        // Ctrl-C works as before for what follows until the flow starts.
+        // SAFETY: restores the default disposition.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+        match found {
+            Err(code) => return code,
+            Ok(None) => global,
+            Ok(Some(location)) => {
+                out.term.live(None);
+                out.muted(format!("One device is connected (at {location}): this run works on it alone."));
+                out.event(json!({"event": "device", "location": location}));
+                pinned = Global {
+                    json: global.json,
+                    data: global.data.clone(),
+                    cache: global.cache.clone(),
+                    device: crate::args::DeviceArgs { ecid: None, location: Some(location) },
+                };
+                &pinned
+            }
+        }
+    };
+    if args.from_proxy {
+        if let Some(code) = launch_connected(global, args, &mut out) {
+            return code;
+        }
+    } else if let Some(usb) = (!args.demo).then(|| running_ours(global)).flatten() {
+        // Started already, or parked in m1n1's proxy by a start that ended
+        // there: go on from it, or take it back to iOS and go on from there.
+        let ended = match usb.mode {
+            orchard_usb::Mode::M1n1 => parked(args, &mut out, &usb),
+            _ => linux_running(global, args, &mut out, &usb),
+        };
+        if let Some(code) = ended {
+            return code;
+        }
+    }
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options::default()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
             return finish(&mut out, Exit::Failed, "start", &e);
         }
     };
-    out.term.line(vec![s("Orchard", TITLE)]);
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
@@ -2573,7 +3373,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         // starts only the entry it names.
         send(Event::AskEntry);
     }
-    if let Ok(Some(options)) = flow_options(None, &args.tool, None, args.busy_cpu) {
+    if let Ok(Some(options)) = flow_options(None, args.boot.as_deref().or(args.short.route()), &args.tool, None, args.busy_cpu, !args.kdfu.no_kloader) {
         send(Event::SetOptions(options));
     }
     let mut shared = Shared::new(App::Launcher, args.wait, global);
@@ -2628,6 +3428,11 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
             // Getting there is the person's: launch only waits, up to
             // ORCHARD_PWNED_DFU_SECONDS, or not at all with --no-wait.
+            State::EnteringKdfu { .. } | State::KdfuPassword { .. } => {
+                if let Some(code) = shared.kdfu(&mut out, &flow.state, &flow.start_log, first, &send) {
+                    return code;
+                }
+            }
             State::WaitPwned { .. } => {
                 if first {
                     out.term.live(None);
@@ -2639,44 +3444,31 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                     pwned_since = Some(Instant::now());
                 }
             }
+            // A board that enters kDFU from its own iOS would only go round
+            // again (kloader, kDFU, the same failure): the run ends with the
+            // reason, the device back in iOS where Orchard can take it there.
+            State::DfuAgain { device, why: Again::Retry | Again::RetryPrepare, .. } if device.routes.kdfu => {
+                out.term.live(None);
+                let why = flow.start_problem.clone().unwrap_or_else(|| "the start did not finish".into());
+                out.fail(format!("Starting {} didn't work", orchard_flow::system_name()));
+                out.sub(&why);
+                match back_to_ios(global, &device.id.0) {
+                    Some(said) => out.sub(said),
+                    None => out.sub(format!("Restart it normally: {}.", orchard_flow::restart_steps(device.sequence))),
+                }
+                return finish(&mut out, Exit::Failed, "start-failed", &why);
+            }
             State::DfuAgain { device, why, .. } => shared.dfu_again(&mut out, &flow, device, *why, "", args.wait, first),
             State::ChooseEntry { entries, selected, .. } if !chosen => {
-                out.term.live(None);
-                out.event(json!({"event": "systems", "entries": entries.iter().map(|e| json!({"id": e.id, "title": e.title, "kernel": e.kernel, "default": e.default})).collect::<Vec<_>>()}));
-                let count = entries.len();
-                if args.list {
-                    out.term.blank();
-                    for e in entries {
-                        out.term.line(vec![s(format!("  {:<24} ", e.id), BLUE), s(format!("{:<16} {:<10}", e.title, e.kernel), FG), s(if e.default { " default" } else { "" }, GREEN)]);
-                    }
-                    return finish(&mut out, Exit::Done, "done", "");
-                }
-                let index = match &args.entry {
-                    Some(id) => match entries.iter().position(|e| &e.id == id) {
-                        Some(i) => i,
-                        None => {
-                            out.fail(format!("No boot entry {id}; orchard launch --list shows them"));
-                            return finish(&mut out, Exit::Usage, "usage", "unknown entry");
+                let index = match choose_entry(&mut out, args, entries, *selected) {
+                    Ok(index) => index,
+                    Err(status) => {
+                        // --list leaves it in m1n1 (a launch goes on from
+                        // there); anything else takes it back to its system.
+                        if !args.list {
+                            handle.leave_m1n1();
                         }
-                    },
-                    None if count == 1 => 0,
-                    // Without a terminal the default starts, as the device
-                    // does by itself.
-                    None if !out.term.tty => *selected,
-                    None => {
-                        out.term.blank();
-                        out.heading("Choose a system", None);
-                        let rows: Vec<Vec<Span>> = entries
-                            .iter()
-                            .map(|e| vec![s(format!("{:<18}", e.title), FG), s(format!("{:<10}", e.kernel), MUTED), s(if e.default { "default" } else { "" }, GREEN)])
-                            .collect();
-                        match out.term.pick(&rows, *selected, "↑ ↓ choose · Enter start · Esc leave") {
-                            Some(index) => index,
-                            None => {
-                                out.muted(orchard_flow::for_device("Nothing started. To start a system, put your iPad in DFU mode and run this again."));
-                                return finish(&mut out, Exit::Interrupted, "interrupted", "left the list");
-                            }
-                        }
+                        return status;
                     }
                 };
                 chosen = true;
@@ -2706,6 +3498,37 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
 }
 
+/// After a failed start on a board that enters kDFU from its own iOS: takes
+/// the device, where it waits in m1n1's proxy or in iBoot's recovery mode,
+/// back to iOS, and says so. None where it is somewhere else (iOS already,
+/// or a mode only the buttons leave).
+fn back_to_ios(global: &Global, ecid: &str) -> Option<&'static str> {
+    use orchard_usb::Mode;
+    let listed = orchard_usb::list().ok()?;
+    let mut selector = global.device.selector(None);
+    if selector.ecid.is_none() && selector.location.is_none() {
+        selector.ecid = Some(ecid.to_owned());
+    }
+    let device = listed.iter().find(|d| selector.matches(d)).or_else(|| match &listed.iter().filter(|d| orchard_usb::apple_device(d)).collect::<Vec<_>>()[..] {
+        [one] => Some(*one),
+        _ => None,
+    })?;
+    match device.mode {
+        Mode::Normal => Some("It is back in iOS."),
+        Mode::M1n1 => {
+            orchard_runtime::launcher::restart_at(device);
+            Some("It restarts into iOS.")
+        }
+        Mode::Recovery => {
+            let mut session = orchard_device::session::Session::start(orchard_usb::Host, &orchard_device::select::Selector { location: Some(device.location.clone()), ..Default::default() }, None).ok()?;
+            let mut recovery = session.recovery().ok()?;
+            recovery.command("reboot", Duration::from_secs(5)).ok()?;
+            Some("It restarts into iOS.")
+        }
+        _ => None,
+    }
+}
+
 /// `orchard dfu enter`: the launcher's way into DFU mode (iOS into recovery
 /// mode by itself, then the guided button steps), ending there without
 /// starting anything.
@@ -2717,7 +3540,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2800,6 +3623,25 @@ mod tests {
         }
     }
 
+    fn launch_args(given: &[&str]) -> Option<LaunchArgs> {
+        use clap::Parser;
+        match crate::args::Cli::try_parse_from([&["orchard", "launch"], given].concat()).map(|cli| cli.command) {
+            Ok(crate::args::Command::Launch(args)) => Some(args),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_device_in_the_proxy_can_restart_with_another_m1n1() {
+        let args = launch_args(&["--from-proxy", "--m1n1", "m1n1.macho"]).unwrap();
+        assert!(args.from_proxy && args.m1n1.is_some());
+        assert!(launch_args(&["--from-proxy", "--index", "omarchy-a"]).is_some());
+        assert!(launch_args(&["--index", "omarchy-a", "--m1n1", "m"]).is_none(), "one m1n1 or the other");
+        assert!(launch_args(&["--from-proxy", "--ibss"]).is_none(), "the proxy is past the boot route");
+        // The folder ios-kloader/build.sh built kloader into.
+        assert!(launch_args(&["--kloader", "bin/ios-kloader"]).is_some());
+    }
+
     #[test]
     fn a_kernel_tree_is_given_with_the_release_and_optionally_its_board() {
         let args = install_args(&["omarchy-a", "--kernel", "linux", "--device", "n841", "--m1n1", "m1n1.macho"]).unwrap();
@@ -2811,6 +3653,35 @@ mod tests {
         // The board is the kernel's; a scripted device installs no kernel.
         assert!(install_args(&["omarchy-a", "--device", "n841"]).is_none());
         assert!(install_args(&["omarchy-a", "--kernel", "linux", "--demo"]).is_none());
+        // Install tools from a checkout, for a named board, without a kernel.
+        let args = install_args(&["omarchy-a", "--install-tools", "checkout", "--device", "n42"]).unwrap();
+        assert_eq!((args.install_tools, args.device.as_deref()), (Some(ToolsFrom::Checkout), Some("n42")));
+        assert_eq!(install_args(&["omarchy-a", "--kernel", "linux", "--install-tools", "published"]).unwrap().install_tools, Some(ToolsFrom::Published));
+        assert!(install_args(&["omarchy-a", "--install-tools", "local"]).is_none());
+        assert!(install_args(&["omarchy-a", "--install-tools", "checkout", "--demo"]).is_none());
+    }
+
+    #[test]
+    fn install_tools_come_from_a_checkout_only_when_it_is_one_and_never_fall_back() {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join("producers")).unwrap();
+        std::fs::write(checkout.path().join("producers/platforms_index.py"), "").unwrap();
+        std::fs::create_dir(checkout.path().join(".git")).unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let (checkout, copy) = (Some(checkout.path()), Some(copy.path()));
+        use ToolsFrom::{Checkout, Published};
+        // Not asked: a kernel installed with a checkout's recipes takes its tools too …
+        assert_eq!(install_tools_from(None, true, checkout), Ok(Checkout));
+        // … but neither a release alone nor a kernel with a dev build's recipes.
+        assert_eq!(install_tools_from(None, false, checkout), Ok(Published));
+        assert_eq!(install_tools_from(None, true, copy), Ok(Published));
+        assert_eq!(install_tools_from(None, true, None), Ok(Published));
+        // Asked: as asked, with or without a kernel.
+        assert_eq!(install_tools_from(Some(Checkout), false, checkout), Ok(Checkout));
+        assert_eq!(install_tools_from(Some(Published), true, checkout), Ok(Published));
+        // A checkout asked for that the data isn't is an error, not the published tools.
+        assert!(install_tools_from(Some(Checkout), true, copy).unwrap_err().contains("not an orchard git checkout"));
+        assert!(install_tools_from(Some(Checkout), false, None).unwrap_err().contains("ORCHARD_DATA"));
     }
 
     /// What the terminal was given, shared with the test.
@@ -2926,12 +3797,41 @@ mod tests {
         assert_eq!(named_system(&args).as_deref(), Some("omarchy-a"));
         assert_eq!(named_system(&install_args(&["https://x/index.toml"]).unwrap()), None);
         assert!(install_args(&["--channel", "dev"]).is_none(), "--channel goes with a system's name");
+        // edge, as Omarchy A names its newest build, is taken as dev is.
+        let args = install_args(&["omarchy-a", "--channel", "edge"]).unwrap();
+        assert_eq!(args.channel.as_deref().and_then(orchard_flow::Channel::parse), Some(orchard_flow::Channel::Edge));
+        assert!(install_args(&["omarchy-a", "--channel", "beta"]).is_none());
     }
 
     #[test]
     fn sources_become_index_urls() {
         assert_eq!(index_for("omarchy-a"), "https://github.com/OrchardLinux/omarchy-a/releases/latest/download/index.toml");
         assert_eq!(index_for("https://x/index.toml"), "https://x/index.toml");
+    }
+
+    #[test]
+    fn failed_iphone_install_explains_the_reboot_and_retry() {
+        let (phase, message) = IosReturn::Waiting.step();
+        assert_eq!(phase, "waiting-for-ios");
+        assert_eq!(message, "The iPhone saves its flash state and restarts into iOS by itself (about 2 minutes). Run the install again when it is back in iOS.");
+        assert!(PARTLY_WRITTEN.contains("Linux partition is only partly written"));
+    }
+
+    #[test]
+    fn ios_wait_reports_the_same_phone_or_times_out() {
+        use orchard_flow::DeviceId;
+        let id = DeviceId("123".into());
+        let (tx, rx) = mpsc::channel();
+        let seen = |id: &str, mode| {
+            let mut flow = Flow::new();
+            flow.at = Some((DeviceId(id.into()), mode));
+            tx.send(flow).unwrap();
+        };
+        seen("456", UsbMode::Normal);
+        seen("123", UsbMode::Install);
+        assert_eq!(wait_for_ios(&rx, &id, Some(Duration::from_millis(10))).step().0, "still-away");
+        seen("123", UsbMode::Normal);
+        assert_eq!(wait_for_ios(&rx, &id, None).step().0, "back-in-ios");
     }
 
     #[test]
@@ -2958,14 +3858,21 @@ mod tests {
     #[test]
     fn the_flags_are_the_windows_options() {
         let tool = |palera1n_version: Option<&str>, port_reset| ToolFlags { palera1n_version: palera1n_version.map(str::to_owned), port_reset };
-        assert!(flow_options(None, &tool(None, None), None, true).unwrap().is_none());
-        let o = flow_options(Some("dopamine"), &tool(Some("2.4"), Some(0)), None, false).unwrap().unwrap();
+        assert!(flow_options(None, None, &tool(None, None), None, true, true).unwrap().is_none());
+        let o = flow_options(None, None, &tool(None, None), None, false, false).unwrap().unwrap();
+        assert!(!o.kloader, "--no-kloader");
+        let o = flow_options(Some("dopamine"), None, &tool(Some("2.4"), Some(0)), None, false, true).unwrap().unwrap();
+        assert!(o.kloader);
         assert_eq!((o.helper, o.palera1n, o.port_reset), (Some(orchard_flow::Helper::Dopamine), orchard_flow::Palera1n::Two, None));
-        let o = flow_options(Some("checkra1n"), &tool(Some("3"), Some(15)), None, true).unwrap().unwrap();
+        let o = flow_options(Some("checkra1n"), None, &tool(Some("3"), Some(15)), None, true, true).unwrap().unwrap();
         assert_eq!((o.helper, o.palera1n, o.port_reset, o.busy_cpu), (Some(orchard_flow::Helper::Checkra1n), orchard_flow::Palera1n::Three, Some(15), true));
+        // --palera1n alone: the flow starts by it too, not by the board's
+        // default route (ibss on the iPad 5 and the iPhone 7).
+        let o = flow_options(None, Some("palera1n"), &tool(None, None), None, false, true).unwrap().unwrap();
+        assert_eq!(o.start, Some(orchard_flow::Start::Palera1n));
         // --orchard alone is an option of the run, and reads every form.
         let dev = orchard_flow::Orchard::Dev;
-        assert_eq!(flow_options(None, &tool(None, None), Some(&dev), false).unwrap().unwrap().orchard, dev);
+        assert_eq!(flow_options(None, None, &tool(None, None), Some(&dev), false, true).unwrap().unwrap().orchard, dev);
         assert_eq!(parse_orchard("latest"), Ok(orchard_flow::Orchard::Latest));
         assert_eq!(parse_orchard("0.3.25"), Ok(orchard_flow::Orchard::Version("v0.3.25".into())));
         assert!(parse_orchard("nightly").is_err());
@@ -2984,9 +3891,9 @@ mod tests {
             let helper = access_helper(route).unwrap_or_else(|| panic!("--access {route} has no helper"));
             assert!(!helpers.contains(&helper), "--access {route} runs as another route");
             helpers.push(helper);
-            assert_eq!(flow_options(Some(route), &tool, None, false).unwrap().unwrap().helper, Some(helper));
+            assert_eq!(flow_options(Some(route), None, &tool, None, false, true).unwrap().unwrap().helper, Some(helper));
         }
-        let refused = flow_options(Some("unknown"), &tool, None, false).unwrap_err();
+        let refused = flow_options(Some("unknown"), None, &tool, None, false, true).unwrap_err();
         assert!(refused.contains("does not run the unknown access route"), "{refused}");
         use clap::Parser;
         assert!(crate::args::Cli::try_parse_from(["orchard", "install", "--access", "unknown"]).is_err());
@@ -3001,7 +3908,7 @@ mod tests {
         let Ok(crate::args::Command::Install(args)) = parsed else { panic!("--access amethyst does not parse") };
         assert_eq!(args.access.as_deref(), Some("amethyst"));
         let tool = ToolFlags { palera1n_version: None, port_reset: None };
-        assert_eq!(flow_options(Some("amethyst"), &tool, None, false).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
+        assert_eq!(flow_options(Some("amethyst"), None, &tool, None, false, true).unwrap().unwrap().helper, Some(orchard_flow::Helper::Amethyst));
         let (steps, note) = helper_steps(Some(orchard_flow::Helper::Amethyst));
         assert!(!steps.iter().any(|s| s.contains("Developer Mode")));
         assert_eq!(note, "Your iPad restarts once. Open Orchard Installer again when it's back.");
@@ -3162,13 +4069,35 @@ mod tests {
         // The bar is as wide whatever it shows.
         let width = |said: &str| said.chars().filter(|c| matches!(c, '█' | '░')).count();
         assert_eq!((width(&lit(Phase::GetReady, 0.).1), width(&lit(Phase::GetReady, 3.).1)), (COUNT_BAR, COUNT_BAR));
-        assert_eq!(countdown(&Phase::LetGo, 30.), Some((0, 1.)));
-        assert_eq!(countdown(&Phase::Waiting, 1.), None);
+        assert_eq!(countdown(&run(Sequence::HomePower, Phase::LetGo), 30.), Some((0, 1.)));
+        assert_eq!(countdown(&run(Sequence::HomePower, Phase::Waiting), 1.), None);
         // Stop only until the restart went out.
         for (phase, stop) in [(Phase::GetReady, true), (Phase::Hold, true), (Phase::Restarted, false), (Phase::LetGo, false), (Phase::Waiting, false)] {
             let said = rows(&run(Sequence::HomePower, phase.clone()), 0.);
             assert_eq!(said.last().unwrap() == "  Esc Stop", stop, "{phase:?}");
         }
+    }
+
+    #[test]
+    fn the_apple_tvs_guided_runs_are_their_own() {
+        // The Apple TV HD: Menu and Play/Pause held 2 s, then about 8 s more.
+        let said = rows(&run(Sequence::MenuPlayPause, Phase::ready()), 0.);
+        assert!(said[2].starts_with("  3  Hold Menu and Play/Pause ") && said[2].ends_with(" 2 s"), "{}", said[2]);
+        assert!(said[3].starts_with("  4  Keep holding Menu and Play/Pause ") && said[3].ends_with("~8 s"), "{}", said[3]);
+        assert_eq!(said[4], "  5  Let go when this changes");
+        let hold = rows(&run(Sequence::MenuPlayPause, Phase::Hold), 0.5);
+        assert!(hold[2].contains(" 2 s  "), "{}", hold[2]);
+        assert_eq!(hold.last().unwrap(), "  Esc Stop");
+        let keep = rows(&run(Sequence::MenuPlayPause, Phase::LetGo), 0.5);
+        assert!(keep[3].contains(" 8 s  "), "{}", keep[3]);
+        // The Apple TV 4K: three steps, no countdown, no Stop.
+        let said = rows(&run(Sequence::Cable, Phase::ready()), 0.);
+        assert_eq!(&said[..3], ["  1  Press Enter to start", "  2  Press the button on your cable, if it has one", "  3  Wait until this changes"]);
+        let restarting = rows(&run(Sequence::Cable, Phase::Hold), 0.5);
+        assert_eq!(restarting.last().unwrap(), "");
+        // By hand, where tvOS can't be reached: the power cord.
+        let steps: Vec<String> = steps(Sequence::Cable).iter().map(|(p, _)| plain(p)).collect();
+        assert_eq!(steps, ["Unplug the power cord", "Plug the power cord back in", "Wait until this changes"]);
     }
 
     #[test]
@@ -3224,5 +4153,79 @@ mod tests {
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);
+    }
+
+    fn on_port(mode: orchard_usb::Mode, location: &str, product: &str, ecid: Option<&str>, system: Option<orchard_usb::System>) -> orchard_usb::Device {
+        orchard_usb::Device {
+            mode,
+            system,
+            location: location.into(),
+            product: Some(product.into()),
+            identity: orchard_usb::Identity { ecid: ecid.map(str::to_owned), ..Default::default() },
+            approval_pending: false,
+            address: 0,
+        }
+    }
+
+    #[test]
+    fn a_launch_that_names_no_device_counts_every_state_before_it_touches_one() {
+        use orchard_usb::{Mode, System};
+        let phone = on_port(Mode::Normal, "0x1100000", "iPhone", None, None);
+        // The matrix's three: a phone in iOS, a phone in DFU mode, an iPad
+        // running its installed system. None is taken: the run can't know.
+        let dfu = on_port(Mode::Dfu, "0x2100000", "Apple Mobile Device (DFU Mode)", Some("000012345678ABCD"), None);
+        let ipad = on_port(Mode::Linux, "0x3100000", "Omarchy", None, Some(System::Installed));
+        match on_usb(&[phone.clone(), dfu.clone(), ipad.clone()]) {
+            OnUsb::Several(devices) => assert_eq!(devices.len(), 3),
+            other => panic!("{other:?}"),
+        }
+        // m1n1, recovery and Pongo count as much as iOS does.
+        for mode in [Mode::M1n1, Mode::Recovery, Mode::Pongo, Mode::Dfu, Mode::Linux] {
+            let other = on_port(mode, "0x2100000", "x", None, (mode == Mode::Linux).then_some(System::Installed));
+            assert!(matches!(on_usb(&[phone.clone(), other]), OnUsb::Several(_)), "{mode:?}");
+        }
+        // One Apple device: that one (its port pins the run).
+        let one = |listed: &[orchard_usb::Device]| match on_usb(listed) {
+            OnUsb::One(d) => Some(d.location),
+            _ => None,
+        };
+        assert_eq!(one(std::slice::from_ref(&phone)).as_deref(), Some("0x1100000"));
+        // A Linux gadget that is not an Orchard system is no Apple device.
+        let gadget = on_port(Mode::Linux, "0x4100000", "Gadget", None, None);
+        assert_eq!(one(&[phone.clone(), gadget.clone()]).as_deref(), Some("0x1100000"));
+        assert!(matches!(on_usb(&[gadget]), OnUsb::Nothing));
+        assert!(matches!(on_usb(&[]), OnUsb::Nothing));
+        // The list says what each runs, where, and the ECID where USB says it.
+        assert_eq!(usb_line(&phone), "iPhone · ios · at 0x1100000");
+        assert_eq!(usb_line(&dfu), "Apple device · dfu · at 0x2100000 · ECID 12345678abcd");
+        assert_eq!(usb_line(&ipad), "Omarchy · linux · at 0x3100000");
+    }
+
+    #[test]
+    fn the_splitting_line_shows_the_released_part_the_running_step_and_the_rest() {
+        // T.4b's moment: 25.8 of 68 GB released, a step of about 5 GB running.
+        let gb = 1_000_000_000u64;
+        let p = orchard_flow::SplitProgress {
+            before_bytes: 128 * gb,
+            target_bytes: 60 * gb,
+            measured_bytes: 128 * gb - 25_800_000_000,
+            step_target_bytes: Some(128 * gb - 30_800_000_000),
+            confirmed_at: None,
+            started_at: None,
+        };
+        let line = shrink_line("Shrink iPadOS", &p);
+        let text: String = line.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(text, "Shrink iPadOS  ███████▒░░░░░░░░░░░░  37%  25.8 of 68 GB released");
+        let cells = text.chars().filter(|c| matches!(c, '█' | '▒' | '░')).count();
+        assert_eq!(cells, SHRINK_BAR);
+        // With the spinner and the time it still fits 80 columns.
+        assert!(text.chars().count() + "⠹ ".len() + "  74:03".len() <= 80);
+        // Nothing released yet; all of it released.
+        let start = orchard_flow::SplitProgress { measured_bytes: 128 * gb, ..p };
+        let text: String = shrink_line("Shrink iPadOS", &start).iter().map(|(t, _)| t.as_str()).collect();
+        assert!(text.starts_with("Shrink iPadOS  ▒▒▒▒▒▒▒▒▒░") && text.contains("  0%  0 of 68 GB released"), "{text}");
+        let done = orchard_flow::SplitProgress { measured_bytes: 60 * gb, step_target_bytes: None, ..p };
+        let text: String = shrink_line("Shrink iPadOS", &done).iter().map(|(t, _)| t.as_str()).collect();
+        assert!(text.contains(&"█".repeat(SHRINK_BAR)) && text.contains("100%  68 of 68 GB released"), "{text}");
     }
 }

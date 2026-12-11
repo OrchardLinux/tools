@@ -3,7 +3,7 @@
 #   curl -fsSL https://github.com/OrchardLinux/SYSTEM/releases/latest/download/install.sh | sh
 # installs Orchard and then that system: it runs tools' install.sh with
 # --system SYSTEM and whatever it was given (--cli: in this terminal;
-# --channel stable|dev; --nightly). A template with one placeholder, the
+# --channel stable|edge; --dev). A template with one placeholder, the
 # system's name as `orchard install` takes it (its OrchardLinux repository):
 #   sed 's/@SYSTEM@/omarchy-a/' distribution-install.sh > install.sh
 set -eu

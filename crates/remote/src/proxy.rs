@@ -174,6 +174,7 @@ mod tests {
             address: 1,
             product: None,
             identity: orchard_usb::Identity { unit: Some(unit.into()), ..Default::default() },
+            approval_pending: false,
         }
     }
 

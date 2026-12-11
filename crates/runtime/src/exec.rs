@@ -108,7 +108,7 @@ pub struct Executor {
     /// How often the system (with its channel) and the orchard have changed:
     /// a download started for an earlier one is no longer needed.
     epochs: Arc<Epochs>,
-    /// A companion built into a directory, until the installer embeds it.
+    /// A companion built into a directory, in place of the pinned one.
     companion: Option<PathBuf>,
     /// The built overlay and the token in it.
     overlay: Arc<Mutex<Option<(PathBuf, String)>>>,
@@ -133,6 +133,10 @@ pub struct Executor {
     /// A platform whose layer is a file on this computer, taken in place of
     /// the release's own (`install --kernel`).
     platform: Option<release::Platform>,
+    /// Install tools made on this computer, taken in place of the chosen
+    /// Orchard's for the root architecture they are for (`true`: the 32-bit
+    /// one): `install` with an orchard checkout.
+    install_tools: Option<(bool, release::Receipt)>,
     /// One download per file at a time: whoever comes second waits and takes
     /// the finished file (two writers on one partial file broke each other).
     downloads: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
@@ -153,7 +157,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -284,6 +288,11 @@ impl Executor {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
+                if let Some(board) = board {
+                    if let Some(loader) = rel.m1n1_armv7_for(board) {
+                        self.download(loader)?;
+                    }
+                }
                 self.download(rel.install_tools()?).map(drop)
             }
             Asset::Firmware => {
@@ -364,11 +373,7 @@ impl Executor {
                 Ok(())
             }
             Asset::Overlay => {
-                // A companion directory given for development, else the built-in one.
-                let companion = match &self.companion {
-                    Some(dir) => crate::overlay::Companion::from_dir(dir)?,
-                    None => crate::overlay::Companion::embedded()?,
-                };
+                let companion = self.companion()?;
                 let pin = palera1n_pin(std::env::consts::OS, std::env::consts::ARCH)
                     .ok_or_else(|| Error::new(Code::NotFound, "palera1n publishes no build for this computer"))?;
                 let receipt = Receipt { url: format!("{PALERA1N_RELEASE}/{}", pin.asset), bytes: pin.size, sha256: pin.sha256.into(), expanded_bytes: None };
@@ -449,6 +454,29 @@ impl Executor {
     pub fn with_platform_layer(mut self, platform: release::Platform) -> Executor {
         self.platform = Some(platform);
         self
+    }
+
+    /// Installs these install tools instead of the chosen Orchard's on a
+    /// board of the root architecture they are for (`arm`: the 32-bit one).
+    /// The file is checked like a download.
+    pub fn with_install_tools(mut self, arm: bool, tools: release::Receipt) -> Executor {
+        self.install_tools = Some((arm, tools));
+        self
+    }
+
+    /// Whether `board` can take the install tools given for this run: made
+    /// for one root architecture, they never let a device of the other one
+    /// fall back to the published tools.
+    pub fn check_install_tools(&self, board: &str) -> Result<()> {
+        match &self.install_tools {
+            Some((arm, _)) if *arm != self.is_arm(board) => {
+                let (made, other) = if *arm { ("32-bit", "64-bit") } else { ("64-bit", "32-bit") };
+                Err(Error::new(Code::InvalidInput, format!(
+                    "the install tools made here are for {made} boards and {board} is a {other} one: name its board with --device"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The launcher's m1n1 given for this run, if one was.
@@ -571,6 +599,32 @@ impl Executor {
     pub fn with_companion(mut self, dir: &Path) -> Executor {
         self.companion = Some(dir.to_owned());
         self
+    }
+
+    /// The companion built into a directory that is taken: the one given,
+    /// else in a build without a pin the checkout's.
+    fn companion_dir(&self) -> Option<PathBuf> {
+        self.companion.clone().or_else(crate::companion_asset::checkout)
+    }
+
+    /// The iPad companion's archive (a tar, see [`crate::companion_asset`]):
+    /// from the directory given, else the pinned one, downloaded into the
+    /// cache once and checked against its checksum.
+    pub fn companion_archive(&self) -> Result<Vec<u8>> {
+        if let Some(dir) = self.companion_dir() {
+            return crate::companion_asset::archive_of_dir(&dir);
+        }
+        let pin = crate::companion_asset::pinned().ok_or_else(crate::companion_asset::missing)?;
+        let file = self.download(&pin.receipt())?;
+        crate::companion_asset::unpack(&std::fs::read(&file)?)
+    }
+
+    /// The iPad companion, as [`Executor::companion_archive`] finds it.
+    pub fn companion(&self) -> Result<crate::overlay::Companion> {
+        match self.companion_dir() {
+            Some(dir) => crate::overlay::Companion::from_dir(&dir),
+            None => crate::overlay::Companion::from_archive(&self.companion_archive()?),
+        }
     }
 
     /// The overlay the Overlay asset built.
@@ -728,6 +782,11 @@ impl Executor {
         Ok(self)
     }
 
+    /// Whether this run reads a release (a stamp, --index or a local build).
+    pub fn has_index(&self) -> bool {
+        !self.index().is_empty()
+    }
+
     /// The current release, read once from the index.
     pub fn release(&self) -> Result<Release> {
         self.load_release(false)
@@ -774,13 +833,19 @@ impl Executor {
         let mut rel = if release::is_release(&text) {
             release::parse_release(&text, release::base_of(&at))?
         } else {
-            let manifest = match arm {
+            // A 32-bit board takes the index's 32-bit entry, or the one
+            // release of an index without it when that is a 32-bit one.
+            let (manifest, check_armv7) = match arm {
                 true => release::parse_index_arm(&text, release::base_of(&at))?,
-                false => release::parse_index(&text, release::base_of(&at))?,
+                false => (release::parse_index(&text, release::base_of(&at))?, false),
             };
             let bytes = get(&manifest)?;
             let text = String::from_utf8(bytes).map_err(|_| Error::new(Code::Format, "release is not UTF-8"))?;
-            release::parse_release(&text, release::base_of(&manifest.url))?
+            let rel = release::parse_release(&text, release::base_of(&manifest.url))?;
+            if check_armv7 && !rel.is_armv7(|board| self.is_arm(board)) {
+                return Err(release::no_armv7());
+            }
+            rel
         };
         // Everything but the root from the chosen Orchard's build (the
         // platforms' layers, the install tools, the board data, the
@@ -800,6 +865,10 @@ impl Executor {
         }
         if let Some(platform) = &self.platform {
             rel.set_platform(platform.clone());
+        }
+        // Asked for, they win over a release's own too.
+        if let Some((_, tools)) = self.install_tools.as_ref().filter(|(for_arm, _)| *for_arm == arm) {
+            rel.install_tools = Some(tools.clone());
         }
         *slot = Some(rel.clone());
         Ok(rel)
@@ -1030,6 +1099,85 @@ mod tests {
         let wrong = other.release().unwrap().platform_for("aa1").unwrap().layer.clone();
         std::fs::write(&layer, b"a layer built here").unwrap();
         assert_eq!(other.download(&wrong).unwrap_err().code, Code::Format);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_install_tools_replace_the_releases_for_their_architecture_only() {
+        let dir = std::env::temp_dir().join(format!("local-tools-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        // A local release that carries its own install tools.
+        let manifest = format!(
+            "schema = 2\nkind = \"orchard.install\"\nname = \"Distro\"\nversion = \"1\"\n[root]\n{}[root.map]\n{}[install_tools]\n{}\
+             [platforms.wide]\nboards = [\"aa1\"]\n[platforms.wide.layer]\n{}",
+            entry("root"),
+            entry("map"),
+            entry("install-tools.tar.gz"),
+            entry("platform-wide.tar.gz")
+        );
+        std::fs::write(dir.join("release.toml"), manifest).unwrap();
+        let file = dir.join("install-tools.tar.gz");
+        std::fs::write(&file, b"tools made here").unwrap();
+        let ours = Receipt { url: format!("file://{}", file.display()), bytes: 15, sha256: hex(&Sha256::digest(b"tools made here")), expanded_bytes: None };
+        let executor = || {
+            let (events, _) = std::sync::mpsc::channel();
+            Executor::new(Some(&dir), &dir.join("cache"), events).with_local_release(&dir.join("release.toml")).unwrap()
+        };
+        let published = executor().release().unwrap().install_tools.unwrap();
+        assert!(published.url.starts_with("https://"));
+        // The 64-bit root's release takes them in place of its own …
+        let me = executor().with_install_tools(false, ours.clone());
+        let tools = me.release().unwrap().install_tools.unwrap();
+        assert_eq!(tools, ours);
+        assert_eq!(me.download(&tools).unwrap(), file);
+        // … but not the 32-bit root's tools.
+        assert_eq!(executor().with_install_tools(true, ours.clone()).release().unwrap().install_tools.unwrap(), published);
+        // A device of the other architecture is refused, not given the published ones.
+        // (Without board data every board counts as a 64-bit one.)
+        assert!(me.check_install_tools("aa1").is_ok());
+        assert!(executor().check_install_tools("aa1").is_ok());
+        let error = executor().with_install_tools(true, ours).check_install_tools("aa1").unwrap_err();
+        assert!(error.message.contains("made here are for 32-bit boards"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 32-bit board installs the `[releases.armv7]` root of an index with
+    /// two, and the one root of an index without it only when that root is
+    /// a 32-bit one.
+    #[test]
+    fn a_32_bit_board_takes_a_32_bit_root_from_either_index_shape() {
+        let dir = std::env::temp_dir().join(format!("armv7-index-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        let manifest = |file: &str, architecture: &str| -> String {
+            let text = format!(
+                "schema = 2\nkind = \"orchard.install\"\nname = \"Distro\"\nversion = \"{architecture}\"\narchitecture = \"{architecture}\"\n\
+                 [root]\n{}[root.map]\n{}[install_tools]\n{}[platforms.p]\nboards = [\"aa1\"]\n[platforms.p.layer]\n{}",
+                entry("root"),
+                entry("map"),
+                entry("tools"),
+                entry("layer")
+            );
+            std::fs::write(dir.join(file), &text).unwrap();
+            format!("file = \"{file}\"\nbytes = {}\nsha256 = \"{}\"\n", text.len(), hex(&Sha256::digest(text.as_bytes())))
+        };
+        let index = |name: &str, body: String| {
+            std::fs::write(dir.join(name), format!("schema = 2\nkind = \"orchard.index\"\n{body}")).unwrap();
+            let (events, _) = std::sync::mpsc::channel();
+            Executor::new(Some(&dir), &dir.join("cache"), events).with_local_release(&dir.join(name)).unwrap()
+        };
+        let (wide, narrow) = (manifest("release.toml", "aarch64"), manifest("release-armv7.toml", "armv7"));
+        let dual = index("dual.toml", format!("[release]\n{wide}[releases.armv7]\n{narrow}"));
+        assert_eq!(dual.load_release(true).unwrap().version, "armv7");
+        assert_eq!(dual.load_release(false).unwrap().version, "aarch64");
+        let single = index("armv7.toml", format!("[release]\n{narrow}"));
+        assert_eq!(single.load_release(true).unwrap().version, "armv7");
+        let wrong = index("aarch64.toml", format!("[release]\n{wide}"));
+        assert_eq!(wrong.load_release(true).unwrap_err().to_string(), release::NO_ARMV7);
+        assert_eq!(wrong.load_release(false).unwrap().version, "aarch64");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

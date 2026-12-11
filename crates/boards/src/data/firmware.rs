@@ -1,11 +1,11 @@
 //! Files from a firmware archive (IPSW): its own members, or files inside
 //! the filesystem of one of its disk images.
-use super::apfs::Container;
+use super::apfs::{Container, OpenFile};
 use super::archive::Archive;
 use super::disk_image::DiskImage;
 use crate::catalog::{Board, Catalog, Input, Ipsw, Kind, Location, Recipe};
 use orchard_cache::http::Http;
-use orchard_cache::source::{FileSource, Slice, Source};
+use orchard_cache::source::{FileSource, Paged, Slice, Source};
 use orchard_cache::store::{sha256, Key, Store};
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::apfs::DirEntry;
@@ -19,6 +19,10 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST: &str = "BuildManifest.plist";
 const MAX_MANIFEST: u64 = 16 << 20;
+/// Pages a system file read in parts is fetched in, and how many bytes of
+/// them are kept. Compressed disk image chunks are kept decoded below this.
+const PAGE: usize = 64 << 10;
+const PAGES: usize = 32 << 20;
 
 /// Where a file lives inside a firmware's disk images.
 #[derive(Debug, Clone, Copy)]
@@ -101,11 +105,82 @@ impl<'a> Inputs<'a> {
         }
     }
 
-    pub fn get(&mut self, name: &str, limit: u64) -> Result<Fetched> {
-        let input = self.recipe.inputs.get(name).ok_or_else(|| {
+    /// An input's bytes when the cache has them whole, without fetching.
+    pub fn cached(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+        let input = self.input(name)?;
+        let bytes = self.store.get(&self.key(input))?;
+        if bytes.as_ref().is_some_and(|b| b.len() as u64 > limit) {
+            return Err(
+                Error::new(Code::TooLarge, "cached input exceeds size limit").context(name),
+            );
+        }
+        Ok(bytes)
+    }
+
+    /// System files of the recipe's firmware, each a source that fetches
+    /// only the parts of the disk image holding what is read from it, kept
+    /// in pages: for files too large to fetch whole, of which a few MB are
+    /// needed. Their SHA-256, if the recipe has one, is not checked; the
+    /// outputs made from them are.
+    pub fn open_system(&mut self, names: &[&str]) -> Result<Vec<Paged<SystemFile<'_>>>> {
+        let mut paths = Vec::new();
+        for name in names {
+            match &self.input(name)?.location {
+                Location::System(path) => paths.push(format!("/{path}")),
+                other => {
+                    return Err(Error::new(
+                        Code::InvalidInput,
+                        format!("only system files are read in parts, not {other}"),
+                    )
+                    .context(format!("input {name}")))
+                }
+            }
+        }
+        let ipsw = &self.recipe.ipsw;
+        let firmware = match self.firmware.entry(ipsw.url.clone()) {
+            Entry::Occupied(f) => f.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Firmware::open_ipsw(ipsw)?),
+        };
+        let class = firmware
+            .manifest
+            .identity_for(self.board.chip, self.board.board)?
+            .device_class
+            .clone();
+        let at = ImagePath {
+            board: Some(&class),
+            component: "OS",
+            volume: None,
+            path: "/",
+        };
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        Ok(firmware
+            .open_files(&at, &paths)?
+            .into_iter()
+            .map(|file| Paged::new(file, PAGE, PAGES))
+            .collect())
+    }
+
+    fn input(&self, name: &str) -> Result<&'a Input> {
+        self.recipe.inputs.get(name).ok_or_else(|| {
             Error::new(Code::NotFound, "not in the recipe").context(format!("input {name}"))
-        })?;
-        let ipsw = match &input.location {
+        })
+    }
+
+    /// The cache key of an input: its hash, or without one its place.
+    fn key(&self, input: &Input) -> Key {
+        match &input.sha256 {
+            Some(hex) => Key::Sha256(hex.clone()),
+            None => Key::Origin(format!(
+                "ipsw {}, {}",
+                self.ipsw(input).sha256,
+                input.location
+            )),
+        }
+    }
+
+    /// The firmware an input comes from.
+    fn ipsw(&self, input: &'a Input) -> &'a Ipsw {
+        match &input.location {
             Location::Kernelcache {
                 restore: Some(restore),
                 ..
@@ -116,13 +191,15 @@ impl<'a> Inputs<'a> {
             }
             | Location::MemberOf { restore, .. } => restore,
             _ => &self.recipe.ipsw,
-        };
-        let key = match &input.sha256 {
-            Some(hex) => Key::Sha256(hex.clone()),
-            // Without a recorded hash, the file is known by the IPSW it comes
-            // from and its place in it.
-            None => Key::Origin(format!("ipsw {}, {}", ipsw.sha256, input.location)),
-        };
+        }
+    }
+
+    pub fn get(&mut self, name: &str, limit: u64) -> Result<Fetched> {
+        let input = self.input(name)?;
+        let ipsw = self.ipsw(input);
+        // Without a recorded hash, the file is known by the IPSW it comes
+        // from and its place in it.
+        let key = self.key(input);
         if let Some(bytes) = self.store.get(&key)? {
             if bytes.len() as u64 > limit {
                 return Err(
@@ -148,6 +225,9 @@ impl<'a> Inputs<'a> {
 }
 
 type Filesystem<'a> = Container<Slice<DiskImage<Slice<&'a mut Box<dyn Source>>>>>;
+
+/// A system file read in parts: see [`Firmware::open_files`].
+pub type SystemFile<'a> = OpenFile<Slice<DiskImage<Slice<&'a mut Box<dyn Source>>>>>;
 
 pub struct Firmware {
     archive: Archive<Box<dyn Source>>,
@@ -286,6 +366,14 @@ impl Firmware {
             None => only_volume(&mut fs)?,
         };
         volume.read_range(at.path, offset, bytes)
+    }
+
+    /// Files inside one disk image's volume, each a source that fetches
+    /// only the image chunks holding what is read from it. `at` names the
+    /// image and volume; its path is not used.
+    pub fn open_files(&mut self, at: &ImagePath, paths: &[&str]) -> Result<Vec<SystemFile<'_>>> {
+        let volume = at.volume;
+        self.filesystem(at)?.open_files(volume, paths)
     }
 
     /// A directory inside a disk image.

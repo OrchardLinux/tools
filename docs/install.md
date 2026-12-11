@@ -14,7 +14,7 @@ questions, and takes an option where a script cannot answer.
 
 | SOURCE | Is |
 | --- | --- |
-| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them): its first channel, or `--channel stable\|dev` (asked where it has both); stable is its latest release, dev its newest build of main. The channel names the orchard the device gets |
+| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them): its first channel, or `--channel stable\|edge` (asked where it has both); stable is its latest release, edge its newest build of main (called dev by systems that name it so; either name works). The channel names the orchard the device gets |
 | an `https://` URL | a release index, or one release's manifest |
 | a file | the same, with the files it names read from beside it |
 | nothing, in a distribution checkout | the release its last `orchard build` made |
@@ -102,18 +102,20 @@ orchard --json install NAME --yes --no-ssh \
 
 ## A preview of the next release
 
-Every merge to main publishes the `nightly`: Orchard, the app, and the
-command line on its own, everything a release carries. The next release is
-that nightly, promoted: the same files with only the version written in.
-To try it before it is one, this installs the nightly app, which then opens
+Every merge to main publishes the `dev` build: Orchard, the app (on macOS one
+for Apple silicon and one for Intel Macs), and the command line on its own,
+everything a release carries; what a merge didn't change is taken from the
+dev build before it instead of built again. The next release is
+that dev build, promoted: the same files with only the version written in.
+To try it before it is one, this installs the dev build app, which then opens
 to install the newest Omarchy A release:
 
 ```sh
-curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/nightly/install.sh sh
+curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/dev/install.sh sh
 ```
 
-`--cli` after `sh -s --` installs the nightly command line on its own and
-installs in the terminal instead. `orchard update` (without `--nightly`)
+`--cli` after `sh -s --` installs the dev build command line on its own and
+installs in the terminal instead. `orchard update` (without `--dev`)
 later returns to the release, as the window does at its next start once a
 newer release is out.
 
@@ -126,7 +128,13 @@ newer release is out.
   or later, or 12 to 14; `--ios VERSION` answers that.
 - **In pwned DFU mode**: the install comes next. With `--split` the run asks
   for a normal restart first, since resizing needs iPadOS.
-- **Running Linux, or in a loader**: the run says how to restart it normally
+- **Waiting in m1n1's proxy** (where a start ended): the run restarts it
+  into its own system and goes on from there.
+- **Running the installed system**: the run restarts it into its own system
+  first (`sudo systemctl reboot` over SSH, as the user the install let this
+  computer sign in as; at a terminal sudo may ask that user's password) and
+  goes on from there. Where that fails it ends with the reason.
+- **In another loader** (Pongo): the run says how to restart it normally
   and goes on once it runs iPadOS.
 - **A device that needs a board of its own to start** (iPhone XR and the
   other A12 devices): the run says so, and later waits for the
@@ -159,6 +167,12 @@ sign-in that Xcode or an earlier run left on this computer is used without
 asking. The run then lists the steps on the device (Developer Mode,
 trusting the Apple ID, opening the app) and goes on when the app answers;
 `r` installs the app again.
+
+The helper, its iPad app and the helper app are Orchard's iPad companion. It
+is not part of Orchard itself: the first resize downloads the one this
+Orchard was built and tested with (a few MB), checks it against the checksum
+Orchard carries and keeps it in Orchard's cache. A build of your own takes the
+companion built in its checkout (`companion/build.sh`; `orchard app --companion DIR` takes another).
 
 `amethyst` always signs with xtool: Xcode builds nothing for iOS 12 and 13,
 so an Xcode sign-in is not used, and a computer xtool has no build for
@@ -195,8 +209,11 @@ instead: install Resize APFS from its package manager, make room there
 A board the orchard data marks supported. A board it does
 not know, or one it marks otherwise, is refused with exit status 4 before
 anything is started on it. The release must cover the board: for a 32-bit
-board (iPad mini, iPad 2) it needs a 32-bit root, which a release's index
-names beside the 64-bit one.
+board (iPad mini, iPad 2) it needs a 32-bit root. An index with two roots
+names it as `[releases.armv7]` beside the 64-bit one; an index of one
+release names it as `[release]`, which a 32-bit board takes only when its
+manifest is a 32-bit one (`architecture = "armv7"`, Cascadia loaders, or
+platforms for 32-bit boards).
 
 ### The 32-bit boards
 
@@ -225,11 +242,51 @@ nothing of ours enters their boot ROM, and no helper runs in their iOS.
   system cannot have its firmware made yet: their IMG3 kernel and encrypted
   disk image are not read yet (TODO.md), and the install stops there.
 
+### kDFU from the device's own iOS
+
+A board whose data enters it by kDFU (`[boot] entries = ["kdfu"]`, such as
+the iPhone 5) is taken there from its own jailbroken iOS: connect it running
+iOS, unlocked, with OpenSSH installed. The run signs in over the cable as
+root (port 22 through usbmuxd, with the system's `ssh`), copies kloader and
+the board's patched iBSS (the `ibss.raw` that `fw build` makes) to `/tmp`,
+and starts kloader. kloader schedules RTC wakes first (12 s to 7 min ahead;
+the phone stays dark after its sleep until one comes) and then starts the
+iBSS. The phone leaves iOS within seconds and shows up in kDFU 12 to 100 s
+later; the run waits up to 10 minutes, then goes on as from pwned DFU mode.
+The same holds for `launch`.
+
+- Right after iOS starts, the phone is on USB before the jailbreak has
+  started its SSH server: the run says "Waiting for iOS's SSH server" and
+  waits up to 90 s for it. Only then does it end the try with the advice to
+  install OpenSSH from Cydia.
+- The sign-in tries a key first: `--ios-key FILE` (or `ORCHARD_IOS_KEY`),
+  Orchard's key for this computer, and ssh's own. Then iOS's root password:
+  `--ios-password-file FILE` (or `-` for the next line of stdin, after the
+  account's), `--ios-password PASSWORD`, else `alpine`, iOS's default. Only
+  when iOS turns that down is the password asked; without a terminal the
+  run then ends with exit status 5.
+- Orchard carries the kloader copied to the device: Orchard's reproducible
+  build of winocm's and xerub's kloader (GPL-2.0-or-later) with the wake
+  patch. `--kloader FILE` or `ORCHARD_KLOADER` (the file, or the folder
+  `ios-kloader/build.sh` built it into) overrides the embedded build for
+  development.
+- `--no-kloader` leaves it to you: the run waits for the device in kDFU.
+- Where iOS still holds the whole disk, `--split` is the consent to shrink
+  iOS's Data to 3 GiB first: over the same sign-in, `--ios-resize FILE` (or
+  `ORCHARD_IOS_RESIZE`), the `resize-hfs-n42` helper, shrinks the filesystem
+  and checks it, and only then does the install system release Data's tail.
+  A Data that is shrunk already is checked again the same way; without the
+  helper such a disk is refused.
+- When it comes back in iOS instead, or not at all, the run says why; in a
+  terminal `r` tries again with the device in iOS.
+
 ## How the device is entered
 
 A **boot route** takes the device from DFU mode to the install system. Which
 routes a device has follows from its chip, by `routes.toml` in the board
-data; the first that fits is taken.
+data; the first that fits is taken. A route the data marks `named = true`,
+for the whole route or for a chip's fit, is taken there only when asked
+for (`--boot ROUTE` or its short form, such as `--palera1n`).
 
 | Route | Is |
 | --- | --- |
@@ -328,7 +385,7 @@ DIR: the release's root image as it is, and in place of its platform layer
   ends and asks for one. A device of another platform that then shows up is
   refused.
 - **The build** comes first and is [`build`](build.md#the-kernel)'s: the
-  same cache, the same recipes (`--data DIR`, else orchard's nightly), the
+  same cache, the same recipes (`--data DIR`, else orchard's newest dev build), the
   tree built as it is, inside itself. What the recipes print goes to
   stderr. The layer is then made by the recipe a release's layers come from
   and kept in the cache (`work/platform-layer/`).
@@ -343,13 +400,50 @@ DIR` with board data that describes it, `--kernel DIR` with a kernel that
 has its device tree, and `--m1n1 FILE` where the published m1n1 does not
 start it. The layer covers every board the data lists for the platform.
 
+## Install tools from an orchard checkout
+
+```sh
+ORCHARD_DATA=~/orchard orchard install NAME --kernel DIR [--device BOARD]
+orchard install NAME --data ~/orchard --install-tools checkout [--device BOARD]
+```
+
+The install system's tools (its boot hook `run`, the USB receiver
+`orchard-install-usb`, `install_device.py` and the rest of
+`install-tools.tar.gz`, or `install-tools-armv7.tar.gz` for a 32-bit
+board) come from the chosen Orchard's published build. To install a change
+to them before orchard publishes it, `--install-tools checkout` makes them
+here from the orchard checkout that `--data` or `ORCHARD_DATA` names:
+
+- **The same recipe as orchard's CI**: the checkout's own
+  `producers/platforms_index.py` packs the static tools that `build` uses
+  for the board's architecture (built from the checkout's recipe where they
+  differ from the dev build's) with the checkout's `boot/initramfs/install`.
+  The archive is reproducible and kept under its SHA-256
+  (`work/install-tools/ARCH/SHA256/`) in the cache.
+- **Which board**: `--device BOARD`, else the device attached in DFU mode,
+  as for `--kernel`.
+- **The default**: with `--kernel DIR` and data that is an orchard git
+  checkout, the tools come from that checkout too, so the install system
+  and the layer built from its recipes fit each other. `--install-tools
+  published` keeps the published ones.
+- **No fallback**: data that is not an orchard git checkout, or a recipe
+  that fails, ends the run; the published tools are never taken instead.
+- **Said either way**: the run names the install tools it uses, the
+  checkout with its commit (and whether it has uncommitted changes) and the
+  archive's SHA-256, or the build they are published with. With `--json`
+  this is the event `install_tools`.
+
+`orchard launch --disk` still takes the published install tools.
+
 ## What it uses
 
 - The release's root image and logo.
 - From the chosen Orchard ([Which Orchard](#which-orchard)): the platform
   layer, the install tools, Pongo, m1n1 and the board data (or `--data
   DIR`). With `--kernel DIR` the platform layer is built here
-  ([A kernel of your own](#a-kernel-of-your-own)).
+  ([A kernel of your own](#a-kernel-of-your-own)), and with
+  `--install-tools checkout` the install tools
+  ([Install tools from an orchard checkout](#install-tools-from-an-orchard-checkout)).
 - That Orchard's kernel package for the release's pacman or apk, from
   OrchardLinux/packages.
 - The board's peripheral firmware, built from Apple's firmware by its recipe

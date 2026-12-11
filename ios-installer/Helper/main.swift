@@ -54,8 +54,18 @@ final class Resizer: @unchecked Sendable {
     /// The storage and the split, as the resize engine has them, to the
     /// installer's engine.
     func report() {
-        guard let snapshot = try? engine.snapshot(), let data = try? JSONEncoder().encode(snapshot),
-              let text = String(data: data, encoding: .utf8) else { return }
+        guard let snapshot = try? engine.snapshot(), let data = try? JSONEncoder().encode(snapshot) else { return }
+        // The copy any computer reads over USB (../companion/Helper/SplitCopy.swift),
+        // rewritten as the operation changes; the engine reads it too (the
+        // restarts at a step, whether a restart interrupted the split).
+        SplitCopy.update(snapshot.operation, boot: DeviceEngine.bootIdentity())
+        var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if let copy = SplitCopy.read(), let copyData = try? JSONEncoder().encode(copy),
+           let copyObject = try? JSONSerialization.jsonObject(with: copyData) {
+            object["split"] = copyObject
+        }
+        guard let merged = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: merged, encoding: .utf8) else { return }
         text.withCString { oi_storage($0) }
     }
 
@@ -208,6 +218,9 @@ do {
             throw ResizeError("Worker was not released by its supervising helper; no mutation was attempted.")
         }
         close(gate)
+        // The engine wrote its journal before releasing this worker; the copy
+        // follows it before the APFS call, which may freeze the device.
+        SplitCopy.beforeCall(journal: stateDirectory)
         try DeviceWorker.runFile(URL(fileURLWithPath: job))
         exit(0)
     }
@@ -247,6 +260,8 @@ do {
         defer { oi_free(problem) }
         throw ResizeError(String(cString: problem))
     }
+    // A copy left running in another boot: the device restarted during that step.
+    SplitCopy.helperStarted(route: "inapp")
     let resizer = try Resizer(executable: executable)
     Resizer.shared = resizer
     let server = try Server(appExecutable: appExecutable)

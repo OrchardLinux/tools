@@ -246,7 +246,10 @@ impl<D: Discovery> Session<D> {
     }
 
     /// Waits up to `most` for the device to show up in `mode`, at the port
-    /// it has been on all along, and checks that it is the same device.
+    /// it has been on all along, and checks that it is the same device. A
+    /// device plugged into another port meanwhile is followed there when
+    /// nothing else can be meant ([`Self::moved_to`]); the session then
+    /// goes on at its new location.
     pub fn wait_for(&mut self, mode: Mode, most: Duration) -> Result<&Device> {
         let deadline = Deadline::after(self.timeout(most)?);
         self.arrive(mode, &deadline)
@@ -274,33 +277,78 @@ impl<D: Discovery> Session<D> {
     }
 
     fn arrive(&mut self, mode: Mode, deadline: &Deadline) -> Result<&Device> {
-        let selector = Selector {
-            location: Some(self.device.location.clone()),
-            mode: Some(mode),
-            ecid: None,
-        };
-        match select::wait_one(&mut self.discovery, &selector, deadline) {
-            Ok(found) => self.adopt(found),
-            Err(e) if e.code == Code::Timeout => {
-                let location = self.device.location.clone();
-                let hint = match self.at_location()? {
-                    Some(other) => format!(
-                        "the device at {location} is in {} mode",
-                        other.mode.as_str()
-                    ),
-                    None => format!("nothing is connected at {location}"),
-                };
-                Err(Error::new(
-                    Code::Timeout,
-                    format!(
-                        "the device did not show up in {} mode in time",
-                        mode.as_str()
-                    ),
-                )
-                .hint(hint))
+        loop {
+            let listed = self.discovery.list().map_err(usb::error)?;
+            let location = &self.device.location;
+            let mut here: Vec<Device> = listed
+                .iter()
+                .filter(|d| d.location == *location && d.mode == mode)
+                .cloned()
+                .collect();
+            match here.len() {
+                1 => return self.adopt(here.remove(0)),
+                0 => {}
+                n => {
+                    return Err(Error::new(Code::Ambiguous, format!("{n} devices match"))
+                        .hint("choose one with --ecid or --location"))
+                }
             }
-            Err(e) => Err(e),
+            if let Some(moved) = self.moved_to(&listed, mode) {
+                orchard_cache::runlog::line(
+                    "orchard",
+                    &format!(
+                        "device moved from {} to {} location; following it",
+                        self.device.location, moved.location
+                    ),
+                );
+                return self.adopt(moved);
+            }
+            if deadline.sleep(select::POLL).is_err() {
+                break;
+            }
         }
+        let location = self.device.location.clone();
+        let hint = match self.at_location()? {
+            Some(other) => format!(
+                "the device at {location} is in {} mode",
+                other.mode.as_str()
+            ),
+            None => format!("nothing is connected at {location}"),
+        };
+        Err(Error::new(
+            Code::Timeout,
+            format!(
+                "the device did not show up in {} mode in time",
+                mode.as_str()
+            ),
+        )
+        .hint(hint))
+    }
+
+    /// The session's device in `mode` at another USB location, when it was
+    /// plugged into another port: only while nothing at all is at its own
+    /// location, only when exactly one Apple device elsewhere is in `mode`,
+    /// and, when that one reports an ECID, only when it is the session's.
+    /// Nothing is written to a device on this alone: what installs checks
+    /// the ECID the device reports itself before every write.
+    fn moved_to(&self, listed: &[Device], mode: Mode) -> Option<Device> {
+        let location = &self.device.location;
+        if listed.iter().any(|d| d.location == *location) {
+            return None;
+        }
+        let mut elsewhere = listed
+            .iter()
+            .filter(|d| orchard_usb::apple_device(d) && d.mode == mode);
+        let (Some(one), None) = (elsewhere.next(), elsewhere.next()) else {
+            return None;
+        };
+        if let Some(seen) = &one.identity.ecid {
+            let ours = self.known.ecid.as_deref()?;
+            if normalize_ecid(ours) != normalize_ecid(seen) {
+                return None;
+            }
+        }
+        Some(one.clone())
     }
 
     fn leave(&mut self, deadline: &Deadline) -> Result<()> {
@@ -513,6 +561,7 @@ mod tests {
 
     fn device(location: &str, mode: Mode, serial: &str) -> Device {
         Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),
@@ -753,6 +802,99 @@ mod tests {
         let again = s.wait_again(SHORT).unwrap();
         assert_eq!(again.mode, Mode::Dfu);
         assert_eq!(again.address, 2);
+    }
+
+    fn session_at(location: &str, lists: Vec<Vec<Device>>, timeout: Duration) -> Session<Fake> {
+        let dir = tempfile::tempdir().unwrap();
+        let selector = Selector {
+            location: Some(location.into()),
+            ..Selector::default()
+        };
+        Session::start_in(dir.path(), Fake(lists.into()), &selector, Some(timeout)).unwrap()
+    }
+
+    #[test]
+    fn a_device_replugged_into_another_port_after_checkm8_is_followed() {
+        // An iPad Air in DFU at 0x110000; after "Checkmate!" it came back at
+        // 0x120000, in DFU, then in Pongo, which may report no ECID.
+        let dfu = vec![device("0x110000", Mode::Dfu, FIRST)];
+        let moved = vec![device(
+            "0x120000",
+            Mode::Dfu,
+            &format!("{FIRST} PWND:[checkm8]"),
+        )];
+        let pongo = vec![device("0x120000", Mode::Pongo, "")];
+        let m1n1 = vec![device("0x120000", Mode::M1n1, "")];
+        let lists = vec![dfu.clone(), dfu, vec![], moved, vec![], pongo, m1n1];
+        let mut s = session_at("0x110000", lists, LONG);
+
+        let found = s.wait_for(Mode::Pongo, LONG).unwrap();
+        assert_eq!(
+            (found.mode, found.location.as_str()),
+            (Mode::Pongo, "0x120000")
+        );
+        assert_eq!(s.identity().ecid.as_deref(), Some("00000000000000a1"));
+        // Later waits look at the new location.
+        assert_eq!(s.wait_for(Mode::M1n1, LONG).unwrap().location, "0x120000");
+    }
+
+    #[test]
+    fn a_moved_device_in_dfu_is_followed_only_with_its_own_ecid() {
+        let dfu = vec![device("0x110000", Mode::Dfu, FIRST)];
+        let same = vec![device("0x120000", Mode::Dfu, "ECID:A1")];
+        let mut s = session_at(
+            "0x110000",
+            vec![dfu.clone(), dfu.clone(), vec![], same],
+            LONG,
+        );
+        assert_eq!(s.wait_again(LONG).unwrap().location, "0x120000");
+
+        let other = vec![device("0x120000", Mode::Dfu, SECOND)];
+        let mut s = session_at("0x110000", vec![dfu.clone(), dfu, vec![], other], LONG);
+        assert_eq!(s.wait_again(SHORT).unwrap_err().code, Code::Timeout);
+        assert_eq!(s.device().location, "0x110000");
+    }
+
+    #[test]
+    fn a_device_elsewhere_is_not_followed_while_anything_is_at_the_port() {
+        let dfu = vec![device("0x110000", Mode::Dfu, FIRST)];
+        for there in [Mode::Dfu, Mode::Recovery, Mode::Normal] {
+            let busy = vec![
+                device("0x110000", there, ""),
+                device("0x120000", Mode::Pongo, ""),
+            ];
+            let mut s = session_at("0x110000", vec![dfu.clone(), dfu.clone(), busy], LONG);
+            assert_eq!(
+                s.wait_for(Mode::Pongo, SHORT).unwrap_err().code,
+                Code::Timeout
+            );
+            assert_eq!(s.device().location, "0x110000");
+        }
+    }
+
+    #[test]
+    fn two_devices_elsewhere_in_the_mode_are_not_followed() {
+        let dfu = vec![device("0x110000", Mode::Dfu, FIRST)];
+        let two = vec![
+            device("0x120000", Mode::Pongo, ""),
+            device("0x130000", Mode::Pongo, ""),
+        ];
+        let mut s = session_at("0x110000", vec![dfu.clone(), dfu, vec![], two], LONG);
+        let e = s.wait_for(Mode::Pongo, SHORT).unwrap_err();
+        assert_eq!(e.code, Code::Timeout);
+        assert_eq!(e.hint.as_deref(), Some("nothing is connected at 0x110000"));
+        assert_eq!(s.device().location, "0x110000");
+    }
+
+    #[test]
+    fn a_device_reporting_an_ecid_is_not_followed_by_a_session_that_knows_none() {
+        let m1n1 = vec![device("0x110000", Mode::M1n1, "")];
+        let elsewhere = vec![device("0x120000", Mode::Recovery, FIRST)];
+        let mut s = session_at("0x110000", vec![m1n1.clone(), m1n1, elsewhere], LONG);
+        assert_eq!(
+            s.wait_for(Mode::Recovery, SHORT).unwrap_err().code,
+            Code::Timeout
+        );
     }
 
     #[test]

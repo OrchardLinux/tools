@@ -23,7 +23,7 @@ struct Devices {
     filtered: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct Row {
     #[serde(flatten)]
     device: Device,
@@ -72,8 +72,20 @@ impl Report for Devices {
             headers.push("Serial port");
         }
         headers.push("Product");
-        let rows: Vec<Vec<Cell>> = self
+        // macOS holds a device back until its accessory prompt is answered.
+        let held: Vec<Row> = self
             .devices
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                if r.device.approval_pending {
+                    let shown = r.name.clone().or_else(|| r.device.product.clone()).unwrap_or_else(|| "device".into());
+                    r.name = Some(format!("{shown} (click Allow on this Mac)"));
+                }
+                r
+            })
+            .collect();
+        let rows: Vec<Vec<Cell>> = held
             .iter()
             .map(|Row { device: d, board, serial_port, name, .. }| {
                 let id = &d.identity;
@@ -206,6 +218,7 @@ mod tests {
     fn row(mode: Mode, system: Option<System>, serial: &str, board: Option<&str>) -> Row {
         Row {
             device: Device {
+                approval_pending: false,
                 mode,
                 system,
                 location: "0x100000".into(),

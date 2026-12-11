@@ -51,6 +51,8 @@ pub struct Release {
     /// release for the 32-bit boards names each board's Cascadia loader.
     pub pongo: Option<Receipt>,
     pub m1n1: Option<Receipt>,
+    /// A 32-bit board's m1n1 Mach-O, by board.
+    pub m1n1_armv7: std::collections::BTreeMap<String, Receipt>,
     /// A board's Cascadia loader, by board.
     pub cascadia: std::collections::BTreeMap<String, Receipt>,
     /// The install tools, where the release still carries them; the
@@ -62,9 +64,22 @@ pub struct Release {
     /// `chips/`, `platforms/` …), when the release ships it.
     pub board_data: Option<Receipt>,
     pub platforms: Vec<Platform>,
+    /// The root's architecture (`aarch64`, `armv7`), where the manifest
+    /// names it.
+    pub architecture: Option<String>,
 }
 
 impl Release {
+    /// Whether the release's root is a 32-bit one: the architecture it
+    /// names, else its Cascadia loaders or a platform board `arm_board`
+    /// calls 32-bit. One that names none of these is a 64-bit release.
+    pub fn is_armv7(&self, arm_board: impl Fn(&str) -> bool) -> bool {
+        match self.architecture.as_deref() {
+            Some(architecture) => architecture == "armv7",
+            None => !self.cascadia.is_empty() || self.platforms.iter().flat_map(|p| &p.boards).any(|b| arm_board(b)),
+        }
+    }
+
     /// The install tools to boot with.
     pub fn install_tools(&self) -> Result<&Receipt> {
         self.install_tools.as_ref().ok_or_else(|| Error::new(Code::NotFound, format!("{} {} names no install tools", self.name, self.version)))
@@ -73,6 +88,11 @@ impl Release {
     /// The platform that covers a board.
     pub fn platform_for(&self, board: &str) -> Option<&Platform> {
         self.platforms.iter().find(|p| p.boards.iter().any(|b| b == board))
+    }
+
+    /// The board-specific 32-bit m1n1 this release was built with.
+    pub fn m1n1_armv7_for(&self, board: &str) -> Option<&Receipt> {
+        self.m1n1_armv7.get(board)
     }
 
     /// Takes `platform` as it is given in place of the release's own of
@@ -162,16 +182,25 @@ pub fn parse_index(text: &str, base: &str) -> Result<Receipt> {
     receipt(table(&parse(text, "orchard.index")?, "release")?, base)
 }
 
-/// The manifest an index pins for the 32-bit boards (`[releases.armv7]`):
-/// a release has one root per architecture.
-pub fn parse_index_arm(text: &str, base: &str) -> Result<Receipt> {
+/// What the installer says when a release has no root for the 32-bit boards.
+pub const NO_ARMV7: &str = "this release has no system for the 32-bit boards";
+
+/// The error for a release without a root for the 32-bit boards.
+pub fn no_armv7() -> Error {
+    format_error(NO_ARMV7)
+}
+
+/// The manifest an index pins for the 32-bit boards, as orchard's reader
+/// picks it: `[releases.armv7]`, or without one `[release]`, which in an
+/// index of one release is that release whatever its architecture. The
+/// flag says the manifest came from `[release]`: the caller takes it only
+/// when the manifest is a 32-bit one ([`Release::is_armv7`]).
+pub fn parse_index_arm(text: &str, base: &str) -> Result<(Receipt, bool)> {
     let doc = parse(text, "orchard.index")?;
-    let row = doc
-        .get("releases")
-        .and_then(|r| r.get("armv7"))
-        .and_then(toml::Value::as_table)
-        .ok_or_else(|| format_error("this release has no system for the 32-bit boards"))?;
-    receipt(row, base)
+    match doc.get("releases").and_then(|r| r.get("armv7")).and_then(toml::Value::as_table) {
+        Some(row) => Ok((receipt(row, base)?, false)),
+        None => Ok((receipt(table(&doc, "release")?, base)?, true)),
+    }
 }
 
 pub fn parse_release(text: &str, base: &str) -> Result<Release> {
@@ -237,6 +266,17 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
         root_map: receipt(table(root, "map")?)?,
         pongo: doc.get("pongo").and_then(toml::Value::as_table).map(receipt).transpose()?,
         m1n1: doc.get("m1n1").and_then(toml::Value::as_table).map(receipt).transpose()?,
+        m1n1_armv7: doc
+            .get("m1n1_armv7")
+            .and_then(toml::Value::as_table)
+            .map(|boards| {
+                boards
+                    .iter()
+                    .filter_map(|(board, row)| row.as_table().map(|row| receipt(row).map(|r| (board.clone(), r))))
+                    .collect::<Result<_>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
         cascadia: doc
             .get("cascadia")
             .and_then(toml::Value::as_table)
@@ -252,6 +292,7 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
         logo: doc.get("logo").and_then(toml::Value::as_table).map(receipt).transpose()?,
         board_data: doc.get("board_data").and_then(toml::Value::as_table).map(receipt).transpose()?,
         platforms,
+        architecture: doc.get("architecture").and_then(toml::Value::as_str).map(str::to_owned),
     })
 }
 
@@ -302,6 +343,36 @@ mod tests {
         assert!(!is_release(&text) && is_release(&release()) && !is_release("not toml ["));
     }
 
+    /// A 32-bit board takes `[releases.armv7]` of an index with two roots,
+    /// and `[release]` of an index of one, to be checked against its
+    /// manifest.
+    #[test]
+    fn a_32_bit_board_takes_the_armv7_entry_or_the_one_release() {
+        let head = "\"schema\" = 2\n\"kind\" = \"orchard.index\"\n";
+        let dual = format!("{head}[release]\n{}[releases.armv7]\n{}", r("release.toml"), r("release-armv7.toml"));
+        assert_eq!(parse_index(&dual, "https://x/").unwrap().url, "https://example/release.toml");
+        let (arm, check) = parse_index_arm(&dual, "https://x/").unwrap();
+        assert_eq!((arm.url.as_str(), check), ("https://example/release-armv7.toml", false));
+        let single = format!("{head}[release]\n{}", r("release.toml"));
+        let (one, check) = parse_index_arm(&single, "https://x/").unwrap();
+        assert_eq!((one.url.as_str(), check), ("https://example/release.toml", true));
+    }
+
+    #[test]
+    fn a_release_is_32_bit_by_its_architecture_loaders_or_boards() {
+        let mut rel = parse_release(&release(), "https://x/").unwrap();
+        assert!(rel.architecture.is_none() && !rel.is_armv7(|_| false));
+        assert!(rel.is_armv7(|board| board == "j72b"));
+        rel.architecture = Some("aarch64".into());
+        assert!(!rel.is_armv7(|_| true));
+        let named = release().replacen("[install.account]", "\"architecture\" = \"armv7\"\n[install.account]", 1);
+        let rel = parse_release(&named, "https://x/").unwrap();
+        assert_eq!(rel.architecture.as_deref(), Some("armv7"));
+        assert!(rel.is_armv7(|_| false));
+        let loaders = format!("{}[cascadia.n94]\n{}", release(), r("cascadia-n94.bin"));
+        assert!(parse_release(&loaders, "https://x/").unwrap().is_armv7(|_| false));
+    }
+
     #[test]
     fn release_lists_every_file_and_the_boards_platform() {
         let rel = parse_release(&release(), "https://x/").unwrap();
@@ -316,6 +387,10 @@ mod tests {
         assert!(parse_release(&ready.replace("/run/omarchy-session", "/etc"), "https://x/").is_err());
         assert_eq!(rel.platform_for("j71b").unwrap().layer.url, "https://example/platform-apple-16k.tar.gz");
         assert!(rel.platform_for("j71").is_none());
+        let arm = release().replace("[install_tools]", &format!("[m1n1_armv7.n42]\n{}[install_tools]", r("m1n1-armv7-n42.macho")));
+        let arm = parse_release(&arm, "https://x/").unwrap();
+        assert_eq!(arm.m1n1_armv7_for("n42").map(|r| r.url.as_str()), Some("https://example/m1n1-armv7-n42.macho"));
+        assert!(arm.m1n1_armv7_for("p105").is_none());
     }
 
     fn local(name: &str, boards: &[&str]) -> Platform {

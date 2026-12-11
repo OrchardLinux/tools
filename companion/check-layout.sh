@@ -1,15 +1,17 @@
 #!/bin/bash
 # Runs the layout check (App/LayoutCheck.swift) of a simulator build of the
-# companion or the in-app installer: check-layout.sh APP BUNDLE-ID. Any simulator
-# does, as the check sets every size itself; one already booted is used as it is.
-# Prints every problem; fails on any.
+# companion or the in-app installer: check-layout.sh APP BUNDLE-ID [iOS|tvOS]. Any
+# simulator of that system (iOS by default) does, as the check sets every size
+# itself; one already booted is used as it is. Prints every problem; fails on any.
 set -euo pipefail
-app=$1 id=$2
-udid() { plutil -extract devices json -o - - | { grep -o '"udid" *: *"[^"]*"' || true; } | head -1 | cut -d'"' -f4; }
-device=$(xcrun simctl list devices booted -j | udid)
+app=$1 id=$2 system=${3:-iOS}
+# The first simulator of that system in `simctl list devices STATE`.
+udid() { xcrun simctl list devices "$1" | awk -v want="$system" '/^-- / { here = ($2 == want) } here' \
+  | { grep -oE '[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}' || true; } | head -1; }
+device=$(udid booted)
 if [ -z "$device" ]; then
-  device=$(xcrun simctl list devices available -j | udid)
-  [ -n "$device" ] || { echo 'No iOS simulator available' >&2; exit 1; }
+  device=$(udid available)
+  [ -n "$device" ] || { echo "No $system simulator available" >&2; exit 1; }
   echo "Booting simulator $device"
   xcrun simctl boot "$device"
   trap 'xcrun simctl shutdown "$device"' EXIT

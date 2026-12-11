@@ -5,10 +5,28 @@ use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+/// The packet size of the fake's OUT endpoint (high speed).
+const PACKET: usize = 512;
+
 struct FakeOut(Sender<Vec<u8>>);
 impl Outbound for FakeOut {
     fn write(&mut self, data: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
         self.0.send(data.to_vec()).map_err(|_| Fault::new(Kind::Disconnected, "fake gone"))
+    }
+    fn packet(&self) -> usize {
+        PACKET
+    }
+}
+
+/// Records every write on an endpoint of the given packet size.
+struct PacketOut(usize, Arc<Mutex<Vec<Vec<u8>>>>);
+impl Outbound for PacketOut {
+    fn write(&mut self, data: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
+        self.1.lock().unwrap().push(data.to_vec());
+        Ok(())
+    }
+    fn packet(&self) -> usize {
+        self.0
     }
 }
 
@@ -23,6 +41,27 @@ impl Inbound for FakeIn {
     }
 }
 
+struct QuietIn {
+    started: Option<Sender<()>>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Inbound for QuietIn {
+    fn read(&mut self, timeout: Duration) -> Result<Vec<u8>, Fault> {
+        if let Some(started) = self.started.take() {
+            let _ = started.send(());
+        }
+        std::thread::sleep(timeout);
+        Err(Fault::new(Kind::Timeout, "quiet"))
+    }
+}
+
+impl Drop for QuietIn {
+    fn drop(&mut self) {
+        self.dropped.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// How the fake behaves beyond the contract's happy path.
 #[derive(Clone, Copy, Default)]
 struct Script {
@@ -30,13 +69,22 @@ struct Script {
     refuse_plan: bool,
     silent: bool,
     sha_mismatch: bool,
+    /// Read as FunctionFS does: what the host sends reaches the receiver only
+    /// when its request (`LINK_CHUNK`) is full or a short or zero-length
+    /// packet ends it.
+    requests: bool,
 }
+
+/// The receiver's FunctionFS request size (orchard-install-usb.c).
+const LINK_CHUNK: usize = MAX_PAYLOAD + (64 << 10);
 
 #[derive(Default)]
 struct Seen {
     staged: Vec<(String, Vec<u8>)>,
     streamed: Vec<u8>,
     plan: Option<Value>,
+    data_frames: Vec<usize>,
+    writes: Vec<(u8, usize)>,
 }
 
 fn reply(to: &Sender<Vec<u8>>, kind: u8, body: &Value) {
@@ -51,16 +99,31 @@ fn reply(to: &Sender<Vec<u8>>, kind: u8, body: &Value) {
 }
 
 fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
+    fake_for(script, false)
+}
+
+fn fake_for(script: Script, arm32: bool) -> (Session, Arc<Mutex<Seen>>) {
     let (host_tx, dev_rx) = mpsc::channel::<Vec<u8>>();
     let (dev_tx, host_rx) = mpsc::channel::<Vec<u8>>();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let record = seen.clone();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut request = Vec::new();
         // (is_stream, name, bytes left, collected)
         let mut transfer: Option<(bool, String, u64, Vec<u8>, String)> = None;
         while let Ok(bytes) = dev_rx.recv() {
-            buf.extend(bytes);
+            record.lock().unwrap().writes.push((bytes.first().copied().unwrap_or(0), bytes.len()));
+            if script.requests {
+                let ends = bytes.is_empty() || !bytes.len().is_multiple_of(PACKET);
+                request.extend(bytes);
+                if !ends && request.len() < LINK_CHUNK {
+                    continue;
+                }
+                buf.append(&mut request);
+            } else {
+                buf.extend(bytes);
+            }
             while buf.len() >= 8 {
                 let len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
                 if buf.len() < 8 + len {
@@ -90,6 +153,7 @@ fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
                         reply(&dev_tx, 0x81, &json!({}));
                     }
                     0x06 => {
+                        record.lock().unwrap().data_frames.push(HEADER + payload.len());
                         let (is_stream, name, left, mut got, sha) = transfer.take().unwrap();
                         got.extend_from_slice(&payload);
                         let left = left - payload.len() as u64;
@@ -115,7 +179,7 @@ fn fake(script: Script) -> (Session, Arc<Mutex<Seen>>) {
             }
         }
     });
-    (Session::new(FakeOut(host_tx), FakeIn(host_rx)), seen)
+    (Session::new_for(FakeOut(host_tx), FakeIn(host_rx), arm32), seen)
 }
 
 fn ok() -> Script {
@@ -161,6 +225,81 @@ fn one_mib_data_message_uses_bounded_transfers() {
     assert!(writes.len() >= 8);
     assert!(writes.iter().all(|piece| piece.len() <= TRANSFER_MAX));
     assert_eq!(writes.concat(), frame(Type::Data, &data));
+}
+
+fn writes_of(packet: usize, payload: usize) -> Vec<Vec<u8>> {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (_dev_tx, host_rx) = mpsc::channel();
+    let mut session = Session::new(PacketOut(packet, writes.clone()), FakeIn(host_rx));
+    let data = vec![5u8; payload];
+    session.send("put", Type::Data, &data).unwrap();
+    let writes = writes.lock().unwrap().clone();
+    assert_eq!(writes.concat(), frame(Type::Data, &data));
+    writes
+}
+
+#[test]
+fn a_message_of_whole_packets_ends_with_a_zero_length_packet() {
+    for packet in [512, 1024] {
+        for payload in [0, 1, 503, 504, 505, 1016, 2040, MAX_PAYLOAD - 8, MAX_PAYLOAD] {
+            let writes = writes_of(packet, payload);
+            let whole = (HEADER + payload).is_multiple_of(packet);
+            let zlps = writes.iter().filter(|w| w.is_empty()).count();
+            assert_eq!(zlps, whole as usize, "packet {packet}, payload {payload}");
+            if whole {
+                assert!(writes.last().unwrap().is_empty(), "packet {packet}, payload {payload}");
+            }
+        }
+    }
+    // 8 + 504 is one 512-byte packet, half of a 1024-byte one.
+    assert!(writes_of(512, 504).last().unwrap().is_empty());
+    assert!(!writes_of(1024, 504).last().unwrap().is_empty());
+    assert!(writes_of(1024, 1016).last().unwrap().is_empty());
+    assert!(!needs_zlp(0, 512) && !needs_zlp(512, 0));
+}
+
+#[test]
+fn a_file_ending_on_a_packet_boundary_reaches_the_receiver() {
+    // tools#261: the J99a's firmware archive was 504 mod 512 bytes, so its
+    // last Data message (8 + 504) filled whole packets and the receiver's
+    // request waited for more while the host waited for the answer.
+    for size in [504, MAX_PAYLOAD + 504, 2 * MAX_PAYLOAD - 8, 1000] {
+        let (mut s, seen) = fake(Script { requests: true, ..ok() });
+        let data: Vec<u8> = (0..size).map(|i| i as u8).collect();
+        s.put("firmware.tar.gz", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
+        assert_eq!(seen.lock().unwrap().staged[0].1, data, "size {size}");
+    }
+}
+
+#[test]
+fn arm32_transfers_keep_complete_data_frames_below_the_receiver_read() {
+    {
+        let (mut session, seen) = fake_for(ok(), true);
+        let data = vec![7; ARM32_DATA * 2 + 123];
+        session.put("x", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
+
+        let seen = seen.lock().unwrap();
+        let frames = &seen.data_frames;
+        assert_eq!(frames, &[HEADER + ARM32_DATA, HEADER + ARM32_DATA, HEADER + 123]);
+        assert!(frames.iter().all(|&len| len < 16 << 10), "{frames:?}");
+        let data_writes: Vec<usize> = seen
+            .writes
+            .iter()
+            .filter_map(|&(kind, len)| (kind == Type::Data as u8).then_some(len))
+            .collect();
+        assert_eq!(data_writes.as_slice(), frames.as_slice());
+        assert_eq!(session.stalled, ARM32_STALLED);
+    }
+}
+
+#[test]
+fn other_boards_keep_the_protocols_default_data_messages() {
+    let (mut session, seen) = fake_for(ok(), false);
+    let data = vec![9; MAX_PAYLOAD + 123];
+    session.put("x", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
+
+    assert_eq!(seen.lock().unwrap().data_frames.as_slice(), [HEADER + MAX_PAYLOAD, HEADER + 123]);
+    assert_eq!(session.stalled, STALLED);
 }
 
 #[test]
@@ -211,6 +350,56 @@ fn a_silent_device_counts_as_lost() {
     let err = s.info().unwrap_err();
     assert!(err.lost(), "{err}");
     assert!(started.elapsed() >= SILENCE);
+}
+
+#[test]
+fn slow_heartbeats_keep_a_delayed_answer_alive() {
+    let (host_tx, dev_rx) = mpsc::channel();
+    let (dev_tx, host_rx) = mpsc::channel();
+    let mut session = Session::new(FakeOut(host_tx), FakeIn(host_rx));
+    let device = std::thread::spawn(move || {
+        dev_rx.recv().unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(800));
+            reply(&dev_tx, 0x83, &json!({"event": "heartbeat", "phase": "ready"}));
+        }
+        reply(&dev_tx, 0x81, &json!({"protocol": 1, "ecid": "1a2b", "board": "p105",
+            "boot_id": "b", "phase": "ready", "staged": [], "stream": null, "record": null, "error": null}));
+    });
+
+    let started = Instant::now();
+    assert_eq!(session.info().unwrap().board, "p105");
+    assert!(started.elapsed() > SILENCE);
+    device.join().unwrap();
+}
+
+#[test]
+fn a_disconnected_reader_is_a_lost_session() {
+    let (host_tx, _dev_rx) = mpsc::channel();
+    let (dev_tx, host_rx) = mpsc::channel();
+    drop(dev_tx);
+    let mut session = Session::new(FakeOut(host_tx), FakeIn(host_rx));
+
+    let error = session.info().unwrap_err();
+    assert!(error.lost(), "{error}");
+    assert!(matches!(error, Failure::Usb(Error { kind: Kind::Disconnected, .. })));
+}
+
+#[test]
+fn dropping_a_session_stops_and_joins_its_reader() {
+    let (host_tx, _dev_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session = Session::new(
+        FakeOut(host_tx),
+        QuietIn { started: Some(started_tx), dropped: dropped.clone() },
+    );
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let started = Instant::now();
+    drop(session);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
 }
 
 #[test]

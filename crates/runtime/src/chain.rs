@@ -3,8 +3,10 @@
 //! install system then shows up on USB by itself, and the watcher opens it.
 //!
 //! Continuity: a session follows the device from DFU mode on, at the port
-//! it is on, and refuses another device there; the install system's
-//! receiver checks the ECID again when it is opened.
+//! it is on, and refuses another device there; plugged into another port,
+//! the device is followed there only when its own port is empty and it is
+//! the one Apple device in that mode. The install system's receiver checks
+//! the ECID again when it is opened.
 use crate::exec::Executor;
 use orchard_boards::install_env;
 use orchard_cache::{Code, Error, Result};
@@ -56,7 +58,16 @@ fn alone(session: &Session<Host>) -> Result<()> {
 
 /// Whether the session's device is in `mode` right now.
 fn now_in(session: &mut Session<Host>, mode: Mode) -> Result<bool> {
-    alone(session)?;
+    if let Err(another) = alone(session) {
+        // The device itself, plugged into another port (one without an
+        // ECID passes for another device there): the session follows it
+        // only when nothing else can be meant, and then nothing else may
+        // be on USB either.
+        return match session.wait_for(mode, Duration::from_millis(1)) {
+            Ok(_) => alone(session).map(|()| true),
+            Err(_) => Err(another),
+        };
+    }
     match session.wait_for(mode, Duration::from_millis(1)) {
         Ok(_) => Ok(true),
         Err(e) if e.code == Code::Timeout => Ok(false),
@@ -87,6 +98,14 @@ fn given_m1n1(executor: &Executor, ibss: bool) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// A 32-bit board's Mach-O from the distribution release. There is no
+/// generic fallback here: N42's early setup is board-specific.
+pub(crate) fn release_m1n1_armv7(executor: &Executor, board: &str) -> Result<Option<Vec<u8>>> {
+    let release = executor.release_for(board)?;
+    let Some(receipt) = release.m1n1_armv7_for(board) else { return Ok(None) };
+    Ok(Some(std::fs::read(executor.download(receipt)?)?))
+}
+
 /// The install payload behind `m1n1`: its plain build for Pongo, its Mach-O
 /// build for a patched iBoot.
 fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<Vec<u8>> {
@@ -99,6 +118,7 @@ fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<V
     let tree = executor.devicetree(&device.board)?;
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
+    executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
     let logo = rel.logo.as_ref().map(|l| executor.download(l).and_then(|p| Ok(std::fs::read(p)?))).transpose()?;
@@ -118,6 +138,7 @@ fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device)
     let tree = executor.devicetree(&device.board)?;
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
+    executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
     let mut initramfs = boot.initrd.clone();
@@ -825,6 +846,8 @@ pub fn boot_ipados(executor: &Executor, device: &Device) -> Result<()> {
 pub fn boot_ipados_with(executor: &Executor, session: &mut Session<Host>, overlay: &std::path::Path) -> Result<()> {
     // Orchard's Pongo (or `--pongo`'s), as every other boot.
     let ours = executor.pongo_image()?;
+    // From the exploit until palera1n has handed iPadOS its boot.
+    let _handoff = crate::handoff::begin();
     // palera1n goes on from its own Pongo start.
     into_pongo(executor, session, &ours, Tool::Palera1n)?;
     let second = vec![std::ffi::OsString::from("-l"), "-o".into(), overlay.as_os_str().to_owned(), "-k".into(), ours.into_os_string()];
@@ -840,12 +863,17 @@ pub fn start_m1n1(executor: &Executor, device: &Device) -> Result<orchard_usb::D
     let ibss = executor.boot_route(&device.board)?.name == "ibss";
     let given = given_m1n1(executor, ibss)?;
     if ibss {
+        // A 32-bit board: the m1n1 that starts its installed system.
+        let chosen = crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Launch)?.map(|(m1n1, _)| m1n1);
+        let given = chosen.or(given);
+        let _handoff = crate::handoff::begin();
         crate::ibss::start(executor, &mut session, &device.board, None, |m1n1| Ok(given.unwrap_or_else(|| m1n1.to_vec())))?;
     } else {
         let m1n1 = match given {
             Some(m1n1) => m1n1,
             None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
         };
+        let _handoff = crate::handoff::begin();
         start_image(executor, &mut session, &device.board, &m1n1)?;
     }
     match session.wait_for(Mode::M1n1, Duration::from_secs(30)) {
@@ -867,14 +895,25 @@ pub fn boot_install_env(executor: &Executor, device: &Device) -> Result<()> {
 pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, device: &Device) -> Result<()> {
     let route = executor.boot_route(&device.board)?;
     if route.name == "ibss" {
-        let given = given_m1n1(executor, true)?;
+        let given = match given_m1n1(executor, true)? {
+            Some(given) => Some(given),
+            // On a 32-bit board the release's build, kept for the device:
+            // the one that starts the system this installs.
+            None => match crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Install)? {
+                Some((m1n1, _)) => Some(m1n1),
+                None => release_m1n1_armv7(executor, &device.board)?,
+            },
+        };
+        let _handoff = crate::handoff::begin();
         return crate::ibss::start(executor, session, &device.board, None, |m1n1| payload_behind(executor, device, given.as_deref().unwrap_or(m1n1)));
     }
     if route.ends.as_deref() == Some("cascadia") {
         let bundle = install_bundle(executor, session, device)?;
+        let _handoff = crate::handoff::begin();
         return crate::autogo::start(executor, session, &device.board, None, &bundle);
     }
     let payload = payload(executor, device)?;
+    let _handoff = crate::handoff::begin();
     start_image(executor, session, &device.board, &payload)
 }
 

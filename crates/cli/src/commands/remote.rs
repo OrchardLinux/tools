@@ -191,9 +191,12 @@ fn adt_checks(
     use orchard_cache::{Code, Error};
     let mut notes = Vec::new();
     if let Some(wanted) = wanted_ecid {
-        let wanted = u64::from_str_radix(wanted.trim_start_matches("0x").trim_start_matches("0X"), 16)
-            .map_err(|_| Error::new(Code::InvalidInput, "--ecid is not a hex number"))?;
-        if wanted != unit.ecid {
+        // Hex, or decimal as ideviceinfo prints it.
+        let digits = wanted.trim().trim_start_matches("0x").trim_start_matches("0X");
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::new(Code::InvalidInput, "--ecid is not a hex or decimal number"));
+        }
+        if !orchard_usb::ecid_named(&format!("{:x}", unit.ecid), wanted) {
             return Err(Error::new(Code::DeviceChanged, format!("the device tree is of ECID {:x}, not the one named", unit.ecid)));
         }
     }

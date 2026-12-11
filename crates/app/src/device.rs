@@ -48,6 +48,12 @@ enum Button {
     Side,
     VolumeUp,
     VolumeDown,
+    /// The Siri Remote's Menu and Play/Pause (Apple TV HD).
+    Menu,
+    PlayPause,
+    /// The cable at the Apple TV 4K's diagnostics port, lit while it
+    /// restarts into DFU mode (its button pressed, if it has one).
+    Cable,
 }
 
 fn pressed(sequence: Option<Sequence>, model: Model) -> &'static [Button] {
@@ -58,6 +64,8 @@ fn pressed(sequence: Option<Sequence>, model: Model) -> &'static [Button] {
         (Some(Sequence::VolumeDownSide), _) => &[Button::VolumeDown, Button::Side],
         (Some(Sequence::VolumeSequence), Model::IpadNoHome) => &[Button::VolumeUp, Button::VolumeDown, Button::Top],
         (Some(Sequence::VolumeSequence), _) => &[Button::VolumeUp, Button::VolumeDown, Button::Side],
+        (Some(Sequence::MenuPlayPause), _) => &[Button::Menu, Button::PlayPause],
+        (Some(Sequence::Cable), _) => &[Button::Cable],
     }
 }
 
@@ -123,15 +131,20 @@ fn glyph(glyph: Glyph, left: f32, width: f32, step: usize) -> Option<Div> {
 /// The body's drop shadow (design: 0 16 40 #00000033), baked with dithering
 /// by tools/shadows.py: drawn by the GPU it bands on the dark window.
 fn shadow(model: Model, left: f32, width: f32) -> Div {
-    const MARGIN: f32 = 80.;
     let name = match model {
         Model::IpadHome | Model::Ipod => "ipad-home",
         Model::IpadNoHome => "ipad-no-home",
         Model::IphoneHome => "iphone-home",
         Model::IphoneNoHome => "iphone-no-home",
+        Model::AppleTvRemote | Model::AppleTvCable => unreachable!("the Apple TV's parts have their own shadows"),
     };
-    at(left - MARGIN, 16. - MARGIN, width + 2. * MARGIN, 367. + 2. * MARGIN)
-        .child(img(format!("device/shadow-{name}.png")).size_full())
+    shadow_of(name, left, 16., width, 367.)
+}
+
+/// The baked shadow `shadow-NAME.png` of a body at `x`, `y`, `w`×`h`.
+fn shadow_of(name: &str, x: f32, y: f32, w: f32, h: f32) -> Div {
+    const MARGIN: f32 = 80.;
+    at(x - MARGIN, y - MARGIN, w + 2. * MARGIN, h + 2. * MARGIN).child(img(format!("device/shadow-{name}.png")).size_full())
 }
 
 /// While waiting, waves leave the device and travel outward, fading as
@@ -204,6 +217,8 @@ pub fn screen_only(view: &DeviceView, seconds: f32) -> Div {
     // Inside the body, the screen sits within its 1 px border: one more.
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x + 1., y + 16. + 1., w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (left, width) = match view.model {
+        // No screen, no glyph: nothing to fade.
+        Model::AppleTvRemote | Model::AppleTvCable => return frame,
         Model::IpadHome | Model::Ipod => {
             frame = frame.child(screen(15. + 17., 33., 226., 301., 1.));
             (15., 260.)
@@ -244,9 +259,10 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     let pressed = pressed(view.buttons, view.model);
     // Each pressed button in its own colour (theme::button_color's). While
     // "Guide me" runs, the ones of the moment glow and the rest are muted.
+    // The remote's Menu and the cable are held as Home is, Play/Pause as Power.
     let as_guide = |b: Button| match b {
-        Button::Top | Button::Side => crate::guide::Button::Power,
-        Button::Home => crate::guide::Button::Home,
+        Button::Top | Button::Side | Button::PlayPause => crate::guide::Button::Power,
+        Button::Home | Button::Menu | Button::Cable => crate::guide::Button::Home,
         Button::VolumeUp => crate::guide::Button::VolumeUp,
         Button::VolumeDown => crate::guide::Button::VolumeDown,
     };
@@ -259,9 +275,9 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
             return p.idle_button;
         }
         let mut color = match b {
-            Button::Top | Button::Side => c(BUTTON_POWER),
+            Button::Top | Button::Side | Button::PlayPause => c(BUTTON_POWER),
             Button::VolumeUp => c(BUTTON_VOLUME_UP),
-            Button::Home | Button::VolumeDown => c(BUTTON_OTHER),
+            Button::Home | Button::VolumeDown | Button::Menu | Button::Cable => c(BUTTON_OTHER),
         };
         if guide.is_some() {
             color.a = 1. - (1. - (0.35 + 0.65 * level(b))) * fade;
@@ -284,6 +300,15 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     };
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x, y, w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (body_left, body_width) = match view.model {
+        Model::AppleTvRemote | Model::AppleTvCable => {
+            let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {
+                if shade <= 0.001 {
+                    return d;
+                }
+                parts.iter().fold(d, |d, &(name, x, y, w, h)| d.child(shadow_of(name, x, y, w, h).opacity(shade)))
+            };
+            return apple_tv(view, &p, frame, shadows, &button, &shine, &level, fade);
+        }
         Model::IpadHome | Model::Ipod => {
             frame = frame.child(shadow(Model::IpadHome, 15., 260.));
             frame = frame
@@ -341,4 +366,94 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
         frame = frame.child(g);
     }
     frame
+}
+
+/// A border of `width` (fractional, as the design's 1.5 px button strokes).
+fn border_w(mut d: Div, width: f32) -> Div {
+    let w: gpui::AbsoluteLength = px(width).into();
+    let edges = &mut d.style().border_widths;
+    (edges.top, edges.right, edges.bottom, edges.left) = (Some(w), Some(w), Some(w), Some(w));
+    d
+}
+
+/// The Apple TV ("Device · Apple TV (box and Siri Remote)", WC7pD): the box
+/// with the Siri Remote beside it (Apple TV HD), or with the diagnostics
+/// cable and, where it goes out and back in, the power cord (Apple TV 4K).
+/// No screen and no glyph: its states are its outlines (`p`, as every
+/// drawing's: red for an error), its buttons and its cables (Device states ·
+/// Apple TV).
+#[allow(clippy::too_many_arguments)]
+fn apple_tv(
+    view: &DeviceView,
+    p: &Paint,
+    mut frame: Div,
+    shadows: impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div,
+    button: &dyn Fn(Button) -> Hsla,
+    shine: &dyn Fn(Div, Button) -> Div,
+    level: &dyn Fn(Button) -> f32,
+    fade: f32,
+) -> Div {
+    // The box: 16 px corners on top, 8 below; the line where its top ends,
+    // and the status light. Children sit inside the 1 px border.
+    let body = |x: f32, y: f32| {
+        at(x, y, 186., 159.5)
+            .bg(c(0x1f2230))
+            .rounded_tl(px(16.))
+            .rounded_tr(px(16.))
+            .rounded_br(px(8.))
+            .rounded_bl(px(8.))
+            .border_1()
+            .border_color(p.body_line)
+            .child(at(0., 92., 184., 1.).bg(c(LINE)))
+            .child(at(159., 123., 4., 4.).rounded_full().bg(p.idle_button))
+    };
+    // A cable (path and plug), in `color`; lit, with the design's glow.
+    let cable = |frame: Div, name: &str, plug_x: f32, color: Hsla, glow: f32| {
+        let mut frame = frame;
+        if glow > 0.01 {
+            let mut halo = color;
+            halo.a = 0.8 * glow;
+            frame = frame.child(at(0., 0., WIDTH, HEIGHT).child(svg().path(format!("device/appletv-{name}-glow.svg")).size_full().text_color(halo)));
+        }
+        frame
+            .child(at(0., 0., WIDTH, HEIGHT).child(svg().path(format!("device/appletv-{name}.svg")).size_full().text_color(color)))
+            .child(at(plug_x, 338., 8., 16.).rounded(px(2.)).bg(color))
+    };
+    match view.model {
+        Model::AppleTvCable => {
+            // Lit while the run restarts it (5.21); otherwise as idle as the rest.
+            let lit = level(Button::Cable) * fade;
+            let mut color = p.idle_button;
+            if lit > 0.01 {
+                color = c(BUTTON_OTHER);
+            }
+            if view.cord {
+                frame = cable(frame, "cord", 30., c(BUTTON_POWER), 0.);
+            }
+            frame = cable(frame, "cable", 252., color, lit);
+            frame = shadows(frame, &[("appletv-box", 52., 110., 186., 159.5)]);
+            frame.child(body(52., 110.))
+        }
+        _ => {
+            // Each part over its own shadow: the remote's falls on the box.
+            frame = shadows(frame, &[("appletv-box", 12., 158.5, 186., 159.5)]).child(body(12., 158.5));
+            frame = shadows(frame, &[("appletv-remote", 212., 82., 72., 236.)]);
+            // The remote's buttons: round, 21 px, 1.5 px outlines; the
+            // volume rocker 21×53.
+            let key = |x: f32, y: f32, h: f32, color: Hsla| border_w(at(x, y, 21., h).rounded(px(10.5)), 1.5).border_color(color);
+            let remote = at(212., 82., 72., 236.)
+                .bg(c(0x1f2230))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.body_line)
+                // The touch surface's lower edge.
+                .child(at(0., 86., 70., 1.).bg(c(LINE)))
+                .child(shine(key(6.5, 98.5, 21., button(Button::Menu)), Button::Menu))
+                .child(key(42.5, 98.5, 21., p.idle_button))
+                .child(key(6.5, 130.5, 21., p.idle_button))
+                .child(shine(key(6.5, 162.5, 21., button(Button::PlayPause)), Button::PlayPause))
+                .child(key(42.5, 130.5, 53., p.idle_button));
+            frame.child(remote)
+        }
+    }
 }

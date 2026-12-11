@@ -41,9 +41,12 @@ let maxLine = 1 << 20
 @_silgen_name("oc_springboard_launch") func oc_springboard_launch(_ bundleID: UnsafePointer<CChar>) -> Int32
 @_silgen_name("oc_restart") func oc_restart() -> Int32
 
-/// The overlay's app, which the helper registers with iPadOS itself.
+/// The overlay's app, which the helper registers with iPadOS itself: at
+/// palera1n's loader path, or on tvOS at its TV loader path (the image
+/// palera1n mounts there holds the companion's tvOS app).
 let overlayBundleID = "org.orchardlinux.companion"
-let appPath = overlay + "/Applications/palera1nLoader.app"
+let appPath = [overlay + "/Applications/palera1nLoader.app", overlay + "/Applications/palera1nLoaderTV.app"]
+    .first { FileManager.default.fileExists(atPath: $0 + "/OrchardCompanion") } ?? overlay + "/Applications/palera1nLoader.app"
 let uicache = overlay + "/usr/bin/uicache"
 let started = Date()
 /// When the helper started; operations before it belong to an earlier boot.
@@ -219,6 +222,13 @@ final class Status: @unchecked Sendable {
     }
 }
 
+/// This boot (kern.bootsessionuuid), as the engine names it.
+let boot = DeviceEngine.bootIdentity()
+
+/// What started this helper, for the split's copy: the app inside Dopamine or
+/// Amethyst, palera1n's overlay, or checkra1n's session (neither of the others).
+let route = embedded != nil ? "app" : FileManager.default.fileExists(atPath: overlay) ? "palera1n" : "checkra1n"
+
 final class Server: @unchecked Sendable {
     let engine: DeviceEngine
     let token: String
@@ -256,6 +266,8 @@ final class Server: @unchecked Sendable {
         lockFD = open(journalDirectory + "/helper.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw ResizeError("Another companion helper owns the operation journal.") }
         try FileManager.default.createDirectory(atPath: statusDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        // A copy left running in another boot: the iPad restarted during that step.
+        SplitCopy.helperStarted(route: route)
         let source = DeviceSource(path: "/dev/disk0", fixtureSectorSize: nil, writesEnabled: true)
         engine = try DeviceEngine(source: source, directory: URL(fileURLWithPath: journalDirectory),
                                   executable: URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path)
@@ -266,6 +278,15 @@ final class Server: @unchecked Sendable {
 
     func run() throws {
         log("helper started")
+        // The first answer is the engine's verdict on this boot: a record left
+        // running reads "unknown" until the first inspection, and an installer
+        // that asked in between was told to restart the iPad (the make-room map's
+        // first answer after a restart).
+        engine.refresh()
+        let first = try? engine.snapshot()
+        publish(first)
+        SplitCopy.update(first?.operation, boot: boot)
+        log("first inspection done")
         launcher.run()
         Thread.detachNewThread { [status] in
             while true {
@@ -284,6 +305,8 @@ final class Server: @unchecked Sendable {
                     let snapshot = try? engine.snapshot()
                     publish(snapshot)
                     status.update(snapshot)
+                    // The copy any computer reads over USB (SplitCopy.swift).
+                    SplitCopy.update(snapshot?.operation, boot: boot)
                 }
                 Thread.sleep(forTimeInterval: 1)
             }
@@ -369,7 +392,8 @@ final class Server: @unchecked Sendable {
                     status.rewrite()
                     log("the computer connected")
                     launcher.want()
-                    reply(fd, ok: ["protocol": protocolVersion, "ecid": ecid() as Any? ?? NSNull(), "machine": machine()])
+                    reply(fd, ok: ["protocol": protocolVersion, "ecid": ecid() as Any? ?? NSNull(), "machine": machine(), "boot": boot,
+                                   "started": helperStarted.timeIntervalSince1970])
                     return true
                 }
                 status.pinged()
@@ -506,6 +530,9 @@ do {
             throw ResizeError("Worker was not released by its supervising helper; no mutation was attempted.")
         }
         close(gate)
+        // The engine wrote its journal before releasing this worker; the copy
+        // follows it before the APFS call, which may freeze the iPad.
+        SplitCopy.beforeCall(journal: journalDirectory)
         try DeviceWorker.runFile(URL(fileURLWithPath: job))
         exit(0)
     }

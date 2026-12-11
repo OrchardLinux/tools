@@ -1,8 +1,9 @@
 //! `update`: replaces this program with its latest release, the one
-//! `install.sh` installs (or, with `--nightly`, the newest build of main),
+//! `install.sh` installs (or, with `--dev`, the newest build of main),
 //! checked against the published checksums:
 //! - the command line on its own: its file (orchard-macos, orchard-linux-<arch>);
-//! - Orchard, the app, on macOS: the whole Orchard.app (Orchard-macOS.zip);
+//! - Orchard, the app, on macOS: the whole Orchard.app, built for this Mac
+//!   (Orchard-macOS-arm64.zip, Orchard-macOS-x86_64.zip);
 //! - Orchard, the app, on Linux: its program, desktop entry and icons
 //!   (Orchard-linux-<arch>.tar.gz).
 //!
@@ -15,13 +16,14 @@ use orchard_build::published;
 use orchard_cache::store;
 use orchard_cache::{Code, Context, Error, Result};
 use serde::Serialize;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Where the latest release is published: `install.sh` reads the same.
 const RELEASE: &str = "https://github.com/OrchardLinux/tools/releases/latest/download";
-/// Where the newest build of main is published (`--nightly`).
-const NIGHTLY: &str = "https://github.com/OrchardLinux/tools/releases/download/nightly";
+/// Where the newest build of main is published (`--dev`).
+const DEV: &str = "https://github.com/OrchardLinux/tools/releases/download/dev";
 /// Where install.sh is: how to get the app (`orchard app` in the command line on its own).
 const INSTALL: &str = "curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh";
 /// The commit this program was built from, in a published build.
@@ -40,9 +42,22 @@ fn asset(program: Program) -> Option<String> {
     Some(match (program, arch) {
         (Program::Cli, None) => "orchard-macos".into(),
         (Program::Cli, Some(arch)) => format!("orchard-linux-{arch}"),
-        (Program::App, None) => "Orchard-macOS.zip".into(),
+        (Program::App, None) => format!("Orchard-macOS-{}.zip", mac_arch()),
         (Program::App, Some(arch)) => format!("Orchard-linux-{arch}.tar.gz"),
     })
+}
+
+/// The Mac's kind as the app's downloads name it. An Intel build that
+/// Rosetta runs takes Apple silicon's: the update makes it native.
+fn mac_arch() -> &'static str {
+    let translated = || {
+        Command::new("/usr/sbin/sysctl").args(["-n", "sysctl.proc_translated"]).output().is_ok_and(|o| o.stdout.trim_ascii() == b"1")
+    };
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ if translated() => "arm64",
+        _ => "x86_64",
+    }
 }
 
 /// The program's name as people see it.
@@ -63,7 +78,7 @@ struct Updated {
     to: String,
     /// False: it was the newest already.
     changed: bool,
-    /// The release it now is, or already was (none for a nightly).
+    /// The release it now is, or already was (none for a dev build).
     version: Option<String>,
     #[serde(skip)]
     program: Option<Program>,
@@ -138,29 +153,106 @@ fn target() -> Result<Target> {
     Ok(Target { program, path, asset })
 }
 
-pub fn update(_: &Global, nightly: bool) -> Result<Output> {
-    Ok(replace(&target()?, nightly)?.into())
+pub fn update(_: &Global, dev: bool) -> Result<Output> {
+    Ok(replace(&target()?, dev, &|| ())?.into())
+}
+
+/// What the window's look for a newer release found, for the window to
+/// show in its title bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Nothing to show: not looked yet, the newest already, a development
+    /// build, or the download failed (the next start tries again).
+    Idle,
+    /// A newer release is being downloaded and put in place.
+    Downloading,
+    /// The newer release is in place: restarting starts it.
+    Ready,
+}
+
+static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// What restarting starts: the app bundle on macOS, the program on Linux.
+static READY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn set_state(state: State) {
+    STATE.store(state as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Where the window's look for a newer release is now.
+pub fn state() -> State {
+    match STATE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => State::Downloading,
+        2 => State::Ready,
+        _ => State::Idle,
+    }
 }
 
 /// The window's look for a newer release, when it starts: in the
-/// background, put in place for the next start; a log line says what it
-/// found. Nothing for a build that wasn't published (development).
+/// background, put in place for the next start; [`state`] tells the window
+/// what to show, a log line what it found. Nothing for a build that wasn't
+/// published (development).
 pub fn in_background() {
     if BUILT_FROM.is_none() {
-        eprintln!("update: a development build; no newer release looked for");
+        let _ = writeln!(std::io::stderr(), "update: a development build; no newer release looked for");
         return;
     }
-    std::thread::spawn(|| match target().and_then(|t| replace(&t, false)) {
-        Ok(Updated { changed: true, version, path, .. }) => {
-            eprintln!("update: {} {} is in place in {path} for the next start", name(crate::program()), version.unwrap_or_default())
+    std::thread::spawn(|| {
+        let found = target().and_then(|t| replace(&t, false, &|| set_state(State::Downloading)));
+        match found {
+            Ok(Updated { changed: true, version, path, .. }) => {
+                let _ = writeln!(std::io::stderr(), "update: {} {} is in place in {path} for the next start", name(crate::program()), version.unwrap_or_default());
+                let _ = READY.set(PathBuf::from(path));
+                set_state(State::Ready);
+            }
+            Ok(_) => {
+                let _ = writeln!(std::io::stderr(), "update: {} is the newest release", orchard_version::get());
+                set_state(State::Idle);
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "update: no newer release taken: {e}");
+                set_state(State::Idle);
+            }
         }
-        Ok(_) => eprintln!("update: {} is the newest release", orchard_version::get()),
-        Err(e) => eprintln!("update: no newer release taken: {e}"),
     });
 }
 
-fn replace(target: &Target, nightly: bool) -> Result<Updated> {
-    let builds = if nightly { NIGHTLY } else { RELEASE };
+/// Starts the release [`in_background`] put in place as soon as this
+/// program has exited, with the same arguments (the system and channel a
+/// link named): the caller quits right after. On macOS, Orchard.app is
+/// opened again; on Linux, the replaced program runs.
+pub fn restart() -> Result<()> {
+    let path = READY.get().ok_or_else(|| Error::new(Code::NotFound, "no newer release is in place"))?;
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).filter(|a| !a.to_string_lossy().starts_with("-psn_")).collect();
+    // Waits (at most 30 s) until this program is gone, then starts the new one.
+    let wait = r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i+1)); done; exec "$@""#;
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(wait).arg("sh").arg(std::process::id().to_string());
+    if cfg!(target_os = "macos") {
+        // Without arguments the bundle's Info.plist opens the window.
+        command.arg("/usr/bin/open").arg("-n").arg(path);
+        if !args.is_empty() {
+            command.arg("--args").args(args);
+        }
+    } else {
+        if args.is_empty() {
+            args.push("app".into());
+        }
+        command.arg(path).args(args);
+    }
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group: what ends this program doesn't end it.
+        command.process_group(0);
+    }
+    command.spawn().context("/bin/sh")?;
+    Ok(())
+}
+
+/// `downloading` is called once a newer build is known, before it is downloaded.
+fn replace(target: &Target, dev: bool, downloading: &dyn Fn()) -> Result<Updated> {
+    let builds = if dev { DEV } else { RELEASE };
     let report = |to: String, changed: bool, version: Option<String>| Updated {
         path: target.path.display().to_string(),
         from: BUILT_FROM,
@@ -169,9 +261,9 @@ fn replace(target: &Target, nightly: bool) -> Result<Updated> {
         version,
         program: Some(target.program),
     };
-    // A program as new as the release, or newer (a nightly), stays: only
-    // --nightly takes the newest build of main.
-    let version = match nightly {
+    // A program as new as the release, or newer (a dev build), stays: only
+    // --dev takes the newest build of main.
+    let version = match dev {
         true => None,
         false => Some(String::from_utf8_lossy(&published::fetch(&format!("{builds}/VERSION"), 1 << 10)?).trim().to_owned()),
     };
@@ -181,12 +273,13 @@ fn replace(target: &Target, nightly: bool) -> Result<Updated> {
         }
     }
     let to = String::from_utf8_lossy(&published::fetch(&format!("{builds}/BUILD"), 1 << 10)?).trim().to_owned();
-    // The same build of main stays a nightly. A release is a promoted
-    // nightly: the same commit, with the version written in, so an older
+    // The same build of main stays a dev build. A release is a promoted
+    // dev build: the same commit, with the version written in, so an older
     // version of it is still replaced.
-    if nightly && BUILT_FROM == Some(to.as_str()) {
+    if dev && BUILT_FROM == Some(to.as_str()) {
         return Ok(report(to, false, version));
     }
+    downloading();
     let asset = &target.asset;
     let sums = published::fetch(&format!("{builds}/SHA256SUMS"), 64 << 10)?;
     let sums = published::sums(&String::from_utf8_lossy(&sums));
@@ -244,7 +337,7 @@ fn run(command: &mut Command) -> Result<()> {
     }
 }
 
-/// Orchard-macOS.zip in place of the app bundle `app`: unpacked beside it,
+/// Orchard-macOS-<arch>.zip in place of the app bundle `app`: unpacked beside it,
 /// checked, then swapped in by rename; the running app keeps running.
 fn put_bundle(zip: &[u8], app: &Path) -> Result<()> {
     let scratch = scratch_beside(app)?;
@@ -254,7 +347,7 @@ fn put_bundle(zip: &[u8], app: &Path) -> Result<()> {
     run(Command::new("ditto").arg("-x").arg("-k").arg(&archive).arg(&unpacked))?;
     let new = unpacked.join("Orchard.app");
     if !new.join("Contents/MacOS/orchard").is_file() {
-        return Err(Error::new(Code::Format, "Orchard-macOS.zip holds no Orchard.app"));
+        return Err(Error::new(Code::Format, "the app's download holds no Orchard.app"));
     }
     let old = scratch.path().join("old.app");
     std::fs::rename(app, &old).context(app.display())?;
@@ -263,7 +356,16 @@ fn put_bundle(zip: &[u8], app: &Path) -> Result<()> {
         let _ = std::fs::rename(&old, app);
         return Err(e).context(app.display());
     }
+    refresh_icon(app);
     Ok(())
+}
+
+/// Finder and the Dock show the new bundle's icon straight away: without
+/// this they keep the old one cached.
+fn refresh_icon(app: &Path) {
+    const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    let _ = Command::new("touch").arg(app).status();
+    let _ = Command::new(LSREGISTER).arg("-f").arg(app).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
 /// Orchard-linux-<arch>.tar.gz: its program in place of `program`, and its
@@ -364,7 +466,8 @@ mod tests {
     fn this_computer_has_published_files() {
         let (cli, app) = (asset(Program::Cli).unwrap(), asset(Program::App).unwrap());
         assert!(cli.starts_with("orchard-"), "{cli}");
-        assert!(app == "Orchard-macOS.zip" || app.starts_with("Orchard-linux-") && app.ends_with(".tar.gz"), "{app}");
+        let mac = format!("Orchard-macOS-{}.zip", if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" });
+        assert!(app == mac || cfg!(target_os = "macos") && app == "Orchard-macOS-arm64.zip" || app.starts_with("Orchard-linux-") && app.ends_with(".tar.gz"), "{app}");
     }
 
     #[test]
@@ -403,6 +506,25 @@ mod tests {
         assert!(share.join("icons/hicolor/16x16/apps/orchard.png").is_file());
         // Nothing left beside the program.
         assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_sees_each_state() {
+        assert_eq!(state(), State::Idle, "nothing before the look");
+        for each in [State::Downloading, State::Ready, State::Idle] {
+            set_state(each);
+            assert_eq!(state(), each);
+        }
+    }
+
+    #[test]
+    fn restarting_needs_a_release_in_place() {
+        assert!(restart().is_err());
     }
 }
 

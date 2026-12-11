@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1198
+exports:
+  - targets:         [ armv7-ios ]
+    symbols:         [ ___stack_chk_fail, ___stack_chk_guard, _bcopy, _err, _exit, _fclose, _fopen, _fread, _free,
+                       _fseek, _ftell, _mach_task_self_, _malloc, _memmem, _memmove, _memset, _memcpy, _printf, _puts,
+                       _putchar, _reboot, _signal, _sleep, _stat, _strcasestr, _strcmp, _strtoul, _sync, _sysctlbyname,
+                       _task_for_pid, _vm_read, _vm_region_recurse_64, _vm_write, dyld_stub_binder ]
+...

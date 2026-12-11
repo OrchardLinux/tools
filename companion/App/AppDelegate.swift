@@ -18,7 +18,7 @@ private func makeWindow(_ window: UIWindow) -> UIWindow {
 }
 
 /// iOS 13 and later: the window comes from the scene (current iOS requires it).
-@available(iOS 13, *)
+@available(iOS 13, tvOS 13, *)
 @objc(SceneDelegate)
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
@@ -37,9 +37,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         if ProcessInfo.processInfo.environment["ORCHARD_LAYOUT_CHECK"] != nil {
             // Dopamine (the screen restarts), Amethyst's first run (the device restarts)
             // and its later run (no restart before access, no notice).
+            // The Apple TV has only the overlay's screens: no Dopamine or Amethyst there.
+            #if os(tvOS)
+            let routes: [(name: String, device: Bool, screen: Bool)] = [("", false, true)]
+            let screens = StatusController.overlayScreens
+            #else
             let routes: [(name: String, device: Bool, screen: Bool)] = [("", false, true), (" (restarts)", true, false), (" (amethyst)", false, false)]
+            let screens = StatusController.screens
+            #endif
             LayoutCheck.start { routes.flatMap { route in
-                StatusController.screens.flatMap { screen in
+                screens.flatMap { screen in
                     LayoutCheck.problems(screen + route.name) { _ in
                         let controller = StatusController(gate: .open) { nil }
                         controller.restartsDevice = route.device
@@ -55,7 +62,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         #endif
         application.isIdleTimerDisabled = true
         // iOS 12 has no scenes: the window is the app's own.
-        if #available(iOS 13, *) {} else { window = makeWindow(UIWindow(frame: UIScreen.main.bounds)) }
+        if #available(iOS 13, tvOS 13, *) {} else { window = makeWindow(UIWindow(frame: UIScreen.main.bounds)) }
         return true
     }
 }

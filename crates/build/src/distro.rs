@@ -10,7 +10,7 @@
 //! with `ORCHARD_CHECKOUT` naming orchard's data and producers and
 //! `ORCHARD_PYTHON` the Python for a `.py` entry, and `--inputs FILE`: the
 //! orchard parts the release declares (`inputs` in its `orchard.toml`),
-//! got here first (from the cache, built, or a nightly's) and handed over
+//! got here first (from the cache, built, or a dev build's) and handed over
 //! as one inputs document. The entry never calls this tool. It writes a
 //! release directory with the `index.toml` that pins it. The index and every file it pins are then
 //! checked, and the build is recorded in `out/releases/latest.json`. The
@@ -192,7 +192,7 @@ pub fn build(build: &Build, root: &Path, distro: &Release, request: &Request) ->
         &format!(
             "#!/bin/sh\n# What orchard build ran for this release (--explain prints it); the build script\n\
              # runs orchard's producers itself, from the data ORCHARD_CHECKOUT names, with the parts in the\n\
-             # inputs document (--inputs); how each was got (built, reused, or downloaded from a nightly) is\n\
+             # inputs document (--inputs); how each was got (built, reused, or downloaded from a dev build) is\n\
              # in it, under \"produced\".\n\
              set -eu\ncd {}\nunset ORCHARD_DATA\nPATH={}:$PATH\nexport PATH\n{shown}ORCHARD_CHECKOUT={} {}\n",
             quote(&root.to_string_lossy()),
@@ -332,7 +332,7 @@ fn manifest_receipts(manifest: &toml::Table) -> Vec<&toml::Value> {
         found.extend(manifest.get(name));
     }
     found.extend(manifest.get("root").and_then(|root| root.get("map")));
-    for table in ["cascadia", "platforms"] {
+    for table in ["cascadia", "m1n1_armv7", "platforms"] {
         for row in manifest
             .get(table)
             .and_then(toml::Value::as_table)
@@ -340,7 +340,7 @@ fn manifest_receipts(manifest: &toml::Table) -> Vec<&toml::Value> {
             .flat_map(|t| t.values())
         {
             match table {
-                "cascadia" => found.push(row),
+                "cascadia" | "m1n1_armv7" => found.push(row),
                 _ => found.extend(["boot", "layer"].iter().filter_map(|name| row.get(name))),
             }
         }

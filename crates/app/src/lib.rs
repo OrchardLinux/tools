@@ -114,6 +114,20 @@ struct Bridge {
 static EXECUTOR: std::sync::OnceLock<orchard_runtime::exec::Executor> = std::sync::OnceLock::new();
 /// The flow quit: the window's loop ends the app on the main thread.
 static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// --demo: the title bar's update states are shown too ([`update_state`]).
+static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the title bar shows of the update: the background look's state; in
+/// the demo, "Updating…" for its first 4 s, then "Restart to update".
+fn update_state(started: Instant) -> orchard_cli::UpdateState {
+    if !DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+        return orchard_cli::update_state();
+    }
+    match started.elapsed() < Duration::from_secs(4) {
+        true => orchard_cli::UpdateState::Downloading,
+        false => orchard_cli::UpdateState::Ready,
+    }
+}
 
 impl Observer for Bridge {
     fn stepped(&mut self, flow: &Flow) {
@@ -236,6 +250,26 @@ pub enum DialogKind {
     Download,
 }
 
+/// Whether `leaving` (the screen fading out, if any) draws the account
+/// form, whose fields must still exist then.
+pub(crate) fn account_screen_leaving(leaving: Option<&orchard_flow::State>) -> bool {
+    matches!(leaving, Some(orchard_flow::State::CreateAccount { .. } | orchard_flow::State::ConfirmErase { .. }))
+}
+
+/// Whether quitting is refused: while a start is handed to the device
+/// (`handing_off`: from the first byte sent until the boot command is all
+/// out, either app), while the launcher's start runs until m1n1 took the
+/// entry, while the iPad is splitting or installing (the installer).
+/// Quitting in any of these leaves the device stuck halfway.
+pub fn quit_refused(app: orchard_flow::App, flow: &Flow, handing_off: bool) -> bool {
+    use orchard_flow::State;
+    handing_off
+        || match app {
+            orchard_flow::App::Launcher => matches!(flow.state, State::Launching { .. }) || (matches!(flow.state, State::Starting { .. }) && !flow.entry_started),
+            _ => matches!(flow.state, State::Splitting { .. } | State::Installing { .. }),
+        }
+}
+
 /// What a quit request (⌘Q, the close button) shows in the installer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QuitAsk {
@@ -350,6 +384,8 @@ pub struct Installer {
     /// the code's (7.4). Each exists while its screen shows.
     pub sign_in: Option<[gpui::Entity<input::TextInput>; 2]>,
     pub sign_in_code: Option<gpui::Entity<input::TextInput>>,
+    /// iOS's root password, for kDFU from the device's own iOS (kloader).
+    pub ios_password: Option<gpui::Entity<input::TextInput>>,
     /// "Why is this necessary?" is open (7.2).
     pub why_sign_in: bool,
     /// The account user the release creates.
@@ -426,6 +462,8 @@ pub struct Installer {
     /// Since when the companion is unreachable while the split screen or the
     /// split watches it (after 15 s: tell the user to replug).
     pub companion_lost_at: Option<Instant>,
+    /// The newer release's download, as the title bar shows it.
+    update: orchard_cli::UpdateState,
 }
 
 impl Installer {
@@ -435,12 +473,19 @@ impl Installer {
         self.companion_lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
     }
 
+    /// Whether quitting is refused now (see [`quit_refused`]). "Restart to
+    /// update" waits for the same.
+    pub fn quit_refused(&self) -> bool {
+        quit_refused(self.app, &self.flow, orchard_runtime::handoff::busy())
+    }
+
     /// ⌘Q or the window's close button. The launcher quits; the installer
     /// asks first, and refuses while the iPad is splitting or installing.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        let refused = self.quit_refused();
         if self.app == orchard_flow::App::Launcher {
             // Not while m1n1 still loads the entry over USB: that cuts the start off.
-            if matches!(self.flow.state, orchard_flow::State::Starting { .. }) && !self.flow.entry_started {
+            if refused {
                 self.quitting = Some(QuitAsk::Blocked);
                 cx.notify();
             } else {
@@ -448,16 +493,65 @@ impl Installer {
             }
             return;
         }
-        let busy = matches!(self.flow.state, orchard_flow::State::Splitting { .. } | orchard_flow::State::Installing { .. });
         // Asked only where quitting leaves the device in a state worth
         // saying (the temporary iPadOS, DFU mode, the install system);
         // anywhere else it just quits, as any app.
-        if !busy && screens::quit_copy(&self.flow.state).is_none() {
+        if !refused && screens::quit_copy(&self.flow.state).is_none() {
             self.send(Event::Quit);
             return;
         }
-        self.quitting = Some(if busy { QuitAsk::Blocked } else { QuitAsk::Confirm });
+        self.quitting = Some(if refused { QuitAsk::Blocked } else { QuitAsk::Confirm });
         cx.notify();
+    }
+
+    /// "Restart to update": quits as the quit dialog's Quit does (the flow
+    /// restarts the iPad first where it should) and starts the newer
+    /// release once this program has exited. Not while quitting is refused.
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if self.quit_refused() {
+            return;
+        }
+        if DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("demo: Restart to update pressed");
+            return;
+        }
+        if let Err(e) = orchard_cli::restart_into_update() {
+            eprintln!("update: can't restart into the newer release: {e}");
+            return;
+        }
+        match self.app {
+            orchard_flow::App::Launcher => cx.quit(),
+            _ => self.send(Event::Quit),
+        }
+    }
+
+    /// The title bar's right end: "Updating…" while a newer release
+    /// downloads, then "Restart to update" (disabled while quitting is
+    /// refused); nothing otherwise.
+    fn update_corner(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let element = match self.update {
+            orchard_cli::UpdateState::Idle => return None,
+            orchard_cli::UpdateState::Downloading => screens::status_small("Updating…", self.seconds()).into_any_element(),
+            orchard_cli::UpdateState::Ready => {
+                let enabled = !self.quit_refused();
+                screens::secondary_small("restart-to-update", "Restart to update", enabled, cx, |this, _, cx| this.restart_to_update(cx))
+            }
+        };
+        // Placed over the title bar's right end, so nothing moves when it
+        // appears; a press on it doesn't move the window.
+        Some(
+            div()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .right(px(16.))
+                .flex()
+                .items_center()
+                .font_family(SANS)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(element)
+                .into_any_element(),
+        )
     }
 
     pub fn send(&self, event: Event) {
@@ -527,7 +621,12 @@ impl Installer {
             // typed stays.
             orchard_flow::State::ConfirmErase { .. } => return,
             _ => {
-                self.inputs = None;
+                // The account screen still fades out as the old screen: its
+                // fields stay until it is gone (dropping them as the state
+                // left aborted the app, tools 0.4.3 and 0.4.4).
+                if !account_screen_leaving(self.leaving.as_ref().map(|(flow, _, _)| &flow.state)) {
+                    self.inputs = None;
+                }
                 return;
             }
         };
@@ -593,6 +692,20 @@ impl Installer {
                     self.send(Event::EditSignIn { apple_id: typed[0].clone(), password: typed[1].clone() });
                 }
             }
+            orchard_flow::State::KdfuPassword { password, .. } => {
+                self.sign_in = None;
+                self.sign_in_code = None;
+                if self.ios_password.is_none() {
+                    let input = cx.new(|cx| input::TextInput::new(cx, "alpine", true, None));
+                    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                    self.ios_password = Some(input);
+                    self.focus_sign_in = true;
+                }
+                let typed = self.ios_password.as_ref().unwrap().read(cx).text().to_string();
+                if typed != *password {
+                    self.send(Event::EditIosPassword(typed));
+                }
+            }
             orchard_flow::State::HelperCode { code, .. } => {
                 self.sign_in = None;
                 if self.sign_in_code.is_none() {
@@ -607,13 +720,17 @@ impl Installer {
             _ => {
                 self.sign_in = None;
                 self.sign_in_code = None;
+                self.ios_password = None;
                 self.why_sign_in = false;
                 self.focus_sign_in = false;
             }
         }
+        if !matches!(self.flow.state, orchard_flow::State::KdfuPassword { .. }) {
+            self.ios_password = None;
+        }
         // The first field takes focus as the form opens, as the account
         // form's does (asked again until it holds).
-        let first = self.sign_in.as_ref().map(|f| f[0].clone()).or_else(|| self.sign_in_code.clone());
+        let first = self.sign_in.as_ref().map(|f| f[0].clone()).or_else(|| self.sign_in_code.clone()).or_else(|| self.ios_password.clone());
         if let Some(first) = first.filter(|_| self.focus_sign_in && !screens::dialog_open(self)) {
             let focus = gpui::Focusable::focus_handle(first.read(cx), cx);
             if focus.is_focused(window) {
@@ -776,6 +893,8 @@ impl Installer {
             || (!self.flow.welcome && (self.flow.refusing() || self.waiting_line()))
             // Waiting to show the replug hint.
             || (self.companion_lost_at.is_some() && !self.link_stuck())
+            // The title bar's "Updating…" spinner.
+            || self.update == orchard_cli::UpdateState::Downloading
     }
 
     /// Whether the screen shows "Looking for a device…" or "Waiting for
@@ -808,6 +927,8 @@ fn model_order(model: orchard_flow::Model) -> u8 {
         orchard_flow::Model::IphoneHome => 2,
         orchard_flow::Model::IphoneNoHome => 3,
         orchard_flow::Model::Ipod => 4,
+        orchard_flow::Model::AppleTvRemote => 5,
+        orchard_flow::Model::AppleTvCable => 6,
     }
 }
 
@@ -913,7 +1034,9 @@ impl Installer {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             // Where the window manager draws its own title bar (Linux with
             // server-side decorations), the title isn't shown a second time.
-            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.window_title()));
+            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.window_title()))
+            .relative()
+            .children(self.update_corner(cx));
         let visual = div()
             .w(px(360.))
             .h_full()
@@ -973,7 +1096,7 @@ impl Installer {
             self.dialog_was = dialog;
             // The text fields draw themselves: redraw them so they join (or
             // leave) the Tab order with the dialog.
-            let fields = self.inputs.iter().flatten().chain(self.sign_in.iter().flatten()).chain(self.sign_in_code.iter()).cloned().collect::<Vec<_>>();
+            let fields = self.inputs.iter().flatten().chain(self.sign_in.iter().flatten()).chain(self.sign_in_code.iter()).chain(self.ios_password.iter()).cloned().collect::<Vec<_>>();
             for input in fields {
                 input.update(cx, |_, cx| cx.notify());
             }
@@ -1171,6 +1294,7 @@ pub fn run(app: Kind) {
     let latest = Latest::default();
     // --demo: a scripted device to click through every screen; no hardware.
     let demo = std::env::args().any(|a| a == "--demo");
+    DEMO.store(demo, std::sync::atomic::Ordering::Relaxed);
     // Our own messages also in logs/<date>-<time>-app.log (…-launcher for
     // Orchard): there's no terminal when started from the app menu.
     if !demo {
@@ -1262,6 +1386,11 @@ pub fn run(app: Kind) {
                     cx.background_executor().timer(Duration::from_millis(33)).await;
                     let next = latest.0.lock().unwrap().take();
                     let alive = this.update(cx, |installer: &mut Installer, cx| {
+                        let update = update_state(installer.started);
+                        if update != installer.update {
+                            installer.update = update;
+                            cx.notify();
+                        }
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
                         } else if let Some(flow) = next {
@@ -1314,6 +1443,7 @@ pub fn run(app: Kind) {
                     inputs: None,
                     sign_in: None,
                     sign_in_code: None,
+                    ios_password: None,
                     why_sign_in: false,
                     username: username.clone(),
                     pin,
@@ -1350,6 +1480,7 @@ pub fn run(app: Kind) {
                     download_shown: None,
                     quitting: None,
                     companion_lost_at: None,
+                    update: orchard_cli::UpdateState::Idle,
                 }
             });
             let root = view.read(cx).root_focus.clone();
@@ -1374,6 +1505,53 @@ pub fn run(app: Kind) {
 mod tests {
     use super::*;
     use orchard_flow::{Device, DeviceId, Link, Model, Sequence, State, Support};
+
+    fn ipad() -> Device {
+        Device {
+            id: DeviceId("1a2b".into()),
+            board: "j71b".into(),
+            name: "iPad (6th generation)".into(),
+            model: Model::IpadHome,
+            sequence: Sequence::HomePower,
+            support: Support::Supported,
+            os: orchard_flow::OsVersion::Unknown,
+            routes: orchard_flow::Routes::default(),
+        }
+    }
+
+    /// "Starting the installed system…" (the launcher's start, in the one
+    /// app too): quitting there left the iPad stuck halfway. Refused from
+    /// the start until m1n1 took the entry, and wherever a start is being
+    /// handed to the device, in either app.
+    #[test]
+    fn quitting_is_refused_while_a_start_is_handed_to_the_device() {
+        use orchard_flow::App;
+        let flow = |state| Flow { state, ..Flow::new() };
+        let launching = flow(State::Launching { device: ipad() });
+        assert!(quit_refused(App::Launcher, &launching, false));
+        let starting = flow(State::Starting { device: ipad(), title: "Omarchy A".into() });
+        assert!(quit_refused(App::Launcher, &starting, false));
+        assert!(!quit_refused(App::Launcher, &Flow { entry_started: true, ..starting }, false));
+        let found = flow(State::Found { device: ipad(), mode: orchard_flow::UsbMode::Dfu, confirm_skip: false, restart: false });
+        assert!(!quit_refused(App::Launcher, &found, false));
+        assert!(!quit_refused(App::Installer, &found, false));
+        // The install system's start, iPadOS with the helper: while handed off.
+        let booting = flow(State::CreateAccount { device: ipad(), account: Default::default(), env: None, erase_approved: false, slow: false });
+        assert!(!quit_refused(App::Installer, &booting, false));
+        assert!(quit_refused(App::Installer, &booting, true));
+        assert!(quit_refused(App::Launcher, &found, true));
+        assert!(quit_refused(App::Installer, &flow(State::Installing { device: ipad(), percent: 3, link: Link::Up, streamed: false, step: None }), false));
+    }
+
+    /// The account form fading out as the old screen (tools 0.4.3 and
+    /// 0.4.4 aborted there: its fields were dropped as the state left).
+    #[test]
+    fn the_account_fields_stay_while_the_form_fades_out() {
+        let account = State::CreateAccount { device: ipad(), account: Default::default(), env: None, erase_approved: false, slow: false };
+        assert!(account_screen_leaving(Some(&account)));
+        assert!(!account_screen_leaving(Some(&State::InstallFailed { device: ipad() })));
+        assert!(!account_screen_leaving(None));
+    }
 
     #[test]
     fn the_stopwatch_runs_from_install_to_done() {

@@ -115,15 +115,15 @@ impl<S: Source> Source for DiskImage<S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
     /// One chunk to put in a test image: its type code and decoded bytes.
-    struct Run(u32, Vec<u8>);
+    pub(crate) struct Run(pub u32, pub Vec<u8>);
 
     /// A minimal single-partition UDIF image.
-    fn image(runs: &[Run]) -> Vec<u8> {
+    pub(crate) fn image(runs: &[Run]) -> Vec<u8> {
         let mut file = Vec::new();
         let mut table = Vec::new();
         let mut sector = 0u64;

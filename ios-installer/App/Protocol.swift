@@ -37,12 +37,23 @@ struct InstallerView: Codable, Equatable {
         var title: String
         var state: String
     }
+    /// How far the shrink has got (I2.1b): the bar's released part and the
+    /// running step after it (0 to 1), the percent and "12.4 of 32 GB released".
+    struct SplitProgress: Codable, Equatable {
+        var releasedFraction: Double
+        var runningFraction: Double
+        var percent: Int
+        var released: String
+    }
     struct Splitting: Codable, Equatable {
         var targetIosBytes: Int64
         var steps: [Step]
         var confirmedSecondsAgo: Double?
         var elapsedSeconds: Double
         var reconnecting: Bool
+        var progress: SplitProgress?
+        /// I2.4: it continues a split the device's restart interrupted.
+        var continuing: Bool? = nil
     }
     struct Account: Codable, Equatable {
         var user: String
@@ -74,6 +85,12 @@ struct InstallerView: Codable, Equatable {
     var installing: Installing?
     var installed: Installed?
     var failed: Failed?
+    /// I2.5: stopped after the device restarted twice at one step of the shrink.
+    struct SplitStopped: Codable, Equatable {
+        var message: String
+        var detail: String?
+    }
+    var splitStopped: SplitStopped?
 
     static func decode(_ object: Any) -> InstallerView? {
         guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }

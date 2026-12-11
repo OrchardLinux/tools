@@ -192,6 +192,7 @@ impl App {
         let payload = Payload {
             app: &self.files,
             app_executable: &self.executable,
+            tv_app: None,
             helper: ("/usr/libexec/resize-helper", &self.helper),
             entry: ("/usr/libexec/resize-overlay-entry", &self.entry),
             job: (&job_path, bytes),

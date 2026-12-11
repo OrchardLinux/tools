@@ -181,7 +181,7 @@ fn build_tools(build: &Build, architecture: &str) -> Result<PathBuf> {
 }
 
 /// The directory of static recovery tools for the platform of `device`:
-/// the nightly's when it is of this state, else built or reused.
+/// the dev build's when it is of this state, else built or reused.
 pub fn tools(build: &Build, device: &str) -> Result<PathBuf> {
     let architecture = descriptor(&build.root, device)?.arch;
     if architecture == "arm64" {
@@ -204,7 +204,7 @@ struct Released {
 /// Pongo needs macOS with Xcode and the iPhoneOS SDK to build and is the
 /// same for every device, so an unchanged recipe uses the released binary.
 /// A checkout says whether its recipe changed since its newest release tag;
-/// a copy of a nightly uses the Pongo that nightly was published with.
+/// a copy of a dev build uses the Pongo that dev build was published with.
 fn released_pongo(build: &Build) -> Option<Released> {
     let root = &build.root;
     let described = root.join(".git").exists().then(|| {
@@ -432,6 +432,18 @@ pub fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A board-specific ARMv7 loader where the producer writes one beside the
+/// generic build. Keep the generic build for every other board: early
+/// watchdog and breadcrumb MMIO addresses are not portable between the
+/// A5-A6X chips.
+pub fn m1n1_armv7_for(m1n1: &Path, board: &str) -> Result<PathBuf> {
+    let specific = m1n1.with_file_name(format!("m1n1-armv7-{board}.macho"));
+    if specific.is_file() {
+        return Ok(specific);
+    }
+    m1n1_armv7(m1n1)
+}
+
 /// Components given on the command line; each bypasses its producer.
 #[derive(Debug, Clone, Default)]
 pub struct Given {
@@ -487,7 +499,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
         None if build.contract.board_modules.is_none() && build.root.join("kernel/modules").join(device).is_dir() => {
             kernel::prepare(build, device, None)?
         }
-        // The nightly's when it was built from this state of the data.
+        // The dev build's when it was built from this state of the data.
         None => match published::kernel(build, &described.platform)? {
             Some(kernel) => kernel,
             None => kernel::prepare(build, device, None)?,
@@ -500,10 +512,10 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
     let loader = match (&given.loader, cascadia) {
         (Some(loader), _) => absolute(loader)?,
         (None, true) => cascadia_loader(build, device)?,
-        // The nightly's when it was built from these recipes.
-        (None, false) if arm => match published::m1n1_armv7(build)? {
+        // The dev build's when it was built from these recipes.
+        (None, false) if arm => match published::m1n1_armv7_for(build, device)? {
             Some(loader) => loader,
-            None => m1n1_armv7(&build_m1n1(build)?)?,
+            None => m1n1_armv7_for(&build_m1n1(build)?, device)?,
         },
         (None, false) => match published::m1n1(build)? {
             Some(loader) => loader,
@@ -521,7 +533,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
 /// Pongo, orchard's m1n1 and the static tools, which every arm64 platform
 /// shares: `(pongo, m1n1, tools directory)`.
 pub fn shared(build: &Build) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    // The nightly's m1n1 and tools when built from the same recipes; built here otherwise.
+    // The dev build's m1n1 and tools when built from the same recipes; built here otherwise.
     let loader = match published::m1n1(build)? {
         Some(loader) => loader,
         None => build_m1n1(build)?,
@@ -536,6 +548,19 @@ pub fn shared(build: &Build) -> Result<(PathBuf, PathBuf, PathBuf)> {
 #[cfg(test)]
 mod ram_tools_tests {
     use super::*;
+
+    #[test]
+    fn an_armv7_board_gets_its_specific_loader_without_changing_the_generic_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let m1n1 = dir.path().join("m1n1.bin");
+        let generic = dir.path().join("m1n1-armv7.macho");
+        let n42 = dir.path().join("m1n1-armv7-n42.macho");
+        for path in [&m1n1, &generic, &n42] {
+            std::fs::write(path, path.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        assert_eq!(m1n1_armv7_for(&m1n1, "n42").unwrap(), n42);
+        assert_eq!(m1n1_armv7_for(&m1n1, "p105").unwrap(), generic);
+    }
 
     fn tools_directory(names: &[&str], list: Option<&str>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

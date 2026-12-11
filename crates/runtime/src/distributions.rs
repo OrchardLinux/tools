@@ -1,8 +1,9 @@
 //! The systems the app offers: orchard's list (`distributions.toml`),
 //! published with every build of orchard, so a new system or channel
 //! reaches every app without a new app. Each system is a repository's
-//! GitHub releases: `stable` is its latest release, `dev` the build its
-//! `nightly` release names (latest.json), as orchard's own dev builds.
+//! GitHub releases: `stable` is its latest release, `dev` (or `edge`, as the
+//! system names it) the build its `dev` release names (latest.json), as
+//! orchard's own dev builds.
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
@@ -85,8 +86,8 @@ pub fn resolve(index: &str) -> Result<String> {
     let (repository, channel) = rest.split_once('#').unwrap_or((rest, "stable"));
     let releases = format!("https://github.com/{repository}/releases");
     match Channel::parse(channel) {
-        Some(Channel::Dev) => {
-            let url = format!("{releases}/download/nightly/latest.json");
+        Some(c) if c.is_newest() => {
+            let url = format!("{releases}/download/dev/latest.json");
             let mut http = Http::probe(&url, TIMEOUT).map_err(|e| e.context(format!("{repository}'s newest build")))?;
             let size = http.size() as usize;
             if size > 64 << 10 {
@@ -132,6 +133,18 @@ channels = [{ name = "stable", orchard = "latest" }]
         assert_eq!(list[1].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Latest }]);
         assert_eq!(list[0].wordmark.as_deref(), Some("<svg/>"));
         assert!(parse("schema = 2\n").is_err());
+    }
+
+    #[test]
+    fn edge_is_a_channel_of_its_own_name() {
+        let list = parse(&LIST.replace(r#"{ name = "dev" }"#, r#"{ name = "edge" }"#)).unwrap();
+        let system = &list[0].system;
+        assert_eq!(system.channels[1], Offer { channel: Channel::Edge, orchard: Orchard::Dev });
+        assert_eq!(system.channels.iter().map(|o| o.channel.label()).collect::<Vec<_>>(), ["Stable", "Edge"]);
+        // A link or a terminal that says dev gets the same build, edge.
+        assert_eq!(system.pick(Some(Channel::Dev)), Channel::Edge);
+        assert_eq!(parse(LIST).unwrap()[0].system.pick(Some(Channel::Edge)), Channel::Dev);
+        assert_eq!(index_ref("OrchardLinux/omarchy-a", Channel::Edge), "system:OrchardLinux/omarchy-a#edge");
     }
 
     #[test]

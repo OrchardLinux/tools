@@ -1,11 +1,13 @@
-//! Published components: a build takes orchard's nightly kernel, m1n1 and
+//! Published components: a build takes orchard's newest dev build kernel, m1n1 and
 //! static tools instead of building them, when they were built from the
 //! same state.
 //!
 //! A component's source key is a hash of the files that decide it: for a
 //! platform's kernel the upstream lock (the commit of OrchardLinux/linux),
-//! the config, the toolchain recipes, the descriptor's build
-//! fields and the producer version; for m1n1 and the tools their recipes.
+//! the config copy older orchards keep (newer ones key the defconfig's name
+//! among the build fields instead), the toolchain recipes, the descriptor's
+//! build fields and the producer version, as the data's own `ci/keys.py`;
+//! for m1n1 and the tools their recipes.
 //! CI publishes the keys of what it built (`component-keys.json`, listed in
 //! `SHA256SUMS`); a build whose data gives the same key downloads that
 //! asset, checks it and uses it. Any other key, no network, or
@@ -25,7 +27,7 @@ use std::time::Duration;
 
 pub const KEYS: &str = "component-keys.json";
 const SUMS: &str = "SHA256SUMS";
-const NIGHTLY: &str = "nightly";
+const POINTER: &str = "dev";
 const LIMIT: u64 = 2 << 30;
 
 /// What decides a platform's compiled kernel, from the data's files alone.
@@ -33,12 +35,12 @@ pub fn source_inputs(build: &Build, platform: &str) -> Result<Value> {
     let root = &build.root;
     let described = descriptor(root, platform)?;
     // The source is the lock's commit of OrchardLinux/linux, as it is.
-    let mut paths = vec![
-        described.upstream.clone(),
-        described.config.clone(),
-        "kernel/Containerfile".to_owned(),
-        "kernel/install-toolchain".to_owned(),
-    ];
+    let mut paths: Vec<String> = [&described.upstream]
+        .into_iter()
+        .chain(&described.config)
+        .cloned()
+        .chain(["kernel/Containerfile".to_owned(), "kernel/install-toolchain".to_owned()])
+        .collect();
     // The modules its boards bring are built into the same bundle.
     if let Some(modules) = &build.contract.board_modules {
         for board in crate::platform::boards(root, platform)?.keys() {
@@ -50,7 +52,7 @@ pub fn source_inputs(build: &Build, platform: &str) -> Result<Value> {
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     Ok(json!({
         "platform": platform,
-        "build": described.build_fields(false),
+        "build": described.build_fields(described.config.is_none()),
         "recipes": recipes::object(root, &paths)?,
         "producer": build.contract.kernel_producer,
     }))
@@ -77,6 +79,9 @@ pub fn shared_keys(build: &Build) -> Result<(String, String)> {
 /// `component-keys.json` for `platforms`, as CI publishes it.
 pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
     let (m1n1, tools) = shared_keys(build)?;
+    let mut m1n1_files = ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]
+        .map(str::to_owned).to_vec();
+    m1n1_files.extend(build.contract.m1n1_boards.iter().map(|b| format!("m1n1-armv7-{b}.macho")));
     let mut rows = serde_json::Map::new();
     for platform in platforms {
         rows.insert(
@@ -88,7 +93,7 @@ pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
         "schema": 1,
         "platforms": rows,
         "shared": {
-            "m1n1": {"key": m1n1, "asset": "m1n1.bin", "files": ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]},
+            "m1n1": {"key": m1n1, "asset": "m1n1.bin", "files": m1n1_files},
             "tools": {"key": tools, "asset": "tool-components.tar.gz"},
         },
     }))
@@ -136,7 +141,7 @@ pub fn sums(text: &str) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-/// The nightly's row for a component, when it is of the state `key` names:
+/// The dev build's row for a component, when it is of the state `key` names:
 /// `(tag, asset, sha256)`.
 fn offered(
     what: &str,
@@ -146,12 +151,12 @@ fn offered(
 ) -> Option<(String, String, String)> {
     let found = (|| -> Result<Option<(String, String, String)>> {
         let pointer: Value = parse(&fetch(
-            &format!("{RELEASES}/{NIGHTLY}/latest.json"),
+            &format!("{RELEASES}/{POINTER}/latest.json"),
             64 << 10,
         )?)?;
         let tag = pointer["name"]
             .as_str()
-            .ok_or_else(|| Error::new(Code::Format, "the nightly pointer has no name"))?;
+            .ok_or_else(|| Error::new(Code::Format, "the dev pointer has no name"))?;
         let listed = sums(&String::from_utf8_lossy(&fetch(
             &format!("{RELEASES}/{tag}/{SUMS}"),
             1 << 20,
@@ -291,6 +296,30 @@ pub fn m1n1_armv7(build: &Build) -> Result<Option<PathBuf>> {
     Ok(entry.map(|e| e.join(FILE)))
 }
 
+/// The published 32-bit m1n1 for `board`: its own build where the dev
+/// build lists one (`m1n1-armv7-BOARD.macho`), else the generic one.
+pub fn m1n1_armv7_for(build: &Build, board: &str) -> Result<Option<PathBuf>> {
+    let file = format!("m1n1-armv7-{board}.macho");
+    let entry = published(
+        build,
+        &format!("m1n1-armv7-{board}-published"),
+        "32-bit m1n1",
+        &shared_keys(build)?.0,
+        &|keys| {
+            let mut entry = keys["shared"].get("m1n1")?.clone();
+            let files = entry["files"].as_array()?;
+            files.iter().any(|f| f == file.as_str()).then_some(())?;
+            entry["asset"] = json!(file);
+            Some(entry)
+        },
+        &|got, stage| crate::link_or_copy(got, &stage.join(&file)),
+    )?;
+    match entry {
+        Some(entry) => Ok(Some(entry.join(&file))),
+        None => m1n1_armv7(build),
+    }
+}
+
 /// The published static tools directory for this data's tool recipes, or
 /// `None` to build them.
 pub fn tools(build: &Build) -> Result<Option<PathBuf>> {
@@ -428,10 +457,10 @@ pub fn extract(archive: &Path, prefix: &str, into: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The keys orchard's nightly publishes (`ci/keys.py`) are the ones
+    /// The keys orchard's newest dev build publishes (`ci/keys.py`) are the ones
     /// computed here, for an orchard checkout that `ORCHARD_TEST_DATA`
     /// names. Where they differed nothing would fail: every build would
-    /// only stop finding the nightly's components and make its own.
+    /// only stop finding the dev build's components and make its own.
     #[test]
     fn the_published_keys_are_the_ones_computed_here() {
         let Ok(dir) = std::env::var("ORCHARD_TEST_DATA") else {
@@ -458,6 +487,42 @@ mod tests {
         assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
         let published: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
         assert_eq!(keys_document(&build, &platforms).unwrap(), published);
+    }
+
+    /// A kernel's key follows the data's own `ci/keys.py`: older orchards
+    /// key their expanded config copy, newer ones (no `config =`) the
+    /// defconfig's name among the build fields.
+    #[test]
+    fn a_kernel_key_follows_the_scheme_of_its_data() {
+        if crate::python().is_err() {
+            return;
+        }
+        let data = crate::platform::tests::data();
+        let cache = tempfile::tempdir().unwrap();
+        let store = orchard_cache::store::Store::open(Some(cache.path())).unwrap();
+        let say = |_: &str| {};
+        let build = Build::new(data.path(), &store, &say).unwrap();
+        let toolchain = ["kernel/Containerfile", "kernel/install-toolchain"];
+        let build_fields = json!({"arch": "arm64", "image": "Image.gz", "dtbs": "arch/arm64/boot/dts/apple"});
+        // ci/keys.py before orchard#730.
+        let paths = ["kernel/upstream.lock", "kernel/configs/wide/config", toolchain[0], toolchain[1]];
+        let old = json!({"platform": "wide", "build": build_fields,
+            "recipes": recipes::object(data.path(), &paths).unwrap(), "producer": 3});
+        assert_eq!(source_inputs(&build, "wide").unwrap(), old);
+        assert_eq!(source_key(&build, "wide").unwrap(), json::hash(&old));
+
+        // ci/keys.py from orchard#730 on: no copy, the defconfig among the build fields.
+        let descriptor = data.path().join("platforms/wide.toml");
+        let text = std::fs::read_to_string(&descriptor).unwrap();
+        std::fs::write(&descriptor, text.replace("config = \"kernel/configs/wide/config\"\n", "")).unwrap();
+        std::fs::remove_dir_all(data.path().join("kernel/configs")).unwrap();
+        let mut build_fields = build_fields;
+        build_fields["defconfig"] = json!("orchard_wide_defconfig");
+        let paths = ["kernel/upstream.lock", toolchain[0], toolchain[1]];
+        let new = json!({"platform": "wide", "build": build_fields,
+            "recipes": recipes::object(data.path(), &paths).unwrap(), "producer": 3});
+        assert_eq!(source_inputs(&build, "wide").unwrap(), new);
+        assert_eq!(source_key(&build, "wide").unwrap(), json::hash(&new));
     }
 
     /// A gzipped tar with regular files and one entry of another type.

@@ -156,7 +156,7 @@ fn node(oid: u64, root: bool, level: u16, fixed: bool, rows: &[Row]) -> Vec<u8> 
 }
 
 /// A container with one volume, `Test`, holding directory `/dir`.
-struct Fixture {
+pub(crate) struct Fixture {
     rows: Vec<Row>,
     blocks: HashMap<usize, Vec<u8>>,
     virtual_tree: bool,
@@ -167,7 +167,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Fixture {
+    pub(crate) fn new() -> Fixture {
         Fixture {
             rows: vec![
                 inode(apfs::ROOT_DIR, 2, 0o40755, false, None),
@@ -203,7 +203,7 @@ impl Fixture {
         ));
     }
 
-    fn file(&mut self, name: &str, bytes: &[u8]) {
+    pub(crate) fn file(&mut self, name: &str, bytes: &[u8]) {
         let id = self.next_id;
         self.next_id += 1;
         self.rows.push(inode(
@@ -244,7 +244,7 @@ impl Fixture {
         }
     }
 
-    fn build(mut self) -> Vec<u8> {
+    pub(crate) fn build(mut self) -> Vec<u8> {
         self.rows
             .push(entry(apfs::ROOT_DIR, "dir", DIR, 4, self.hashed));
         self.rows.sort_by_key(|(k, _)| {
@@ -498,5 +498,97 @@ fn files_with_missing_data_are_refused() {
     assert_eq!(
         read(f.build(), "/dir/short").unwrap_err().code,
         Code::Format
+    );
+}
+
+#[test]
+fn open_files_share_one_container() {
+    let mut f = Fixture::new();
+    let bytes: Vec<u8> = (0..3 * BS + 100).map(|i| (i / 7) as u8).collect();
+    f.file("large", &bytes);
+    f.file("plain", b"plain firmware\n");
+    let container = Container::open(f.build()).unwrap();
+    let mut files = container
+        .open_files(None, &["dir/large", "/dir/plain"])
+        .unwrap();
+    assert_eq!(files[0].size(), bytes.len() as u64);
+    assert_eq!(files[1].read_at(6, 8).unwrap(), b"firmware");
+    assert_eq!(
+        files[0].read_at(BS as u64 - 3, 10).unwrap(),
+        bytes[BS - 3..BS + 7]
+    );
+    assert!(files[1].read_at(10, 6).is_err());
+    let container = Container::open(Fixture::new().build()).unwrap();
+    assert!(container.open_files(None, &["dir/missing"]).is_err());
+}
+
+/// Counts the bytes read from the disk image file, as the network would.
+struct Counted(Vec<u8>, Rc<std::cell::Cell<u64>>);
+
+impl Source for Counted {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.1.set(self.1.get() + len as u64);
+        self.0.fetch(offset, len)
+    }
+}
+
+/// A large file in an APFS container in a disk image of compressed chunks:
+/// reading parts of it fetches only the chunks holding them, and the
+/// container's metadata.
+#[test]
+fn reads_parts_of_a_file_through_compressed_disk_image_chunks() {
+    use crate::data::disk_image::tests::{image, Run};
+    use crate::data::disk_image::DiskImage;
+    use orchard_cache::source::Paged;
+    let mut f = Fixture::new();
+    let large: Vec<u8> = (0..150 * BS).map(|i| (i % 251) as u8).collect();
+    f.file("large", &large);
+    let disk = f.build();
+    // 16 KB chunks, zlib and LZFSE (stored) in turn, a few raw and zero.
+    let runs: Vec<Run> = disk
+        .chunks(4 * BS)
+        .enumerate()
+        .map(|(i, c)| match i % 4 {
+            _ if c.iter().all(|&b| b == 0) => Run(0, c.to_vec()),
+            0 | 2 => Run(0x8000_0005, c.to_vec()),
+            1 => Run(0x8000_0007, c.to_vec()),
+            _ => Run(1, c.to_vec()),
+        })
+        .collect();
+    let file = image(&runs);
+    let read = Rc::new(std::cell::Cell::new(0));
+    let image = DiskImage::open(Counted(file.clone(), read.clone())).unwrap();
+    let opened = read.get();
+    let container = Container::open(image).unwrap();
+    let [large_file] = <[_; 1]>::try_from(container.open_files(None, &["dir/large"]).unwrap())
+        .ok()
+        .unwrap();
+    let mut paged = Paged::new(large_file, 4096, 1 << 20);
+    let before = read.get();
+    for (offset, len) in [
+        (70 * BS + 5, 20),
+        (70 * BS + 30, 4),
+        (149 * BS, BS),
+        (BS - 1, 2),
+    ] {
+        assert_eq!(
+            paged.read_at(offset as u64, len).unwrap(),
+            large[offset..offset + len]
+        );
+    }
+    // Four chunks at most hold the reads; the file is 600 KB.
+    let parts = read.get() - before;
+    assert!(
+        parts <= 4 * 4 * BS as u64,
+        "read {parts} bytes for the parts"
+    );
+    assert!(
+        read.get() - opened < file.len() as u64 / 4,
+        "read {} of {} bytes",
+        read.get(),
+        file.len()
     );
 }

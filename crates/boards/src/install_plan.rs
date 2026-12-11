@@ -42,8 +42,8 @@ pub struct Disk {
     /// On an LwVM disk: the size of a chunk, the unit entries are made of.
     #[serde(default)]
     pub chunk_bytes: Option<u64>,
-    /// On an LwVM disk: the header as the device read it, which a new
-    /// entry is added to.
+    /// On an LwVM disk: the header after the device checked its primary and
+    /// backup copies agree, which a new entry is added to.
     #[serde(default, skip)]
     pub header: Option<Vec<u8>>,
 }
@@ -143,6 +143,17 @@ impl Layout {
         }
         partitions.sort_by_key(|p| p.start);
         let chunk = snapshot.chunk_bytes;
+        // An iPhone 5 whose Data iOS has shrunk (resize-hfs-n42) but whose
+        // table is still the restore's: the new entries go into iOS's own
+        // release of Data's tail, in the same header. The device's kernel
+        // takes it only where Data's filesystem fits the released size.
+        let (header, snapshot) = match lwvm::n42_released(&header) {
+            Some(released) => {
+                let snapshot = lwvm::parse(&released, &released, Some(media)).map_err(|e| Error::new(Code::Format, format!("the released LwVM header: {e}")))?;
+                (released, snapshot)
+            }
+            None => (header, snapshot),
+        };
         let mut free: Vec<Free> = lwvm::free_space(&header, &snapshot).into_iter().map(|(first, count)| Free { start: first * chunk / sector, blocks: count * chunk / sector }).collect();
         free.sort_by_key(|f| f.start);
         Ok(Layout {
@@ -286,6 +297,9 @@ fn lwvm_plan(
     uuid: &mut dyn FnMut() -> String,
 ) -> Result<Value> {
     let block = layout.disk.sector;
+    if block == 0 {
+        return Err(Error::new(Code::Format, "the LwVM sector size is zero"));
+    }
     if matches!(&target.kind, Kind::Replace(part) if !part.kind.eq_ignore_ascii_case(LINUX_DATA) || part.attributes != 0) {
         return Err(Error::new(Code::Format, "on an LwVM disk only an existing, unencrypted Linux partition can be replaced"));
     }
@@ -298,12 +312,18 @@ fn lwvm_plan(
     // where nothing on the device starts it. A header without room for it
     // stops the install: a system m1n1 cannot start is no install.
     let existing = layout.partitions.iter().find(|p| p.kind.eq_ignore_ascii_case(XBOOTLDR) && p.attributes == 0);
-    let chunk_blocks = layout.disk.chunk_bytes.map(|chunk| chunk / block).filter(|blocks| *blocks > 0);
+    let chunk_blocks = layout
+        .disk
+        .chunk_bytes
+        .filter(|chunk| chunk.is_multiple_of(block))
+        .map(|chunk| chunk / block)
+        .filter(|blocks| *blocks > 0);
     let boot_blocks = chunk_blocks.map(|chunk| (LWVM_BOOT_BYTES / block).div_ceil(chunk) * chunk);
     let (mut start, mut blocks) = (target.start, target.blocks);
     let mut next = entries + 1;
     let mut header = layout.disk.header.clone();
-    let mut add = |header: &mut Option<Vec<u8>>, kind: &str, name: &str, partuuid: &str, start: u64, blocks: u64| -> Result<()> {
+    let mut root_split = false;
+    let add = |header: &mut Option<Vec<u8>>, kind: &str, name: &str, partuuid: &str, start: u64, blocks: u64| -> Result<()> {
         let (Some(old), Some(chunk)) = (header.as_ref(), chunk_blocks) else {
             return Err(Error::new(Code::Format, "the install system handed over no LwVM header to add an entry to"));
         };
@@ -315,7 +335,92 @@ fn lwvm_plan(
     let boot = match (existing, boot_blocks) {
         (Some(part), _) => json!({"create": false, "number": part.number, "start": part.start, "blocks": part.blocks,
                                   "partuuid": part.partuuid, "fs_uuid": part.fs_uuid}),
-        (None, Some(wanted)) if layout.disk.header.is_some() && entries + 2 <= 8 => {
+        (None, Some(wanted))
+            if layout.disk.header.is_some()
+                && matches!(&target.kind, Kind::Replace(_))
+                && entries < 8
+                && !layout.free.iter().any(|free| free.blocks >= wanted) =>
+        {
+            // resize-hfs can hand the installer one Linux entry over every
+            // released chunk. Keep its leading bytes and identity as root,
+            // and plan a new XBOOTLDR entry over whole chunks at its tail.
+            let Kind::Replace(part) = &target.kind else { unreachable!() };
+            let partuuid = uuid();
+            let fs_uuid: String = uuid().replace('-', "")[..8].to_ascii_uppercase();
+            let old = header.as_ref().expect("the match arm requires an LwVM header");
+            let boot_bytes = wanted.checked_mul(block).ok_or_else(|| Error::new(Code::Format, "the LwVM boot size overflows"))?;
+            // Inspect collapses the device-checked, identical header pair to this copy.
+            let split = lwvm::split_linux_tail(old, old, part.number as usize, &partuuid, boot_bytes, MIN_ROOT_BYTES)
+                .map_err(|e| Error::new(Code::Format, format!("splitting the existing LwVM Linux entry: {e}")))?;
+            let ([source_extent], [root_extent], [boot_extent]) =
+                (split.source.extents.as_slice(), split.root.extents.as_slice(), split.boot.extents.as_slice())
+            else {
+                return Err(Error::new(Code::Format, "the split LwVM entries are not contiguous"));
+            };
+            let chunk = layout.disk.chunk_bytes.ok_or_else(|| Error::new(Code::Format, "the LwVM chunk size is missing"))?;
+            let chunk_blocks = chunk / block;
+            let expected_root_blocks = part.blocks.checked_sub(wanted)
+                .ok_or_else(|| Error::new(Code::Format, "the LwVM Linux entry is smaller than its boot tail"))?;
+            let expected_boot_start = expected_root_blocks.div_ceil(chunk_blocks).checked_mul(chunk_blocks)
+                .and_then(|offset| part.start.checked_add(offset))
+                .ok_or_else(|| Error::new(Code::Format, "the split LwVM geometry overflows"))?;
+            let expected_source_bytes = part.blocks.checked_mul(block)
+                .ok_or_else(|| Error::new(Code::Format, "the LwVM source size overflows"))?;
+            let expected_root_bytes = expected_root_blocks.checked_mul(block)
+                .ok_or_else(|| Error::new(Code::Format, "the LwVM root size overflows"))?;
+            let expected_source_start = part.start.checked_mul(block)
+                .ok_or_else(|| Error::new(Code::Format, "the LwVM source start overflows"))?;
+            let expected_boot_start_bytes = expected_boot_start.checked_mul(block)
+                .ok_or_else(|| Error::new(Code::Format, "the LwVM boot start overflows"))?;
+            let expected_boot_number = entries.checked_add(1)
+                .ok_or_else(|| Error::new(Code::Format, "the LwVM descriptor number overflows"))?;
+            if split.source.number as u64 != part.number
+                || split.source.partuuid != part.partuuid
+                || split.source.kind != LINUX_DATA
+                || split.source.attributes != 0
+                || split.source.bytes != expected_source_bytes
+                || source_extent.logical != 0
+                || source_extent.physical != expected_source_start
+                || source_extent.bytes != expected_source_bytes
+                || split.root.number != split.source.number
+                || split.root.partuuid != part.partuuid
+                || split.root.kind != LINUX_DATA
+                || split.root.attributes != 0
+                || split.root.name != split.source.name
+                || split.root.begin != split.source.begin
+                || split.root.end != split.boot.begin
+                || split.root.bytes != expected_root_bytes
+                || root_extent.logical != 0
+                || root_extent.physical != expected_source_start
+                || root_extent.bytes != expected_root_bytes
+                || split.boot.number as u64 != expected_boot_number
+                || split.boot.partuuid != partuuid
+                || split.boot.kind != XBOOTLDR
+                || split.boot.attributes != 0
+                || split.boot.name != "Boot"
+                || split.boot.end != split.source.end
+                || split.boot.bytes != boot_bytes
+                || boot_extent.logical != 0
+                || boot_extent.physical != expected_boot_start_bytes
+                || boot_extent.bytes != boot_bytes
+                || split.tail_first_chunk.checked_mul(chunk) != Some(expected_boot_start_bytes)
+                || split.tail_chunks.checked_mul(chunk) != Some(boot_bytes)
+            {
+                return Err(Error::new(Code::Format, "the split LwVM entries differ from the selected install target"));
+            }
+            start = part.start;
+            blocks = expected_root_blocks;
+            let boot_start = expected_boot_start;
+            let boot_number = split.boot.number;
+            header = Some(split.header);
+            root_split = true;
+            json!({"create": true, "number": boot_number, "start": boot_start, "blocks": wanted,
+                   "partuuid": partuuid, "fs_uuid": fs_uuid})
+        }
+        (None, Some(wanted))
+            if layout.disk.header.is_some()
+                && entries + if matches!(&target.kind, Kind::Free) { 2 } else { 1 } <= 8 =>
+        {
             // Another free run that holds the boot partition, the smallest,
             // so that the root keeps the whole target: on an iPhone 5 the
             // released Data tail frees a short run apart from the long one.
@@ -381,17 +486,21 @@ fn lwvm_plan(
     }
     let label: String = entry.get("id").and_then(Value::as_str).unwrap_or("linux").chars().take(16).collect();
     let mut disk = json!({"path": layout.disk.path, "sector": block, "table": "lwvm", "table_sha256": layout.disk.table_sha256});
-    let created = create || boot["create"].as_bool() == Some(true);
+    let created = create || root_split || boot["create"].as_bool() == Some(true);
     if let (true, Some(header)) = (created, header.filter(|_| layout.disk.header.is_some())) {
         disk["header"] = Value::String(header.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    let mut root = json!({"number": number, "start": start, "blocks": blocks, "partuuid": partuuid, "create": create,
+                          "fs_uuid": uuid(), "fs": "ext4", "label": label});
+    if root_split {
+        root["split"] = Value::Bool(true);
     }
     Ok(json!({
         "version": PLAN_VERSION,
         "disk": disk,
         "remove": Value::Null,
         "boot": boot,
-        "root": {"number": number, "start": start, "blocks": blocks, "partuuid": partuuid, "create": create,
-                 "fs_uuid": uuid(), "fs": "ext4", "label": label},
+        "root": root,
         "image": image,
         "layer": layer,
         "entry": entry,
@@ -594,6 +703,80 @@ mod tests {
         assert_eq!((after.partitions[2].kind.as_str(), after.partitions[2].name.as_str()), (XBOOTLDR, "Boot"));
         assert_eq!((after.partitions[3].kind.as_str(), after.partitions[3].partuuid.as_str()), (LINUX_DATA, made["root"]["partuuid"].as_str().unwrap()));
         assert_eq!(after.partitions[3].extents.len(), 1);
+    }
+
+    #[test]
+    fn a_preallocated_p105_linux_entry_is_split_for_boot_and_root() {
+        let base = include_bytes!("testdata-lwvm-shrunk.bin");
+        let initial = lwvm::parse(base, base, Some(64_000_000_000)).unwrap();
+        let (first, chunks) = lwvm::free_space(base, &initial)[0];
+        let linux_id = "44444444-5555-4666-8777-888888888888";
+        let (mut allocated, linux) = lwvm::allocate_free(base, base, linux_id, first, chunks).unwrap();
+        // Keep P105's partial final root chunk in the end-to-end planner test.
+        let end_at = 0x200 + (linux.number - 1) * 0x80 + 40;
+        let end = u64::from_le_bytes(allocated[end_at..end_at + 8].try_into().unwrap()) - initial.chunk_bytes / 2;
+        allocated[end_at..end_at + 8].copy_from_slice(&end.to_le_bytes());
+        let sum = lwvm::checksum(&allocated);
+        allocated[0x2c..0x30].copy_from_slice(&sum.to_le_bytes());
+
+        let snapshot = lwvm::parse(&allocated, &allocated, Some(64_000_000_000)).unwrap();
+        let kernel: Vec<Value> = snapshot
+            .partitions
+            .iter()
+            .map(|part| json!({"number": part.number, "start": part.extents[0].physical / 512,
+                               "sectors": part.bytes / 512, "fs": null, "fs_uuid": null, "label": null}))
+            .collect();
+        let inspect = json!({
+            "disk": {"path": "/dev/applesftl0", "sector": 4096, "bytes": snapshot.media_bytes,
+                     "table": "lwvm", "table_sha256": "allocated", "chunk_bytes": snapshot.chunk_bytes,
+                     "header": allocated.iter().map(|byte| format!("{byte:02x}")).collect::<String>()},
+            "kernel": kernel,
+        });
+        let mut moved = inspect.clone();
+        moved["kernel"][linux.number - 1]["start"] = json!(snapshot.partitions[linux.number - 1].extents[0].physical / 512 + 8);
+        assert!(Layout::from_inspect(&moved).unwrap_err().message.contains("lies elsewhere"));
+        let layout = Layout::from_inspect(&inspect).unwrap();
+        assert!(layout.free.is_empty());
+        let target = choose(&layout).unwrap();
+        assert!(matches!(&target.kind, Kind::Replace(part) if part.partuuid == linux_id));
+
+        let made = plan(
+            &layout,
+            &target,
+            Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20 },
+            json!({"bytes": 1}),
+            json!({"path": "/run/orchard/layer"}),
+            entry("Minimal", None, "s5l8942x-p105"),
+            None,
+            None,
+            &mut uuids(),
+        )
+        .unwrap();
+        let chunk = snapshot.chunk_bytes / 4096;
+        let partial = snapshot.chunk_bytes / 2 / 4096;
+        let boot_chunks = LWVM_BOOT_BYTES / snapshot.chunk_bytes;
+        assert_eq!(
+            made["root"],
+            json!({"number": linux.number, "start": first * chunk,
+                   "blocks": (chunks - boot_chunks) * chunk - partial, "partuuid": linux_id,
+                   "create": false, "split": true,
+                   "fs_uuid": "00000003-0000-4000-8000-000000000000", "fs": "ext4", "label": "minimal"})
+        );
+        assert_eq!(
+            made["boot"],
+            json!({"create": true, "number": 4, "start": (first + chunks - boot_chunks) * chunk,
+                   "blocks": boot_chunks * chunk, "partuuid": "00000001-0000-4000-8000-000000000000",
+                   "fs_uuid": "00000002"})
+        );
+        let hex = made["disk"]["header"].as_str().unwrap();
+        let header: Vec<u8> = (0..lwvm::HEADER_BYTES)
+            .map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap())
+            .collect();
+        let after = lwvm::parse(&header, &header, Some(64_000_000_000)).unwrap();
+        assert_eq!(after.partitions[..2], initial.partitions[..]);
+        assert_eq!(after.partitions[2].partuuid, linux_id);
+        assert_eq!(after.partitions[2].bytes, (chunks - boot_chunks) * snapshot.chunk_bytes - snapshot.chunk_bytes / 2);
+        assert_eq!((after.partitions[3].kind.as_str(), after.partitions[3].bytes), (XBOOTLDR, LWVM_BOOT_BYTES));
     }
 
     /// An iPhone 5 (N42, 16 GB, 16 MiB chunks) after the iOS resize step has

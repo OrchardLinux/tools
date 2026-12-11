@@ -3,7 +3,7 @@
 # written into every program's version slot (packaging/set-version.sh) and
 # into the app's Info.plist, the macOS programs and apps signed again ad hoc
 # as packaging signed them, the archives packed again. Nothing is compiled.
-# FROM is a nightly's files (or a run's builds) as the release workflow
+# FROM is a dev build's files (or a run's builds) as the release workflow
 # publishes them, checked against their SHA256SUMS first; OUT receives the
 # release's programs, apps and archives, VERSION and BUILD (the commit the
 # programs were compiled from, unchanged). macOS only: codesign, ditto.
@@ -15,7 +15,8 @@ version=${1:?usage: promote.sh VERSION FROM OUT} from=${2:?} out=${3:?}
 # The command line on its own, and the app (its Linux archives and macOS bundle).
 programs=(orchard-macos orchard-linux-x86_64 orchard-linux-aarch64)
 archives=(Orchard-linux-x86_64.tar.gz Orchard-linux-aarch64.tar.gz)
-apps=(Orchard-macOS.zip)
+# One app per kind of Mac, and the universal one for apps from before that split.
+apps=(Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip)
 files=("${programs[@]}" "${archives[@]}" "${apps[@]}" BUILD)
 
 # Every file, unchanged since its build.

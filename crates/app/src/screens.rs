@@ -302,7 +302,9 @@ pub fn event_link(id: &'static str, icon_name: &str, label: impl Into<SharedStri
 
 /// The header of a round into DFU mode: "Put your iPad in DFU mode", the
 /// model and where the device is on its way there.
-pub fn dfu_header(device: &Device, at: &'static str) -> Div {
+/// `at`: the mode badge after the device's name, if any (none while the
+/// power cord goes out and back in, 5.22).
+pub fn dfu_header(device: &Device, at: Option<&'static str>) -> Div {
     let (name, _) = kind(device);
     div()
         .flex()
@@ -310,7 +312,7 @@ pub fn dfu_header(device: &Device, at: &'static str) -> Div {
         .gap(px(12.))
         .w_full()
         .child(title(format!("Put your {name} in DFU mode")))
-        .child(div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(device.name.clone())).child(badge(at, AMBER)))
+        .child(div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(device.name.clone())).children(at.map(|at| badge(at, AMBER))))
 }
 
 pub fn primary(id: &'static str, label: &'static str, padding_x: f32, padding_y: f32, event: Event, cx: &mut Context<Installer>) -> impl IntoElement {
@@ -367,6 +369,34 @@ pub fn secondary(id: &'static str, label: &'static str, padding_x: f32, padding_
     pressable(button, |s| s.border_color(c(BLUE)), cx, move |this, _, _| this.send(event.clone()))
 }
 
+/// The small outlined button (the title bar's "Restart to update"): 12 px,
+/// as the designs' secondary small Button. Disabled, it is the same at 40 %
+/// and takes no clicks.
+pub fn secondary_small(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    cx: &mut Context<Installer>,
+    act: impl Fn(&mut Installer, &mut gpui::Window, &mut Context<Installer>) + 'static,
+) -> AnyElement {
+    // The design's 2 × 12 padding includes the 1 px border.
+    let button = div()
+        .id(id)
+        .px(px(11.))
+        .py(px(1.))
+        .border_1()
+        .border_color(c(0x3b4261))
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(c(TEXT))
+        .child(label);
+    if !enabled {
+        return button.opacity(0.4).into_any_element();
+    }
+    let button = button.cursor_pointer().hover(|s| s.border_color(c(0x565f89)).bg(c(PANEL)));
+    pressable(button, |s| s.border_color(c(BLUE)), cx, act).into_any_element()
+}
+
 /// A small mono label in a 1 px frame of its color.
 pub fn badge(label: impl Into<SharedString>, color: u32) -> Div {
     div()
@@ -389,7 +419,7 @@ fn model_name(device: &Device) -> Div {
     div().text_size(px(15.)).text_color(c(SUBTITLE)).child(device.name.clone())
 }
 
-fn model_line(device: &Device, label: &'static str, color: u32) -> Div {
+pub(crate) fn model_line(device: &Device, label: &'static str, color: u32) -> Div {
     div()
         .flex()
         .flex_row()
@@ -408,6 +438,7 @@ pub(crate) fn kind(device: &Device) -> (&'static str, &'static str) {
         Model::IpadHome | Model::IpadNoHome => ("iPad", "iPadOS"),
         Model::IphoneHome | Model::IphoneNoHome => ("iPhone", "iOS"),
         Model::Ipod => ("iPod touch", "iOS"),
+        Model::AppleTvRemote | Model::AppleTvCable => ("Apple TV", "tvOS"),
     }
 }
 
@@ -437,6 +468,11 @@ pub(crate) fn mode_word(mode: UsbMode) -> Option<&'static str> {
 /// waiting state shows it.
 pub fn status(text: impl Into<SharedString>, seconds: f32) -> Div {
     waiting_line(text, seconds)
+}
+
+/// The same Status at 12 px (the title bar's "Updating…").
+pub fn status_small(text: impl Into<SharedString>, seconds: f32) -> Div {
+    div().flex().flex_row().items_center().gap(px(10.)).child(crate::device::ring(16., seconds)).child(div().text_size(px(12.)).line_height(px(17.)).text_color(c(MUTED)).child(text.into()))
 }
 
 /// What the window waits for, with a small spinner.
@@ -685,6 +721,7 @@ fn unsupported(device: &Device, cx: &mut Context<Installer>) -> Div {
         Sequence::HomePower => "To leave this mode, hold Home and Power until the Apple logo appears.",
         Sequence::VolumeDownSide => "To leave this mode, hold Volume Down and Power until the Apple logo appears.",
         Sequence::VolumeSequence => "To leave this mode, press Volume Up, then Volume Down, then hold Power until the Apple logo appears.",
+        Sequence::MenuPlayPause | Sequence::Cable => "To leave this mode, hold Menu and TV on the Siri Remote until the light on your Apple TV flashes.",
     };
     let header = div()
         .flex()
@@ -783,8 +820,8 @@ pub fn overlay(installer: &Installer, cx: &mut Context<Installer>) -> Option<Any
             crate::install_screens::split_erase_dialog(&layout, approved, connected, stuck, installer.seconds(), &focus, cx)
         }
         crate::DialogKind::Snapshot => {
-            let (layout, offer) = installer.snapshot_shown.clone()?;
-            crate::install_screens::snapshot_dialog(&layout, offer, &focus, cx)
+            let (_, offer) = installer.snapshot_shown.clone()?;
+            crate::install_screens::snapshot_dialog(offer, &focus, cx)
         }
         crate::DialogKind::Erase => {
             let (layout, approved) = installer.erase_shown.clone()?;
@@ -1165,11 +1202,16 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         (State::Connect, _) => connect(installer.flow.unresponsive, installer.started.elapsed().as_secs_f32()).into_any_element(),
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
-            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
+            // Locked since it started: what the iPad says of a split can't be
+            // read yet, and Continue waits for it.
+            let locked = matches!(installer.flow.split_check, Some(orchard_flow::SplitCheck::Locked));
+            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx)
+                .when(locked, |d| d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Unlock your iPad and tap Trust."))))
+                .into_any_element()
         }
         (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {
-            let rows: Vec<(String, String)> = devices.iter().map(|s| (s.device.name.clone(), mode_word(s.mode).unwrap_or(if matches!(s.device.model, Model::IpadHome | Model::IpadNoHome) { "iPadOS" } else { "iOS" }).to_owned())).collect();
+            let rows: Vec<(String, String)> = devices.iter().map(|s| (s.device.name.clone(), mode_word(s.mode).unwrap_or(self::kind(&s.device).1).to_owned())).collect();
             several(&rows, installer.app, None, installer.started.elapsed().as_secs_f32()).into_any_element()
         }
         // Not drawn yet: the screen's name, so the flow can be followed.
@@ -1350,7 +1392,15 @@ fn quit_dialog(state: &State, focus: &gpui::FocusHandle, cx: &mut Context<Instal
                 .gap(px(10.))
                 .pt(px(4.))
                 // The flow quits (restarting the iPad first where it should).
-                .child(dialog_button("quit-confirm", "Quit", false, None, cx, |this, _| this.send(Event::Quit)))
+                // A start handed to the device since the dialog opened: not now.
+                .child(dialog_button("quit-confirm", "Quit", false, None, cx, |this, cx| {
+                    if this.quit_refused() {
+                        this.quitting = Some(crate::QuitAsk::Blocked);
+                        cx.notify();
+                    } else {
+                        this.send(Event::Quit);
+                    }
+                }))
                 .child(dialog_button("quit-cancel", "Cancel", true, Some(focus), cx, |this, cx| {
                     this.quitting = None;
                     cx.notify();
@@ -1385,15 +1435,19 @@ fn download_dialog(
         )))
 }
 
-/// ⌘Q / close while the iPad splits or installs: not now (draft copy).
+/// ⌘Q / close while the iPad splits, installs or a start is handed to it:
+/// not now (draft copy).
 fn quit_blocked_dialog(state: &State, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
     let (title, body) = match state {
         State::Splitting { .. } => ("Wait until the split is done".to_owned(), orchard_flow::for_device("Your iPad is splitting its storage. Quit once it's done.").to_owned()),
         State::Starting { title: name, .. } => (format!("Wait until {name} has started"), orchard_flow::for_device("Your iPad is still loading it. Quit once it's starting.").to_owned()),
-        _ => {
+        State::Installing { .. } => {
             let name = orchard_flow::system_name();
             (format!("Wait until {name} is installed"), orchard_flow::for_device(&format!("{name} is being installed on your iPad. Quit once it's done.")).to_owned())
         }
+        // A start handed to the device before anything names it (the
+        // launcher's, the install system's, iPadOS with the helper).
+        _ => (orchard_flow::for_device("Wait until your iPad has started").to_owned(), orchard_flow::for_device("Your iPad is still loading it. Quit once it's starting.").to_owned()),
     };
     dialog(440.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(title))

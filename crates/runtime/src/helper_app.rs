@@ -1,6 +1,6 @@
 //! The helper app on the route without DFU: the pinned Dopamine carrying
-//! the installer's companion (companion/out/access, built into the
-//! installer), or on iOS 12 and 13 the pinned Amethyst carrying its build
+//! the installer's companion (companion/out/access, in the pinned companion
+//! download, see crate::companion_asset), or on iOS 12 and 13 the pinned Amethyst carrying its build
 //! for those versions (companion/out/access-ios12, with Amethyst's
 //! executable built from its source), signed with the user's Apple ID and
 //! installed on the device.
@@ -51,8 +51,8 @@ pub fn forget(executor: &Executor, udid: &str) {
 
 /// The companion's build for `host`, with the arguments its helper is
 /// started with.
-fn access(token: &str, host: Host) -> Result<Access> {
-    access_in(crate::overlay::embedded()?, token, host)
+fn access(executor: &Executor, token: &str, host: Host) -> Result<Access> {
+    access_in(&executor.companion_archive()?, token, host)
 }
 
 /// [`access`] from the companion's archive.
@@ -61,7 +61,7 @@ fn access_in(archive: &[u8], token: &str, host: Host) -> Result<Access> {
         Host::Dopamine => ("access/", "Dopamine"),
         Host::Amethyst => ("access-ios12/", "Amethyst"),
     };
-    let missing = |what: &str| Error::new(Code::NotFound, format!("this installer was built without the helper app for {name} ({what})"));
+    let missing = |what: &str| Error::new(Code::NotFound, format!("the iPad companion has no helper app for {name} ({what})"));
     if archive.is_empty() {
         return Err(missing("no companion"));
     }
@@ -138,7 +138,7 @@ pub fn install(executor: &Executor, udid: &str, host: Host, say: &dyn Fn(&str)) 
         Err(why) => return Outcome::Failed(why),
     };
     let token = crate::overlay::Identity::random().token_hex();
-    let installed = access(&token, host).and_then(|access| {
+    let installed = access(executor, &token, host).and_then(|access| {
         access_dopamine::install_into(executor, host, &access, &signer, udid, IDENTIFIER, &|step| {
             eprintln!("{} helper app: {step}", crate::install::stamp());
             say(step);
@@ -188,10 +188,10 @@ mod tests {
         assert_eq!(amethyst.host.as_deref(), Some(&b"amethyst"[..]));
         assert!(amethyst.resources.iter().any(|(p, d)| p == "orchard-companion.payload" && d == b"payload-12"));
         assert!(amethyst.resources.iter().any(|(p, d)| p == "helper-arguments.txt" && String::from_utf8_lossy(d).starts_with("--token ab\n")));
-        // An installer built before Amethyst's part says so.
+        // A companion built before Amethyst's part says so.
         let older = archive(&[("orchard-companion", b"helper"), ("access/Info.plist", b"i"), ("access/OrchardCompanion.dylib", b"l")]);
         let missing = access_in(&older, "ab", Host::Amethyst).err().unwrap().to_string();
-        assert!(missing.contains("without the helper app for Amethyst"), "{missing}");
+        assert!(missing.contains("no helper app for Amethyst"), "{missing}");
         let no_host = archive(&[("access-ios12/Info.plist", b"i"), ("access-ios12/OrchardCompanion.dylib", b"l")]);
         assert!(access_in(&no_host, "ab", Host::Amethyst).err().unwrap().to_string().contains("no Amethyst executable"));
     }

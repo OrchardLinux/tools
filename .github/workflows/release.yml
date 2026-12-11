@@ -3,32 +3,43 @@ name: Build and release
 # One workflow for every commit:
 # - A pull request runs the tests and the command line's smoke test on a
 #   debug build, on Linux and macOS, so its result is there in minutes.
-# - A push to main builds everything a release carries: the iPad companion,
+# - A push to main builds what changed of everything a release carries:
 #   Orchard, the one app (the installer and the launcher in its window, and
-#   the command line), for macOS (universal) and Linux (x86_64, aarch64), and
-#   the command line on its own, orchard, for each. It
-#   publishes all of it as the rolling `nightly` pre-release, with the commit
-#   it was built from (BUILD) and its build key (BUILD-KEY): install.sh
-#   --nightly, `orchard update --nightly` and the preview install
+#   the command line), for macOS (one app per kind of Mac, and a universal
+#   one for apps from before that split) and Linux (x86_64, aarch64), and the
+#   command line on its own, orchard, for each. It publishes all of it as the
+#   rolling `dev` pre-release, with the commit its programs were built
+#   from (BUILD) and its build keys (BUILD-KEY, PROGRAMS-KEY): install.sh
+#   --dev, `orchard update --dev` and the preview install
 #   (docs/install.md) take it from there.
 # - The build key (packaging/build-key.sh) hashes what the files are built
 #   from, without the version and the changelog. A main run whose key the
-#   nightly has already builds nothing: the nightly stays as it is.
-# - A release is a promoted nightly. When the workspace version (Cargo.toml)
-#   has no tag v<version> yet, the run releases it: if the nightly's build key
-#   is this commit's, the nightly's own files are taken, checked against its
+#   dev build has already builds nothing: the dev build stays as it is.
+# - The programs' key hashes only what the programs and app bundles are made
+#   of (not the install scripts, the workflow or the docs). When it is the
+#   dev build's, nothing is compiled: the dev build's programs are published again
+#   with what did change (an install script, say).
+# - The iPad companion is not in the programs: it is a tool of its own, built
+#   only when its sources change, published once per source key in the
+#   `companion` release (which only gains files), and fetched by the app when
+#   the storage split needs it. Packaging writes its pin (name, size,
+#   checksum) into the programs, so nothing waits for it to start: only
+#   packaging waits for a companion that is being built.
+# - A release is a promoted dev build. When the workspace version (Cargo.toml)
+#   has no tag v<version> yet, the run releases it: if the dev build's build key
+#   is this commit's, the dev build's own files are taken, checked against its
 #   checksums, and only the version is written into them
 #   (packaging/promote.sh); then the commit is tagged and the release
 #   published with the version's CHANGELOG.md section. What was tested as the
-#   nightly is what ships, in minutes. Only when no nightly matches (the
+#   dev build is what ships, in minutes. Only when no dev build matches (the
 #   version pull request carried a change of its own) does the run build
-#   everything first, publish that as the nightly and promote it the same
+#   what changed first, publish that as the dev build and promote it the same
 #   way. Releasing is a pull request that changes only the version and the
 #   changelog.
 # - A tag v<version> pushed by hand is released the same way.
 # - Run by hand with `rehearse` (a version): the release is assembled as it
 #   would be, but kept as this run's artifact, not published; no tag, no
-#   nightly. `rehearse_build` builds everything instead of taking the nightly.
+#   dev build. `rehearse_build` builds everything instead of taking the dev build.
 # A distribution publishes packaging/distribution-install.sh with its name
 # filled in, which runs this release's install.sh with --system; nothing here
 # starts another repository's build.
@@ -42,7 +53,7 @@ on:
         required: false
         default: ''
       rehearse_build:
-        description: 'With rehearse: build everything instead of promoting the nightly'
+        description: 'With rehearse: build everything instead of promoting the dev build'
         type: boolean
         default: false
   push:
@@ -67,6 +78,12 @@ env:
   # fraction of the size. The build cache's key covers every CARGO_ variable.
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
+  # Every program a release carries, the app's and the command line's.
+  # Orchard-macOS.zip only for apps up to 0.4.1 (packaging/build-macos.sh).
+  PROGRAMS: >-
+    Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip
+    Orchard-linux-x86_64.tar.gz Orchard-linux-aarch64.tar.gz
+    orchard-macos orchard-linux-x86_64 orchard-linux-aarch64
 
 jobs:
   plan:
@@ -76,11 +93,17 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       release: ${{ steps.plan.outputs.release }}
-      nightly: ${{ steps.plan.outputs.nightly }}
+      dev: ${{ steps.plan.outputs.dev }}
       rehearsal: ${{ steps.plan.outputs.rehearsal }}
       key: ${{ steps.builds.outputs.key }}
       build: ${{ steps.builds.outputs.build }}
-      promote-nightly: ${{ steps.builds.outputs.promote-nightly }}
+      promote-dev: ${{ steps.builds.outputs.promote-dev }}
+      dev-files: ${{ steps.builds.outputs.dev-files }}
+      programs-key: ${{ steps.builds.outputs.programs-key }}
+      programs-build: ${{ steps.builds.outputs.programs-build }}
+      companion-name: ${{ steps.builds.outputs.companion-name }}
+      companion-pin: ${{ steps.builds.outputs.companion-pin }}
+      companion-build: ${{ steps.builds.outputs.companion-build }}
     steps:
       # The whole tree: the build key hashes it.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -100,7 +123,7 @@ jobs:
           if [[ -n "$REHEARSE" ]]; then
             [[ "$REHEARSE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $REHEARSE" >&2; exit 1; }
             echo "::notice::A rehearsal of $REHEARSE: assembled, not published."
-            printf '%s\n' "version=$REHEARSE" release=true nightly=false rehearsal=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' "version=$REHEARSE" release=true dev=false rehearsal=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -114,7 +137,7 @@ jobs:
             2) tagged=false ;;
             *) echo "Could not list the tags ($status)" >&2; exit 1 ;;
           esac
-          release=false nightly=false
+          release=false dev=false
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
               echo "The tag $GITHUB_REF_NAME isn't the workspace version $version" >&2
@@ -122,7 +145,7 @@ jobs:
             fi
             [[ "$EVENT" == push ]] && release=true
           elif [[ "$GITHUB_REF" == refs/heads/main && "$EVENT" != pull_request ]]; then
-            nightly=true
+            dev=true
             [[ "$tagged" == false ]] && release=true
           fi
           if [[ "$tagged" == false ]]; then
@@ -138,13 +161,19 @@ jobs:
           {
             echo "version=$version"
             echo "release=$release"
-            echo "nightly=$nightly"
+            echo "dev=$dev"
             echo "rehearsal=false"
           } >> "$GITHUB_OUTPUT"
 
-      # Whether the nightly was built from these same sources: then nothing is
-      # built, and a release promotes the nightly's files.
-      - name: Compare the build key with the nightly's
+      # Whether the dev build was built from these same sources: then nothing is
+      # built, and a release promotes the dev build's files. Else whether its
+      # programs were (then they are taken again, not compiled), and whether
+      # the companion of these sources is published (else it is built).
+      # The dev build is read once, as a fixed list of files
+      # (packaging/dev-build.sh): what this run takes from it later is
+      # exactly those files, and only a complete dev build whose files match
+      # its checksums is taken at all; a half-published one is built anew.
+      - name: Compare the build keys with the dev build's
         id: builds
         shell: bash
         env:
@@ -154,36 +183,72 @@ jobs:
           FORCE_BUILD: ${{ inputs.rehearse_build }}
         run: |
           key=$(packaging/build-key.sh)
-          nightly_key=$(timeout 60 gh release download nightly --pattern BUILD-KEY --output - 2>/dev/null || true)
-          nightly_build=$(timeout 60 gh release download nightly --pattern BUILD --output - 2>/dev/null || true)
-          echo "build key $key; the nightly's: ${nightly_key:-none} (built from ${nightly_build:-?})"
-          same=false
-          [[ -n "$nightly_key" && "$nightly_key" == "$key" ]] && same=true
+          programs=$(packaging/build-key.sh --part programs)
+          companion=$(packaging/companion.sh name)
+          read -ra names <<< "$PROGRAMS"
+          files=$(packaging/dev-build.sh list)
+          dev() { packaging/dev-build.sh read "$files" "$1" || true; }
+          dev_key=$(dev BUILD-KEY) dev_programs=$(dev PROGRAMS-KEY) dev_build=$(dev BUILD)
+          complete=true
+          packaging/dev-build.sh check "$files" "${names[@]}" BUILD || complete=false
+          echo "build key $key; the dev build's: ${dev_key:-none} (built from ${dev_build:-?})"
+          echo "programs' key $programs; the dev build's: ${dev_programs:-none}"
+          # The companion of these sources, if it is published: "NAME BYTES SHA256".
+          # A failed call (no `companion` release yet) prints GitHub's error on stdout: not a pin.
+          pin=$(timeout 60 gh api "repos/$GH_REPO/releases/tags/companion" \
+            --jq ".assets[] | select(.name == \"$companion\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"" 2>/dev/null) || pin=
+          echo "companion $companion: ${pin:-not published yet}"
+          same=false programs_same=false
+          if [[ "$complete" == true ]]; then
+            [[ -n "$dev_key" && "$dev_key" == "$key" ]] && same=true
+            [[ -n "$dev_programs" && "$dev_programs" == "$programs" ]] && programs_same=true
+          else
+            echo "::warning::The dev build is incomplete or a mix of builds: it is not taken, this run builds everything."
+          fi
+          {
+            echo "dev-files=$(jq -c . <<< "$files")"
+            echo "key=$key"
+            echo "programs-key=$programs"
+            echo "companion-name=$companion"
+            echo "companion-pin=$pin"
+          } >> "$GITHUB_OUTPUT"
           if [[ "$EVENT" == pull_request ]]; then
             if [[ "$same" == true ]]; then
-              echo "::notice::Merged as it is, this builds nothing new: the nightly ($nightly_build) has these sources, and a version change promotes it."
+              echo "::notice::Merged as it is, this builds nothing new: the dev build ($dev_build) has these sources, and a version change promotes it."
+            elif [[ "$programs_same" == true ]]; then
+              echo "::notice::Merged, this publishes a new dev build without compiling: its programs are the dev build's."
             else
-              echo "::notice::Merged, this builds a new nightly: its sources differ from the nightly's."
+              echo "::notice::Merged, this builds a new dev build$([[ -z "$pin" ]] && echo ', and the iPad companion')."
             fi
-            printf '%s\n' "key=$key" build=false promote-nightly=false >> "$GITHUB_OUTPUT"
+            printf '%s\n' build=false promote-dev=false programs-build=false companion-build=false >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          build=true promote=false
+          build=true promote=false programs_build=true
           if [[ "$same" == true && "$FORCE_BUILD" != true ]]; then
-            build=false promote=true
-            echo "::notice::The nightly was built from these sources ($nightly_build): nothing is built; a release promotes it."
+            build=false promote=true programs_build=false
+            echo "::notice::The dev build was built from these sources ($dev_build): nothing is built; a release promotes it."
+          elif [[ "$programs_same" == true && "$FORCE_BUILD" != true ]]; then
+            programs_build=false
+            echo "::notice::The dev build's programs ($dev_build) are of these sources: they are published again, not compiled."
           fi
-          printf '%s\n' "key=$key" "build=$build" "promote-nightly=$promote" >> "$GITHUB_OUTPUT"
+          companion_build=false
+          [[ "$programs_build" == true && -z "$pin" ]] && companion_build=true
+          printf '%s\n' "build=$build" "promote-dev=$promote" "programs-build=$programs_build" \
+            "companion-build=$companion_build" >> "$GITHUB_OUTPUT"
 
   test:
     name: Test on ${{ matrix.name }}
     needs: plan
-    # Sources the nightly has were tested when it was built.
+    # Sources the dev build has were tested when it was built. A run that
+    # compiles no program (an install script changed) runs only the scripts'
+    # tests.
     if: github.event_name == 'pull_request' || needs.plan.outputs.build == 'true'
     # Always an Intel Mac: GitHub is short of arm64 Mac runners and drops a
     # job that gets none within 15 minutes, pull requests included.
     runs-on: ${{ matrix.runner || 'macos-15-intel' }}
     timeout-minutes: 30
+    env:
+      CODE: ${{ github.event_name == 'pull_request' || needs.plan.outputs.programs-build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -201,6 +266,7 @@ jobs:
       # orchard's board data: a test reads every board's firmware recipe, so a
       # step orchard gains and the installer lacks fails here, not at a tester.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: env.CODE == 'true'
         with:
           repository: OrchardLinux/orchard
           path: orchard-data
@@ -209,7 +275,7 @@ jobs:
       # What the windows link against; glibc 2.35 (Ubuntu 22.04): the
       # binaries run on current Arch and Omarchy.
       - name: Install the build dependencies
-        if: runner.os == 'Linux'
+        if: env.CODE == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang pkg-config libwayland-dev \
@@ -217,17 +283,19 @@ jobs:
             libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev
 
       - name: Install the Rust toolchain
+        if: env.CODE == 'true'
         run: rustup toolchain install 1.98.0 --profile minimal
 
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        if: env.CODE == 'true'
         with:
           # Saved on main, restored by pull requests.
           shared-key: test
           save-if: ${{ github.event_name != 'pull_request' }}
 
-      # Without the iPad companion, which only the release build carries: the
-      # installer builds without one (crates/runtime/build.rs).
+      # Without the iPad companion, which is fetched, not built in.
       - name: Test
+        if: env.CODE == 'true'
         env:
           ORCHARD_TEST_DATA: ${{ github.workspace }}/orchard-data
         run: cargo test --workspace
@@ -238,7 +306,7 @@ jobs:
         timeout-minutes: 2
         run: packaging/test-install-scripts.sh
 
-      # The build key and promotion (promotion itself on the Mac).
+      # The build keys and promotion (promotion itself on the Mac).
       - name: Try the release scripts
         timeout-minutes: 2
         run: packaging/test-release.sh
@@ -255,24 +323,50 @@ jobs:
 
       # A payload from nothing, as a new user's first build: the tool that
       # was just built, an empty cache and no data named, so orchard's newest
-      # nightly is fetched and the kernel, m1n1 and tools are that nightly's.
+      # dev build is fetched and the kernel, m1n1 and tools are that dev build's.
       # Nothing is compiled. No device.
-      - name: Build a payload with the nightly's components
-        if: github.event_name != 'pull_request' && matrix.name == 'Linux aarch64'
+      # First the source keys this data gives (`orchard component-keys`, from
+      # the recipes the build reads) against the ones orchard's dev build
+      # published: a kernel, m1n1 or tools it can't take fail here at once, with
+      # both keys, instead of compiling a kernel for 20 minutes. Then the
+      # build itself, bounded, which must take the published kernel.
+      - name: Build a payload with the dev build's components
+        if: env.CODE == 'true' && github.event_name != 'pull_request' && matrix.name == 'Linux aarch64'
+        timeout-minutes: 12
         env:
           # The runner's own python3 is older than orchard's producers take.
           ORCHARD_PYTHON: python3.11
+          PLATFORM: apple-16k
+          ORCHARD_RELEASES: https://github.com/OrchardLinux/orchard/releases/download
         run: |
+          # component-keys reads orchard's recipes with ORCHARD_PYTHON: install it first.
           sudo apt-get install -y python3.11
           cargo build -p orchard-cli
+          cache=$RUNNER_TEMP/cache
+          target/debug/orchard --cache "$cache" component-keys --output ours.json "$PLATFORM" >/dev/null
+          tag=$(curl -fsSL --retry 3 "$ORCHARD_RELEASES/dev/latest.json" | jq -er .name)
+          curl -fsSL --retry 3 -o published.json "$ORCHARD_RELEASES/$tag/component-keys.json"
+          mismatch=0
+          for what in ".platforms[\"$PLATFORM\"].key:$PLATFORM kernel" '.shared.m1n1.key:m1n1' '.shared.tools.key:tools'; do
+            query=${what%%:*} name=${what#*:}
+            ours=$(jq -r "$query" ours.json) theirs=$(jq -r "$query" published.json)
+            if [[ "$ours" == "$theirs" ]]; then
+              echo "$name: the $tag's ($ours)"
+            else
+              echo "::error::$name: this data's source key is $ours, the $tag published $theirs: a new user's build would compile it"
+              mismatch=1
+            fi
+          done
+          [[ $mismatch == 0 ]]
           cp -R orchard-data/examples/minimal-boot "$RUNNER_TEMP/payload"
-          target/debug/orchard --cache "$RUNNER_TEMP/cache" \
-            build --platform apple-16k "$RUNNER_TEMP/payload" 2>&1 | tee build.log
-          test -s "$RUNNER_TEMP/payload/out/apple-16k/linux.bin"
-          grep -q 'apple-16k kernel: its source key matches' build.log
+          timeout -k 5 480 target/debug/orchard --cache "$cache" \
+            build --platform "$PLATFORM" "$RUNNER_TEMP/payload" 2>&1 | tee build.log
+          test -s "$RUNNER_TEMP/payload/out/$PLATFORM/linux.bin"
+          grep -q "$PLATFORM kernel: its source key matches" build.log
 
   # Every screen of the companion and the in-app installer at the size of every
-  # iPhone, iPod touch and iPad (companion/App/LayoutCheck.swift): fails on a
+  # iPhone, iPod touch and iPad, and the companion's tvOS screens at the Apple
+  # TV's 1920x1080 in a tvOS simulator (companion/App/LayoutCheck.swift): fails on a
   # width the layout leaves to iOS (iOS 12 drew such a page two letters wide),
   # broken or cut-off text and anything off the screen. Only when their code or
   # the fonts change.
@@ -317,34 +411,38 @@ jobs:
           RESIZE_APFS: ${{ github.workspace }}/resize-apfs
         run: ios-installer/build-simulator.sh --check-layout
 
+  # Only when these sources' companion isn't published yet (companion/, the
+  # pinned resize-apfs commit and Xcode, the fonts it carries): built, then
+  # added to the `companion` release under its source key's name. A name
+  # published once is never replaced (no --clobber): a run that finds it
+  # there takes that one. Runs beside the program builds; only packaging waits for it.
   companion:
     name: Build the iPad companion
     needs: plan
-    if: needs.plan.outputs.build == 'true'
+    if: needs.plan.outputs.companion-build == 'true'
     # An Intel Mac: GitHub is short of arm64 Mac runners and drops a job that
     # gets none within 15 minutes (as gaster's and resize-apfs's builds do).
     runs-on: macos-15-intel
     timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: companion
+      cancel-in-progress: false
+    outputs:
+      pin: ${{ steps.publish.outputs.pin }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      # The companion changes rarely: built once for its sources (companion/,
-      # with the pinned resize-apfs commit, and the fonts it carries).
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: cache
-        with:
-          path: companion/out
-          key: companion-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/**', 'crates/app/assets/fonts/**') }}
-
-      - name: Read the pinned resize-apfs commit
-        if: steps.cache.outputs.cache-hit != 'true'
+      - name: Read the pinned resize-apfs commit and Xcode
         id: pin
-        run: echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
+          echo "xcode=$(sed -n 's/^XCODE=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: steps.cache.outputs.cache-hit != 'true'
         with:
           repository: OrchardLinux/resize-apfs
           ref: ${{ steps.pin.outputs.commit }}
@@ -352,24 +450,51 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        if: steps.cache.outputs.cache-hit != 'true'
         env:
           RESIZE_APFS: ${{ github.workspace }}/resize-apfs
+          DEVELOPER_DIR: /Applications/Xcode_${{ steps.pin.outputs.xcode }}.app/Contents/Developer
         run: |
+          xcodebuild -version
           brew install ldid
+          command -v zstd >/dev/null || brew install zstd
           companion/build.sh
 
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: companion
-          path: companion/out
-          if-no-files-found: error
+      - name: Publish
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAME: ${{ needs.plan.outputs.companion-name }}
+        run: |
+          file=$RUNNER_TEMP/$NAME
+          packaging/companion.sh pack companion/out "$file"
+          if ! gh release view companion >/dev/null 2>&1; then
+            {
+              printf '%s\n\n' 'The iPad companion, one file per state of its sources (orchard-companion-<source key>.tar.zst).'
+              printf '%s\n' 'Orchard fetches the one its build pins when the storage split needs it. Files are only ever added here.'
+            } > notes.md
+            gh release create companion --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title 'Orchard iPad companion' --notes-file notes.md || gh release view companion >/dev/null
+          fi
+          if gh release upload companion "$file"; then
+            pin=$(packaging/companion.sh pin "$NAME" "$file")
+          else
+            # Published meanwhile by another run: that one, as it is.
+            pin=$(gh api "repos/$GH_REPO/releases/tags/companion" \
+              --jq ".assets[] | select(.name == \"$NAME\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"")
+            [[ -n "$pin" ]] || { echo "Couldn't publish $NAME, and it isn't there" >&2; exit 1; }
+          fi
+          echo "::notice::The iPad companion: $pin"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
 
   # One job per architecture, side by side: the whole-program optimisation
-  # of each binary is most of the time.
+  # of each binary is most of the time. Only when the programs' sources
+  # changed; nothing waits for the companion.
   macos:
     name: Build for macOS ${{ matrix.target }}
-    needs: companion
+    needs: plan
+    if: needs.plan.outputs.programs-build == 'true'
     # Built for an explicit target, so the result is the same on either kind
     # of Mac; an Intel one because arm64 runners are short (see companion).
     runs-on: macos-15-intel
@@ -382,11 +507,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          name: companion
-          path: companion/out
 
       - name: Install the Rust toolchain
         run: |
@@ -402,24 +522,25 @@ jobs:
         env:
           # The installer's run log and the command line name the commit.
           ORCHARD_BUILD: ${{ github.sha }}
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
-        run: |
-          cargo build --release -p orchard-installer-app --target ${{ matrix.target }}
-          cargo build --release -p orchard-cli --target ${{ matrix.target }}
-          mkdir -p out
-          cp target/${{ matrix.target }}/release/{orchard-app,orchard} out/
+        run: packaging/ci-build.sh ${{ matrix.target }}
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: macos-${{ matrix.target }}
-          path: out
+          name: build-${{ matrix.target }}
+          path: out/build/${{ matrix.target }}
           if-no-files-found: error
 
+  # The companion's pin written into every program, then the downloads: an
+  # app for each kind of Mac, the universal app that apps from before that
+  # split update through, and the command line on its own (universal).
   macos-package:
     name: Package for macOS
-    needs: macos
+    needs: [plan, macos, companion]
+    if: ${{ always() && needs.macos.result == 'success' && (needs.companion.result == 'success' || needs.companion.result == 'skipped') }}
     runs-on: macos-15-intel
     timeout-minutes: 15
+    env:
+      PIN: ${{ needs.companion.outputs.pin || needs.plan.outputs.companion-pin }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -427,17 +548,15 @@ jobs:
 
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
-          pattern: macos-*
+          pattern: build-*-apple-darwin
           path: built
 
-      # Where packaging/build-macos.sh looks; artifacts don't keep the mode.
-      - name: Put the builds in place
+      # Artifacts don't keep the mode. Writing the pin breaks the linker's
+      # signatures: everything is signed again below.
+      - name: Write the companion's pin
         run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            mkdir -p "target/$target/release"
-            cp "built/macos-$target"/* "target/$target/release/"
-            chmod +x "target/$target/release"/*
-          done
+          chmod +x built/*/*
+          packaging/set-companion.sh "$PIN" built/build-*-apple-darwin/*
 
       # The command line, as a person first meets it: installed by install.sh,
       # then used without a device. One file for Apple Silicon and Intel,
@@ -446,30 +565,39 @@ jobs:
       - name: Install and try the command line
         run: |
           mkdir -p out/generic
-          lipo -create -output out/generic/orchard-macos target/aarch64-apple-darwin/release/orchard target/x86_64-apple-darwin/release/orchard
+          lipo -create -output out/generic/orchard-macos built/build-{aarch64,x86_64}-apple-darwin/orchard
           codesign --force --sign - out/generic/orchard-macos
           codesign --verify --strict out/generic/orchard-macos
           packaging/smoke-cli.sh out/generic/orchard-macos
 
       - name: Package
         run: |
-          packaging/build-macos.sh
-          ditto -x -k out/generic/Orchard-macOS.zip "$RUNNER_TEMP/check"
-          codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
-          "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version
+          packaging/build-macos.sh Orchard-macOS-arm64.zip built/build-aarch64-apple-darwin/orchard-app
+          packaging/build-macos.sh Orchard-macOS-x86_64.zip built/build-x86_64-apple-darwin/orchard-app
+          lipo -create -output "$RUNNER_TEMP/orchard-app" built/build-{aarch64,x86_64}-apple-darwin/orchard-app
+          packaging/build-macos.sh Orchard-macOS.zip "$RUNNER_TEMP/orchard-app"
+          for zip in Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip; do
+            rm -rf "$RUNNER_TEMP/check" && ditto -x -k "out/generic/$zip" "$RUNNER_TEMP/check"
+            codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
+            lipo -archs "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard"
+            # This Mac runs the Intel ones.
+            [[ "$zip" == *arm64* ]] || "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version
+          done
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: macos
           path: |
-            out/generic/*-macOS.zip
+            out/generic/*.zip
             out/generic/orchard-macos
-            out/generic/VERSION
           if-no-files-found: error
 
+  # The companion's pin goes into the Linux programs when the dev build is
+  # assembled (no signature to renew): nothing here waits for it.
   linux:
     name: Build for Linux ${{ matrix.arch }}
-    needs: companion
+    needs: plan
+    if: needs.plan.outputs.programs-build == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -484,11 +612,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          name: companion
-          path: companion/out
 
       # glibc 2.35 (Ubuntu 22.04): the binaries run on current Arch and Omarchy.
       - name: Install the build dependencies
@@ -508,22 +631,21 @@ jobs:
           # The installer's run log and the command line name the commit.
           ORCHARD_BUILD: ${{ github.sha }}
         run: |
-          cargo build --release -p orchard-installer-app
-          cargo build --release -p orchard-cli
+          packaging/ci-build.sh ${{ matrix.arch }}-unknown-linux-gnu
           mkdir -p out/linux
-          cp target/release/orchard-app "out/linux/orchard-app-${{ matrix.arch }}"
+          cp out/build/${{ matrix.arch }}-unknown-linux-gnu/orchard-app "out/linux/orchard-app-${{ matrix.arch }}"
           out/linux/orchard-app-${{ matrix.arch }} --version
 
       # The command line, as a person first meets it: installed by install.sh,
       # then used without a device.
       - name: Install and try the command line
-        run: packaging/smoke-cli.sh target/release/orchard
+        run: packaging/smoke-cli.sh out/build/${{ matrix.arch }}-unknown-linux-gnu/orchard
 
       # After the smoke test: packaging starts out/generic afresh.
       - name: Package
         run: |
           packaging/package-linux.sh ${{ matrix.arch }}
-          cp target/release/orchard out/generic/orchard-linux-${{ matrix.arch }}
+          cp out/build/${{ matrix.arch }}-unknown-linux-gnu/orchard out/generic/orchard-linux-${{ matrix.arch }}
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -533,12 +655,16 @@ jobs:
             out/generic/Orchard-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
-  nightly:
-    name: Publish the nightly
-    needs: [plan, test, macos-package, linux]
+  # The dev build's files: this run's programs, or (their sources unchanged)
+  # the dev build's own, checked against its checksums; with this commit's
+  # install scripts. Published as the dev build on main; kept as this run's
+  # artifact for promotion either way.
+  dev:
+    name: Publish the dev build
+    needs: [plan, test, companion, macos-package, linux]
     # Runs whatever happened before it, so that a failed, cancelled or
-    # skipped build fails it instead of leaving the nightly silently old.
-    if: ${{ always() && needs.plan.outputs.nightly == 'true' && needs.plan.outputs.build == 'true' }}
+    # skipped build fails it instead of leaving the dev build silently old.
+    if: ${{ always() && needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -546,17 +672,26 @@ jobs:
       id-token: write      # sign the attestation as this workflow
       attestations: write  # store it
     concurrency:
-      group: nightly
+      group: dev
       cancel-in-progress: false
     env:
       KEY: ${{ needs.plan.outputs.key }}
+      PROGRAMS_KEY: ${{ needs.plan.outputs.programs-key }}
+      DEV_FILES: ${{ needs.plan.outputs.dev-files }}
+      BUILT: ${{ needs.plan.outputs.programs-build }}
+      PIN: ${{ needs.companion.outputs.pin || needs.plan.outputs.companion-pin }}
     steps:
       - name: Require every test and build
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" >/dev/null
+          if [[ "$BUILT" == true ]]; then
+            jq -e '([.plan, .test, ."macos-package", .linux] | all(.result == "success"))
+                   and (.companion.result == "success" or .companion.result == "skipped")' <<< "$NEEDS" >/dev/null
+          else
+            jq -e '[.plan, .test] | all(.result == "success")' <<< "$NEEDS" >/dev/null
+          fi
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -564,43 +699,94 @@ jobs:
           sparse-checkout: |
             install.sh
             packaging/distribution-install.sh
+            packaging/set-companion.sh
+            packaging/dev-build.sh
+            Cargo.toml
           sparse-checkout-cone-mode: false
           path: source
 
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        if: env.BUILT == 'true'
         with:
           pattern: '{macos,linux-*}'
           path: dist
           merge-multiple: true
 
-      - name: Assemble the nightly
+      # The Linux programs get the companion's pin as the macOS ones got it
+      # in packaging (the archives' program too).
+      - name: Write the companion's pin
+        if: env.BUILT == 'true'
+        working-directory: dist
+        run: |
+          for arch in x86_64 aarch64; do
+            ../source/packaging/set-companion.sh "$PIN" "orchard-linux-$arch"
+            rm -rf stage && mkdir stage
+            tar -C stage -xzpf "Orchard-linux-$arch.tar.gz"
+            ../source/packaging/set-companion.sh "$PIN" stage/orchard
+            tar -C stage -czf "Orchard-linux-$arch.tar.gz" .
+            rm -rf stage
+          done
+
+      # Nothing compiled: the dev build's programs, as it published them for
+      # these same programs' sources, and the commit they were built from:
+      # the very files the plan saw, each checked against its digest.
+      - name: Take the dev build's programs
+        if: env.BUILT != 'true'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          read -ra programs <<< "$PROGRAMS"
+          source/packaging/dev-build.sh fetch "$DEV_FILES" dist "${programs[@]}" SHA256SUMS BUILD PROGRAMS-KEY
+          cd dist
+          [[ "$(cat PROGRAMS-KEY)" == "$PROGRAMS_KEY" ]] || { echo "The dev build's programs changed: their key is $(cat PROGRAMS-KEY), not $PROGRAMS_KEY" >&2; exit 1; }
+          for name in "${programs[@]}"; do
+            expected=$(awk -v name="$name" '$2 == name {print $1}' SHA256SUMS)
+            [[ -n "$expected" && "$(sha256sum "$name" | cut -d' ' -f1)" == "$expected" ]] \
+              || { echo "The dev build's $name doesn't match its checksums" >&2; exit 1; }
+          done
+          rm SHA256SUMS PROGRAMS-KEY
+          echo "::notice::Publishing the dev build's programs (built from $(cat BUILD)) again with this commit's scripts."
+
+      - name: Assemble the dev build
         working-directory: dist
         shell: bash
         env:
           COMMIT: ${{ github.sha }}
         run: |
-          # orchard's install.sh as the nightly's: it installs this nightly,
+          read -ra programs <<< "$PROGRAMS"
+          # The commit the programs were compiled from: `orchard update
+          # --dev` compares it with its own.
+          [[ "$BUILT" != true ]] || printf '%s\n' "$COMMIT" > BUILD
+          # orchard's install.sh as the dev build's: it installs this dev build,
           # also over an installed release of the same version.
-          sed -e 's|releases/latest/download}|releases/download/nightly}|' -e 's|^nightly=$|nightly=1|' \
+          sed -e 's|releases/latest/download}|releases/download/dev}|' -e 's|^dev=$|dev=1|' \
             ../source/install.sh > install.sh
-          grep -q 'releases/download/nightly}' install.sh && grep -q '^nightly=1$' install.sh
+          grep -q 'releases/download/dev}' install.sh && grep -q '^dev=1$' install.sh
           # A distribution's install.sh, to try with ORCHARD_TOOLS_SCRIPT.
           cp ../source/packaging/distribution-install.sh distribution-install.sh
-          printf '%s\n' "$COMMIT" > BUILD
+          sed -n 's/^version = "\(.*\)"/\1/p' ../source/Cargo.toml | head -1 > VERSION
           printf '%s\n' "$KEY" > BUILD-KEY
-          for asset in Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz \
-              orchard-macos orchard-linux-{x86_64,aarch64} \
-              VERSION BUILD BUILD-KEY install.sh distribution-install.sh; do
+          printf '%s\n' "$PROGRAMS_KEY" > PROGRAMS-KEY
+          for asset in "${programs[@]}" VERSION BUILD BUILD-KEY PROGRAMS-KEY install.sh distribution-install.sh; do
             test -s "$asset"
           done
-          sha256sum Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz \
-            orchard-macos orchard-linux-{x86_64,aarch64} \
-            VERSION BUILD install.sh distribution-install.sh > SHA256SUMS
+          sha256sum "${programs[@]}" VERSION BUILD install.sh distribution-install.sh > SHA256SUMS
+
+      # What a release of this run promotes, when it can't take the dev build.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: needs.plan.outputs.release == 'true'
+        with:
+          name: dev
+          path: dist
+          if-no-files-found: error
 
       # As a release attests its files: whoever takes a preview from the
-      # nightly can check it with gh attestation verify.
+      # dev build can check it with gh attestation verify.
       - name: Attest the build
-        if: toJSON(github.event.repository.private) == 'false'
+        if: toJSON(github.event.repository.private) == 'false' && needs.plan.outputs.dev == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
@@ -611,6 +797,7 @@ jobs:
             dist/SHA256SUMS
 
       - name: Publish
+        if: needs.plan.outputs.dev == 'true'
         working-directory: dist
         shell: bash
         env:
@@ -618,40 +805,57 @@ jobs:
           GH_REPO: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
         run: |
-          assets=(Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz
-                  orchard-macos orchard-linux-{x86_64,aarch64}
-                  VERSION BUILD install.sh distribution-install.sh)
-          base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/nightly"
+          read -ra programs <<< "$PROGRAMS"
+          # Programs taken from the dev build are there already, unchanged.
+          # The build keys come last (below).
+          assets=(VERSION BUILD install.sh distribution-install.sh)
+          [[ "$BUILT" == true ]] && assets+=("${programs[@]}")
+          base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/dev"
           {
             printf 'Orchard tools built from %s: everything a release carries, before it is one. ' "$COMMIT"
             printf '%s\n\n' 'A release promotes these same files, with only its version written in.'
             printf 'Orchard, the app: `curl -fsSL %s/install.sh | sh` (`sh -s -- --cli`: the command line on its own).\n\n' "$base"
             printf '%s\n' 'With a distribution: the preview install in docs/install.md.'
           } > notes.md
-          # The tag moves with each build. The build key goes first and comes
-          # back last: while files are replaced the nightly can't be promoted,
-          # and a download in between fails its checksum instead of
-          # installing a mix.
+          # The tag moves with each build. The build keys go first and come
+          # back last: while files are replaced, or when a failed run left
+          # them half replaced, the dev build is neither promoted nor are its
+          # programs taken again (the plan requires BUILD-KEY and checks the
+          # files against SHA256SUMS), and a download in between fails its
+          # checksum instead of installing a mix. A passing server error
+          # (HTTP 502) is tried again rather than leaving it so.
           # The tag is moved directly; editing the release's target needs
           # more than this token may do since main takes no direct pushes.
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release delete-asset nightly BUILD-KEY --yes 2>/dev/null || true
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$COMMIT" -F force=true >/dev/null
-            gh release edit nightly --title 'Orchard tools nightly' --notes-file notes.md --prerelease
+          retry() {
+            local try
+            for try in 1 2 3; do
+              timeout 300 "$@" && return 0
+              [[ $try == 3 ]] || { echo "Failed, trying again: $*" >&2; sleep 15; }
+            done
+            return 1
+          }
+          if gh release view dev >/dev/null 2>&1; then
+            present=$(retry gh release view dev --json assets --jq '.assets[].name')
+            for key in BUILD-KEY PROGRAMS-KEY; do
+              if grep -qx "$key" <<< "$present"; then retry gh release delete-asset dev "$key" --yes; fi
+            done
+            retry gh api -X PATCH "repos/$GH_REPO/git/refs/tags/dev" -f sha="$COMMIT" -F force=true >/dev/null
+            retry gh release edit dev --title 'Orchard tools dev build' --notes-file notes.md --prerelease
           else
-            gh release create nightly --target "$COMMIT" --title 'Orchard tools nightly' --notes-file notes.md --prerelease
+            gh release create dev --target "$COMMIT" --title 'Orchard tools dev build' --notes-file notes.md --prerelease
           fi
-          gh release upload nightly "${assets[@]}" --clobber
-          gh release upload nightly SHA256SUMS --clobber
+          retry gh release upload dev "${assets[@]}" --clobber
+          retry gh release upload dev SHA256SUMS --clobber
           # Files earlier nightlies had and this one doesn't.
-          gh release view nightly --json assets --jq '.assets[].name' | while read -r old; do
-            [[ -e "$old" ]] || gh release delete-asset nightly "$old" --yes
+          gh release view dev --json assets --jq '.assets[].name' | while read -r old; do
+            [[ -e "$old" ]] || retry gh release delete-asset dev "$old" --yes
           done
-          gh release upload nightly BUILD-KEY --clobber
+          retry gh release upload dev PROGRAMS-KEY --clobber
+          retry gh release upload dev BUILD-KEY --clobber
 
   promote:
     name: Promote the build to ${{ needs.plan.outputs.version }}
-    needs: [plan, test, macos-package, linux, nightly]
+    needs: [plan, dev]
     if: ${{ always() && needs.plan.outputs.release == 'true' }}
     # Writing the version into the macOS apps signs them again, with
     # codesign, as packaging signed them. An Intel Mac: GitHub is short of
@@ -661,20 +865,20 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       KEY: ${{ needs.plan.outputs.key }}
-      FROM_NIGHTLY: ${{ needs.plan.outputs.promote-nightly }}
+      FROM_DEV: ${{ needs.plan.outputs.promote-dev }}
+      DEV_FILES: ${{ needs.plan.outputs.dev-files }}
     steps:
-      # From the nightly: only the plan has run. Otherwise every test and
-      # build, and the nightly where this run publishes one.
+      # From the dev build: only the plan has run. Otherwise this run's
+      # dev build files, which required every test and build.
       - name: Require what the release is made from
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          if [[ "$FROM_NIGHTLY" == true ]]; then
+          if [[ "$FROM_DEV" == true ]]; then
             jq -e '.plan.result == "success"' <<< "$NEEDS" >/dev/null
           else
-            jq -e '([.plan, .test, ."macos-package", .linux] | all(.result == "success"))
-                   and (.nightly.result == "success" or .nightly.result == "skipped")' <<< "$NEEDS" >/dev/null
+            jq -e '[.plan, .dev] | all(.result == "success")' <<< "$NEEDS" >/dev/null
           fi
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -683,47 +887,42 @@ jobs:
           sparse-checkout: packaging
           path: source
 
-      # The nightly as it was tested, and only if it was built from these
-      # sources (its build key) and from no other.
-      - name: Take the nightly
-        if: needs.plan.outputs.promote-nightly == 'true'
+      # The dev build as it was tested, and only if it was built from these
+      # sources (its build key) and from no other: the files the plan saw,
+      # each checked against its digest, even if the dev build moved since.
+      - name: Take the dev build
+        if: needs.plan.outputs.promote-dev == 'true'
         # macOS has no timeout(1); the step bounds the download.
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release download nightly --dir build
-          [[ "$(cat build/BUILD-KEY)" == "$KEY" ]] || { echo "The nightly changed: its key is $(cat build/BUILD-KEY), not $KEY" >&2; exit 1; }
-          echo "::notice::Promoting the nightly built from $(cat build/BUILD) to $VERSION."
+          source/packaging/dev-build.sh fetch "$DEV_FILES" build
+          [[ "$(cat build/BUILD-KEY)" == "$KEY" ]] || { echo "The dev build changed: its key is $(cat build/BUILD-KEY), not $KEY" >&2; exit 1; }
+          echo "::notice::Promoting the dev build built from $(cat build/BUILD) to $VERSION."
 
+      # This run's dev build files, with their BUILD and checksums.
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        if: needs.plan.outputs.promote-nightly != 'true'
+        if: needs.plan.outputs.promote-dev != 'true'
         with:
-          pattern: '{macos,linux-*}'
+          name: dev
           path: build
-          merge-multiple: true
-
-      - name: Take this run's builds
-        if: needs.plan.outputs.promote-nightly != 'true'
-        working-directory: build
-        env:
-          COMMIT: ${{ github.sha }}
-        run: |
-          printf '%s\n' "$COMMIT" > BUILD
-          shasum -a 256 -- * > SHA256SUMS
 
       - name: Promote
         timeout-minutes: 5
         run: source/packaging/promote.sh "$VERSION" build out
 
-      # The promoted programs say their version (the Intel halves run here).
+      # The promoted programs say their version (the Intel ones run here).
       - name: Try the promoted programs
         run: |
           out/orchard-macos --version | tee /dev/stderr | grep -q "^orchard $VERSION "
-          ditto -x -k out/Orchard-macOS.zip "$RUNNER_TEMP/check"
-          codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
-          "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version | tee /dev/stderr | grep -q "^orchard $VERSION "
+          for zip in Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip; do
+            rm -rf "$RUNNER_TEMP/check" && ditto -x -k "out/$zip" "$RUNNER_TEMP/check"
+            codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
+            [[ "$zip" == *arm64* ]] && continue
+            "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version | tee /dev/stderr | grep -q "^orchard $VERSION "
+          done
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -781,11 +980,10 @@ jobs:
             exit 1
           fi
           # BUILD: the commit the programs were compiled from, which `orchard
-          # update` compares with its own; the tested nightly's.
+          # update` compares with its own; the tested dev build's.
           build=$(cat BUILD)
-          assets=(Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz
-                  orchard-macos orchard-linux-{x86_64,aarch64} VERSION BUILD
-                  install.sh distribution-install.sh)
+          read -ra programs <<< "$PROGRAMS"
+          assets=("${programs[@]}" VERSION BUILD install.sh distribution-install.sh)
           cp ../source/install.sh install.sh
           cp ../source/packaging/distribution-install.sh distribution-install.sh
           for asset in "${assets[@]}"; do
@@ -800,7 +998,7 @@ jobs:
           {
             printf '%s\n\n' "$changes"
             printf 'Orchard tools %s: Orchard, the one app (the installer and the launcher in its window, and the command line), ' "$VERSION"
-            printf 'and orchard, the command line on its own, built from %s; the same files as that nightly, with the version written in. ' "$build"
+            printf 'and orchard, the command line on its own, built from %s; the same files as that dev build, with the version written in. ' "$build"
             printf '%s\n\n' 'Install Orchard: `curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh` (`sh -s -- --cli`: the command line on its own). It updates itself.'
             printf '%s\n\n' 'Distributions publish distribution-install.sh with their name filled in, as their own install.sh.'
             printf '%s\n' '| Asset | Bytes | SHA-256 |' '| --- | ---: | --- |'
@@ -851,9 +1049,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          assets=(Orchard-macOS.zip Orchard-linux-{x86_64,aarch64}.tar.gz
-                  orchard-macos orchard-linux-{x86_64,aarch64} VERSION BUILD
-                  install.sh distribution-install.sh SHA256SUMS)
+          read -ra programs <<< "$PROGRAMS"
+          assets=("${programs[@]}" VERSION BUILD install.sh distribution-install.sh SHA256SUMS)
           if [[ -f orchard-tools.sigstore.jsonl ]]; then
             assets+=(orchard-tools.sigstore.jsonl)
           fi

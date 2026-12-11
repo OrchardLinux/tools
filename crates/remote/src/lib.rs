@@ -580,6 +580,7 @@ mod tests {
             address: 1,
             product: None,
             identity: orchard_usb::Identity::default(),
+            approval_pending: false,
         }
     }
 

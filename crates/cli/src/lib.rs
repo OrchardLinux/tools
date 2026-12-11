@@ -31,11 +31,25 @@ pub(crate) fn program() -> Program {
 }
 
 /// The window's look for a newer release of `program` at its start: in the
-/// background, put in place for the next start, with a log line
-/// (`update` replaces it the same way).
+/// background, put in place for the next start; [`update_state`] says where
+/// it is (`update` replaces it the same way).
 pub fn update_in_background(program: Program) {
     let _ = PROGRAM.set(program);
     commands::update::in_background();
+}
+
+/// What the window's look for a newer release found (the title bar shows it).
+pub use commands::update::State as UpdateState;
+
+/// Where the window's look for a newer release is now.
+pub fn update_state() -> UpdateState {
+    commands::update::state()
+}
+
+/// Starts the newer release that was put in place as soon as this program
+/// has exited: the window quits right after.
+pub fn restart_into_update() -> orchard_cache::Result<()> {
+    commands::update::restart()
 }
 
 /// Runs the command line on `args` (the program's name first, as
@@ -73,7 +87,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>, program: Program) -> ExitC
     let result = match cli.command {
         args::Command::Install(_) | args::Command::Launch(_) => unreachable!("handled above"),
         args::Command::Build(args) => args
-            .locate(&cli.global, &|line| eprintln!("{line}"))
+            .locate(&cli.global, &output::stderr_line)
             .and_then(|args| commands::build::build(&cli.global, &args)),
         args::Command::Inputs(args) => commands::build::inputs(&cli.global, &args),
         args::Command::ComponentKeys { output, platform } => {
@@ -98,11 +112,20 @@ pub fn main(args: impl IntoIterator<Item = OsString>, program: Program) -> ExitC
         args::Command::Wait { mode, timeout } => {
             commands::devices::wait(&cli.global, mode.into(), timeout.timeout)
         }
+        args::Command::Kernel { command, reach } => match command {
+            args::KernelCommand::Add { kernel, modules, initrd, dtb, options } => commands::kernel::add(
+                &cli.global,
+                &reach,
+                &commands::kernel::Add { kernel: &kernel, modules: &modules, initrd: initrd.as_deref(), dtb: dtb.as_deref(), options: options.as_deref() },
+            ),
+            args::KernelCommand::Remove { release } => commands::kernel::remove(&cli.global, &reach, &release),
+            args::KernelCommand::List => commands::kernel::list(&cli.global, &reach),
+        },
         args::Command::Fw(a) => commands::fw::run(&cli.global, &a.command),
         args::Command::Boards => commands::boards::list(&cli.global),
         args::Command::Board { name } => commands::boards::show(&cli.global, &name),
         args::Command::Data { command } => commands::data::run(&cli.global, command.as_ref()),
-        args::Command::Update { nightly } => commands::update::update(&cli.global, nightly),
+        args::Command::Update { dev } => commands::update::update(&cli.global, dev),
         args::Command::App { .. } => commands::update::no_window(),
         args::Command::Doctor => commands::host::doctor(&cli.global),
         args::Command::Setup { names, ask } => commands::host::setup(&cli.global, &names, ask),

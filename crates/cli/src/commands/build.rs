@@ -2,11 +2,11 @@
 //! distribution's build takes from orchard finished. Both stream what the
 //! producers print to stderr; the result is one document at the end.
 use crate::args::Global;
-use crate::output::{Output, Report};
+use crate::output::{stderr_line as say, Output, Report};
 use orchard_boards::catalog::Catalog;
 use orchard_build::components::Given;
 use orchard_build::project::{self, Choice};
-use orchard_build::{distro, examples, inputs, layer, manage, ram, snapshot, Build};
+use orchard_build::{distro, examples, inputs, install_tools, layer, manage, ram, snapshot, Build};
 use orchard_cache::component::{Components, Lock};
 use orchard_cache::store::Store;
 use orchard_cache::{Code, Context, Error, Result};
@@ -128,10 +128,6 @@ impl Report for Built {
     }
 }
 
-fn say(text: &str) {
-    eprintln!("{text}");
-}
-
 /// The board of the one device attached in DFU or Pongo mode, if the data
 /// describes it. Only lists USB devices: nothing is opened.
 fn attached_board(global: &Global, root: &Path) -> Option<String> {
@@ -171,7 +167,7 @@ impl BuildArgs {
     }
 
     /// Reads a bare name that is no directory here as orchard's example of
-    /// that name, in the recipes in use (the nightly's, or `--data`). A
+    /// that name, in the recipes in use (the dev build's, or `--data`). A
     /// directory here wins; when an example has its name too, the line
     /// said tells which one is used.
     pub fn locate(mut self, global: &Global, say: &dyn Fn(&str)) -> Result<BuildArgs> {
@@ -191,7 +187,7 @@ impl BuildArgs {
         let root = snapshot::resolve(global.data.as_deref(), &store, say)?;
         self.directory = examples::find(&root, &name)?;
         match snapshot::record(&root).and_then(|record| record["tag"].as_str().map(str::to_owned)) {
-            Some(tag) => say(&format!("{name}: the nightly's example ({tag})")),
+            Some(tag) => say(&format!("{name}: the dev build's example ({tag})")),
             None => say(&format!("{name}: the example in {}", root.display())),
         }
         Ok(self)
@@ -348,11 +344,29 @@ fn kernel_board(named: Option<&str>, attached: Option<String>, usb: Option<Strin
     ))
 }
 
-/// The platform layer of a board's platform with the kernel built from
-/// `tree`, for `install --kernel`: built as `build` builds, with its cache,
-/// recipes and checks. The board is `device`, else the attached one. The
-/// layer stays in the cache; the lock that comes with it keeps it there.
-pub fn platform_layer(global: &Global, device: Option<&str>, tree: &Path) -> Result<(layer::Layer, Lock)> {
+/// What `install` takes from this computer in place of the chosen Orchard's.
+#[derive(Debug, Default)]
+pub struct LocalParts {
+    /// The platform layer with the kernel built from a kernel tree.
+    pub layer: Option<layer::Layer>,
+    /// The install tools made from the orchard checkout the data is.
+    pub install_tools: Option<install_tools::InstallTools>,
+}
+
+/// For `install`: the platform layer of the board's platform with the
+/// kernel built from `tree` (`--kernel`), and with `tools` the install tools
+/// made from the orchard checkout the data is, built as `build` builds, with
+/// its cache, recipes and checks. The board is `device`, else the attached
+/// one. Both stay in the cache; the lock that comes with them, held once for
+/// both, keeps them there. An error comes with the step it ended
+/// (`kernel`, `install-tools`), so the run names what failed.
+pub fn local_parts(global: &Global, device: Option<&str>, tree: Option<&Path>, tools: bool) -> std::result::Result<(LocalParts, Lock), (&'static str, Error)> {
+    let mut step = if tree.is_some() { "kernel" } else { "install-tools" };
+    let made = make_local_parts(global, device, tree, tools, &mut step);
+    made.map_err(|e| (step, e))
+}
+
+fn make_local_parts(global: &Global, device: Option<&str>, tree: Option<&Path>, tools: bool, step: &mut &'static str) -> Result<(LocalParts, Lock)> {
     orchard_build::catch_interrupts();
     let store = Store::open(global.cache.as_deref())?;
     let cache = Components::open(store.dir())?;
@@ -366,14 +380,24 @@ pub fn platform_layer(global: &Global, device: Option<&str>, tree: &Path) -> Res
         None => attached_board(global, &build.root),
     };
     let board = kernel_board(device, attached, orchard_usb::unavailable())?;
-    let layer = layer::build(&build, &board, tree)?;
-    say(&format!(
-        "Built the platform layer of {} with kernel {}: {}",
-        layer.platform,
-        layer.kernel_release,
-        layer.file.display()
-    ));
-    Ok((layer, held))
+    let mut local = LocalParts::default();
+    if let Some(tree) = tree {
+        let layer = layer::build(&build, &board, tree)?;
+        say(&format!(
+            "Built the platform layer of {} with kernel {}: {}",
+            layer.platform,
+            layer.kernel_release,
+            layer.file.display()
+        ));
+        local.layer = Some(layer);
+    }
+    if tools {
+        *step = "install-tools";
+        let made = install_tools::build(&build, &board)?;
+        say(&format!("Made the install tools from {}: {}", made.origin(), made.file.display()));
+        local.install_tools = Some(made);
+    }
+    Ok((local, held))
 }
 
 /// Where an inputs document was written.

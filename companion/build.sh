@@ -2,14 +2,17 @@
 # Builds the companion (arm64) into out/, ad-hoc signed, for both ways it
 # reaches a device:
 # - out/OrchardCompanion.app, out/orchard-companion (the root helper) and
-#   out/orchard-companion-entry: what the palera1n overlay carries (iOS 12+).
+#   out/orchard-companion-entry: what the palera1n overlay carries (iOS 12+);
+#   out/OrchardCompanionTV.app, the same app for tvOS 12+, which the overlay
+#   carries for the Apple TV (the helper and entry program, iOS programs,
+#   run there as palera1n's own do).
 # - out/access: what goes into the Dopamine app, so that one app is installed
 #   without DFU. That is the app's interface as a library (iOS 15+, as
 #   Dopamine), its Info.plist, its resources and the same helper as a payload.
 # - out/access-ios12: the same for the Amethyst app (iOS 12.0 to 13.7), with
 #   Amethyst's executable built from its source (host/Amethyst) and the Swift
 #   runtime iOS 12.0 and 12.1 lack.
-# Needs Xcode's iOS SDK and ldid.
+# Needs Xcode's iOS and tvOS SDKs and ldid.
 #
 # From a resize-apfs checkout at the pinned commit (RESIZE_APFS, default
 # ../../worktrees/resize-shared-access): the resize engine the helper links,
@@ -18,23 +21,63 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# --simulator: only the app, for the iOS simulator, to check the screens.
-# --check-layout: that app's layout check (App/LayoutCheck.swift) in a simulator:
-# every screen at every device size; fails on any problem it prints.
-if [ "${1:-}" = "--simulator" ] || [ "${1:-}" = "--check-layout" ]; then
-  app=$PWD/out-simulator/OrchardCompanion.app
+# The app's Info.plist ($1) for tvOS: the Apple TV's family and platform ($2),
+# without what only iOS has (orientations, status bar, iPhone OS, the launch
+# storyboard, the square home-screen icons).
+tv_plist() {
+  plutil -replace UIDeviceFamily -json '[3]' "$1"
+  plutil -replace CFBundleSupportedPlatforms -json "[\"$2\"]" "$1"
+  local key
+  for key in LSRequiresIPhoneOS UIStatusBarStyle UISupportedInterfaceOrientations UISupportedInterfaceOrientations~ipad \
+             UILaunchStoryboardName CFBundleIcons CFBundleIcons~ipad; do
+    plutil -remove "$key" "$1"
+  done
+}
+
+# The tvOS app icon ($1 the app, $2 the platform): the layered image stack of
+# App/TVAssets.xcassets (installer-app.pen's "App icon · tvOS", its back,
+# middle and front layers at 400x240 pt @1x and @2x, and 1280x768), compiled
+# into the app's Assets.car, its name in the Info.plist. Fails on any
+# warning or error actool prints.
+tv_icon() {
+  local partial said
+  partial=$(mktemp -t tv-icon) || return 1
+  said=$(xcrun actool --compile "$1" --platform "$2" --minimum-deployment-target 12.0 --target-device tv \
+    --app-icon "App Icon & Top Shelf Image" --output-partial-info-plist "$partial" \
+    --output-format human-readable-text --warnings --errors App/TVAssets.xcassets)
+  if grep -qiE '(warning|error):' <<<"$said"; then echo "$said" >&2; rm -f "$partial"; return 1; fi
+  plutil -replace CFBundleIcons -xml "$(plutil -extract CFBundleIcons xml1 -o - "$partial")" "$1/Info.plist"
+  rm -f "$partial"
+}
+
+# --simulator: only the app, for the iOS simulator, to check the screens;
+# --tv-simulator: the same for the tvOS simulator.
+# --check-layout: the app's layout check (App/LayoutCheck.swift) in an iOS and a
+# tvOS simulator: every screen at every device size; fails on any problem it prints.
+simulator_app() { # SDK TARGET PLATFORM FOLDER
+  local app=$PWD/$4/OrchardCompanion.app
   rm -rf "$app" && mkdir -p "$app/Fonts" "$app/Icons"
-  arch=$(uname -m)
-  xcrun --sdk iphonesimulator swiftc -target "$arch-apple-ios15.0-simulator" -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+  xcrun --sdk "$1" swiftc -target "$(uname -m)-apple-$2-simulator" -sdk "$(xcrun --sdk "$1" --show-sdk-path)" \
     -swift-version 5 -O -parse-as-library App/App.swift App/AppDelegate.swift App/LayoutCheck.swift -o "$app/OrchardCompanion"
-  cp App/Info.plist "$app/" && plutil -replace CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' "$app/Info.plist"
+  cp App/Info.plist "$app/" && plutil -replace CFBundleSupportedPlatforms -json "[\"$3\"]" "$app/Info.plist"
+  [ "$1" = iphonesimulator ] || { tv_plist "$app/Info.plist" "$3"; tv_icon "$app" "$1"; }
   cp ../crates/app/assets/fonts/*.ttf "$app/Fonts/" && cp App/Icons/*.png "$app/Icons/"
   codesign --force --sign - --timestamp=none "$app"
   echo "Built $app"
-  [ "$1" = "--check-layout" ] || exit 0
-  exec ./check-layout.sh "$app" org.orchardlinux.companion
-fi
-RESIZE_APFS_COMMIT=819d635b48b6a2a4bc0db06d3b9cab665b4c08fc
+}
+case "${1:-}" in
+  --simulator) simulator_app iphonesimulator ios15.0 iPhoneSimulator out-simulator; exit 0 ;;
+  --tv-simulator) simulator_app appletvsimulator tvos15.0 AppleTVSimulator out-tv-simulator; exit 0 ;;
+  --check-layout)
+    simulator_app iphonesimulator ios15.0 iPhoneSimulator out-simulator
+    simulator_app appletvsimulator tvos15.0 AppleTVSimulator out-tv-simulator
+    ./check-layout.sh "$PWD/out-simulator/OrchardCompanion.app" org.orchardlinux.companion iOS
+    exec ./check-layout.sh "$PWD/out-tv-simulator/OrchardCompanion.app" org.orchardlinux.companion tvOS ;;
+esac
+RESIZE_APFS_COMMIT=529be82b9186e303fd42f6f5b516b0c20aa5d95c
+# The Xcode (iOS SDK, compilers, Swift runtime) the release builds this with:
+# the companion job selects it, and this line is in the companion's source key.
+XCODE=16.4
 resize=${RESIZE_APFS:-$PWD/../../worktrees/resize-shared-access}
 [ -d "$resize" ] || { echo "No resize-apfs checkout at $resize (set RESIZE_APFS)" >&2; exit 1; }
 resize=$(cd "$resize" && pwd)
@@ -65,7 +108,7 @@ swiftc -parse-as-library -emit-library -static -emit-module -module-name ResizeD
 clang -c Helper/native.c -o "$work/native.o"
 swiftc -I "$work" -I "$resize/Sources/NativeSystem/include" -L "$work" -lResizeDevice -lResizeCore \
   "$work/NativeSystem.o" "$work/native.o" -framework IOKit -framework CoreFoundation -framework MobileCoreServices \
-  Helper/main.swift -Xlinker -rpath -Xlinker /usr/libexec/orchard-companion/Frameworks -o "$out/orchard-companion"
+  Helper/main.swift Helper/SplitCopy.swift -Xlinker -rpath -Xlinker /usr/libexec/orchard-companion/Frameworks -o "$out/orchard-companion"
 
 # The entry program.
 clang Entry/entry.c -o "$out/orchard-companion-entry"
@@ -82,6 +125,20 @@ cp App/Icons/*.png "$app/Icons/"
 cp App/AppIcon/*.png "$app/"
 xcrun ibtool --minimum-deployment-target 12.0 --target-device iphone --target-device ipad \
   --compile "$app/LaunchScreen.storyboardc" App/Launch/LaunchScreen.storyboard
+
+# The same app for tvOS: its screens, fonts and icons (App.swift words and sizes
+# them for the TV) and its layered app icon, built with the tvOS SDK.
+tv_app="$out/OrchardCompanionTV.app"
+mkdir -p "$tv_app/Fonts" "$tv_app/Icons"
+xcrun --sdk appletvos swiftc -target arm64-apple-tvos12.0 -sdk "$(xcrun --sdk appletvos --show-sdk-path)" -swift-version 5 -O \
+  -parse-as-library App/App.swift App/AppDelegate.swift -Xlinker -rpath -Xlinker /usr/lib/swift -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+  -o "$tv_app/OrchardCompanion"
+cp App/Info.plist "$tv_app/Info.plist"
+tv_plist "$tv_app/Info.plist" AppleTVOS
+tv_icon "$tv_app" appletvos
+plutil -convert binary1 "$tv_app/Info.plist"
+cp ../crates/app/assets/fonts/*.ttf "$tv_app/Fonts/"
+cp App/Icons/*.png "$tv_app/Icons/"
 
 # Swift runtime: iOS 12.2 and later have it in /usr/lib/swift, searched first.
 # iOS 12.0 and 12.1 don't; only the Amethyst part below brings Apple's
@@ -110,11 +167,13 @@ cp -R "$app/LaunchScreen.storyboardc" "$access/Resources/LaunchScreen.storyboard
 # No debug maps or build paths in what ships, then ad-hoc signatures.
 xcrun --sdk iphoneos strip -x "$access/OrchardCompanion.dylib"
 codesign --force --sign - --timestamp=none "$access/OrchardCompanion.dylib"
-for binary in "$app/OrchardCompanion" "$out/orchard-companion" "$out/orchard-companion-entry"; do
+for binary in "$app/OrchardCompanion" "$tv_app/OrchardCompanion" "$out/orchard-companion" "$out/orchard-companion-entry"; do
   xcrun --sdk iphoneos strip -S "$binary"
 done
-codesign --force --sign - --timestamp=none --generate-entitlement-der --entitlements App/app.entitlements.plist "$app"
-codesign --verify --deep --strict "$app"
+for bundle in "$app" "$tv_app"; do
+  codesign --force --sign - --timestamp=none --generate-entitlement-der --entitlements App/app.entitlements.plist "$bundle"
+  codesign --verify --deep --strict "$bundle"
+done
 ldid -SHelper/helper.entitlements.plist "$out/orchard-companion"
 ldid -SHelper/helper.entitlements.plist "$out/orchard-companion-entry"
 

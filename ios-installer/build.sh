@@ -12,7 +12,7 @@
 # crates/inapp.
 set -euo pipefail
 cd "$(dirname "$0")"
-RESIZE_APFS_COMMIT=819d635b48b6a2a4bc0db06d3b9cab665b4c08fc
+RESIZE_APFS_COMMIT=529be82b9186e303fd42f6f5b516b0c20aa5d95c
 root=$PWD
 resize=${RESIZE_APFS:-$root/../../resize-apfs-engine}
 actual=$(git -C "$resize" rev-parse HEAD)
@@ -45,7 +45,7 @@ swiftc -parse-as-library -emit-library -static -emit-module -module-name ResizeD
 # The helper. iOS 12.2 and later have the Swift runtime in /usr/lib/swift.
 swiftc -I "$work" -I "$resize/Sources/NativeSystem/include" -I Helper -L "$work" -lResizeDevice -lResizeCore \
   "$work/NativeSystem.o" "$engine" -framework IOKit -framework CoreFoundation -framework MobileCoreServices \
-  -framework Security -lresolv -liconv Helper/main.swift -o "$out/orchard-installer-helper"
+  -framework Security -lresolv -liconv Helper/main.swift ../companion/Helper/SplitCopy.swift -o "$out/orchard-installer-helper"
 
 # e2fsprogs, for the helper to change the new root with.
 [ -x out/e2fsprogs-ios/debugfs ] || ./build-e2fsprogs.sh ios

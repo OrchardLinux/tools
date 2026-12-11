@@ -3,9 +3,10 @@
 #   curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh
 # Orchard is one app: the installer and the launcher in its window, and the
 # command line, orchard.
-# - macOS: Orchard.app into ~/Applications (curl sets no quarantine flag, so
-#   it opens without Gatekeeper's prompt), and ~/.local/bin/orchard, the
-#   command line, as a link into it.
+# - macOS: Orchard.app, built for this Mac (Apple silicon or Intel), into
+#   ~/Applications (curl sets no quarantine flag, so it opens without
+#   Gatekeeper's prompt), and ~/.local/bin/orchard, the command line, as a
+#   link into it.
 # - Linux with a display: the app's program as ~/.local/bin/orchard, with its
 #   desktop entry and icons in ~/.local/share.
 # - With --cli, or on Linux without a display: orchard, the command line on
@@ -15,47 +16,55 @@
 # `orchard setup --ask` then offers what this computer lacks for installing
 # (usbmuxd; in WSL usbipd-win; the window's libraries), asking first.
 # `orchard update` replaces it later, and the app updates itself.
-#   sh -s -- --nightly          the newest build of main instead of the release
+#   sh -s -- --dev              the newest build of main instead of the release
 #   sh -s -- --cli              the command line on its own
 #   sh -s -- --system ID        then install that system (a distribution's
 #                               install.sh passes it): in the window, or with
 #                               --cli in this terminal
-#   sh -s -- --channel stable|dev   with --system: which of its builds
+#   sh -s -- --channel stable|edge  with --system: which of its builds
 set -eu
 BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/latest/download}
 bin=${ORCHARD_BIN:-$HOME/.local/bin}
 apps=${ORCHARD_APPLICATIONS:-$HOME/Applications}
 share=${XDG_DATA_HOME:-$HOME/.local/share}
-nightly=
+dev=
 cli=
 system=
 channel=
 
 say() { printf '%s\n' "$*"; }
 fail() { say "$*" >&2; exit 1; }
-usage="(--nightly, --cli, --system ID, --channel stable|dev)"
+usage="(--dev, --cli, --system ID, --channel stable|edge)"
 while [ $# -gt 0 ]; do
     case "$1" in
-        --nightly) nightly=1; BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/download/nightly} ;;
+        --dev) dev=1; BUILDS=${ORCHARD_BUILDS_URL:-https://github.com/OrchardLinux/tools/releases/download/dev} ;;
         --cli) cli=1 ;;
         # Distributions' install.sh before the one app passed it.
         --window) ;;
         --system) [ $# -gt 1 ] || fail "--system needs a system's name."; system=$2; shift ;;
         --system=*) system=${1#--system=} ;;
-        --channel) [ $# -gt 1 ] || fail "--channel needs stable or dev."; channel=$2; shift ;;
+        --channel) [ $# -gt 1 ] || fail "--channel needs stable or edge."; channel=$2; shift ;;
         --channel=*) channel=${1#--channel=} ;;
         *) fail "Unknown option $1 $usage." ;;
     esac
     shift
 done
 case "$channel" in
-    ""|stable|dev) ;;
-    *) fail "--channel takes stable or dev, not $channel." ;;
+    ""|stable|dev|edge) ;;
+    *) fail "--channel takes stable or edge, not $channel." ;;
 esac
 
 os=$(uname -s)
 case "$os" in
-    Darwin) arch= ;;
+    Darwin)
+        # An Intel shell that Rosetta runs is on Apple silicon: the app for it.
+        case "$(uname -m)" in
+            arm64) arch=arm64 ;;
+            x86_64)
+                arch=x86_64
+                if [ "$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then arch=arm64; fi ;;
+            *) fail "No build for this Mac ($(uname -m))." ;;
+        esac ;;
     Linux)
         case "$(uname -m)" in
             x86_64|amd64) arch=x86_64 ;;
@@ -71,7 +80,7 @@ if [ -z "$cli" ] && [ "$os" = Linux ] && [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "
 fi
 case "$os:$cli" in
     Darwin:1) asset=orchard-macos ;;
-    Darwin:) asset=Orchard-macOS.zip ;;
+    Darwin:) asset=Orchard-macOS-$arch.zip ;;
     Linux:1) asset=orchard-linux-$arch ;;
     Linux:) asset=Orchard-linux-$arch.tar.gz ;;
 esac
@@ -155,9 +164,9 @@ put_program() {
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# What is installed already: as new as the release, or newer (a nightly), it
-# stays; --nightly always takes the newest build of main.
-want=$([ -n "$nightly" ] || curl -fsSL "$BUILDS/VERSION" 2>/dev/null || true)
+# What is installed already: as new as the release, or newer (a dev build), it
+# stays; --dev always takes the newest build of main.
+want=$([ -n "$dev" ] || curl -fsSL "$BUILDS/VERSION" 2>/dev/null || true)
 version_of() { "$1" --version 2>/dev/null | awk '{print $2}' || true; }
 case "$os:$cli" in
     *:1)
@@ -169,7 +178,7 @@ case "$os:$cli" in
         # The app's program, if its desktop entry says it is the app.
         have=$(grep -qs '^Exec=.* app$' "$share/applications/orchard.desktop" && [ -x "$bin/orchard" ] && version_of "$bin/orchard" || true) ;;
 esac
-if [ -z "$nightly" ] && at_least "$have" "$want"; then
+if [ -z "$dev" ] && at_least "$have" "$want"; then
     say "Orchard $have is installed already (the latest release is $want)."
 else
     download
@@ -189,6 +198,10 @@ else
             [ ! -e "$apps/Orchard.app" ] || mv "$apps/Orchard.app" "$apps/.Orchard.app.old-$$"
             mv "$apps/.Orchard.app.new-$$" "$apps/Orchard.app"
             rm -rf "$apps/.Orchard.app.old-$$"
+            # Finder and the Dock show the new icon straight away; they
+            # keep the old one cached otherwise.
+            touch "$apps/Orchard.app"
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$apps/Orchard.app" >/dev/null 2>&1 || true
             say "Installed Orchard in $apps." ;;
         Linux:)
             mkdir "$work/app"
