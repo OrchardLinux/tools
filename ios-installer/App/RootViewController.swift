@@ -288,6 +288,7 @@ final class RootViewController: UIViewController {
         case "installing"?: return installing()
         case "installed"?: return installed()
         case "failed"?: return failed()
+        case "split_stopped"?: return splitStopped()
         // Until the helper answers, and while it can't be reached: the welcome, still checking.
         default: return welcome()
         }
@@ -511,8 +512,9 @@ final class RootViewController: UIViewController {
         var line = status(short: m.size == .pod)
         let width = (line as NSString).size(withAttributes: [.font: Theme.mono(m.monoSize)]).width
         if width + 14 > m.column { line = status(short: true) }
+        let shrinking = "\(os) is shrinking to \(Capacity.text(splitting.targetIosBytes))."
         let subtitle = reconnecting ? "This app lost touch with the split for a moment. The split keeps going on its own."
-                                    : "\(os) is shrinking to \(Capacity.text(splitting.targetIosBytes))."
+                                    : splitting.continuing == true ? "Continuing after a restart: " + shrinking : shrinking
         let tint = reconnecting ? Theme.yellow : Theme.blue
         // I2.1b: how far the shrink has got, once the engine measured it.
         let bar = splitting.progress.map {
@@ -633,6 +635,22 @@ final class RootViewController: UIViewController {
         let share = button("Share log", style: .secondary) { [weak self] in self?.shareLog() }
         shareButton = share
         blocks.append(actions(m, [button("Try again") { [weak self] in self?.send("retry") }, share], centered: true))
+        if let error = error { blocks.append(text(error, Theme.sans(m.noteSize), Theme.red, line: 1.45, align: .center)) }
+        return blocks
+    }
+
+    /// I2.5: the device restarted twice at one step of the shrink; the installer stopped.
+    private func splitStopped() -> [UIView] {
+        let m = metrics
+        guard let stopped = current?.splitStopped else { return [] }
+        var blocks: [UIView] = [badge(m, tint: Theme.red, fill: 0.12, Icon.circleAlert.view(m.badgeIcon, Theme.red)),
+                                header(m, title: "The storage couldn’t be split", subtitle: stopped.message, centered: true, titleColor: Theme.red)]
+        if let detail = stopped.detail, !detail.isEmpty {
+            blocks.append(text(detail, Theme.mono(m.pick(13, 12, 12)), Theme.text, line: 1.5, align: .center))
+        }
+        let share = button("Share log") { [weak self] in self?.shareLog() }
+        shareButton = share
+        blocks.append(actions(m, [share], centered: true))
         if let error = error { blocks.append(text(error, Theme.sans(m.noteSize), Theme.red, line: 1.45, align: .center)) }
         return blocks
     }

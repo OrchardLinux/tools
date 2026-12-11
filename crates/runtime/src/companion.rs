@@ -31,10 +31,21 @@ pub struct Client {
 }
 
 /// What the helper says about itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Hello {
     pub ecid: Option<String>,
     pub machine: String,
+    /// The helper's boot and when it started: a new helper (after a restart,
+    /// or the app opened again) is told apart from a reconnect to the same one.
+    pub boot: Option<String>,
+    pub started: Option<f64>,
+}
+
+impl Hello {
+    /// Who answers: the same helper process gives the same value.
+    fn helper(&self) -> Option<(String, u64)> {
+        Some((self.boot.clone()?, self.started? as u64))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -321,7 +332,9 @@ impl Client {
         }
         let ecid = hello["ecid"].as_str().map(crate::ecid_key);
         let machine = hello["machine"].as_str().unwrap_or_default().to_owned();
-        Ok((client, Hello { ecid, machine }))
+        let boot = hello["boot"].as_str().map(str::to_owned);
+        let started = hello["started"].as_f64();
+        Ok((client, Hello { ecid, machine, boot, started }))
     }
 
     fn request(&mut self, body: Value) -> Result<Value> {
@@ -399,6 +412,9 @@ pub enum Job {
     Attach { udid: String, device: Device, token: String },
     /// Split, leaving `omarchy_gb` for Omarchy A.
     Split { omarchy_gb: u32 },
+    /// Continue a split a restart interrupted, at exactly this container
+    /// size, on the storage it was approved on (`splittable_bytes`).
+    ContinueSplit { apfs_bytes: u64, splittable_bytes: u64 },
     /// Read the storage again and report it.
     Refresh,
     /// Remove the system snapshot of this name, then report the storage.
@@ -433,6 +449,10 @@ struct Session {
 
 /// How often a lost or not yet started companion is tried again.
 const RETRY: Duration = Duration::from_secs(2);
+
+/// How long an "unknown" outcome right after connecting waits for the
+/// helper's first inspection.
+const UNKNOWN_GRACE: Duration = Duration::from_secs(12);
 
 /// How often the helper's log is copied while connected.
 const LOG_EVERY: Duration = Duration::from_secs(30);
@@ -477,6 +497,9 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
     let mut last_error = String::new();
     let (mut last_ping, mut last_poll) = (Instant::now(), Instant::now());
     let mut last_log = Instant::now();
+    // The helper that answered last (its boot and start), and when.
+    let mut last_helper: Option<(String, u64)> = None;
+    let mut connected_at = Instant::now();
     loop {
         let job = match jobs.recv_timeout(Duration::from_millis(250)) {
             Ok(job) => Some(job),
@@ -515,6 +538,48 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 if let Err(e) = result {
                     split_pending = false;
                     eprintln!("companion: split: {e}");
+                    let fresh = session.as_mut().and_then(|s| s.client.snapshot().ok());
+                    let why = fresh.as_ref().and_then(|f| f.operation.as_ref()).and_then(unknown_outcome).unwrap_or_else(|| e.to_string());
+                    let _ = events.send(Event::SplitRefused(why));
+                    if let (Some(s), Some(fresh)) = (session.as_mut(), fresh) {
+                        s.layout = fresh.layout;
+                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                    }
+                }
+            }
+            Some(Job::ContinueSplit { apfs_bytes, splittable_bytes }) => {
+                let result = session.as_mut().ok_or_else(|| fail("the companion is not connected")).and_then(|s| {
+                    let fresh = s.client.snapshot()?;
+                    s.layout = fresh.layout.clone();
+                    let bytes = apfs_bytes as i64;
+                    // The engine's word on the interruption, where it has one.
+                    let why = fresh.operation.as_ref().and_then(|o| o.message.clone());
+                    let changed = |what: &str| {
+                        let base = why.clone().map_or_else(String::new, |w| format!("{w} "));
+                        Error::new(Code::InvalidInput, format!("{base}{what} Choose the split again."))
+                    };
+                    if fresh.layout.splittable_bytes() != splittable_bytes as i64 {
+                        return Err(changed("The storage isn't the one the split was approved on."));
+                    }
+                    let floor = fresh.layout.allocated_bytes.max(fresh.layout.minimum_container_bytes.unwrap_or(0));
+                    if bytes < floor || bytes % fresh.layout.sector_size != 0 {
+                        return Err(changed("iPadOS can no longer shrink to the approved size."));
+                    }
+                    if s.layout.split_as(bytes) {
+                        let _ = events.send(Event::SplitFinished { ok: true });
+                        return Ok(());
+                    }
+                    eprintln!("companion: continuing the split at {bytes} bytes for iPadOS");
+                    let replacing = s.layout.following();
+                    s.client.split(bytes, &s.layout.revision, &replacing)?;
+                    s.splitting = true;
+                    split_pending = true;
+                    last_poll = Instant::now();
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    split_pending = false;
+                    eprintln!("companion: continue split: {e}");
                     let fresh = session.as_mut().and_then(|s| s.client.snapshot().ok());
                     let why = fresh.as_ref().and_then(|f| f.operation.as_ref()).and_then(unknown_outcome).unwrap_or_else(|| e.to_string());
                     let _ = events.send(Event::SplitRefused(why));
@@ -612,7 +677,26 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             if let Some(t) = &target {
                 next_try = Instant::now() + RETRY;
                 match open(socket, t) {
-                    Ok(Opened::Ready(mut client, snapshot)) => {
+                    Ok(Opened::Ready(mut client, snapshot, helper)) => {
+                        // Another helper than the one announced (the iPad restarted
+                        // and the helper started again, or its app was opened
+                        // again): its layout is news, as on the first connection.
+                        // Without this a second helper in one run got no layout and
+                        // the screen waiting for it gave up (the make-room map, 2.11).
+                        if helper.is_some() && helper != last_helper {
+                            if last_helper.is_some() {
+                                eprintln!("companion: a new helper answers; its layout goes to the flow");
+                            }
+                            announced = false;
+                            // The split the earlier helper ran is told by the iPad's
+                            // copy of its record (split_check), not by this one's
+                            // first answer: the flow continues it from there.
+                            if last_helper.is_some() {
+                                split_pending = false;
+                            }
+                            last_helper = helper.clone();
+                        }
+                        connected_at = Instant::now();
                         save_log(&mut client, &logs, &t.udid);
                         last_log = Instant::now();
                         let running = snapshot.operation.as_ref().filter(|o| o.status == "running");
@@ -683,6 +767,9 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         s.layout = snapshot.layout;
                         let _ = events.send(Event::SplitFinished { ok: true });
                     }
+                    // An older helper answers "unknown" until its first inspection
+                    // after a restart turns it into the restart's message.
+                    Some("unknown") if connected_at.elapsed() < UNKNOWN_GRACE => {}
                     Some("stopped" | "unknown") => {
                         s.splitting = false;
                         split_pending = false;
@@ -716,7 +803,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
 }
 
 enum Opened {
-    Ready(Client, Box<Snapshot>),
+    Ready(Client, Box<Snapshot>, Option<(String, u64)>),
     NotYet(String),
     Refused(String),
 }
@@ -739,7 +826,8 @@ fn open(socket: &Path, t: &Target) -> Result<Opened> {
     if let Some(issue) = &snapshot.layout.issue {
         return Ok(Opened::Refused(issue.clone()));
     }
-    Ok(Opened::Ready(client, Box::new(snapshot)))
+    let helper = hello.helper();
+    Ok(Opened::Ready(client, Box::new(snapshot), helper))
 }
 
 #[cfg(test)]

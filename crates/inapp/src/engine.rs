@@ -232,6 +232,8 @@ impl Engine {
 
     /// The resize engine's snapshot (its `ServiceSnapshot`, as it encodes it).
     pub fn storage(self: &Arc<Self>, snapshot: &Value) {
+        // The helper adds its copy of the split's record (SplitCopy.swift).
+        let _ = self.dispatch(Event::Record(split_record(&snapshot["split"])));
         match self.read_snapshot(snapshot) {
             Ok((storage, operation)) => {
                 let _ = self.dispatch(Event::Storage { storage, operation });
@@ -564,6 +566,27 @@ impl Engine {
 /// For a split whose outcome the resize engine couldn't confirm: why it
 /// ended, and that a restart clears it (the engine refuses every split until
 /// then). None for any other operation.
+/// The helper's copy of the split's record (companion/PROTOCOL.md, "The
+/// split's copy"), as the flows read it.
+fn split_record(copy: &Value) -> Option<orchard_flow::SplitRecord> {
+    let int = |key: &str| copy[key].as_i64().map(|v| v.max(0) as u64);
+    let status = copy["status"].as_str()?;
+    let step = &copy["step"];
+    Some(orchard_flow::SplitRecord {
+        running: status == "running",
+        interrupted: status == "stopped" && copy["interrupted"].as_bool() == Some(true),
+        approved_apfs_bytes: int("approved_apfs_bytes")?,
+        splittable_bytes: int("splittable_bytes")?,
+        apfs_bytes: int("apfs_bytes")?,
+        step: step["number"].as_u64().map(|n| {
+            let b = |k: &str| step[k].as_i64().unwrap_or(0).max(0) as u64;
+            (n as u32, step["planned"].as_u64().unwrap_or(n) as u32, b("from_bytes"), b("target_bytes"))
+        }),
+        restarts: copy["restarts"].as_u64().unwrap_or(0) as u32,
+        route: copy["route"].as_str().and_then(orchard_flow::CopyRoute::parse),
+    })
+}
+
 fn unknown_outcome(op: &Value, kind: &str) -> Option<String> {
     (op["status"].as_str() == Some("unknown")).then(|| {
         let why = op["message"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("The split was interrupted and its outcome is not known.");

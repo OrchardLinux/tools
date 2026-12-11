@@ -495,6 +495,9 @@ impl<O: Observer> Driver<O> {
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
+                Effect::ContinueSplit { apfs_bytes, splittable_bytes } => {
+                    drop(self.companion_jobs.send(CompanionJob::ContinueSplit { apfs_bytes, splittable_bytes }))
+                }
                 Effect::RefreshLayout => drop(self.companion_jobs.send(CompanionJob::Refresh)),
                 Effect::RemoveSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RemoveSnapshot { name: name.clone() })),
                 Effect::RenameSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RenameSnapshot { name: name.clone() })),
@@ -696,6 +699,9 @@ impl<O: Observer> Driver<O> {
         start.orchard_pinned = self.orchard_pinned;
         start.only_system = self.only_system.clone().filter(|_| self.one_app);
         start.channel = self.channel;
+        // The iPad's copy of a split's record is read whenever it is found
+        // running iPadOS (split_check); the launcher's flow ignores it.
+        start.split_checks = true;
         let mut flow = self.feed(start, Event::Started);
         // Linux: the user's account can't reach the device until the udev rule is in.
         if usb_access::needed() {
@@ -942,6 +948,21 @@ impl<O: Observer> Driver<O> {
                                     Some(orchard_flow::Helper::Checkra1n) => self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone()),
                                     _ => self.executor.companion_token(),
                                 };
+                                // What the iPad says of a split (installer-app.pen g72vG):
+                                // read from the device every time, never kept here.
+                                if let Some(udid) = udid.clone() {
+                                    let watched = match &flow.state {
+                                        orchard_flow::State::Splitting { device: d, link, reopened, .. } if d.id == device.id => crate::split_check::Watched {
+                                            stayed: *link == orchard_flow::Link::Up && !*reopened,
+                                            detached: *link == orchard_flow::Link::Lost,
+                                        },
+                                        _ => crate::split_check::Watched::default(),
+                                    };
+                                    crate::split_check::spawn(udid, self.cache.join("logs"), watched, self.events.clone());
+                                } else {
+                                    // Nothing to ask it with: nothing is known, and Continue goes on.
+                                    let _ = self.events.send(Event::SplitChecked(orchard_flow::SplitCheck::Unknown { helper: false }));
+                                }
                                 if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
                                     let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token });
                                 }

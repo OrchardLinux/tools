@@ -135,10 +135,16 @@ pub enum Stage {
     Finishing,
     Installed { seconds: f64 },
     Failed { message: String, detail: String },
+    /// I2.5: the iPad restarted at the same step of the shrink again; the
+    /// installer stopped (installer-app.pen note g72vG).
+    SplitStopped { record: orchard_flow::SplitRecord },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// The helper's copy of the split's record (Media/Orchard/split.json),
+    /// sent before each storage report.
+    Record(Option<orchard_flow::SplitRecord>),
     Target(Target),
     Storage { storage: Storage, operation: Option<Operation> },
     /// The engine took the split and named it.
@@ -193,11 +199,15 @@ pub struct Flow {
     pub system: Option<String>,
     /// Why the downloads cannot finish, until the user tries again.
     pub broken: Option<String>,
+    /// The split's copy as the helper last reported it.
+    pub record: Option<orchard_flow::SplitRecord>,
+    /// The split under way continues one a restart interrupted (I2.4).
+    pub continuing: bool,
 }
 
 impl Flow {
     pub fn new(device: Device) -> Flow {
-        Flow { stage: Stage::Welcome, device, target: None, storage: None, operation: None, downloads: Downloads::Downloading, system: None, broken: None }
+        Flow { stage: Stage::Welcome, device, target: None, storage: None, operation: None, downloads: Downloads::Downloading, system: None, broken: None, record: None, continuing: false }
     }
 
     /// The limits of a split, from the storage and the release.
@@ -235,9 +245,34 @@ impl Flow {
                     }
                 }
             }
+            Event::Record(record) => self.record = record,
             Event::Storage { storage, operation } => {
                 self.storage = Some(storage);
                 self.operation = operation;
+                // The app opened again after the iPad restarted during the split
+                // (the helper counted the restart): on at the approved size
+                // without asking (I2.4), or stopped after the second restart at
+                // the same step (I2.5).
+                let interrupted = self.record.clone().filter(|r| r.interrupted);
+                if let (Stage::Welcome, Some(record)) = (&self.stage, interrupted) {
+                    let idle = self.operation.as_ref().is_none_or(|op| op.status != OperationStatus::Running);
+                    if idle && record.stops() {
+                        self.stage = Stage::SplitStopped { record };
+                    } else if idle {
+                        let storage = self.storage.as_ref().expect("just set");
+                        if storage.issue.is_none() && storage.total_bytes() == record.splittable_bytes {
+                            let ios_bytes = record.approved_apfs_bytes;
+                            effects.push(Effect::Downloads(false));
+                            effects.push(Effect::Split {
+                                ios_bytes,
+                                revision: storage.revision.clone(),
+                                replacing: storage.outside.iter().map(|p| p.id.clone()).collect(),
+                            });
+                            self.continuing = true;
+                            self.stage = Stage::Splitting { target_ios_bytes: ios_bytes, operation: None };
+                        }
+                    }
+                }
                 // A split that was running before this helper started is
                 // followed at once, whatever the app was showing.
                 if let (Stage::Welcome, Some(op)) = (&self.stage, &self.operation) {
@@ -355,6 +390,9 @@ impl Flow {
                 effects.push(Effect::Downloads(true));
             }
         }
+        if !matches!(self.stage, Stage::Splitting { .. }) {
+            self.continuing = false;
+        }
         // Without its downloads the install cannot start: said where the
         // user would wait for them.
         if let (Stage::Account, Some(detail)) = (&self.stage, &self.broken) {
@@ -405,6 +443,7 @@ impl Flow {
             Stage::Writing { .. } | Stage::Finishing => "installing",
             Stage::Installed { .. } => "installed",
             Stage::Failed { .. } => "failed",
+            Stage::SplitStopped { .. } => "split_stopped",
         };
         let mut device = json!(self.device);
         // The model's name comes with the board data; until then there is none.
@@ -420,7 +459,7 @@ impl Flow {
             "device": device,
             "storage": storage,
             "welcome": Value::Null, "split": Value::Null, "splitting": Value::Null, "account": Value::Null,
-            "installing": Value::Null, "installed": Value::Null, "failed": Value::Null,
+            "installing": Value::Null, "installed": Value::Null, "failed": Value::Null, "split_stopped": Value::Null,
         });
         match &self.stage {
             Stage::Welcome => view["welcome"] = json!({"checked": self.checked()}),
@@ -456,6 +495,7 @@ impl Flow {
                     "elapsed_seconds": op.map_or(0, |op| op.elapsed_seconds.round() as u64),
                     "reconnecting": quiet.is_some_and(|s| s > QUIET_SECONDS),
                     "progress": progress,
+                    "continuing": self.continuing,
                 });
             }
             Stage::Account => {
@@ -466,6 +506,12 @@ impl Flow {
             Stage::Finishing => view["installing"] = json!({"phase": "finishing", "percent": 100}),
             Stage::Installed { seconds } => view["installed"] = json!({"seconds": (seconds * 10.0).round() / 10.0}),
             Stage::Failed { message, detail } => view["failed"] = json!({"message": message, "detail": detail}),
+            Stage::SplitStopped { record } => {
+                let system = self.target.as_ref().map(|t| t.system.clone()).or_else(|| self.system.clone()).unwrap_or_else(|| "the system".into());
+                let text = orchard_flow::resume::stopped_text(record, false, orchard_flow::resume::LogWord::Share, &system);
+                let text = text.replace("iPadOS", &self.device.os).replace("iPad", &self.device.kind);
+                view["split_stopped"] = json!({"message": text, "detail": record.step_text().map(|t| t.replace("iPadOS", &self.device.os))});
+            }
             _ => {}
         }
         view
@@ -528,6 +574,51 @@ mod tests {
 
     fn account() -> Account {
         Account { password: "correct horse".into(), pin: "123456".into() }
+    }
+
+    fn interrupted(restarts: u32, approved: u64, splittable: u64) -> orchard_flow::SplitRecord {
+        orchard_flow::SplitRecord {
+            running: false,
+            interrupted: true,
+            approved_apfs_bytes: approved,
+            splittable_bytes: splittable,
+            apfs_bytes: splittable - 10 * GB,
+            step: Some((34, 196, splittable - 10 * GB, splittable - 10 * GB - 100 * MIB)),
+            restarts,
+            route: None,
+        }
+    }
+
+    #[test]
+    fn reopened_after_a_restart_the_split_goes_on_at_the_approved_size() {
+        let mut flow = Flow::new(device());
+        let s = storage(128, 0);
+        let total = s.total_bytes();
+        flow.handle(Event::Record(Some(interrupted(1, 96 * GB, total)))).unwrap();
+        let effects = flow.handle(Event::Storage { storage: s, operation: Some(operation(OperationStatus::Stopped)) }).unwrap();
+        assert!(matches!(flow.stage, Stage::Splitting { target_ios_bytes, .. } if target_ios_bytes == 96 * GB), "{:?}", flow.stage);
+        assert!(flow.continuing);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Split { ios_bytes, .. } if *ios_bytes == 96 * GB)));
+        assert_eq!(flow.view()["splitting"]["continuing"], true);
+    }
+
+    #[test]
+    fn reopened_after_the_second_restart_at_one_step_it_stops() {
+        let mut flow = Flow::new(device());
+        let s = storage(128, 0);
+        let total = s.total_bytes();
+        flow.handle(Event::Record(Some(interrupted(2, 96 * GB, total)))).unwrap();
+        let effects = flow.handle(Event::Storage { storage: s, operation: Some(operation(OperationStatus::Stopped)) }).unwrap();
+        assert!(matches!(flow.stage, Stage::SplitStopped { .. }));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Split { .. })));
+        let view = flow.view();
+        assert_eq!(view["screen"], "split_stopped");
+        assert!(view["split_stopped"]["message"].as_str().unwrap().contains("restarted twice at the same point"), "{view}");
+        // Not interrupted (finished, or stopped for another reason): the welcome as always.
+        let mut flow = Flow::new(device());
+        flow.handle(Event::Record(Some(orchard_flow::SplitRecord { interrupted: false, ..interrupted(2, 96 * GB, total) }))).unwrap();
+        flow.handle(Event::Storage { storage: storage(128, 0), operation: None }).unwrap();
+        assert_eq!(flow.stage, Stage::Welcome);
     }
 
     #[test]

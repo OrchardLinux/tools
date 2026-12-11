@@ -1657,6 +1657,8 @@ impl Shared {
                 orchard_flow::for_device("Put your iPad in DFU mode").to_owned(),
                 orchard_flow::for_device(&format!("The installer then starts your iPad to split the storage between iPadOS and {name}.")).to_owned(),
             ),
+            // T.15: the warning above said what happened and what follows.
+            Again::CheckSplit if flow.resume.is_some() => (orchard_flow::for_device("Put your iPad in DFU mode").to_owned(), String::new()),
             Again::CheckSplit => (
                 orchard_flow::for_device("Put your iPad in DFU mode").to_owned(),
                 orchard_flow::for_device("Your iPad restarted while the storage was being split. In DFU mode the installer can check it.").to_owned(),
@@ -1673,7 +1675,9 @@ impl Shared {
                 self.guide(out, &run, |out| {
                     out.term.blank();
                     out.heading(title, None);
-                    out.sub(sub);
+                    if !sub.is_empty() {
+                        out.sub(sub);
+                    }
                 });
             }
             // In a terminal the installer restarts it into recovery mode,
@@ -1681,10 +1685,12 @@ impl Shared {
             None if out.term.tty && seen != Some(UsbMode::Dfu) && !self.guide_ended => {
                 out.term.blank();
                 out.heading(title, None);
-                out.sub(sub);
+                if !sub.is_empty() {
+                    out.sub(sub);
+                }
                 out.term.live_restart(vec![s(orchard_flow::for_device("Restarting your iPad into recovery mode"), SUB)]);
             }
-            None => dfu_block(out, &title, Some(&sub), device.sequence, Some(&device.name), wait),
+            None => dfu_block(out, &title, Some(sub.as_str()).filter(|s| !s.is_empty()), device.sequence, Some(&device.name), wait),
         }
         self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: false };
     }
@@ -2039,6 +2045,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // --apple-password-file, read when the sign-in asks.
     let mut apple_password = args.apple_password_file.as_ref().map(read_secret);
     let mut split_done = false;
+    // The reason a split was refused, as last said (it is asked again after it),
+    // and whether "unlock your iPad" was said.
+    let mut split_problem_said: Option<String> = None;
+    let mut locked_said = false;
     // The system snapshot: whether its removal was offered, the one being
     // removed (its name) while the companion works on it, and whether the
     // iPadOS line was said.
@@ -2171,8 +2181,49 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             ipados_said = false;
             split_done = false;
         }
+        // Locked since it started: the iPad's copy of a split can't be read yet.
+        let locked = matches!(flow.split_check, Some(orchard_flow::SplitCheck::Locked)) && matches!(flow.state, State::Found { .. });
+        if locked && !locked_said {
+            out.term.live(None);
+            out.warn(orchard_flow::for_device("Unlock your iPad and tap Trust."));
+        }
+        locked_said = locked;
         match &flow.state {
             State::Connect | State::Several { .. } | State::Unsupported { .. } | State::ChooseSystem { .. } => {}
+            // T.15: the split a restart interrupted, continued once the helper runs again.
+            State::SplitInterrupted { device, record } => {
+                if first {
+                    let app_helper = flow.helper().is_some_and(orchard_flow::Helper::is_app);
+                    out.term.live(None);
+                    out.term.blank();
+                    out.warn(orchard_flow::for_device("Your iPad restarted while the storage was being split"));
+                    out.para(orchard_flow::for_device(&orchard_flow::resume::interrupted_terminal_text(record, app_helper, &name)));
+                    out.event(json!({"event": "split-interrupted", "omarchy_gb": record.omarchy_gb(), "restarts": record.restarts_now(), "helper_app": app_helper}));
+                    if app_helper {
+                        out.term.live_restart(vec![s(orchard_flow::for_device("Waiting for Orchard Installer on your iPad…"), SUB)]);
+                    } else {
+                        let _ = device;
+                        send(Event::Continue);
+                    }
+                }
+            }
+            // T.15b: stopped after restarts at the same step.
+            State::SplitStopped { record, .. } => {
+                if first {
+                    out.term.live(None);
+                    out.term.blank();
+                    out.fail("The storage couldn't be split");
+                    let text = orchard_flow::resume::stopped_text(record, false, orchard_flow::resume::LogWord::Send, &name);
+                    out.para(orchard_flow::for_device(&text));
+                    if let Some(step) = record.step_text() {
+                        out.muted(step);
+                    }
+                    out.term.blank();
+                    send(Event::Quit);
+                    std::thread::sleep(Duration::from_secs(1));
+                    return finish(&mut out, Exit::Failed, "split-restarts", "the iPad restarted twice at the same point while iPadOS was shrinking");
+                }
+            }
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
             State::EnteringKdfu { .. } | State::KdfuPassword { .. } => {
                 if let Some(code) = shared.kdfu(&mut out, &flow.state, &flow.start_log, first, &send) {
@@ -2419,6 +2470,22 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                     split_done = false;
                 }
+                // The split was refused or stopped (no restart): say why, then
+                // ask again; with the size given on the command line, stop.
+                if flow.split_problem.is_some() && flow.split_problem != split_problem_said {
+                    split_problem_said = flow.split_problem.clone();
+                    let why = flow.split_problem.clone().unwrap_or_default();
+                    out.term.live(None);
+                    out.fail(orchard_flow::for_device("Your iPad didn't split the storage"));
+                    out.para(&why);
+                    out.event(json!({"event": "split-refused", "message": why}));
+                    if args.split.is_some() || !out.term.tty {
+                        send(Event::Quit);
+                        std::thread::sleep(Duration::from_secs(1));
+                        return finish(&mut out, Exit::Failed, "split-refused", &why);
+                    }
+                    split_done = false;
+                }
                 if !split_done {
                     split_done = true;
                     out.term.live(None);
@@ -2513,7 +2580,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     };
                     out.term.blank();
                     out.heading("Splitting the storage", None);
-                    out.sub(if grow { orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned() } else { orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB.")).to_owned() });
+                    out.sub(match flow.continuing {
+                        // A split a restart interrupted, at the approved size.
+                        Some(gb) => orchard_flow::for_device(&format!("Continuing after a restart: iPadOS is shrinking to {gb} GB.")).to_owned(),
+                        None if grow => orchard_flow::for_device(&format!("iPadOS is growing to {ipados} GB. This takes a moment.")).to_owned(),
+                        None => orchard_flow::for_device(&format!("iPadOS is shrinking to {ipados} GB.")).to_owned(),
+                    });
                     out.term.blank();
                     out.warn(orchard_flow::for_device("Keep your iPad connected and leave it alone."));
                     out.sub("It may freeze or look idle for a long time. That doesn't mean it's finished or failed.");
