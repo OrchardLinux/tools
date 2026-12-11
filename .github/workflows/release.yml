@@ -455,7 +455,14 @@ jobs:
           DEVELOPER_DIR: /Applications/Xcode_${{ steps.pin.outputs.xcode }}.app/Contents/Developer
         run: |
           xcodebuild -version
-          brew install ldid
+          # ldid's own static build, checked: brew built ldid's dependencies from
+          # source on this runner (openssl took minutes) and failed to link them.
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
+          echo "d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6  $RUNNER_TEMP/bin/ldid" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/bin/ldid"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          ldid 2>&1 | head -1 || true
           command -v zstd >/dev/null || brew install zstd
           companion/build.sh
 
