@@ -28,6 +28,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - An install started with `sudo` (on Linux, where checkra1n or palera1n can
   need it) also imports the SSH keys of the user who ran `sudo`, so plain
   `ssh` as that user signs in, not only as root.
+- Apple TV 4K (2nd generation): Orchard can patch the iBSS of tvOS 27.2.1
+  and 26.5 for the ibss route its board data asks for. Before, it refused
+  every iBSS this Apple TV has. tvOS 26.6 is still refused.
 
 ## [0.4.12] - 2026-12-11
 
@@ -41,6 +44,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   are read the same way when they aren't cached yet: the iPad Air 2's
   firmware takes 66 MB, where its caches alone were 750 MB. `orchard fw
   build` says how much it downloaded.
+- Firmware recipes can take the firmware of Apple's VXD390 H.264 video
+  decoder from a decoded 32-bit kernelcache
+  (`vxd390-firmware-from-kernelcache@1`), for the iPhone 5. Any board
+  whose AppleVXD390 firmware has the same layout can use it.
 
 ### Installer and launcher
 
@@ -100,6 +107,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   its modules next to an installed system's own, as an extra boot entry
   that `orchard launch --entry` starts; the system's own entries stay the
   default.
+- `orchard install --install-tools checkout` builds the install system's
+  tools (the boot hook, the USB receiver, `install_device.py`) from an
+  orchard checkout, so a change to them can be tried on a device before it
+  merges. It is the default when `--kernel` is given and the board data is
+  an orchard git checkout. It never falls back to the published tools when
+  its build fails, and every run says which install tools it uses.
 
 ### Installer and launcher
 
@@ -144,6 +157,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   app and in `orchard install`; nothing points to `orchard resize`.
 
 ## [0.4.7] - 2026-12-10
+
+### Command line
+
+- When its error output or standard output is already closed (as by ssh
+  through `orchard net-proxy`), `orchard` still ends with the error's own
+  exit status (7 for a connection timeout), with `--json` too.
 
 ### Installer and launcher
 
@@ -388,6 +407,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   iPadOS is no longer built in. The first storage split downloads the
   companion this Orchard was built and tested with (about 4.5 MB), checks it
   against the checksum Orchard carries and keeps it in Orchard's cache.
+- The installer window takes `--ecid` and `--location` like the command
+  line, so you can name the device it works on before it starts. The
+  checks for other connected devices still apply.
 
 ## [0.3.23] - 2026-12-07
 
