@@ -7,6 +7,10 @@
 #   again, not compiled), as does a workflow change outside its build steps
 #   or in their comments; a build step's change changes it. The companion's
 #   changes its key and the programs'.
+# - dev-build.sh: a run takes the dev build's files the plan saw, by id,
+#   checked against their digests; an incomplete dev build (no BUILD-KEY) or
+#   a mix of builds (a file that isn't its SHA256SUMS') isn't taken, and a
+#   file replaced since the plan stops the run instead of mixing builds.
 # - promote.sh (macOS): every program, the app and its archives of a dev build get the
 #   version in its slot and Info.plist, signatures stay valid, and a file
 #   that doesn't match the dev build's checksums stops it.
@@ -59,6 +63,38 @@ echo '// changed' >> "$repo/crates/cli/src/main.rs"
 [[ "$(commit source)" != "$base" ]] || { echo 'a source change kept the build key' >&2; exit 1; }
 [[ "$(part programs)" != "$programs" ]] || { echo "a source change kept the programs' key" >&2; exit 1; }
 echo "ok: build key"
+
+# dev-build.sh with a stand-in gh: the dev release's files by id in $assets.
+assets=$work/assets && mkdir -p "$assets" "$work/bin"
+cat > "$work/bin/gh" <<'GH'
+#!/bin/bash
+case "$*" in
+  "api repos/t/r/releases/tags/dev "*) cat "$ASSETS/list" ;;
+  "api -H Accept: application/octet-stream repos/t/r/releases/assets/"*) cat "$ASSETS/${4##*/}" ;;
+  *) echo "gh stand-in: $*" >&2; exit 1 ;;
+esac
+GH
+chmod 755 "$work/bin/gh"
+devb() { ASSETS=$assets GH_REPO=t/r PATH="$work/bin:$PATH" "$here/dev-build.sh" "$@"; }
+sum() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
+echo prog > "$assets/1" && echo key > "$assets/2"
+printf '%s  prog\n' "$(sum "$assets/1")" > "$assets/3"
+listing() { # NAME=ID...
+  local pair entries=()
+  for pair in "$@"; do entries+=("{\"name\":\"${pair%=*}\",\"id\":${pair#*=},\"digest\":\"sha256:$(sum "$assets/${pair#*=}")\"}"); done
+  (IFS=,; echo "[${entries[*]}]")
+}
+listing prog=1 BUILD-KEY=2 SHA256SUMS=3 > "$assets/list"
+list=$(devb list)
+[[ "$(devb read "$list" BUILD-KEY)" == key && -z "$(devb read "$list" nothing)" ]]
+devb check "$list" prog
+devb fetch "$list" "$work/took" && [[ "$(cat "$work/took/prog")" == prog ]]
+! devb check "$(listing prog=1 SHA256SUMS=3)" prog 2>/dev/null || { echo 'dev-build.sh took a dev build without BUILD-KEY' >&2; exit 1; }
+echo other > "$assets/4"
+! devb check "$(listing prog=4 BUILD-KEY=2 SHA256SUMS=3)" prog 2>/dev/null || { echo 'dev-build.sh took a mix of builds' >&2; exit 1; }
+echo replaced > "$assets/1"
+! devb fetch "$list" "$work/took2" prog 2>/dev/null || { echo 'dev-build.sh took a file replaced since the plan' >&2; exit 1; }
+echo "ok: dev build files"
 
 [[ "$(uname -s)" == Darwin ]] || exit 0
 # A stand-in program: a script that stops before its version slot.
