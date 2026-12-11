@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-11
+
 ### Command line
 
 - Firmware recipes can take camera set-files from the A7 iPads and minis
