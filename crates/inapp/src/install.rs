@@ -38,6 +38,9 @@ pub struct Inputs<'a> {
     pub image_receipt: &'a Receipt,
     pub map: &'a Map,
     pub layer_expanded: u64,
+    /// The least root partition: the release's `minimum_bytes`, or 10 GB
+    /// in all where it declares none (`install_plan::root_floor`).
+    pub minimum_bytes: u64,
     pub kernel: Kernel<'a>,
     /// The board's device tree, without `.dtb`.
     pub devicetree: &'a str,
@@ -134,9 +137,9 @@ pub fn run(disk: &Disk, inputs: &Inputs, report: &dyn Fn(Step)) -> Result<Record
             .collect(),
         free: after.free().into_iter().filter(|&(start, _)| start > ios.last).map(|(start, blocks)| Free { start, blocks }).collect(),
     };
-    let target = install_plan::choose(&layout)?;
+    let target = install_plan::choose(&layout, inputs.minimum_bytes)?;
     let entry = install_plan::entry(inputs.name, inputs.cmdline, &format!("{}.dtb", inputs.devicetree));
-    let sizes = Sizes { image_expanded: inputs.image_receipt.expanded_bytes.unwrap_or(0), layer_expanded: inputs.layer_expanded };
+    let sizes = Sizes { image_expanded: inputs.image_receipt.expanded_bytes.unwrap_or(0), layer_expanded: inputs.layer_expanded, minimum_bytes: inputs.minimum_bytes };
     let plan = install_plan::plan(&layout, &target, sizes, json!({}), json!({}), entry.clone(), None, None, &mut uuid4)?;
     let (boot, root) = (field(&plan, "boot")?, field(&plan, "root")?);
     let label = string(root, "label")?;
@@ -302,6 +305,7 @@ mod tests {
             image_receipt: &receipt,
             map: &map,
             layer_expanded: 1 << 20,
+            minimum_bytes: install_plan::DEFAULT_MINIMUM_BYTES,
             kernel: Kernel::Layer(&layer),
             devicetree: "t8010-j71b",
             firmware: &firmware,

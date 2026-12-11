@@ -5,7 +5,7 @@
 //! The stages follow the screens. Everything else the screens show is read
 //! from the last storage report, the release and the downloads, never kept
 //! twice.
-use orchard_boards::install_plan::{BOOT_BYTES, MIN_ROOT_BYTES};
+use orchard_boards::install_plan::{root_floor, BOOT_BYTES};
 use serde::Serialize;
 
 const GB: u64 = 1_000_000_000;
@@ -102,6 +102,10 @@ pub struct Target {
     pub user: String,
     /// The least space the system needs after iOS.
     pub needed_bytes: u64,
+    /// The space the release recommends for the system in all
+    /// (`recommended_bytes`), where it says; below it the split goes on, and
+    /// the screens ask first (`below_recommended` in the split's view).
+    pub recommended_bytes: Option<u64>,
     /// What the downloads still take on iOS's side.
     pub download_bytes: u64,
 }
@@ -227,7 +231,8 @@ impl Flow {
             // Whole gigabytes, as the divider moves.
             (total.saturating_sub(system) / GB * GB).clamp(floor.min(max), max)
         };
-        Some(Limits { min, max, suggested, needed, fits })
+        let recommended = target.recommended_bytes.unwrap_or(0).max(needed);
+        Some(Limits { min, max, suggested, needed, recommended, fits })
     }
 
     pub fn handle(&mut self, event: Event) -> Result<Vec<Effect>, Refused> {
@@ -329,6 +334,11 @@ impl Flow {
                 if ios_bytes > limits.max || limits.min.is_some_and(|min| ios_bytes < min) {
                     return refused("That size is outside what the storage allows.");
                 }
+                // Between the system's minimum and its recommendation the split
+                // goes on: never refused there.
+                // TODO(space-confirm): once Henrik approves its design, the app
+                // asks first ("less than the recommended …, install anyway?")
+                // where ios_bytes > recommended_max_ios_bytes of the split's view.
                 effects.push(Effect::Downloads(false));
                 effects.push(Effect::Split {
                     ios_bytes,
@@ -464,9 +474,17 @@ impl Flow {
         match &self.stage {
             Stage::Welcome => view["welcome"] = json!({"checked": self.checked()}),
             Stage::Split { refused } => {
-                if let Some(l) = self.limits() {
+                if let (Some(l), Some(storage)) = (self.limits(), self.storage.as_ref()) {
+                    // Above recommended_max_ios_bytes (and up to max_ios_bytes) the
+                    // system gets less than its release recommends: allowed, and
+                    // the screen is to ask first (below_recommended, at the
+                    // suggested size).
+                    let recommended_max = l.recommended_max(storage.total_bytes(), storage.sector);
                     view["split"] = json!({"min_ios_bytes": l.min, "max_ios_bytes": l.max, "suggested_ios_bytes": l.suggested,
-                                           "needed_bytes": l.needed, "fits": l.fits, "refused": refused});
+                                           "needed_bytes": l.needed, "recommended_bytes": l.recommended,
+                                           "recommended_max_ios_bytes": recommended_max,
+                                           "below_recommended": l.suggested > recommended_max,
+                                           "fits": l.fits, "refused": refused});
                 }
             }
             Stage::Splitting { target_ios_bytes, operation } => {
@@ -523,7 +541,16 @@ struct Limits {
     max: u64,
     suggested: u64,
     needed: u64,
+    /// The release's recommendation, never below `needed`.
+    recommended: u64,
     fits: bool,
+}
+
+impl Limits {
+    /// The largest iOS size that leaves the system its recommendation.
+    fn recommended_max(&self, total: u64, sector: u64) -> u64 {
+        align_down(total.saturating_sub(self.recommended), sector)
+    }
 }
 
 fn align_down(value: u64, step: u64) -> u64 {
@@ -536,9 +563,10 @@ fn align_up(value: u64, step: u64) -> u64 {
 
 /// The least space the system needs after iOS: the boot partition, a root
 /// partition that holds what the release unpacks with a quarter to spare and
-/// is never under orchard's minimum, and the megabytes alignment can cost.
-pub fn needed_bytes(image_expanded: u64, layer_expanded: u64) -> u64 {
-    let root = MIN_ROOT_BYTES.max((image_expanded + layer_expanded) / 4 * 5);
+/// is never under the release's minimum (`minimum_bytes`; 10 GB in all where
+/// it declares none), and the megabytes alignment can cost.
+pub fn needed_bytes(image_expanded: u64, layer_expanded: u64, minimum_bytes: Option<u64>) -> u64 {
+    let root = root_floor(minimum_bytes).max((image_expanded + layer_expanded) / 4 * 5);
     BOOT_BYTES + root + 2 * MIB
 }
 
@@ -551,7 +579,7 @@ mod tests {
     }
 
     fn target() -> Target {
-        Target { system: "Omarchy A".into(), device_name: "iPhone XR".into(), supported: true, user: "tablet".into(), needed_bytes: needed_bytes(3_339_198_464, 26_815_994), download_bytes: 0 }
+        Target { system: "Omarchy A".into(), device_name: "iPhone XR".into(), supported: true, user: "tablet".into(), needed_bytes: needed_bytes(3_339_198_464, 26_815_994, None), recommended_bytes: None, download_bytes: 0 }
     }
 
     fn storage(ios: u64, outside: u64) -> Storage {
@@ -801,8 +829,31 @@ mod tests {
     }
 
     #[test]
-    fn the_system_needs_boot_and_orchards_smallest_root() {
-        assert_eq!(needed_bytes(3_339_198_464, 26_815_994), (9 << 30) + 2 * MIB);
-        assert_eq!(needed_bytes(8 << 30, 0), (11 << 30) + 2 * MIB);
+    fn the_system_needs_boot_and_the_releases_smallest_root() {
+        // Nothing declared: 10 GB in all.
+        assert_eq!(needed_bytes(3_339_198_464, 26_815_994, None), 10_000_000_000 + 2 * MIB);
+        // Omarchy A's 6 GB root and a 512 MiB boot partition.
+        assert_eq!(needed_bytes(3_339_198_464, 26_815_994, Some(6_000_000_000)), 6_000_000_000 + (512 << 20) + 2 * MIB);
+        // What the release unpacks, with a quarter to spare, where that is more.
+        assert_eq!(needed_bytes(8 << 30, 0, Some(6_000_000_000)), (10 << 30) + (512 << 20) + 2 * MIB);
+    }
+
+    /// A 16 GB phone with 8 GB to spare, and Omarchy A's release: the split
+    /// fits, below the 16 GB it recommends, and goes on.
+    #[test]
+    fn below_the_recommendation_the_split_goes_on() {
+        let mut flow = Flow::new(device());
+        let target = Target { needed_bytes: needed_bytes(3_339_198_464, 26_815_994, Some(6_000_000_000)), recommended_bytes: Some(16 * GB), ..target() };
+        flow.handle(Event::Target(target)).unwrap();
+        let storage = Storage { ios_bytes: 16 * GB, ios_used_bytes: 6 * GB, ios_min_bytes: Some(7 * GB), outside_bytes: 0, ..storage(16, 0) };
+        flow.handle(Event::Storage { storage, operation: None }).unwrap();
+        flow.handle(Event::Continue).unwrap();
+        let split = flow.view()["split"].clone();
+        assert_eq!(split["recommended_bytes"], 16 * GB);
+        assert_eq!(split["below_recommended"], true);
+        let ios = 8 * GB;
+        assert!(ios > split["recommended_max_ios_bytes"].as_u64().unwrap() && ios <= split["max_ios_bytes"].as_u64().unwrap());
+        let effects = flow.handle(Event::Split { ios_bytes: ios }).unwrap();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Split { .. })));
     }
 }

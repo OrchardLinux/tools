@@ -8,7 +8,7 @@
 use crate::args::Global;
 use super::term::{bar, gradient, s, KeyReader, Span, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, YELLOW};
 use orchard_flow::recovery::{self, Phase, Run};
-use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMode, MIN_OMARCHY_GB};
+use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMode};
 use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
 use orchard_runtime::release::{Platform, Receipt};
@@ -1867,10 +1867,10 @@ fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>
 /// The answers besides the release index: the password and the PIN.
 fn answers_besides_index(args: &InstallArgs) -> Result<(Option<String>, Option<String>), (String, String)> {
     let wrong = |said: &str, message: &str| Err((said.to_owned(), message.to_owned()));
-    if let Some(Some(gb)) = args.split {
-        if gb < MIN_OMARCHY_GB {
-            return wrong(&format!("--split needs at least {MIN_OMARCHY_GB} GB"), "split too small");
-        }
+    // --split below the system's minimum is refused once its release says it
+    // (the split); nothing is ever installed in none.
+    if args.split == Some(Some(0)) {
+        return wrong("--split takes the GB to give the system", "split too small");
     }
     let secret = |p: &Option<PathBuf>| p.as_ref().map(read_secret).transpose();
     if args.ios.as_deref().is_some_and(|v| ios_answer(v).is_none()) {
@@ -2005,6 +2005,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         }
     };
     orchard_flow::set_system_name(&release.name);
+    // The space the system needs, for the split (the root's download says it too).
+    let _ = handle.events.send(Event::Space(orchard_flow::Space::of(release.minimum_bytes, release.recommended_bytes)));
     let name = release.name.clone();
     let user = release.account_user.clone().unwrap_or_else(|| "user".into());
     let wants_pin = release.account_pin;
@@ -2494,8 +2496,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.ok(orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"));
                     }
                     let max = layout.max_omarchy_gb();
+                    // The space the system needs, as its release states it.
+                    let space = flow.space;
+                    let (min, recommended) = (space.minimum_gb(), space.recommended_gb());
                     let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "frees_gb": s.frees_gb, "removable": s.removable, "runs_from": s.runs_from, "reason": s.reason}));
-                    out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "ipados_floor_gb": layout.ipados_kept_gb(), "snapshot": snapshot, "suggested_gb": omarchy_gb, "min_gb": MIN_OMARCHY_GB, "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
+                    out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "ipados_floor_gb": layout.ipados_kept_gb(), "snapshot": snapshot, "suggested_gb": omarchy_gb, "min_gb": min, "recommended_gb": recommended, "below_recommended": space.below_recommended(*omarchy_gb), "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
                     let shown = args.split.flatten().map(|g| g.min(max)).unwrap_or(*omarchy_gb);
                     split_overview(&mut out, layout, shown, &name);
                     // The system snapshot, whatever the room (T.3c, T.3g, T.3i):
@@ -2521,8 +2526,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                             continue;
                         }
                     }
-                    if max < MIN_OMARCHY_GB {
-                        out.fail(orchard_flow::for_device(&format!("{name} needs at least {MIN_OMARCHY_GB} GB, and iPadOS can spare {max} GB right now")).to_owned());
+                    if max < min {
+                        out.fail(orchard_flow::for_device(&format!("{name} needs at least {min} GB, and iPadOS can spare {max} GB right now")).to_owned());
                         match orchard_flow::no_room_hint(layout) {
                             Some(hint) => out.para(&hint),
                             // A kept snapshot: its title (the note above said
@@ -2533,30 +2538,55 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         std::thread::sleep(Duration::from_secs(1));
                         return finish(&mut out, Exit::Failed, "no-room", "not enough free space");
                     }
-                    let gb = match args.split.flatten() {
-                        Some(_) => shown,
-                        None => match out.term.ask(vec![s(format!("  Space for {name} in GB "), FG), s(format!("[{omarchy_gb}]"), BLUE), s(format!(" {MIN_OMARCHY_GB}–{max}: "), MUTED)], false) {
-                            Some(t) if t.trim().is_empty() => *omarchy_gb,
-                            Some(t) => match t.trim().parse::<u32>() {
-                                Ok(gb) if (MIN_OMARCHY_GB..=max).contains(&gb) => {
-                                    after_row(&mut out, layout, gb, &name);
-                                    gb
-                                }
-                                _ => {
-                                    out.fail(format!("Give a size from {MIN_OMARCHY_GB} to {max} GB"));
+                    if args.split.flatten().is_some_and(|gb| gb < min) {
+                        out.fail(format!("--split needs at least {min} GB for {name}"));
+                        send(Event::Quit);
+                        std::thread::sleep(Duration::from_secs(1));
+                        return finish(&mut out, Exit::Usage, "usage", "split too small");
+                    }
+                    let gb = loop {
+                        let gb = match args.split.flatten() {
+                            Some(_) => shown,
+                            None => match out.term.ask(vec![s(format!("  Space for {name} in GB "), FG), s(format!("[{omarchy_gb}]"), BLUE), s(format!(" {min}–{max}: "), MUTED)], false) {
+                                Some(t) if t.trim().is_empty() => *omarchy_gb,
+                                Some(t) => match t.trim().parse::<u32>() {
+                                    Ok(gb) if (min..=max).contains(&gb) => {
+                                        after_row(&mut out, layout, gb, &name);
+                                        gb
+                                    }
+                                    _ => {
+                                        out.fail(format!("Give a size from {min} to {max} GB"));
+                                        send(Event::Quit);
+                                        std::thread::sleep(Duration::from_secs(1));
+                                        return finish(&mut out, Exit::Usage, "usage", "split out of range");
+                                    }
+                                },
+                                None => {
+                                    out.event(json!({"event": "needs", "action": "input", "flag": "--split GB", "suggested_gb": omarchy_gb}));
+                                    out.fail(format!("How much space for {name}? Run again with --split GB (suggested: {omarchy_gb})"));
                                     send(Event::Quit);
                                     std::thread::sleep(Duration::from_secs(1));
-                                    return finish(&mut out, Exit::Usage, "usage", "split out of range");
+                                    return finish(&mut out, Exit::NeedsInput, "needs-input", "--split GB");
                                 }
                             },
-                            None => {
-                                out.event(json!({"event": "needs", "action": "input", "flag": "--split GB", "suggested_gb": omarchy_gb}));
-                                out.fail(format!("How much space for {name}? Run again with --split GB (suggested: {omarchy_gb})"));
-                                send(Event::Quit);
-                                std::thread::sleep(Duration::from_secs(1));
-                                return finish(&mut out, Exit::NeedsInput, "needs-input", "--split GB");
-                            }
-                        },
+                        };
+                        // Below the release's recommendation: allowed, after asking
+                        // (--yes answers it; without a terminal it goes on).
+                        if !space.below_recommended(gb) || args.yes || !out.term.tty {
+                            break gb;
+                        }
+                        out.event(json!({"event": "below-recommended", "gb": gb, "recommended_gb": recommended, "min_gb": min}));
+                        let answer = out.term.ask(vec![s(format!("  This is less than the recommended {recommended} GB for {name}. Install anyway? "), FG), s("(y/N)", BLUE), s(": ", FG)], false);
+                        if answer.is_some_and(|a| matches!(a.trim(), "y" | "Y" | "yes" | "Yes" | "YES")) {
+                            break gb;
+                        }
+                        // No: the size again, or with --split nothing to ask again.
+                        if args.split.flatten().is_some() {
+                            out.fail(format!("Nothing was changed. {name} recommends {recommended} GB; iPadOS can spare {max} GB right now."));
+                            send(Event::Quit);
+                            std::thread::sleep(Duration::from_secs(1));
+                            return finish(&mut out, Exit::NeedsInput, "needs-input", "below recommended");
+                        }
                     };
                     if !layout.outside.is_empty() && !erase_consent(&mut out, layout, args.yes, "Before splitting", &orchard_flow::for_device(&format!("The partitions after iPadOS are erased, and {name} gets their space.")).to_owned()) {
                         send(Event::Quit);
@@ -3789,7 +3819,9 @@ mod tests {
     #[test]
     fn what_the_options_get_wrong_is_said_before_anything_is_built() {
         let wrong = |given: &[&str]| answers(&install_args(given).unwrap()).unwrap_err().1;
-        assert_eq!(wrong(&["omarchy-a", "--split", "1", "--kernel", "linux"]), "split too small");
+        assert_eq!(wrong(&["omarchy-a", "--split", "0", "--kernel", "linux"]), "split too small");
+        // Above none, the system's release decides (at the split).
+        assert!(answers(&install_args(&["omarchy-a", "--split", "1", "--kernel", "linux"]).unwrap()).is_ok());
         // A system's name: orchard's list says where it is (no index here).
         let (index, password, pin) = answers(&install_args(&["omarchy-a", "--kernel", "linux"]).unwrap()).unwrap();
         assert!(index.is_empty() && password.is_none() && pin.is_none());

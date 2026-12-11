@@ -11,6 +11,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard install` gives a system the space its release says it needs
+  instead of a fixed 10 GB: Omarchy A installs from about 7 GB, so a 16 GB
+  iPad with 8 GB to spare can take it. Below the release's recommended size
+  (16 GB for Omarchy A) the split asks "This is less than the recommended
+  16 GB … Install anyway? (y/N)"; `--yes` answers it. A release that states
+  nothing still needs 10 GB. A new boot partition is 512 MiB instead of
+  1 GiB, which leaves the system half a gigabyte more; one that is there is
+  kept.
+
 - Mesa developers build an image with their own Mesa the way kernel
   developers do: `orchard build` in a Mesa checkout builds Omarchy A for
   the chosen board with that Mesa, and `orchard build --mesa DIR` (or
@@ -31,6 +40,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - Apple TV 4K (2nd generation): Orchard can patch the iBSS of tvOS 27.2.1
   and 26.5 for the ibss route its board data asks for. Before, it refused
   every iBSS this Apple TV has. tvOS 26.6 is still refused.
+
+### Installer and launcher
+
+- The installer app and the iPhone and iPad app also give a system the space
+  its release needs instead of a fixed 10 GB, so Omarchy A fits on a 16 GB
+  iPad with 8 GB to spare; a split below its recommended size goes ahead.
 
 ## [0.4.12] - 2026-12-11
 

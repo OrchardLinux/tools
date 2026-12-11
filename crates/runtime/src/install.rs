@@ -657,7 +657,8 @@ fn build_plan(
     layer: &crate::release::Receipt,
     (firmware_bytes, firmware_sha): (u64, &str),
 ) -> Result<Value> {
-    let target = install_plan::choose(gpt)?;
+    // The least root the release states (its minimum_bytes), or 10 GB in all.
+    let target = install_plan::choose(gpt, release.root_floor())?;
     let map: Value = serde_json::from_slice(map).map_err(|_| Error::new(Code::Format, "the root map is not JSON"))?;
     let image = json!({
         "bytes": release.root.bytes,
@@ -681,6 +682,7 @@ fn build_plan(
     let sizes = Sizes {
         image_expanded: release.root.expanded_bytes.unwrap_or(0),
         layer_expanded: layer.expanded_bytes.unwrap_or(0),
+        minimum_bytes: release.root_floor(),
     };
     install_plan::plan(gpt, &target, sizes, image, layer_json, entry, Some(firmware), account, &mut uuid4)
 }
@@ -918,8 +920,16 @@ mod tests {
         let layout = flow_layout(&gpt);
         assert_eq!((layout.total_gb, layout.ipados_gb, layout.outside.len()), (128, 0, 0));
         assert_eq!(layout.outside_bytes, 128_000_000_000);
-        assert!(layout.has_room());
-        assert!(install_plan::choose(&gpt).is_ok());
+        assert!(layout.has_room(&orchard_flow::Space::default()));
+        assert!(install_plan::choose(&gpt, install_plan::DEFAULT_MINIMUM_BYTES).is_ok());
+    }
+
+    /// The split and the install plan count the space a system needs alike.
+    #[test]
+    fn the_flow_and_the_plan_count_the_same_boot_partition_and_default() {
+        assert_eq!(orchard_flow::BOOT_BYTES, install_plan::BOOT_BYTES);
+        assert_eq!(orchard_flow::Space::default().needed_bytes(), install_plan::DEFAULT_MINIMUM_BYTES + install_plan::BOOT_BYTES);
+        assert_eq!(orchard_flow::Space::of(Some(6_000_000_000), None).minimum_bytes, install_plan::root_floor(Some(6_000_000_000)));
     }
 
     #[test]

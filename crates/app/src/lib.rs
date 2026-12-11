@@ -605,7 +605,8 @@ impl Installer {
     /// the flow when the whole-GB value changes.
     pub fn set_split(&mut self, omarchy_gb: f32) {
         let Some(drag) = self.drag.as_mut() else { return };
-        drag.value = omarchy_gb.clamp(orchard_flow::MIN_OMARCHY_GB as f32, drag.max_gb);
+        // Never below what the system's release needs.
+        drag.value = omarchy_gb.clamp((self.flow.space.minimum_gb() as f32).min(drag.max_gb), drag.max_gb);
         let gb = drag.value.round() as u32;
         if !matches!(self.flow.state, orchard_flow::State::ChooseSplit { omarchy_gb, .. } if omarchy_gb == gb) {
             self.send(Event::SetOmarchySize(gb));

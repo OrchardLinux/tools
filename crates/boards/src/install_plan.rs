@@ -16,9 +16,20 @@ pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 pub const ROOT_ARM64: &str = "b921b045-1df0-41c3-af44-4c6f280d3fae";
 pub const LINUX_DATA: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 const MIB: u64 = 1 << 20;
-const GIB: u64 = 1 << 30;
-pub const BOOT_BYTES: u64 = GIB;
-pub const MIN_ROOT_BYTES: u64 = 8 * GIB;
+/// A new boot partition (orchard docs/boot-contract.md): a system's kernel,
+/// initrd and device tree take about 10 MB, so it holds dozens. One that is
+/// there already (1 GiB, from installers before) is reused as it is.
+pub const BOOT_BYTES: u64 = 512 * MIB;
+/// The least root partition for a release that declares no `minimum_bytes`:
+/// with a new boot partition, 10 GB in all (orchard
+/// docs/distribution-contract.md, Space a system needs).
+pub const DEFAULT_MINIMUM_BYTES: u64 = 10_000_000_000 - BOOT_BYTES;
+
+/// The least root partition for a release: its `minimum_bytes`, or
+/// [`DEFAULT_MINIMUM_BYTES`] where it declares none.
+pub fn root_floor(minimum_bytes: Option<u64>) -> u64 {
+    minimum_bytes.unwrap_or(DEFAULT_MINIMUM_BYTES)
+}
 pub const PLAN_VERSION: u64 = 2;
 /// The boot partition on an LwVM disk, whose space is the tablet's own
 /// flash: the kernel, initrd and device tree of a few systems fit, and
@@ -224,17 +235,18 @@ fn align_down(value: u64, step: u64) -> u64 {
     value / step * step
 }
 
-/// Every allowed target, in disk order (`install_layout.options`).
-pub fn targets(layout: &Layout) -> Result<Vec<Target>> {
+/// Every allowed target, in disk order (`install_layout.options`), for a
+/// root partition of at least `floor` bytes ([`root_floor`]).
+pub fn targets(layout: &Layout, floor: u64) -> Result<Vec<Target>> {
     let block = layout.disk.sector;
     if block == 0 || !MIB.is_multiple_of(block) {
         return Err(Error::new(Code::Format, "unusual sector size"));
     }
     if layout.lwvm() {
-        return Ok(lwvm_targets(layout));
+        return Ok(lwvm_targets(layout, floor));
     }
     let boot = layout.boot_partition()?;
-    let needed = MIN_ROOT_BYTES + if boot.is_some() { 0 } else { BOOT_BYTES };
+    let needed = floor + if boot.is_some() { 0 } else { BOOT_BYTES };
     let align = MIB / block;
     let mut out = Vec::new();
     for free in &layout.free {
@@ -261,18 +273,18 @@ pub fn targets(layout: &Layout) -> Result<Vec<Target>> {
 /// The targets of an LwVM disk (`install_layout.lwvm_options`): free space
 /// a new Linux entry can take, where an entry is left, and the Linux
 /// partitions a root fits in. Nothing is aligned: chunks are the unit.
-fn lwvm_targets(layout: &Layout) -> Vec<Target> {
+fn lwvm_targets(layout: &Layout, floor: u64) -> Vec<Target> {
     let block = layout.disk.sector;
     let mut out = Vec::new();
     if layout.disk.entries.unwrap_or(8) < 8 {
         for free in &layout.free {
-            if free.blocks * block >= MIN_ROOT_BYTES {
+            if free.blocks * block >= floor {
                 out.push(Target { kind: Kind::Free, start: free.start, blocks: free.blocks, creates_boot: false });
             }
         }
     }
     for part in &layout.partitions {
-        if part.kind.eq_ignore_ascii_case(LINUX_DATA) && part.attributes == 0 && part.blocks * block >= MIN_ROOT_BYTES {
+        if part.kind.eq_ignore_ascii_case(LINUX_DATA) && part.attributes == 0 && part.blocks * block >= floor {
             out.push(Target { kind: Kind::Replace(part.clone()), start: part.start, blocks: part.blocks, creates_boot: false });
         }
     }
@@ -300,6 +312,7 @@ fn lwvm_plan(
     if block == 0 {
         return Err(Error::new(Code::Format, "the LwVM sector size is zero"));
     }
+    let floor = sizes.minimum_bytes;
     if matches!(&target.kind, Kind::Replace(part) if !part.kind.eq_ignore_ascii_case(LINUX_DATA) || part.attributes != 0) {
         return Err(Error::new(Code::Format, "on an LwVM disk only an existing, unencrypted Linux partition can be replaced"));
     }
@@ -350,7 +363,7 @@ fn lwvm_plan(
             let old = header.as_ref().expect("the match arm requires an LwVM header");
             let boot_bytes = wanted.checked_mul(block).ok_or_else(|| Error::new(Code::Format, "the LwVM boot size overflows"))?;
             // Inspect collapses the device-checked, identical header pair to this copy.
-            let split = lwvm::split_linux_tail(old, old, part.number as usize, &partuuid, boot_bytes, MIN_ROOT_BYTES)
+            let split = lwvm::split_linux_tail(old, old, part.number as usize, &partuuid, boot_bytes, floor)
                 .map_err(|e| Error::new(Code::Format, format!("splitting the existing LwVM Linux entry: {e}")))?;
             let ([source_extent], [root_extent], [boot_extent]) =
                 (split.source.extents.as_slice(), split.root.extents.as_slice(), split.boot.extents.as_slice())
@@ -435,13 +448,13 @@ fn lwvm_plan(
                 .filter(|f| f.start != target.start && f.blocks >= wanted)
                 .min_by_key(|f| f.blocks)
                 .map(|f| f.start)
-                .filter(|_| room.is_some_and(|room| wanted + MIN_ROOT_BYTES / block <= room));
+                .filter(|_| room.is_some_and(|room| wanted + floor / block <= room));
             if let (Kind::Free, Some(_), Some(room), Some(chunk)) = (&target.kind, elsewhere, room, chunk_blocks) {
                 blocks = blocks.min((room - wanted) / chunk * chunk);
             }
             let place = match &target.kind {
                 Kind::Free if elsewhere.is_some() => elsewhere,
-                Kind::Free if blocks >= wanted + MIN_ROOT_BYTES / block => {
+                Kind::Free if blocks >= wanted + floor / block => {
                     let at = start;
                     start += wanted;
                     blocks -= wanted;
@@ -466,7 +479,7 @@ fn lwvm_plan(
     };
     if boot.is_null() && layout.disk.header.is_some() {
         return Err(Error::new(Code::Format, "there is no room for the boot partition m1n1 starts the system from beside the root")
-            .hint("the free space needs 512 MiB more than the 8 GiB root, inside the space iOS's partition header allows; make more room in iOS first"));
+            .hint(format!("the free space needs 512 MiB more than the system's {:.1} GB, inside the space iOS's partition header allows; make more room in iOS first", floor as f64 / 1e9)));
     }
     let (number, partuuid, create) = match &target.kind {
         Kind::Free => {
@@ -478,7 +491,7 @@ fn lwvm_plan(
         }
         Kind::Replace(part) => (part.number, part.partuuid.clone(), false),
     };
-    if blocks * block < MIN_ROOT_BYTES {
+    if blocks * block < floor {
         return Err(Error::new(Code::Format, "the target is too small for a root partition"));
     }
     if ((blocks * block) as f64) < (sizes.image_expanded + sizes.layer_expanded) as f64 * 1.25 {
@@ -510,9 +523,9 @@ fn lwvm_plan(
 }
 
 /// The installer's choice: everything outside iPadOS is Omarchy's, so the
-/// one target, or the largest of several.
-pub fn choose(layout: &Layout) -> Result<Target> {
-    targets(layout)?
+/// one target, or the largest of several, for a root of at least `floor`.
+pub fn choose(layout: &Layout, floor: u64) -> Result<Target> {
+    targets(layout, floor)?
         .into_iter()
         .max_by_key(|t| t.blocks)
         .ok_or_else(|| Error::new(Code::NotFound, "there is no room for a system outside iPadOS"))
@@ -523,6 +536,9 @@ pub fn choose(layout: &Layout) -> Result<Target> {
 pub struct Sizes {
     pub image_expanded: u64,
     pub layer_expanded: u64,
+    /// The least root partition ([`root_floor`] of the release's
+    /// `minimum_bytes`).
+    pub minimum_bytes: u64,
 }
 
 /// The plan the device carries out (`install_layout.plan`, version 2).
@@ -562,7 +578,7 @@ pub fn plan(
         }
     };
     let root_blocks = align_down(end, align).saturating_sub(start);
-    if root_blocks * block < MIN_ROOT_BYTES {
+    if root_blocks * block < sizes.minimum_bytes {
         return Err(Error::new(Code::Format, "the target is too small for a root partition"));
     }
     let needed = (sizes.image_expanded + sizes.layer_expanded) as f64 * 1.25;
@@ -611,6 +627,7 @@ pub fn entry(name: &str, cmdline: Option<&str>, devicetree: &str) -> Value {
 mod tests {
     use super::*;
 
+    const GIB: u64 = 1 << 30;
     const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
     const SECTOR: u64 = 4096;
     const G: u64 = GIB / SECTOR;
@@ -631,8 +648,13 @@ mod tests {
         }
     }
 
+    /// orchard's Python install layout's least root, which its LwVM cases were made with.
+    const PY_FLOOR: u64 = 8 * GIB;
+    /// The least root of a release that declares nothing.
+    const FLOOR: u64 = DEFAULT_MINIMUM_BYTES;
+
     fn sizes() -> Sizes {
-        Sizes { image_expanded: 3_318_181_888, layer_expanded: 26_440_929 }
+        Sizes { image_expanded: 3_318_181_888, layer_expanded: 26_440_929, minimum_bytes: FLOOR }
     }
 
     /// LwVM disks against orchard's Python (`install_layout`): its targets
@@ -645,14 +667,14 @@ mod tests {
             let case = &cases[name];
             let layout = Layout::from_inspect(&case["layout"]).unwrap();
             assert!(layout.lwvm());
-            let found = targets(&layout).unwrap();
+            let found = targets(&layout, PY_FLOOR).unwrap();
             let listed: Vec<Value> = found
                 .iter()
                 .map(|t| json!({"kind": if t.kind == Kind::Free { "free" } else { "replace" }, "start": t.start, "blocks": t.blocks}))
                 .collect();
             assert_eq!(json!(listed), case["options"], "{name}");
             assert!(!found[0].creates_boot);
-            let sizes = Sizes { image_expanded: case["image"]["expanded_bytes"].as_u64().unwrap(), layer_expanded: case["layer"]["expanded_bytes"].as_u64().unwrap() };
+            let sizes = Sizes { image_expanded: case["image"]["expanded_bytes"].as_u64().unwrap(), layer_expanded: case["layer"]["expanded_bytes"].as_u64().unwrap(), minimum_bytes: PY_FLOOR };
             let made = plan(&layout, &found[0], sizes, case["image"].clone(), case["layer"].clone(), case["entry"].clone(), None, None, &mut uuids()).unwrap();
             assert_eq!(made, case["plan"], "{name}");
         }
@@ -680,11 +702,11 @@ mod tests {
         let layout = Layout::from_inspect(&lwvm_inspect()).unwrap();
         assert!(layout.lwvm() && layout.disk.entries == Some(2) && layout.partitions.len() == 2);
         let chunk = layout.disk.chunk_bytes.unwrap() / 4096;
-        let target = choose(&layout).unwrap();
+        let target = choose(&layout, PY_FLOOR).unwrap();
         // The free run 601..952 holds 352 chunks; the virtual space iOS allows
         // (eight chunks short of the media) leaves 345 of them.
         assert_eq!((target.kind.clone(), target.start, target.blocks), (Kind::Free, 601 * chunk, 345 * chunk));
-        let sizes = Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20 };
+        let sizes = Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20, minimum_bytes: PY_FLOOR };
         let entry = entry("Minimal", None, "s5l8942x-p105");
         let made = plan(&layout, &target, sizes, json!({"bytes": 1}), json!({"path": "/run/orchard/layer"}), entry, None, None, &mut uuids()).unwrap();
         // The boot partition takes the first whole chunks that hold 512 MiB, the root the rest.
@@ -737,13 +759,13 @@ mod tests {
         assert!(Layout::from_inspect(&moved).unwrap_err().message.contains("lies elsewhere"));
         let layout = Layout::from_inspect(&inspect).unwrap();
         assert!(layout.free.is_empty());
-        let target = choose(&layout).unwrap();
+        let target = choose(&layout, PY_FLOOR).unwrap();
         assert!(matches!(&target.kind, Kind::Replace(part) if part.partuuid == linux_id));
 
         let made = plan(
             &layout,
             &target,
-            Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20 },
+            Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20, minimum_bytes: PY_FLOOR },
             json!({"bytes": 1}),
             json!({"path": "/run/orchard/layer"}),
             entry("Minimal", None, "s5l8942x-p105"),
@@ -803,8 +825,8 @@ mod tests {
             "kernel": kernel,
         });
         let layout = Layout::from_inspect(&inspect).unwrap();
-        let target = choose(&layout).unwrap();
-        let sizes = Sizes { image_expanded: 3 << 30, layer_expanded: 1 << 20 };
+        let target = choose(&layout, PY_FLOOR).unwrap();
+        let sizes = Sizes { image_expanded: 3 << 30, layer_expanded: 1 << 20, minimum_bytes: PY_FLOOR };
         let made = plan(&layout, &target, sizes, json!({"bytes": 1}), json!({"path": "/run/orchard/layer"}), entry("Minimal", None, "s5l8950x-n42"), None, None, &mut uuids());
         (layout, target, made)
     }
@@ -894,11 +916,11 @@ mod tests {
         for part in &mut layout.partitions {
             part.attributes = 0x1000_0000_0000;
         }
-        assert!(targets(&layout).unwrap().is_empty());
+        assert!(targets(&layout, PY_FLOOR).unwrap().is_empty());
         // All eight entries taken: free space cannot get one.
         let mut full = Layout::from_inspect(&cases["free"]["layout"]).unwrap();
         full.disk.entries = Some(8);
-        assert!(targets(&full).unwrap().is_empty());
+        assert!(targets(&full, PY_FLOOR).unwrap().is_empty());
     }
 
     fn make(l: &Layout, t: &Target) -> Result<Value> {
@@ -909,7 +931,7 @@ mod tests {
     #[test]
     fn fresh_split_installs_into_the_free_space_and_makes_boot() {
         let l = layout(vec![part(1, 6, 96 * G, APFS)], vec![Free { start: 96 * G + 6, blocks: 32 * G - 6 }]);
-        let t = choose(&l).unwrap();
+        let t = choose(&l, FLOOR).unwrap();
         assert_eq!(t.kind, Kind::Free);
         let p = make(&l, &t).unwrap();
         assert_eq!(p["boot"]["create"], true);
@@ -925,7 +947,7 @@ mod tests {
     #[test]
     fn a_disk_without_apples_container_is_installed_from_its_first_block() {
         let l = layout(vec![], vec![Free { start: 6, blocks: 128 * G - 12 }]);
-        let t = choose(&l).unwrap();
+        let t = choose(&l, FLOOR).unwrap();
         let align = MIB / SECTOR;
         assert_eq!((&t.kind, t.start, t.creates_boot), (&Kind::Free, align, true));
         assert_eq!(t.start + t.blocks, (128 * G - 6) / align * align);
@@ -942,13 +964,13 @@ mod tests {
             vec![part(2, 64 * G + 6, G, XBOOTLDR), part(3, 65 * G + 6, 63 * G - 12, ROOT_ARM64)],
             vec![Free { start: 6, blocks: 64 * G }],
         );
-        let all = targets(&l).unwrap();
+        let all = targets(&l, FLOOR).unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().all(|t| !t.creates_boot));
         for t in &all {
             assert_eq!(make(&l, t).unwrap()["boot"], json!({"create": false, "partuuid": "p2", "number": 2}));
         }
-        assert_eq!(choose(&l).unwrap().kind, Kind::Free);
+        assert_eq!(choose(&l, FLOOR).unwrap().kind, Kind::Free);
     }
 
     #[test]
@@ -957,7 +979,7 @@ mod tests {
             vec![part(1, 6, 64 * G, APFS), part(2, 64 * G + 6, G, XBOOTLDR), part(3, 65 * G + 6, 63 * G - 6, ROOT_ARM64)],
             vec![],
         );
-        let t = choose(&l).unwrap();
+        let t = choose(&l, FLOOR).unwrap();
         assert!(matches!(&t.kind, Kind::Replace(p) if p.number == 3));
         let p = make(&l, &t).unwrap();
         assert_eq!(p["boot"], json!({"create": false, "partuuid": "p2", "number": 2}));
@@ -967,23 +989,44 @@ mod tests {
     #[test]
     fn apfs_and_other_partitions_are_never_targets() {
         let l = layout(vec![part(1, 6, 128 * G, APFS)], vec![]);
-        assert!(choose(&l).unwrap_err().to_string().contains("no room"));
+        assert!(choose(&l, FLOOR).unwrap_err().to_string().contains("no room"));
     }
 
     #[test]
     fn two_boot_partitions_are_refused() {
         let l = layout(vec![part(1, 6, G, XBOOTLDR), part(2, G + 6, G, XBOOTLDR)], vec![Free { start: 2 * G + 6, blocks: 20 * G }]);
-        assert!(targets(&l).is_err());
+        assert!(targets(&l, FLOOR).is_err());
     }
 
     #[test]
     fn a_target_too_small_for_the_system_is_refused() {
-        let l = layout(vec![part(1, 6, 100 * G, APFS)], vec![Free { start: 100 * G + 6, blocks: 9 * G + 300 }]);
-        let t = choose(&l).unwrap();
-        let big = Sizes { image_expanded: 7 * GIB, layer_expanded: 0 };
+        let l = layout(vec![part(1, 6, 100 * G, APFS)], vec![Free { start: 100 * G + 6, blocks: 10 * G }]);
+        let t = choose(&l, FLOOR).unwrap();
+        let big = Sizes { image_expanded: 8 * GIB, layer_expanded: 0, minimum_bytes: FLOOR };
         let e = entry("Omarchy A", None, "x");
         let err = plan(&l, &t, big, json!({}), json!({}), e, None, None, &mut uuids()).unwrap_err();
         assert!(err.to_string().contains("too small"));
+    }
+
+    /// A 16 GB iPad that iPadOS gave 8 GB: Omarchy A's release needs a 6 GB
+    /// root; a release that declares nothing, 10 GB with the boot partition.
+    #[test]
+    fn the_release_minimum_decides_what_fits() {
+        let l = layout(vec![part(1, 6, 8 * G, APFS)], vec![Free { start: 8 * G + 6, blocks: 8_000_000_000 / SECTOR }]);
+        assert!(choose(&l, FLOOR).unwrap_err().to_string().contains("no room"));
+        let t = choose(&l, root_floor(Some(6_000_000_000))).unwrap();
+        let sizes = Sizes { minimum_bytes: 6_000_000_000, ..sizes() };
+        let e = entry("Omarchy A", None, "t8010-j71b");
+        let p = plan(&l, &t, sizes, json!({}), json!({}), e, None, None, &mut uuids()).unwrap();
+        // A new boot partition is 512 MiB; the root takes the rest.
+        assert_eq!(p["boot"]["blocks"].as_u64().unwrap() * SECTOR, 512 * MIB);
+        assert!(p["root"]["blocks"].as_u64().unwrap() * SECTOR > 7_400_000_000);
+        // Less than the minimum is refused, whatever the system unpacks to.
+        let tight = Sizes { minimum_bytes: 7_600_000_000, ..sizes };
+        let e = entry("Omarchy A", None, "t8010-j71b");
+        assert!(plan(&l, &t, tight, json!({}), json!({}), e, None, None, &mut uuids()).unwrap_err().to_string().contains("too small"));
+        // Nothing declared: 10 GB in all.
+        assert_eq!(root_floor(None) + BOOT_BYTES, 10_000_000_000);
     }
 
     #[test]
