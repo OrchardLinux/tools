@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-11
+
 ### Command line
 
 - `orchard install` gives a system the space its release says it needs
