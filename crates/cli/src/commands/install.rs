@@ -34,6 +34,7 @@ enum Exit {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("local").args(["kernel", "install_tools"]).multiple(true)))]
 pub struct InstallArgs {
     /// The distribution: its name on OrchardLinux, the URL of its release index or
     /// of one release's manifest, or such a file; in a distribution checkout
@@ -142,10 +143,44 @@ pub struct InstallArgs {
     /// build --kernel builds it, instead of the release's own
     #[arg(long, value_name = "DIR", conflicts_with = "demo")]
     pub kernel: Option<PathBuf>,
-    /// With --kernel: the board the kernel is built for (default: the
-    /// device attached in DFU mode)
-    #[arg(long, value_name = "BOARD", requires = "kernel")]
+    /// With --kernel or --install-tools: the board the kernel and install
+    /// tools are built for (default: the device attached in DFU mode)
+    #[arg(long, value_name = "BOARD", requires = "local")]
     pub device: Option<String>,
+    /// Where the install system's tools (its boot hook, the USB receiver,
+    /// install_device.py) come from: published, the chosen Orchard's build;
+    /// checkout, made from the orchard checkout ORCHARD_DATA or --data names,
+    /// as orchard's CI makes them. Default: checkout with --kernel when the
+    /// data is an orchard checkout, else published
+    #[arg(long, value_name = "FROM", value_enum, conflicts_with = "demo")]
+    pub install_tools: Option<ToolsFrom>,
+}
+
+/// Where the install system's tools come from (`--install-tools`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ToolsFrom {
+    /// The chosen Orchard's published build.
+    Published,
+    /// Made here from the orchard checkout the data is.
+    Checkout,
+}
+
+/// Where this install takes its install tools from: as asked, else from the
+/// checkout when a kernel of its own is installed with an orchard checkout's
+/// recipes (its tools then fit that checkout's layer), else the published
+/// ones. Asked for a checkout the data isn't, it is an error: the published
+/// tools are never taken in their place.
+fn install_tools_from(asked: Option<ToolsFrom>, kernel: bool, data: Option<&Path>) -> Result<ToolsFrom, String> {
+    let checkout = data.is_some_and(orchard_build::install_tools::is_checkout);
+    match asked {
+        Some(ToolsFrom::Checkout) if !checkout => Err(match data {
+            Some(path) => format!("--install-tools checkout: {} is not an orchard git checkout", path.display()),
+            None => "--install-tools checkout needs an orchard checkout: set ORCHARD_DATA or --data".to_owned(),
+        }),
+        Some(asked) => Ok(asked),
+        None if kernel && checkout => Ok(ToolsFrom::Checkout),
+        None => Ok(ToolsFrom::Published),
+    }
 }
 
 /// kDFU from the device's own jailbroken iOS (32-bit boards whose board
@@ -1009,7 +1044,7 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -1027,6 +1062,7 @@ fn start(app: App, global: &Global, index: Option<String>, system: Option<(Strin
     options.boot = boot.map(str::to_owned);
     options.m1n1 = m1n1.map(Path::to_owned);
     options.platform = platform;
+    options.install_tools = install_tools;
     options.disk_file = disk;
     // The board data and cache the person names, as every other command.
     options.data = global.data.clone();
@@ -1862,13 +1898,24 @@ fn local_platform(layer: &orchard_build::layer::Layer) -> Platform {
     }
 }
 
+/// Install tools made on this computer, as the runtime installs them: for
+/// the root architecture they were made for.
+fn local_install_tools(tools: &orchard_build::install_tools::InstallTools) -> (bool, Receipt) {
+    let receipt = Receipt { url: format!("file://{}", tools.file.display()), bytes: tools.bytes, sha256: tools.sha256.clone(), expanded_bytes: None };
+    (tools.arm(), receipt)
+}
+
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let answers = answers(args);
-    // A kernel of the person's own is built before the terminal is taken
-    // over: the recipes print to stderr as they do for `build`, and stdout
-    // stays the events'.
-    let built = match (&answers, &args.kernel) {
-        (Ok(_), Some(tree)) => Some(super::build::platform_layer(global, args.device.as_deref(), tree)),
+    let tools_from = install_tools_from(args.install_tools, args.kernel.is_some(), global.data.as_deref());
+    // A kernel of the person's own, and install tools from a checkout, are
+    // built before the terminal is taken over: the recipes print to stderr
+    // as they do for `build`, and stdout stays the events'.
+    let local_tools = tools_from == Ok(ToolsFrom::Checkout);
+    let built = match (&answers, &tools_from) {
+        (Ok(_), Ok(_)) if args.kernel.is_some() || local_tools => {
+            Some(super::build::local_parts(global, args.device.as_deref(), args.kernel.as_deref(), local_tools))
+        }
         _ => None,
     };
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
@@ -1879,6 +1926,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             return finish(&mut out, Exit::Usage, "usage", &message);
         }
     };
+    if let Err(e) = &tools_from {
+        out.fail(e);
+        return finish(&mut out, Exit::Usage, "usage", e);
+    }
     // After the account's secrets: with - for both, iOS's password is the
     // next line of stdin.
     if let Err(e) = args.kdfu.apply() {
@@ -1889,11 +1940,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     orchard_runtime::kloader::set_shrink_allowed(args.split.is_some());
     // The cache's lock comes with the layer and is held to the end: the
     // layer is read from the cache while the system is installed.
-    let (kernel, _layer_kept) = match built {
-        None => (None, None),
-        Some(Ok((layer, kept))) => (Some(layer), Some(kept)),
-        Some(Err(e)) => {
-            out.fail(format!("Couldn't build the kernel: {}", e.message));
+    let (kernel, local_tools, _layer_kept) = match built {
+        None => (None, None, None),
+        Some(Ok((local, kept))) => (local.layer, local.install_tools, Some(kept)),
+        Some(Err((step, e))) => {
+            let what = if step == "kernel" { "the kernel" } else { "the install tools" };
+            out.fail(format!("Couldn't build {what}: {}", e.message));
             if let Some(hint) = &e.hint {
                 out.sub(hint);
             }
@@ -1903,7 +1955,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 orchard_cache::Code::Network => Exit::Network,
                 _ => Exit::Failed,
             };
-            return finish(&mut out, exit, "kernel", &e.to_string());
+            return finish(&mut out, exit, step, &e.to_string());
         }
     };
     // An install starts from the device's own iOS: a device that runs
@@ -1933,7 +1985,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), disk, args.demo, first) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -1956,6 +2008,20 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     out.term.line(vec![s("Orchard Installer", TITLE), s(" · ", MUTED), s(format!("{name} {}", release.version), BLUE)]);
     if let (Some(layer), Some(tree)) = (&kernel, &args.kernel) {
         out.muted(format!("With kernel {} from {}, for {}", layer.kernel_release, tree.display(), layer.platform));
+    }
+    // Which install tools the install system gets, said either way.
+    match &local_tools {
+        Some(tools) => {
+            out.event(json!({"event": "install_tools", "source": "checkout", "checkout": tools.checkout.display().to_string(),
+                "commit": tools.commit, "changed": tools.changed, "architecture": tools.architecture,
+                "file": tools.file.display().to_string(), "sha256": tools.sha256}));
+            out.muted(format!("Install tools from {} ({}, sha256 {})", tools.origin(), tools.file.display(), &tools.sha256[..12]));
+        }
+        None => {
+            let published = release.install_tools.as_ref().map(|r| r.url.rsplit_once('/').map_or(r.url.as_str(), |(base, _)| base).to_owned());
+            out.event(json!({"event": "install_tools", "source": "published", "from": published}));
+            out.muted(format!("Install tools published with {}", published.as_deref().unwrap_or("the chosen Orchard")));
+        }
     }
     let send = |e: Event| {
         let _ = handle.events.send(e);
@@ -3221,7 +3287,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         }
     }
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, args.demo, orchard_flow::Options::default()) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options::default()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -3403,7 +3469,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -3516,6 +3582,35 @@ mod tests {
         // The board is the kernel's; a scripted device installs no kernel.
         assert!(install_args(&["omarchy-a", "--device", "n841"]).is_none());
         assert!(install_args(&["omarchy-a", "--kernel", "linux", "--demo"]).is_none());
+        // Install tools from a checkout, for a named board, without a kernel.
+        let args = install_args(&["omarchy-a", "--install-tools", "checkout", "--device", "n42"]).unwrap();
+        assert_eq!((args.install_tools, args.device.as_deref()), (Some(ToolsFrom::Checkout), Some("n42")));
+        assert_eq!(install_args(&["omarchy-a", "--kernel", "linux", "--install-tools", "published"]).unwrap().install_tools, Some(ToolsFrom::Published));
+        assert!(install_args(&["omarchy-a", "--install-tools", "local"]).is_none());
+        assert!(install_args(&["omarchy-a", "--install-tools", "checkout", "--demo"]).is_none());
+    }
+
+    #[test]
+    fn install_tools_come_from_a_checkout_only_when_it_is_one_and_never_fall_back() {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join("producers")).unwrap();
+        std::fs::write(checkout.path().join("producers/platforms_index.py"), "").unwrap();
+        std::fs::create_dir(checkout.path().join(".git")).unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let (checkout, copy) = (Some(checkout.path()), Some(copy.path()));
+        use ToolsFrom::{Checkout, Published};
+        // Not asked: a kernel installed with a checkout's recipes takes its tools too …
+        assert_eq!(install_tools_from(None, true, checkout), Ok(Checkout));
+        // … but neither a release alone nor a kernel with a dev build's recipes.
+        assert_eq!(install_tools_from(None, false, checkout), Ok(Published));
+        assert_eq!(install_tools_from(None, true, copy), Ok(Published));
+        assert_eq!(install_tools_from(None, true, None), Ok(Published));
+        // Asked: as asked, with or without a kernel.
+        assert_eq!(install_tools_from(Some(Checkout), false, checkout), Ok(Checkout));
+        assert_eq!(install_tools_from(Some(Published), true, checkout), Ok(Published));
+        // A checkout asked for that the data isn't is an error, not the published tools.
+        assert!(install_tools_from(Some(Checkout), true, copy).unwrap_err().contains("not an orchard git checkout"));
+        assert!(install_tools_from(Some(Checkout), false, None).unwrap_err().contains("ORCHARD_DATA"));
     }
 
     /// What the terminal was given, shared with the test.

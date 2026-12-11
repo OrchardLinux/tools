@@ -118,6 +118,7 @@ fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<V
     let tree = executor.devicetree(&device.board)?;
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
+    executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
     let logo = rel.logo.as_ref().map(|l| executor.download(l).and_then(|p| Ok(std::fs::read(p)?))).transpose()?;
@@ -137,6 +138,7 @@ fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device)
     let tree = executor.devicetree(&device.board)?;
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
+    executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
     let mut initramfs = boot.initrd.clone();

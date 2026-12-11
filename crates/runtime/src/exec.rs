@@ -133,6 +133,10 @@ pub struct Executor {
     /// A platform whose layer is a file on this computer, taken in place of
     /// the release's own (`install --kernel`).
     platform: Option<release::Platform>,
+    /// Install tools made on this computer, taken in place of the chosen
+    /// Orchard's for the root architecture they are for (`true`: the 32-bit
+    /// one): `install` with an orchard checkout.
+    install_tools: Option<(bool, release::Receipt)>,
     /// One download per file at a time: whoever comes second waits and takes
     /// the finished file (two writers on one partial file broke each other).
     downloads: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
@@ -153,7 +157,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -450,6 +454,29 @@ impl Executor {
     pub fn with_platform_layer(mut self, platform: release::Platform) -> Executor {
         self.platform = Some(platform);
         self
+    }
+
+    /// Installs these install tools instead of the chosen Orchard's on a
+    /// board of the root architecture they are for (`arm`: the 32-bit one).
+    /// The file is checked like a download.
+    pub fn with_install_tools(mut self, arm: bool, tools: release::Receipt) -> Executor {
+        self.install_tools = Some((arm, tools));
+        self
+    }
+
+    /// Whether `board` can take the install tools given for this run: made
+    /// for one root architecture, they never let a device of the other one
+    /// fall back to the published tools.
+    pub fn check_install_tools(&self, board: &str) -> Result<()> {
+        match &self.install_tools {
+            Some((arm, _)) if *arm != self.is_arm(board) => {
+                let (made, other) = if *arm { ("32-bit", "64-bit") } else { ("64-bit", "32-bit") };
+                Err(Error::new(Code::InvalidInput, format!(
+                    "the install tools made here are for {made} boards and {board} is a {other} one: name its board with --device"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The launcher's m1n1 given for this run, if one was.
@@ -833,6 +860,10 @@ impl Executor {
         if let Some(platform) = &self.platform {
             rel.set_platform(platform.clone());
         }
+        // Asked for, they win over a release's own too.
+        if let Some((_, tools)) = self.install_tools.as_ref().filter(|(for_arm, _)| *for_arm == arm) {
+            rel.install_tools = Some(tools.clone());
+        }
         *slot = Some(rel.clone());
         Ok(rel)
     }
@@ -1062,6 +1093,47 @@ mod tests {
         let wrong = other.release().unwrap().platform_for("aa1").unwrap().layer.clone();
         std::fs::write(&layer, b"a layer built here").unwrap();
         assert_eq!(other.download(&wrong).unwrap_err().code, Code::Format);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_install_tools_replace_the_releases_for_their_architecture_only() {
+        let dir = std::env::temp_dir().join(format!("local-tools-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        // A local release that carries its own install tools.
+        let manifest = format!(
+            "schema = 2\nkind = \"orchard.install\"\nname = \"Distro\"\nversion = \"1\"\n[root]\n{}[root.map]\n{}[install_tools]\n{}\
+             [platforms.wide]\nboards = [\"aa1\"]\n[platforms.wide.layer]\n{}",
+            entry("root"),
+            entry("map"),
+            entry("install-tools.tar.gz"),
+            entry("platform-wide.tar.gz")
+        );
+        std::fs::write(dir.join("release.toml"), manifest).unwrap();
+        let file = dir.join("install-tools.tar.gz");
+        std::fs::write(&file, b"tools made here").unwrap();
+        let ours = Receipt { url: format!("file://{}", file.display()), bytes: 15, sha256: hex(&Sha256::digest(b"tools made here")), expanded_bytes: None };
+        let executor = || {
+            let (events, _) = std::sync::mpsc::channel();
+            Executor::new(Some(&dir), &dir.join("cache"), events).with_local_release(&dir.join("release.toml")).unwrap()
+        };
+        let published = executor().release().unwrap().install_tools.unwrap();
+        assert!(published.url.starts_with("https://"));
+        // The 64-bit root's release takes them in place of its own …
+        let me = executor().with_install_tools(false, ours.clone());
+        let tools = me.release().unwrap().install_tools.unwrap();
+        assert_eq!(tools, ours);
+        assert_eq!(me.download(&tools).unwrap(), file);
+        // … but not the 32-bit root's tools.
+        assert_eq!(executor().with_install_tools(true, ours.clone()).release().unwrap().install_tools.unwrap(), published);
+        // A device of the other architecture is refused, not given the published ones.
+        // (Without board data every board counts as a 64-bit one.)
+        assert!(me.check_install_tools("aa1").is_ok());
+        assert!(executor().check_install_tools("aa1").is_ok());
+        let error = executor().with_install_tools(true, ours).check_install_tools("aa1").unwrap_err();
+        assert!(error.message.contains("made here are for 32-bit boards"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

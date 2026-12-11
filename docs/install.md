@@ -397,13 +397,50 @@ DIR` with board data that describes it, `--kernel DIR` with a kernel that
 has its device tree, and `--m1n1 FILE` where the published m1n1 does not
 start it. The layer covers every board the data lists for the platform.
 
+## Install tools from an orchard checkout
+
+```sh
+ORCHARD_DATA=~/orchard orchard install NAME --kernel DIR [--device BOARD]
+orchard install NAME --data ~/orchard --install-tools checkout [--device BOARD]
+```
+
+The install system's tools (its boot hook `run`, the USB receiver
+`orchard-install-usb`, `install_device.py` and the rest of
+`install-tools.tar.gz`, or `install-tools-armv7.tar.gz` for a 32-bit
+board) come from the chosen Orchard's published build. To install a change
+to them before orchard publishes it, `--install-tools checkout` makes them
+here from the orchard checkout that `--data` or `ORCHARD_DATA` names:
+
+- **The same recipe as orchard's CI**: the checkout's own
+  `producers/platforms_index.py` packs the static tools that `build` uses
+  for the board's architecture (built from the checkout's recipe where they
+  differ from the dev build's) with the checkout's `boot/initramfs/install`.
+  The archive is reproducible and kept under its SHA-256
+  (`work/install-tools/ARCH/SHA256/`) in the cache.
+- **Which board**: `--device BOARD`, else the device attached in DFU mode,
+  as for `--kernel`.
+- **The default**: with `--kernel DIR` and data that is an orchard git
+  checkout, the tools come from that checkout too, so the install system
+  and the layer built from its recipes fit each other. `--install-tools
+  published` keeps the published ones.
+- **No fallback**: data that is not an orchard git checkout, or a recipe
+  that fails, ends the run; the published tools are never taken instead.
+- **Said either way**: the run names the install tools it uses, the
+  checkout with its commit (and whether it has uncommitted changes) and the
+  archive's SHA-256, or the build they are published with. With `--json`
+  this is the event `install_tools`.
+
+`orchard launch --disk` still takes the published install tools.
+
 ## What it uses
 
 - The release's root image and logo.
 - From the chosen Orchard ([Which Orchard](#which-orchard)): the platform
   layer, the install tools, Pongo, m1n1 and the board data (or `--data
   DIR`). With `--kernel DIR` the platform layer is built here
-  ([A kernel of your own](#a-kernel-of-your-own)).
+  ([A kernel of your own](#a-kernel-of-your-own)), and with
+  `--install-tools checkout` the install tools
+  ([Install tools from an orchard checkout](#install-tools-from-an-orchard-checkout)).
 - That Orchard's kernel package for the release's pacman or apk, from
   OrchardLinux/packages.
 - The board's peripheral firmware, built from Apple's firmware by its recipe
