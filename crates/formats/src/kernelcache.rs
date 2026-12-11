@@ -1,4 +1,4 @@
-//! ARM64 kernelcaches, and firmware embedded in their kexts. Two kinds: the
+//! Kernelcaches, and firmware embedded in their kexts. Two kinds: the
 //! prelinked `MH_EXECUTE` kernel (iOS 15 and older on these devices), whose
 //! kexts are found by their prelink info, and the `MH_FILESET` (iOS 16 and
 //! later), whose kexts are fileset entries named by bundle id. Never by
@@ -33,6 +33,23 @@ pub fn decode(im4p_bytes: &[u8]) -> Result<Vec<u8>> {
         return Err(Error("kernelcache payload is neither LZFSE nor LZSS"));
     };
     Ok(macho::arm64(&kernel)?.to_vec())
+}
+
+/// Decodes a legacy IMG3 kernelcache to its ARM Mach-O. The recipe hashes
+/// the decompressed bytes, just as it does for an IM4P input.
+pub fn decode_img3(
+    image: &crate::img3::Image<'_>,
+    key: Option<&crate::crypto::Key>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let payload = image.decode(key)?;
+    let (kernel, _) = lzss::decompress(&payload, limit.min(MAX_KERNEL as u64) as usize)?;
+    if !kernel.starts_with(&[0xce, 0xfa, 0xed, 0xfe, 12, 0, 0, 0])
+        || macho::parse(&kernel, 0)?.filetype != macho::MH_EXECUTE
+    {
+        return Err(Error("IMG3 kernelcache is not an ARM executable"));
+    }
+    Ok(kernel)
 }
 
 /// Wraps `kernel` as the restore kernelcache iBoot's `bootx` starts: LZSS
@@ -417,6 +434,64 @@ pub fn vxd<'a>(kc: &Kernelcache<'a>) -> Result<&'a [u8]> {
     }
 }
 
+/// VXD390 firmware from a decoded 32-bit kernelcache. AppleVXD390 builds a
+/// 40 KiB MTX image from the text and data in __TEXT.__const. Its descriptor
+/// in __DATA.__const gives the two source pointers and the data's MTX offset.
+pub fn vxd390(kc: &Kernelcache<'_>) -> Result<Vec<u8>> {
+    const IMAGE_SIZE: usize = 0xa000;
+    const TRAILER: usize = IMAGE_SIZE - 4;
+    const DESCRIPTOR_SIZE: usize = 0x2c;
+
+    let sections = kc.kext("com.apple.driver.AppleVXD390")?;
+    let records = kc.section("__DATA", "__const", &sections)?;
+    let constants = kc.section("__TEXT", "__const", &sections)?;
+    let strings = kc.section("__TEXT", "__cstring", &sections)?;
+    let constants_bytes = kc.read(constants.addr, constants.size)?;
+    let strings_bytes = kc.read(strings.addr, strings.size)?;
+    let source = |addr, len| {
+        let offset = usize::try_from(u64::from(addr).checked_sub(constants.addr)?).ok()?;
+        constants_bytes.get(offset..offset.checked_add(len)?)
+    };
+    let version = |addr| {
+        let offset = usize::try_from(u64::from(addr).checked_sub(strings.addr)?).ok()?;
+        strings_bytes.get(offset..)?.get(..4)
+    };
+    let mut matches = kc
+        .read(records.addr, records.size)?
+        .windows(DESCRIPTOR_SIZE)
+        .step_by(4)
+        .filter_map(|record| {
+            let word = |at| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+            let (text_size, data_size, data_offset) =
+                (word(8) as usize, word(12) as usize, word(16) as usize);
+            let (text_addr, data_addr) = (word(20), word(24));
+            if text_size == 0
+                || data_size == 0
+                || text_size > data_offset
+                || data_offset.checked_add(data_size)? > TRAILER
+                || text_addr.checked_add(text_size as u32)? != data_addr
+                || version(word(0))? != b"REL_"
+            {
+                return None;
+            }
+            Some((
+                source(text_addr, text_size)?,
+                source(data_addr, data_size)?,
+                data_offset,
+            ))
+        });
+    let (Some((text, data, data_offset)), None) = (matches.next(), matches.next()) else {
+        return Err(Error(
+            "AppleVXD390 does not hold exactly one firmware descriptor",
+        ));
+    };
+    let mut image = vec![0xcd; IMAGE_SIZE];
+    image[..text.len()].copy_from_slice(text);
+    image[data_offset..data_offset + data.len()].copy_from_slice(data);
+    image[TRAILER..].fill(0x10);
+    Ok(image)
+}
+
 /// AVE2 video encoder firmware: the ARM images in AppleAVE2's
 /// `__TEXT.__const`, one per chip family (iOS 14.5 has "rhea" for the A10 and
 /// "cronus" for the A11). The recipe's hash picks one; see [`ave2_split`].
@@ -799,6 +874,22 @@ mod tests {
         shifted.extend(&table);
         assert!(agx_g4p_borders(&shifted).is_empty());
         assert!(agx_g4p_borders(&table[..G4P_BORDER_SIZE - 1]).is_empty());
+    }
+
+    #[test]
+    fn img3_requires_a_bounded_arm_executable() {
+        let mut kernel = [0; 28];
+        kernel[..4].copy_from_slice(&0xfeed_face_u32.to_le_bytes());
+        kernel[4..8].copy_from_slice(&12_u32.to_le_bytes());
+        kernel[12..16].copy_from_slice(&macho::MH_EXECUTE.to_le_bytes());
+        let wrap = |data: &[u8]| crate::img3::unsigned(b"krnl", &lzss::compress(data).unwrap());
+        let bytes = wrap(&kernel);
+        let image = crate::img3::Image::parse(&bytes).unwrap();
+        assert_eq!(decode_img3(&image, None, 28).unwrap(), kernel);
+        assert!(decode_img3(&image, None, 27).is_err());
+        kernel[4] = 7; // x86, also a valid 32-bit Mach-O
+        let bytes = wrap(&kernel);
+        assert!(decode_img3(&crate::img3::Image::parse(&bytes).unwrap(), None, 28).is_err());
     }
 
     #[test]

@@ -6,13 +6,11 @@ use super::disk_image::DiskImage;
 use crate::catalog::{Board, Catalog, Input, Ipsw, Kind, Location, Recipe};
 use orchard_cache::http::Http;
 use orchard_cache::source::{FileSource, Paged, Slice, Source};
-use orchard_cache::store::{Key, Store};
+use orchard_cache::store::{sha256, Key, Store};
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::apfs::DirEntry;
 use orchard_formats::build_manifest::{Identity, Manifest};
-use orchard_formats::kernelcache;
-use orchard_formats::udif;
-use sha2::{Digest, Sha256};
+use orchard_formats::{img3, kernelcache, udif};
 use std::collections::hash_map::{Entry, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -319,15 +317,12 @@ impl Firmware {
                         Error::new(Code::NotFound, "no component KernelCache")
                             .context(&identity.device_class)
                     })?;
-                let im4p = self.member(&member, limit)?;
-                kernelcache::decode(&im4p).map_err(|e| Error::from(e).context(&member))?
+                let image = self.member(&member, limit)?;
+                decode_kernelcache(&image, &member, board, limit).context(&member)?
             }
         };
         if let Some(expected) = &input.sha256 {
-            let actual: String = Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let actual = sha256(&bytes);
             if !actual.eq_ignore_ascii_case(expected) {
                 return Err(Error::new(
                     Code::Format,
@@ -436,6 +431,37 @@ impl Firmware {
         let start = partition.first_sector * udif::SECTOR;
         Container::open(Slice::new(image, start, partition.sectors * udif::SECTOR)?).context(&name)
     }
+}
+
+/// A public IMG3 key belongs to a particular restore member. Match the
+/// ciphertext digest too, including when reading a local IPSW.
+fn decode_kernelcache(bytes: &[u8], member: &str, board: &Board, limit: u64) -> Result<Vec<u8>> {
+    if !bytes.starts_with(b"3gmI") {
+        return Ok(kernelcache::decode(bytes)?);
+    }
+
+    let image = img3::Image::parse(bytes)?;
+    let key = if image.encrypted {
+        let digest = sha256(bytes);
+        let location = Location::Member(member.to_owned());
+        let data = board.boot_data()?;
+        let public = data
+            .firmware
+            .values()
+            .find_map(|firmware| {
+                let input = firmware.inputs.get("KernelCache")?;
+                if input.location == location && input.sha256.as_ref() == Some(&digest) {
+                    firmware.keys.get(member)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| Error::new(Code::NotFound, "no public IMG3 key for this kernelcache"))?;
+        Some(public.decode("img3")?)
+    } else {
+        None
+    };
+    Ok(kernelcache::decode_img3(&image, key.as_ref(), limit)?)
 }
 
 fn only_volume<'a, S: Source>(fs: &'a mut Container<S>) -> Result<super::apfs::Volume<'a, S>> {

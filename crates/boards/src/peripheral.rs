@@ -79,6 +79,8 @@ enum Step {
         section: String,
     },
     Vxd,
+    /// The VXD390 decoder's MTX image, from a decoded ARMv7 kernelcache.
+    Vxd390,
     /// A10 video encoder firmware: the AVE2 image of AppleAVE2 whose hash is
     /// the output's.
     Ave2,
@@ -393,6 +395,7 @@ fn run(
             Step::Vxd => {
                 kernelcache::vxd(&Kernelcache::new(kernel(kernels, first, &data)?)?)?.to_vec()
             }
+            Step::Vxd390 => kernelcache::vxd390(&Kernelcache::new(&data)?)?,
             Step::Ave2 => pinned(
                 output,
                 kernelcache::ave2_images(&Kernelcache::new(kernel(kernels, first, &data)?)?)?,
@@ -786,6 +789,7 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             &["bundle", "section", "segment"],
         ),
         "vxd-firmware-from-kernelcache@1" => (Step::Vxd, &[]),
+        "vxd390-firmware-from-kernelcache@1" => (Step::Vxd390, &[]),
         "ave2-firmware-from-kernelcache@1" => (Step::Ave2, &[]),
         "agx-g9p-firmware-from-kernelcache@1" => (Step::AgxG9p, &[]),
         "agx-g9g-firmware-from-kernelcache@1" => (Step::AgxG9g, &[]),
