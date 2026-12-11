@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-11
+
 ### Command line
 
 - A board that enters kDFU from its own jailbroken iOS (the iPhone 5)
