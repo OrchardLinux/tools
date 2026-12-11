@@ -13,7 +13,7 @@
 //!
 //! with the name `/usr/local/share/firmware/isp/<module>.dat`, such as
 //! `9611_01XX`. A set-file is found by that name, so no address is needed.
-use crate::dyld_cache::Cache;
+use crate::dyld_cache::{Cache, Reader};
 use crate::{Error, Result};
 
 /// The image holding the selector and the arrays.
@@ -28,10 +28,17 @@ const WINDOW: usize = 8;
 /// The set-file of `module` (`9611_01XX`): the one array the selector
 /// pairs with that module's name, inside the image's data, starting with
 /// the module's id and version in BCD. Callers check its hash.
-pub fn from_dyld_cache<'a>(cache: &Cache<'a>, module: &str) -> Result<&'a [u8]> {
+///
+/// Only the image's header, code and own strings and the array itself are
+/// read, so a cache that is read lazily costs little more than those.
+pub fn from_dyld_cache<R: Reader>(
+    cache: &mut Cache<R>,
+    module: &str,
+) -> std::result::Result<Vec<u8>, R::Error> {
     let magic = magic(module)?;
     let name = format!("/usr/local/share/firmware/isp/{module}.dat");
-    let header = cache.macho(cache.image(IMAGE)?)?;
+    let image = cache.image(IMAGE)?;
+    let header = cache.macho(image)?;
     let text = header
         .sections
         .iter()
@@ -45,12 +52,20 @@ pub fn from_dyld_cache<'a>(cache: &Cache<'a>, module: &str) -> Result<&'a [u8]> 
         .map(|w| u32::from_le_bytes(*w))
         .collect();
     let pc = |i: usize| text.addr + 4 * i as u64;
+    // The name is one of the image's own strings: addresses elsewhere are
+    // not read at all.
+    let own = |target: u64| {
+        header
+            .sections
+            .iter()
+            .any(|s| s.addr <= target && target < s.addr.saturating_add(s.size))
+    };
     let mut found = Vec::new();
     for i in 0..words.len().saturating_sub(1) {
         let Some(target) = address(words[i], words[i + 1], pc(i)) else {
             continue;
         };
-        if !cache.c_string_is(target.1, &name) {
+        if !own(target.1) || !cache.c_string_is(target.1, &name) {
             continue;
         }
         let start = i.saturating_sub(WINDOW);
@@ -62,11 +77,12 @@ pub fn from_dyld_cache<'a>(cache: &Cache<'a>, module: &str) -> Result<&'a [u8]> 
         return Err(match found.len() {
             0 => Error("H6ISP's set-file selector has no case for this module"),
             _ => Error("H6ISP's set-file selector has several cases for this module"),
-        });
+        }
+        .into());
     };
     let (pointer, size) = (*pointer, u64::from(*size));
     if !(MIN_SIZE..=MAX_SIZE).contains(&size) {
-        return Err(Error("set-file size is out of range"));
+        return Err(Error("set-file size is out of range").into());
     }
     let end = pointer
         .checked_add(size)
@@ -74,13 +90,11 @@ pub fn from_dyld_cache<'a>(cache: &Cache<'a>, module: &str) -> Result<&'a [u8]> 
     if !header.sections.iter().any(|s| {
         s.segment.starts_with("__DATA") && s.addr <= pointer && end <= s.addr.saturating_add(s.size)
     }) {
-        return Err(Error("set-file is not inside one of H6ISP's data sections"));
+        return Err(Error("set-file is not inside one of H6ISP's data sections").into());
     }
     let bytes = cache.bytes(pointer, size)?;
     if bytes[..3] != magic {
-        return Err(Error(
-            "set-file does not start with its module's id and version",
-        ));
+        return Err(Error("set-file does not start with its module's id and version").into());
     }
     Ok(bytes)
 }
@@ -316,23 +330,23 @@ mod tests {
             ("1422_01XX", 0x80, 0x2000, [0x14, 0x22, 0x01, 0x10]),
         ];
         let (one, two) = cache(&cases, &[]);
-        let both = Cache::new(&[&one, &two]).unwrap();
-        let rear = from_dyld_cache(&both, "9611_01XX").unwrap();
+        let mut both = Cache::new(vec![&one[..], &two[..]]).unwrap();
+        let rear = from_dyld_cache(&mut both, "9611_01XX").unwrap();
         assert_eq!(rear.len(), 0x100);
         assert_eq!(rear[..4], [0x96, 0x11, 0x01, 0x11]);
-        let front = from_dyld_cache(&both, "1422_01XX").unwrap();
+        let front = from_dyld_cache(&mut both, "1422_01XX").unwrap();
         assert_eq!((front.len(), front[0]), (0x80, 0x14));
-        assert!(from_dyld_cache(&both, "9613_03XX").is_err());
+        assert!(from_dyld_cache(&mut both, "9613_03XX").is_err());
         // Without the file holding the data, the array can't be read.
-        let text_only = Cache::new(&[&one]).unwrap();
-        assert!(from_dyld_cache(&text_only, "9611_01XX").is_err());
+        let mut text_only = Cache::new(vec![&one[..]]).unwrap();
+        assert!(from_dyld_cache(&mut text_only, "9611_01XX").is_err());
     }
 
     #[test]
     fn checks_size_place_and_magic() {
         let fails = |case: (&str, u32, u64, [u8; 4]), module: &str| {
             let (one, two) = cache(&[case], &[]);
-            from_dyld_cache(&Cache::new(&[&one, &two]).unwrap(), module)
+            from_dyld_cache(&mut Cache::new(vec![&one[..], &two[..]]).unwrap(), module)
                 .unwrap_err()
                 .0
         };
@@ -360,6 +374,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_an_ios_12_cache_of_one_file() {
+        // iOS 12 keeps code, strings and data in one file, with the older
+        // header.
+        let cases = [("5690_01XX", 0x100, 0x1000, [0x56, 0x90, 0x01, 0x11])];
+        let (one, two) = cache(&cases, &[]);
+        let (text, data) = (&one[0x1000..], &two[0x1000..]);
+        let single = build::old_file(
+            &[(TEXT - 0x1000, 0x1000, text), (DATA, 0x4000, data)],
+            &[(IMAGE, TEXT - 0x1000)],
+        );
+        let mut cache = Cache::new(vec![&single[..]]).unwrap();
+        let setfile = from_dyld_cache(&mut cache, "5690_01XX").unwrap();
+        assert_eq!(
+            (setfile.len(), &setfile[..4]),
+            (0x100, &[0x56, 0x90, 0x01, 0x11][..])
+        );
+    }
+
+    #[test]
     fn a_name_needs_exactly_one_case() {
         let good = [0x96, 0x11, 0x01, 0x11];
         let (one, two) = cache(
@@ -369,7 +402,11 @@ mod tests {
             ],
             &[],
         );
-        let e = from_dyld_cache(&Cache::new(&[&one, &two]).unwrap(), "9611_01XX").unwrap_err();
+        let e = from_dyld_cache(
+            &mut Cache::new(vec![&one[..], &two[..]]).unwrap(),
+            "9611_01XX",
+        )
+        .unwrap_err();
         assert_eq!(
             e.0,
             "H6ISP's set-file selector has several cases for this module"

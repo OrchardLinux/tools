@@ -5,6 +5,7 @@ use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::apfs::{self, Inode, Node, Tree, Xattr};
 pub use orchard_formats::apfs::{DirEntry, EntryKind};
 use orchard_formats::decmpfs;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -427,6 +428,12 @@ impl<'a, S: Source> Volume<'a, S> {
         if size == 0 {
             return Ok(Vec::new());
         }
+        let extents = self.extents(id)?;
+        self.container.span(&extents, offset, size)
+    }
+
+    /// The extents of data id `id`, in order.
+    fn extents(&mut self, id: u64) -> Result<Vec<apfs::Extent>> {
         let mut records = self.container.records(self.view, (id, apfs::FILE_EXTENT))?;
         // Sealed volumes keep extents in a tree of their own.
         if records.is_empty() && self.extents != 0 {
@@ -444,7 +451,58 @@ impl<'a, S: Source> Volume<'a, S> {
             .map(|(k, v)| apfs::extent(k, v))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         extents.sort_by_key(|e| e.logical);
-        let block_size = self.container.block_size as u64;
+        Ok(extents)
+    }
+
+    /// An uncompressed regular file, to read parts of with
+    /// [`Container::read_file`] for as long as the container is open: its
+    /// extents are looked up once.
+    pub fn file(&mut self, path: &str) -> Result<File> {
+        self.file_at(path).context(path)
+    }
+
+    fn file_at(&mut self, path: &str) -> Result<File> {
+        let id = self.find(path)?;
+        let inode = self.inode(id)?;
+        if !inode.is_file() {
+            return Err(Error::new(Code::InvalidInput, "not a regular file"));
+        }
+        if inode.compressed {
+            return Err(Error::new(
+                Code::Unsupported,
+                "compressed, so no range of it can be read",
+            ));
+        }
+        Ok(File {
+            extents: self.extents(inode.data_id)?,
+            size: inode.size,
+        })
+    }
+}
+
+/// A file of one of a container's volumes: see [`Volume::file`].
+#[derive(Debug, Clone)]
+pub struct File {
+    extents: Vec<apfs::Extent>,
+    pub size: u64,
+}
+
+impl<S: Source> Container<S> {
+    /// `bytes` bytes of `file` from `offset` on, reading only the extents
+    /// that hold them.
+    pub fn read_file(&mut self, file: &File, offset: u64, bytes: u64) -> Result<Vec<u8>> {
+        if offset.checked_add(bytes).is_none_or(|end| end > file.size) {
+            return Err(Error::new(Code::Format, "range outside system file"));
+        }
+        if bytes == 0 {
+            return Ok(Vec::new());
+        }
+        self.span(&file.extents, offset, bytes)
+    }
+
+    /// `size` bytes from `offset` of the data in `extents`, sorted.
+    fn span(&mut self, extents: &[apfs::Extent], offset: u64, size: u64) -> Result<Vec<u8>> {
+        let block_size = self.block_size as u64;
         let end = offset + size;
         let mut at = 0;
         let mut out = Vec::with_capacity(size as usize);
@@ -480,13 +538,13 @@ impl<'a, S: Source> Volume<'a, S> {
                     "APFS file extent lies outside the container",
                 ));
             };
-            if last > self.container.blocks * block_size {
+            if last > self.blocks * block_size {
                 return Err(Error::new(
                     Code::Format,
                     "APFS file extent lies outside the container",
                 ));
             }
-            out.extend(self.container.source.read_at(start, len as usize)?);
+            out.extend(self.source.read_at(start, len as usize)?);
         }
         if out.len() as u64 != size {
             return Err(Error::new(Code::Format, "APFS file is missing data"));
@@ -495,5 +553,57 @@ impl<'a, S: Source> Volume<'a, S> {
     }
 }
 
+/// A file of a container that several such files share, read as a source
+/// of its own: see [`Container::open_files`].
+pub struct OpenFile<S> {
+    container: Rc<RefCell<Container<S>>>,
+    file: File,
+}
+
+impl<S: Source> Container<S> {
+    /// Files of the volume `volume` picks (the only one when `None`), each a
+    /// source that reads only what holds the parts read from it.
+    pub fn open_files(mut self, volume: Option<&str>, paths: &[&str]) -> Result<Vec<OpenFile<S>>> {
+        let files = {
+            let mut volume = match volume {
+                Some(name) => self.volume_named(name)?,
+                None => match self.volume_count() {
+                    1 => self.volume(0)?,
+                    n => {
+                        return Err(Error::new(
+                            Code::InvalidInput,
+                            format!("disk image has {n} volumes"),
+                        ))
+                    }
+                },
+            };
+            paths
+                .iter()
+                .map(|path| volume.file(path))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let container = Rc::new(RefCell::new(self));
+        Ok(files
+            .into_iter()
+            .map(|file| OpenFile {
+                container: container.clone(),
+                file,
+            })
+            .collect())
+    }
+}
+
+impl<S: Source> Source for OpenFile<S> {
+    fn size(&self) -> u64 {
+        self.file.size
+    }
+
+    fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.container
+            .borrow_mut()
+            .read_file(&self.file, offset, len as u64)
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

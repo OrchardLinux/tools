@@ -9,6 +9,17 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Firmware recipes can take camera set-files from the A7 iPads and minis
+  and the iPhone 6 and 6 Plus, whose iOS 12 keeps them in one dyld cache
+  of 1.27 GB: the tool now reads a dyld cache in parts, only where the
+  camera code and its set-files are, about 4 MB of the restore image
+  instead of the whole cache. The iOS 15 caches of the A8X and A9 boards
+  are read the same way when they aren't cached yet: the iPad Air 2's
+  firmware takes 66 MB, where its caches alone were 750 MB. `orchard fw
+  build` says how much it downloaded.
+
 ## [0.4.11] - 2026-12-11
 
 ### Installer and launcher

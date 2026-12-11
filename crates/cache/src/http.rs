@@ -2,6 +2,7 @@
 use crate::source::Source;
 use crate::{Code, Error, Result};
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Tries per range. Only connection failures, 429 and 5xx are retried.
@@ -9,6 +10,14 @@ const ATTEMPTS: u32 = 3;
 /// The slowest body rate a range may have, in bytes per second. A slow link
 /// that keeps delivering succeeds; a stalled one fails.
 const MIN_RATE: u64 = 64 * 1024;
+
+/// Body bytes received by every remote file of this process.
+static DOWNLOADED: AtomicU64 = AtomicU64::new(0);
+
+/// How many bytes remote files have downloaded so far in this process.
+pub fn downloaded() -> u64 {
+    DOWNLOADED.load(Ordering::Relaxed)
+}
 
 /// A remote file. The caller knows its size from the catalog, so the
 /// server's idea of the size is checked, not trusted.
@@ -100,6 +109,7 @@ impl Http {
             .take(len as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|e| Failure::Retry(e.to_string()))?;
+        DOWNLOADED.fetch_add(data.len() as u64, Ordering::Relaxed);
         if data.len() != len {
             return Err(Failure::Final(Error::new(
                 Code::Network,

@@ -5,6 +5,7 @@ use crate::catalog::{self, Check, Output, Recipe};
 use crate::data::archive::Archive;
 use crate::data::firmware::Inputs;
 use crate::firmware_build::{write, Written};
+use orchard_cache::source::Source;
 use orchard_cache::store::sha256;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::kernelcache::{self, Kernelcache};
@@ -247,18 +248,34 @@ impl<'a> Plan<'a> {
 type Kernels = HashMap<String, Vec<u8>>;
 
 /// Set-files carved from a pair of dyld cache files (the one with H6ISP's
-/// code, the one with its data), by module. The files are hundreds of MB, so
-/// a pair is read and parsed once, for every set-file the plan takes from
-/// it, and let go.
+/// code, the one with its data; one and the same before iOS 15), by
+/// module. The files are hundreds of MB to over a GB, so they are read in
+/// parts, only where H6ISP is, once for every set-file the plan takes from
+/// them; files the cache has whole are read from there.
 #[derive(Default)]
 struct Setfiles {
     wanted: HashMap<CachePair, Vec<String>>,
-    carved: HashMap<CachePair, HashMap<String, orchard_formats::Result<Vec<u8>>>>,
+    carved: HashMap<CachePair, HashMap<String, Result<Vec<u8>>>>,
 }
 
 /// The input names of the dyld cache file with the code, and of the one with
 /// the data.
 type CachePair = (String, String);
+
+/// A file read in parts, as the dyld cache reader takes one.
+struct Parts<S>(S);
+
+impl<S: Source> dyld_cache::Reader for Parts<S> {
+    type Error = Error;
+
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.0.read_at(offset, len)
+    }
+}
 
 impl Setfiles {
     fn new(build: &[(&Output, Vec<Step>)]) -> Setfiles {
@@ -288,20 +305,48 @@ impl Setfiles {
     ) -> Result<Vec<u8>> {
         let pair = (code.to_owned(), data.to_owned());
         if !self.carved.contains_key(&pair) {
-            let text = inputs.get(code, MAX_DYLD_CACHE)?.bytes;
-            let rest = inputs.get(data, MAX_DYLD_CACHE)?.bytes;
-            let cache = dyld_cache::Cache::new(&[&text, &rest])?;
-            let carved = self.wanted.get(&pair).into_iter().flatten().map(|module| {
-                let setfile = isp_setfile::from_dyld_cache(&cache, module);
-                (module.clone(), setfile.map(<[u8]>::to_vec))
-            });
-            self.carved.insert(pair.clone(), carved.collect());
+            let mut names = vec![code];
+            if data != code {
+                names.push(data);
+            }
+            let wanted = self.wanted.get(&pair).cloned().unwrap_or_default();
+            let whole = names
+                .iter()
+                .map(|name| inputs.cached(name, MAX_DYLD_CACHE))
+                .collect::<Result<Option<Vec<_>>>>()?;
+            let carved = match whole {
+                Some(files) => {
+                    let mut cache = dyld_cache::Cache::new(files.iter().map(|f| &f[..]).collect())?;
+                    carve(&mut cache, &wanted, |e| e.into())
+                }
+                None => {
+                    let files = inputs.open_system(&names)?;
+                    let mut cache = dyld_cache::Cache::new(files.into_iter().map(Parts).collect())?;
+                    carve(&mut cache, &wanted, |e| e)
+                }
+            };
+            self.carved.insert(pair.clone(), carved);
         }
         match self.carved[&pair].get(module) {
-            Some(setfile) => Ok(setfile.clone()?),
+            Some(setfile) => setfile.clone(),
             None => unreachable!("the plan's set-files are all carved"),
         }
     }
+}
+
+/// Each module's set-file from `cache`, or why there is none.
+fn carve<R: dyld_cache::Reader>(
+    cache: &mut dyld_cache::Cache<R>,
+    modules: &[String],
+    error: impl Fn(R::Error) -> Error,
+) -> HashMap<String, Result<Vec<u8>>> {
+    modules
+        .iter()
+        .map(|module| {
+            let setfile = isp_setfile::from_dyld_cache(cache, module).map_err(&error);
+            (module.clone(), setfile)
+        })
+        .collect()
 }
 
 fn run(
