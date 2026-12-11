@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-11
+
 ### Installer and launcher
 
 - Installs no longer hang when a file ends exactly on a USB packet
