@@ -833,13 +833,19 @@ impl Executor {
         let mut rel = if release::is_release(&text) {
             release::parse_release(&text, release::base_of(&at))?
         } else {
-            let manifest = match arm {
+            // A 32-bit board takes the index's 32-bit entry, or the one
+            // release of an index without it when that is a 32-bit one.
+            let (manifest, check_armv7) = match arm {
                 true => release::parse_index_arm(&text, release::base_of(&at))?,
-                false => release::parse_index(&text, release::base_of(&at))?,
+                false => (release::parse_index(&text, release::base_of(&at))?, false),
             };
             let bytes = get(&manifest)?;
             let text = String::from_utf8(bytes).map_err(|_| Error::new(Code::Format, "release is not UTF-8"))?;
-            release::parse_release(&text, release::base_of(&manifest.url))?
+            let rel = release::parse_release(&text, release::base_of(&manifest.url))?;
+            if check_armv7 && !rel.is_armv7(|board| self.is_arm(board)) {
+                return Err(release::no_armv7());
+            }
+            rel
         };
         // Everything but the root from the chosen Orchard's build (the
         // platforms' layers, the install tools, the board data, the
@@ -1134,6 +1140,44 @@ mod tests {
         assert!(executor().check_install_tools("aa1").is_ok());
         let error = executor().with_install_tools(true, ours).check_install_tools("aa1").unwrap_err();
         assert!(error.message.contains("made here are for 32-bit boards"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 32-bit board installs the `[releases.armv7]` root of an index with
+    /// two, and the one root of an index without it only when that root is
+    /// a 32-bit one.
+    #[test]
+    fn a_32_bit_board_takes_a_32_bit_root_from_either_index_shape() {
+        let dir = std::env::temp_dir().join(format!("armv7-index-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        let manifest = |file: &str, architecture: &str| -> String {
+            let text = format!(
+                "schema = 2\nkind = \"orchard.install\"\nname = \"Distro\"\nversion = \"{architecture}\"\narchitecture = \"{architecture}\"\n\
+                 [root]\n{}[root.map]\n{}[install_tools]\n{}[platforms.p]\nboards = [\"aa1\"]\n[platforms.p.layer]\n{}",
+                entry("root"),
+                entry("map"),
+                entry("tools"),
+                entry("layer")
+            );
+            std::fs::write(dir.join(file), &text).unwrap();
+            format!("file = \"{file}\"\nbytes = {}\nsha256 = \"{}\"\n", text.len(), hex(&Sha256::digest(text.as_bytes())))
+        };
+        let index = |name: &str, body: String| {
+            std::fs::write(dir.join(name), format!("schema = 2\nkind = \"orchard.index\"\n{body}")).unwrap();
+            let (events, _) = std::sync::mpsc::channel();
+            Executor::new(Some(&dir), &dir.join("cache"), events).with_local_release(&dir.join(name)).unwrap()
+        };
+        let (wide, narrow) = (manifest("release.toml", "aarch64"), manifest("release-armv7.toml", "armv7"));
+        let dual = index("dual.toml", format!("[release]\n{wide}[releases.armv7]\n{narrow}"));
+        assert_eq!(dual.load_release(true).unwrap().version, "armv7");
+        assert_eq!(dual.load_release(false).unwrap().version, "aarch64");
+        let single = index("armv7.toml", format!("[release]\n{narrow}"));
+        assert_eq!(single.load_release(true).unwrap().version, "armv7");
+        let wrong = index("aarch64.toml", format!("[release]\n{wide}"));
+        assert_eq!(wrong.load_release(true).unwrap_err().to_string(), release::NO_ARMV7);
+        assert_eq!(wrong.load_release(false).unwrap().version, "aarch64");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
