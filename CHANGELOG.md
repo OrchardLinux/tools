@@ -9,6 +9,19 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Mesa developers build an image with their own Mesa the way kernel
+  developers do: `orchard build` in a Mesa checkout builds Omarchy A for
+  the chosen board with that Mesa, and `orchard build --mesa DIR` (or
+  `mesa` in `orchard.local.toml`) does it from a distribution checkout.
+  Mesa's build stays in the tree, in `.orchard-out/`, so after an edit
+  only the changed files compile instead of all of Mesa. No other
+  checkout is needed: without an Omarchy A or packages checkout beside the
+  tree, orchard keeps one of each in its cache. `orchard build` in a
+  kernel tree likewise builds the board's kernel from it, as `--kernel .`
+  does. The output says which tree it picked up, and `--explain` shows it.
+
 ## [0.4.12] - 2026-12-11
 
 ### Command line

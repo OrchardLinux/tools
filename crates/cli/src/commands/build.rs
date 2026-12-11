@@ -5,8 +5,8 @@ use crate::args::Global;
 use crate::output::{stderr_line as say, Output, Report};
 use orchard_boards::catalog::Catalog;
 use orchard_build::components::Given;
-use orchard_build::project::{self, Choice};
-use orchard_build::{distro, examples, inputs, install_tools, layer, manage, ram, snapshot, Build};
+use orchard_build::project::{self, Choice, Release, Tree};
+use orchard_build::{distro, examples, explain, inputs, install_tools, kernel, layer, manage, ram, snapshot, upstream, Build};
 use orchard_cache::component::{Components, Lock};
 use orchard_cache::store::Store;
 use orchard_cache::{Code, Context, Error, Result};
@@ -40,6 +40,11 @@ pub struct BuildArgs {
     /// kernel in orchard.local.toml, else orchard's own kernel)
     #[arg(long = "kernel", alias = "kernel-tree", value_name = "DIR")]
     kernel_tree: Option<PathBuf>,
+    /// Build the distribution's Mesa from this Mesa tree as it is, keeping
+    /// its build in DIR/.orchard-out/ (default: mesa in orchard.local.toml,
+    /// else the Mesa tree the build is started in)
+    #[arg(long = "mesa", alias = "mesa-tree", value_name = "DIR")]
+    mesa_tree: Option<PathBuf>,
     /// Distribution checkouts: build the image's [orchard] packages from
     /// this checkout of OrchardLinux/packages where it differs from the
     /// published repository
@@ -248,54 +253,56 @@ fn built(global: &Global, args: &BuildArgs) -> Result<Built> {
     };
     let read = |path: &Path| std::fs::read_to_string(path).context(path.display());
     if let Some((checkout, release)) = project::find_release(&directory)? {
-        let payload_only = [
-            ("--kernel-dir", args.kernel_dir.is_some()),
-            ("--pongo", args.pongo.is_some()),
-            ("--busybox", args.busybox.is_some()),
-            ("--loader", args.loader.is_some()),
-        ];
-        if let Some((flag, _)) = payload_only.iter().find(|(_, given)| *given) {
-            return Err(Error::new(
-                Code::InvalidInput,
-                format!("{flag} is for RAM payloads; {} is a distribution checkout (orchard.toml [release])", checkout.display()),
-            ));
+        return release_build(&build, &store, args, &choice, &checkout, &release, &checkout, None);
+    }
+    // No project here: a Mesa tree builds the default distribution with it,
+    // a kernel tree the board's kernel. A flag or orchard.local.toml names
+    // the tree before the one the build is started in.
+    let detected = project::detect_tree(&directory);
+    let shown = |tree: &Path| match std::env::current_dir().ok().and_then(|here| here.canonicalize().ok()) {
+        Some(here) if here == tree => ".".to_owned(),
+        _ => tree.display().to_string(),
+    };
+    let mesa = match (project::mesa_tree(&directory, args.mesa_tree.as_deref())?, &detected) {
+        (Some(tree), _) => Some(tree),
+        (None, Some(Tree::Mesa(tree))) => {
+            say(&format!("Building with the Mesa tree in {}", shown(tree)));
+            Some(tree.clone())
         }
-        let platforms = match release.selects_platform {
-            true => Some(project::platforms(&checkout, &build.root, &choice)?),
-            false if args.platform.is_empty() && args.device.is_none() => None,
-            false => {
-                return Err(Error::new(
-                    Code::InvalidInput,
-                    format!(
-                        "{}'s build entry builds every platform and takes no --platform or --device; update the \
-                         distribution (orchard.toml [release] selects-platform = true)",
-                        release.name
-                    ),
-                ))
+        (None, _) => None,
+    };
+    if let Some(tree) = mesa {
+        manage::check_free(&[&tree])?;
+        let (checkout, release, _held) = distribution(&store, &directory, &tree)?;
+        return release_build(&build, &store, args, &choice, &checkout, &release, &directory, Some(tree));
+    }
+    if let (Some(Tree::Kernel(found)), false) = (&detected, directory.join("init").is_file()) {
+        let tree = match project::kernel_tree(&directory, args.kernel_tree.as_deref())? {
+            Some(tree) => tree,
+            None => {
+                say(&format!("Building with the kernel tree in {}", shown(found)));
+                found.clone()
             }
         };
-        let request = distro::Request {
-            version: args.version.clone(),
-            platforms,
-            kernel_tree: project::kernel_tree(&checkout, args.kernel_tree.as_deref())?,
-            packages: project::packages(&checkout, args.packages.as_deref())?,
-        };
-        let built = distro::build(&build, &checkout, &release, &request)?;
+        let settings = project::local(&directory)?;
+        let board = kernel_board(args.device.as_deref().or(settings.device.as_deref()), attached.clone(), usb.clone())?;
+        let made = layer::build(&build, &board, &tree)?;
+        let commands = kernel::work_directory(&build, &board, Some(&tree))?.join("commands.sh");
+        let title = format!("orchard build: the {} kernel of {board} from {}", made.platform, tree.display());
+        std::fs::write(&commands, explain::script(&build.explain.steps(), &title, &build.python)).context(commands.display())?;
+        say(&format!("Built the platform layer of {} with kernel {}", made.platform, made.kernel_release));
         return Ok(Built {
-            kind: "release",
-            output: built.index.display().to_string(),
-            platform: None,
-            boards: Vec::new(),
-            version: Some(built.version),
-            explain: if args.explain {
-                Some(read(&built.commands)?)
-            } else {
-                None
-            },
-            commands: built.commands.display().to_string(),
+            kind: "kernel",
+            output: made.file.display().to_string(),
+            platform: Some(made.platform),
+            boards: made.boards,
+            version: None,
+            explain: if args.explain { Some(read(&commands)?) } else { None },
+            commands: commands.display().to_string(),
         });
     }
     for (flag, given) in [
+        ("--mesa", args.mesa_tree.is_some()),
         ("--packages", args.packages.is_some()),
         ("--version", args.version.is_some()),
     ] {
@@ -325,6 +332,131 @@ fn built(global: &Global, args: &BuildArgs) -> Result<Built> {
         } else {
             None
         },
+        commands: built.commands.display().to_string(),
+    })
+}
+
+/// The distribution a Mesa tree's build builds: `distribution` in
+/// orchard.local.toml, else an Omarchy A checkout beside the tree, else the
+/// one kept in the cache (held while the returned lock lives).
+fn distribution(store: &Store, directory: &Path, tree: &Path) -> Result<(PathBuf, Release, Option<upstream::Checkout>)> {
+    let settings = project::local(directory)?;
+    let beside = tree.parent().map(|parent| parent.join(upstream::DISTRIBUTION));
+    for (candidate, named) in [(settings.distribution.clone(), true), (beside, false)] {
+        let Some(candidate) = candidate.filter(|path| named || path.join(project::NAME).is_file()) else {
+            continue;
+        };
+        let found = candidate.canonicalize().ok().map(|path| project::find_release(&path)).transpose()?.flatten();
+        match found {
+            Some((checkout, release)) => {
+                say(&format!("Distribution: {} in {}", release.name, checkout.display()));
+                return Ok((checkout, release, None));
+            }
+            None if named => {
+                return Err(Error::new(
+                    Code::InvalidInput,
+                    format!(
+                        "{}: distribution: {} is not a distribution checkout (orchard.toml [release])",
+                        settings.path.unwrap_or_default().display(),
+                        candidate.display()
+                    ),
+                ))
+            }
+            None => {}
+        }
+    }
+    let held = upstream::checkout(store, upstream::DISTRIBUTION, &say)?;
+    match project::find_release(&held.path)? {
+        Some((checkout, release)) => Ok((checkout, release, Some(held))),
+        None => Err(Error::new(Code::Format, format!("{} is not a distribution checkout", held.path.display()))),
+    }
+}
+
+/// A distribution's release: `checkout`'s build entry, with the choices
+/// (platform, kernel tree, packages) read in `settings`, the directory the
+/// build was started in.
+#[allow(clippy::too_many_arguments)]
+fn release_build(
+    build: &Build,
+    store: &Store,
+    args: &BuildArgs,
+    choice: &Choice,
+    checkout: &Path,
+    release: &Release,
+    settings: &Path,
+    mesa: Option<PathBuf>,
+) -> Result<Built> {
+    let payload_only = [
+        ("--kernel-dir", args.kernel_dir.is_some()),
+        ("--pongo", args.pongo.is_some()),
+        ("--busybox", args.busybox.is_some()),
+        ("--loader", args.loader.is_some()),
+    ];
+    if let Some((flag, _)) = payload_only.iter().find(|(_, given)| *given) {
+        return Err(Error::new(
+            Code::InvalidInput,
+            format!("{flag} is for RAM payloads; {} is a distribution checkout (orchard.toml [release])", checkout.display()),
+        ));
+    }
+    let platforms = match release.selects_platform {
+        true => Some(project::platforms(settings, &build.root, choice)?),
+        false if args.platform.is_empty() && args.device.is_none() => None,
+        false => {
+            return Err(Error::new(
+                Code::InvalidInput,
+                format!(
+                    "{}'s build entry builds every platform and takes no --platform or --device; update the \
+                     distribution (orchard.toml [release] selects-platform = true)",
+                    release.name
+                ),
+            ))
+        }
+    };
+    let mesa = match mesa {
+        Some(tree) => Some(tree),
+        None => project::mesa_tree(settings, args.mesa_tree.as_deref())?,
+    };
+    // The packages checkout: given, in the settings, beside the directory
+    // started in or beside the distribution's; with a Mesa tree and none of
+    // those, the one kept in the cache.
+    let mut packages = project::packages(settings, args.packages.as_deref())?;
+    let refused = project::local(settings)?.packages == Some(None);
+    if packages.is_none() && !refused && settings != checkout {
+        packages = project::packages(checkout, None)?;
+    }
+    let mut held = None;
+    if let (Some(_), None) = (&mesa, &packages) {
+        if refused {
+            return Err(Error::new(
+                Code::InvalidInput,
+                "a Mesa tree is built with the package repository's recipe, but orchard.local.toml says packages = false",
+            ));
+        }
+        let cached = upstream::checkout(store, upstream::PACKAGES, &say)?;
+        packages = Some(cached.path.clone());
+        held = Some(cached);
+    }
+    let request = distro::Request {
+        version: args.version.clone(),
+        platforms,
+        kernel_tree: project::kernel_tree(settings, args.kernel_tree.as_deref())?,
+        packages,
+        mesa_tree: mesa,
+    };
+    let built = distro::build(build, checkout, release, &request)?;
+    drop(held);
+    // A distribution kept in the cache keeps its newest release only.
+    if upstream::is_cached(store, checkout) {
+        distro::keep_latest(checkout)?;
+    }
+    let read = |path: &Path| std::fs::read_to_string(path).context(path.display());
+    Ok(Built {
+        kind: "release",
+        output: built.index.display().to_string(),
+        platform: None,
+        boards: Vec::new(),
+        version: Some(built.version),
+        explain: if args.explain { Some(read(&built.commands)?) } else { None },
         commands: built.commands.display().to_string(),
     })
 }
@@ -502,6 +634,16 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["orchard", "build", "--kernel", "linux", "--kernel-dir", "staged"]).is_err());
         assert!(Cli::try_parse_from(["orchard", "build", "--kernel", "a", "--kernel-tree", "b"]).is_err());
+    }
+
+    #[test]
+    fn the_mesa_tree_is_named_by_mesa_and_by_mesa_tree() {
+        for flag in ["--mesa", "--mesa-tree"] {
+            let Ok(Command::Build(args)) = Cli::try_parse_from(["orchard", "build", flag, "../mesa"]).map(|cli| cli.command) else {
+                panic!("build {flag} does not parse");
+            };
+            assert_eq!(args.mesa_tree.as_deref(), Some(Path::new("../mesa")), "{flag}");
+        }
     }
 
     #[test]

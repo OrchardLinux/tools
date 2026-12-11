@@ -279,7 +279,8 @@ pub fn find_release(directory: &Path) -> Result<Option<(PathBuf, Release)>> {
 }
 
 /// A checkout's own choices: sticky defaults for `--device`, `--platform`,
-/// `--kernel` and `--packages`.
+/// `--kernel`, `--mesa`, `--packages` and, from a source tree, the
+/// distribution.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Local {
     /// The file they come from.
@@ -291,6 +292,10 @@ pub struct Local {
     /// A checkout of the package repository; `Some(None)` is `false`:
     /// published packages only.
     pub packages: Option<Option<PathBuf>>,
+    /// A Mesa tree to build the distribution's Mesa from.
+    pub mesa_tree: Option<PathBuf>,
+    /// The distribution checkout a build started in a source tree builds.
+    pub distribution: Option<PathBuf>,
 }
 
 /// The nearest `orchard.local.toml` from `directory` up to its repository's
@@ -315,7 +320,7 @@ fn read_local(path: &Path) -> Result<Local> {
     unknown(
         path,
         &file,
-        &["device", "platform", "kernel", "kernel-tree", "packages"],
+        &["device", "platform", "kernel", "kernel-tree", "mesa", "packages", "distribution"],
     )?;
     let base = path.parent().unwrap_or(Path::new("."));
     let name = |key: &str| match file.get(key) {
@@ -346,6 +351,13 @@ fn read_local(path: &Path) -> Result<Local> {
             }
         }
     };
+    let path_of = |key: &str| match file.get(key) {
+        None => Ok(None),
+        Some(value) => match value.as_str().filter(|v| !v.is_empty()) {
+            Some(value) => Ok(Some(absolute(base, value))),
+            None => Err(invalid(format!("{}: {key} must be a path", path.display()))),
+        },
+    };
     let packages = match file.get("packages") {
         None => None,
         Some(toml::Value::Boolean(false)) => Some(None),
@@ -365,6 +377,8 @@ fn read_local(path: &Path) -> Result<Local> {
         platform: name("platform")?,
         kernel_tree,
         packages,
+        mesa_tree: path_of("mesa")?,
+        distribution: path_of("distribution")?,
     })
 }
 
@@ -384,6 +398,79 @@ pub fn kernel_tree(directory: &Path, given: Option<&Path>) -> Result<Option<Path
         Some(tree) => Ok(Some(tree.canonicalize().context(tree.display())?)),
         None => Ok(local(directory)?.kernel_tree),
     }
+}
+
+/// Whether `path` is a Mesa source tree: its top `meson.build` is the
+/// project `mesa`.
+pub fn is_mesa_tree(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path.join("meson.build")) else {
+        return false;
+    };
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_once("project(")
+        .is_some_and(|(_, rest)| {
+            let rest = rest.trim_start();
+            rest.starts_with("'mesa'") || rest.starts_with("\"mesa\"")
+        })
+}
+
+/// Whether `path` is a Linux kernel tree for the ARM platforms: `Kconfig`,
+/// `Makefile` and `arch/arm64` or `arch/arm`.
+pub fn is_kernel_tree(path: &Path) -> bool {
+    path.join("Kconfig").is_file()
+        && path.join("Makefile").is_file()
+        && (path.join("arch/arm64").is_dir() || path.join("arch/arm").is_dir())
+}
+
+/// A source tree a build was started in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tree {
+    Mesa(PathBuf),
+    Kernel(PathBuf),
+}
+
+/// The Mesa or kernel tree `directory` is in, up to its repository's root,
+/// when no project file comes first: `build` there builds with that tree.
+pub fn detect_tree(directory: &Path) -> Option<Tree> {
+    let mut at = Some(directory);
+    while let Some(parent) = at {
+        if parent.join(NAME).is_file() {
+            return None;
+        }
+        if is_mesa_tree(parent) {
+            return Some(Tree::Mesa(parent.to_owned()));
+        }
+        if is_kernel_tree(parent) {
+            return Some(Tree::Kernel(parent.to_owned()));
+        }
+        if parent.join(".git").exists() {
+            return None;
+        }
+        at = parent.parent();
+    }
+    None
+}
+
+/// `--mesa`, else the checkout's own setting; either has to be a Mesa tree.
+pub fn mesa_tree(directory: &Path, given: Option<&Path>) -> Result<Option<PathBuf>> {
+    let settings = local(directory)?;
+    let (tree, origin) = match (given, settings.mesa_tree) {
+        (Some(tree), _) => (tree.to_owned(), "--mesa".to_owned()),
+        (None, Some(tree)) => (tree, format!("{}: mesa", settings.path.unwrap_or_default().display())),
+        (None, None) => return Ok(None),
+    };
+    let tree = tree.canonicalize().context(format!("{origin}: {}", tree.display()))?;
+    if !is_mesa_tree(&tree) {
+        return Err(invalid(format!(
+            "{origin}: {} is not a Mesa tree (its meson.build is not project('mesa', ...))",
+            tree.display()
+        )));
+    }
+    Ok(Some(tree))
 }
 
 /// `--packages`, else the checkout's setting, else a `packages` checkout
@@ -751,6 +838,76 @@ mod tests {
             .unwrap_err()
             .message
             .contains("unknown settings orchard"));
+    }
+
+    fn mesa(dir: &Path) {
+        std::fs::write(
+            dir.join("meson.build"),
+            "# Copyright\n# SPDX-License-Identifier: MIT\n\nproject(\n  'mesa',\n  ['c', 'cpp'],\n)\n",
+        )
+        .unwrap();
+    }
+
+    fn linux(dir: &Path) {
+        std::fs::create_dir_all(dir.join("arch/arm64")).unwrap();
+        std::fs::write(dir.join("Kconfig"), "mainmenu \"Linux\"\n").unwrap();
+        std::fs::write(dir.join("Makefile"), "VERSION = 6\n").unwrap();
+    }
+
+    #[test]
+    fn a_mesa_or_kernel_tree_is_found_from_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("mesa");
+        std::fs::create_dir_all(tree.join("src/gallium")).unwrap();
+        mesa(&tree);
+        std::fs::create_dir(tree.join(".git")).unwrap();
+        assert!(is_mesa_tree(&tree) && !is_kernel_tree(&tree));
+        assert_eq!(detect_tree(&tree.join("src/gallium")), Some(Tree::Mesa(tree.clone())));
+        assert_eq!(detect_tree(&tree), Some(Tree::Mesa(tree.clone())));
+        // Another meson project is no Mesa tree.
+        std::fs::write(tree.join("meson.build"), "project('wlroots', 'c')\n").unwrap();
+        assert_eq!(detect_tree(&tree), None);
+        let kernel = dir.path().join("linux");
+        linux(&kernel);
+        std::fs::create_dir_all(kernel.join("drivers/gpu")).unwrap();
+        assert_eq!(detect_tree(&kernel.join("drivers/gpu")), Some(Tree::Kernel(kernel.clone())));
+        // A kernel tree for other architectures only is not one of orchard's.
+        std::fs::remove_dir_all(kernel.join("arch/arm64")).unwrap();
+        std::fs::create_dir_all(kernel.join("arch/x86")).unwrap();
+        assert!(!is_kernel_tree(&kernel));
+        std::fs::create_dir_all(kernel.join("arch/arm")).unwrap();
+        assert!(is_kernel_tree(&kernel));
+        // A project file nearer than the tree is the project.
+        std::fs::write(kernel.join("drivers").join(NAME), "name = \"p\"\n").unwrap();
+        assert_eq!(detect_tree(&kernel.join("drivers/gpu")), None);
+        // The search stops at the repository's root.
+        let nested = dir.path().join("outer");
+        mesa(dir.path());
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        assert_eq!(detect_tree(&nested), None);
+    }
+
+    #[test]
+    fn the_mesa_tree_is_given_or_the_checkouts_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("mesa");
+        std::fs::create_dir_all(&tree).unwrap();
+        mesa(&tree);
+        let tree = tree.canonicalize().unwrap();
+        let checkout = dir.path().join("omarchy-a");
+        std::fs::create_dir_all(&checkout).unwrap();
+        assert_eq!(mesa_tree(&checkout, None).unwrap(), None);
+        assert_eq!(mesa_tree(&checkout, Some(&tree)).unwrap(), Some(tree.clone()));
+        std::fs::write(checkout.join(LOCAL), "mesa = \"../mesa\"\ndistribution = \"../omarchy-a\"\n").unwrap();
+        assert_eq!(mesa_tree(&checkout, None).unwrap(), Some(tree.clone()));
+        assert_eq!(local(&checkout).unwrap().distribution, Some(checkout.join("../omarchy-a")));
+        // Only a Mesa tree is one.
+        let error = mesa_tree(&checkout, Some(&checkout)).unwrap_err();
+        assert!(error.message.contains("--mesa") && error.message.contains("not a Mesa tree"), "{error}");
+        std::fs::write(checkout.join(LOCAL), "mesa = \"..\"\n").unwrap();
+        assert!(mesa_tree(&checkout, None).unwrap_err().message.contains(": mesa"));
+        std::fs::write(checkout.join(LOCAL), "mesa = 1\n").unwrap();
+        assert!(local(&checkout).unwrap_err().message.contains("mesa must be a path"));
     }
 
     #[test]
