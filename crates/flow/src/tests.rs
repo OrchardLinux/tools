@@ -502,7 +502,7 @@ fn usb_access_denied_shows_the_access_screen_from_anywhere() {
 // ---- The helper app (Dopamine) ----
 
 fn dopamine() -> Ctx {
-    Ctx { options: Options { helper: Some(Helper::Dopamine), ..Options::default() }, at: Some(UsbMode::Normal) }
+    Ctx { options: Options { helper: Some(Helper::Dopamine), ..Options::default() }, at: Some(UsbMode::Normal), ..Ctx::default() }
 }
 
 #[test]
@@ -569,7 +569,7 @@ fn amethyst_takes_the_helper_app_path() {
     assert_eq!(kind(app, &s), ScreenKind::ChooseSplit);
     // Out of recovery mode the installer restarts it for the app; out of DFU
     // mode the user does.
-    let ctx = Ctx { options: Options { helper: Some(Helper::Amethyst), ..Options::default() }, at: Some(UsbMode::Normal) };
+    let ctx = Ctx { options: Options { helper: Some(Helper::Amethyst), ..Options::default() }, at: Some(UsbMode::Normal), ..Ctx::default() };
     let found = update(app, State::start(), recovery(Device { os: OsVersion::Exact(v("13.5")), ..ipad6() })).0;
     let (s, e) = update_with(app, &ctx, found, Event::Continue);
     assert_eq!(e, vec![Effect::PrepareRecovery(ipad6().id), Effect::RestartFromRecovery(ipad6().id)]);
@@ -1492,10 +1492,61 @@ fn layout_of(total: u32, used: u32) -> Layout {
 
 #[test]
 fn the_suggested_split_is_half_with_room_for_ipados_and_the_minimum_for_omarchy() {
-    assert_eq!(crate::suggested_size(&layout_of(128, 41)), 64, "50:50");
-    assert_eq!(crate::suggested_size(&layout_of(128, 100)), 18, "iPadOS keeps 10 GB beyond what it uses");
-    assert_eq!(crate::suggested_size(&layout_of(32, 15)), crate::MIN_OMARCHY_GB, "never below the minimum");
-    assert_eq!(crate::suggested_size(&layout_of(128, 110)), crate::MIN_OMARCHY_GB, "the minimum, inside the hard limit");
+    let space = crate::Space::default();
+    assert_eq!(crate::suggested_size(&layout_of(128, 41), &space), 64, "50:50");
+    assert_eq!(crate::suggested_size(&layout_of(128, 100), &space), 18, "iPadOS keeps 10 GB beyond what it uses");
+    assert_eq!(crate::suggested_size(&layout_of(32, 15), &space), 10, "never below the minimum");
+    assert_eq!(crate::suggested_size(&layout_of(128, 110), &space), 10, "the minimum, inside the hard limit");
+    // A release that needs less: its minimum.
+    assert_eq!(crate::suggested_size(&layout_of(32, 15), &crate::Space::of(Some(6_000_000_000), None)), 7);
+}
+
+/// A 16 GB iPad whose iPadOS can spare 8 GB, with Omarchy A's release.
+fn sixteen_gb() -> Layout {
+    Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 6, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+}
+
+#[test]
+fn a_release_states_the_space_it_needs() {
+    // Nothing declared: 10 GB in all, and no recommendation beyond it.
+    let none = crate::Space::default();
+    assert_eq!((none.needed_bytes(), none.minimum_gb(), none.recommended_gb()), (10_000_000_000, 10, 10));
+    assert!(!none.below_recommended(10));
+    // Omarchy A: a 6 GB root and a 512 MiB boot partition are 6.54 GB, so 7;
+    // 16 GB recommended.
+    let omarchy = crate::Space::of(Some(6_000_000_000), Some(16_000_000_000));
+    assert_eq!((omarchy.minimum_gb(), omarchy.recommended_gb()), (7, 16));
+    assert!(omarchy.below_recommended(15) && !omarchy.below_recommended(16));
+    // A recommendation below the minimum is the minimum.
+    assert_eq!(crate::Space::of(Some(6_000_000_000), Some(1)).recommended_gb(), 7);
+    assert_eq!(sixteen_gb().max_omarchy_gb(), 8);
+}
+
+#[test]
+fn between_the_minimum_and_the_recommendation_the_split_goes_on() {
+    let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default() };
+    let omarchy = crate::Space::of(Some(6_000_000_000), Some(16_000_000_000));
+    let flow = Flow { state: State::WaitingForIpados { device: device.clone(), slow: false }, ..Flow::new() };
+    // Before the release is read, 8 GB is no room.
+    let (before, _) = step(App::Installer, flow.clone(), Event::IpadosReady { layout: sixteen_gb() });
+    assert_eq!(crate::view::view_flow(App::Installer, &before).1, crate::view::ScreenKind::ChooseSplitNoRoom);
+    let (flow, _) = step(App::Installer, flow, Event::Space(omarchy));
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: sixteen_gb() });
+    assert_eq!(crate::view::view_flow(App::Installer, &flow).1, crate::view::ScreenKind::ChooseSplitLittleRoom);
+    // It opens at the minimum: iPadOS keeps what it can.
+    assert!(matches!(flow.state, State::ChooseSplit { omarchy_gb: 7, .. }));
+    assert_eq!(flow.space_check(), Some(crate::SpaceCheck { chosen_gb: 7, minimum_gb: 7, recommended_gb: 16, below_recommended: true }));
+    // Below the minimum it stays.
+    let (small, _) = step(App::Installer, flow.clone(), Event::SetOmarchySize(6));
+    let (small, _) = step(App::Installer, small, Event::Approve(true));
+    let (small, effects) = step(App::Installer, small, Event::Continue);
+    assert!(matches!(small.state, State::ChooseSplit { .. }) && effects.is_empty());
+    // 7 GB, below the recommendation: the split starts.
+    let (flow, _) = step(App::Installer, flow, Event::SetOmarchySize(7));
+    let (flow, _) = step(App::Installer, flow, Event::Approve(true));
+    let (flow, effects) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::Splitting { omarchy_gb: 7, .. }));
+    assert_eq!(effects, vec![Effect::StartSplit { omarchy_gb: 7 }]);
 }
 
 #[test]
@@ -1727,15 +1778,18 @@ fn a_device_other_work_holds_is_waited_for_not_unplugged() {
 #[test]
 fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
     let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: bytes };
-    // 9.5 GB reads as 10 GB and is less than an 8 GiB root and a 1 GiB boot partition.
-    assert_eq!(layout(0).outside_gb(), MIN_OMARCHY_GB);
-    assert!(!layout(9_500_000_000).has_room());
-    assert!(layout(MIN_SYSTEM_BYTES).has_room());
-    assert!(!layout(MIN_SYSTEM_BYTES - 1).has_room());
+    // 9.5 GB reads as 10 GB and is less than the 10 GB a release that declares nothing needs.
+    let space = crate::Space::default();
+    assert_eq!(layout(0).outside_gb(), 10);
+    assert!(!layout(9_500_000_000).has_room(&space));
+    assert!(layout(space.needed_bytes()).has_room(&space));
+    assert!(!layout(space.needed_bytes() - 1).has_room(&space));
+    // A release that needs 6 GB and a boot partition: 9.5 GB holds it.
+    assert!(layout(9_500_000_000).has_room(&crate::Space::of(Some(6_000_000_000), None)));
     // Where only whole GB are known, they decide.
-    assert!(layout(0).has_room());
+    assert!(layout(0).has_room(&space));
     let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
-    assert!(!small.has_room());
+    assert!(!small.has_room(&space));
 }
 
 fn recovery(device: Device) -> Event {
@@ -2609,7 +2663,7 @@ fn a_kdfu_board_in_ios_is_installed_through_kdfu_without_a_board() {
 
 #[test]
 fn kdfu_off_in_the_options_leaves_the_board_to_the_user() {
-    let ctx = Ctx { options: Options { kloader: false, ..Options::default() }, at: Some(UsbMode::Normal) };
+    let ctx = Ctx { options: Options { kloader: false, ..Options::default() }, at: Some(UsbMode::Normal), ..Ctx::default() };
     let (s, e) = update_with(App::Launcher, &ctx, State::Found { device: n42(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, Event::Continue);
     assert!(e.is_empty() && matches!(s, State::WaitPwned { .. }), "{s:?}");
 }

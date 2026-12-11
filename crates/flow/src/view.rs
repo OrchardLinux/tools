@@ -134,7 +134,11 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
             }
         }
     }
-    let (mut device, kind) = view_with(app, &flow.options, &flow.state);
+    let (mut device, mut kind) = view_with(app, &flow.options, &flow.state);
+    // The split screen against the space the chosen system needs.
+    if let State::ChooseSplit { layout, .. } = &flow.state {
+        kind = split_kind(layout, &flow.space);
+    }
     // tvOS couldn't be reached: the power cord out and back in (5.22),
     // waiting for DFU mode, until a run from recovery mode takes over.
     if flow.power_cord && matches!(flow.state, State::DfuAgain { recovery: None, seen: None | Some(UsbMode::Normal), .. }) {
@@ -152,6 +156,19 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
         }
     }
     (device, kind)
+}
+
+/// The split screen: no room below the system's minimum, little room below
+/// [`crate::RECOMMENDED_OMARCHY_GB`].
+fn split_kind(layout: &crate::Layout, space: &crate::Space) -> ScreenKind {
+    let max = layout.max_omarchy_gb();
+    if max < space.minimum_gb() {
+        ScreenKind::ChooseSplitNoRoom
+    } else if max < crate::RECOMMENDED_OMARCHY_GB {
+        ScreenKind::ChooseSplitLittleRoom
+    } else {
+        ScreenKind::ChooseSplit
+    }
 }
 
 /// [`view_with`] with the Options as they start.
@@ -213,17 +230,7 @@ fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView,
         // On, waiting for the user's taps on it.
         S::HelperSteps { .. } => (lit(m, G::None), ScreenKind::HelperSteps),
         S::WaitingForIpados { .. } => (lit(m, G::Spinner), ScreenKind::WaitingForIpados),
-        S::ChooseSplit { layout, .. } => {
-            let max = layout.max_omarchy_gb();
-            let kind = if max < crate::MIN_OMARCHY_GB {
-                ScreenKind::ChooseSplitNoRoom
-            } else if max < crate::RECOMMENDED_OMARCHY_GB {
-                ScreenKind::ChooseSplitLittleRoom
-            } else {
-                ScreenKind::ChooseSplit
-            };
-            (DeviceView { visible: false, ..lit(m, G::None) }, kind)
-        }
+        S::ChooseSplit { layout, .. } => (DeviceView { visible: false, ..lit(m, G::None) }, split_kind(layout, &crate::Space::default())),
         S::Splitting { link: Link::Lost, reopened: false, .. } => {
             (DeviceView { rings: true, ..error(m, G::Unplugged) }, ScreenKind::Reconnect)
         }

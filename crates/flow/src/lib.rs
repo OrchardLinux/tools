@@ -285,12 +285,13 @@ impl Layout {
     pub fn outside_gb(&self) -> u32 {
         self.total_gb - self.ipados_gb
     }
-    /// Whether the space after iPadOS, as it is, holds the system. In real
-    /// bytes where they are known: 9.5 GB reads as 10 GB and is too little.
-    pub fn has_room(&self) -> bool {
+    /// Whether the space after iPadOS, as it is, holds the system, as its
+    /// release states the space it needs. In real bytes where they are
+    /// known: 9.5 GB reads as 10 GB and is too little for 10 GB.
+    pub fn has_room(&self, space: &Space) -> bool {
         match self.outside_bytes {
-            0 => self.outside_gb() >= MIN_OMARCHY_GB,
-            bytes => bytes >= MIN_SYSTEM_BYTES,
+            0 => self.outside_gb() >= space.minimum_gb(),
+            bytes => bytes >= space.needed_bytes(),
         }
     }
 }
@@ -368,14 +369,75 @@ pub fn no_room_hint(layout: &Layout) -> Option<String> {
 
 /// Space iPadOS keeps free on top of what it uses.
 pub const HEADROOM_GB: u32 = 2;
-/// The least the install system takes, until the release states its unpacked
-/// size: orchard's install layout needs an 8 GiB root and a 1 GiB boot
-/// partition (9.7 GB).
-pub const MIN_OMARCHY_GB: u32 = 10;
-/// The same as orchard's install counts it: an 8 GiB root and a 1 GiB boot
-/// partition. Space that is there already is measured against this.
-pub const MIN_SYSTEM_BYTES: u64 = 9 << 30;
+/// Below this much room the split screen says there is little room (a
+/// screen of its own); the system's own recommendation is [`Space`]'s.
 pub const RECOMMENDED_OMARCHY_GB: u32 = 32;
+/// The boot partition an install makes where there is none (orchard
+/// docs/boot-contract.md); the same as `install_plan::BOOT_BYTES`.
+pub const BOOT_BYTES: u64 = 512 << 20;
+/// What a release that declares no `minimum_bytes` needs in all, the boot
+/// partition included (orchard docs/distribution-contract.md).
+pub const DEFAULT_NEEDED_BYTES: u64 = 10_000_000_000;
+const GB: u64 = 1_000_000_000;
+
+/// The space the chosen system needs, as its release states it (`[install]`
+/// `minimum_bytes` and `recommended_bytes`; orchard
+/// docs/distribution-contract.md, Space a system needs). Less than the
+/// minimum is refused; between the minimum and the recommendation the
+/// installer asks before it goes on, and never refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    /// The least the system's root partition can be (the boot partition
+    /// comes on top).
+    pub minimum_bytes: u64,
+    /// The space recommended for the system in all.
+    pub recommended_bytes: u64,
+}
+
+impl Default for Space {
+    /// Until the release is read, and for one that declares nothing: 10 GB
+    /// in all, and no recommendation beyond it.
+    fn default() -> Space {
+        Space::of(None, None)
+    }
+}
+
+impl Space {
+    /// From the release's `minimum_bytes` and `recommended_bytes`, either
+    /// of which it may leave out.
+    pub fn of(minimum_bytes: Option<u64>, recommended_bytes: Option<u64>) -> Space {
+        let minimum_bytes = minimum_bytes.unwrap_or(DEFAULT_NEEDED_BYTES - BOOT_BYTES);
+        Space { minimum_bytes, recommended_bytes: recommended_bytes.unwrap_or(0).max(minimum_bytes + BOOT_BYTES) }
+    }
+    /// What the space after iPadOS must hold: the root and a new boot partition.
+    pub fn needed_bytes(&self) -> u64 {
+        self.minimum_bytes + BOOT_BYTES
+    }
+    /// The smallest split, in whole GB (rounded up).
+    pub fn minimum_gb(&self) -> u32 {
+        self.needed_bytes().div_ceil(GB) as u32
+    }
+    /// The recommended split, in whole GB (rounded up), never below the minimum.
+    pub fn recommended_gb(&self) -> u32 {
+        (self.recommended_bytes.div_ceil(GB) as u32).max(self.minimum_gb())
+    }
+    /// Whether a split of `gb` is below the recommendation: allowed, after
+    /// asking.
+    pub fn below_recommended(&self, gb: u32) -> bool {
+        gb < self.recommended_gb()
+    }
+}
+
+/// The split chosen against the space the system needs: what a screen
+/// shows when it asks before a split below the recommendation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceCheck {
+    pub chosen_gb: u32,
+    pub minimum_gb: u32,
+    pub recommended_gb: u32,
+    /// Allowed, but the installer asks first ("less than the recommended …").
+    pub below_recommended: bool,
+}
 /// Room iPadOS keeps beyond what it uses, in the suggested split (the hard
 /// limit is [`HEADROOM_GB`]).
 pub const SUGGESTED_BUFFER_GB: u32 = 10;
@@ -551,6 +613,8 @@ pub enum Event {
     StartSystem,
     /// orchard's list of systems, read.
     Systems(Vec<System>),
+    /// The chosen system's release, read: the space it needs.
+    Space(Space),
     /// orchard's list couldn't be read (the runtime tries again).
     SystemsFailed(String),
     /// "Choose a system": the system at this place of the list.
@@ -893,6 +957,9 @@ pub struct Flow {
     /// The split under way continues one that a restart interrupted (8.18):
     /// the size iPadOS shrinks to, in GB.
     pub continuing: Option<u32>,
+    /// The space the chosen system needs, from its release
+    /// ([`Event::Space`]); 10 GB until it is read.
+    pub space: Space,
 }
 
 /// A system's channel: its latest release, or its newest build of main.
@@ -1134,7 +1201,19 @@ impl Flow {
             (Some((_, mode)), None) => Some(*mode),
             _ => None,
         };
-        Ctx { options: self.options.clone(), at }
+        Ctx { options: self.options.clone(), at, space: self.space }
+    }
+
+    /// On the split screen: the split chosen against the space the system
+    /// needs. `below_recommended` is where a screen asks before going on.
+    pub fn space_check(&self) -> Option<SpaceCheck> {
+        let State::ChooseSplit { omarchy_gb, .. } = &self.state else { return None };
+        Some(SpaceCheck {
+            chosen_gb: *omarchy_gb,
+            minimum_gb: self.space.minimum_gb(),
+            recommended_gb: self.space.recommended_gb(),
+            below_recommended: self.space.below_recommended(*omarchy_gb),
+        })
     }
 
     /// The helper the split is (or would be) started with.
@@ -1155,7 +1234,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None }
+        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default() }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1431,6 +1510,10 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             // The launcher installs nothing: only what starts the device.
             let first: &[Asset] = if app == App::Launcher { &[Asset::Chain] } else { &assets::AT_START };
             out.extend(fetch(flow.assets.start(first)));
+            return (flow, out);
+        }
+        Event::Space(space) => {
+            flow.space = space;
             return (flow, out);
         }
         Event::Systems(list) => {
@@ -2208,6 +2291,8 @@ impl State {
 pub struct Ctx {
     pub options: Options,
     pub at: Option<UsbMode>,
+    /// The space the chosen system needs (its release).
+    pub space: Space,
 }
 
 /// [`update_with`] with the Options as they start and the device off USB.
@@ -2343,14 +2428,14 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // The installer was started again while the device still runs the
         // helper: pick up at the split.
         (S::Found { device, mode: UsbMode::Normal, .. }, E::IpadosReady { layout }) => {
-            let omarchy_gb = suggested_size(&layout);
+            let omarchy_gb = suggested_size(&layout, &ctx.space);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
         // An install system already running when the installer started (or
         // came back): continue by its phase (the install worker reads it).
         // Nothing planned yet: the account form, as after a boot.
         (S::Found { device, mode: UsbMode::Install, .. }, E::EnvReady { layout }) => {
-            if !layout.has_room() {
+            if !layout.has_room(&ctx.space) {
                 return (S::NotPrepared { device }, none());
             }
             let effects = if layout.outside.is_empty() { vec![Effect::PrepareInstall] } else { none() };
@@ -2431,13 +2516,13 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::HelperSignIn { device, .. } | S::HelperCode { device, .. }, E::SignedIn) => helper_setup(device),
         // The helper app answers: the same from here as with any helper.
         (S::HelperSteps { device } | S::HelperInstalling { device }, E::IpadosReady { layout }) => {
-            let omarchy_gb = suggested_size(&layout);
+            let omarchy_gb = suggested_size(&layout, &ctx.space);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
 
         // ---- Prepare ----
         (S::WaitingForIpados { device, .. }, E::IpadosReady { layout }) => {
-            let omarchy_gb = suggested_size(&layout);
+            let omarchy_gb = suggested_size(&layout, &ctx.space);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
         // The iPad left the temporary iPadOS for DFU (e.g. restarted into it):
@@ -2451,13 +2536,15 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (state @ S::ChooseSplit { .. }, E::Retry) => (state, vec![Effect::RefreshLayout]),
         (S::ChooseSplit { device, layout, omarchy_gb, .. }, E::Approve(approved)) => (S::ChooseSplit { device, layout, omarchy_gb, approved }, none()),
         (S::ChooseSplit { device, layout, omarchy_gb, approved: true }, E::Continue)
-            if omarchy_gb >= MIN_OMARCHY_GB && omarchy_gb <= layout.max_omarchy_gb() =>
+            // Below the release's recommendation it goes on too: the screens
+            // ask first (Flow::space_check); only below its minimum not.
+            if omarchy_gb >= ctx.space.minimum_gb() && omarchy_gb <= layout.max_omarchy_gb() =>
         {
             (S::Splitting { device, omarchy_gb, link: Link::Up, reopened: false, progress: None }, vec![Effect::StartSplit { omarchy_gb }])
         }
         (S::ChooseSplit { device, .. }, E::IpadosReady { layout }) => {
             // "Check again" after the user freed up space.
-            let omarchy_gb = suggested_size(&layout);
+            let omarchy_gb = suggested_size(&layout, &ctx.space);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
         (S::Splitting { device, omarchy_gb, reopened, progress, .. }, E::Detached { id }) if device.id == id => {
@@ -2600,7 +2687,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::CreateAccount { device, account, env, erase_approved, slow }, none())
         }
         (S::CreateAccount { device, account, erase_approved, .. }, E::EnvReady { layout }) => {
-            if !layout.has_room() {
+            if !layout.has_room(&ctx.space) {
                 return (S::NotPrepared { device }, none());
             }
             if !layout.outside.is_empty() && !erase_approved {
@@ -2943,14 +3030,14 @@ fn install_from_dfu(device: Device) -> (State, Vec<Effect>) {
 /// Where the divider starts: the existing split when there is one; else half
 /// the storage, leaving iPadOS what it uses plus [`SUGGESTED_BUFFER_GB`], and
 /// never below the minimum (within what fits at all).
-fn suggested_size(layout: &Layout) -> u32 {
+fn suggested_size(layout: &Layout, space: &Space) -> u32 {
     let max = layout.max_omarchy_gb();
     if layout.outside_gb() > 0 {
         return layout.outside_gb().min(max);
     }
     let half = layout.total_gb / 2;
     let leaving = layout.total_gb.saturating_sub(layout.ipados_kept_gb() + SUGGESTED_BUFFER_GB);
-    half.min(leaving).max(MIN_OMARCHY_GB).min(max)
+    half.min(leaving).max(space.minimum_gb()).min(max)
 }
 
 #[cfg(test)]

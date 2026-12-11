@@ -45,6 +45,14 @@ pub struct Release {
     pub cmdline: Option<String>,
     /// The root's package manager (`pacman` or `apk`), for its kernel package.
     pub base: String,
+    /// The least space the system installs in, its root partition (`minimum_bytes`
+    /// under `[install]`); the installer adds the boot partition. None: the
+    /// release declares none, and needs 10 GB in all (orchard
+    /// docs/distribution-contract.md, Space a system needs).
+    pub minimum_bytes: Option<u64>,
+    /// The space recommended for the system in all (`recommended_bytes`);
+    /// below it the installer asks before it goes on.
+    pub recommended_bytes: Option<u64>,
     pub root: Receipt,
     pub root_map: Receipt,
     /// The loaders the release was built with, where it names them: a
@@ -70,6 +78,11 @@ pub struct Release {
 }
 
 impl Release {
+    /// The least root partition: the declared minimum, or 10 GB in all.
+    pub fn root_floor(&self) -> u64 {
+        crate::install_plan::root_floor(self.minimum_bytes)
+    }
+
     /// Whether the release's root is a 32-bit one: the architecture it
     /// names, else its Cascadia loaders or a platform board `arm_board`
     /// calls 32-bit. One that names none of these is a 64-bit release.
@@ -247,6 +260,17 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
             Some(path.to_owned())
         }
     };
+    // Whole bytes; anything else is a release this installer can't trust to say it.
+    let bytes = |key: &str| -> Result<Option<u64>> {
+        match doc.get("install").and_then(|i| i.get(key)) {
+            None => Ok(None),
+            Some(value) => match value.as_integer() {
+                Some(n) if n > 0 => Ok(Some(n as u64)),
+                _ => Err(Error::new(Code::Format, format!("[install] {key} must be a positive number of bytes"))),
+            },
+        }
+    };
+    let (minimum_bytes, recommended_bytes) = (bytes("minimum_bytes")?, bytes("recommended_bytes")?);
     let base = doc
         .get("install")
         .and_then(|i| i.get("base"))
@@ -255,6 +279,8 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
         .to_owned();
     Ok(Release {
         base,
+        minimum_bytes,
+        recommended_bytes,
         account,
         cmdline,
         ready,
@@ -334,6 +360,22 @@ mod tests {
         assert!(rel.platforms.is_empty() && rel.install_tools.is_none() && rel.pongo.is_none());
         assert!(rel.install_tools().is_err());
         assert!(parse_release(&release(), "https://x/").unwrap().install_tools().is_ok());
+    }
+
+    /// The space the system needs, as `[install]` states it; a release
+    /// without it needs 10 GB in all.
+    #[test]
+    fn a_release_states_the_space_it_needs() {
+        let rel = parse_release(&release(), "https://x/").unwrap();
+        assert_eq!((rel.minimum_bytes, rel.recommended_bytes), (None, None));
+        assert_eq!(rel.root_floor() + crate::install_plan::BOOT_BYTES, 10_000_000_000);
+        let sized = release().replace("[install.account]", "[install]\n\"minimum_bytes\" = 6000000000\n\"recommended_bytes\" = 16000000000\n[install.account]");
+        let rel = parse_release(&sized, "https://x/").unwrap();
+        assert_eq!((rel.minimum_bytes, rel.recommended_bytes, rel.root_floor()), (Some(6_000_000_000), Some(16_000_000_000), 6_000_000_000));
+        for bad in ["0", "-1", "\"6 GB\"", "6.5"] {
+            let text = release().replace("[install.account]", &format!("[install]\n\"minimum_bytes\" = {bad}\n[install.account]"));
+            assert!(parse_release(&text, "https://x/").is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -32,7 +32,11 @@ the release. Each file is checked before it is used.
    `--split [GB]` resizes iPadOS first to make that space: with a number it
    is the system's size, without one it is asked. `--no-split` installs into
    the existing split. With a terminal and neither, the run offers both to
-   choose from. Resizing runs a helper in
+   choose from. How much the system needs is its release's: at least its
+   `minimum_bytes` plus a 512 MiB boot partition (10 GB in all for a release
+   that states none), and below its `recommended_bytes` the run asks
+   "This is less than the recommended N GB … Install anyway? (y/N)" before
+   it goes on (`--yes` answers it; without a terminal it goes on). Resizing runs a helper in
    iPadOS ([The helper that resizes](#the-helper-that-resizes)).
    On iPadOS 12 to 14 a system snapshot (iPadOS's update snapshot, or
    checkra1n's orig-fs) can keep APFS from shrinking far below its size
@@ -226,7 +230,8 @@ nothing of ours enters their boot ROM, and no helper runs in their iOS.
 - The install system starts behind m1n1's 32-bit build by the `ibss`
   route (the default), or through Cascadia's loader (`--autogo`).
 - The disk is iOS's, partitioned with LwVM. The system goes into free
-  space of at least 8 GiB, or replaces a Linux partition; nothing of iOS is
+  space of at least its release's minimum (10 GB less the boot partition
+  where it states none), or replaces a Linux partition; nothing of iOS is
   resized or touched, so the free space has to be there already.
 - The install adds two entries to the partition header: a boot partition
   of 512 MiB, which m1n1 starts the system from, and the root. The boot

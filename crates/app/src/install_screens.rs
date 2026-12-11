@@ -6,7 +6,7 @@ use crate::screens::{column, event_link, icon, paragraph, pressable, primary, se
 use crate::theme::*;
 use crate::Installer;
 use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px, Context, Div, FontWeight, MouseButton, SharedString};
-use orchard_flow::{Account, Event, Flow, Layout, Link, SnapshotOffer, State, MIN_OMARCHY_GB};
+use orchard_flow::{Account, Event, Flow, Layout, Link, SnapshotOffer, State};
 use std::time::Instant;
 
 /// The text column's width on the full-width split screens (960 − 2 × 72).
@@ -289,7 +289,8 @@ fn split_labels(ipados_gb: u32, omarchy_gb: u32) -> Div {
 enum OmarchyNote {
     None,
     Replaces,
-    Needs,
+    /// The least the system needs, in GB (its release).
+    Needs(u32),
 }
 
 /// The split bar: iPadOS (with its used part), the divider, Omarchy A.
@@ -314,7 +315,8 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
             .bg(c(fill))
             .child(div().flex_none().font_family(MONO).text_size(px(11.)).text_color(c(color)).whitespace_nowrap().child(label))
     };
-    let needs = matches!(note, OmarchyNote::Needs);
+    let needs = matches!(note, OmarchyNote::Needs(_));
+    let minimum_gb = if let OmarchyNote::Needs(gb) = note { gb } else { 0 };
     let ipados = div().h_full();
     // Not enough room (8.3): the Needed box keeps its label's width, and
     // iPadOS takes the rest of the bar.
@@ -337,7 +339,7 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
     omarchy = match note {
         OmarchyNote::None => omarchy,
         OmarchyNote::Replaces => omarchy.child(div().whitespace_nowrap().font_family(MONO).text_size(px(11.)).text_color(ca(0x1a1b26cc)).child("replaces existing Linux")),
-        OmarchyNote::Needs => omarchy,
+        OmarchyNote::Needs(_) => omarchy,
     };
     let needed = div()
         .h_full()
@@ -349,7 +351,7 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
         .bg(ca(RED << 8 | 0x14))
         .border_1()
         .border_color(ca(RED << 8 | 0x80))
-        .child(div().font_family(MONO).text_size(px(11.)).text_color(c(RED)).whitespace_nowrap().child(format!("needs {MIN_OMARCHY_GB} GB")));
+        .child(div().font_family(MONO).text_size(px(11.)).text_color(c(RED)).whitespace_nowrap().child(format!("needs {minimum_gb} GB")));
     // The divider, and its focus ring drawn last (above the gradient),
     // centred on the 4 px handle.
     let ring = draggable.is_some_and(|(_, ring)| ring);
@@ -512,7 +514,8 @@ pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuc
 /// whose box offers its way on.
 fn no_room(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Installer>) -> Div {
     let free = layout.max_omarchy_gb();
-    let mut subtitle = orchard_flow::for_device(&format!("{} needs at least {MIN_OMARCHY_GB} GB, and iPadOS can spare {free} GB right now.", sys())).to_owned();
+    let minimum = flow.space.minimum_gb();
+    let mut subtitle = orchard_flow::for_device(&format!("{} needs at least {minimum} GB, and iPadOS can spare {free} GB right now.", sys())).to_owned();
     if let Some(hint) = orchard_flow::no_room_hint(layout) {
         subtitle = format!("{subtitle} {hint}");
     }
@@ -522,7 +525,7 @@ fn no_room(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Installe
         .flex_col()
         .gap(px(22.))
         .child(header(orchard_flow::for_device("Not enough free space on your iPad"), subtitle, TITLE))
-        .child(div().w_full().flex().flex_col().gap(px(12.)).child(split_labels(layout.total_gb, 0)).child(split_bar(layout, 0., OmarchyNote::Needs, None, cx)));
+        .child(div().w_full().flex().flex_col().gap(px(12.)).child(split_labels(layout.total_gb, 0)).child(split_bar(layout, 0., OmarchyNote::Needs(minimum), None, cx)));
     if let Some(snapshot) = snapshot_box(layout, flow, seconds, cx) {
         col = col.child(snapshot);
     }
@@ -1562,7 +1565,13 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             installer.layout = Some(layout.clone());
             let seconds = installer.seconds();
             let flow = installer.flow.clone();
-            if layout.max_omarchy_gb() < MIN_OMARCHY_GB {
+            // Below the release's minimum no room; between it and its
+            // recommendation the split goes on as above it.
+            // TODO(space-confirm): once Henrik approves its design, Split
+            // storage asks first where flow.space_check() says
+            // below_recommended ("less than the recommended …, install
+            // anyway?"). It never refuses there.
+            if layout.max_omarchy_gb() < flow.space.minimum_gb() {
                 no_room(layout, &flow, seconds, cx).into_any_element()
             } else {
                 // While dragging, the window's own position; else the flow's.

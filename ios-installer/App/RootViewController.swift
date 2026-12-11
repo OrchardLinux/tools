@@ -483,6 +483,10 @@ final class RootViewController: UIViewController {
         guard let state = splitState(), let storage = current?.storage, !state.short else { return }
         if state.keeps { send("keep"); return }
         let split = { [weak self] in self?.send("split", ["ios_bytes": state.selected]); return }
+        // TODO(space-confirm): where state.selected is above the split view's
+        // recommended_max_ios_bytes, the system gets less than its release
+        // recommends: ask first ("less than the recommended …, install
+        // anyway?") once Henrik approves that screen's design. It never refuses.
         guard state.replaces else { split(); return }
         // I1.7
         openDialog(title: "Before splitting", body: "The partitions after \(os) are erased, and \(system) gets their space.",

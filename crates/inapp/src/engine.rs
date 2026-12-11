@@ -350,7 +350,8 @@ impl Engine {
             device_name: self.device_name(&prepared),
             supported: prepared.platform.is_some() && prepared.devicetree.is_some(),
             user: release.account_user.clone().unwrap_or_default(),
-            needed_bytes: flow::needed_bytes(sizes.0, sizes.1),
+            needed_bytes: flow::needed_bytes(sizes.0, sizes.1, release.minimum_bytes),
+            recommended_bytes: release.recommended_bytes,
             download_bytes: release.root.bytes - download::have(&self.config.cache, &release.root),
         }));
         if prepared.platform.is_none() || prepared.devicetree.is_none() {
@@ -515,6 +516,7 @@ impl Engine {
                 image_receipt: &prepared.release.root,
                 map: &assets.map,
                 layer_expanded: platform.layer.expanded_bytes.unwrap_or(0),
+                minimum_bytes: prepared.release.root_floor(),
                 kernel: match &assets.package {
                     Some(package) => Kernel::Package(package),
                     None => Kernel::Layer(&assets.layer),
