@@ -9,6 +9,34 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- A board that enters kDFU from its own jailbroken iOS (the iPhone 5)
+  is taken there by the installer and the launcher: kloader over SSH,
+  then the ibss route, asking for iOS's root password where no key
+  signs in. Orchard carries the kloader executable; the user only needs a
+  supported jailbreak with OpenSSH (`--ios-key`, `--ios-password-file`,
+  `--no-kloader`; `--kloader` overrides the embedded build).
+- With more than one Apple device on USB and none named, `orchard launch`
+  lists them (in iOS, DFU mode, recovery, Pongo, m1n1 or a running system)
+  and stops with exit code 5 without touching or locking any. Before, it
+  could take one phone out of iOS and hold another device's port while
+  another orchard used it. Name the device with `--ecid` or `--location`.
+- `--ecid` also takes the decimal number `ideviceinfo` prints.
+- A launch goes on from where the device is: from m1n1's proxy it starts
+  the entry, and with the installed system running a plain launch is done.
+  Where it can't go on, it restarts the device into its own system instead
+  of waiting for it, and entries that can't start are each named with
+  their problem instead of "Nothing to start". An install from m1n1's
+  proxy or a running system also restarts the device into iOS first.
+- On the iPhone 5, a launch sends a 32-bit m1n1 that starts its installed
+  system (the release's, kept for that device), chosen while the phone is
+  still in iOS.
+- `orchard kernel add`, `remove` and `list` put a development kernel and
+  its modules next to an installed system's own, as an extra boot entry
+  that `orchard launch --entry` starts; the system's own entries stay the
+  default.
+
 ## [0.4.9] - 2026-12-10
 
 ### Installer and launcher

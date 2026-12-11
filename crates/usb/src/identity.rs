@@ -174,6 +174,31 @@ impl Identity {
         })
     }
 
+    /// The unit id of a device whose USB serial is its hardware serial
+    /// number, as m1n1 gives it: the same 12 hex digits an Orchard system on
+    /// the unit puts in its `ID:` (`sha256("orchard-" + serial)`, see
+    /// orchard's boot/session/usb-identity), so the serial itself is never
+    /// shown. None for anything that is not a plain serial number.
+    pub fn unit_of_serial_number(serial: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let serial = serial.trim();
+        if !(8..=20).contains(&serial.len()) || !serial.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let digest = Sha256::digest(format!("orchard-{serial}").as_bytes());
+        Some(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// m1n1's serial: the unit's serial number, then (on Orchard's m1n1)
+    /// `ECID:<hex>` as iBoot writes it. Only the unit's id is kept of the
+    /// serial number.
+    pub fn from_m1n1(serial: &str) -> Identity {
+        let mut fields = serial.split_whitespace();
+        let unit = fields.next().and_then(Identity::unit_of_serial_number);
+        let ecid = fields.find_map(|f| f.strip_prefix("ECID:")).filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_hexdigit()));
+        Identity { unit, ecid: ecid.map(str::to_ascii_lowercase), ..Identity::default() }
+    }
+
     pub fn parse(serial: &str) -> Identity {
         let mut id = Identity::default();
         for field in serial.split_whitespace() {
@@ -206,6 +231,23 @@ impl Identity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m1n1s_serial_gives_the_unit_and_its_ecid() {
+        let id = Identity::from_m1n1("C39ABCDEFG12 ECID:1A2B3C4D5E");
+        assert_eq!(id.unit.as_deref(), Some("0895c8107f0a"));
+        assert_eq!(id.ecid.as_deref(), Some("1a2b3c4d5e"));
+        let upstream = Identity::from_m1n1("C39ABCDEFG12");
+        assert_eq!((upstream.unit.as_deref(), upstream.ecid), (Some("0895c8107f0a"), None));
+    }
+
+    #[test]
+    fn m1n1s_serial_number_gives_the_units_orchard_id() {
+        // printf 'orchard-%s' C39ABCDEFG12 | sha256sum | cut -c1-12
+        assert_eq!(Identity::unit_of_serial_number("C39ABCDEFG12").as_deref(), Some("0895c8107f0a"));
+        assert_eq!(Identity::unit_of_serial_number("BOARD:n42 ID:0123456789ab"), None);
+        assert_eq!(Identity::unit_of_serial_number("P-0"), None);
+    }
+
     use super::*;
 
     #[test]

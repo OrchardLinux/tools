@@ -79,6 +79,9 @@ pub fn shared_keys(build: &Build) -> Result<(String, String)> {
 /// `component-keys.json` for `platforms`, as CI publishes it.
 pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
     let (m1n1, tools) = shared_keys(build)?;
+    let mut m1n1_files = ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]
+        .map(str::to_owned).to_vec();
+    m1n1_files.extend(build.contract.m1n1_boards.iter().map(|b| format!("m1n1-armv7-{b}.macho")));
     let mut rows = serde_json::Map::new();
     for platform in platforms {
         rows.insert(
@@ -90,7 +93,7 @@ pub fn keys_document(build: &Build, platforms: &[String]) -> Result<Value> {
         "schema": 1,
         "platforms": rows,
         "shared": {
-            "m1n1": {"key": m1n1, "asset": "m1n1.bin", "files": ["m1n1.bin", "m1n1-idevice.macho", "monitor-stub.macho", "m1n1-armv7.macho"]},
+            "m1n1": {"key": m1n1, "asset": "m1n1.bin", "files": m1n1_files},
             "tools": {"key": tools, "asset": "tool-components.tar.gz"},
         },
     }))
@@ -291,6 +294,30 @@ pub fn m1n1_armv7(build: &Build) -> Result<Option<PathBuf>> {
         &|file, stage| crate::link_or_copy(file, &stage.join(FILE)),
     )?;
     Ok(entry.map(|e| e.join(FILE)))
+}
+
+/// The published 32-bit m1n1 for `board`: its own build where the dev
+/// build lists one (`m1n1-armv7-BOARD.macho`), else the generic one.
+pub fn m1n1_armv7_for(build: &Build, board: &str) -> Result<Option<PathBuf>> {
+    let file = format!("m1n1-armv7-{board}.macho");
+    let entry = published(
+        build,
+        &format!("m1n1-armv7-{board}-published"),
+        "32-bit m1n1",
+        &shared_keys(build)?.0,
+        &|keys| {
+            let mut entry = keys["shared"].get("m1n1")?.clone();
+            let files = entry["files"].as_array()?;
+            files.iter().any(|f| f == file.as_str()).then_some(())?;
+            entry["asset"] = json!(file);
+            Some(entry)
+        },
+        &|got, stage| crate::link_or_copy(got, &stage.join(&file)),
+    )?;
+    match entry {
+        Some(entry) => Ok(Some(entry.join(&file))),
+        None => m1n1_armv7(build),
+    }
 }
 
 /// The published static tools directory for this data's tool recipes, or

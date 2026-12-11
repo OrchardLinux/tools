@@ -669,6 +669,7 @@ mod tests {
             address: 1,
             product: None,
             identity: orchard_usb::Identity { ecid: ecid.map(str::to_owned), ..Default::default() },
+            approval_pending: false,
         }
     }
 

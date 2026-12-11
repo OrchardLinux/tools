@@ -113,6 +113,8 @@ struct Shortcut {
     bootargs: Option<String>,
     #[serde(default)]
     firmware: bool,
+    /// An m1n1 built with this project.
+    m1n1: Option<PathBuf>,
     /// Cascadia's loader, for the autogo route.
     loader: Option<PathBuf>,
 }
@@ -329,6 +331,25 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if !autogo && route.ends.as_deref() != Some("m1n1") {
         return Err(Error::new(Code::Unsupported, format!("run starts m1n1 or Cascadia's loader; the {} route ends elsewhere", route.name)));
     }
+    let file_at = match file_at {
+        None if !explicit && release.is_none() => Some(shortcut(directory, board.platform.as_deref())?),
+        at => at,
+    };
+    let file = match file_at {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).context(path.display())?;
+            let file: Shortcut = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+            Some((file, path))
+        }
+        None => None,
+    };
+    let built_m1n1 = file.as_ref().and_then(|(file, path)| {
+        Some(path.parent()?.join(file.m1n1.as_ref()?))
+    });
+    let local_m1n1 = match local_m1n1 {
+        Some(loader) => Some(loader),
+        None => built_m1n1.as_deref().map(read).transpose()?,
+    };
     if autogo && (local_m1n1.is_some() || args.proxy || args.bare) {
         return Err(invalid("this route starts Linux with Cascadia's loader: --m1n1, --proxy and --bare are for the routes that end in m1n1"));
     }
@@ -351,19 +372,10 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     }
 
     // The Linux to boot: the options, and the build's file where one is named.
-    let file_at = match file_at {
-        None if !explicit && release.is_none() => Some(shortcut(directory, board.platform.as_deref())?),
-        at => at,
+    let wanted = match file {
+        Some((file, path)) => wanted(args, Some((file, &path)))?,
+        None => wanted(args, None)?,
     };
-    let file = match file_at {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path).context(path.display())?;
-            let file: Shortcut = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
-            Some((file, path))
-        }
-        None => None,
-    };
-    let wanted = wanted(args, file.as_ref().map(|(file, path)| (Shortcut { kernel: file.kernel.clone(), dtb: file.dtb.clone(), initramfs: file.initramfs.clone(), bootargs: file.bootargs.clone(), firmware: file.firmware, loader: file.loader.clone() }, path.as_path())))?;
     let kernel = wanted.as_ref().map(|w| read(&w.kernel)).transpose()?;
     let dtbs = wanted.as_ref().map_or(Ok(Vec::new()), |w| w.dtbs.iter().map(|path| read(path)).collect::<Result<Vec<_>>>())?;
     let mut initramfs = wanted.as_ref().map(|w| read(&w.initramfs)).transpose()?.unwrap_or_default();

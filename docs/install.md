@@ -128,7 +128,13 @@ newer release is out.
   or later, or 12 to 14; `--ios VERSION` answers that.
 - **In pwned DFU mode**: the install comes next. With `--split` the run asks
   for a normal restart first, since resizing needs iPadOS.
-- **Running Linux, or in a loader**: the run says how to restart it normally
+- **Waiting in m1n1's proxy** (where a start ended): the run restarts it
+  into its own system and goes on from there.
+- **Running the installed system**: the run restarts it into its own system
+  first (`sudo systemctl reboot` over SSH, as the user the install let this
+  computer sign in as; at a terminal sudo may ask that user's password) and
+  goes on from there. Where that fails it ends with the reason.
+- **In another loader** (Pongo): the run says how to restart it normally
   and goes on once it runs iPadOS.
 - **A device that needs a board of its own to start** (iPhone XR and the
   other A12 devices): the run says so, and later waits for the
@@ -233,11 +239,51 @@ nothing of ours enters their boot ROM, and no helper runs in their iOS.
   system cannot have its firmware made yet: their IMG3 kernel and encrypted
   disk image are not read yet (TODO.md), and the install stops there.
 
+### kDFU from the device's own iOS
+
+A board whose data enters it by kDFU (`[boot] entries = ["kdfu"]`, such as
+the iPhone 5) is taken there from its own jailbroken iOS: connect it running
+iOS, unlocked, with OpenSSH installed. The run signs in over the cable as
+root (port 22 through usbmuxd, with the system's `ssh`), copies kloader and
+the board's patched iBSS (the `ibss.raw` that `fw build` makes) to `/tmp`,
+and starts kloader. kloader schedules RTC wakes first (12 s to 7 min ahead;
+the phone stays dark after its sleep until one comes) and then starts the
+iBSS. The phone leaves iOS within seconds and shows up in kDFU 12 to 100 s
+later; the run waits up to 10 minutes, then goes on as from pwned DFU mode.
+The same holds for `launch`.
+
+- Right after iOS starts, the phone is on USB before the jailbreak has
+  started its SSH server: the run says "Waiting for iOS's SSH server" and
+  waits up to 90 s for it. Only then does it end the try with the advice to
+  install OpenSSH from Cydia.
+- The sign-in tries a key first: `--ios-key FILE` (or `ORCHARD_IOS_KEY`),
+  Orchard's key for this computer, and ssh's own. Then iOS's root password:
+  `--ios-password-file FILE` (or `-` for the next line of stdin, after the
+  account's), `--ios-password PASSWORD`, else `alpine`, iOS's default. Only
+  when iOS turns that down is the password asked; without a terminal the
+  run then ends with exit status 5.
+- Orchard carries the kloader copied to the device: Orchard's reproducible
+  build of winocm's and xerub's kloader (GPL-2.0-or-later) with the wake
+  patch. `--kloader FILE` or `ORCHARD_KLOADER` (the file, or the folder
+  `ios-kloader/build.sh` built it into) overrides the embedded build for
+  development.
+- `--no-kloader` leaves it to you: the run waits for the device in kDFU.
+- Where iOS still holds the whole disk, `--split` is the consent to shrink
+  iOS's Data to 3 GiB first: over the same sign-in, `--ios-resize FILE` (or
+  `ORCHARD_IOS_RESIZE`), the `resize-hfs-n42` helper, shrinks the filesystem
+  and checks it, and only then does the install system release Data's tail.
+  A Data that is shrunk already is checked again the same way; without the
+  helper such a disk is refused.
+- When it comes back in iOS instead, or not at all, the run says why; in a
+  terminal `r` tries again with the device in iOS.
+
 ## How the device is entered
 
 A **boot route** takes the device from DFU mode to the install system. Which
 routes a device has follows from its chip, by `routes.toml` in the board
-data; the first that fits is taken.
+data; the first that fits is taken. A route the data marks `named = true`,
+for the whole route or for a chip's fit, is taken there only when asked
+for (`--boot ROUTE` or its short form, such as `--palera1n`).
 
 | Route | Is |
 | --- | --- |

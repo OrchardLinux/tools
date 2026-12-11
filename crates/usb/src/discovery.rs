@@ -20,6 +20,10 @@ pub struct Device {
     pub product: Option<String>,
     #[serde(flatten)]
     pub identity: Identity,
+    /// macOS holds the device back until someone clicks Allow on its
+    /// accessory prompt: it is listed, but can't be opened yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_pending: bool,
 }
 
 /// Lists devices. The host implementation uses USB; tests supply their own.
@@ -57,11 +61,19 @@ pub fn list() -> Result<Vec<Device>, Error> {
                 product: info.product_string().map(str::to_owned),
                 identity: match (mode, info.serial_number()) {
                     (Mode::Normal, Some(serial)) => Identity::from_udid(serial),
+                    (Mode::M1n1, Some(serial)) => Identity::from_m1n1(serial),
                     (_, serial) => serial.map(Identity::parse).unwrap_or_default(),
                 },
+                approval_pending: false,
             })
         })
         .collect();
+    #[cfg(target_os = "macos")]
+    for held in crate::serial_port::registry::read().map(|r| crate::serial_port::registry::held_back(&r)).unwrap_or_default() {
+        if !found.iter().any(|d| d.location == held.location) {
+            found.push(held);
+        }
+    }
     found.sort_by(|a, b| a.location.cmp(&b.location));
     Ok(found)
 }

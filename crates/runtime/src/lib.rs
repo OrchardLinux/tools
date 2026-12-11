@@ -21,7 +21,9 @@ pub mod exec;
 pub mod flags;
 pub mod handoff;
 pub mod ibss;
+pub mod kloader;
 pub mod install;
+pub mod installed;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
 mod leftovers;
@@ -89,7 +91,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         // Board data older than routes.toml: palera1n, as it was.
         if !routes::present(catalog) {
             let any = vec![(Version(0, 0, 0), None)];
-            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n] });
+            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false });
         }
         let all = routes::read(catalog).ok()?;
         let version = |v: &routes::Version| Version::parse(&v.to_string());
@@ -125,10 +127,17 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 Some(Access { helper, versions })
             })
             .collect();
-        let boot = all
+        // In preference order: the chip's default routes first, then those
+        // it takes only when asked for (`--palera1n` on a board whose
+        // default is ibss), which a start may still name.
+        let (asked, default): (Vec<_>, Vec<_>) = all
             .offers(Kind::Boot, &chip, None)
             .into_iter()
             .filter(|offer| !offer.route.named && !on_chip(offer.route).is_empty())
+            .partition(|offer| offer.route.asked_only(&chip));
+        let boot = default
+            .into_iter()
+            .chain(asked)
             .filter_map(|offer| match offer.route.name.as_str() {
                 "palera1n" => Some(Start::Palera1n),
                 "checkra1n" => Some(Start::Checkra1n),
@@ -136,7 +145,9 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 _ => None,
             })
             .collect();
-        Some(Routes { access, boot })
+        // Entered from its own jailbroken iOS (kloader), where the board says so.
+        let kdfu = board.entries.iter().any(|e| e == "kdfu");
+        Some(Routes { access, boot, kdfu })
     };
     let routes = read().unwrap_or_default();
     READ.lock().expect("routes lock").insert(board.name.clone(), routes.clone());
@@ -185,7 +196,7 @@ pub fn layout(product: &str) -> (Model, Sequence) {
 }
 
 /// The one device a run is for, named by the person: its ECID, the USB port
-/// it is at, or both. Every other device is one too many.
+/// it is at, or both. Other connected devices are outside this run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Only {
     pub ecid: Option<String>,
@@ -193,15 +204,19 @@ pub struct Only {
 }
 
 impl Only {
+    pub(crate) fn at_requested_port(&self, usb: &orchard_usb::Device) -> bool {
+        self.location.as_deref().is_none_or(|location| usb.location == location)
+    }
+
     /// Whether a listed device is the named one; `ecid` is what is known of
     /// its ECID. A device that has not told its ECID yet is not it yet.
     pub fn is(&self, usb: &orchard_usb::Device, ecid: Option<&str>) -> bool {
-        let at = self.location.as_deref().is_none_or(|location| usb.location == location);
         let named = match self.ecid.as_deref() {
-            Some(wanted) => ecid.is_some_and(|known| ecid_key(known) == ecid_key(wanted)),
+            // Typed in hex, or in decimal as ideviceinfo prints it.
+            Some(wanted) => ecid.is_some_and(|known| orchard_usb::ecid_named(known, wanted)),
             None => true,
         };
-        at && named
+        self.at_requested_port(usb) && named
     }
 }
 
@@ -511,6 +526,8 @@ mod tests {
         assert!(only(None, Some("0x1100000")).is(&device, None));
         assert!(!only(None, Some("0x1200000")).is(&device, ecid.as_deref()));
         assert!(!only(Some("ab"), Some("0x1200000")).is(&device, ecid.as_deref()));
+        let other_port = usb_at(orchard_usb::Mode::Normal, "", "0x2100000");
+        assert!(!only(None, Some("0x100000")).at_requested_port(&other_port));
         assert!(Only::default().is(&device, None));
     }
 
@@ -591,6 +608,7 @@ mod tests {
 
     fn usb_at(mode: orchard_usb::Mode, serial: &str, location: &str) -> orchard_usb::Device {
         orchard_usb::Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),
@@ -631,6 +649,16 @@ mod tests {
     fn ecids_compare_without_padding() {
         assert_eq!(ecid_key("0011223344556677"), ecid_key("11223344556677"));
         assert_eq!(ecid_key("0x1A2B"), "1a2b");
+    }
+
+    #[test]
+    fn a_named_ecid_may_be_typed_in_decimal() {
+        // Made up: 0x5f6e7d8c9b, as ideviceinfo prints it.
+        let only = Only { ecid: Some("409875614875".into()), location: None };
+        let phone = usb(orchard_usb::Mode::Normal, "2222222222222222222222222222222222222222");
+        assert!(only.is(&phone, Some("0000005f6e7d8c9b")));
+        assert!(!only.is(&phone, Some("0000005f6e7d8c9c")));
+        assert!(!only.is(&phone, None), "a device that has not told its ECID is not it yet");
     }
 
     #[test]

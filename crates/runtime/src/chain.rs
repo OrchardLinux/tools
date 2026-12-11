@@ -98,6 +98,14 @@ fn given_m1n1(executor: &Executor, ibss: bool) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// A 32-bit board's Mach-O from the distribution release. There is no
+/// generic fallback here: N42's early setup is board-specific.
+pub(crate) fn release_m1n1_armv7(executor: &Executor, board: &str) -> Result<Option<Vec<u8>>> {
+    let release = executor.release_for(board)?;
+    let Some(receipt) = release.m1n1_armv7_for(board) else { return Ok(None) };
+    Ok(Some(std::fs::read(executor.download(receipt)?)?))
+}
+
 /// The install payload behind `m1n1`: its plain build for Pongo, its Mach-O
 /// build for a patched iBoot.
 fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<Vec<u8>> {
@@ -853,6 +861,9 @@ pub fn start_m1n1(executor: &Executor, device: &Device) -> Result<orchard_usb::D
     let ibss = executor.boot_route(&device.board)?.name == "ibss";
     let given = given_m1n1(executor, ibss)?;
     if ibss {
+        // A 32-bit board: the m1n1 that starts its installed system.
+        let chosen = crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Launch)?.map(|(m1n1, _)| m1n1);
+        let given = chosen.or(given);
         let _handoff = crate::handoff::begin();
         crate::ibss::start(executor, &mut session, &device.board, None, |m1n1| Ok(given.unwrap_or_else(|| m1n1.to_vec())))?;
     } else {
@@ -882,7 +893,15 @@ pub fn boot_install_env(executor: &Executor, device: &Device) -> Result<()> {
 pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, device: &Device) -> Result<()> {
     let route = executor.boot_route(&device.board)?;
     if route.name == "ibss" {
-        let given = given_m1n1(executor, true)?;
+        let given = match given_m1n1(executor, true)? {
+            Some(given) => Some(given),
+            // On a 32-bit board the release's build, kept for the device:
+            // the one that starts the system this installs.
+            None => match crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Install)? {
+                Some((m1n1, _)) => Some(m1n1),
+                None => release_m1n1_armv7(executor, &device.board)?,
+            },
+        };
         let _handoff = crate::handoff::begin();
         return crate::ibss::start(executor, session, &device.board, None, |m1n1| payload_behind(executor, device, given.as_deref().unwrap_or(m1n1)));
     }

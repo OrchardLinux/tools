@@ -8,6 +8,7 @@ pub mod dfu;
 pub mod fw;
 pub mod host;
 pub mod install;
+pub mod kernel;
 pub mod m1n1;
 pub mod pongo;
 pub mod recovery;

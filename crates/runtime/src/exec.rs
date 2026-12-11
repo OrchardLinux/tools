@@ -284,6 +284,11 @@ impl Executor {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
+                if let Some(board) = board {
+                    if let Some(loader) = rel.m1n1_armv7_for(board) {
+                        self.download(loader)?;
+                    }
+                }
                 self.download(rel.install_tools()?).map(drop)
             }
             Asset::Firmware => {
@@ -748,6 +753,11 @@ impl Executor {
         let index = if path.is_dir() { path.join("index.toml") } else { path };
         *self.index.lock().expect("index lock") = format!("file://{}", index.display());
         Ok(self)
+    }
+
+    /// Whether this run reads a release (a stamp, --index or a local build).
+    pub fn has_index(&self) -> bool {
+        !self.index().is_empty()
     }
 
     /// The current release, read once from the index.

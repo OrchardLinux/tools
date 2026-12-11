@@ -15,9 +15,18 @@ pub struct Selector {
 
 impl Selector {
     pub fn matches(&self, d: &Device) -> bool {
-        let ecid = self.ecid.as_deref().map(normalize_ecid);
-        ecid.is_none_or(|e| d.identity.ecid.as_deref().map(normalize_ecid) == Some(e))
-            && self.location.as_ref().is_none_or(|l| *l == d.location)
+        self.matches_with(d, crate::units::unit_of)
+    }
+
+    /// As [`Selector::matches`], with `unit_of` giving the unit an ECID
+    /// belongs to: a device that names no ECID (m1n1, an Orchard system)
+    /// matches by that unit.
+    pub fn matches_with(&self, d: &Device, unit_of: impl Fn(&str) -> Option<String>) -> bool {
+        // Typed in hex, or in decimal as ideviceinfo prints it.
+        self.ecid.as_deref().is_none_or(|typed| match d.identity.ecid.as_deref() {
+            Some(own) => orchard_usb::ecid_named(own, typed),
+            None => d.identity.unit.is_some() && orchard_usb::ecid_keys(typed).iter().any(|key| d.identity.unit == unit_of(&normalize_ecid(key))),
+        }) && self.location.as_ref().is_none_or(|l| *l == d.location)
             && self.mode.is_none_or(|m| m == d.mode)
     }
 }
@@ -25,6 +34,7 @@ impl Selector {
 /// All devices that match.
 pub fn matching(discovery: &mut impl Discovery, selector: &Selector) -> Result<Vec<Device>> {
     let devices = discovery.list().map_err(usb::error)?;
+    crate::units::learn(&devices);
     Ok(devices
         .into_iter()
         .filter(|d| selector.matches(d))
@@ -94,6 +104,24 @@ mod tests {
     use super::*;
     use orchard_usb::Identity;
 
+    #[test]
+    fn an_ecid_finds_its_unit_in_m1n1_and_nothing_else() {
+        let unit = |e: &str| (e == normalize_ecid("1a2b3c4d5e")).then(|| "0895c8107f0a".to_owned());
+        let selector = Selector { ecid: Some("1a2b3c4d5e".into()), ..Selector::default() };
+        let m1n1 = |id: &str| Device {
+            mode: Mode::M1n1,
+            system: None,
+            location: "0x2100000".into(),
+            address: 0,
+            product: None,
+            identity: Identity { unit: Some(id.into()), ..Identity::default() },
+            approval_pending: false,
+        };
+        assert!(selector.matches_with(&m1n1("0895c8107f0a"), unit));
+        assert!(!selector.matches_with(&m1n1("111111111111"), unit));
+        assert!(!Selector { ecid: Some("99".into()), ..Selector::default() }.matches_with(&m1n1("0895c8107f0a"), unit));
+    }
+
     struct Fake(Vec<Device>);
 
     impl Discovery for Fake {
@@ -104,6 +132,7 @@ mod tests {
 
     fn device(location: &str, mode: Mode, ecid: &str) -> Device {
         Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),
@@ -135,6 +164,9 @@ mod tests {
             ecid: Some("0xAB".into()),
             ..Selector::default()
         };
+        assert_eq!(one(&mut two(), &s).unwrap().location, "0x200000");
+        // 0xab in decimal, as ideviceinfo prints a UniqueChipID.
+        let s = Selector { ecid: Some("171".into()), ..Selector::default() };
         assert_eq!(one(&mut two(), &s).unwrap().location, "0x200000");
     }
 

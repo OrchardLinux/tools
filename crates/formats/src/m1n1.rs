@@ -57,7 +57,9 @@ pub fn is_macho_arm(m1n1: &[u8]) -> bool {
 }
 
 fn word(bytes: &[u8], at: usize) -> Result<u32> {
-    let four = bytes.get(at..at + 4).ok_or(Error("m1n1's Mach-O header is cut short"))?;
+    let four = bytes
+        .get(at..at + 4)
+        .ok_or(Error("m1n1's Mach-O header is cut short"))?;
     Ok(u32::from_le_bytes(four.try_into().expect("4 bytes")))
 }
 
@@ -66,7 +68,10 @@ fn word(bytes: &[u8], at: usize) -> Result<u32> {
 /// build leaves it empty at the end of the file.
 fn last_segment(macho: &[u8]) -> Result<usize> {
     let commands = word(macho, 16)? as usize;
-    let end = 28usize.checked_add(word(macho, 20)? as usize).filter(|end| *end <= macho.len()).ok_or(Error("m1n1's Mach-O header is cut short"))?;
+    let end = 28usize
+        .checked_add(word(macho, 20)? as usize)
+        .filter(|end| *end <= macho.len())
+        .ok_or(Error("m1n1's Mach-O header is cut short"))?;
     let mut at = 28;
     for _ in 0..commands {
         let size = word(macho, at + 4)? as usize;
@@ -76,9 +81,12 @@ fn last_segment(macho: &[u8]) -> Result<usize> {
         let name = macho.get(at + 8..at + 24).unwrap_or_default();
         if word(macho, at)? == LC_SEGMENT && size >= 56 && name.starts_with(b"__LAST\0") {
             let empty = word(macho, at + 28)? == 0 && word(macho, at + 36)? == 0;
-            let at_end = word(macho, at + 32)? as usize == macho.len() && word(macho, at + 24)? as usize % PAGE == 0;
+            let at_end = word(macho, at + 32)? as usize == macho.len()
+                && word(macho, at + 24)? as usize % PAGE == 0;
             if !empty || !at_end {
-                return Err(Error("m1n1 already carries a payload, or is not as orchard builds it"));
+                return Err(Error(
+                    "m1n1 already carries a payload, or is not as orchard builds it",
+                ));
             }
             return Ok(at);
         }
@@ -87,11 +95,16 @@ fn last_segment(macho: &[u8]) -> Result<usize> {
     Err(Error("m1n1 has no __LAST segment for a payload"))
 }
 
-/// The 32-bit build with `payload` behind it, its last segment sized to it;
-/// eight zero bytes end the payload.
+/// The 32-bit build with `payload` behind it, its last segment sized to it.
+/// The old iBEC loads this segment reliably only when both the file and the
+/// segment size are page aligned, as in the hardware-proven N42 packer.
 fn behind_arm(macho: &[u8], payload: &[&[u8]]) -> Result<Vec<u8>> {
     let at = last_segment(macho)?;
-    let size = payload.iter().map(|p| p.len()).sum::<usize>() + 8;
+    let size = payload
+        .iter()
+        .map(|p| p.len())
+        .sum::<usize>()
+        .next_multiple_of(PAGE);
     if macho.len() + size > MAX_IMAGE {
         return Err(Error("the image would be larger than 128 MiB"));
     }
@@ -99,8 +112,8 @@ fn behind_arm(macho: &[u8], payload: &[&[u8]]) -> Result<Vec<u8>> {
     for part in payload {
         image.extend_from_slice(part);
     }
-    image.extend_from_slice(&[0; 8]);
-    image[at + 28..at + 32].copy_from_slice(&(size.next_multiple_of(PAGE) as u32).to_le_bytes());
+    image.resize(macho.len() + size, 0);
+    image[at + 28..at + 32].copy_from_slice(&(size as u32).to_le_bytes());
     image[at + 36..at + 40].copy_from_slice(&(size as u32).to_le_bytes());
     Ok(image)
 }
@@ -121,7 +134,10 @@ pub fn kernel_image_arm(macho: &[u8]) -> Result<Vec<u8>> {
         }
         Err(_) => macho,
     };
-    Ok(crate::img3::unsigned(b"krnl", &crate::lzss::compress(macho)?))
+    Ok(crate::img3::unsigned(
+        b"krnl",
+        &crate::lzss::compress(macho)?,
+    ))
 }
 
 /// Puts the payload behind `m1n1`. The 64-bit Mach-O build's payload ends
@@ -264,14 +280,26 @@ mod tests {
         let macho = macho_arm();
         let tree = dtb(40);
         let dtbs = [tree.as_slice()];
-        let payload = Payload { logo: None, bootargs: Some("a=b"), dtbs: &dtbs, kernel: b"zImag", initramfs: Some(b"cpio") };
+        let payload = Payload {
+            logo: None,
+            bootargs: Some("a=b"),
+            dtbs: &dtbs,
+            kernel: b"zImag",
+            initramfs: Some(b"cpio"),
+        };
         let image = pack(&macho, &payload).unwrap();
-        // Variables, tree, kernel padded to 4, tag and size, archive, 8 zeros.
-        let size = "chosen.bootargs=a=b\n".len() + 40 + 8 + INITRAMFS_TAG.len() + 4 + 4 + 8;
+        // Variables, tree, kernel padded to 4, tag and size, archive, then
+        // zero padding through the end of the page-sized segment.
+        let logical = "chosen.bootargs=a=b\n".len() + 40 + 8 + INITRAMFS_TAG.len() + 4 + 4;
+        let size = logical.next_multiple_of(PAGE);
         assert_eq!(image.len(), macho.len() + size);
         assert_eq!(word(&image, 28 + 28).unwrap() as usize, PAGE);
         assert_eq!(word(&image, 28 + 36).unwrap() as usize, size);
-        assert!(image.ends_with(&[b'c', b'p', b'i', b'o', 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(
+            &image[macho.len() + logical - 4..macho.len() + logical],
+            b"cpio"
+        );
+        assert!(image[macho.len() + logical..].iter().all(|&b| b == 0));
         // Packed once: a second payload is refused.
         assert!(pack(&image, &payload).is_err());
 
@@ -282,10 +310,17 @@ mod tests {
         let parsed = crate::img3::Image::parse(&wrapped).unwrap();
         let (plain, _) = crate::lzss::decompress(&parsed.decode(None).unwrap(), 1 << 20).unwrap();
         assert_eq!(plain, image);
-        // m1n1 alone gets the end of an empty payload.
+        // m1n1 alone keeps its empty __LAST segment.
         let alone = kernel_image_arm(&macho).unwrap();
-        let (plain, _) = crate::lzss::decompress(&crate::img3::Image::parse(&alone).unwrap().decode(None).unwrap(), 1 << 20).unwrap();
-        assert_eq!(plain.len(), macho.len() + 8);
+        let (plain, _) = crate::lzss::decompress(
+            &crate::img3::Image::parse(&alone)
+                .unwrap()
+                .decode(None)
+                .unwrap(),
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(plain.len(), macho.len());
         assert!(kernel_image_arm(&MACHO_ARM64).is_err());
     }
 
