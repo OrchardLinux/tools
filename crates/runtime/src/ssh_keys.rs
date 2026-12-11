@@ -120,7 +120,8 @@ pub fn keys(cache: &Path) -> Result<Vec<String>> {
         }
     };
     add(&identity(cache)?.with_extension("pub"));
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    let homes = std::env::var_os("HOME").map(PathBuf::from).into_iter().chain(sudo_home());
+    for home in homes {
         for name in ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"] {
             add(&home.join(".ssh").join(name));
         }
@@ -129,6 +130,34 @@ pub fn keys(cache: &Path) -> Result<Vec<String>> {
         return Err(Error::new(Code::NotFound, "this computer has no SSH key to import"));
     }
     Ok(out)
+}
+
+/// The home of the user who started orchard with sudo, when it runs as root
+/// for them: their keys are imported too, so plain `ssh` as that user signs
+/// in, not only root.
+#[cfg(unix)]
+fn sudo_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let user = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root")?;
+    let name = std::ffi::CString::new(user).ok()?;
+    // SAFETY: a valid C string; the returned entry is read before any other
+    // passwd call.
+    let entry = unsafe { libc::getpwnam(name.as_ptr()) };
+    if entry.is_null() {
+        return None;
+    }
+    // SAFETY: pw_dir of a returned entry is a valid C string.
+    let dir = unsafe { std::ffi::CStr::from_ptr((*entry).pw_dir) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()))).filter(|d| d.is_dir())
+}
+
+#[cfg(not(unix))]
+fn sudo_home() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]
