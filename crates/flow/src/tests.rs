@@ -2009,7 +2009,7 @@ fn the_offer_does_not_depend_on_the_room() {
     // (The device word follows the device: other tests change it.)
     assert!(body.ends_with(" then starts without it. It can't be brought back."), "{body}");
     assert!(!body.contains("GB"), "{body}");
-    assert_eq!(snapshot_title(&roomy), "System snapshot holds 19 GB");
+    assert_eq!(snapshot_title(&roomy), "A system snapshot holds at least 19 GB");
     assert_eq!(snapshot_layout(false).snapshot_offer().map(|(_, o)| o), Some(SnapshotOffer::RestartAndRemove));
     // Neither removable nor run from: still shown, with the engine's reason.
     let kept = Layout {
