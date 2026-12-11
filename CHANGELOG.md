@@ -20,6 +20,26 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   firmware takes 66 MB, where its caches alone were 750 MB. `orchard fw
   build` says how much it downloaded.
 
+### Installer and launcher
+
+- When the iPad restarts while iPadOS is shrinking for the storage split, the
+  installer no longer waits forever: it finds the iPad back in iPadOS without
+  its helper, says so ("Next, finish the split"), gets the helper going again
+  by the way that works for that iPad (through DFU mode with palera1n or
+  checkra1n, or by opening the Orchard Installer app with Dopamine or
+  Amethyst, A12 and A13 included) and continues at the size the user
+  approved, without asking again. After two restarts at the same point it
+  stops and says so; where 10 GB or more are already free it offers to
+  install Omarchy A in that space. The iPad keeps the record of the split
+  (any computer sees the same), and its panic reports go into the run log.
+  The terminal installer does the same.
+- The terminal installer says why a split was refused and asks again,
+  instead of waiting without a word. An iPad restarted after "Restart your
+  iPad, then try again" is found again instead of the split screen waiting
+  for it, an iPad whose split is still running is never sent into recovery
+  mode when the installer is opened again (checkra1n), and a helper that
+  starts a second time in one run gets its storage shown.
+
 ## [0.4.11] - 2026-12-11
 
 ### Installer and launcher

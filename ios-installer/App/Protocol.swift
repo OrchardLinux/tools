@@ -52,6 +52,8 @@ struct InstallerView: Codable, Equatable {
         var elapsedSeconds: Double
         var reconnecting: Bool
         var progress: SplitProgress?
+        /// I2.4: it continues a split the device's restart interrupted.
+        var continuing: Bool? = nil
     }
     struct Account: Codable, Equatable {
         var user: String
@@ -83,6 +85,12 @@ struct InstallerView: Codable, Equatable {
     var installing: Installing?
     var installed: Installed?
     var failed: Failed?
+    /// I2.5: stopped after the device restarted twice at one step of the shrink.
+    struct SplitStopped: Codable, Equatable {
+        var message: String
+        var detail: String?
+    }
+    var splitStopped: SplitStopped?
 
     static func decode(_ object: Any) -> InstallerView? {
         guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }

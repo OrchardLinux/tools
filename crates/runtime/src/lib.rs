@@ -4,6 +4,8 @@
 //! [`orchard_flow::Event::Detached`]. Discovery only lists devices; nothing is
 //! opened or sent. Effects are carried out by executors added one at a time.
 pub mod access_checkra1n;
+pub mod afc;
+pub mod split_check;
 pub mod access_dopamine;
 pub mod autogo;
 pub mod busy;

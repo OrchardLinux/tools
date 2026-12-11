@@ -108,7 +108,7 @@ swiftc -parse-as-library -emit-library -static -emit-module -module-name ResizeD
 clang -c Helper/native.c -o "$work/native.o"
 swiftc -I "$work" -I "$resize/Sources/NativeSystem/include" -L "$work" -lResizeDevice -lResizeCore \
   "$work/NativeSystem.o" "$work/native.o" -framework IOKit -framework CoreFoundation -framework MobileCoreServices \
-  Helper/main.swift -Xlinker -rpath -Xlinker /usr/libexec/orchard-companion/Frameworks -o "$out/orchard-companion"
+  Helper/main.swift Helper/SplitCopy.swift -Xlinker -rpath -Xlinker /usr/libexec/orchard-companion/Frameworks -o "$out/orchard-companion"
 
 # The entry program.
 clang Entry/entry.c -o "$out/orchard-companion-entry"

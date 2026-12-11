@@ -88,6 +88,10 @@ pub enum ScreenKind {
     SplittingReopened,
     Reconnect,
     SplitDone,
+    /// 8.16 / 8.17: the split a restart interrupted, by the helper in effect.
+    SplitInterrupted,
+    /// 8.19 / 8.19b: stopped after restarts at the same step.
+    SplitStopped,
     /// A round into DFU mode: the device restarting into recovery mode,
     /// then the guided run from there.
     DfuAgain,
@@ -226,6 +230,9 @@ fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView,
         S::Splitting { reopened: true, .. } => (lit(m, G::Spinner), ScreenKind::SplittingReopened),
         S::Splitting { .. } => (lit(m, G::Spinner), ScreenKind::Splitting),
         S::SplitDone { .. } => (DeviceView { visible: false, ..lit(m, G::None) }, ScreenKind::SplitDone),
+        // As Found: the device found running iPadOS, with what comes next.
+        S::SplitInterrupted { .. } => (lit(m, G::Check), ScreenKind::SplitInterrupted),
+        S::SplitStopped { .. } => (error(m, G::Alert), ScreenKind::SplitStopped),
         // In recovery mode: the guided run. Its waves only while it waits
         // for Start; the buttons' glow follows the run (the app's).
         S::DfuAgain { device, recovery: Some(run), .. } => {

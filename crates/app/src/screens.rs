@@ -419,7 +419,7 @@ fn model_name(device: &Device) -> Div {
     div().text_size(px(15.)).text_color(c(SUBTITLE)).child(device.name.clone())
 }
 
-fn model_line(device: &Device, label: &'static str, color: u32) -> Div {
+pub(crate) fn model_line(device: &Device, label: &'static str, color: u32) -> Div {
     div()
         .flex()
         .flex_row()
@@ -1202,7 +1202,12 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         (State::Connect, _) => connect(installer.flow.unresponsive, installer.started.elapsed().as_secs_f32()).into_any_element(),
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
-            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
+            // Locked since it started: what the iPad says of a split can't be
+            // read yet, and Continue waits for it.
+            let locked = matches!(installer.flow.split_check, Some(orchard_flow::SplitCheck::Locked));
+            found(installer.app, installer.flow.one_app, device, *mode, view, installer.started.elapsed().as_secs_f32(), cx)
+                .when(locked, |d| d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Unlock your iPad and tap Trust."))))
+                .into_any_element()
         }
         (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {

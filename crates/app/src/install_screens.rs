@@ -599,7 +599,7 @@ fn shrink_progress(p: &orchard_flow::SplitProgress) -> Div {
 /// 2.4 / 2.4b / 2.5: splitting, after a relaunch, or the link lost.
 /// `ipados`: iPadOS's size (GB) after and before the split, when known.
 /// `progress`: how far the shrink has got, once the companion said (8.11b).
-fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, progress_now: Option<&orchard_flow::SplitProgress>, stuck: bool, since: Instant, seconds: f32) -> Div {
+fn splitting(link: Link, reopened: bool, continuing: Option<u32>, ipados: Option<(u32, u32)>, progress_now: Option<&orchard_flow::SplitProgress>, stuck: bool, since: Instant, seconds: f32) -> Div {
     let lost = link == Link::Lost;
     // Growing into removed partitions is quick; shrinking APFS takes long.
     // None: the same size, only the old partitions go.
@@ -615,7 +615,10 @@ fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, progress_no
             .child(header(orchard_flow::for_device("Reconnect your iPad"), orchard_flow::for_device("The connection to your iPad was lost. Plug it back in to continue."), RED))
             .child(progress);
     }
-    let subtitle = if reopened {
+    let subtitle = if let Some(gb) = continuing {
+        // 8.18: a split a restart interrupted goes on at the approved size.
+        orchard_flow::for_device(&format!("Continuing after a restart: iPadOS is shrinking to {gb} GB.")).to_owned()
+    } else if reopened {
         orchard_flow::for_device("The installer was closed while the storage was being split. Checking on your iPad…").to_owned()
     } else {
         match (ipados, grow) {
@@ -686,6 +689,71 @@ fn split_done(layout: Option<&Layout>, omarchy_gb: u32, cx: &mut Context<Install
             .child(paragraph(orchard_flow::for_device(&format!("Your iPad restarts and the installer walks you through the next steps to install {}.", sys())))),
     )
     .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)))
+}
+
+/// 8.16 / 8.17: the iPad restarted while the storage was being split. As
+/// Found, with what comes next: through DFU mode (Continue), or the helper
+/// app opened again (a Status while the window waits for it); the Options
+/// change the way for this round.
+fn split_interrupted(device: &orchard_flow::Device, record: &orchard_flow::SplitRecord, app_helper: bool, seconds: f32, cx: &mut Context<Installer>) -> Div {
+    let (name, _) = crate::screens::kind(device);
+    let header = div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(crate::screens::model_line(device, "supported", BLUE));
+    let body = orchard_flow::resume::interrupted_text(record, app_helper, sys());
+    let next = div().w_full().flex().flex_col().gap(px(10.)).child(heading("Next, finish the split")).child(paragraph(orchard_flow::for_device(&body).to_owned()));
+    let first = if app_helper {
+        status(orchard_flow::for_device("Waiting for Orchard Installer on your iPad…"), seconds).into_any_element()
+    } else {
+        primary("continue", "Continue", 18., 9., Event::Continue, cx).into_any_element()
+    };
+    column()
+        .child(header)
+        .child(next)
+        .child(actions().child(first).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx))))
+}
+
+/// 8.19 / 8.19b: the installer stopped after restarts at the same step. With
+/// enough already free, the install there is offered; Save log is the muted
+/// link last in the row (the log holds the iPad's panic reports).
+fn split_stopped(record: &orchard_flow::SplitRecord, cx: &mut Context<Installer>) -> Div {
+    let offer = record.installs_in_free_space();
+    let text = orchard_flow::resume::stopped_text(record, offer, orchard_flow::resume::LogWord::Save, sys());
+    let mut row = actions();
+    if offer {
+        let label = format!("Install {} in {} GB", sys(), record.free_gb());
+        let button = div()
+            .id("install-in-free-space")
+            .px(px(17.))
+            .py(px(8.))
+            .border_1()
+            .border_color(c(BLUE))
+            .bg(c(BLUE))
+            .hover(|s| s.bg(c(0x93b4f9)).border_color(c(0x93b4f9)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(ON_BLUE))
+            .cursor_pointer()
+            .child(label)
+            .child(icon("arrow-up-right", 14., c(ON_BLUE)));
+        row = row.child(pressable(button, |s| s.border_color(c(TITLE)), cx, |this, _, _| this.send(Event::Continue)));
+    }
+    column()
+        .child(header("The storage couldn't be split", orchard_flow::for_device(&text).to_owned(), RED))
+        .children(record.step_text().map(|t| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(t)))
+        .child(row.child(div().when(offer, |d| d.ml(px(12.))).child(save_log_link(cx))))
+}
+
+/// "Save log" as the designs' muted Link: opens the logs folder.
+fn save_log_link(cx: &mut Context<Installer>) -> impl IntoElement {
+    let frame = pressable(crate::screens::link("save-log"), crate::screens::link_ring, cx, |_, _, cx| {
+        let Some(logs) = crate::LOGS.get() else { return };
+        let _ = std::fs::create_dir_all(logs);
+        cx.open_url(&format!("file://{}", logs.display()));
+    });
+    crate::screens::link_look(frame, "chevron-right", "Save log", Tone::Muted)
 }
 
 /// 2.1b / 3.2r: palera1n sits after checkm8 until the cable is replugged at
@@ -1507,12 +1575,18 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         State::Splitting { link, reopened, omarchy_gb, progress, .. } => {
             let ipados = installer.layout.as_ref().map(|l| (l.total_gb - omarchy_gb, l.ipados_gb));
             let seconds = installer.started.elapsed().as_secs_f32();
-            splitting(*link, *reopened, ipados, progress.as_ref(), installer.link_stuck(), installer.since, seconds).into_any_element()
+            let continuing = installer.flow.continuing;
+            splitting(*link, *reopened, continuing, ipados, progress.as_ref(), installer.link_stuck(), installer.since, seconds).into_any_element()
         }
         State::SplitDone { omarchy_gb, .. } => {
             let layout = installer.layout.clone();
             split_done(layout.as_ref(), *omarchy_gb, cx).into_any_element()
         }
+        State::SplitInterrupted { device, record } => {
+            let app_helper = installer.flow.helper().is_some_and(orchard_flow::Helper::is_app);
+            split_interrupted(device, record, app_helper, installer.seconds(), cx).into_any_element()
+        }
+        State::SplitStopped { record, .. } => split_stopped(record, cx).into_any_element(),
         State::DfuAgain { device, why, recovery, seen, .. } => dfu_again(installer, device, *why, recovery.clone(), *seen, cx).into_any_element(),
         State::CreateAccount { account, env, .. } => create_account(installer, account, env.is_some(), cx).into_any_element(),
         // The erase dialog (3.6) sits over the form: what was typed stays.

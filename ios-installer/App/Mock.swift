@@ -19,7 +19,7 @@ enum Mock {
     }
 
     /// The frames, in the design's order.
-    static let frames = ["A0.1", "A0.2", "A0.3", "I0.1", "I0.2"] + (1...8).map { "I1.\($0)" } + ["I2.1", "I2.1b", "I2.2", "I2.3"] + (1...8).map { "I3.\($0)" }
+    static let frames = ["A0.1", "A0.2", "A0.3", "I0.1", "I0.2"] + (1...8).map { "I1.\($0)" } + ["I2.1", "I2.1b", "I2.2", "I2.3", "I2.4", "I2.5"] + (1...8).map { "I3.\($0)" }
 
     /// The device the layout check words the frames for, at each size.
     static var kindOverride: String?
@@ -85,6 +85,17 @@ enum Mock {
             view.splitting = splitting(reconnecting: false, progress: InstallerView.SplitProgress(releasedFraction: 12.4 / 32, runningFraction: 2.1 / 32,
                                                                                                    percent: 38, released: "12.4 of 32 GB released"))
         case "I2.2": view.screen = "splitting"; view.storage = storage(ios: 128); view.splitting = splitting(reconnecting: true)
+        case "I2.4":
+            view.screen = "splitting"; view.storage = storage(ios: 128)
+            var continuing = splitting(reconnecting: false, progress: InstallerView.SplitProgress(releasedFraction: 12.4 / 32, runningFraction: 2.1 / 32,
+                                                                                                 percent: 38, released: "12.4 of 32 GB released"))
+            continuing.continuing = true
+            view.splitting = continuing
+        case "I2.5":
+            view.screen = "split_stopped"
+            view.splitStopped = InstallerView.SplitStopped(
+                message: "Your \(device.kind) restarted twice at the same point while \(device.os) was shrinking, so the installer stopped. \(device.os) and your data are fine, and \(device.os) keeps 59 GB for now. Share the log with us: it holds the restart reports.",
+                detail: "restarted twice during APFS shrink step 34 of 196 (59 GB to 58.9 GB)")
         case "I2.3": view.screen = "split_done"
         case "I3.1": view.screen = "account"; view.account = InstallerView.Account(user: "tablet", download: "downloading", erases: [])
         case "I3.2": view.screen = "account"; view.account = InstallerView.Account(user: "tablet", download: "ready", erases: [])

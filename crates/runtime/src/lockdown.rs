@@ -122,18 +122,46 @@ impl rustls::client::danger::ServerCertVerifier for Paired {
     }
 }
 
-/// A session as the computer the device trusts: lockdown's StartSession
-/// with the pair record's ids, then TLS with its certificates.
-fn session(socket: &Path, udid: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, UnixStream>> {
+/// TLS as the computer the device trusts, with the pair record's certificates.
+fn tls(record: &Dictionary) -> Result<rustls::ClientConnection> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     let wrong = |what: &str| Error::new(Code::Network, format!("the pair record's {what} can't be used"));
-    let record = usbmux::pair_record(socket, udid)?;
-    let text = |key: &str| record.get(key).and_then(Value::as_string).map(str::to_owned).ok_or_else(|| wrong(key));
     let pem = |key: &str| record.get(key).and_then(Value::as_data).map(<[u8]>::to_vec).ok_or_else(|| wrong(key));
     let host = CertificateDer::from_pem_slice(&pem("HostCertificate")?).map_err(|_| wrong("HostCertificate"))?;
     let key = PrivateKeyDer::from_pem_slice(&pem("HostPrivateKey")?).map_err(|_| wrong("HostPrivateKey"))?;
     let device = CertificateDer::from_pem_slice(&pem("DeviceCertificate")?).map_err(|_| wrong("DeviceCertificate"))?;
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let schemes = provider.signature_verification_algorithms.supported_schemes();
+    let tls = |e: rustls::Error| Error::new(Code::Network, format!("TLS with the device: {e}"));
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(tls)?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(Paired { device: device.as_ref().to_vec(), schemes }))
+        .with_client_auth_cert(vec![host], key)
+        .map_err(tls)?;
+    config.enable_sni = false;
+    let name = ServerName::try_from("lockdown.device").map_err(|_| wrong("name"))?;
+    rustls::ClientConnection::new(std::sync::Arc::new(config), name).map_err(tls)
+}
+
+/// The words lockdown refuses a session with while the device is locked
+/// since it started (it has a passcode and wasn't unlocked since).
+const LOCKED: &str = "PasswordProtected";
+
+/// Whether `error` is lockdown refusing a session because the device is
+/// locked since it started.
+pub fn is_locked(error: &Error) -> bool {
+    error.code == Code::Refused && error.message.contains(LOCKED)
+}
+
+/// A session as the computer the device trusts: lockdown's StartSession
+/// with the pair record's ids, then TLS with its certificates.
+fn session(socket: &Path, udid: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, UnixStream>> {
+    let wrong = |what: &str| Error::new(Code::Network, format!("the pair record's {what} can't be used"));
+    let record = usbmux::pair_record(socket, udid)?;
+    let text = |key: &str| record.get(key).and_then(Value::as_string).map(str::to_owned).ok_or_else(|| wrong(key));
 
     let mut stream = usbmux::connect(socket, udid, PORT)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -153,20 +181,67 @@ fn session(socket: &Path, udid: &str) -> Result<rustls::StreamOwned<rustls::Clie
     if reply.get("EnableSessionSSL").and_then(Value::as_boolean) != Some(true) {
         return Err(Error::new(Code::Network, "lockdown offered no secure session"));
     }
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let schemes = provider.signature_verification_algorithms.supported_schemes();
-    let tls = |e: rustls::Error| Error::new(Code::Network, format!("TLS with the device: {e}"));
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(tls)?
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(Paired { device: device.as_ref().to_vec(), schemes }))
-        .with_client_auth_cert(vec![host], key)
-        .map_err(tls)?;
-    config.enable_sni = false;
-    let name = ServerName::try_from("lockdown.device").map_err(|_| wrong("name"))?;
-    let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), name).map_err(tls)?;
-    Ok(rustls::StreamOwned::new(connection, stream))
+    Ok(rustls::StreamOwned::new(tls(&record)?, stream))
+}
+
+/// A connection to one of the device's services (AFC, the crash reports),
+/// started through a lockdown session: plain, or in TLS where the device asks
+/// for it.
+pub enum Service {
+    Plain(UnixStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, UnixStream>>),
+}
+
+impl Read for Service {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Service::Plain(s) => s.read(buf),
+            Service::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Service {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Service::Plain(s) => s.write(buf),
+            Service::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Service::Plain(s) => s.flush(),
+            Service::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Starts the service `name` (`com.apple.afc`, …) as the computer the
+/// device trusts, and connects to it. A device locked since it started
+/// refuses ([`is_locked`]).
+pub fn start_service(socket: &Path, udid: &str, name: &str) -> Result<Service> {
+    let mut session = session(socket, udid)?;
+    let mut body = Dictionary::new();
+    body.insert("Label".into(), "orchard-installer".into());
+    body.insert("Request".into(), "StartService".into());
+    body.insert("Service".into(), name.into());
+    let reply = request(&mut session, body)?;
+    if let Some(error) = reply.get("Error").and_then(Value::as_string) {
+        return Err(Error::new(Code::Refused, format!("the device didn't start {name} ({error})")));
+    }
+    let port = reply
+        .get("Port")
+        .and_then(Value::as_unsigned_integer)
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| Error::new(Code::Network, format!("lockdown named no port for {name}")))?;
+    let stream = usbmux::connect(socket, udid, port)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    if reply.get("EnableServiceSSL").and_then(Value::as_boolean) == Some(true) {
+        let record = usbmux::pair_record(socket, udid)?;
+        return Ok(Service::Tls(Box::new(rustls::StreamOwned::new(tls(&record)?, stream))));
+    }
+    Ok(Service::Plain(stream))
 }
 
 /// Sends a device running iOS into recovery mode, as the computer it
