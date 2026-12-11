@@ -788,13 +788,12 @@ fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: us
     row
 }
 
-/// T.3c / T.3g / T.3i: the system snapshot, with the space it frees at
-/// least where the engine counted it, before the question; for one that
-/// can't go, why (no question follows).
+/// T.3c / T.3g / T.3i: the system snapshot, with the space it holds at
+/// least where the engine counted it (the apps' title), before the
+/// question; for one that can't go, why (no question follows).
 fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOffer) {
     out.term.blank();
-    let frees = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
-    out.heading("A system snapshot holds space", frees.map(|gb| format!("{gb} GB")));
+    out.heading(orchard_flow::snapshot_title(layout), None);
     let mut text = orchard_flow::snapshot_body(layout, offer);
     if offer != orchard_flow::SnapshotOffer::Kept {
         text.push_str(" It can't be brought back.");

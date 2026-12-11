@@ -314,10 +314,12 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
             .bg(c(fill))
             .child(div().flex_none().font_family(MONO).text_size(px(11.)).text_color(c(color)).whitespace_nowrap().child(label))
     };
-    let ipados = div()
-        .h_full()
-        .w(px(ipados_w))
-        .flex_none()
+    let needs = matches!(note, OmarchyNote::Needs);
+    let ipados = div().h_full();
+    // Not enough room (8.3): the Needed box keeps its label's width, and
+    // iPadOS takes the rest of the bar.
+    let ipados = if needs { ipados.flex_1().min_w(px(0.)) } else { ipados.w(px(ipados_w)).flex_none() };
+    let ipados = ipados
         .overflow_hidden()
         .flex()
         .flex_row()
@@ -335,13 +337,25 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
     omarchy = match note {
         OmarchyNote::None => omarchy,
         OmarchyNote::Replaces => omarchy.child(div().whitespace_nowrap().font_family(MONO).text_size(px(11.)).text_color(ca(0x1a1b26cc)).child("replaces existing Linux")),
-        OmarchyNote::Needs => omarchy.child(div().font_family(MONO).text_size(px(11.)).text_color(c(RED)).whitespace_nowrap().child(format!("needs {MIN_OMARCHY_GB} GB"))),
+        OmarchyNote::Needs => omarchy,
     };
+    let needed = div()
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .p(px(10.))
+        .bg(ca(RED << 8 | 0x14))
+        .border_1()
+        .border_color(ca(RED << 8 | 0x80))
+        .child(div().font_family(MONO).text_size(px(11.)).text_color(c(RED)).whitespace_nowrap().child(format!("needs {MIN_OMARCHY_GB} GB")));
     // The divider, and its focus ring drawn last (above the gradient),
     // centred on the 4 px handle.
     let ring = draggable.is_some_and(|(_, ring)| ring);
-    let handle = div().w(px(4.)).h(px(72.)).flex_none().bg(c(TEXT));
-    let mut bar = div().id("split-bar").relative().w_full().h(px(56.)).flex().flex_row().items_center().child(ipados).child(handle).child(omarchy);
+    let handle = div().w(px(4.)).h(px(72.)).flex_none().bg(c(if needs { RED } else { TEXT }));
+    let mut bar = div().id("split-bar").relative().w_full().h(px(56.)).flex().flex_row().items_center().child(ipados).child(handle);
+    bar = if needs { bar.child(needed) } else { bar.child(omarchy) };
     if ring {
         bar = bar.child(div().absolute().left(px(ipados_w - 4.)).top(px(-12.)).w(px(12.)).h(px(80.)).border_1().border_color(c(BLUE)));
     }

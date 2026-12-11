@@ -860,7 +860,7 @@ mod tests {
         assert_eq!((snap.removable, snap.frees_gb), (true, Some(2)));
         assert_eq!(l.snapshot_offer().map(|(_, o)| o), Some(orchard_flow::SnapshotOffer::Remove));
         assert_eq!(orchard_flow::no_room_hint(&l), None, "the box says it; no CLI pointer");
-        assert_eq!(orchard_flow::snapshot_title(&l), "System snapshot holds 2 GB");
+        assert_eq!(orchard_flow::snapshot_title(&l), "A system snapshot holds at least 2 GB");
     }
 
     #[test]

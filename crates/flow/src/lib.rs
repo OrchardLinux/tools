@@ -304,11 +304,11 @@ pub enum SnapshotOffer {
     Kept,
 }
 
-/// The snapshot box's title (both apps): with the space it frees at least,
-/// where the engine counted it.
+/// The snapshot box's title (both apps and the terminal installer): with
+/// the space it holds at least, where the engine counted it.
 pub fn snapshot_title(layout: &Layout) -> String {
     match layout.snapshot.as_ref().and_then(|s| s.frees_gb) {
-        Some(gb) => format!("System snapshot holds {gb} GB"),
+        Some(gb) => format!("A system snapshot holds at least {gb} GB"),
         None => "A system snapshot holds space".to_owned(),
     }
 }

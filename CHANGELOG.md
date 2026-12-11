@@ -39,6 +39,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- The "Not enough free space" screen shows the space Omarchy A needs again,
+  in a red box at the end of the storage bar, instead of a clipped "GB"
+  past the bar's end.
+- The system snapshot box reads "A system snapshot holds at least X GB"
+  where the space was counted (otherwise "A system snapshot holds space"),
+  in the apps and the terminal installer alike.
 - A locally built 32-bit release (one whose index lists only its 32-bit
   system) installs on the 32-bit boards instead of failing with "this
   release has no system for the 32-bit boards". A 64-bit-only release is
