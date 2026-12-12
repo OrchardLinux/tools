@@ -16,6 +16,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   PongoOS was sent but never shows up on USB (SeanPedersen, orchard#686).
 - `orchard launch` continues from a device already in PongoOS instead of
   asking for a restart and a new DFU round (ricktav reported it, tools#164).
+- `orchard kernel add` works on systems from older installers, can take the
+  device password without a terminal (`--password-file`), says why when
+  sudo refuses, and writes boot entries m1n1 lists (the device tree keeps
+  the board's file name).
 
 ### Installer and launcher
 

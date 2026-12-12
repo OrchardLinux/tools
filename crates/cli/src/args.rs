@@ -207,6 +207,10 @@ pub enum Command {
         command: KernelCommand,
         #[command(flatten)]
         reach: ReachArgs,
+        /// A file whose first line is the device user's password for sudo
+        /// (- for stdin), so no terminal is needed; never the password itself
+        #[arg(long, value_name = "FILE", global = true)]
+        password_file: Option<std::path::PathBuf>,
     },
     /// Look inside firmware archives (IPSWs)
     Fw(FwArgs),
