@@ -112,14 +112,18 @@ pub fn main(args: impl IntoIterator<Item = OsString>, program: Program) -> ExitC
         args::Command::Wait { mode, timeout } => {
             commands::devices::wait(&cli.global, mode.into(), timeout.timeout)
         }
-        args::Command::Kernel { command, reach } => match command {
-            args::KernelCommand::Add { kernel, modules, initrd, dtb, options } => commands::kernel::add(
-                &cli.global,
-                &reach,
-                &commands::kernel::Add { kernel: &kernel, modules: &modules, initrd: initrd.as_deref(), dtb: dtb.as_deref(), options: options.as_deref() },
-            ),
-            args::KernelCommand::Remove { release } => commands::kernel::remove(&cli.global, &reach, &release),
-            args::KernelCommand::List => commands::kernel::list(&cli.global, &reach),
+        args::Command::Kernel { command, reach, password_file } => match password_file.as_deref().map(commands::kernel::password).transpose() {
+            Err(e) => Err(e),
+            Ok(password) => match command {
+                args::KernelCommand::Add { kernel, modules, initrd, dtb, options } => commands::kernel::add(
+                    &cli.global,
+                    &reach,
+                    &commands::kernel::Add { kernel: &kernel, modules: &modules, initrd: initrd.as_deref(), dtb: dtb.as_deref(), options: options.as_deref() },
+                    password,
+                ),
+                args::KernelCommand::Remove { release } => commands::kernel::remove(&cli.global, &reach, &release, password),
+                args::KernelCommand::List => commands::kernel::list(&cli.global, &reach, password),
+            },
         },
         args::Command::Fw(a) => commands::fw::run(&cli.global, &a.command),
         args::Command::Boards => commands::boards::list(&cli.global),

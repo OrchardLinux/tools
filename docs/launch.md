@@ -124,11 +124,20 @@ orchard kernel remove RELEASE
 
 puts a kernel you built beside the installed system's own, over SSH as the
 user the install let this computer sign in as (`--user`, `--host` as for
-`orchard shell`); sudo asks for that user's password at a terminal. Its
-entry, `dev-TOKEN-RELEASE`, takes the system's own initrd and device tree
-unless `--initrd` or `--dtb` give others, and the system's kernel arguments
-with `--options ARGS` after them. The system's own entry stays the default:
-a plain `orchard launch`, or a restart, starts it as before. The entry stays
-out of the system's kernel updates (`boot-entries sync`), and its modules
-directory is marked as its own: a release the system installed itself, and
-the running one, are refused. `orchard kernel list` lists them.
+`orchard shell`); sudo asks for that user's password at a terminal.
+Without one (a script, `--json`), give it with `--password-file FILE`
+(`-` for stdin), never on the command line; if sudo refuses, its reason is
+in the error. Its entry, `dev-TOKEN-RELEASE`, titled the system's title and a
+short word from the kernel's own release part (`Omarchy A dev-flip2`), takes the system's own initrd
+and device tree unless `--initrd` or `--dtb` give others, and the system's
+kernel arguments with `--options ARGS` after them. The device tree keeps
+the board's file name (`t8010-j71b.dtb`), whichever file `--dtb` names, and
+the entry is checked against m1n1's rules before `kernel add` reports it,
+so `orchard launch --entry` finds it. The system's own entry stays the
+default: a plain `orchard launch`, or a restart, starts it as before. The
+entry stays out of the system's kernel updates (`boot-entries sync`), and
+its modules directory is marked as its own: a release the system installed
+itself, and the running one, are refused. `orchard kernel list` lists them.
+A system an older installer made, without `/etc/orchard/boot-entry`, is
+found by its entry on the boot partition, and the file is written from it
+once, as `boot-entries` does.

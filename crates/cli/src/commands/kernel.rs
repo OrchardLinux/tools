@@ -89,16 +89,57 @@ fn release_of(modules: &Path) -> Result<String> {
     Ok(release)
 }
 
+/// The device user's password for sudo, from `--password-file FILE` (`-`:
+/// the first line of stdin), never from the command line itself.
+pub fn password(path: &Path) -> Result<String> {
+    let text = if path.as_os_str() == "-" {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line).context("stdin")?;
+        line
+    } else {
+        std::fs::read_to_string(path).context(path.display())?
+    };
+    Ok(text.lines().next().unwrap_or_default().to_owned())
+}
+
+/// How sudo runs `line` as root: reading the password from stdin when one
+/// was given (no prompt), asking at a terminal, and never waiting for one
+/// without either.
+fn sudo_line(sudo: &str, password: bool, tty: bool, line: &str) -> String {
+    match (password, tty) {
+        (true, _) => format!("{sudo} -S -p '' {line}"),
+        (false, true) => format!("{sudo} {line}"),
+        (false, false) => format!("{sudo} -n {line}"),
+    }
+}
+
+/// Why the change did not go through: what sudo and the script said.
+fn refused(stderr: &str, password: bool) -> Error {
+    let said = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
+    let said = if said.is_empty() { "no reason given".to_owned() } else { said };
+    let error = Error::new(Code::Refused, format!("the change on the system did not go through: {said}"));
+    let sudo_wants_password = ["password is required", "a terminal is required", "no password was provided", "incorrect password", "Sorry, try again"].iter().any(|s| stderr.contains(s));
+    match (sudo_wants_password, password) {
+        (true, false) => error.hint("sudo needs the device user's password: run it at a terminal, or give it with --password-file FILE (- for stdin)"),
+        (true, true) => error.hint("sudo turned down the password from --password-file"),
+        _ => error,
+    }
+}
+
 /// The installed system, reached over SSH.
 struct System {
     argv: Vec<std::ffi::OsString>,
+    /// The device user's password for sudo, if given.
+    password: Option<String>,
+    /// The sudo to run (a stand-in in the tests).
+    sudo: String,
 }
 
 impl System {
-    fn reach(global: &Global, reach: &ReachArgs) -> Result<System> {
+    fn reach(global: &Global, reach: &ReachArgs, password: Option<String>) -> Result<System> {
         let cache = orchard_cache::store::Store::open(global.cache.as_deref())?.dir().to_owned();
         let reach = orchard_remote::Reach { user: reach.user.clone(), host: reach.host.clone(), ram: false, device: global.device.selector(None) };
-        Ok(System { argv: orchard_remote::connect(&cache, &reach)? })
+        Ok(System { argv: orchard_remote::connect(&cache, &reach)?, password, sudo: "sudo".to_owned() })
     }
 
     fn ssh(&self, tty: bool, line: &str) -> Command {
@@ -153,15 +194,34 @@ impl System {
         }
     }
 
-    /// dev-kernel.sh with `args` as root: sudo asks for the user's password
-    /// at a terminal, and must not need one without.
-    fn as_root(&self, script_at: &str, args: &str) -> Result<()> {
-        let tty = super::term::Term::new(None).tty;
-        let sudo = if tty { "sudo" } else { "sudo -n" };
-        let status = self.ssh(tty, &format!("{sudo} sh '{script_at}' {args}")).status().context("ssh")?;
-        match status.code() {
-            Some(0) => Ok(()),
-            _ => Err(Error::new(Code::Refused, "the change on the system did not go through (its reason is above)")),
+    /// dev-kernel.sh with `args` as root; its output. sudo takes the
+    /// password given (--password-file) on stdin, or asks at a terminal (the
+    /// script's lines and reasons then show there), and must not need one
+    /// otherwise: then sudo's and the script's reasons come back in the
+    /// error, which --json carries too. `ask`: whether a terminal may be
+    /// used for all of it (not when its output is needed).
+    fn as_root(&self, global: &Global, script_at: &str, args: &str, ask: bool) -> Result<String> {
+        let tty = ask && !global.json && std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
+        let line = sudo_line(&self.sudo, self.password.is_some(), tty, &format!("sh '{script_at}' {args}"));
+        if tty && self.password.is_none() {
+            let status = self.ssh(true, &line).status().context("ssh")?;
+            return match status.code() {
+                Some(0) => Ok(String::new()),
+                _ => Err(Error::new(Code::Refused, "the change on the system did not go through (its reason is above)")),
+            };
+        }
+        let mut child = self.ssh(false, &line).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("ssh")?;
+        let mut stdin = child.stdin.take().expect("piped");
+        if let Some(password) = &self.password {
+            // sudo may not read it (a cached sign-in); that's fine.
+            let _ = stdin.write_all(format!("{password}\n").as_bytes());
+        }
+        drop(stdin);
+        let out = child.wait_with_output().context("ssh")?;
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        match out.status.success() {
+            true => Ok(said),
+            false => Err(refused(&String::from_utf8_lossy(&out.stderr), self.password.is_some())),
         }
     }
 
@@ -181,14 +241,12 @@ impl System {
     }
 }
 
-pub fn add(global: &Global, reach: &ReachArgs, add: &Add) -> Result<Output> {
+pub fn add(global: &Global, reach: &ReachArgs, add: &Add, password: Option<String>) -> Result<Output> {
     let release = release_of(add.modules)?;
     let kernel = std::fs::read(add.kernel).context(add.kernel.display())?;
     let read = |path: Option<&Path>| path.map(|p| std::fs::read(p).context(p.display())).transpose();
     let (initrd, dtb) = (read(add.initrd)?, read(add.dtb)?);
-    let system = System::reach(global, reach)?;
-    let config = system.output("cat /etc/orchard/boot-entry").map_err(|_| Error::new(Code::Unsupported, "the system has no /etc/orchard/boot-entry: it was not installed by Orchard"))?;
-    let token = config.lines().find_map(|l| l.strip_prefix("token=")).unwrap_or_default().to_owned();
+    let system = System::reach(global, reach, password)?;
     let stage = system.stage()?;
     let staged = (|| {
         crate::output::progress(global, &format!("Copying the modules of {release}"));
@@ -204,37 +262,50 @@ pub fn add(global: &Global, reach: &ReachArgs, add: &Add) -> Result<Output> {
         if let Some(options) = add.options {
             system.write(&format!("{stage}/options"), options.as_bytes())?;
         }
-        system.as_root(&format!("{stage}/dev-kernel.sh"), &format!("add '{release}' '{stage}'"))
+        let said = system.as_root(global, &format!("{stage}/dev-kernel.sh"), &format!("add '{release}' '{stage}'"), true)?;
+        said.lines().for_each(|l| crate::output::progress(global, l));
+        // The id the script wrote, once it checked the entry as m1n1 will.
+        system.output(&format!("cat '{stage}/entry'"))
     })();
     system.clean(&stage);
-    staged?;
-    Ok(Added { entry: format!("dev-{token}-{release}"), release }.into())
+    let entry = staged?;
+    if !entry.starts_with("dev-") || !entry.ends_with(&format!("-{release}")) {
+        return Err(Error::new(Code::Format, format!("the system named the entry {entry:?}")));
+    }
+    Ok(Added { entry, release }.into())
 }
 
-pub fn remove(global: &Global, reach: &ReachArgs, release: &str) -> Result<Output> {
+pub fn remove(global: &Global, reach: &ReachArgs, release: &str, password: Option<String>) -> Result<Output> {
     if !valid_release(release) {
         return Err(Error::new(Code::InvalidInput, format!("{release:?} is not a kernel release")));
     }
-    let system = System::reach(global, reach)?;
+    let system = System::reach(global, reach, password)?;
     let stage = system.stage()?;
-    let done = system.as_root(&format!("{stage}/dev-kernel.sh"), &format!("remove '{release}'"));
+    let done = system.as_root(global, &format!("{stage}/dev-kernel.sh"), &format!("remove '{release}'"), true);
     system.clean(&stage);
-    done?;
+    done?.lines().for_each(|l| crate::output::progress(global, l));
     Ok(Removed { release: release.to_owned() }.into())
 }
 
-pub fn list(global: &Global, reach: &ReachArgs) -> Result<Output> {
-    let system = System::reach(global, reach)?;
+pub fn list(global: &Global, reach: &ReachArgs, password: Option<String>) -> Result<Output> {
+    let system = System::reach(global, reach, password)?;
     let stage = system.stage()?;
-    // The entries are readable by anyone (the boot partition may need mounting: then as root).
-    let listed = system.output(&format!("sh '{stage}/dev-kernel.sh' list 2>/dev/null || sudo -n sh '{stage}/dev-kernel.sh' list"));
+    // The entries are readable by anyone (the boot partition may need
+    // mounting, or the system's configuration writing once: then as root).
+    let script = format!("{stage}/dev-kernel.sh");
+    let listed = system.output(&format!("sh '{script}' list 2>/dev/null")).or_else(|_| system.as_root(global, &script, "list", false));
     system.clean(&stage);
-    let entries = listed?
+    Ok(Listed { entries: entries(&listed?) }.into())
+}
+
+/// The `ID RELEASE` lines of `dev-kernel.sh list`, without its remarks.
+fn entries(listed: &str) -> Vec<Entry> {
+    listed
         .lines()
+        .filter(|l| l.starts_with("dev-"))
         .filter_map(|l| l.split_once(' '))
         .map(|(entry, release)| Entry { entry: entry.to_owned(), release: release.to_owned() })
-        .collect();
-    Ok(Listed { entries }.into())
+        .collect()
 }
 
 #[cfg(test)]
@@ -251,9 +322,9 @@ mod tests {
         };
         w("etc/orchard/boot-entry", b"token=omarchy-a-1a2b\ntitle=Omarchy A\nsort_key=omarchy-a\ndevicetree=s5l8950x-n42.dtb\noptions=root=PARTUUID=1a2b rw\nboot_partuuid=\n");
         w("usr/lib/modules/6.12.0/vmlinuz", b"OWN");
-        w("boot/omarchy-a-1a2b/6.12.0/linux", b"OWN");
+        w("boot/omarchy-a-1a2b/6.12.0/linux", &zimage());
         w("boot/omarchy-a-1a2b/6.12.0/initrd", b"INITRD");
-        w("boot/omarchy-a-1a2b/6.12.0/s5l8950x-n42.dtb", b"DTB");
+        w("boot/omarchy-a-1a2b/6.12.0/s5l8950x-n42.dtb", DTB);
         w("boot/omarchy-a-1a2b/6.12.0/splash", b"SPLASH");
         w(
             "boot/loader/entries/omarchy-a-1a2b-6.12.0.conf",
@@ -266,12 +337,20 @@ mod tests {
         std::os::unix::fs::symlink("usr/lib", root.join("lib")).unwrap();
     }
 
+    /// A device tree's first bytes (its magic).
+    const DTB: &[u8] = b"\xd0\x0d\xfe\xedDTB";
+
+    /// A 32-bit zImage's header (its magic at 0x24).
+    fn zimage() -> Vec<u8> {
+        let mut zimage = vec![0u8; 0x40];
+        zimage[0x24..0x28].copy_from_slice(&[0x18, 0x28, 0x6f, 0x01]);
+        zimage
+    }
+
     fn stage(dir: &Path, release: &str) {
         std::fs::create_dir_all(dir.join("modules").join(release).join("kernel")).unwrap();
         std::fs::write(dir.join("modules").join(release).join("modules.order"), b"").unwrap();
-        let mut zimage = vec![0u8; 0x40];
-        zimage[0x24..0x28].copy_from_slice(&[0x18, 0x28, 0x6f, 0x01]);
-        std::fs::write(dir.join("linux"), zimage).unwrap();
+        std::fs::write(dir.join("linux"), zimage()).unwrap();
         std::fs::write(dir.join("options"), b"loglevel=7").unwrap();
     }
 
@@ -293,7 +372,7 @@ mod tests {
         let entry = std::fs::read_to_string(root.join("boot/loader/entries/dev-omarchy-a-1a2b-6.12.0-dev1.conf")).unwrap();
         assert_eq!(
             entry,
-            "title Omarchy A (6.12.0-dev1)\nversion 6.12.0-dev1\nsort-key omarchy-a-dev\nlinux /omarchy-a-1a2b-dev/6.12.0-dev1/linux\n\
+            "title Omarchy A dev1\nversion 6.12.0-dev1\nsort-key omarchy-a-dev\nlinux /omarchy-a-1a2b-dev/6.12.0-dev1/linux\n\
              initrd /omarchy-a-1a2b-dev/6.12.0-dev1/initrd\ndevicetree /omarchy-a-1a2b-dev/6.12.0-dev1/s5l8950x-n42.dtb\n\
              options root=PARTUUID=1a2b rw loglevel=7\narchitecture arm\n"
         );
@@ -329,5 +408,214 @@ mod tests {
     fn the_modules_directory_names_the_release() {
         assert!(valid_release("6.12.0-dev1+"));
         assert!(!valid_release("../x") && !valid_release(".hidden") && !valid_release("a b") && !valid_release(""));
+    }
+
+    /// A fresh system root of its own for a test.
+    fn fresh(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("orchard-dev-kernel-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        system(&root);
+        root
+    }
+
+    fn stderr(out: &std::process::Output) -> String {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    #[test]
+    fn a_given_device_tree_keeps_the_boards_file_name() {
+        // m1n1 lists an entry only if its devicetree is *-BOARD.dtb: a
+        // staged `devicetree` must not keep that name.
+        let root = fresh("dtb");
+        let staged = root.join("stage");
+        stage(&staged, "6.12.0-dev1");
+        std::fs::write(staged.join("devicetree"), b"\xd0\x0d\xfe\xedMINE").unwrap();
+        let out = run(&root, &["add", "6.12.0-dev1", staged.to_str().unwrap()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let entry = std::fs::read_to_string(root.join("boot/loader/entries/dev-omarchy-a-1a2b-6.12.0-dev1.conf")).unwrap();
+        assert!(entry.contains("\ndevicetree /omarchy-a-1a2b-dev/6.12.0-dev1/s5l8950x-n42.dtb\n"), "{entry}");
+        let dev = root.join("boot/omarchy-a-1a2b-dev/6.12.0-dev1");
+        assert_eq!(std::fs::read(dev.join("s5l8950x-n42.dtb")).unwrap(), b"\xd0\x0d\xfe\xedMINE");
+        assert!(!dev.join("devicetree").exists());
+        assert_eq!(std::fs::read_to_string(staged.join("entry")).unwrap(), "dev-omarchy-a-1a2b-6.12.0-dev1\n", "the id for orchard kernel add");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_entry_m1n1_would_not_list_or_boot_is_taken_off_with_its_reasons() {
+        let root = fresh("verify");
+        let staged = root.join("stage");
+        let entry = root.join("boot/loader/entries/dev-omarchy-a-1a2b-6.12.0-dev1.conf");
+        let fails = |what: &str| {
+            let out = run(&root, &["add", "6.12.0-dev1", staged.to_str().unwrap()]);
+            assert!(!out.status.success(), "{what}");
+            assert!(stderr(&out).contains("m1n1 would not list or boot dev-omarchy-a-1a2b-6.12.0-dev1"), "{}", stderr(&out));
+            assert!(stderr(&out).contains(what), "{}", stderr(&out));
+            assert!(!entry.exists() && !entry.with_extension("conf.new").exists());
+            assert!(!root.join("boot/omarchy-a-1a2b-dev").exists());
+            assert!(!root.join("usr/lib/modules/6.12.0-dev1").exists());
+        };
+        // An arm64 Image where this system's m1n1 boots 32-bit kernels.
+        stage(&staged, "6.12.0-dev1");
+        let mut image = vec![0u8; 0x40];
+        image[56..60].copy_from_slice(b"ARM\x64");
+        std::fs::write(staged.join("linux"), image).unwrap();
+        fails("architecture is aa64, and this system's m1n1 boots arm");
+        // A device tree that isn't one.
+        stage(&staged, "6.12.0-dev1");
+        std::fs::write(staged.join("devicetree"), b"not one").unwrap();
+        fails("s5l8950x-n42.dtb: not a device tree");
+        // Options naming another root.
+        stage(&staged, "6.12.0-dev1");
+        std::fs::write(staged.join("options"), b"root=PARTUUID=9f9f").unwrap();
+        fails("options name root=PARTUUID=9f9f, not this system's root (1a2b)");
+
+        // A release m1n1 reads as a boot counter (+3).
+        stage(&staged, "6.12.0+3");
+        let out = run(&root, &["add", "6.12.0+3", staged.to_str().unwrap()]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("as a boot counter"), "{}", stderr(&out));
+        assert!(!root.join("boot/loader/entries/dev-omarchy-a-1a2b-6.12.0+3.conf").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_system_without_its_configuration_is_found_by_its_entry() {
+        // An older installer wrote no /etc/orchard/boot-entry: the entry
+        // that starts the running system (its root=PARTUUID=) says the same.
+        let root = fresh("derive");
+        std::fs::remove_file(root.join("etc/orchard/boot-entry")).unwrap();
+        // Another system on the same boot partition is not this one.
+        std::fs::write(
+            root.join("boot/loader/entries/other-9f9f-6.1.0.conf"),
+            "title Other\nversion 6.1.0\nlinux /other-9f9f/6.1.0/linux\ndevicetree /other-9f9f/6.1.0/s5l8950x-n42.dtb\noptions root=PARTUUID=9f9f rw\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("etc/fstab"), "PARTUUID=b007 /boot vfat fmask=0077,dmask=0077 0 2\n").unwrap();
+        let staged = root.join("stage");
+        stage(&staged, "6.12.0-dev1");
+
+        // Without root=PARTUUID= on the command line it can't tell which.
+        let out = run(&root, &["add", "6.12.0-dev1", staged.to_str().unwrap()]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("no root=PARTUUID="), "{}", stderr(&out));
+
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(root.join("proc/cmdline"), "root=PARTUUID=1a2b rw quiet\n").unwrap();
+        let out = run(&root, &["add", "6.12.0-dev1", staged.to_str().unwrap()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("wrote it from its entry omarchy-a-1a2b-6.12.0.conf"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/orchard/boot-entry")).unwrap(),
+            "# This system's boot entry: read by /usr/lib/orchard/boot-entries (docs/boot-contract.md).\n\
+             token=omarchy-a-1a2b\ntitle=Omarchy A\nsort_key=omarchy-a\ndevicetree=s5l8950x-n42.dtb\noptions=root=PARTUUID=1a2b rw\nboot_partuuid=b007\n"
+        );
+        assert!(root.join("boot/loader/entries/dev-omarchy-a-1a2b-6.12.0-dev1.conf").is_file());
+        let listed = run(&root, &["list"]);
+        assert_eq!(entries(&String::from_utf8_lossy(&listed.stdout)).len(), 1);
+
+        // A system no entry starts was not installed by Orchard.
+        let root2 = fresh("derive-none");
+        std::fs::remove_file(root2.join("etc/orchard/boot-entry")).unwrap();
+        std::fs::create_dir_all(root2.join("proc")).unwrap();
+        std::fs::write(root2.join("proc/cmdline"), "root=PARTUUID=4444 rw\n").unwrap();
+        stage(&root2.join("stage"), "6.12.0-dev1");
+        let out = run(&root2, &["add", "6.12.0-dev1", root2.join("stage").to_str().unwrap()]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("it was not installed by Orchard"), "{}", stderr(&out));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn the_title_has_a_short_word_and_never_the_full_release() {
+        // dev-kernel.sh's short(), run on its own.
+        let start = SCRIPT.find("\nshort() {").unwrap();
+        let end = start + SCRIPT[start..].find("\n}\n").unwrap() + 3;
+        let short = |release: &str, system: &str| {
+            let out = Command::new("sh").arg("-c").arg(format!("{}short \"$1\" \"$2\"", &SCRIPT[start..end])).arg("sh").arg(release).arg(system).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert_eq!(short("7.3.0-rc1-dev-flip2-orchard-apple-16k", "7.2.0-orchard-apple-16k"), "dev-flip2");
+        assert_eq!(short("6.12.0-dev1", "6.12.0"), "dev1");
+        assert_eq!(short("6.18.2-flip2-orchard", "6.18.2-orchard"), "dev-flip2");
+        assert_eq!(short("6.18.3-orchard", "6.18.2-orchard"), "dev");
+        assert_eq!(short("6.18.3", "6.18.2-orchard"), "dev");
+    }
+
+    #[test]
+    fn the_list_leaves_the_scripts_remarks_out() {
+        let listed = "orchard-kernel: this system had no /etc/orchard/boot-entry (an older installer's): wrote it\ndev-a-1-6.12.0-dev1 6.12.0-dev1\n";
+        let got = entries(listed);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].entry.as_str(), got[0].release.as_str()), ("dev-a-1-6.12.0-dev1", "6.12.0-dev1"));
+    }
+
+    #[test]
+    fn sudo_takes_the_password_on_stdin_and_never_waits_without_a_terminal() {
+        assert_eq!(sudo_line("sudo", true, true, "sh x"), "sudo -S -p '' sh x");
+        assert_eq!(sudo_line("sudo", false, true, "sh x"), "sudo sh x");
+        assert_eq!(sudo_line("sudo", false, false, "sh x"), "sudo -n sh x");
+    }
+
+    /// The device side through `sh -c` in place of ssh, with a sudo that
+    /// wants the password `secret`, as the device user's sudo does.
+    fn device(name: &str, password: Option<&str>) -> (System, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("orchard-dev-kernel-sudo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sudo = dir.join("sudo");
+        std::fs::write(
+            &sudo,
+            "#!/bin/sh\ncase $1 in\n-n) echo 'sudo: a password is required' >&2; exit 1 ;;\n\
+             -S) shift 3; IFS= read -r p; [ \"$p\" = secret ] || { echo 'Sorry, try again.' >&2; echo 'sudo: 1 incorrect password attempt' >&2; exit 1; }; exec \"$@\" ;;\nesac\nexit 2\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&sudo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("script.sh"), "echo 'orchard-kernel: entry dev-x'\n[ \"$1\" = ok ] || { echo 'orchard-kernel: m1n1 would not list or boot dev-x' >&2; exit 1; }\n").unwrap();
+        let system = System { argv: vec!["sh".into(), "-c".into()], password: password.map(str::to_owned), sudo: sudo.to_str().unwrap().to_owned() };
+        (system, dir)
+    }
+
+    fn quiet() -> Global {
+        Global { json: true, data: None, cache: None, device: Default::default() }
+    }
+
+    #[test]
+    fn sudos_and_the_scripts_reasons_reach_the_user() {
+        // No terminal, no password: sudo's own reason, and how to give one.
+        let (system, dir) = device("none", None);
+        let script = dir.join("script.sh");
+        let err = system.as_root(&quiet(), script.to_str().unwrap(), "ok", true).unwrap_err();
+        assert_eq!(err.code, Code::Refused);
+        assert!(err.to_string().contains("sudo: a password is required"), "{err}");
+        assert!(format!("{err:?}").contains("--password-file"), "{err:?}");
+
+        // The password from --password-file goes to sudo on stdin.
+        let (system, dir) = device("given", Some("secret"));
+        let script = dir.join("script.sh");
+        assert_eq!(system.as_root(&quiet(), script.to_str().unwrap(), "ok", true).unwrap(), "orchard-kernel: entry dev-x");
+        // The script's own reason comes through as well.
+        let err = system.as_root(&quiet(), script.to_str().unwrap(), "bad", true).unwrap_err();
+        assert!(err.to_string().contains("m1n1 would not list or boot dev-x"), "{err}");
+
+        // A wrong one: sudo's words, and which password it was.
+        let (system, dir) = device("wrong", Some("nope"));
+        let err = system.as_root(&quiet(), dir.join("script.sh").to_str().unwrap(), "ok", true).unwrap_err();
+        assert!(err.to_string().contains("incorrect password attempt"), "{err}");
+        assert!(format!("{err:?}").contains("turned down the password from --password-file"), "{err:?}");
+        for name in ["none", "given", "wrong"] {
+            let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("orchard-dev-kernel-sudo-{name}-{}", std::process::id())));
+        }
+    }
+
+    #[test]
+    fn the_password_file_gives_its_first_line() {
+        let file = std::env::temp_dir().join(format!("orchard-dev-kernel-password-{}", std::process::id()));
+        std::fs::write(&file, "secret\nmore\n").unwrap();
+        assert_eq!(password(&file).unwrap(), "secret");
+        let _ = std::fs::remove_file(&file);
+        assert!(password(Path::new("/nonexistent/orchard-password")).is_err());
     }
 }
