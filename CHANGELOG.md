@@ -11,6 +11,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- Installing no longer fails now and then with "the device answered before the
+  transfer ended" after a file had arrived completely.
 - When a device drops off USB more than once during a start, the installer
   asks to reconnect the cable each time, not only the first: also when
   PongoOS was sent but never shows up on USB (SeanPedersen, orchard#686).
