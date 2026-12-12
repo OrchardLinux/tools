@@ -312,6 +312,61 @@ fn put_sends_the_file_in_messages_of_at_most_one_mib() {
     assert_eq!(staged[0].1, data);
 }
 
+/// A device that answers a transfer as soon as its last byte arrives, and
+/// lets that write return only once the answer has reached the session (an
+/// event sent after it has been handled).
+struct AnswersAtOnce {
+    to_host: Sender<Vec<u8>>,
+    buf: Vec<u8>,
+    left: Option<usize>,
+    handled: Receiver<()>,
+}
+
+impl Outbound for AnswersAtOnce {
+    fn write(&mut self, data: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
+        self.buf.extend_from_slice(data);
+        while self.buf.len() >= HEADER {
+            let len = u32::from_le_bytes(self.buf[4..8].try_into().unwrap()) as usize;
+            if self.buf.len() < HEADER + len {
+                break;
+            }
+            let kind = self.buf[0];
+            let payload: Vec<u8> = self.buf.drain(..HEADER + len).skip(HEADER).collect();
+            if kind == 0x03 {
+                let body: Value = serde_json::from_slice(&payload).unwrap();
+                self.left = Some(body["bytes"].as_u64().unwrap() as usize);
+                reply(&self.to_host, 0x81, &json!({}));
+                continue;
+            }
+            let left = self.left.as_mut().unwrap();
+            *left -= len;
+            if *left == 0 {
+                reply(&self.to_host, 0x81, &json!({}));
+                reply(&self.to_host, 0x83, &json!({"event": "heartbeat", "phase": "ready"}));
+                self.handled.recv_timeout(Duration::from_secs(5)).expect("the answer reached the session");
+            }
+        }
+        Ok(())
+    }
+    fn packet(&self) -> usize {
+        PACKET
+    }
+}
+
+#[test]
+fn an_answer_right_after_the_last_byte_ends_the_transfer() {
+    // tools#289's first CI run: the fake answered before the host looked for
+    // early answers after its last Data message.
+    let (to_host, host_rx) = mpsc::channel();
+    let (seen, handled) = mpsc::channel();
+    let mut s = Session::new(AnswersAtOnce { to_host, buf: Vec::new(), left: None, handled }, FakeIn(host_rx));
+    s.on_event(move |_| {
+        let _ = seen.send(());
+    });
+    let data = vec![1u8; MAX_PAYLOAD + 100];
+    s.put("x", data.len() as u64, "abc", &mut data.as_slice()).unwrap();
+}
+
 #[test]
 fn stream_reports_progress_steps_and_the_record_as_events() {
     let (mut s, seen) = fake(ok());
