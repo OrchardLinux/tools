@@ -471,6 +471,11 @@ impl Session {
             data.read_exact(&mut chunk[..want]).map_err(|e| usb(action, Fault::new(Kind::Other, e.to_string())))?;
             self.send(action, Type::Data, &chunk[..want])?;
             left -= want as u64;
+            if left == 0 {
+                // The answer to the last Data message is the transfer's: a
+                // quick device's may already be waiting.
+                break;
+            }
             // Events that arrived meanwhile; an early error ends the transfer.
             while let Ok(message) = self.incoming.try_recv() {
                 match message {
