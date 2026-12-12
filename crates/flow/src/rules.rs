@@ -89,6 +89,10 @@ pub struct Options {
     /// Bring the device into DFU mode and start nothing there (`orchard dfu
     /// enter`, as palera1n -D).
     pub stop_in_dfu: bool,
+    /// A device running its installed system is restarted straight into
+    /// recovery mode, as `orchard dfu enter` does, and the run goes on from
+    /// there (`orchard launch --entry`); else it is left running.
+    pub restart_linux: bool,
     /// The Orchard the device gets: the dev builds unless the command line
     /// says otherwise (the system's channel decides; nothing in the window).
     pub orchard: Orchard,
@@ -99,7 +103,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, orchard: Orchard::Dev, kloader: true }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true }
     }
 }
 
@@ -303,8 +307,9 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
     }
     match mode {
         // `orchard dfu enter` restarts a RAM payload or an installed system
-        // into recovery mode, with the button steps where that fails.
-        UsbMode::Installed if options.stop_in_dfu => FoundView { can_continue: true, ..waiting(Next::LinuxSteps) },
+        // into recovery mode, with the button steps where that fails; so
+        // does a launch of another entry (`orchard launch --entry`).
+        UsbMode::Installed if options.stop_in_dfu || options.restart_linux => FoundView { can_continue: true, ..waiting(Next::LinuxSteps) },
         UsbMode::Install if options.stop_in_dfu => waiting(Next::LinuxSteps),
         UsbMode::Installed | UsbMode::Install => waiting(Next::LinuxRunning),
         // Left in Pongo by an earlier start: the launcher sends m1n1 there

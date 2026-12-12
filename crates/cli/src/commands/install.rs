@@ -339,6 +339,7 @@ fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orch
         port_reset: (seconds > 0).then_some(seconds),
         busy_cpu: busy_cpu || orchard_runtime::flags::busy_cpu(),
         stop_in_dfu: false,
+        restart_linux: false,
         orchard: orchard.unwrap_or_default(),
         kloader,
     }))
@@ -3022,14 +3023,191 @@ fn secret_pair(out: &mut Out, label: &str, again: &str, flag: &str, given: Optio
     }
 }
 
+/// An entry's title as the list shows it: without the kernel release that
+/// `orchard kernel add` writes into it ("Omarchy A (7.3.0-…)"), which has
+/// its own column.
+fn shown_title(e: &orchard_flow::Entry) -> &str {
+    let suffix = format!(" ({})", e.kernel);
+    match e.title.strip_suffix(suffix.as_str()) {
+        Some(title) if !e.kernel.is_empty() && !title.trim().is_empty() => title.trim_end(),
+        _ => &e.title,
+    }
+}
+
+/// The part of `release` the other releases don't share: what is left
+/// between the longest start and the longest end (in `-` parts) it has in
+/// common with any of them ("dev-flip2" of 7.3.0-rc1-dev-flip2-orchard-apple-16k
+/// beside 7.3.0-rc1-orchard-apple-16k; nothing for the latter).
+fn distinguishing(release: &str, others: &[&str]) -> String {
+    let parts: Vec<&str> = release.split('-').collect();
+    let (mut head, mut tail) = (0, 0);
+    for other in others {
+        let theirs: Vec<&str> = other.split('-').collect();
+        head = head.max(parts.iter().zip(&theirs).take_while(|(a, b)| a == b).count());
+        tail = tail.max(parts.iter().rev().zip(theirs.iter().rev()).take_while(|(a, b)| a == b).count());
+    }
+    match head + tail < parts.len() {
+        true => parts[head..parts.len() - tail].join("-"),
+        false => String::new(),
+    }
+}
+
+/// Each entry's name, the title once: with the word of its release that
+/// tells it apart from entries of the same title ("Omarchy A dev-flip2"),
+/// and with its ID where that still leaves two the same.
+fn entry_labels(entries: &[orchard_flow::Entry]) -> Vec<String> {
+    let titles: Vec<&str> = entries.iter().map(shown_title).collect();
+    let labels: Vec<String> = entries
+        .iter()
+        .zip(&titles)
+        .map(|(e, &title)| {
+            let others: Vec<&str> = entries.iter().zip(&titles).filter(|(o, &t)| t == title && o.id != e.id).map(|(o, _)| o.kernel.as_str()).collect();
+            match others.is_empty() {
+                true => title.to_owned(),
+                false => match distinguishing(&e.kernel, &others) {
+                    word if word.is_empty() => title.to_owned(),
+                    word => format!("{title} {word}"),
+                },
+            }
+        })
+        .collect();
+    labels.iter().zip(entries).map(|(l, e)| if labels.iter().filter(|&o| o == l).count() > 1 { format!("{l} ({})", e.id) } else { l.clone() }).collect()
+}
+
+/// `text` in at most `max` characters, cut at the end with "…".
+fn cut_end(text: &str, max: usize) -> String {
+    match text.chars().count() > max {
+        true => text.chars().take(max.saturating_sub(1)).chain(['…']).collect(),
+        false => text.to_owned(),
+    }
+}
+
+/// `text` in at most `max` characters, cut in the middle with "…": its
+/// start and its distinguishing end stay ("7.3.0-rc1-dev-flip2…apple-16k").
+fn cut_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 3 {
+        return text.to_owned();
+    }
+    let tail = (max - 1) / 3;
+    let head = max - 1 - tail;
+    chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
+}
+
+/// The terminal's width for what a launch prints: COLUMNS or the
+/// terminal's own, 80 where neither says; no limit off a terminal or with
+/// --json.
+fn width(out: &Out) -> Option<usize> {
+    if out.json || !out.term.tty {
+        return None;
+    }
+    Some(std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).filter(|&c| c > 0).unwrap_or_else(|| out.term.columns()))
+}
+
+/// The columns of the entry list, each padded to its longest value with
+/// three spaces between them: the ID where `ids` (--list, for --entry ID),
+/// the name ([`entry_labels`]), the kernel release (left out of --list
+/// where every ID carries its release already), and "(default)" on the
+/// entry m1n1 starts by itself. Rows start `indent` characters in and fit
+/// `width`: the release is cut in the middle first, then the name, the ID
+/// (what --entry takes) last, instead of the line wrapping.
+fn entry_cells(entries: &[orchard_flow::Entry], ids: bool, indent: usize, width: Option<usize>) -> Vec<Vec<String>> {
+    let labels = entry_labels(entries);
+    let releases = !ids || entries.iter().any(|e| e.kernel.is_empty() || !e.id.contains(&e.kernel));
+    let mut rows: Vec<Vec<String>> = entries
+        .iter()
+        .zip(labels)
+        .map(|(e, label)| {
+            let mut row = if ids { vec![e.id.clone()] } else { Vec::new() };
+            row.push(label);
+            if releases {
+                row.push(e.kernel.clone());
+            }
+            row.push(if e.default { "(default)".into() } else { String::new() });
+            row
+        })
+        .collect();
+    let columns = rows.first().map_or(0, Vec::len);
+    let longest = |rows: &[Vec<String>], c: usize| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
+    if let Some(width) = width {
+        let label = usize::from(ids);
+        let kernel = releases.then_some(label + 1);
+        // Column, smallest it gets, cut in the middle.
+        let order = kernel.map(|c| (c, 10, true)).into_iter().chain([(label, 10, false)]).chain(ids.then_some((0, 16, true)));
+        for (c, least, middle) in order {
+            let marks = longest(&rows, columns - 1);
+            let used: usize = indent + (0..columns - 1).map(|c| longest(&rows, c) + 3).sum::<usize>() + marks;
+            let used = if marks == 0 { used - 3 } else { used };
+            if used <= width {
+                break;
+            }
+            let room = longest(&rows, c).saturating_sub(used - width).max(least);
+            for row in &mut rows {
+                row[c] = if middle { cut_middle(&row[c], room) } else { cut_end(&row[c], room) };
+            }
+        }
+    }
+    let widths: Vec<usize> = (0..columns).map(|c| longest(&rows, c)).collect();
+    rows.into_iter()
+        .map(|row| {
+            let last = row.len() - 1;
+            let mut cells: Vec<String> = row.into_iter().enumerate().map(|(c, cell)| if c == last { cell } else { format!("{cell:<w$}   ", w = widths[c]) }).collect();
+            // No mark: no spaces at the end of the line.
+            if cells[last].is_empty() {
+                cells.pop();
+                if let Some(cell) = cells.last_mut() {
+                    cell.truncate(cell.trim_end().len());
+                }
+            }
+            cells
+        })
+        .collect()
+}
+
+/// One entry's row in colour: the ID blue, the kernel muted, the default green.
+fn entry_spans(cells: Vec<String>, ids: bool) -> Vec<Span> {
+    let colours: &[_] = if ids { &[BLUE, FG, MUTED, GREEN] } else { &[FG, MUTED, GREEN] };
+    cells.into_iter().zip(colours).map(|(cell, &colour)| s(cell, colour)).collect()
+}
+
+/// A title without a release in parentheses at its end, as `orchard kernel
+/// add` writes one ("Omarchy A (7.3.0-…)"), where the entry isn't known.
+fn bare_title(title: &str) -> String {
+    match title.strip_suffix(')').and_then(|t| t.rsplit_once(" (")) {
+        Some((name, release)) if !name.trim().is_empty() && release.starts_with(|c: char| c.is_ascii_digit()) => name.trim_end().to_owned(),
+        _ => title.to_owned(),
+    }
+}
+
+/// "✓ Starting NAME  it continues on your iPad", in `width`: the name cut
+/// at its end where it must, the note on a line of its own where it
+/// doesn't fit beside it.
+fn say_starting(out: &mut Out, name: &str, width: Option<usize>) {
+    let note = orchard_flow::for_device("it continues on your iPad");
+    let text = |name: &str| format!("Starting {name}");
+    match width {
+        Some(w) if 2 + text(name).chars().count() + 2 + note.chars().count() > w => {
+            out.ok(cut_end(&text(name), w.saturating_sub(2)));
+            out.sub(note);
+        }
+        _ => out.ok_note(text(name), note),
+    }
+}
+
+/// Which entry a launch starts: the one --entry names; else the only one,
+/// or the default (m1n1's own: the one it starts by itself), without a
+/// menu. The menu is for a terminal where none is the default; without a
+/// terminal the first starts.
 fn choose_entry(out: &mut Out, args: &LaunchArgs, entries: &[orchard_flow::Entry], selected: usize) -> Result<usize, ExitCode> {
     out.term.live(None);
     out.event(json!({"event": "systems", "entries": entries.iter().map(|e| json!({"id": e.id, "title": e.title, "kernel": e.kernel, "default": e.default})).collect::<Vec<_>>()}));
     let count = entries.len();
     if args.list {
         out.term.blank();
-        for e in entries {
-            out.term.line(vec![s(format!("  {:<24} ", e.id), BLUE), s(format!("{:<16} {:<10}", e.title, e.kernel), FG), s(if e.default { " default" } else { "" }, GREEN)]);
+        for cells in entry_cells(entries, true, 2, width(out)) {
+            let mut row = vec![s("  ", FG)];
+            row.extend(entry_spans(cells, true));
+            out.term.line(row);
         }
         return Err(finish(out, Exit::Done, "done", ""));
     }
@@ -3037,6 +3215,7 @@ fn choose_entry(out: &mut Out, args: &LaunchArgs, entries: &[orchard_flow::Entry
         out.fail("No installed system was found");
         return Err(finish(out, Exit::Failed, "nothing-installed", "no installed system"));
     }
+    let default = entries.iter().position(|e| e.default);
     let index = match &args.entry {
         Some(id) => match entries.iter().position(|e| &e.id == id) {
             Some(i) => i,
@@ -3046,16 +3225,13 @@ fn choose_entry(out: &mut Out, args: &LaunchArgs, entries: &[orchard_flow::Entry
             }
         },
         None if count == 1 => 0,
-        // Without a terminal the default starts, as the device
-        // does by itself.
+        None if default.is_some() => default.unwrap_or(selected),
+        // Without a terminal the first starts.
         None if !out.term.tty => selected,
         None => {
             out.term.blank();
             out.heading("Choose a system", None);
-            let rows: Vec<Vec<Span>> = entries
-                .iter()
-                .map(|e| vec![s(format!("{:<18}", e.title), FG), s(format!("{:<10}", e.kernel), MUTED), s(if e.default { "default" } else { "" }, GREEN)])
-                .collect();
+            let rows: Vec<Vec<Span>> = entry_cells(entries, false, 4, width(out)).into_iter().map(|cells| entry_spans(cells, false)).collect();
             match out.term.pick(&rows, selected, "↑ ↓ choose · Enter start · Esc leave") {
                 Some(index) => index,
                 None => {
@@ -3165,27 +3341,38 @@ fn parked(args: &LaunchArgs, out: &mut Out, usb: &orchard_usb::Device) -> Option
         return Some(finish(out, Exit::Failed, "boot", &e.to_string()));
     }
     out.event(json!({"event": "done", "started": entry.title}));
-    out.ok(format!("Starting {}", entry.title));
+    let w = width(out);
+    say_starting(out, &entry_labels(&entries)[index], w);
     Some(finish(out, Exit::Done, "done", ""))
 }
 
 /// The installed system runs on the device already. A plain launch is done;
-/// one that names an entry (or lists them) restarts the system into iOS
-/// first, over SSH, and None lets it go on from there.
-fn linux_running(global: &Global, args: &LaunchArgs, out: &mut Out, usb: &orchard_usb::Device) -> Option<ExitCode> {
-    if args.entry.is_none() && !args.list {
-        out.event(json!({"event": "done", "running": orchard_flow::system_name()}));
-        out.ok(format!("{} is running on it already", orchard_flow::system_name()));
-        out.sub("To start another entry: orchard launch --entry ID (it restarts the system first).");
-        return Some(finish(out, Exit::Done, "done", ""));
+/// one that names an entry (or lists them) goes on (None): the flow
+/// restarts the system straight into recovery mode, as `orchard dfu enter`
+/// does, with the button steps where that can't be done
+/// ([`restarts_linux`]).
+fn linux_running(args: &LaunchArgs, out: &mut Out) -> Option<ExitCode> {
+    if restarts_linux(args) {
+        return None;
     }
-    restart_running(global, out, usb, "the launch")
+    out.event(json!({"event": "done", "running": orchard_flow::system_name()}));
+    out.ok(format!("{} is running on it already", orchard_flow::system_name()));
+    out.sub("To start another entry: orchard launch --entry ID (it restarts the system first).");
+    Some(finish(out, Exit::Done, "done", ""))
 }
 
-/// Takes a device that runs something of ours back to its own iOS before a
-/// run that starts from there: m1n1's proxy through its restart, the
-/// installed system with `sudo systemctl reboot` over SSH. None when it
-/// restarts and `what` goes on; else the run ends with why.
+/// A launch that names an entry or lists them restarts a running installed
+/// system into recovery mode (the flow's Options::restart_linux).
+fn restarts_linux(args: &LaunchArgs) -> bool {
+    args.entry.is_some() || args.list
+}
+
+/// Takes a device that runs something of ours back to its own iOS before
+/// an install, which starts from there (a helper app and kDFU from iOS
+/// need iOS; a launch goes to recovery mode instead, linux_running): m1n1's
+/// proxy through its restart, the installed system with `sudo systemctl
+/// reboot` over SSH. None when it restarts and `what` goes on; else the run
+/// ends with why.
 fn restart_running(global: &Global, out: &mut Out, usb: &orchard_usb::Device, what: &str) -> Option<ExitCode> {
     if usb.mode == orchard_usb::Mode::M1n1 {
         out.ok(format!("The device waits in m1n1's proxy: restarting it into iOS; {what} goes on from there"));
@@ -3378,17 +3565,19 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         }
     } else if let Some(usb) = (!args.demo).then(|| running_ours(global)).flatten() {
         // Started already, or parked in m1n1's proxy by a start that ended
-        // there: go on from it, or take it back to iOS and go on from there.
+        // there: go on from it, or take it back to iOS (m1n1) or recovery
+        // mode (the installed system) and go on from there.
         let ended = match usb.mode {
             orchard_usb::Mode::M1n1 => parked(args, &mut out, &usb),
-            _ => linux_running(global, args, &mut out, &usb),
+            _ => linux_running(args, &mut out),
         };
         if let Some(code) = ended {
             return code;
         }
     }
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options::default()) {
+    let restart_linux = restarts_linux(args);
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -3404,10 +3593,12 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         send(Event::AskEntry);
     }
     if let Ok(Some(options)) = flow_options(None, args.boot.as_deref().or(args.short.route()), &args.tool, None, args.busy_cpu, !args.kdfu.no_kloader) {
-        send(Event::SetOptions(options));
+        send(Event::SetOptions(orchard_flow::Options { restart_linux, ..options }));
     }
     let mut shared = Shared::new(App::Launcher, args.wait, global);
     let mut chosen = false;
+    // The chosen entry's name as the list showed it, for "Starting …".
+    let mut started: Option<String> = None;
     // Since when the device is waited for in pwned DFU mode, and how long.
     let mut pwned_since = None;
     let pwned_wait = orchard_runtime::flags::pwned_dfu_wait();
@@ -3502,6 +3693,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                     }
                 };
                 chosen = true;
+                started = entry_labels(entries).get(index).cloned();
                 send(Event::SelectEntry(index));
                 send(Event::Continue);
             }
@@ -3514,12 +3706,14 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             }
             State::Starting { title, .. } => {
                 if first {
-                    out.term.live_restart(vec![s(format!("Starting {title}"), FG)]);
+                    let name = started.clone().unwrap_or_else(|| bare_title(title));
+                    out.term.live_restart(vec![s(cut_end(&format!("Starting {name}"), width(&out).unwrap_or(usize::MAX)), FG)]);
                 }
                 if flow.entry_started {
                     out.term.live(None);
                     out.event(json!({"event": "done", "started": title}));
-                    out.ok_note(format!("Starting {title}"), orchard_flow::for_device("it continues on your iPad"));
+                    let w = width(&out);
+                    say_starting(&mut out, &started.clone().unwrap_or_else(|| bare_title(title)), w);
                     return finish(&mut out, Exit::Done, "done", "");
                 }
             }
@@ -3659,6 +3853,129 @@ mod tests {
             Ok(crate::args::Command::Launch(args)) => Some(args),
             _ => None,
         }
+    }
+
+    fn entries() -> Vec<orchard_flow::Entry> {
+        let entry = |id: &str, title: &str, kernel: &str, default| orchard_flow::Entry { id: id.into(), title: title.into(), kernel: kernel.into(), default };
+        vec![
+            entry("omarchy-a-7.3.0-rc1-orchard-apple-16k", "Omarchy A", "7.3.0-rc1-orchard-apple-16k", true),
+            // As `orchard kernel add` writes a dev kernel's entry.
+            entry("dev-omarchy-a-7.3.0-rc1-dev-flip2-orchard-apple-16k", "Omarchy A (7.3.0-rc1-dev-flip2-orchard-apple-16k)", "7.3.0-rc1-dev-flip2-orchard-apple-16k", false),
+        ]
+    }
+
+    #[test]
+    fn a_plain_launch_starts_the_default_entry_without_a_menu() {
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let mut listed = entries();
+        listed.swap(0, 1);
+        // The default (m1n1's), wherever it is in the list, even at a terminal.
+        assert_eq!(choose_entry(&mut out, &launch_args(&[]).unwrap(), &listed, 0).ok(), Some(1));
+        assert!(!screen.take().contains("Choose a system"));
+        // --entry ID stays as it is.
+        assert_eq!(choose_entry(&mut out, &launch_args(&["--entry", "dev-omarchy-a-7.3.0-rc1-dev-flip2-orchard-apple-16k"]).unwrap(), &listed, 0).ok(), Some(0));
+    }
+
+    #[test]
+    fn without_a_default_entry_the_menu_shows() {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            return; // the menu would wait for keys here
+        }
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let listed: Vec<_> = entries().into_iter().map(|e| orchard_flow::Entry { default: false, ..e }).collect();
+        // No keys to answer it: left, nothing starts.
+        assert!(choose_entry(&mut out, &launch_args(&[]).unwrap(), &listed, 0).is_err());
+        assert!(screen.take().contains("Choose a system"));
+    }
+
+    fn lines(entries: &[orchard_flow::Entry], ids: bool, indent: usize, width: Option<usize>) -> Vec<String> {
+        entry_cells(entries, ids, indent, width).into_iter().map(|cells| " ".repeat(indent) + &cells.concat()).collect()
+    }
+
+    #[test]
+    fn the_entry_list_is_aligned_and_says_each_thing_once() {
+        // The title once, the dev entry told apart by its release's own
+        // word, the release in its column, the default marked apart.
+        assert_eq!(entry_labels(&entries()), ["Omarchy A", "Omarchy A dev-flip2"]);
+        assert_eq!(
+            lines(&entries(), false, 4, None),
+            ["    Omarchy A             7.3.0-rc1-orchard-apple-16k             (default)", "    Omarchy A dev-flip2   7.3.0-rc1-dev-flip2-orchard-apple-16k"]
+        );
+        // --list: the ID first, for --entry ID; it carries the release, so
+        // no column repeats it.
+        assert_eq!(
+            lines(&entries(), true, 2, None),
+            [
+                "  omarchy-a-7.3.0-rc1-orchard-apple-16k                 Omarchy A             (default)",
+                "  dev-omarchy-a-7.3.0-rc1-dev-flip2-orchard-apple-16k   Omarchy A dev-flip2"
+            ]
+        );
+        // IDs without it: the release column is there.
+        let short: Vec<_> = entries().into_iter().enumerate().map(|(i, e)| orchard_flow::Entry { id: format!("e{i}"), ..e }).collect();
+        assert_eq!(lines(&short, true, 2, None)[0], "  e0   Omarchy A             7.3.0-rc1-orchard-apple-16k             (default)");
+        // Two entries that would read the same: told apart by ID.
+        let same: Vec<_> = short.into_iter().map(|e| orchard_flow::Entry { kernel: "7.3.0".into(), title: "Omarchy A".into(), ..e }).collect();
+        assert_eq!(entry_labels(&same), ["Omarchy A (e0)", "Omarchy A (e1)"]);
+        // Titles of their own stay as they are.
+        let apart = vec![orchard_flow::Entry { title: "Other".into(), ..entries().remove(1) }, entries().remove(0)];
+        assert_eq!(entry_labels(&apart), ["Other", "Omarchy A"]);
+    }
+
+    #[test]
+    fn nothing_the_launch_lists_is_wider_than_the_terminal() {
+        for width in [80, 60] {
+            for (ids, indent) in [(false, 4), (true, 2)] {
+                let shown = lines(&entries(), ids, indent, Some(width));
+                for line in &shown {
+                    assert!(line.chars().count() <= width, "{width}: {line:?}");
+                }
+                // The default still says so, the dev entry still has its word.
+                assert!(shown[0].ends_with("   (default)"), "{shown:?}");
+                if !ids {
+                    let at = |line: &String| line.find("7.3.0").map(|b| line[..b].chars().count()).unwrap();
+                    assert_eq!(at(&shown[0]), at(&shown[1]), "{shown:?}");
+                    assert!(shown[1].contains("Omarchy A dev-flip2   "), "{shown:?}");
+                }
+            }
+            let screen = Screen::default();
+            let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+            say_starting(&mut out, &entry_labels(&entries())[1], Some(width));
+            let said = screen.take();
+            assert!(said.contains("Starting Omarchy A dev-flip2"), "{said:?}");
+            assert!(!said.contains("7.3.0"), "{said:?}");
+            for line in said.lines() {
+                assert!(line.trim_start_matches(['\r', '\x1b', '[', '2', 'K']).chars().count() <= width, "{width}: {line:?}");
+            }
+        }
+        // At 60 the release is cut in the middle, its start and end kept.
+        let long = vec![orchard_flow::Entry { kernel: "7.3.0-rc1-dev-flip2-orchard-apple-16k-and-more-words".into(), ..entries().remove(1) }];
+        let shown = lines(&long, false, 4, Some(60));
+        assert!(shown[0].contains("7.3.0-rc1") && shown[0].contains("…") && shown[0].chars().count() <= 60, "{shown:?}");
+        assert_eq!(cut_middle("7.3.0-rc1-dev-flip2-orchard-apple-16k", 29), "7.3.0-rc1-dev-flip2…apple-16k");
+        assert_eq!(bare_title("Omarchy A (7.3.0-rc1-dev-flip2-orchard-apple-16k)"), "Omarchy A");
+        assert_eq!(bare_title("Omarchy A"), "Omarchy A");
+    }
+
+    #[test]
+    fn a_launch_of_another_entry_leaves_the_running_system_to_the_flow() {
+        // --entry or --list: no restart into iOS here; the flow restarts it
+        // into recovery mode (and shows the buttons where it can't).
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        for given in [&["--entry", "2"][..], &["--list"]] {
+            let args = launch_args(given).unwrap();
+            assert!(restarts_linux(&args));
+            assert!(linux_running(&args, &mut out).is_none());
+        }
+        assert!(!screen.take().contains("iOS"));
+        // A plain launch: it runs already, nothing restarts.
+        let args = launch_args(&[]).unwrap();
+        assert!(!restarts_linux(&args));
+        assert!(linux_running(&args, &mut out).is_some());
+        assert!(screen.take().contains("is running on it already"));
     }
 
     #[test]
