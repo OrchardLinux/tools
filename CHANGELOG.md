@@ -23,6 +23,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   until iPadOS has finished its startup writes and keeps its own helper off
   the disk during each step (ricktav, jannyg for the logs and tests).
 
+- After the installer removes iOS's system snapshot (orig-fs), it no longer
+  goes on reporting it as present: the split shows the space iOS really
+  holds, and where there still isn't enough room it says to delete apps or
+  files instead of blaming the snapshot (li0nic, orchard#618).
+
 ## [0.4.13] - 2026-12-11
 
 ### Command line
