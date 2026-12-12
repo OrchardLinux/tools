@@ -52,11 +52,34 @@ let started = Date()
 /// When the helper started; operations before it belong to an earlier boot.
 let helperStarted = started
 
+/// The helper's log lines while the engine keeps the disk quiet (an APFS call in
+/// flight, or the wait before one: DeviceEngine.keepsDiskQuiet). The log is a
+/// file on the data partition, so they stay in memory and are written after.
+final class HeldLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    /// Set once the engine exists.
+    var quiet: () -> Bool = { false }
+
+    func write(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        if quiet() {
+            // Bounded: a call never logs much, but memory must not grow without end.
+            if lines.count < 2000 { lines.append(line) }
+            return
+        }
+        for held in lines { print(held) }
+        lines.removeAll()
+        print(line)
+        fflush(stdout)
+    }
+}
+let heldLog = HeldLog()
+
 /// A line in the helper's log with seconds since the helper started, to see
 /// where the time between boot and the app goes.
 func log(_ message: String) {
-    print(String(format: "[%7.1fs] ", Date().timeIntervalSince(started)) + message)
-    fflush(stdout)
+    heldLog.write(String(format: "[%7.1fs] ", Date().timeIntervalSince(started)) + message)
 }
 
 /// Gets the app onto the screen without the user looking for it: opens it
@@ -177,6 +200,8 @@ let systemName: String = {
 
 final class Status: @unchecked Sendable {
     private let lock = NSLock()
+    /// True while the engine keeps the disk quiet: the file is not rewritten then.
+    var quiet: () -> Bool = { false }
     private var lastPing: Date?
     /// The engine's last snapshot, so the file can be written without waiting
     /// for the next (slow) inspection.
@@ -190,6 +215,7 @@ final class Status: @unchecked Sendable {
     /// The file with the current connection and the last snapshot: on connect,
     /// and every second from its own thread (not held up by inspections).
     func rewrite() {
+        if quiet() { return }
         lock.lock(); let snapshot = lastSnapshot; lock.unlock()
         write(snapshot)
     }
@@ -274,6 +300,12 @@ final class Server: @unchecked Sendable {
         // Each system snapshot check, with what it read (every snapshot's markers and
         // parse notes): a refused removal can be diagnosed from this log alone.
         engine.log = { log($0) }
+        // While an APFS call is in flight, or the engine waits for a quiet disk before
+        // one, the helper writes nothing to the disk (tools#283): no status file, no
+        // log line, no USB copy. Requests are answered from memory.
+        let engine = engine
+        status.quiet = { engine.keepsDiskQuiet }
+        heldLog.quiet = { engine.keepsDiskQuiet }
     }
 
     func run() throws {
@@ -305,8 +337,9 @@ final class Server: @unchecked Sendable {
                     let snapshot = try? engine.snapshot()
                     publish(snapshot)
                     status.update(snapshot)
-                    // The copy any computer reads over USB (SplitCopy.swift).
-                    SplitCopy.update(snapshot?.operation, boot: boot)
+                    // The copy any computer reads over USB (SplitCopy.swift); the worker
+                    // writes it itself right before its call.
+                    if !engine.keepsDiskQuiet { SplitCopy.update(snapshot?.operation, boot: boot) }
                 }
                 Thread.sleep(forTimeInterval: 1)
             }
@@ -425,8 +458,11 @@ final class Server: @unchecked Sendable {
                         let plan = try engine.plan(PlanRequest(revision: revision, requestedBytes: bytes, createLinux: false, replacing: replacing))
                         let data = try JSONEncoder().encode(engine.start(StartRequest(planID: plan.id, requestID: UUID())))
                         try reply(fd, okJSON: data)
-                        // The copy shows the running split from now on.
-                        publish(try? engine.snapshot())
+                        // The copy shows the running split from now on, and the app's
+                        // status file says so before the engine first keeps the disk quiet.
+                        let started = try? engine.snapshot()
+                        publish(started)
+                        status.update(started)
                     case "remove_snapshot":
                         // iPadOS 12-14: the system snapshot that keeps APFS from shrinking,
                         // which the user approved removing. The engine checks it again (the
