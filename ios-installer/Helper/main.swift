@@ -58,7 +58,9 @@ final class Resizer: @unchecked Sendable {
         // The copy any computer reads over USB (../companion/Helper/SplitCopy.swift),
         // rewritten as the operation changes; the engine reads it too (the
         // restarts at a step, whether a restart interrupted the split).
-        SplitCopy.update(snapshot.operation, boot: DeviceEngine.bootIdentity())
+        // Not while the engine keeps the disk quiet (an APFS call in flight or the wait
+        // before one, tools#283): the worker writes the copy itself before its call.
+        if !engine.keepsDiskQuiet { SplitCopy.update(snapshot.operation, boot: DeviceEngine.bootIdentity()) }
         var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         if let copy = SplitCopy.read(), let copyData = try? JSONEncoder().encode(copy),
            let copyObject = try? JSONSerialization.jsonObject(with: copyData) {

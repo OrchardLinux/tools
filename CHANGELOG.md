@@ -9,6 +9,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- The split no longer makes iPads restart while shrinking iPadOS: it waits
+  until iPadOS has finished its startup writes and keeps its own helper off
+  the disk during each step (ricktav, jannyg for the logs and tests).
+
 ## [0.4.13] - 2026-12-11
 
 ### Command line
