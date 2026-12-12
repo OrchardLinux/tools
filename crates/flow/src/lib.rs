@@ -2957,14 +2957,21 @@ fn to_dfu(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>) -> (State,
     if why.installs() && device.routes.needs_pwned() && !ctx.options.stop_in_dfu {
         // The user's board takes the device as it is, running iOS: nothing
         // is restarted. Back in iOS after a start that didn't work, that
-        // try counts.
+        // try counts. A launch from the installed system restarts it into
+        // recovery mode first, where the board takes it as from iOS; where
+        // that fails the wait for pwned DFU mode goes on all the same.
         let failed = u32::from(matches!(why, Again::Retry | Again::RetryPrepare) && at == Some(UsbMode::Normal));
-        return (State::WaitPwned { device, why, failed, left: at != Some(UsbMode::Normal), restarting: false }, Vec::new());
+        let effects = match at {
+            Some(UsbMode::Installed) => vec![Effect::RestartLinuxIntoRecovery(device.id.clone())],
+            _ => Vec::new(),
+        };
+        return (State::WaitPwned { device, why, failed, left: at != Some(UsbMode::Normal), restarting: false }, effects);
     }
     let id = device.id.clone();
     let effects = match at {
         Some(UsbMode::Normal) => vec![Effect::EnterRecovery(id)],
-        // Only `orchard dfu enter` goes on from Linux (rules::found).
+        // Only `orchard dfu enter` and a launch of another entry go on
+        // from Linux (rules::found).
         Some(UsbMode::Installed) => vec![Effect::RestartLinuxIntoRecovery(id)],
         _ => Vec::new(),
     };

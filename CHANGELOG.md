@@ -20,6 +20,14 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   device password without a terminal (`--password-file`), says why when
   sudo refuses, and writes boot entries m1n1 lists (the device tree keeps
   the board's file name) under a short title (`Omarchy A dev-flip2`).
+- `orchard launch --entry` on a device running its installed system
+  restarts it straight into recovery mode instead of iOS, saving a round.
+  Where that can't be done it says why, shows the button steps and goes
+  on as soon as the device is in recovery or DFU mode.
+- A plain `orchard launch` starts the default system without a menu; the
+  list shows only with `--list` or where no entry is the default. Its rows
+  name each system once, a dev kernel's by its own word ("Omarchy A
+  dev-flip2"), in aligned columns that fit the terminal instead of wrapping.
 
 ### Installer and launcher
 

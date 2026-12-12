@@ -203,13 +203,17 @@ impl Term {
     /// The rows a line takes on the terminal: a long one wraps.
     fn rows(&self, spans: &[Span]) -> usize {
         let width: usize = spans.iter().map(|(text, _)| text.chars().count()).sum();
+        width.div_ceil(self.columns()).max(1)
+    }
+
+    /// The terminal's width; 80 where it doesn't say.
+    pub fn columns(&self) -> usize {
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
         // SAFETY: asks the terminal for its size into a struct this owns.
-        let columns = match unsafe { libc::ioctl(self.fd, libc::TIOCGWINSZ, &mut size) } {
+        match unsafe { libc::ioctl(self.fd, libc::TIOCGWINSZ, &mut size) } {
             0 if size.ws_col > 0 => usize::from(size.ws_col),
             _ => 80,
-        };
-        width.div_ceil(columns).max(1)
+        }
     }
 
     pub fn blank(&mut self) {
