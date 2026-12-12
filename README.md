@@ -116,3 +116,8 @@ one companion and downloads it when the storage split needs it (from the
 
 GPL-2.0-or-later (`LICENSE`). Vendored code keeps its own license, in its
 directory.
+
+## Name and logo
+
+The Orchard Linux name and the pear logo are not covered by the code
+licenses; see [TRADEMARKS.md](TRADEMARKS.md) and [NOTICE](NOTICE).
