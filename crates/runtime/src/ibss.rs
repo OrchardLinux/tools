@@ -456,7 +456,9 @@ pub fn arm_m1n1_ready(executor: &Executor, board: &str, ecid: Option<&str>, purp
 
 /// Orchard's published 32-bit m1n1 for `board`: the board's own build,
 /// from the newest build's record where the one kept here predates it; the
-/// generic build only on a chip it starts on.
+/// generic build where none is published for the board, and on a chip that
+/// needs the board's own build (`board`, the A6), only a generic build that
+/// arms the chip's watchdog itself.
 fn published_arm_m1n1(store: &Store, board: &Board, chip: &Chip) -> Result<Vec<u8>> {
     let names = arm_m1n1_files(&board.name);
     let own = |record: &loaders::Record| loaders::file(store, record, "m1n1", &names[0]).ok();
@@ -472,11 +474,37 @@ fn published_arm_m1n1(store: &Store, board: &Board, chip: &Chip) -> Result<Vec<u
         return Ok(m1n1);
     }
     if chip.m1n1 == "board" {
-        return Err(Error::new(Code::NotFound, format!("Orchard publishes no m1n1 for the {} yet, and the generic 32-bit build doesn't start on the {}", board.display_name, chip.name))
-            .hint(format!("give the board's build with --m1n1 FILE ({}), or launch with the release the system came from: --index SOURCE", names[0])));
+        let generic = record.as_ref().and_then(|record| loaders::file(store, record, "m1n1", &names[1]).ok());
+        return generic_on_board_chip(generic, &board.display_name, &chip.name, &names[0]);
     }
     let record = record.ok_or_else(|| Error::new(Code::NotFound, "Orchard's published builds can't be read"))?;
     loaders::file(store, &record, "m1n1", &names[1])
+}
+
+/// On a chip that needs the board's own build, where Orchard publishes none:
+/// the generic build if it arms the chip's watchdog itself, else the
+/// refusal that asks for the board's build.
+fn generic_on_board_chip(generic: Option<Vec<u8>>, board: &str, chip: &str, own: &str) -> Result<Vec<u8>> {
+    match generic {
+        Some(m1n1) if arms_chip_watchdog(&m1n1) => Ok(m1n1),
+        _ => Err(Error::new(Code::NotFound, format!("Orchard publishes no m1n1 for the {board} yet, and the generic 32-bit build doesn't start on the {chip}"))
+            .hint(format!("give the board's build with --m1n1 FILE ({own}), or launch with the release the system came from: --index SOURCE"))),
+    }
+}
+
+/// Whether a generic 32-bit m1n1 arms the watchdog by the chip-id it reads
+/// from the ADT (OrchardLinux/m1n1 "arm32: wdt: Arm the S5L8950X watchdog
+/// from its chip-id"). The A6's iBEC leaves the watchdog off for bootx, and
+/// at an address the ADT gives only later, so only a build that arms it
+/// itself starts there and hands it on to Linux. That code prints this line
+/// when it arms it and is compiled in exactly when the line is: a build
+/// before it, or one whose watchdog is fixed when it is built
+/// (`A32_EARLY_WDT_SECS`), doesn't carry it. Published builds name no m1n1
+/// commit, so the build's own line is the signal; a reworded line makes
+/// this refuse, never start a build without the watchdog.
+fn arms_chip_watchdog(m1n1: &[u8]) -> bool {
+    const LINE: &[u8] = b"WDT armed for chip 0x";
+    m1n1.windows(LINE.len()).any(|w| w == LINE)
 }
 
 fn arm_m1n1_files(board: &str) -> [String; 2] {
@@ -612,5 +640,46 @@ mod tests {
     #[test]
     fn a_board_specific_armv7_loader_precedes_the_generic_fallback() {
         assert_eq!(arm_m1n1_files("n42"), ["m1n1-armv7-n42.macho", "m1n1-armv7.macho"]);
+    }
+
+    /// A generic build with the chip-id watchdog: the line its
+    /// `wdt_early_init()` prints, amid the rest of the Mach-O.
+    fn with_chip_watchdog() -> Vec<u8> {
+        let mut m1n1 = b"\xce\xfa\xed\xfe....architecture is not arm\0".to_vec();
+        m1n1.extend_from_slice(b"WDT armed for chip 0x%x: %u s (found CTRL 0x%x, counter %s)\n\0");
+        m1n1.extend_from_slice(b"WDT left armed (%u s window, now 0x%x ticks)\n\0");
+        m1n1
+    }
+
+    #[test]
+    fn the_a6_takes_the_generic_build_that_arms_its_watchdog() {
+        let generic = with_chip_watchdog();
+        let taken = generic_on_board_chip(Some(generic.clone()), "iPhone 5 (Global)", "A6", "m1n1-armv7-n42.macho").unwrap();
+        assert_eq!(taken, generic);
+    }
+
+    #[test]
+    fn the_a6_refuses_a_generic_build_without_the_chip_watchdog() {
+        let refused = |generic: Option<Vec<u8>>| generic_on_board_chip(generic, "iPhone 5 (Global)", "A6", "m1n1-armv7-n42.macho").unwrap_err();
+        // Before the chip-id watchdog: the early watchdog only at build time.
+        let older = b"\xce\xfa\xed\xfe....WDT left armed (%d s from entry, now 0x%x ticks)\n\0".to_vec();
+        // The same code with the watchdog fixed at build time: its hand-over
+        // line, not the one that arms it by chip-id.
+        let fixed = b"\xce\xfa\xed\xfe....WDT left armed (%u s window, now 0x%x ticks)\n\0".to_vec();
+        for e in [refused(Some(older)), refused(Some(fixed)), refused(None)] {
+            assert_eq!(e.code, Code::NotFound);
+            assert_eq!(e.message, "Orchard publishes no m1n1 for the iPhone 5 (Global) yet, and the generic 32-bit build doesn't start on the A6");
+            assert_eq!(
+                e.hint.as_deref(),
+                Some("give the board's build with --m1n1 FILE (m1n1-armv7-n42.macho), or launch with the release the system came from: --index SOURCE")
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_chip_id_line_marks_the_watchdog() {
+        assert!(arms_chip_watchdog(&with_chip_watchdog()));
+        assert!(!arms_chip_watchdog(b"WDT armed for chip"));
+        assert!(!arms_chip_watchdog(b""));
     }
 }
