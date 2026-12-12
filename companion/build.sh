@@ -74,7 +74,7 @@ case "${1:-}" in
     ./check-layout.sh "$PWD/out-simulator/OrchardCompanion.app" org.orchardlinux.companion iOS
     exec ./check-layout.sh "$PWD/out-tv-simulator/OrchardCompanion.app" org.orchardlinux.companion tvOS ;;
 esac
-RESIZE_APFS_COMMIT=0159b2ea54a2ce994aca8d2cc721248ff79da0ca
+RESIZE_APFS_COMMIT=958de9ff5822bbf8e50cace2aec08637bdc408a7
 # The Xcode (iOS SDK, compilers, Swift runtime) the release builds this with:
 # the companion job selects it, and this line is in the companion's source key.
 XCODE=16.4
