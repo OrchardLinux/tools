@@ -2234,6 +2234,65 @@ fn dfu_enter_restarts_linux_on_a_board_that_needs_pwned_dfu_too() {
 }
 
 #[test]
+fn a_launch_of_another_entry_restarts_orchard_linux_into_recovery_mode() {
+    // `orchard launch --entry`: straight into recovery mode, as `orchard dfu
+    // enter` does, never a round through iOS.
+    let app = App::Launcher;
+    let ipad = ipad6();
+    let mut flow = Flow::new();
+    flow.options = Options { restart_linux: true, ..Options::default() };
+    let (flow, _) = step(app, flow, seen(ipad.clone(), UsbMode::Installed));
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert_eq!(e, vec![Effect::RestartLinuxIntoRecovery(ipad.id.clone())]);
+    assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), .. }), "{:?}", flow.state);
+    // Back in recovery mode the guided run goes on, as from iOS.
+    let (restarted, _) = step(app, flow.clone(), Event::Detached { id: ipad.id.clone() });
+    let (restarted, e) = step(app, restarted, recovery(ipad6()));
+    assert!(e.contains(&Effect::PrepareRecovery(ipad.id.clone())), "{e:?}");
+    assert!(restarted.state.recovery().is_some());
+}
+
+#[test]
+fn a_launch_whose_restart_into_recovery_fails_waits_for_the_buttons() {
+    // SSH, sudo, the NVRAM write or the device refused: the run doesn't
+    // end. It says why, the button steps show, and it goes on as soon as
+    // the same device turns up in recovery or DFU mode, whoever put it there.
+    let app = App::Launcher;
+    let ipad = ipad6();
+    let mut flow = Flow::new();
+    flow.options = Options { restart_linux: true, ..Options::default() };
+    let (flow, _) = step(app, flow, seen(ipad.clone(), UsbMode::Installed));
+    let (flow, _) = step(app, flow, Event::Continue);
+    let (failed, e) = step(app, flow, Event::RecoveryFailed("ssh: connection refused".into()));
+    assert!(e.is_empty(), "{e:?}");
+    assert_eq!(failed.enter_problem.as_deref(), Some("ssh: connection refused"));
+    assert!(matches!(failed.state, State::DfuAgain { .. }), "{:?}", failed.state);
+    // Put in DFU mode by the buttons: the launch goes on.
+    let (gone, _) = step(app, failed.clone(), Event::Detached { id: ipad.id.clone() });
+    let (in_dfu, _) = step(app, gone.clone(), dfu(ipad6()));
+    assert!(matches!(in_dfu.state, State::Launching { .. }), "{:?}", in_dfu.state);
+    // Or in recovery mode: the guided run takes over.
+    let (in_recovery, _) = step(app, gone, recovery(ipad6()));
+    assert!(in_recovery.state.recovery().is_some(), "{:?}", in_recovery.state);
+}
+
+#[test]
+fn a_launch_restarts_linux_into_recovery_on_a_board_that_needs_pwned_dfu_too() {
+    // The user's board takes it from recovery mode as from iOS; where the
+    // restart fails, the wait for pwned DFU mode goes on.
+    let app = App::Launcher;
+    let phone = xr();
+    let mut flow = Flow::new();
+    flow.options = Options { restart_linux: true, ..Options::default() };
+    let (flow, _) = step(app, flow, seen(phone.clone(), UsbMode::Installed));
+    let (flow, e) = step(app, flow, Event::Continue);
+    assert_eq!(e, vec![Effect::RestartLinuxIntoRecovery(phone.id.clone())]);
+    assert!(matches!(flow.state, State::WaitPwned { .. }), "{:?}", flow.state);
+    let (flow, _) = step(app, flow, Event::RecoveryFailed("the device refused".into()));
+    assert!(matches!(flow.state, State::WaitPwned { .. }), "{:?}", flow.state);
+}
+
+#[test]
 fn without_dfu_enter_orchard_linux_is_left_running() {
     let app = App::Launcher;
     let (flow, _) = step(app, Flow::new(), seen(ipad6(), UsbMode::Installed));

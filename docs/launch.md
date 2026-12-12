@@ -9,12 +9,17 @@ launcher) does. The device is taken to m1n1, which reads the boot entries on
 the device's own boot partition and starts one.
 
 - **One system installed**: it starts.
-- **Several**: they are listed, the default under the mark. ↑ and ↓ (or j
-  and k) move the mark and Enter starts that system; a number starts that
-  row; Esc or q leaves without starting. Without a terminal the default
-  starts.
-- `--list` prints the systems (id, title, kernel, which is the default) and
-  starts nothing. The device stays in m1n1.
+- **Several**: the default (the one m1n1 starts by itself) starts, with no
+  menu. Only where none is the default they are listed: ↑ and ↓ (or j and
+  k) move the mark and Enter starts that system; a number starts that row;
+  Esc or q leaves without starting. Without a terminal the first starts.
+  Each row names the system once: its title, with the word of its kernel
+  release that tells it apart from an entry of the same title (a kernel
+  `orchard kernel add` put there: "Omarchy A dev-flip2"), then the release,
+  then "(default)". Rows fit the terminal's width (COLUMNS, else the
+  terminal's own, else 80): a long release is cut in the middle with "…".
+- `--list` prints the systems (id, name, kernel where the id doesn't carry
+  it, which is the default) and starts nothing. The device stays in m1n1.
 - `--from-proxy` uses an already connected m1n1. Run `orchard launch --from-proxy --list`, then
   `orchard launch --from-proxy --entry ID` to start the chosen entry in the same session.
   With `--m1n1 FILE` or `--index SOURCE` the device restarts into iOS and
@@ -37,9 +42,12 @@ the device's own boot partition and starts one.
   goes on from it when the m1n1 that runs can start the entry; otherwise it
   restarts the device into iOS and goes on from there.
 - **The installed system runs already**: a plain launch says so and ends
-  (status 0). With `--entry ID` or `--list` it restarts the system into
-  iOS first (`sudo systemctl reboot` over SSH, as the user the install let
-  this computer sign in as; at a terminal sudo may ask that user's password).
+  (status 0). With `--entry ID` or `--list` it restarts the system straight
+  into recovery mode, as `orchard dfu enter` does (iBoot's auto-boot off
+  over SSH with `sudo -n`, then a restart), and goes on from there. Where
+  that can't be done (no SSH, sudo wants a password, the kernel keeps
+  iBoot's settings read-only) it says why, shows the button steps and goes
+  on as soon as the device is in recovery or DFU mode.
 - Whenever m1n1 came up and the start can't go on, the device restarts into
   its own system rather than waiting in the proxy. On a board entered by
   kDFU a failed start ends the run with the reason (status 6), the phone

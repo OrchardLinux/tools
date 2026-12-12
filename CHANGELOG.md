@@ -16,6 +16,14 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   PongoOS was sent but never shows up on USB (SeanPedersen, orchard#686).
 - `orchard launch` continues from a device already in PongoOS instead of
   asking for a restart and a new DFU round (ricktav reported it, tools#164).
+- `orchard launch --entry` on a device running its installed system
+  restarts it straight into recovery mode instead of iOS, saving a round.
+  Where that can't be done it says why, shows the button steps and goes
+  on as soon as the device is in recovery or DFU mode.
+- A plain `orchard launch` starts the default system without a menu; the
+  list shows only with `--list` or where no entry is the default. Its rows
+  name each system once, a dev kernel's by its own word ("Omarchy A
+  dev-flip2"), in aligned columns that fit the terminal instead of wrapping.
 
 ### Installer and launcher
 
