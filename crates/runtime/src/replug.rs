@@ -26,7 +26,11 @@ use std::time::{Duration, Instant};
 const CHECKMATE_2: &str = "Checkmate!";
 const CHECKMATE_3: &str = "Checkmate?";
 const DISCONNECTED: &str = "DFU mode device disconnected";
-const RETURNED: [&str; 3] = ["Entered download mode", "Download mode device found", "Found download mode device"];
+// palera1n 3 sends Pongo in download mode; the device drops off and comes
+// back running it.
+const PONGO_SENT: &str = "Sending pongo image";
+const DROPS: [&str; 3] = [CHECKMATE_2, CHECKMATE_3, PONGO_SENT];
+const RETURNED: [&str; 4] = ["Entered download mode", "Download mode device found", "Found download mode device", "Found pongo mode device"];
 
 /// How long to wait before and between resets.
 #[derive(Debug, Clone, Copy)]
@@ -68,23 +72,76 @@ pub fn port_control(location: &str, sysfs: &Path) -> Option<PathBuf> {
     writable.then_some(control)
 }
 
-pub(crate) fn after_checkmate(log: &Path) -> Option<String> {
-    let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
-    text.find(CHECKMATE_2).or_else(|| text.find(CHECKMATE_3)).map(|i| text[i..].to_owned())
+/// Where `needle` is in `text`, in bytes.
+fn find(text: &[u8], needle: &str) -> Option<usize> {
+    text.windows(needle.len()).position(|w| w == needle.as_bytes())
+}
+
+/// The log from byte `from` on, from the first drop there on: its offset in
+/// the log and its text. The device drops after checkm8, and again once
+/// palera1n 3 has sent Pongo (it then waits for Pongo on USB).
+fn after_drop(log: &Path, from: usize) -> Option<(usize, Vec<u8>)> {
+    let bytes = std::fs::read(log).ok()?;
+    let text = bytes.get(from..)?;
+    let at = DROPS.iter().filter_map(|d| find(text, d)).min()?;
+    Some((from + at, text[at..].to_vec()))
+}
+
+/// Where the device came back after the first drop from byte `from` on: the
+/// offset in the log just past the line's words, where the next drop is
+/// looked for.
+pub(crate) fn returned_at(log: &Path, from: usize) -> Option<usize> {
+    let (at, text) = after_drop(log, from)?;
+    RETURNED.iter().filter_map(|r| find(&text, r).map(|i| at + i + r.len())).min()
 }
 
 /// The device came back after checkm8.
 pub(crate) fn returned(log: &Path) -> bool {
-    after_checkmate(log).is_some_and(|t| RETURNED.iter().any(|r| t.contains(r)))
+    returned_at(log, 0).is_some()
 }
 
-/// Whether the wait for the device starts, and how long it is.
-pub(crate) fn dropped(log: &Path, timing: Timing) -> Option<Duration> {
-    let text = after_checkmate(log)?;
-    if text.starts_with(CHECKMATE_3) {
-        Some(timing.settle_3)
+/// Whether the wait for the device starts after the first drop from byte
+/// `from` on, and how long it is.
+pub(crate) fn dropped(log: &Path, from: usize, timing: Timing) -> Option<Duration> {
+    let (_, text) = after_drop(log, from)?;
+    if text.starts_with(CHECKMATE_2.as_bytes()) {
+        find(&text, DISCONNECTED).map(|_| timing.settle)
     } else {
-        text.contains(DISCONNECTED).then_some(timing.settle)
+        Some(timing.settle_3)
+    }
+}
+
+/// Where the device is, by the tool's log so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Away {
+    /// On USB, as far as the log says.
+    No,
+    /// Dropped off and not back yet.
+    Yes,
+    /// Back just now: the next read follows the next drop.
+    Back,
+}
+
+/// Follows a tool's log one drop at a time: each time the device comes back,
+/// the next read looks only at what the log says after that (orchard#686:
+/// PongoOS sent, but it never shows up on USB, is a stall of its own).
+#[derive(Debug, Default)]
+pub(crate) struct Drops {
+    from: usize,
+}
+
+impl Drops {
+    pub(crate) fn read(&mut self, log: &Path, timing: Timing) -> Away {
+        if dropped(log, self.from, timing).is_none() {
+            return Away::No;
+        }
+        match returned_at(log, self.from) {
+            Some(end) => {
+                self.from = end;
+                Away::Back
+            }
+            None => Away::Yes,
+        }
     }
 }
 
@@ -150,7 +207,7 @@ pub fn watch(log: &Path, control: &Path, stop: &AtomicBool, timing: Timing) -> u
     if let Ok(mut n) = NOTES.lock() {
         n.clear();
     }
-    watch_with(&|| dropped(log, timing), &|| returned(log), control, stop, timing)
+    watch_with(&|| dropped(log, 0, timing), &|| returned(log), control, stop, timing)
 }
 
 /// The same for gaster, whose lines are in the run log `log` from byte
@@ -334,6 +391,57 @@ mod tests {
         assert_eq!(watch(&log, &control, &AtomicBool::new(false), FAST), 0);
         std::fs::write(&log, "Found DFU mode device\nCheckmate?\n").unwrap();
         assert_eq!(watch(&log, &control, &AtomicBool::new(false), FAST), 3);
+    }
+
+    #[test]
+    fn each_drop_is_followed_on_its_own() {
+        let d = dir("drops");
+        let log = d.join("log");
+        let mut drops = Drops::default();
+        std::fs::write(&log, "Found DFU mode device\n").unwrap();
+        assert_eq!(drops.read(&log, FAST), Away::No);
+        // checkm8: the device drops off and comes back in download mode.
+        let checkmate = "Found DFU mode device\nCheckmate?\n";
+        std::fs::write(&log, checkmate).unwrap();
+        assert_eq!(drops.read(&log, FAST), Away::Yes);
+        let back = format!("{checkmate}Found download mode device\n");
+        std::fs::write(&log, &back).unwrap();
+        assert_eq!(drops.read(&log, FAST), Away::Back);
+        assert_eq!(drops.read(&log, FAST), Away::No, "the first drop is over");
+        // Pongo sent: away again, until Pongo shows up (orchard#686).
+        let sent = format!("{back}Sending pongo image\n");
+        std::fs::write(&log, &sent).unwrap();
+        assert_eq!(drops.read(&log, FAST), Away::Yes);
+        assert_eq!(drops.read(&log, FAST), Away::Yes);
+        std::fs::write(&log, format!("{sent}Found pongo mode device\nThank you for using palera1n!\n")).unwrap();
+        assert_eq!(drops.read(&log, FAST), Away::Back);
+        assert_eq!(drops.read(&log, FAST), Away::No);
+    }
+
+    #[test]
+    fn both_drops_already_in_the_log_are_read_one_after_the_other() {
+        let d = dir("drops-both");
+        let log = d.join("log");
+        std::fs::write(&log, "Checkmate!\nDFU mode device disconnected\nEntered download mode\nDownload mode device found\nBooting PongoOS...\n").unwrap();
+        let mut drops = Drops::default();
+        assert_eq!(drops.read(&log, FAST), Away::Back);
+        // palera1n 2.4's later "found" line belongs to the same return.
+        assert_eq!(drops.read(&log, FAST), Away::No);
+        std::fs::write(&log, "Checkmate?\nFound download mode device\nSending pongo image\n").unwrap();
+        let mut drops = Drops::default();
+        assert_eq!(drops.read(&log, FAST), Away::Back);
+        assert_eq!(drops.read(&log, FAST), Away::Yes, "Pongo sent and not on USB");
+    }
+
+    #[test]
+    fn palera1n_2_waits_for_its_drop_line() {
+        let d = dir("p2-drop");
+        let log = d.join("log");
+        std::fs::write(&log, "Checkmate!\n").unwrap();
+        assert_eq!(dropped(&log, 0, FAST), None);
+        assert_eq!(Drops::default().read(&log, FAST), Away::No);
+        std::fs::write(&log, "Checkmate!\nDFU mode device disconnected\n").unwrap();
+        assert_eq!(dropped(&log, 0, FAST), Some(FAST.settle));
     }
 
     #[test]

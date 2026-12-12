@@ -768,18 +768,21 @@ struct Progress {
 }
 
 impl Progress {
-    /// Follows palera1n's log: the replug dialog when the device doesn't come
-    /// back after checkm8 (the same reading as the Linux port reset; the
-    /// dialog does not wait for the resets to give up), and "Booting".
+    /// Follows palera1n's log: the replug dialog each time the device doesn't
+    /// come back, after checkm8 and after Pongo was sent (the same reading as
+    /// the Linux port reset; the dialog does not wait for the resets to give
+    /// up), and "Booting".
     fn start(log: std::path::PathBuf, events: std::sync::mpsc::Sender<orchard_flow::Event>) -> Progress {
-        use crate::replug::{dropped, returned};
+        use crate::replug::{Away, Drops};
         use orchard_flow::Event;
         use std::sync::atomic::Ordering;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         crate::replug::clear_notes();
         let thread = std::thread::spawn(move || {
-            let (mut dropped_off, mut stalled, mut booting) = (false, false, false);
+            let (mut stalled, mut booting) = (false, false);
+            // Each drop on its own: after checkm8, and once Pongo was sent.
+            let mut drops = Drops::default();
             let mut shown: Vec<String> = Vec::new();
             while !flag.load(Ordering::Relaxed) {
                 // The Details panel's lines, when they changed.
@@ -790,15 +793,15 @@ impl Progress {
                         let _ = events.send(Event::StartLog(lines));
                     }
                 }
-                dropped_off = dropped_off || dropped(&log, crate::replug::timing()).is_some();
-                let back = returned(&log);
+                let away = drops.read(&log, crate::replug::timing());
+                let back = away == Away::Back;
                 // How long the start has been without the device, over the
                 // tool's attempts: the notice comes only after STALLED.
                 let long = {
                     let mut since = STALLED_SINCE.lock().expect("stall clock");
                     if back || since.is_some_and(|at| at.elapsed() > STALL_FORGOTTEN) {
                         *since = None;
-                    } else if since.is_none() && dropped_off {
+                    } else if since.is_none() && away == Away::Yes {
                         *since = Some(Instant::now());
                     }
                     since.is_some_and(|at| at.elapsed() >= STALLED)
