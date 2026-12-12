@@ -2910,7 +2910,8 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode) -> (State, Vec<Effe
     // device's own iOS through kDFU.
     if app == App::Launcher || mode == UsbMode::PwnedDfu || rules::kdfu_from_ios(&ctx.options, &device, mode) {
         return match mode {
-            UsbMode::Dfu | UsbMode::PwnedDfu => reached_dfu(app, ctx, device, Again::Install),
+            // Pongo is where a start from DFU mode gets to: it goes on from there.
+            UsbMode::Dfu | UsbMode::PwnedDfu | UsbMode::Pongo => reached_dfu(app, ctx, device, Again::Install),
             _ => to_dfu(ctx, device, Again::Install, Some(mode)),
         };
     }

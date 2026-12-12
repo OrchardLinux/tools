@@ -1005,6 +1005,22 @@ fn launcher_starts_the_device_only_when_asked() {
     assert!(matches!(s, State::Launching { .. }) && e.is_empty(), "{e:?}");
 }
 
+/// A device an earlier start left in Pongo: the launcher goes on from there
+/// (m1n1 into that Pongo), with no restart and no DFU round (tools#164).
+/// The installer and `orchard dfu enter` still ask for the restart.
+#[test]
+fn launcher_goes_on_from_a_device_left_in_pongo() {
+    use rules::{found, Next, OptionsFor};
+    let f = found(App::Launcher, &Options::default(), &ipad6(), UsbMode::Pongo, false);
+    assert_eq!((f.next, f.can_continue, f.options, f.board_notice), (Next::StartSystem, true, Some(OptionsFor::Start), false));
+    let (s, e) = run(App::Launcher, State::start(), vec![seen(ipad6(), UsbMode::Pongo), Event::Continue]);
+    assert_eq!(e, vec![Effect::ListEntries(ipad6().id)]);
+    assert_eq!(kind(App::Launcher, &s), ScreenKind::Launching);
+    let stop = Options { stop_in_dfu: true, ..Options::default() };
+    assert_eq!(found(App::Launcher, &stop, &ipad6(), UsbMode::Pongo, false).next, Next::RestartNormally);
+    assert!(!found(App::Installer, &Options::default(), &ipad6(), UsbMode::Pongo, false).can_continue);
+}
+
 #[test]
 fn the_replug_dialog_stays_while_the_launcher_starts_the_device() {
     let mut flow = Flow::new();

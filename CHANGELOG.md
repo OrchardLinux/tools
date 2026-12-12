@@ -14,6 +14,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - When a device drops off USB more than once during a start, the installer
   asks to reconnect the cable each time, not only the first: also when
   PongoOS was sent but never shows up on USB (SeanPedersen, orchard#686).
+- `orchard launch` continues from a device already in PongoOS instead of
+  asking for a restart and a new DFU round (ricktav reported it, tools#164).
 
 ### Installer and launcher
 
