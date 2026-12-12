@@ -372,7 +372,7 @@ mod tests {
         let entry = std::fs::read_to_string(root.join("boot/loader/entries/dev-omarchy-a-1a2b-6.12.0-dev1.conf")).unwrap();
         assert_eq!(
             entry,
-            "title Omarchy A (6.12.0-dev1)\nversion 6.12.0-dev1\nsort-key omarchy-a-dev\nlinux /omarchy-a-1a2b-dev/6.12.0-dev1/linux\n\
+            "title Omarchy A dev1\nversion 6.12.0-dev1\nsort-key omarchy-a-dev\nlinux /omarchy-a-1a2b-dev/6.12.0-dev1/linux\n\
              initrd /omarchy-a-1a2b-dev/6.12.0-dev1/initrd\ndevicetree /omarchy-a-1a2b-dev/6.12.0-dev1/s5l8950x-n42.dtb\n\
              options root=PARTUUID=1a2b rw loglevel=7\narchitecture arm\n"
         );
@@ -525,6 +525,22 @@ mod tests {
         assert!(stderr(&out).contains("it was not installed by Orchard"), "{}", stderr(&out));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn the_title_has_a_short_word_and_never_the_full_release() {
+        // dev-kernel.sh's short(), run on its own.
+        let start = SCRIPT.find("\nshort() {").unwrap();
+        let end = start + SCRIPT[start..].find("\n}\n").unwrap() + 3;
+        let short = |release: &str, system: &str| {
+            let out = Command::new("sh").arg("-c").arg(format!("{}short \"$1\" \"$2\"", &SCRIPT[start..end])).arg("sh").arg(release).arg(system).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert_eq!(short("7.3.0-rc1-dev-flip2-orchard-apple-16k", "7.2.0-orchard-apple-16k"), "dev-flip2");
+        assert_eq!(short("6.12.0-dev1", "6.12.0"), "dev1");
+        assert_eq!(short("6.18.2-flip2-orchard", "6.18.2-orchard"), "dev-flip2");
+        assert_eq!(short("6.18.3-orchard", "6.18.2-orchard"), "dev");
+        assert_eq!(short("6.18.3", "6.18.2-orchard"), "dev");
     }
 
     #[test]

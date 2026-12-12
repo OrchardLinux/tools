@@ -144,6 +144,8 @@ system_entry() {
         s_initrd=$boot$e_initrd
         s_dtb=$boot$e_dtb
         s_splash=$boot${e_linux%/linux}/splash
+        s_version=${e_linux%/linux}
+        s_version=${s_version##*/}
         return 0
     done
     die "no boot entry of this system ($token) in $boot/loader/entries"
@@ -273,6 +275,22 @@ verify() {
     [ -z "$problems" ]
 }
 
+# The word the entry's title gets after the system's: the development
+# kernel's own part of RELEASE, without the upstream version and the system
+# kernel's (SYSTEM's) local version, starting with dev: 7.3.0-rc1-dev-flip2-
+# orchard-apple-16k beside 7.2.0-orchard-apple-16k is dev-flip2. The full
+# release is the entry's version, which the list shows anyway.
+short() {
+    upstream='s/^[0-9][0-9]*\(\.[0-9][0-9]*\)*\(-rc[0-9][0-9]*\)*//; s/^[-._+]//'
+    rest=$(printf '%s' "$1" | sed "$upstream")
+    own=$(printf '%s' "$2" | sed "$upstream")
+    if [ -n "$own" ]; then
+        if [ "$rest" = "$own" ]; then rest=''; else rest=${rest%-"$own"}; fi
+    fi
+    case $rest in orchard*) rest='' ;; *-orchard*) rest=${rest%%-orchard*} ;; esac
+    case $rest in '') echo dev ;; dev*) echo "$rest" ;; *) echo "dev-$rest" ;; esac
+}
+
 add() {
     release=$1 stage=$2
     check_release "$release"
@@ -324,8 +342,8 @@ add() {
     if [ -f "$s_splash" ]; then put "$s_splash" "$directory/splash"; else drop "${boot:?}/${token:?}-dev/${release:?}/splash"; fi
     id=dev-$token-$release
     entry=$boot/loader/entries/$id.conf
-    printf 'title %s (%s)\nversion %s\nsort-key %s-dev\nlinux /%s-dev/%s/linux\ninitrd /%s-dev/%s/initrd\ndevicetree /%s-dev/%s/%s\noptions %s\narchitecture %s\n' \
-        "$title" "$release" "$release" "$sort_key" "$token" "$release" "$token" "$release" \
+    printf 'title %s %s\nversion %s\nsort-key %s-dev\nlinux /%s-dev/%s/linux\ninitrd /%s-dev/%s/initrd\ndevicetree /%s-dev/%s/%s\noptions %s\narchitecture %s\n' \
+        "$title" "$(short "$release" "$s_version")" "$release" "$sort_key" "$token" "$release" "$token" "$release" \
         "$token" "$release" "$name" "$options${extra:+ $extra}" "$(architecture "$directory/linux")" > "$entry.new"
     if ! verify "$entry.new" "$id" "$board" "$s_arch" "$root_want"; then
         drop "${boot:?}/loader/entries/${id:?}.conf.new"

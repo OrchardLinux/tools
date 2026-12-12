@@ -19,7 +19,7 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - `orchard kernel add` works on systems from older installers, can take the
   device password without a terminal (`--password-file`), says why when
   sudo refuses, and writes boot entries m1n1 lists (the device tree keeps
-  the board's file name).
+  the board's file name) under a short title (`Omarchy A dev-flip2`).
 
 ### Installer and launcher
 

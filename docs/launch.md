@@ -119,7 +119,8 @@ user the install let this computer sign in as (`--user`, `--host` as for
 `orchard shell`); sudo asks for that user's password at a terminal.
 Without one (a script, `--json`), give it with `--password-file FILE`
 (`-` for stdin), never on the command line; if sudo refuses, its reason is
-in the error. Its entry, `dev-TOKEN-RELEASE`, takes the system's own initrd
+in the error. Its entry, `dev-TOKEN-RELEASE`, titled the system's title and a
+short word from the kernel's own release part (`Omarchy A dev-flip2`), takes the system's own initrd
 and device tree unless `--initrd` or `--dtb` give others, and the system's
 kernel arguments with `--options ARGS` after them. The device tree keeps
 the board's file name (`t8010-j71b.dtb`), whichever file `--dtb` names, and
