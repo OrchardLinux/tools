@@ -863,9 +863,19 @@ pub fn boot_ipados_with(executor: &Executor, session: &mut Session<Host>, overla
 /// the host (orchard's `orchard launch`).
 pub fn start_m1n1(executor: &Executor, device: &Device) -> Result<orchard_usb::Device> {
     let mut session = session(device)?;
-    let ibss = executor.boot_route(&device.board)?.name == "ibss";
+    // Left in Pongo by an earlier start: m1n1's plain build goes there,
+    // whatever the route, with no exploit and no DFU round (tools#164).
+    let pongo = in_pongo(&mut session);
+    let ibss = !pongo && executor.boot_route(&device.board)?.name == "ibss";
     let given = given_m1n1(executor, ibss)?;
-    if ibss {
+    if pongo {
+        let m1n1 = match given {
+            Some(m1n1) => m1n1,
+            None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
+        };
+        let _handoff = crate::handoff::begin();
+        start_in_pongo(&mut session, &m1n1)?;
+    } else if ibss {
         // A 32-bit board: the m1n1 that starts its installed system.
         let chosen = crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Launch)?.map(|(m1n1, _)| m1n1);
         let given = chosen.or(given);
@@ -926,6 +936,10 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
 /// answer may not come (Pongo is gone once the image runs), so only what
 /// shows up next confirms it.
 pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str, image: &[u8]) -> Result<()> {
+    // In Pongo already (an earlier start ended there): it goes on from there.
+    if in_pongo(session) {
+        return start_in_pongo(session, image);
+    }
     let route = executor.boot_route(board)?;
     let with = match route.name.as_str() {
         "palera1n" => Tool::Palera1n,
@@ -934,6 +948,20 @@ pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str
     };
     let pongo_image = executor.pongo_image()?;
     into_pongo(executor, session, &pongo_image, with)?;
+    start_in_pongo(session, image)
+}
+
+/// Whether the session's device runs Pongo right now: an earlier start (a
+/// launch that failed half-way, a tool that ended there) left it there. The
+/// session follows the device by its ECID, which Pongo reports as the boot
+/// ROM does, so this is the device asked for and no other (tools#164).
+fn in_pongo<D: orchard_device::host::Connect>(session: &mut Session<D>) -> bool {
+    session.wait_for(Mode::Pongo, Duration::from_millis(1)).is_ok()
+}
+
+/// `image` into the Pongo the device runs, started with `bootm`. bootm's own
+/// answer may not come (Pongo is gone once the image runs).
+fn start_in_pongo<D: orchard_device::host::Connect>(session: &mut Session<D>, image: &[u8]) -> Result<()> {
     let mut pongo = session.pongo()?;
     pongo.send(image, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
     let _ = pongo.command("bootm", session.timeout(Duration::from_secs(10))?);
@@ -1098,5 +1126,111 @@ mod tests {
         assert!(!is_question("Installing 40%") && !is_question("Logging in..."));
         assert_eq!(plain("^D\u{8}\u{8}\u{1b}[1mInstalling\u{1b}[0m\u{7}\r\n"), "Installing\r\n");
         assert_eq!(split_lines("one\r\ntwo\rthree"), (vec!["one".to_owned(), "two".to_owned()], "three".to_owned()));
+    }
+}
+
+/// A device left in Pongo by an earlier start: m1n1 goes into that Pongo
+/// and starts, with no exploit and no DFU round (tools#164). USB is played
+/// by fakes that record what is sent.
+#[cfg(test)]
+mod from_pongo {
+    use super::*;
+    use orchard_device::host::{Connect, DfuMode, M1n1Proxy, PongoShell, RecoveryMode};
+    use orchard_usb::pongo::Output;
+    use orchard_usb::{Discovery, Sent};
+    use std::sync::{Arc, Mutex};
+
+    const J85: &str = "CPID:8960 BDID:0A ECID:000012345678ABCD SRTG:[PongoOS-2.6.3-e98323f8]";
+
+    /// What the fake Pongo was sent, in order.
+    type Sends = Arc<Mutex<Vec<String>>>;
+
+    struct Usb {
+        listed: Vec<orchard_usb::Device>,
+        sent: Sends,
+    }
+
+    struct Shell(Sends);
+
+    impl PongoShell for Shell {
+        fn output(&mut self, _: Duration) -> std::result::Result<Output, orchard_usb::Error> {
+            Ok(Output { busy: false, text: String::new() })
+        }
+        fn send(&mut self, image: &[u8], _: Duration) -> std::result::Result<(), orchard_usb::Error> {
+            self.0.lock().unwrap().push(format!("send {}", String::from_utf8_lossy(image)));
+            Ok(())
+        }
+        fn command(&mut self, command: &str, _: Duration) -> std::result::Result<Sent, orchard_usb::Error> {
+            self.0.lock().unwrap().push(command.to_owned());
+            // Pongo is gone once the image runs: its answer may not come.
+            Ok(Sent::Unconfirmed)
+        }
+    }
+
+    impl Discovery for Usb {
+        fn list(&mut self) -> std::result::Result<Vec<orchard_usb::Device>, orchard_usb::Error> {
+            Ok(self.listed.clone())
+        }
+    }
+
+    impl Connect for Usb {
+        fn dfu(&mut self, _: &orchard_usb::Device) -> std::result::Result<Box<dyn DfuMode>, orchard_usb::Error> {
+            panic!("nothing goes through DFU mode")
+        }
+        fn recovery(&mut self, _: &orchard_usb::Device) -> std::result::Result<Box<dyn RecoveryMode>, orchard_usb::Error> {
+            panic!("nothing goes through recovery mode")
+        }
+        fn pongo(&mut self, device: &orchard_usb::Device) -> std::result::Result<Box<dyn PongoShell>, orchard_usb::Error> {
+            assert_eq!(device.mode, Mode::Pongo);
+            Ok(Box::new(Shell(self.sent.clone())))
+        }
+        fn m1n1(&mut self, _: &orchard_usb::Device) -> std::result::Result<Box<dyn M1n1Proxy>, orchard_usb::Error> {
+            panic!("m1n1 is not opened here")
+        }
+    }
+
+    fn usb(mode: Mode, serial: &str, location: &str) -> orchard_usb::Device {
+        orchard_usb::Device {
+            approval_pending: false,
+            mode,
+            system: None,
+            location: location.into(),
+            address: 1,
+            product: None,
+            identity: orchard_usb::Identity::parse(serial),
+        }
+    }
+
+    /// A session on the device with this ECID, as the flow's start opens it.
+    fn session(listed: Vec<orchard_usb::Device>, ecid: &str) -> (Result<Session<Usb>>, Sends, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = Sends::default();
+        let selector = Selector { ecid: Some(ecid.into()), location: None, mode: None };
+        (Session::start_in(dir.path(), Usb { listed, sent: sent.clone() }, &selector, None), sent, dir)
+    }
+
+    #[test]
+    fn the_device_in_pongo_gets_m1n1_and_bootm() {
+        let (session, sent, _dir) = session(vec![usb(Mode::Pongo, J85, "port-1")], "12345678abcd");
+        let mut session = session.unwrap();
+        assert!(in_pongo(&mut session));
+        start_in_pongo(&mut session, b"m1n1").unwrap();
+        assert_eq!(*sent.lock().unwrap(), ["send m1n1", "bootm"]);
+    }
+
+    #[test]
+    fn a_device_in_dfu_mode_is_not_taken_for_one_in_pongo() {
+        let dfu = "CPID:8960 BDID:0A ECID:000012345678ABCD SRTG:[iBoot-1704.10]";
+        let (session, sent, _dir) = session(vec![usb(Mode::Dfu, dfu, "port-1")], "12345678abcd");
+        assert!(!in_pongo(&mut session.unwrap()));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn another_device_in_pongo_is_never_the_one_asked_for() {
+        let other = "CPID:8960 BDID:0A ECID:00000000000000B2 SRTG:[PongoOS-2.6.3-e98323f8]";
+        let (session, sent, _dir) = session(vec![usb(Mode::Pongo, other, "port-2")], "12345678abcd");
+        assert!(session.is_err(), "its ECID is not the one asked for");
+        assert!(sent.lock().unwrap().is_empty());
     }
 }

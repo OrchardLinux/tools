@@ -230,8 +230,8 @@ pub struct Seen {
 }
 
 /// Identifies a listed USB device: its mode and the board its chip and board
-/// numbers name. Modes the flow does not track yet, and devices without an
-/// ECID, are left out.
+/// numbers name (DFU, recovery mode and Pongo say them). Modes the flow does
+/// not track yet, and devices without an ECID, are left out.
 pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
     let id = &usb.identity;
     let ecid = &ecid_key(id.ecid.as_deref()?);
@@ -246,6 +246,10 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
         orchard_usb::Mode::Dfu if usb.identity.pwned.is_some() || kdfu => UsbMode::PwnedDfu,
         orchard_usb::Mode::Dfu => UsbMode::Dfu,
         orchard_usb::Mode::Recovery => UsbMode::Recovery,
+        // PongoOS names the device as the boot ROM does (CPID, BDID, ECID):
+        // one left there by an earlier start is known by its own ECID, with
+        // nothing kept on this computer (tools#164).
+        orchard_usb::Mode::Pongo => UsbMode::Pongo,
         _ => return None,
     };
     let device = match found {
@@ -585,6 +589,35 @@ mod tests {
         assert_eq!(mode("CPID:8950 BDID:02 ECID:0011223344556677"), UsbMode::PwnedDfu);
         assert_eq!(mode("CPID:8950 BDID:04 ECID:0011223344556677"), UsbMode::Dfu);
         assert_eq!(mode("CPID:8950 BDID:04 ECID:0011223344556677 PWND:[checkm8]"), UsbMode::PwnedDfu);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A device left in Pongo by an earlier start is found as it is, with
+    /// no DFU sighting in this run: Pongo's serial names its chip, board and
+    /// ECID as the boot ROM's does (tools#164). Its ECID tells it from
+    /// another device in Pongo.
+    #[test]
+    fn a_device_in_pongo_is_known_by_its_own_ecid() {
+        let root = std::env::temp_dir().join(format!("orchard-pongo-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        };
+        write("devices/j85/device.toml", "[device]\nname = \"iPad mini 2\"\n[match.dfu]\nchip = 0x8960\nboard = 10\n[support]\nstatus = \"supported\"\n");
+        write("chips/s5l8960x.toml", "cpid = 0x8960\nname = \"A7\"\nsoc = \"s5l8960x\"\narchitecture = \"arm64\"\n");
+        let catalog = Catalog::open(&root).unwrap();
+        let pongo = |ecid: &str, at: &str| usb_at(orchard_usb::Mode::Pongo, &format!("CPID:8960 BDID:0A ECID:{ecid} SRTG:[PongoOS-2.6.3-e98323f8]"), at);
+        let mut w = Watcher::default();
+        let events = w.see(&catalog, &[pongo("000012345678ABCD", "port-1")]);
+        match &events[..] {
+            [Event::Attached { device, mode: UsbMode::Pongo }] => {
+                assert_eq!((device.id.0.as_str(), device.board.as_str()), ("12345678abcd", "j85"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Another iPad in Pongo is another device, whatever port it is at.
+        let events = w.see(&catalog, &[pongo("000012345678ABCD", "port-1"), pongo("00000000000000B2", "port-2")]);
+        assert!(matches!(&events[..], [Event::Attached { device, mode: UsbMode::Pongo }] if device.id.0 == "b2"), "{events:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -307,6 +307,10 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         UsbMode::Installed if options.stop_in_dfu => FoundView { can_continue: true, ..waiting(Next::LinuxSteps) },
         UsbMode::Install if options.stop_in_dfu => waiting(Next::LinuxSteps),
         UsbMode::Installed | UsbMode::Install => waiting(Next::LinuxRunning),
+        // Left in Pongo by an earlier start: the launcher sends m1n1 there
+        // and goes on, as from DFU mode (tools#164). It is past the boot
+        // ROM, so no board of the user's is needed for it.
+        UsbMode::Pongo if app == App::Launcher && !options.stop_in_dfu => FoundView { board_notice: false, ..acting(Next::StartSystem, OptionsFor::Start) },
         UsbMode::Pongo | UsbMode::M1n1 => waiting(Next::RestartNormally),
         // Nothing of ours starts from plain DFU mode here.
         UsbMode::Dfu if needs_pwned => waiting(Next::RestartNormally),
