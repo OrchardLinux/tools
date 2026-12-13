@@ -34,6 +34,8 @@ struct Seen {
     /// and the kernel drivers on it.
     access: Option<Access>,
     drivers: Vec<String>,
+    /// Other programs that have it open (macOS), with their process numbers.
+    programs: Vec<(u32, String)>,
 }
 
 struct BootTest {
@@ -85,6 +87,7 @@ pub fn run() {
         let mut on: Option<(String, u8, Instant)> = None;
         let mut access = None;
         let mut paths: Vec<String> = Vec::new();
+        let mut held: Vec<(u32, String)> = Vec::new();
         loop {
             let devices = watch.look();
             let device = devices.first();
@@ -107,7 +110,18 @@ pub fn run() {
                 }
             }
             let drivers = device.map(|d| bench::drivers(&d.location)).unwrap_or_default();
-            *theirs.lock().expect("seen lock") = Seen { devices, access, drivers };
+            // Who else has it open, said whenever that changes.
+            let programs = device.map(|d| bench::programs(&d.location)).unwrap_or_default();
+            if programs != held {
+                for (pid, name) in programs.iter().filter(|p| !held.contains(p)) {
+                    bench::say("usb", &format!("another program has the device open: {name} (pid {pid})"));
+                }
+                for (pid, name) in held.iter().filter(|p| !programs.contains(p)) {
+                    bench::say("usb", &format!("{name} (pid {pid}) no longer has the device open"));
+                }
+                held = programs.clone();
+            }
+            *theirs.lock().expect("seen lock") = Seen { devices, access, drivers, programs };
             std::thread::sleep(Duration::from_millis(200));
         }
     });
@@ -401,7 +415,13 @@ impl Render for BootTest {
         let computer_box = boxed()
             .child(state_row("Can open it", can_open, refused, rule))
             .child(div().w_full().h(px(1.)).bg(c(0xe0e0e0)))
-            .child(state_row("Also on it", if others.is_empty() { "nothing else seen".to_owned() } else { others.join(", ") }, !others.is_empty(), None));
+            .child(state_row("Also on it", if others.is_empty() && seen.programs.is_empty() { "nothing else seen".to_owned() } else if others.is_empty() { format!("{} other program{}", seen.programs.len(), if seen.programs.len() == 1 { "" } else { "s" }) } else { others.join(", ") }, !others.is_empty() || !seen.programs.is_empty(), None))
+            // Each program that has the device open, with a way to ask it to quit.
+            .children(seen.programs.iter().enumerate().map(|(index, (pid, name))| {
+                let (pid, name) = (*pid, name.clone());
+                let shown = format!("{name} (pid {pid})");
+                state_row("has it open", shown, true, Some(button(("quit", index), "Quit it", cable, false, cx, move |_, _| bench::quit_program(pid, &name))))
+            }));
 
         // The chain's steps: only what the device's state allows can be pressed.
         let chain = self.chain();
