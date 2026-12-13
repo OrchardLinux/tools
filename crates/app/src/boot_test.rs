@@ -317,7 +317,12 @@ impl Render for BootTest {
             .child(cable_line);
 
         // The one log.
-        let lines = orchard_runtime::session_log::tail(SHOWN);
+        // Start over clears the view: what is shown begins at its line. The
+        // file keeps everything from before it.
+        let mut lines = orchard_runtime::session_log::tail(SHOWN);
+        if let Some(from) = lines.iter().rposition(|l| l.ends_with("[you] > Start over")) {
+            lines.drain(..from);
+        }
         if lines.len() != self.shown || lines.len() == SHOWN {
             self.shown = lines.len();
             self.scroll.scroll_to_bottom();
