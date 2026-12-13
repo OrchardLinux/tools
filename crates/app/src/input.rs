@@ -150,6 +150,15 @@ impl TextInput {
         self
     }
 
+    /// Puts `text` into the field, the caret after it.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_owned().into();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
     /// Empties the field.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.content = SharedString::default();

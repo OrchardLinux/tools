@@ -401,10 +401,26 @@ struct Shared {
     timing: Mutex<[u32; 3]>,
     /// The step that runs now.
     current: Mutex<Option<Step>>,
+    /// The load that Busy CPU keeps up, from the switch on to the switch off.
+    load: Mutex<Option<crate::busy::Busy>>,
+    /// The device's board once the files are prepared: its name as people
+    /// know it, and its board name.
+    board: Mutex<Option<(String, String)>>,
 }
 
-/// gaster's own timing, on every system: what differs from it is set by hand.
+/// gaster's own timing.
 pub const GASTER_TIMING: [u32; 3] = [5, 0, 5];
+
+/// The timing the installer runs gaster with on this system, which a run
+/// here starts from: gaster's own, but on Linux no wait before the abort
+/// (orchard_device's host: with a wait most transfers go out whole there,
+/// and the device leaves DFU mode).
+pub fn orchard_timing() -> [u32; 3] {
+    match cfg!(target_os = "linux") {
+        true => [5, 0, 0],
+        false => GASTER_TIMING,
+    }
+}
 
 /// The chain's steps, one at a time, on a thread of their own.
 #[derive(Clone)]
@@ -442,7 +458,7 @@ impl Bench {
     /// from (m1n1, the firmware, gaster's worker).
     pub fn start(executor: crate::exec::Executor) -> Bench {
         let (commands, received) = channel();
-        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING), current: Mutex::new(None) });
+        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(orchard_timing()), current: Mutex::new(None), load: Mutex::new(None), board: Mutex::new(None) });
         let theirs = shared.clone();
         let cache = executor.cache().to_owned();
         std::thread::spawn(move || {
@@ -468,20 +484,12 @@ impl Bench {
                         let mut run = || run_step(&executor, &theirs, &mut work, step, &device);
                         // Busy CPU covers the step: its thread, and the tool
                         // it starts, on one core, the other cores loaded.
-                        let result = if !theirs.busy_cpu.load(Ordering::SeqCst) {
-                            run()
-                        } else if let Some(cores) = crate::busy::split() {
-                            crate::busy::around_with(step.label(), cores, run)
-                        } else {
-                            // No way to put work on one core here (macOS has
-                            // none): the load alone, on as many threads as
-                            // there are other cores.
-                            let others = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1);
-                            say("bench", &format!("busy CPU: {others} threads kept busy while the step runs; this system cannot put the step on a core of its own"));
-                            let busy = crate::busy::Busy::start(&(0..others).collect::<Vec<_>>());
-                            let result = run();
-                            busy.finish();
-                            result
+                        // Busy CPU keeps the other cores loaded from its
+                        // switch on; here the step, and the tool it starts,
+                        // goes on the one core left, where the system can.
+                        let result = match theirs.busy_cpu.load(Ordering::SeqCst).then(crate::busy::split).flatten() {
+                            Some(cores) => crate::busy::on_core(cores, run),
+                            None => run(),
                         };
                         let seconds = started.elapsed().as_secs_f64();
                         match result {
@@ -524,6 +532,11 @@ impl Bench {
 
     pub fn running(&self) -> bool {
         self.shared.running.load(Ordering::SeqCst)
+    }
+
+    /// The board the files were prepared for: its display name and its name.
+    pub fn board(&self) -> Option<(String, String)> {
+        self.shared.board.lock().expect("board lock").clone()
     }
 
     /// The step that runs now: its button is the one that stops it.
@@ -571,6 +584,20 @@ impl Bench {
     pub fn set_busy_cpu(&self, on: bool) {
         say("you", &format!("> Busy CPU: {}", if on { "on" } else { "off" }));
         self.shared.busy_cpu.store(on, Ordering::SeqCst);
+        let mut load = self.shared.load.lock().expect("load lock");
+        if let Some(busy) = load.take() {
+            busy.finish();
+            say("bench", "busy CPU: the load is off");
+        }
+        if on {
+            // From now until the switch is off, whatever runs meanwhile.
+            let (cores, pinned) = match crate::busy::split() {
+                Some((core, others)) => (others, format!("every core but {core}, which the steps run on")),
+                None => ((0..std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1)).collect(), "this system cannot give the steps a core of their own".to_owned()),
+            };
+            say("bench", &format!("busy CPU: {} threads kept busy from now on; {pinned}", cores.len()));
+            *load = Some(crate::busy::Busy::start(&cores));
+        }
     }
 
     /// The chain's steps for `device` as USB shows it, each with whether it
@@ -669,6 +696,7 @@ fn files<'a>(executor: &crate::exec::Executor, shared: &Shared, slot: &'a mut Op
         prepared.check_acquisition()?;
         say("bench", &format!("board {}: {}the firmware's keys {}", board.name, if two_stage { "loads an iBEC; " } else { "" }, if prepared.needs_device() { "have to be unwrapped on the device" } else { "are on this computer" }));
         *shared.two_stage.lock().expect("stage lock") = Some(two_stage);
+        *shared.board.lock().expect("board lock") = Some((board.display_name.clone(), board.name.clone()));
         *shared.needs_keys.lock().expect("keys lock") = Some(prepared.needs_device());
         *slot = Some(Files { chip, m1n1, stub, prepared: Some(prepared), images: None, restore: None, worker: None });
     }
@@ -983,6 +1011,21 @@ pub fn ask_dfu_state(device: &Device) {
     }
 }
 
+/// DFU's CLRSTATUS, sent through a connection opened for it here, and
+/// nothing after it: the plain command, on any chain.
+pub fn dfu_clear(device: &Device) {
+    say("you", "> DFU clear");
+    if device.mode != Mode::Dfu {
+        say("failed", &format!("DFU clear: the device is in {}", mode_label(device)));
+        return;
+    }
+    match orchard_usb::dfu::Dfu::open(device).and_then(|mut dfu| dfu.clear_status(Duration::from_secs(5))) {
+        Ok(()) => say("ok", "DFU clear: CLRSTATUS sent, and the device answered"),
+        Err(e) if matches!(e.kind, Kind::Disconnected | Kind::Fault) => say("ok", &format!("DFU clear: CLRSTATUS sent; the device left USB before its answer ({e})")),
+        Err(e) => say("failed", &format!("DFU clear: {e}{}", denied(&e))),
+    }
+}
+
 /// DFU's ABORT, sent through a connection opened for it here: the device
 /// returns to idle.
 pub fn dfu_abort(device: &Device) {
@@ -1249,7 +1292,7 @@ mod dry_run {
         let name = std::env::var("BOARD").unwrap_or_else(|_| "j71b".to_owned());
         let board = catalog.board(&name).map_err(|e| text(&e)).unwrap();
         let device = Device { mode: Mode::Dfu, system: None, location: "0x1".to_owned(), address: 1, product: None, identity: orchard_usb::Identity { chip: Some(format!("{:x}", board.chip)), board_id: Some(format!("{:x}", board.board)), ..Default::default() }, approval_pending: false };
-        let shared = Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING), current: Mutex::new(None) };
+        let shared = Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(orchard_timing()), current: Mutex::new(None), load: Mutex::new(None), board: Mutex::new(None) };
         let mut slot = None;
         let started = Instant::now();
         let made = files(&executor, &shared, &mut slot, &device).map(|f| (f.m1n1.len(), f.stub.len(), f.prepared.as_ref().is_some_and(|p| p.needs_device()))).map_err(|e| text(&e));
