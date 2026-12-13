@@ -86,6 +86,15 @@ validity mask bit 11 selects zero-based word 10, which holds 0x103 (full
 payload word count) or 0x104 (word count minus one). The D21 backend keeps
 its existing minus-one behavior when that bit is absent.
 
+The `z2fw-from-mtfw@1` and `z2fw-from-mtfw@2` steps keep the `Z2FW` header
+version at `1` and encode MTFW `Poll` items as command `7`
+(`LOAD_COMMAND_POLL`, five little-endian `u32` words: `address`, `mask`,
+`value`, `timeout_ms`, `read_on_error`). `LOAD_COMMAND_SEND_CALIBRATION_V2`
+(`6`) maps `ttw-touch-calibration` to provider `12` and
+`ttw-firefly-calibration` to provider `13`. Personalities without `Poll`
+or TTW calibration items produce unchanged bytes; older kernels reject
+command `7` and providers `12`/`13` with `-EINVAL`.
+
 ## Firmware keys
 
 Boot firmware is built from Apple's, which is encrypted. The keys
