@@ -985,14 +985,11 @@ pub fn port_off_on(location: &str) {
     say("failed", &format!("Port off and on: this system has no switch for the port ({location}); Linux only"));
 }
 
-/// A USB reset sent through the device, opened for it here (DFU mode).
+/// A USB reset sent through the device, opened for it here, in whatever
+/// mode it is.
 pub fn reset_device(device: &Device) {
-    say("you", "> Reset device");
-    if device.mode != Mode::Dfu {
-        say("failed", &format!("Reset device: only in DFU mode for now; the device is in {}", mode_label(device)));
-        return;
-    }
-    match orchard_usb::dfu::Dfu::open(device).and_then(|mut dfu| dfu.reset()) {
+    say("you", &format!("> Reset device ({})", mode_label(device)));
+    match orchard_usb::reset_device(device) {
         Ok(()) => say("ok", "Reset device: USB reset sent"),
         Err(e) => say("failed", &format!("Reset device: {e}{}", denied(&e))),
     }

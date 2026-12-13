@@ -204,8 +204,21 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, look: Look, 
 
 /// One choice of a pick, to stand in a row with the others.
 fn segment(id: &'static str, label: &'static str, on: bool, enabled: bool, first: bool, cx: &mut Context<BootTest>, act: impl Fn(&mut BootTest) + 'static) -> Stateful<Div> {
-    let face = div().id(id).px(px(11.)).py(px(5.)).text_size(px(13.)).bg(c(if on { PICKED } else { WINDOW })).text_color(c(if on { BLUE } else { MUTED })).border_color(c(EDGE)).child(label);
-    let face = if on { face.font_weight(FontWeight::SEMIBOLD) } else { face };
+    // An invisible bold copy holds the width the label has when picked, so
+    // picking another choice moves nothing; the label is drawn over it.
+    let shown = div().absolute().inset_0().flex().items_center().justify_center().child(label);
+    let shown = if on { shown.font_weight(FontWeight::SEMIBOLD) } else { shown };
+    let face = div()
+        .id(id)
+        .relative()
+        .px(px(11.))
+        .py(px(5.))
+        .text_size(px(13.))
+        .bg(c(if on { PICKED } else { WINDOW }))
+        .text_color(c(if on { BLUE } else { MUTED }))
+        .border_color(c(EDGE))
+        .child(div().invisible().font_weight(FontWeight::SEMIBOLD).child(label))
+        .child(shown);
     let face = if first { face } else { face.border_l_1() };
     if !enabled {
         return face.opacity(0.5);
@@ -500,8 +513,8 @@ impl Render for BootTest {
             .child(action_row(
                 "USB",
                 vec![
-                    button("reset-device", "Reset device", Look::Plain, in_dfu, cx, on_device(&device, bench::reset_device)),
-                    button("port", "Port off and on", Look::Plain, cable && location.is_some() && cfg!(target_os = "linux"), cx, move |_, _| {
+                    button("reset-device", "Reset device", Look::Plain, present, cx, on_device(&device, bench::reset_device)),
+                    button("port", if cfg!(target_os = "linux") { "Port off and on" } else { "Port off and on: Linux only" }, Look::Plain, cable && location.is_some() && cfg!(target_os = "linux"), cx, move |_, _| {
                         if let Some(location) = location.clone() {
                             BootTest::beside(move || bench::port_off_on(&location));
                         }

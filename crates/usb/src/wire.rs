@@ -136,6 +136,27 @@ impl Port {
     }
 }
 
+/// A USB reset of the device at `device.location`, in whatever mode it is:
+/// only the reset, with no configuration set and no interface claimed first.
+/// The device enumerates again afterwards.
+pub fn reset_device(device: &Device) -> Result<(), crate::Error> {
+    use crate::error::During;
+    let reset = || -> Result<(), Fault> {
+        let info = nusb::list_devices()
+            .wait()?
+            .find(|info| location(info) == device.location)
+            .ok_or_else(|| Fault::new(Kind::Disconnected, format!("no device at {}", device.location)))?;
+        let opened = crate::error::open_device(&info)?;
+        match opened.reset().wait() {
+            Ok(()) => Ok(()),
+            // A device that already left has done what the reset asks for.
+            Err(e) if e.kind() == nusb::ErrorKind::Disconnected => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    };
+    reset().during("USB reset")
+}
+
 fn split(target: Target) -> (ControlType, Recipient) {
     match target {
         Target::ClassInterface => (ControlType::Class, Recipient::Interface),
