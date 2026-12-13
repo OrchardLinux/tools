@@ -232,8 +232,11 @@ fn log_line(line: &str) -> Div {
         other => format!("{other}: {text}"),
     };
     let said = div().flex_1().min_w(px(0.)).text_color(c(color)).child(SharedString::from(said));
+    // Its own height, whatever the panel's: a line that gave way to the
+    // others would squeeze the top of the log out of sight.
     div()
         .w_full()
+        .flex_none()
         .flex()
         .flex_row()
         .gap(px(12.))
@@ -553,6 +556,12 @@ impl Render for BootTest {
             .child(caption("At any time (goes into the log)"))
             .child(any_time)
             .child(div().h(px(6.)))
+            .child(button("show-log", "Show the log file (and earlier ones)", true, false, cx, |_, _| {
+                // Every start of the window has a log file of its own, kept.
+                if let Some(path) = orchard_runtime::session_log::path() {
+                    let _ = if cfg!(target_os = "macos") { std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn() } else { std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn() };
+                }
+            }))
             .child(button("copy", if copied { "Copied" } else { "Copy log" }, true, false, cx, |this, cx| {
                 let log = orchard_runtime::session_log::path().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
                 cx.write_to_clipboard(ClipboardItem::new_string(log));

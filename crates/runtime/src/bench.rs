@@ -767,6 +767,34 @@ fn run_step(executor: &crate::exec::Executor, shared: &Shared, work: &mut Work, 
     }
 }
 
+/// What an outside program wrote, as the lines that say something: its
+/// messages, without the banner, the colours, and the date, level and source
+/// line it puts around each (checkra1n writes those on a line of their own).
+/// An error keeps its name. The program's whole output stays in its own log
+/// file in the cache.
+fn said_by_program(text: &str) -> String {
+    let mut out = String::new();
+    for raw in text.lines() {
+        let line = crate::chain::strip_ansi(raw);
+        let line = line.trim();
+        let said = if line.is_empty() || line == "-" || line.starts_with('#') || line.starts_with("::") || line.starts_with("| - [") {
+            continue;
+        } else if let Some(message) = line.strip_prefix("| ---->") {
+            message.trim().to_owned()
+        } else if let Some((level, message)) = line.split_once(']').and_then(|(_, rest)| rest.trim_start().strip_prefix('<')).and_then(|rest| rest.split_once('>')) {
+            let message = message.trim_start_matches(':').trim();
+            if level == "Error" { format!("Error: {message}") } else { message.to_owned() }
+        } else {
+            line.to_owned()
+        };
+        if !said.is_empty() {
+            out.push_str(&said);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// One run of an outside program from DFU mode: its exploit and Pongo in one,
 /// as it does them. Its own lines go into the log as it writes them; nothing
 /// of ours runs beside it (no port reset, no second attempt, no time limit):
@@ -784,7 +812,7 @@ fn run_program(executor: &crate::exec::Executor, shared: &Shared, program: Progr
     let shown: Vec<String> = args.iter().map(|a| Path::new(a).file_name().map_or_else(|| a.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())).collect();
     say("bench", &format!("command: {} {}", program.name(), shown.join(" ")));
     let (log, log_path) = executor.log_file(program.name())?;
-    let follow = crate::chain::Follow::start(log_path, program.label().to_owned());
+    let follow = crate::chain::Follow::start_with(log_path, program.label().to_owned(), said_by_program);
     // In a pseudo-terminal, so the program writes each line at once.
     let mut command = crate::terminal::command(&path, &args);
     // palera1n 3 runs as a command only when told to (on macOS it is an app).
@@ -1088,6 +1116,14 @@ mod tests {
         // A chip that loads no iBEC has no such step.
         *bench.shared.two_stage.lock().unwrap() = Some(false);
         assert!(bench.steps(Some(&entered), Chain::Gaster).iter().all(|(s, _)| *s != Step::Ibec));
+    }
+
+    #[test]
+    fn a_programs_output_is_its_messages() {
+        let checkra1n = "#\n# Checkra1n 0.1337.3\n#\n | - [12/13/26 16:38:04] <Info> src/stage1/checkrain.c:290:PerformCheckm8(): \n | ----> Checkmate!\n -\n | - [12/13/26 16:38:12] <Info> src/stage1/checkrain.c:407:FoundDevice(): \n | ----> Booting PongoOS...\n -\n";
+        assert_eq!(said_by_program(checkra1n), "Checkmate!\nBooting PongoOS...\n");
+        let palera1n = " \x1b[38;5;47m[2026/11/25 03:56:42]\x1b[0m  \x1b[1m<Log>\x1b[0m Found DFU mode device\n:: Made by: asdfugil\n - [11/25/26 05:07:45] <Error>: Unable to perform checkm8: ffffffff\n";
+        assert_eq!(said_by_program(palera1n), "Found DFU mode device\nError: Unable to perform checkm8: ffffffff\n");
     }
 
     #[test]
