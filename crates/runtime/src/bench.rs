@@ -15,7 +15,7 @@ use orchard_boards::{boot_firmware, pack};
 use orchard_cache::store::Store;
 use orchard_cache::{runlog, Code, Error, Result};
 use orchard_device::gaster::Executable;
-use orchard_device::host::{Connect, RecoveryMode};
+use orchard_device::host::{Connect, PongoShell, RecoveryMode};
 use orchard_device::select::Selector;
 use orchard_device::session::Session;
 use orchard_device::usb;
@@ -201,6 +201,84 @@ pub enum Step {
     TrustCache,
     M1n1,
     Start,
+    /// The Pongo chain: an outside program's exploit and Pongo in one run.
+    Run(Program),
+    PongoSend,
+    PongoStart,
+}
+
+/// The chain the steps belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chain {
+    /// gaster, the patched iBSS (and iBEC), the patched iBoot, m1n1.
+    Gaster,
+    /// One of the outside programs into Pongo, then m1n1.
+    Pongo(Program),
+}
+
+/// The outside programs that enter the boot ROM and load Pongo: the same
+/// thing four times, as their makers publish them. Each is the installer's
+/// own pinned file, fetched through the cache as the installer fetches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    Palera1n3,
+    Palera1n2,
+    Checkra1n012,
+    Checkra1n1337,
+}
+
+impl Program {
+    pub const ALL: [Program; 4] = [Program::Palera1n3, Program::Palera1n2, Program::Checkra1n012, Program::Checkra1n1337];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Program::Palera1n3 => "palera1n 3",
+            Program::Palera1n2 => "palera1n 2.4",
+            Program::Checkra1n012 => "checkra1n 0.12.x",
+            Program::Checkra1n1337 => "checkra1n 0.1337.x",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Program::Palera1n3 | Program::Palera1n2 => "palera1n",
+            Program::Checkra1n012 | Program::Checkra1n1337 => "checkra1n",
+        }
+    }
+
+    /// The pinned file for this computer and the release it is from: the
+    /// one list of pins (orchard_flow::assets).
+    fn pin(self) -> Option<(&'static orchard_flow::assets::Pin, &'static str)> {
+        use orchard_flow::assets::{checkra1n_jailbreak_pin, checkra1n_pin, palera1n_2_pin, palera1n_pin, CHECKRA1N_JAILBREAK_RELEASE, CHECKRA1N_RELEASE, PALERA1N_2_RELEASE, PALERA1N_RELEASE};
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        match self {
+            Program::Palera1n3 => palera1n_pin(os, arch).map(|p| (p, PALERA1N_RELEASE)),
+            Program::Palera1n2 => palera1n_2_pin(os, arch).map(|p| (p, PALERA1N_2_RELEASE)),
+            Program::Checkra1n012 => checkra1n_jailbreak_pin(os, arch).map(|p| (p, CHECKRA1N_JAILBREAK_RELEASE)),
+            Program::Checkra1n1337 => checkra1n_pin(os, arch).map(|p| (p, CHECKRA1N_RELEASE)),
+        }
+    }
+
+    /// What the program is started with to load `pongo`: the installer's
+    /// arguments for the two it runs this way; the older checkra1n's own
+    /// command-line switches for the same.
+    fn args(self, pongo: &Path) -> Vec<std::ffi::OsString> {
+        let switches: &[&str] = match self {
+            Program::Palera1n3 | Program::Palera1n2 => &["-p", "-k"],
+            Program::Checkra1n1337 => &["-E", "-p", "-v", "-n", "-k"],
+            Program::Checkra1n012 => &["-c", "-p", "-v", "-k"],
+        };
+        switches.iter().map(Into::into).chain([pongo.as_os_str().to_owned()]).collect()
+    }
+}
+
+impl Chain {
+    pub fn label(self) -> &'static str {
+        match self {
+            Chain::Gaster => "gaster → iBSS → m1n1",
+            Chain::Pongo(_) => "Pongo → m1n1",
+        }
+    }
 }
 
 impl Step {
@@ -216,7 +294,12 @@ impl Step {
             Step::DeviceTree => "Send device tree",
             Step::TrustCache => "Send trust cache",
             Step::M1n1 => "Send m1n1",
-            Step::Start => "Start m1n1",
+            Step::Start | Step::PongoStart => "Start m1n1",
+            Step::Run(Program::Palera1n3) => "Run palera1n 3",
+            Step::Run(Program::Palera1n2) => "Run palera1n 2.4",
+            Step::Run(Program::Checkra1n012) => "Run checkra1n 0.12.x",
+            Step::Run(Program::Checkra1n1337) => "Run checkra1n 0.1337.x",
+            Step::PongoSend => "Send m1n1 to Pongo",
         }
     }
 }
@@ -239,6 +322,8 @@ enum Command {
 struct Shared {
     running: AtomicBool,
     busy_cpu: AtomicBool,
+    /// Stop was pressed: an outside program a step runs is ended.
+    stop: AtomicBool,
     done: Mutex<Vec<(Step, f64)>>,
     /// Whether the chip loads an iBEC, once the board is known.
     two_stage: Mutex<Option<bool>>,
@@ -259,6 +344,9 @@ struct Work {
     /// The patched iBoot's connection, kept open from the device tree to
     /// the start: what it was sent belongs to that connection.
     recovery: Option<Box<dyn RecoveryMode>>,
+    /// Pongo's connection, kept from the upload to the start, as the route
+    /// does both on one.
+    pongo: Option<Box<dyn PongoShell>>,
 }
 
 struct Files {
@@ -276,7 +364,7 @@ impl Bench {
     /// from (m1n1, the firmware, gaster's worker).
     pub fn start(executor: crate::exec::Executor) -> Bench {
         let (commands, received) = channel();
-        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None) });
+        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None) });
         let theirs = shared.clone();
         std::thread::spawn(move || {
             let mut work = Work::default();
@@ -289,6 +377,12 @@ impl Bench {
                         say("bench", "started over: no step counts as done, and the device is let go");
                     }
                     Command::Step(step, device) => {
+                        theirs.stop.store(false, Ordering::SeqCst);
+                        // Another run of the program starts the Pongo chain anew.
+                        if matches!(step, Step::Run(_)) {
+                            work.pongo = None;
+                            theirs.done.lock().expect("done lock").retain(|(s, _)| !matches!(s, Step::Run(_) | Step::PongoSend | Step::PongoStart));
+                        }
                         let started = Instant::now();
                         let mut run = || run_step(&executor, &theirs, &mut work, step, &device);
                         // Busy CPU covers the step: its thread, and the tool
@@ -334,6 +428,7 @@ impl Bench {
     /// that transfer does.
     pub fn stop(&self) {
         say("you", "> Stop");
+        self.shared.stop.store(true, Ordering::SeqCst);
         orchard_device::host::stop_tool();
     }
 
@@ -363,7 +458,7 @@ impl Bench {
 
     /// The chain's steps for `device` as USB shows it, each with whether it
     /// can be pressed. The iBEC step is left out on a chip that loads none.
-    pub fn steps(&self, device: Option<&Device>) -> Vec<(Step, Ready)> {
+    pub fn steps(&self, device: Option<&Device>, chain: Chain) -> Vec<(Step, Ready)> {
         let done = self.shared.done.lock().expect("done lock").clone();
         let two_stage = self.shared.two_stage.lock().expect("stage lock").unwrap_or(true);
         let running = self.running();
@@ -371,11 +466,17 @@ impl Bench {
         let mark = device.and_then(|d| d.identity.pwned.as_deref());
         let did = |step: Step| done.iter().rev().find(|(s, _)| *s == step).map(|(_, seconds)| *seconds);
         let before_recovery = if two_stage { Step::Ibec } else { Step::Ibss };
-        Step::ALL
+        let listed: Vec<Step> = match chain {
+            Chain::Gaster => Step::ALL.into_iter().filter(|step| two_stage || *step != Step::Ibec).collect(),
+            Chain::Pongo(program) => vec![Step::Run(program), Step::PongoSend, Step::PongoStart],
+        };
+        listed
             .into_iter()
-            .filter(|step| two_stage || *step != Step::Ibec)
             .map(|step| {
-                if let Some(seconds) = did(step) {
+                // The program can be run again whenever the device is in DFU
+                // mode: some setups take two runs, and each is its own press.
+                let again = matches!(step, Step::Run(_)) && mode == Some(Mode::Dfu);
+                if let Some(seconds) = did(step).filter(|_| !again) {
                     return (step, Ready::Done(seconds));
                 }
                 let needs = match step {
@@ -398,6 +499,13 @@ impl Bench {
                     Step::M1n1 if did(Step::TrustCache).is_none() => Some("needs the trust cache sent"),
                     Step::Start if did(Step::M1n1).is_none() => Some("needs m1n1 sent"),
                     Step::DeviceTree | Step::TrustCache | Step::M1n1 | Step::Start => (mode != Some(Mode::Recovery)).then_some("needs recovery"),
+                    Step::Run(_) => match mode {
+                        Some(Mode::Dfu) => None,
+                        Some(Mode::Pongo) => Some("Pongo is up"),
+                        _ => Some("needs DFU"),
+                    },
+                    Step::PongoStart if did(Step::PongoSend).is_none() => Some("needs m1n1 sent"),
+                    Step::PongoSend | Step::PongoStart => (mode != Some(Mode::Pongo)).then_some("needs Pongo on USB"),
                 };
                 match needs {
                     Some(what) => (step, Ready::Needs(what)),
@@ -530,6 +638,22 @@ fn run_step(executor: &crate::exec::Executor, shared: &Shared, work: &mut Work, 
             dfu.send(image, minute).map_err(usb::error)?;
             Ok(format!("{name} sent ({} bytes), with the DFU upload's own reset", image.len()))
         }
+        Step::Run(program) => run_program(executor, shared, program),
+        Step::PongoSend => {
+            // m1n1 as the installer's Pongo route sends it, from the chosen Orchard.
+            let m1n1 = std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?;
+            let session = session(&mut work.session, device)?;
+            let mut pongo = session.pongo()?;
+            pongo.send(&m1n1, minute).map_err(usb::error)?;
+            work.pongo = Some(pongo);
+            Ok(format!("m1n1 sent to Pongo ({} bytes); this connection stays open for Start m1n1", m1n1.len()))
+        }
+        Step::PongoStart => {
+            let mut pongo = work.pongo.take().ok_or_else(|| fail("Pongo's connection from Send m1n1 is gone: send m1n1 again"))?;
+            // Pongo is gone once m1n1 runs: only USB shows whether it started.
+            let sent = pongo.command("bootm", short).map_err(usb::error)?;
+            Ok(format!("bootm sent ({})", sent.as_str()))
+        }
         Step::DeviceTree | Step::TrustCache | Step::M1n1 | Step::Start => {
             let restore = work.files.as_ref().and_then(|f| f.restore.as_ref()).ok_or_else(|| fail(made))?;
             if work.recovery.is_none() {
@@ -570,6 +694,54 @@ fn run_step(executor: &crate::exec::Executor, shared: &Shared, work: &mut Work, 
             }
             result
         }
+    }
+}
+
+/// One run of an outside program from DFU mode: its exploit and Pongo in one,
+/// as it does them. Its own lines go into the log as it writes them; nothing
+/// of ours runs beside it (no port reset, no second attempt, no time limit):
+/// it ends by itself or with Stop.
+fn run_program(executor: &crate::exec::Executor, shared: &Shared, program: Program) -> Result<String> {
+    let (pin, release) = program.pin().ok_or_else(|| fail(format!("{} publishes no build for this computer", program.label())))?;
+    say("bench", &format!("fetching {} through the cache ({release}/{})", program.label(), pin.asset));
+    let path = executor.palera1n(pin, release)?;
+    let pongo = executor.pongo_image()?;
+    let args = program.args(&pongo);
+    // An earlier run's program still running takes the device away at once.
+    for line in crate::leftovers::stop(&executor.cache().join("tools")) {
+        say("bench", &line);
+    }
+    let shown: Vec<String> = args.iter().map(|a| Path::new(a).file_name().map_or_else(|| a.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())).collect();
+    say("bench", &format!("command: {} {}", program.name(), shown.join(" ")));
+    let (log, log_path) = executor.log_file(program.name())?;
+    let follow = crate::chain::Follow::start(log_path, program.label().to_owned());
+    // In a pseudo-terminal, so the program writes each line at once.
+    let mut command = crate::terminal::command(&path, &args);
+    // palera1n 3 runs as a command only when told to (on macOS it is an app).
+    command.env("RA1N_CLI", "1");
+    let mut child = match command.spawn(log, crate::terminal::Input::None) {
+        Ok(child) => child,
+        Err(e) => {
+            follow.finish();
+            return Err(e.into());
+        }
+    };
+    let ended = loop {
+        if shared.stop.swap(false, Ordering::SeqCst) {
+            child.stop();
+            break Err(fail(format!("{} stopped", program.label())));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => break Err(e.into()),
+        }
+    };
+    follow.finish();
+    let status = ended?;
+    match status.success() {
+        true => Ok(format!("{} ended ({status}); the device's mode is what USB shows now", program.label())),
+        false => Err(fail(format!("{} ended with {status}", program.label()))),
     }
 }
 
@@ -766,7 +938,7 @@ mod tests {
     }
 
     fn ready(bench: &Bench, device: Option<&Device>, step: Step) -> Ready {
-        bench.steps(device).into_iter().find(|(s, _)| *s == step).expect("the step is listed").1
+        bench.steps(device, Chain::Gaster).into_iter().find(|(s, _)| *s == step).expect("the step is listed").1
     }
 
     #[test]
@@ -780,7 +952,7 @@ mod tests {
     fn only_the_step_the_device_is_ready_for_can_be_pressed() {
         let bench = bench();
         // Nothing connected: nothing to press.
-        assert!(bench.steps(None).iter().all(|(_, r)| matches!(r, Ready::Needs(_))));
+        assert!(bench.steps(None, Chain::Gaster).iter().all(|(_, r)| matches!(r, Ready::Needs(_))));
         // Plain DFU: the exploit, and nothing after it.
         let plain = device(Mode::Dfu, None);
         assert_eq!(ready(&bench, Some(&plain), Step::Exploit), Ready::Now);
@@ -809,7 +981,26 @@ mod tests {
         assert_eq!(ready(&bench, Some(&entered), Step::Ibss), Ready::Needs("needs a cleared DFU state"));
         // A chip that loads no iBEC has no such step.
         *bench.shared.two_stage.lock().unwrap() = Some(false);
-        assert!(bench.steps(Some(&entered)).iter().all(|(s, _)| *s != Step::Ibec));
+        assert!(bench.steps(Some(&entered), Chain::Gaster).iter().all(|(s, _)| *s != Step::Ibec));
+    }
+
+    #[test]
+    fn the_pongo_chain_runs_its_program_again_from_dfu() {
+        let bench = bench();
+        let chain = Chain::Pongo(Program::Checkra1n1337);
+        let run = Step::Run(Program::Checkra1n1337);
+        let ready = |device: &Device, step: Step| bench.steps(Some(device), chain).into_iter().find(|(s, _)| *s == step).expect("the step is listed").1;
+        assert_eq!(bench.steps(None, chain).len(), 3);
+        // DFU mode, whatever the mark: the program can be run, also a second time.
+        assert_eq!(ready(&device(Mode::Dfu, None), run), Ready::Now);
+        bench.shared.done.lock().unwrap().push((run, 20.0));
+        assert_eq!(ready(&device(Mode::Dfu, Some("checkra1n")), run), Ready::Now);
+        // Pongo on USB: the program is done, m1n1 can be sent, and started only after that.
+        let pongo = device(Mode::Pongo, None);
+        assert_eq!(ready(&pongo, run), Ready::Done(20.0));
+        assert_eq!(ready(&pongo, Step::PongoSend), Ready::Now);
+        assert_eq!(ready(&pongo, Step::PongoStart), Ready::Needs("needs m1n1 sent"));
+        assert_eq!(ready(&device(Mode::Dfu, None), Step::PongoSend), Ready::Needs("needs Pongo on USB"));
     }
 
     #[cfg(target_os = "linux")]
@@ -818,5 +1009,37 @@ mod tests {
         assert_eq!(port_switch("4-1"), Some(Path::new(SYSFS).join("4-0:1.0/usb4-port1/disable")));
         assert_eq!(port_switch("3-1.2"), Some(Path::new(SYSFS).join("3-1:1.0/3-1-port2/disable")));
         assert_eq!(port_switch("0x2100000"), None);
+    }
+}
+
+#[cfg(test)]
+mod dry_run {
+    use super::*;
+
+    /// By hand, never in CI: makes the chain's files for BOARD as a first
+    /// step would, without a device. Downloads.
+    #[test]
+    #[ignore = "downloads the board's firmware; run by hand"]
+    fn the_files_are_made_for_a_board() {
+        let (events, kept) = channel();
+        std::thread::spawn(move || for _ in kept {});
+        let executor = crate::driver::Options::new(orchard_flow::App::Installer).executor(events).map_err(|e| text(&e)).unwrap();
+        let catalog = Catalog::open(&executor.data().map_err(|e| text(&e)).unwrap()).map_err(|e| text(&e)).unwrap();
+        let name = std::env::var("BOARD").unwrap_or_else(|_| "j71b".to_owned());
+        let board = catalog.board(&name).map_err(|e| text(&e)).unwrap();
+        let device = Device { mode: Mode::Dfu, system: None, location: "0x1".to_owned(), address: 1, product: None, identity: orchard_usb::Identity { chip: Some(format!("{:x}", board.chip)), board_id: Some(format!("{:x}", board.board)), ..Default::default() }, approval_pending: false };
+        let shared = Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None) };
+        let mut slot = None;
+        let started = Instant::now();
+        let made = files(&executor, &shared, &mut slot, &device).map(|f| (f.m1n1.len(), f.stub.len(), f.prepared.as_ref().is_some_and(|p| p.needs_device()))).map_err(|e| text(&e));
+        println!("{name}: {made:?} (m1n1 bytes, stub bytes, keys need the device) in {:.1} s; two-stage: {:?}", started.elapsed().as_secs_f64(), shared.two_stage.lock().unwrap());
+        let worker = slot.as_mut().map(|f| worker(&executor, f).map(|w| w.bytes.len()).map_err(|e| text(&e)));
+        println!("worker: {worker:?}");
+        for program in Program::ALL {
+            let fetched = program.pin().ok_or_else(|| "no build for this computer".to_owned()).and_then(|(pin, release)| executor.palera1n(pin, release).map_err(|e| text(&e))).map(|path| path.is_file());
+            println!("{}: {fetched:?} · args {:?}", program.label(), program.args(Path::new("/cache/pongo.bin")));
+        }
+        println!("pongo image: {:?}", executor.pongo_image().map(|p| p.is_file()).map_err(|e| text(&e)));
+        println!("m1n1 for Pongo: {:?}", executor.orchard_tools().and_then(|t| executor.download(&t.m1n1)).map(|p| p.is_file()).map_err(|e| text(&e)));
     }
 }

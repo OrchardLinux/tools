@@ -5,7 +5,7 @@
 //! look on purpose: a tool to find out what a setup does.
 use crate::theme::{c, MONO, SANS};
 use gpui::{div, prelude::*, px, size, App, Application, Bounds, ClipboardItem, Context, Div, ScrollHandle, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions};
-use orchard_runtime::bench::{self, Access, Bench, Ready};
+use orchard_runtime::bench::{self, Access, Bench, Chain, Program, Ready};
 use orchard_usb::{Device, Mode};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +44,9 @@ struct BootTest {
     location: Option<String>,
     cable_maker: Option<&'static str>,
     cable_plug: Option<&'static str>,
+    /// The chain whose steps are listed; with Pongo, the program that loads it.
+    pongo: bool,
+    program: Program,
     computer: SharedString,
     scroll: ScrollHandle,
     shown: usize,
@@ -130,7 +133,7 @@ pub fn run() {
                     }
                 })
                 .detach();
-                BootTest { bench, seen, location: None, cable_maker: None, cable_plug: None, computer, scroll: ScrollHandle::new(), shown: 0, copied_at: None }
+                BootTest { bench, seen, location: None, cable_maker: None, cable_plug: None, pongo: false, program: Program::Palera1n3, computer, scroll: ScrollHandle::new(), shown: 0, copied_at: None }
             })
         })
         .expect("window");
@@ -250,6 +253,14 @@ impl BootTest {
         Some(format!("{}, {} plug", self.cable_maker?, self.cable_plug?))
     }
 
+    fn chain(&self) -> Chain {
+        if self.pongo {
+            Chain::Pongo(self.program)
+        } else {
+            Chain::Gaster
+        }
+    }
+
     /// The settings a step starts under, for its line in the log.
     fn settings(&self) -> String {
         format!("cable: {} · busy CPU: {}", self.cable().unwrap_or_else(|| "not picked".to_owned()), if self.bench.busy_cpu() { "on" } else { "off" })
@@ -365,7 +376,43 @@ impl Render for BootTest {
             .child(state_row("Also on it", if others.is_empty() { "nothing else seen".to_owned() } else { others.join(", ") }, !others.is_empty(), None));
 
         // The chain's steps: only what the device's state allows can be pressed.
-        let steps = self.bench.steps(device.as_ref());
+        let chain = self.chain();
+        let steps = self.bench.steps(device.as_ref(), chain);
+        // The chain, and for Pongo the program: a pick, greyed like the rest
+        // until the cable is picked and while a step runs.
+        let pick = cable && !running;
+        let picks = |rows: Vec<Stateful<Div>>| div().w_full().flex().flex_row().flex_wrap().items_center().gap_x(px(14.)).gap_y(px(4.)).opacity(if pick { 1. } else { 0.45 }).children(rows);
+        let chain_picks = picks(vec![
+            radio("chain-gaster", "gaster → iBSS → m1n1", !self.pongo, cx, move |this| {
+                if pick && this.pongo {
+                    this.pongo = false;
+                    bench::say("you", &format!("> Chain: {}", this.chain().label()));
+                }
+            }),
+            radio("chain-pongo", "Pongo → m1n1", self.pongo, cx, move |this| {
+                if pick && !this.pongo {
+                    this.pongo = true;
+                    bench::say("you", &format!("> Chain: {}, with {}", this.chain().label(), this.program.label()));
+                }
+            }),
+        ]);
+        let program = self.program;
+        let program_picks = self.pongo.then(|| {
+            picks(
+                Program::ALL
+                    .into_iter()
+                    .zip(["program-p3", "program-p2", "program-c012", "program-c1337"])
+                    .map(|(each, id)| {
+                        radio(id, each.label(), each == program, cx, move |this| {
+                            if pick && this.program != each {
+                                this.program = each;
+                                bench::say("you", &format!("> Program: {}", each.label()));
+                            }
+                        })
+                    })
+                    .collect(),
+            )
+        });
         let mut next_seen = false;
         let step_rows = steps.into_iter().enumerate().map(|(index, (step, ready))| {
             let ready = match ready {
@@ -437,9 +484,7 @@ impl Render for BootTest {
             ));
 
         let controls = div()
-            .w(px(320.))
-            .flex_none()
-            .h_full()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -448,11 +493,14 @@ impl Render for BootTest {
             .child(mode_buttons)
             .child(caption("This computer (everything runs as this account)"))
             .child(computer_box)
-            .child(caption("Steps, in order · chain: gaster → iBSS → m1n1"))
+            .child(caption("Chain"))
+            .child(chain_picks)
+            .children(program_picks)
+            .child(caption("Steps, in order"))
             .children(step_rows)
             .child(caption("At any time (goes into the log)"))
             .child(any_time)
-            .child(div().flex_1())
+            .child(div().h(px(6.)))
             .child(button("copy", if copied { "Copied" } else { "Copy log" }, true, false, cx, |this, cx| {
                 let log = orchard_runtime::session_log::path().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
                 cx.write_to_clipboard(ClipboardItem::new_string(log));
@@ -477,7 +525,7 @@ impl Render for BootTest {
             .font_family(SANS)
             .text_color(c(INK))
             .child(top)
-            .child(div().flex_1().min_h(px(0.)).w_full().flex().flex_row().gap(px(12.)).p(px(12.)).child(log_column).child(controls))
+            .child(div().flex_1().min_h(px(0.)).w_full().flex().flex_row().gap(px(12.)).p(px(12.)).child(log_column).child(div().id("controls").w(px(330.)).flex_none().h_full().overflow_y_scroll().pr(px(8.)).child(controls)))
             .child(
                 div()
                     .w_full()
