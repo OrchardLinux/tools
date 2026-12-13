@@ -210,7 +210,11 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     if route.ends.as_deref() != Some("m1n1") {
         return Err(Error::new(Code::Unsupported, format!("starting from a disk file goes through m1n1; the {} route ends elsewhere", route.name)));
     }
-    let tools = std::fs::read(executor.download(&orchard_runtime::orchard_tools::published("install-tools.tar.gz")?)?)?;
+    if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
+        executor.set_orchard(&orchard);
+    }
+    let arm = catalog.chip(board.chip)?.architecture == "arm";
+    let tools = std::fs::read(executor.download(&executor.orchard_build(arm)?.install_tools)?)?;
     let add_on = install_env::disk_add_on(&tools, ecid)?;
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(&add_on);
