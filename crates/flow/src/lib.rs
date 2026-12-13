@@ -960,6 +960,10 @@ pub struct Flow {
     /// The space the chosen system needs, from its release
     /// ([`Event::Space`]); 10 GB until it is read.
     pub space: Space,
+    /// The device left USB from a Found screen whose Continue would have
+    /// restarted it into recovery mode: put into DFU mode by hand from
+    /// there, it goes on as Continue would have, from DFU mode.
+    pub left_for_dfu: Option<Device>,
 }
 
 /// A system's channel: its latest release, or its newest build of main.
@@ -1234,7 +1238,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default() }
+        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1463,7 +1467,7 @@ pub fn for_device(text: &str) -> &'static str {
 }
 
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
-    let (flow, effects) = step_inner(app, flow, event);
+    let (flow, effects) = by_hand_into_dfu(app, flow, event);
     let (flow, effects) = system_first(flow, effects);
     match flow.state.device() {
         Some(device) => set_device_model(device.model),
@@ -1472,6 +1476,54 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         None => {}
     }
     (flow, effects)
+}
+
+/// DFU mode entered by hand where the installer would restart the device
+/// into recovery mode: on Found ("Next, make room"), Continue sends a
+/// device running iOS into recovery mode for the guided steps. The device
+/// may be put into DFU mode with its buttons there instead: it leaves USB
+/// (Connect shows meanwhile) and comes back in DFU mode, and the round goes
+/// on from there, as Continue from recovery mode would after the steps,
+/// keeping what iOS said about the device. The other screens whose
+/// Continue restarts into recovery mode (the split done, the install
+/// failed, not prepared) keep their state off USB and take DFU mode as it
+/// comes.
+fn by_hand_into_dfu(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
+    let left = flow.left_for_dfu.take();
+    match (&flow.state, &event) {
+        (State::Found { device, mode, restart: false, .. }, Event::Detached { id }) if device.id == *id => {
+            let device = device.clone();
+            let ctx = flow.ctx();
+            let to_dfu = matches!(update_with(flow.app_for(app), &ctx, flow.state.clone(), Event::Continue).0, State::DfuAgain { .. });
+            let from = *mode;
+            let (mut flow, effects) = step_inner(app, flow, event);
+            if to_dfu && from != UsbMode::Dfu && matches!(flow.state, State::Connect) {
+                flow.left_for_dfu = Some(device);
+            }
+            (flow, effects)
+        }
+        (State::Connect, Event::Attached { device, mode: UsbMode::Dfu }) if left.as_ref().is_some_and(|l| same_unit(l, device)) => {
+            let before = left.expect("checked");
+            let device = carried(&before, device.clone());
+            let (mut flow, mut effects) = step_inner(app, flow, Event::Attached { device: device.clone(), mode: UsbMode::Dfu });
+            if let State::Found { device: found, mode: UsbMode::Dfu, restart: false, .. } = &mut flow.state {
+                *found = device;
+                let (flow, more) = step_inner(app, flow, Event::Continue);
+                effects.extend(more);
+                return (flow, effects);
+            }
+            (flow, effects)
+        }
+        // Off USB on its way into DFU mode: Connect may see other events
+        // meanwhile; only another device coming forgets it.
+        (State::Connect, Event::Attached { .. }) => step_inner(app, flow, event),
+        _ => {
+            if matches!(flow.state, State::Connect) && !matches!(event, Event::Attached { .. }) {
+                flow.left_for_dfu = left;
+            }
+            step_inner(app, flow, event)
+        }
+    }
 }
 
 /// The one app never starts the install system without a system chosen

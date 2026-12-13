@@ -2837,3 +2837,51 @@ fn a_board_whose_default_is_ibss_starts_by_it_and_still_takes_palera1n_when_aske
     let asked = Options { start: Some(Start::Palera1n), ..Options::default() };
     assert_eq!(rules::start(&asked, &ipad5, false), Some(Start::Palera1n));
 }
+
+// ---- DFU mode by hand where Continue restarts into recovery mode ----
+
+#[test]
+fn dfu_mode_by_hand_from_found_goes_on_from_there_with_what_ios_said() {
+    let app = App::Installer;
+    let ipad = on(ipad6(), "16.5");
+    let (flow, e) = steps(app, vec![seen(ipad.clone(), UsbMode::Normal), Event::Detached { id: ipad.id.clone() }]);
+    assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_))) && matches!(flow.state, State::Connect), "off USB: Connect, nothing sent: {e:?} {:?}", flow.state);
+    // DFU mode says no version: the one iOS told stays, and the round
+    // starts at once, with no restart into recovery mode.
+    let (flow, e) = step(app, flow, dfu(ipad6()));
+    let boot = Effect::BootIpadosWithOverlay(ipad.id.clone());
+    assert!(e.contains(&boot) || flow.boot_waiting == Some(boot), "{e:?}");
+    assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_))));
+    assert!(matches!(&flow.state, State::WaitingForIpados { device, .. } if device.os == OsVersion::Exact(v("16.5"))), "{:?}", flow.state);
+    assert!(flow.left_for_dfu.is_none());
+}
+
+#[test]
+fn unplugged_and_back_in_ios_or_another_device_is_found_as_ever() {
+    let app = App::Installer;
+    let ipad = on(ipad6(), "16.5");
+    let gone = Event::Detached { id: ipad.id.clone() };
+    let (flow, e) = steps(app, vec![seen(ipad.clone(), UsbMode::Normal), gone.clone(), seen(ipad.clone(), UsbMode::Normal)]);
+    let acted = |e: &[Effect]| e.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::BootIpadosWithOverlay(_) | Effect::BootInstallEnv(_)));
+    assert!(!acted(&e) && matches!(flow.state, State::Found { mode: UsbMode::Normal, .. }));
+    let other = Device { id: DeviceId("0x9999".into()), ..ipad7() };
+    let (flow, e) = steps(app, vec![seen(ipad.clone(), UsbMode::Normal), gone.clone(), dfu(other)]);
+    assert!(!acted(&e) && matches!(flow.state, State::Found { mode: UsbMode::Dfu, .. }), "another device waits for Continue");
+    // Found in DFU mode already: unplugged and back, it waits for Continue.
+    let (flow, e) = steps(app, vec![dfu(ipad.clone()), gone, dfu(ipad)]);
+    assert!(!acted(&e) && matches!(flow.state, State::Found { mode: UsbMode::Dfu, .. }));
+}
+
+#[test]
+fn dfu_mode_by_hand_after_the_split_or_a_failed_install_installs() {
+    let app = App::Installer;
+    let ipad = on(ipad6(), "16.5");
+    for state in [State::SplitDone { device: ipad.clone(), omarchy_gb: 32 }, State::InstallFailed { device: ipad.clone() }] {
+        let (s, e) = run(app, state, vec![Event::Detached { id: ipad.id.clone() }, dfu(ipad6())]);
+        assert_eq!(e, vec![Effect::BootInstallEnv(ipad.id.clone())]);
+        assert!(matches!(s, State::CreateAccount { env: None, .. }));
+    }
+    let (s, e) = run(app, State::NotPrepared { device: ipad.clone() }, vec![Event::Detached { id: ipad.id.clone() }, dfu(ipad6())]);
+    assert_eq!(e, vec![Effect::BootIpadosWithOverlay(ipad.id)]);
+    assert!(matches!(s, State::WaitingForIpados { .. }));
+}
