@@ -192,6 +192,8 @@ impl Watch {
 /// A step of the gaster chain, in the order the route takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// The chain's files for the device's board: nothing is sent to the device.
+    Prepare,
     Exploit,
     Keys,
     Clear,
@@ -282,10 +284,11 @@ impl Chain {
 }
 
 impl Step {
-    pub const ALL: [Step; 9] = [Step::Exploit, Step::Keys, Step::Clear, Step::Ibss, Step::Ibec, Step::DeviceTree, Step::TrustCache, Step::M1n1, Step::Start];
+    pub const ALL: [Step; 10] = [Step::Prepare, Step::Exploit, Step::Keys, Step::Clear, Step::Ibss, Step::Ibec, Step::DeviceTree, Step::TrustCache, Step::M1n1, Step::Start];
 
     pub fn label(self) -> &'static str {
         match self {
+            Step::Prepare => "Prepare files",
             Step::Exploit => "Run exploit",
             Step::Keys => "Unwrap keys",
             Step::Clear => "Clear DFU state",
@@ -327,7 +330,19 @@ struct Shared {
     done: Mutex<Vec<(Step, f64)>>,
     /// Whether the chip loads an iBEC, once the board is known.
     two_stage: Mutex<Option<bool>>,
+    /// Whether the firmware's keys have to be unwrapped on the device, once
+    /// the files are prepared: only then is there such a step.
+    needs_keys: Mutex<Option<bool>>,
+    /// The patched iBoot is built: by Prepare files where the keys are on
+    /// this computer, else by Unwrap keys.
+    built: AtomicBool,
+    /// gaster's timing in ms: a request's timeout, and the least and the
+    /// most an attempt waits before its abort. gaster's own to begin with.
+    timing: Mutex<[u32; 3]>,
 }
+
+/// gaster's own timing, on every system: what differs from it is set by hand.
+pub const GASTER_TIMING: [u32; 3] = [5, 0, 5];
 
 /// The chain's steps, one at a time, on a thread of their own.
 #[derive(Clone)]
@@ -365,7 +380,7 @@ impl Bench {
     /// from (m1n1, the firmware, gaster's worker).
     pub fn start(executor: crate::exec::Executor) -> Bench {
         let (commands, received) = channel();
-        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None) });
+        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING) });
         let theirs = shared.clone();
         let cache = executor.cache().to_owned();
         std::thread::spawn(move || {
@@ -376,6 +391,8 @@ impl Bench {
                         work = Work::default();
                         theirs.done.lock().expect("done lock").clear();
                         *theirs.two_stage.lock().expect("stage lock") = None;
+                        *theirs.needs_keys.lock().expect("keys lock") = None;
+                        theirs.built.store(false, Ordering::SeqCst);
                         say("bench", "started over: no step counts as done, and the device is let go");
                     }
                     Command::Step(step, device) => {
@@ -389,9 +406,20 @@ impl Bench {
                         let mut run = || run_step(&executor, &theirs, &mut work, step, &device);
                         // Busy CPU covers the step: its thread, and the tool
                         // it starts, on one core, the other cores loaded.
-                        let result = match theirs.busy_cpu.load(Ordering::SeqCst).then(crate::busy::split).flatten() {
-                            Some(cores) => crate::busy::around_with(step.label(), cores, run),
-                            None => run(),
+                        let result = if !theirs.busy_cpu.load(Ordering::SeqCst) {
+                            run()
+                        } else if let Some(cores) = crate::busy::split() {
+                            crate::busy::around_with(step.label(), cores, run)
+                        } else {
+                            // No way to put work on one core here (macOS has
+                            // none): the load alone, on as many threads as
+                            // there are other cores.
+                            let others = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1);
+                            say("bench", &format!("busy CPU: {others} threads kept busy while the step runs; this system cannot put the step on a core of its own"));
+                            let busy = crate::busy::Busy::start(&(0..others).collect::<Vec<_>>());
+                            let result = run();
+                            busy.finish();
+                            result
                         };
                         let seconds = started.elapsed().as_secs_f64();
                         match result {
@@ -407,6 +435,22 @@ impl Bench {
             }
         });
         Bench { commands, shared, cache }
+    }
+
+    /// gaster's timing for the exploit runs from now on.
+    pub fn timing(&self) -> [u32; 3] {
+        *self.shared.timing.lock().expect("timing lock")
+    }
+
+    /// Sets gaster's timing, kept within what its worker takes: a request
+    /// of 1 to 1000 ms, and the waits before an abort within it, the least
+    /// not over the most.
+    pub fn set_timing(&self, [request, least, most]: [u32; 3]) {
+        let request = request.clamp(1, 1000);
+        let most = most.min(request);
+        let timing = [request, least.min(most), most];
+        *self.shared.timing.lock().expect("timing lock") = timing;
+        say("you", &format!("> Exploit timing: requests {} ms, abort after {} to {} ms (gaster's own: {} ms, {} to {} ms)", timing[0], timing[1], timing[2], GASTER_TIMING[0], GASTER_TIMING[1], GASTER_TIMING[2]));
     }
 
     /// Orchard's cache, where what the chains are built from is kept.
@@ -456,10 +500,6 @@ impl Bench {
     /// do it is `busy::split`.
     pub fn set_busy_cpu(&self, on: bool) {
         say("you", &format!("> Busy CPU: {}", if on { "on" } else { "off" }));
-        if on && crate::busy::split().is_none() {
-            say("failed", "Busy CPU: this system cannot place work on single cores (Linux only)");
-            return;
-        }
         self.shared.busy_cpu.store(on, Ordering::SeqCst);
     }
 
@@ -473,8 +513,11 @@ impl Bench {
         let mark = device.and_then(|d| d.identity.pwned.as_deref());
         let did = |step: Step| done.iter().rev().find(|(s, _)| *s == step).map(|(_, seconds)| *seconds);
         let before_recovery = if two_stage { Step::Ibec } else { Step::Ibss };
+        let needs_keys = *self.shared.needs_keys.lock().expect("keys lock");
+        let built = self.shared.built.load(Ordering::SeqCst);
+        let says_board = device.is_some_and(|d| d.identity.chip.is_some() && d.identity.board_id.is_some());
         let listed: Vec<Step> = match chain {
-            Chain::Gaster => Step::ALL.into_iter().filter(|step| two_stage || *step != Step::Ibec).collect(),
+            Chain::Gaster => Step::ALL.into_iter().filter(|step| (two_stage || *step != Step::Ibec) && (needs_keys == Some(true) || *step != Step::Keys)).collect(),
             Chain::Pongo(program) => vec![Step::Run(program), Step::PongoSend, Step::PongoStart],
         };
         listed
@@ -487,16 +530,19 @@ impl Bench {
                     return (step, Ready::Done(seconds));
                 }
                 let needs = match step {
+                    Step::Prepare => (!says_board).then_some("needs a device that says its chip and board (DFU or recovery)"),
+                    Step::Exploit if did(Step::Prepare).is_none() => Some("needs the files prepared"),
                     Step::Exploit => match (mode, mark) {
                         (Some(Mode::Dfu), None) if did(Step::Ibss).is_none() => None,
                         (Some(Mode::Dfu), Some("gaster")) => Some("already pwned: gaster"),
                         _ => Some("needs DFU, pwned: --"),
                     },
+                    Step::Keys if did(Step::Prepare).is_none() => Some("needs the files prepared"),
                     Step::Keys => match (mode, mark) {
                         (Some(Mode::Dfu), Some("gaster")) => None,
                         _ => Some("needs DFU, pwned: gaster"),
                     },
-                    Step::Clear if did(Step::Keys).is_none() => Some("needs keys"),
+                    Step::Clear if !built => Some(if needs_keys == Some(true) { "needs keys" } else { "needs the files prepared" }),
                     Step::Ibss if did(Step::Clear).is_none() => Some("needs a cleared DFU state"),
                     Step::Clear | Step::Ibss => (mode != Some(Mode::Dfu)).then_some("needs DFU"),
                     Step::Ibec if did(Step::Ibss).is_none() => Some("needs the iBSS sent"),
@@ -533,7 +579,7 @@ fn number(value: Option<&str>, what: &str) -> Result<u32> {
 /// touches the device.
 fn files<'a>(executor: &crate::exec::Executor, shared: &Shared, slot: &'a mut Option<Files>, device: &Device) -> Result<&'a mut Files> {
     if slot.is_none() {
-        say("bench", "preparing m1n1 and the patched iBoot for this board (downloads on first use; the device is not touched)");
+        say("bench", "getting m1n1 and the board's firmware (downloads on first use; the device is not touched)");
         let catalog = Catalog::open(&executor.data()?)?;
         let board = catalog.board_for(number(device.identity.chip.as_deref(), "chip")?, number(device.identity.board_id.as_deref(), "board")?)?;
         let chip = catalog.chip(board.chip)?;
@@ -553,6 +599,7 @@ fn files<'a>(executor: &crate::exec::Executor, shared: &Shared, slot: &'a mut Op
         prepared.check_acquisition()?;
         say("bench", &format!("board {}: {}the firmware's keys {}", board.name, if two_stage { "loads an iBEC; " } else { "" }, if prepared.needs_device() { "have to be unwrapped on the device" } else { "are on this computer" }));
         *shared.two_stage.lock().expect("stage lock") = Some(two_stage);
+        *shared.needs_keys.lock().expect("keys lock") = Some(prepared.needs_device());
         *slot = Some(Files { chip, m1n1, stub, prepared: Some(prepared), images: None, restore: None, worker: None });
     }
     Ok(slot.as_mut().expect("the files were just made"))
@@ -593,36 +640,52 @@ fn acknowledged(sent: Sent, command: &str) -> Result<()> {
 fn run_step(executor: &crate::exec::Executor, shared: &Shared, work: &mut Work, step: Step, device: &Device) -> Result<String> {
     let minute = Duration::from_secs(60);
     let short = Duration::from_secs(10);
-    let made = "the chain's files are not made yet: Unwrap keys makes them";
+    let made = "the patched iBoot is not built yet: Prepare files (and Unwrap keys, where there is such a step) builds it";
     match step {
-        Step::Exploit => {
+        Step::Prepare => {
             let files = files(executor, shared, &mut work.files, device)?;
+            worker(executor, files)?;
+            let prepared = files.prepared.as_ref().ok_or_else(|| fail("the files are prepared already"))?;
+            if prepared.needs_device() {
+                return Ok("m1n1, the firmware and gaster's worker are here; the firmware's keys are not, so Unwrap keys has the device unwrap them after the exploit".to_owned());
+            }
+            // The keys are on this computer: the patched iBoot can be built now.
+            let images = files.prepared.take().expect("it was just looked at").finish(&Store::open(Some(executor.cache()))?)?;
+            files.restore = Some(pack::restore(&files.chip, &images, &files.m1n1, &files.stub)?);
+            files.images = Some(images);
+            shared.built.store(true, Ordering::SeqCst);
+            Ok("m1n1, the firmware and gaster's worker are here; the firmware's keys are on this computer, and the patched iBoot is built".to_owned())
+        }
+        Step::Exploit => {
+            let files = work.files.as_mut().ok_or_else(|| fail("the files are not prepared"))?;
             worker(executor, files)?;
             let worker = files.worker.as_ref().expect("the worker was just fetched");
             let session = session(&mut work.session, device)?;
+            // The worker reads its timing from these; set, the installer's
+            // own Linux value is not put in their place.
+            let timing = *shared.timing.lock().expect("timing lock");
+            for (name, value) in ["ORCHARD_GASTER_USB_TIMEOUT", "ORCHARD_GASTER_ABORT_MIN", "ORCHARD_GASTER_ABORT_MAX"].into_iter().zip(timing) {
+                std::env::set_var(name, value.to_string());
+            }
             say("bench", "gaster's worker runs until it is in, the device leaves DFU mode, or Stop (an hour at most)");
             session.gaster_within(None, worker, Duration::from_secs(3600))?;
             Ok(format!("the device is in {}", mode_label(session.device())))
         }
         Step::Keys => {
-            let files = files(executor, shared, &mut work.files, device)?;
+            let files = work.files.as_mut().ok_or_else(|| fail("the files are not prepared"))?;
             let mut prepared = files.prepared.take().ok_or_else(|| fail("the keys are done already"))?;
-            let note = if prepared.needs_device() {
-                worker(executor, files)?;
-                let worker = files.worker.as_ref().expect("the worker was just fetched");
-                let session = session(&mut work.session, device)?;
-                if let Err(e) = prepared.acquire(|bags| session.gaster_within(Some(bags), worker, Duration::from_secs(120))) {
-                    files.prepared = Some(prepared);
-                    return Err(e);
-                }
-                "the device unwrapped the firmware's keys"
-            } else {
-                "the keys are on this computer; nothing was sent to the device"
-            };
+            worker(executor, files)?;
+            let worker = files.worker.as_ref().expect("the worker was just fetched");
+            let session = session(&mut work.session, device)?;
+            if let Err(e) = prepared.acquire(|bags| session.gaster_within(Some(bags), worker, Duration::from_secs(120))) {
+                files.prepared = Some(prepared);
+                return Err(e);
+            }
             let images = prepared.finish(&Store::open(Some(executor.cache()))?)?;
             files.restore = Some(pack::restore(&files.chip, &images, &files.m1n1, &files.stub)?);
             files.images = Some(images);
-            Ok(format!("{note}; the patched iBoot is built"))
+            shared.built.store(true, Ordering::SeqCst);
+            Ok("the device unwrapped the firmware's keys, and the patched iBoot is built".to_owned())
         }
         Step::Clear => {
             let session = session(&mut work.session, device)?;
@@ -822,6 +885,20 @@ pub fn ask_dfu_state(device: &Device) {
     }
 }
 
+/// DFU's ABORT, sent through a connection opened for it here: the device
+/// returns to idle.
+pub fn dfu_abort(device: &Device) {
+    say("you", "> DFU abort");
+    if device.mode != Mode::Dfu {
+        say("failed", &format!("DFU abort: the device is in {}", mode_label(device)));
+        return;
+    }
+    match orchard_usb::dfu::Dfu::open(device).and_then(|mut dfu| dfu.abort(Duration::from_secs(5))) {
+        Ok(()) => say("ok", "DFU abort: ABORT sent, and the device answered"),
+        Err(e) => say("failed", &format!("DFU abort: {e}{}", denied(&e))),
+    }
+}
+
 fn denied(e: &orchard_usb::Error) -> &'static str {
     match e.kind {
         Kind::Denied => " · no permission to open the device",
@@ -949,7 +1026,7 @@ mod tests {
     use orchard_usb::Identity;
 
     fn device(mode: Mode, pwned: Option<&str>) -> Device {
-        Device { mode, system: None, location: "4-1".to_owned(), address: 7, product: None, identity: Identity { pwned: pwned.map(str::to_owned), ..Identity::default() }, approval_pending: false }
+        Device { mode, system: None, location: "4-1".to_owned(), address: 7, product: None, identity: Identity { pwned: pwned.map(str::to_owned), chip: Some("8010".to_owned()), board_id: Some("0c".to_owned()), ..Identity::default() }, approval_pending: false }
     }
 
     fn bench() -> Bench {
@@ -973,8 +1050,13 @@ mod tests {
         let bench = bench();
         // Nothing connected: nothing to press.
         assert!(bench.steps(None, Chain::Gaster).iter().all(|(_, r)| matches!(r, Ready::Needs(_))));
-        // Plain DFU: the exploit, and nothing after it.
+        // Plain DFU: the files first, which need no exploit; then the exploit, and nothing after it.
         let plain = device(Mode::Dfu, None);
+        assert_eq!(ready(&bench, Some(&plain), Step::Prepare), Ready::Now);
+        assert_eq!(ready(&bench, Some(&plain), Step::Exploit), Ready::Needs("needs the files prepared"));
+        bench.shared.done.lock().unwrap().push((Step::Prepare, 2.5));
+        // The keys have to come from the device: there is a step for that.
+        *bench.shared.needs_keys.lock().unwrap() = Some(true);
         assert_eq!(ready(&bench, Some(&plain), Step::Exploit), Ready::Now);
         assert_eq!(ready(&bench, Some(&plain), Step::Keys), Ready::Needs("needs DFU, pwned: gaster"));
         assert_eq!(ready(&bench, Some(&plain), Step::Clear), Ready::Needs("needs keys"));
@@ -995,8 +1077,12 @@ mod tests {
     fn a_done_step_opens_the_next_one() {
         let bench = bench();
         let entered = device(Mode::Dfu, Some("gaster"));
-        bench.shared.done.lock().unwrap().push((Step::Keys, 3.7));
-        assert_eq!(ready(&bench, Some(&entered), Step::Keys), Ready::Done(3.7));
+        // Keys on this computer: no such step, and the built iBoot opens the clear.
+        bench.shared.done.lock().unwrap().push((Step::Prepare, 2.5));
+        *bench.shared.needs_keys.lock().unwrap() = Some(false);
+        assert!(bench.steps(Some(&entered), Chain::Gaster).iter().all(|(s, _)| *s != Step::Keys));
+        assert_eq!(ready(&bench, Some(&entered), Step::Clear), Ready::Needs("needs the files prepared"));
+        bench.shared.built.store(true, Ordering::SeqCst);
         assert_eq!(ready(&bench, Some(&entered), Step::Clear), Ready::Now);
         assert_eq!(ready(&bench, Some(&entered), Step::Ibss), Ready::Needs("needs a cleared DFU state"));
         // A chip that loads no iBEC has no such step.
@@ -1048,7 +1134,7 @@ mod dry_run {
         let name = std::env::var("BOARD").unwrap_or_else(|_| "j71b".to_owned());
         let board = catalog.board(&name).map_err(|e| text(&e)).unwrap();
         let device = Device { mode: Mode::Dfu, system: None, location: "0x1".to_owned(), address: 1, product: None, identity: orchard_usb::Identity { chip: Some(format!("{:x}", board.chip)), board_id: Some(format!("{:x}", board.board)), ..Default::default() }, approval_pending: false };
-        let shared = Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None) };
+        let shared = Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING) };
         let mut slot = None;
         let started = Instant::now();
         let made = files(&executor, &shared, &mut slot, &device).map(|f| (f.m1n1.len(), f.stub.len(), f.prepared.as_ref().is_some_and(|p| p.needs_device()))).map_err(|e| text(&e));

@@ -423,13 +423,19 @@ impl Render for BootTest {
                 Ready::Now if !cable => Ready::Needs("pick the cable in use first"),
                 other => other,
             };
-            let (enabled, info, color) = match &ready {
-                Ready::Now => (true, "ready".to_owned(), GREY),
-                Ready::Done(seconds) => (false, format!("done · {seconds:.1} s"), GOOD),
+            // Every step can be pressed whenever there is a device and no
+            // step runs: the order is what the chain expects, not a lock. The
+            // one it expects next is bold; the others say what they expect.
+            let free = cable && device.is_some() && !running;
+            let (expected, info, color) = match &ready {
+                Ready::Now => (true, "expected next".to_owned(), GREY),
+                Ready::Done(seconds) => (false, format!("done · {seconds:.1} s · can be pressed again"), GOOD),
+                Ready::Needs(what) if free => (false, format!("not expected now: {what}"), GREY),
                 Ready::Needs(what) => (false, (*what).to_owned(), FAINT),
             };
-            let strong = enabled && !next_seen;
-            next_seen |= enabled;
+            let enabled = free;
+            let strong = expected && enabled && !next_seen;
+            next_seen |= expected;
             let target = device.clone();
             div()
                 .w_full()
@@ -450,7 +456,41 @@ impl Render for BootTest {
         let location = self.location.clone();
         let at = device.clone();
         let asked = device.clone();
+        let aborted = device.clone();
         let busy = self.bench.busy_cpu();
+        // gaster's three timing values, each changed a millisecond at a time.
+        let timing = self.bench.timing();
+        let change = cable && !running;
+        let stepper = |index: usize, name: &'static str, ids: [&'static str; 2], cx: &mut Context<BootTest>| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.))
+                .child(label(name, 11., GREY))
+                .child(button(ids[0], "−", change && timing[index] > 0, false, cx, move |this, _| {
+                    let mut timing = this.bench.timing();
+                    timing[index] = timing[index].saturating_sub(1);
+                    this.bench.set_timing(timing);
+                }).px(px(6.)).py(px(1.)))
+                .child(div().w(px(22.)).flex().justify_center().child(label(timing[index].to_string(), 13., INK)))
+                .child(button(ids[1], "+", change, false, cx, move |this, _| {
+                    let mut timing = this.bench.timing();
+                    timing[index] += 1;
+                    this.bench.set_timing(timing);
+                }).px(px(6.)).py(px(1.)))
+        };
+        let steppers = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(10.))
+            .gap_y(px(4.))
+            .child(stepper(0, "request ms", ["timing-request-less", "timing-request-more"], cx))
+            .child(stepper(1, "abort from", ["timing-least-less", "timing-least-more"], cx))
+            .child(stepper(2, "to", ["timing-most-less", "timing-most-more"], cx));
         let pair = |a: Stateful<Div>, b: Stateful<Div>| div().w_full().flex().flex_row().gap(px(6.)).child(a.flex_1()).child(b.flex_1());
         let any_time = div()
             .w_full()
@@ -458,12 +498,12 @@ impl Render for BootTest {
             .flex_col()
             .gap(px(6.))
             .child(pair(
-                button("reset-device", "Reset device", cable && device.is_some(), false, cx, move |_, _| {
+                button("reset-device", "Reset device (USB)", cable && device.is_some(), false, cx, move |_, _| {
                     if let Some(device) = at.clone() {
                         BootTest::beside(move || bench::reset_device(&device));
                     }
                 }),
-                button("port", "Port off and on", cable && location.is_some(), false, cx, move |_, _| {
+                button("port", if cfg!(target_os = "linux") { "Port off and on" } else { "Port off and on (Linux)" }, cable && location.is_some(), false, cx, move |_, _| {
                     if let Some(location) = location.clone() {
                         BootTest::beside(move || bench::port_off_on(&location));
                     }
@@ -474,13 +514,22 @@ impl Render for BootTest {
                 button("replug-computer", "Replug at computer…", cable, false, cx, |_, _| bench::say("you", "> About to replug the cable at the computer end")),
             ))
             .child(pair(
-                button("busy", if busy { "Busy CPU: on" } else { "Busy CPU: off" }, cable && !running, false, cx, move |this, _| this.bench.set_busy_cpu(!busy)),
-                button("dfu-state", "Ask DFU state", cable && device.as_ref().is_some_and(|d| d.mode == Mode::Dfu) && !running, false, cx, move |_, _| {
+                button("dfu-state", "Ask DFU state", cable && device.is_some(), false, cx, move |_, _| {
                     if let Some(device) = asked.clone() {
                         BootTest::beside(move || bench::ask_dfu_state(&device));
                     }
                 }),
+                button("dfu-abort", "DFU abort", cable && device.is_some(), false, cx, move |_, _| {
+                    if let Some(device) = aborted.clone() {
+                        BootTest::beside(move || bench::dfu_abort(&device));
+                    }
+                }),
             ))
+            .child(pair(
+                button("busy", if busy { "Busy CPU: on" } else { "Busy CPU: off" }, cable && !running, false, cx, move |this, _| this.bench.set_busy_cpu(!busy)),
+                button("timing-own", "Timing: gaster's own", cable && !running && timing != bench::GASTER_TIMING, false, cx, |this, _| this.bench.set_timing(bench::GASTER_TIMING)),
+            ))
+            .child(steppers)
             .child(pair(
                 button("stop", "Stop", running, running, cx, |this, _| this.bench.stop()),
                 button("start-over", "Start over", cable && !running, false, cx, |this, _| this.bench.start_over()),
