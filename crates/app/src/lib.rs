@@ -3,6 +3,7 @@
 //! does the work on its own thread; this draws the flow's view and sends what
 //! the user does back as events.
 mod assets;
+pub mod boot_test;
 mod recovery_screen;
 mod details;
 mod guide;

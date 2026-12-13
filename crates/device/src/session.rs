@@ -491,6 +491,18 @@ impl<D: Connect> Session<D> {
         bags: Option<&[[u8; 48]]>,
         worker: &Executable,
     ) -> Result<Vec<[u8; 48]>> {
+        self.gaster_within(bags, worker, Duration::from_secs(120))
+    }
+
+    /// As [`Session::gaster`], with `most` as the worker's time limit: for a
+    /// run that goes on until someone stops it (`host::stop_tool`). The
+    /// worker itself takes an hour at most.
+    pub fn gaster_within(
+        &mut self,
+        bags: Option<&[[u8; 48]]>,
+        worker: &Executable,
+        most: Duration,
+    ) -> Result<Vec<[u8; 48]>> {
         self.check()?;
         let marker = self.device.identity.pwned.as_deref();
         if self.device.mode != Mode::Dfu || (bags.is_some() && marker != Some("gaster")) || (bags.is_none() && marker.is_some()) {
@@ -500,7 +512,7 @@ impl<D: Connect> Session<D> {
             )
             .hint("use cached/public keys or --keys FILE from this starting state"));
         }
-        let timeout = self.timeout(Duration::from_secs(120))?;
+        let timeout = self.timeout(most)?;
         let lock = &self.lock;
         let reply = self
             .discovery

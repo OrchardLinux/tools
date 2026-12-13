@@ -7,6 +7,8 @@
 //! - `orchard usbmux-proxy PORT UDID`: ssh's ProxyCommand into this program
 //!   (the checkra1n helper's session): the cable's connection on its input
 //!   and output, and nothing else.
+//! - `orchard boot-test`: the Boot Test window, a boot chain started by hand,
+//!   a step at a time, with one log of everything.
 //! - Anything else: the command line, as `orchard` on its own.
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -30,6 +32,10 @@ fn main() -> ExitCode {
     std::env::remove_var("ORCHARD_WINDOW");
     // Old macOS passes a process serial number to a program LaunchServices starts.
     let no_arguments = args.iter().skip(1).all(|a| a.to_str().is_some_and(|a| a.starts_with("-psn_")));
+    if first == Some("boot-test") {
+        orchard_installer_app::boot_test::run();
+        return ExitCode::SUCCESS;
+    }
     if first == Some("app") || (no_arguments && from_app_menu) {
         orchard_cli::update_in_background(orchard_cli::Program::App);
         orchard_installer_app::run(orchard_installer_app::Kind::Installer);

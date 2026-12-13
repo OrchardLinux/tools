@@ -106,7 +106,24 @@ fn stay_on_all(_cores: &[usize]) {}
 /// this thread, and so the tool it starts, on one core, and every other
 /// core busy until `work` is done. Without the switch, `work` alone.
 pub fn around<T>(tool: &str, work: impl FnOnce() -> T) -> T {
-    let Some((core, others)) = plan() else { return work() };
+    let Some(cores) = plan() else { return work() };
+    around_with(tool, cores, work)
+}
+
+/// The core for the tool and the cores to keep busy, whatever the switch
+/// says: for a caller with a switch of its own (Boot Test). None where the
+/// system has no way to place work on a core, or there is only one core.
+pub fn split() -> Option<(usize, Vec<usize>)> {
+    let mut cores = allowed();
+    if cores.len() < 2 {
+        return None;
+    }
+    let tool = cores.pop()?;
+    Some((tool, cores))
+}
+
+/// [`around`] with the cores given.
+pub fn around_with<T>(tool: &str, (core, others): (usize, Vec<usize>), work: impl FnOnce() -> T) -> T {
     eprintln!("busy CPU: {tool} on core {core}, {} cores kept busy until it ends", others.len());
     let busy = Busy::start(&others);
     stay_on(core);
