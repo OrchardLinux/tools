@@ -47,6 +47,9 @@ struct BootTest {
     /// The chain whose steps are listed; with Pongo, the program that loads it.
     pongo: bool,
     program: Program,
+    /// gaster's timing as typed: a request's timeout, the least and the most
+    /// wait before the abort, in ms. An empty field is gaster's own value.
+    timing: [gpui::Entity<crate::input::TextInput>; 3],
     computer: SharedString,
     scroll: ScrollHandle,
     shown: usize,
@@ -112,6 +115,7 @@ pub fn run() {
     Application::new().with_assets(crate::assets::Assets).run(move |cx: &mut App| {
         let fonts = crate::assets::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
         cx.text_system().add_fonts(fonts).expect("fonts");
+        crate::input::bind_keys(cx);
         cx.bind_keys([gpui::KeyBinding::new(if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, crate::Quit, None)]);
         cx.on_action(|_: &crate::Quit, cx| cx.quit());
         let window = WindowOptions {
@@ -133,7 +137,8 @@ pub fn run() {
                     }
                 })
                 .detach();
-                BootTest { bench, seen, location: None, cable_maker: None, cable_plug: None, pongo: false, program: Program::Palera1n3, computer, scroll: ScrollHandle::new(), shown: 0, copied_at: None }
+                let timing = ["5", "0", "5"].map(|own| cx.new(|cx| crate::input::TextInput::new(cx, own, false, Some(4)).ink(INK)));
+                BootTest { timing, bench, seen, location: None, cable_maker: None, cable_plug: None, pongo: false, program: Program::Palera1n3, computer, scroll: ScrollHandle::new(), shown: 0, copied_at: None }
             })
         })
         .expect("window");
@@ -264,9 +269,21 @@ impl BootTest {
         }
     }
 
+    /// gaster's timing as the fields have it: what is typed, else gaster's own.
+    fn typed_timing(&self, cx: &App) -> [u32; 3] {
+        let mut timing = bench::GASTER_TIMING;
+        for (value, field) in timing.iter_mut().zip(&self.timing) {
+            if let Ok(typed) = field.read(cx).text().parse() {
+                *value = typed;
+            }
+        }
+        timing
+    }
+
     /// The settings a step starts under, for its line in the log.
     fn settings(&self) -> String {
-        format!("cable: {} · busy CPU: {}", self.cable().unwrap_or_else(|| "not picked".to_owned()), if self.bench.busy_cpu() { "on" } else { "off" })
+        let [request, least, most] = self.bench.timing();
+        format!("cable: {} · busy CPU: {} · gaster timing: requests {request} ms, abort after {least} to {most} ms", self.cable().unwrap_or_else(|| "not picked".to_owned()), if self.bench.busy_cpu() { "on" } else { "off" })
     }
 
     /// Runs `act` beside the steps, as what can be pressed at any time.
@@ -457,8 +474,10 @@ impl Render for BootTest {
                     // The step that runs: its button stops it.
                     button(("step", index), "Stop", true, true, cx, |this, _| this.bench.stop()).w(px(160.)).flex_none()
                 } else {
-                    button(("step", index), step.label(), enabled, strong, cx, move |this, _| {
+                    button(("step", index), step.label(), enabled, strong, cx, move |this, cx| {
                         if let Some(device) = &target {
+                            // The timing as it is typed now goes with the step.
+                            this.bench.set_timing(this.typed_timing(cx));
                             this.bench.run(step, device, &this.settings());
                         }
                     })
@@ -474,44 +493,21 @@ impl Render for BootTest {
         let asked = device.clone();
         let aborted = device.clone();
         let busy = self.bench.busy_cpu();
-        // gaster's three timing values, each changed a millisecond at a time.
-        let timing = self.bench.timing();
+        // gaster's three timing values, typed: an empty field is gaster's own,
+        // which it shows greyed. They take effect with the next step, whose
+        // line in the log names them; typing is not logged.
         let change = cable && !running;
-        // One row for each: what it is, and its value between a minus and a plus.
-        let timing_row = |index: usize, name: &'static str, ids: [&'static str; 2], last: bool, cx: &mut Context<BootTest>| {
-            let side = |id: &'static str, sign: &'static str, on: bool, by: i32, cx: &mut Context<BootTest>| {
-                let face = div().id(id).w(px(26.)).h(px(24.)).flex().items_center().justify_center().text_size(px(14.)).text_color(c(if on { INK } else { FAINT })).bg(c(if on { BUTTON } else { 0xfafafa })).child(sign);
-                if !on {
-                    return face;
-                }
-                face.cursor_pointer().hover(|s| s.bg(c(0xe8e8e8))).on_click(cx.listener(move |this, _, _, cx| {
-                    let mut timing = this.bench.timing();
-                    timing[index] = timing[index].saturating_add_signed(by);
-                    this.bench.set_timing(timing);
-                    cx.notify();
-                }))
-            };
-            let value = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .border_1()
-                .border_color(c(EDGE))
-                .child(side(ids[0], "−", change && timing[index] > 0, -1, cx))
-                .child(div().w(px(44.)).h(px(24.)).flex().items_center().justify_center().border_l_1().border_r_1().border_color(c(SOFT_EDGE)).bg(c(PAPER)).child(label(format!("{} ms", timing[index]), 13., INK)))
-                .child(side(ids[1], "+", change, 1, cx));
-            let row = div().w_full().flex().flex_row().items_center().justify_between().gap(px(8.)).px(px(8.)).py(px(5.)).child(label(name, 13., INK)).child(value);
+        let changed = self.timing.iter().any(|field| !field.read(cx).text().is_empty());
+        let timing_row = |index: usize, name: &'static str, last: bool| {
+            let field = div().w(px(56.)).px(px(6.)).py(px(2.)).border_1().border_color(c(EDGE)).bg(c(PAPER)).child(self.timing[index].clone());
+            let row = div().w_full().flex().flex_row().items_center().gap(px(6.)).px(px(8.)).py(px(5.)).child(div().flex_1().min_w(px(0.)).child(label(name, 13., INK))).child(field).child(label("ms", 13., GREY));
             if last {
                 row
             } else {
                 row.border_b_1().border_color(c(0xe0e0e0))
             }
         };
-        let changed = timing != bench::GASTER_TIMING;
-        let timing_box = boxed()
-            .child(timing_row(0, "A USB request may take", ["timing-request-less", "timing-request-more"], false, cx))
-            .child(timing_row(1, "Shortest wait before the abort", ["timing-least-less", "timing-least-more"], false, cx))
-            .child(timing_row(2, "Longest wait before the abort", ["timing-most-less", "timing-most-more"], true, cx));
+        let timing_box = boxed().child(timing_row(0, "A USB request may take", false)).child(timing_row(1, "Shortest wait before the abort", false)).child(timing_row(2, "Longest wait before the abort", true));
         let pair = |a: Stateful<Div>, b: Stateful<Div>| div().w_full().flex().flex_row().gap(px(6.)).child(a.flex_1()).child(b.flex_1());
         let any_time = div()
             .w_full()
@@ -568,9 +564,16 @@ impl Render for BootTest {
             .children(step_rows)
             .child(caption("At any time (goes into the log)"))
             .child(any_time)
-            .child(caption(if changed { "Exploit timing (changed from gaster's own)" } else { "Exploit timing (gaster's own)" }))
+            .child(caption(if changed { "Exploit timing (typed; empty = gaster's own)" } else { "Exploit timing (gaster's own; type to change)" }))
             .child(timing_box)
-            .children(changed.then(|| button("timing-own", "Back to gaster's own: 5 ms, 0 ms, 5 ms", change, false, cx, |this, _| this.bench.set_timing(bench::GASTER_TIMING))))
+            .children(changed.then(|| {
+                button("timing-own", "Back to gaster's own: 5 ms, 0 ms, 5 ms", change, false, cx, |this, cx| {
+                    for field in this.timing.clone() {
+                        field.update(cx, |field, cx| field.clear(cx));
+                    }
+                    this.bench.set_timing(bench::GASTER_TIMING);
+                })
+            }))
             .child(div().h(px(6.)))
             .child(button("show-log", "Show the log file (and earlier ones)", true, false, cx, |_, _| {
                 // Every start of the window has a log file of its own, kept.

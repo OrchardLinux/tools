@@ -453,8 +453,9 @@ impl Bench {
         let request = request.clamp(1, 1000);
         let most = most.min(request);
         let timing = [request, least.min(most), most];
+        // Not a line of its own: the exploit's line names the timing it ran
+        // with, and gaster prints it too.
         *self.shared.timing.lock().expect("timing lock") = timing;
-        say("you", &format!("> Exploit timing: requests {} ms, abort after {} to {} ms (gaster's own: {} ms, {} to {} ms)", timing[0], timing[1], timing[2], GASTER_TIMING[0], GASTER_TIMING[1], GASTER_TIMING[2]));
     }
 
     /// Orchard's cache, where what the chains are built from is kept.
