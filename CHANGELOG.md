@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- A device put into DFU mode by hand where the installer would restart it
+  into recovery mode ("Next, make room", after the split, after a failed
+  install) is taken from there: the round goes on without the restart into
+  recovery mode, in the apps and in the terminal (brkosebay, tools#165).
 - Installing no longer fails now and then with "the device answered before the
   transfer ended" after a file had arrived completely.
 - When a device drops off USB more than once during a start, the installer
