@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- **Boot Test** (`orchard boot-test`): a window that runs the gaster boot
+  chain by hand, one step at a time, and writes every press and everything
+  USB shows into one saved log. For finding out where a setup fails; the
+  installer is unchanged (tools#297).
 - A device put into DFU mode by hand where the installer would restart it
   into recovery mode ("Next, make room", after the split, after a failed
   install) is taken from there: the round goes on without the restart into
