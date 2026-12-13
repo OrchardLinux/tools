@@ -1,0 +1,822 @@
+//! Boot Test: the boot chain as single actions, each started by hand. An
+//! action does one thing to the device and says what it did and what came
+//! of it into the run log. Nothing follows by itself: no retry, no reset,
+//! no wait for the next stage, no fix for a refused open. The window (the
+//! app crate's `boot_test`) shows the run log and what USB shows, and
+//! decides nothing either.
+//!
+//! The steps of the chain run on one thread that owns the session and the
+//! files (`Bench`); what can be pressed at any time (a port switched off
+//! and on, a device reset, a note) runs beside it and opens the device by
+//! itself, as another program would.
+use orchard_boards::catalog::{Catalog, Chip};
+use orchard_boards::firmware_build::Boot;
+use orchard_boards::{boot_firmware, pack};
+use orchard_cache::store::Store;
+use orchard_cache::{runlog, Code, Error, Result};
+use orchard_device::gaster::Executable;
+use orchard_device::host::{Connect, RecoveryMode};
+use orchard_device::select::Selector;
+use orchard_device::session::Session;
+use orchard_device::usb;
+use orchard_usb::{Device, Host, Kind, Mode, Sent};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SYSFS: &str = "/sys/bus/usb/devices";
+
+/// One line into the run log, which is the tool's one log.
+pub fn say(source: &str, text: &str) {
+    runlog::line(source, text);
+}
+
+fn text(e: &Error) -> String {
+    match &e.hint {
+        Some(hint) => format!("{} ({hint})", e.message),
+        None => e.message.clone(),
+    }
+}
+
+fn fail(message: impl Into<String>) -> Error {
+    Error::new(Code::NotFound, message.into())
+}
+
+/// The device's mode as the tool names it, with the boot ROM's mark in DFU.
+pub fn mode_label(device: &Device) -> String {
+    match device.mode {
+        Mode::Dfu => format!("DFU, pwned: {}", device.identity.pwned.as_deref().unwrap_or("--")),
+        Mode::Normal => "iOS".to_owned(),
+        Mode::Recovery => "recovery".to_owned(),
+        Mode::Pongo => "Pongo".to_owned(),
+        Mode::M1n1 => "m1n1".to_owned(),
+        Mode::Linux => "Orchard Linux".to_owned(),
+    }
+}
+
+/// Whether this account may open the device's USB node (Linux).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Open,
+    Denied,
+    /// No node: the device is between stages, or gone.
+    Absent,
+    /// This system has no such permission to look at.
+    NotChecked,
+}
+
+#[cfg(target_os = "linux")]
+pub fn access(location: &str) -> Access {
+    if location.is_empty() || location.contains('/') || location.starts_with("0x") {
+        return Access::Absent;
+    }
+    let read = |name: &str| std::fs::read_to_string(Path::new(SYSFS).join(location).join(name)).ok()?.trim().parse::<u32>().ok();
+    let (Some(bus), Some(dev)) = (read("busnum"), read("devnum")) else { return Access::Absent };
+    let node = std::path::PathBuf::from(format!("/dev/bus/usb/{bus:03}/{dev:03}"));
+    match std::fs::OpenOptions::new().read(true).write(true).open(node) {
+        Ok(_) => Access::Open,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Access::Denied,
+        Err(_) => Access::Absent,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn access(_location: &str) -> Access {
+    Access::NotChecked
+}
+
+/// The kernel drivers bound to the device or its interfaces (Linux), other
+/// than the plain USB device driver: `apple-mfi-fastcharge`, or `usbfs` for
+/// an interface a program has claimed.
+#[cfg(target_os = "linux")]
+pub fn drivers(location: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if location.is_empty() || location.contains('/') || location.starts_with("0x") {
+        return found;
+    }
+    let driver = |dir: &Path| std::fs::read_link(dir.join("driver")).ok()?.file_name()?.to_str().map(str::to_owned);
+    let device = Path::new(SYSFS).join(location);
+    if let Some(name) = driver(&device).filter(|n| n != "usb") {
+        found.push(name);
+    }
+    let interfaces = format!("{location}:");
+    if let Ok(entries) = std::fs::read_dir(&device) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&interfaces) {
+                if let Some(name) = driver(&entry.path()).filter(|n| !found.contains(n)) {
+                    found.push(name);
+                }
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn drivers(_location: &str) -> Vec<String> {
+    Vec::new()
+}
+
+/// What USB shows of Apple devices, said into the log whenever it changes.
+/// Looking opens nothing and sends nothing.
+#[derive(Default)]
+pub struct Watch {
+    seen: Vec<Device>,
+    error: Option<String>,
+    /// When the device at a location left, for how long it was away.
+    left: Vec<(String, Instant)>,
+}
+
+fn same(a: &Device, b: &Device) -> bool {
+    a.location == b.location && a.mode == b.mode && a.address == b.address && a.identity.pwned == b.identity.pwned
+}
+
+impl Watch {
+    pub fn new() -> Watch {
+        Watch::default()
+    }
+
+    /// The Apple devices connected now. A device that enumerated again in
+    /// the same mode counts as left and appeared.
+    pub fn look(&mut self) -> Vec<Device> {
+        let now: Vec<Device> = match orchard_usb::list() {
+            Ok(all) => {
+                self.error = None;
+                all.into_iter().filter(orchard_usb::apple_device).collect()
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if self.error.as_deref() != Some(&message) {
+                    say("usb", &format!("could not list USB devices: {message}"));
+                    self.error = Some(message);
+                }
+                return self.seen.clone();
+            }
+        };
+        for old in &self.seen {
+            if !now.iter().any(|d| same(d, old)) {
+                say("usb", &format!("device left: {} · nothing at {}", mode_label(old), old.location));
+                self.left.retain(|(location, _)| *location != old.location);
+                self.left.push((old.location.clone(), Instant::now()));
+            }
+        }
+        for new in &now {
+            if self.seen.iter().any(|d| same(d, new)) {
+                continue;
+            }
+            let away = self.left.iter().find(|(location, _)| *location == new.location).map(|(_, at)| at.elapsed());
+            self.left.retain(|(location, _)| *location != new.location);
+            let name = new.product.as_deref().map(|p| format!(" · {p}")).unwrap_or_default();
+            let away = away.map(|a| format!(" · {:.1} s after it left", a.as_secs_f64())).unwrap_or_default();
+            say("usb", &format!("device appeared: {} at {}{name}{away}", mode_label(new), new.location));
+            if new.approval_pending {
+                say("usb", "macOS holds the device back until Allow is clicked on its accessory prompt");
+            }
+            match access(&new.location) {
+                Access::Open => say("usb", "this account may open the device"),
+                Access::Denied => say("usb", "this account may not open the device: its USB node is root-only (no permission)"),
+                Access::Absent | Access::NotChecked => {}
+            }
+            let drivers = drivers(&new.location);
+            if !drivers.is_empty() {
+                say("usb", &format!("kernel drivers on the device: {}", drivers.join(", ")));
+            }
+        }
+        self.seen = now.clone();
+        now
+    }
+}
+
+/// A step of the gaster chain, in the order the route takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Exploit,
+    Keys,
+    Clear,
+    Ibss,
+    Ibec,
+    DeviceTree,
+    TrustCache,
+    M1n1,
+    Start,
+}
+
+impl Step {
+    pub const ALL: [Step; 9] = [Step::Exploit, Step::Keys, Step::Clear, Step::Ibss, Step::Ibec, Step::DeviceTree, Step::TrustCache, Step::M1n1, Step::Start];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Step::Exploit => "Run exploit",
+            Step::Keys => "Unwrap keys",
+            Step::Clear => "Clear DFU state",
+            Step::Ibss => "Send patched iBSS",
+            Step::Ibec => "Send patched iBEC",
+            Step::DeviceTree => "Send device tree",
+            Step::TrustCache => "Send trust cache",
+            Step::M1n1 => "Send m1n1",
+            Step::Start => "Start m1n1",
+        }
+    }
+}
+
+/// Whether a step can be pressed now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ready {
+    Now,
+    /// Done, in so many seconds.
+    Done(f64),
+    /// Not now, and what it waits for.
+    Needs(&'static str),
+}
+
+enum Command {
+    Step(Step, Device),
+    StartOver,
+}
+
+struct Shared {
+    running: AtomicBool,
+    busy_cpu: AtomicBool,
+    done: Mutex<Vec<(Step, f64)>>,
+    /// Whether the chip loads an iBEC, once the board is known.
+    two_stage: Mutex<Option<bool>>,
+}
+
+/// The chain's steps, one at a time, on a thread of their own.
+#[derive(Clone)]
+pub struct Bench {
+    commands: Sender<Command>,
+    shared: Arc<Shared>,
+}
+
+/// What the steps keep between presses.
+#[derive(Default)]
+struct Work {
+    session: Option<Session<Host>>,
+    files: Option<Files>,
+    /// The patched iBoot's connection, kept open from the device tree to
+    /// the start: what it was sent belongs to that connection.
+    recovery: Option<Box<dyn RecoveryMode>>,
+}
+
+struct Files {
+    chip: Chip,
+    m1n1: Vec<u8>,
+    stub: Vec<u8>,
+    prepared: Option<boot_firmware::Prepared>,
+    images: Option<boot_firmware::Images>,
+    restore: Option<pack::Restore>,
+    worker: Option<Executable>,
+}
+
+impl Bench {
+    /// Starts the steps' thread. `executor` fetches what the chain is built
+    /// from (m1n1, the firmware, gaster's worker).
+    pub fn start(executor: crate::exec::Executor) -> Bench {
+        let (commands, received) = channel();
+        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None) });
+        let theirs = shared.clone();
+        std::thread::spawn(move || {
+            let mut work = Work::default();
+            for command in received {
+                match command {
+                    Command::StartOver => {
+                        work = Work::default();
+                        theirs.done.lock().expect("done lock").clear();
+                        *theirs.two_stage.lock().expect("stage lock") = None;
+                        say("bench", "started over: no step counts as done, and the device is let go");
+                    }
+                    Command::Step(step, device) => {
+                        let started = Instant::now();
+                        let mut run = || run_step(&executor, &theirs, &mut work, step, &device);
+                        // Busy CPU covers the step: its thread, and the tool
+                        // it starts, on one core, the other cores loaded.
+                        let result = match theirs.busy_cpu.load(Ordering::SeqCst).then(crate::busy::split).flatten() {
+                            Some(cores) => crate::busy::around_with(step.label(), cores, run),
+                            None => run(),
+                        };
+                        let seconds = started.elapsed().as_secs_f64();
+                        match result {
+                            Ok(note) => {
+                                say("ok", &format!("{}: {note} · {seconds:.1} s", step.label()));
+                                theirs.done.lock().expect("done lock").push((step, seconds));
+                            }
+                            Err(e) => say("failed", &format!("{}: {} · {seconds:.1} s", step.label(), text(&e))),
+                        }
+                    }
+                }
+                theirs.running.store(false, Ordering::SeqCst);
+            }
+        });
+        Bench { commands, shared }
+    }
+
+    pub fn running(&self) -> bool {
+        self.shared.running.load(Ordering::SeqCst)
+    }
+
+    /// Starts `step` on `device` as it is listed now, under `settings` (the
+    /// cable and the switches, as the window has them): they go into the
+    /// step's own line, so a part of the log still says what it ran with.
+    /// Does nothing while another step runs.
+    pub fn run(&self, step: Step, device: &Device, settings: &str) {
+        if self.shared.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        say("you", &format!("> {} · {settings} · device: {} at {}", step.label(), mode_label(device), device.location));
+        let _ = self.commands.send(Command::Step(step, device.clone()));
+    }
+
+    /// Ends the tool a step runs now (gaster's worker): the step fails with
+    /// "tool stopped". A step that is in a USB transfer of ours ends when
+    /// that transfer does.
+    pub fn stop(&self) {
+        say("you", "> Stop");
+        orchard_device::host::stop_tool();
+    }
+
+    /// Forgets what was done and lets go of the device.
+    pub fn start_over(&self) {
+        if self.shared.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        say("you", "> Start over");
+        let _ = self.commands.send(Command::StartOver);
+    }
+
+    pub fn busy_cpu(&self) -> bool {
+        self.shared.busy_cpu.load(Ordering::SeqCst)
+    }
+
+    /// Busy CPU for the steps started from now on. Whether this system can
+    /// do it is `busy::split`.
+    pub fn set_busy_cpu(&self, on: bool) {
+        say("you", &format!("> Busy CPU: {}", if on { "on" } else { "off" }));
+        if on && crate::busy::split().is_none() {
+            say("failed", "Busy CPU: this system cannot place work on single cores (Linux only)");
+            return;
+        }
+        self.shared.busy_cpu.store(on, Ordering::SeqCst);
+    }
+
+    /// The chain's steps for `device` as USB shows it, each with whether it
+    /// can be pressed. The iBEC step is left out on a chip that loads none.
+    pub fn steps(&self, device: Option<&Device>) -> Vec<(Step, Ready)> {
+        let done = self.shared.done.lock().expect("done lock").clone();
+        let two_stage = self.shared.two_stage.lock().expect("stage lock").unwrap_or(true);
+        let running = self.running();
+        let mode = device.map(|d| d.mode);
+        let mark = device.and_then(|d| d.identity.pwned.as_deref());
+        let did = |step: Step| done.iter().rev().find(|(s, _)| *s == step).map(|(_, seconds)| *seconds);
+        let before_recovery = if two_stage { Step::Ibec } else { Step::Ibss };
+        Step::ALL
+            .into_iter()
+            .filter(|step| two_stage || *step != Step::Ibec)
+            .map(|step| {
+                if let Some(seconds) = did(step) {
+                    return (step, Ready::Done(seconds));
+                }
+                let needs = match step {
+                    Step::Exploit => match (mode, mark) {
+                        (Some(Mode::Dfu), None) if did(Step::Ibss).is_none() => None,
+                        (Some(Mode::Dfu), Some("gaster")) => Some("already pwned: gaster"),
+                        _ => Some("needs DFU, pwned: --"),
+                    },
+                    Step::Keys => match (mode, mark) {
+                        (Some(Mode::Dfu), Some("gaster")) => None,
+                        _ => Some("needs DFU, pwned: gaster"),
+                    },
+                    Step::Clear if did(Step::Keys).is_none() => Some("needs keys"),
+                    Step::Ibss if did(Step::Clear).is_none() => Some("needs a cleared DFU state"),
+                    Step::Clear | Step::Ibss => (mode != Some(Mode::Dfu)).then_some("needs DFU"),
+                    Step::Ibec if did(Step::Ibss).is_none() => Some("needs the iBSS sent"),
+                    Step::Ibec => (mode != Some(Mode::Dfu) || mark.is_some()).then_some("needs the iBSS running (DFU, pwned: --)"),
+                    Step::DeviceTree if did(before_recovery).is_none() => Some("needs patched iBoot in recovery"),
+                    Step::TrustCache if did(Step::DeviceTree).is_none() => Some("needs the device tree sent"),
+                    Step::M1n1 if did(Step::TrustCache).is_none() => Some("needs the trust cache sent"),
+                    Step::Start if did(Step::M1n1).is_none() => Some("needs m1n1 sent"),
+                    Step::DeviceTree | Step::TrustCache | Step::M1n1 | Step::Start => (mode != Some(Mode::Recovery)).then_some("needs recovery"),
+                };
+                match needs {
+                    Some(what) => (step, Ready::Needs(what)),
+                    None if running => (step, Ready::Needs("a step is running")),
+                    None => (step, Ready::Now),
+                }
+            })
+            .collect()
+    }
+}
+
+fn number(value: Option<&str>, what: &str) -> Result<u32> {
+    let value = value.ok_or_else(|| fail(format!("the device does not say its {what}")))?;
+    u32::from_str_radix(value.trim_start_matches("0x"), 16).map_err(|_| fail(format!("the device's {what} is not a number: {value}")))
+}
+
+/// The files of the chain for the device's board, made once: nothing here
+/// touches the device.
+fn files<'a>(executor: &crate::exec::Executor, shared: &Shared, slot: &'a mut Option<Files>, device: &Device) -> Result<&'a mut Files> {
+    if slot.is_none() {
+        say("bench", "preparing m1n1 and the patched iBoot for this board (downloads on first use; the device is not touched)");
+        let catalog = Catalog::open(&executor.data()?)?;
+        let board = catalog.board_for(number(device.identity.chip.as_deref(), "chip")?, number(device.identity.board_id.as_deref(), "board")?)?;
+        let chip = catalog.chip(board.chip)?;
+        if chip.image_format == "img3" {
+            return Err(fail("Boot Test does not have the 32-bit chips' steps yet"));
+        }
+        if !chip.entry.is_empty() {
+            return Err(fail(format!("this chip's boot ROM is entered by a {} board, not by gaster", chip.entry)));
+        }
+        let store = Store::open(Some(executor.cache()))?;
+        let two_stage = pack::two_stage(&chip);
+        let m1n1 = std::fs::read(executor.orchard_file("m1n1-idevice.macho")?)?;
+        let stub = if two_stage { std::fs::read(executor.orchard_file("monitor-stub.macho")?)? } else { Vec::new() };
+        let plan = boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?;
+        let prepared = plan.prepare(&board, &store, &Boot { chain: Some("iboot"), keys: None, im4m: None })?;
+        prepared.check_restore(&m1n1, two_stage.then_some(&stub[..]))?;
+        prepared.check_acquisition()?;
+        say("bench", &format!("board {}: {}the firmware's keys {}", board.name, if two_stage { "loads an iBEC; " } else { "" }, if prepared.needs_device() { "have to be unwrapped on the device" } else { "are on this computer" }));
+        *shared.two_stage.lock().expect("stage lock") = Some(two_stage);
+        *slot = Some(Files { chip, m1n1, stub, prepared: Some(prepared), images: None, restore: None, worker: None });
+    }
+    Ok(slot.as_mut().expect("the files were just made"))
+}
+
+/// The session on the device, found again as USB lists it now: each stage
+/// is a new device there.
+fn session<'a>(slot: &'a mut Option<Session<Host>>, device: &Device) -> Result<&'a mut Session<Host>> {
+    if slot.as_ref().is_some_and(|s| device.identity.ecid.is_some() && s.identity().ecid.is_some() && s.identity().ecid != device.identity.ecid) {
+        say("bench", "another device than before: the session starts anew");
+        *slot = None;
+    }
+    if slot.is_none() {
+        let selector = Selector { ecid: device.identity.ecid.clone(), location: Some(device.location.clone()), mode: Some(device.mode) };
+        *slot = Some(Session::start(Host, &selector, None)?);
+    }
+    let session = slot.as_mut().expect("the session was just started");
+    session.wait_for(device.mode, Duration::from_secs(2))?;
+    Ok(session)
+}
+
+fn worker<'a>(executor: &crate::exec::Executor, files: &'a mut Files) -> Result<&'a Executable> {
+    if files.worker.is_none() {
+        say("bench", "fetching gaster's worker");
+        files.worker = Some(Host.gaster_worker(&Store::open(Some(executor.cache()))?)?);
+    }
+    Ok(files.worker.as_ref().expect("the worker was just fetched"))
+}
+
+fn acknowledged(sent: Sent, command: &str) -> Result<()> {
+    match sent {
+        Sent::Acknowledged => Ok(()),
+        Sent::Unconfirmed => Err(Error::new(Code::Usb, format!("recovery {command} was not acknowledged"))),
+    }
+}
+
+/// One step, and only that step. Ok is what to say about it.
+fn run_step(executor: &crate::exec::Executor, shared: &Shared, work: &mut Work, step: Step, device: &Device) -> Result<String> {
+    let minute = Duration::from_secs(60);
+    let short = Duration::from_secs(10);
+    let made = "the chain's files are not made yet: Unwrap keys makes them";
+    match step {
+        Step::Exploit => {
+            let files = files(executor, shared, &mut work.files, device)?;
+            worker(executor, files)?;
+            let worker = files.worker.as_ref().expect("the worker was just fetched");
+            let session = session(&mut work.session, device)?;
+            say("bench", "gaster's worker runs until it is in, the device leaves DFU mode, or Stop (an hour at most)");
+            session.gaster_within(None, worker, Duration::from_secs(3600))?;
+            Ok(format!("the device is in {}", mode_label(session.device())))
+        }
+        Step::Keys => {
+            let files = files(executor, shared, &mut work.files, device)?;
+            let mut prepared = files.prepared.take().ok_or_else(|| fail("the keys are done already"))?;
+            let note = if prepared.needs_device() {
+                worker(executor, files)?;
+                let worker = files.worker.as_ref().expect("the worker was just fetched");
+                let session = session(&mut work.session, device)?;
+                if let Err(e) = prepared.acquire(|bags| session.gaster_within(Some(bags), worker, Duration::from_secs(120))) {
+                    files.prepared = Some(prepared);
+                    return Err(e);
+                }
+                "the device unwrapped the firmware's keys"
+            } else {
+                "the keys are on this computer; nothing was sent to the device"
+            };
+            let images = prepared.finish(&Store::open(Some(executor.cache()))?)?;
+            files.restore = Some(pack::restore(&files.chip, &images, &files.m1n1, &files.stub)?);
+            files.images = Some(images);
+            Ok(format!("{note}; the patched iBoot is built"))
+        }
+        Step::Clear => {
+            let session = session(&mut work.session, device)?;
+            let mut dfu = session.dfu()?;
+            // The one command, and nothing after it: no reset, no wait.
+            match dfu.clear_status(short) {
+                Ok(()) => Ok("CLRSTATUS sent, and the device answered".to_owned()),
+                Err(e) if matches!(e.kind, Kind::Disconnected | Kind::Fault) => Ok(format!("CLRSTATUS sent; the device left USB before its answer ({e})")),
+                Err(e) => Err(usb::error(e)),
+            }
+        }
+        Step::Ibss | Step::Ibec => {
+            let name = if step == Step::Ibss { "ibss.img4" } else { "ibec.img4" };
+            let images = work.files.as_ref().and_then(|f| f.images.as_ref()).ok_or_else(|| fail(made))?;
+            let image = pack::file(images, name)?;
+            let session = session(&mut work.session, device)?;
+            let mut dfu = session.dfu()?;
+            // DFU's own upload: the blocks, the empty block, the status
+            // reads and the reset that makes the boot ROM run the image.
+            dfu.send(image, minute).map_err(usb::error)?;
+            Ok(format!("{name} sent ({} bytes), with the DFU upload's own reset", image.len()))
+        }
+        Step::DeviceTree | Step::TrustCache | Step::M1n1 | Step::Start => {
+            let restore = work.files.as_ref().and_then(|f| f.restore.as_ref()).ok_or_else(|| fail(made))?;
+            if work.recovery.is_none() {
+                let session = session(&mut work.session, device)?;
+                work.recovery = Some(session.recovery()?);
+                say("bench", "opened the patched iBoot in recovery mode; this connection stays open until Start m1n1");
+            }
+            let recovery = work.recovery.as_mut().expect("the connection was just opened");
+            let result = (|| match step {
+                Step::DeviceTree => {
+                    recovery.send(&restore.devicetree, minute).map_err(usb::error)?;
+                    acknowledged(recovery.command("devicetree", short).map_err(usb::error)?, "devicetree")?;
+                    Ok(format!("device tree sent ({} bytes) and taken", restore.devicetree.len()))
+                }
+                Step::TrustCache => {
+                    recovery.send(&restore.trustcache, minute).map_err(usb::error)?;
+                    acknowledged(recovery.command("firmware", short).map_err(usb::error)?, "firmware")?;
+                    // What iBoot loads on iOS before the kernel, each as the trust cache.
+                    for (name, image) in &restore.firmware {
+                        recovery.send(image, minute).map_err(usb::error)?;
+                        acknowledged(recovery.command("firmware", short).map_err(usb::error)?, "firmware")?;
+                        say("bench", &format!("the {name} firmware sent ({} bytes) and taken", image.len()));
+                    }
+                    Ok(format!("trust cache sent ({} bytes) and taken", restore.trustcache.len()))
+                }
+                Step::M1n1 => {
+                    recovery.send(&restore.kernelcache, Duration::from_secs(120)).map_err(usb::error)?;
+                    Ok(format!("m1n1 sent as the restore kernel ({} bytes)", restore.kernelcache.len()))
+                }
+                _ => {
+                    // iBoot is gone once m1n1 runs: only USB shows whether it started.
+                    let sent = recovery.command("bootx", short).map_err(usb::error)?;
+                    Ok(format!("bootx sent ({})", sent.as_str()))
+                }
+            })();
+            if result.is_err() || step == Step::Start {
+                work.recovery = None;
+            }
+            result
+        }
+    }
+}
+
+/// The `disable` control of the port `location` hangs on, also when no
+/// device is listed there: the hub's own entry for the port.
+#[cfg(target_os = "linux")]
+fn port_switch(location: &str) -> Option<std::path::PathBuf> {
+    if let Some(control) = crate::replug::port_control(location, Path::new(SYSFS)) {
+        return Some(control);
+    }
+    if location.is_empty() || location.contains('/') || location.starts_with("0x") {
+        return None;
+    }
+    let port = match location.rsplit_once('.') {
+        Some((hub, port)) => format!("{hub}:1.0/{hub}-port{port}"),
+        None => {
+            let (bus, port) = location.split_once('-')?;
+            format!("{bus}-0:1.0/usb{bus}-port{port}")
+        }
+    };
+    Some(Path::new(SYSFS).join(port).join("disable"))
+}
+
+/// Switches the USB port at `location` off and on again (Linux): the port,
+/// not the device, so it also works when nothing answers there.
+pub fn port_off_on(location: &str) {
+    say("you", "> Port off and on");
+    #[cfg(target_os = "linux")]
+    {
+        let Some(control) = port_switch(location) else {
+            say("failed", &format!("Port off and on: no USB port to switch for {location}"));
+            return;
+        };
+        let off = Duration::from_millis(500);
+        let result = std::fs::write(&control, "1").and_then(|()| {
+            std::thread::sleep(off);
+            std::fs::write(&control, "0")
+        });
+        match result {
+            Ok(()) => say("ok", &format!("Port off and on: {} off for {} ms and on again", control.display(), off.as_millis())),
+            Err(e) => say("failed", &format!("Port off and on: {} could not be written ({e}); it takes Orchard's USB rule with the device in DFU mode, or admin rights", control.display())),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    say("failed", &format!("Port off and on: this system has no switch for the port ({location}); Linux only"));
+}
+
+/// A USB reset sent through the device, opened for it here (DFU mode).
+pub fn reset_device(device: &Device) {
+    say("you", "> Reset device");
+    if device.mode != Mode::Dfu {
+        say("failed", &format!("Reset device: only in DFU mode for now; the device is in {}", mode_label(device)));
+        return;
+    }
+    match orchard_usb::dfu::Dfu::open(device).and_then(|mut dfu| dfu.reset()) {
+        Ok(()) => say("ok", "Reset device: USB reset sent"),
+        Err(e) => say("failed", &format!("Reset device: {e}{}", denied(&e))),
+    }
+}
+
+/// Asks the device for its DFU status and state: a request to the device.
+pub fn ask_dfu_state(device: &Device) {
+    say("you", "> Ask DFU state");
+    if device.mode != Mode::Dfu {
+        say("failed", &format!("Ask DFU state: the device is in {}", mode_label(device)));
+        return;
+    }
+    match orchard_usb::dfu::Dfu::open(device).and_then(|mut dfu| dfu.status(Duration::from_secs(5))) {
+        Ok(status) => say("ok", &format!("DFU state asked (GETSTATUS): {} (state {}, status {})", status.state_name, status.state, status.status)),
+        Err(e) => say("failed", &format!("Ask DFU state: {e}{}", denied(&e))),
+    }
+}
+
+fn denied(e: &orchard_usb::Error) -> &'static str {
+    match e.kind {
+        Kind::Denied => " · no permission to open the device",
+        Kind::Busy => " · another program has the device",
+        _ => "",
+    }
+}
+
+/// Sends a device running iOS into recovery mode, as the computer it trusts.
+pub fn go_to_recovery(device: &Device) {
+    say("you", "> Go to recovery");
+    let Some(udid) = device.identity.udid.as_deref().filter(|_| device.mode == Mode::Normal) else {
+        say("failed", &format!("Go to recovery: needs the device in iOS; it is in {}", mode_label(device)));
+        return;
+    };
+    match crate::lockdown::enter_recovery(Path::new(crate::usbmux::SOCKET), udid) {
+        Ok(()) => say("ok", "Go to recovery: iOS took the request; the device restarts"),
+        Err(e) => say("failed", &format!("Go to recovery: {}", text(&e))),
+    }
+}
+
+/// Recovery mode back to iOS: auto-boot on, then restart.
+pub fn back_to_ios(device: &Device) {
+    say("you", "> Back to iOS");
+    if device.mode != Mode::Recovery {
+        say("failed", &format!("Back to iOS: needs recovery mode; the device is in {}", mode_label(device)));
+        return;
+    }
+    let wait = Duration::from_secs(10);
+    let result = orchard_usb::recovery::Recovery::open(device).and_then(|mut recovery| {
+        crate::recovery_mode::set_auto_boot(|command| recovery.command(command, wait), true)?;
+        recovery.command("reboot", wait)
+    });
+    match result {
+        Ok(_) => say("ok", "Back to iOS: auto-boot set, restart sent"),
+        Err(e) => say("failed", &format!("Back to iOS: {e}{}", denied(&e))),
+    }
+}
+
+/// Installs Orchard's USB rule (Linux), which asks for admin rights once.
+pub fn install_usb_rule() {
+    say("you", "> Install Orchard's USB rule (admin)");
+    match crate::usb_access::request() {
+        Ok(()) => say("ok", "Orchard's USB rule is installed; it applies to devices that connect from now on"),
+        Err(e) => say("failed", &format!("Install Orchard's USB rule: {}", text(&e))),
+    }
+}
+
+fn first_line(command: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(command).args(args).output().ok()?;
+    String::from_utf8_lossy(&output.stdout).lines().next().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty())
+}
+
+fn value_of(file: &str, key: &str, separator: char) -> Option<String> {
+    std::fs::read_to_string(file).ok()?.lines().find_map(|line| {
+        let (name, value) = line.split_once(separator)?;
+        (name.trim() == key).then(|| value.trim().trim_matches('"').to_owned())
+    })
+}
+
+/// The computer, for the head of the log: what a report needs and people
+/// leave out.
+pub fn computer() -> Vec<String> {
+    let unknown = || "not read".to_owned();
+    let (cpu, system) = if cfg!(target_os = "linux") {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").map(|k| k.trim().to_owned()).unwrap_or_else(|_| unknown());
+        (value_of("/proc/cpuinfo", "model name", ':'), format!("{} · kernel {kernel}", value_of("/etc/os-release", "PRETTY_NAME", '=').unwrap_or_else(unknown)))
+    } else if cfg!(target_os = "macos") {
+        (first_line("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]), format!("macOS {}", first_line("/usr/bin/sw_vers", &["-productVersion"]).unwrap_or_else(unknown)))
+    } else {
+        (None, std::env::consts::OS.to_owned())
+    };
+    vec![
+        format!("Orchard {}", orchard_version::with_commit()),
+        format!("CPU: {} ({})", cpu.unwrap_or_else(unknown), std::env::consts::ARCH),
+        format!("System: {system}"),
+    ]
+}
+
+/// The way from the computer to the device at `location` (Linux): the
+/// controller and every hub between, with what they say they are.
+pub fn usb_path(location: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !cfg!(target_os = "linux") || location.is_empty() || location.starts_with("0x") || location.contains('/') {
+        lines.push(format!("USB location: {location} (controller and hubs are read on Linux only for now)"));
+        return lines;
+    }
+    let sysfs = Path::new(SYSFS);
+    let read = |dir: &Path, name: &str| std::fs::read_to_string(dir.join(name)).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let named = |dir: &Path| {
+        let ids = format!("{}:{}", read(dir, "idVendor").unwrap_or_default(), read(dir, "idProduct").unwrap_or_default());
+        let name = [read(dir, "manufacturer"), read(dir, "product")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        format!("{name} [{ids}] · USB {} · {} Mbit/s", read(dir, "version").unwrap_or_default(), read(dir, "speed").unwrap_or_default())
+    };
+    let Some((bus, ports)) = location.split_once('-') else { return lines };
+    let root = sysfs.join(format!("usb{bus}"));
+    let controller = std::fs::canonicalize(&root).ok().and_then(|p| p.parent().map(Path::to_owned));
+    let driver = controller.as_deref().and_then(|c| std::fs::read_link(c.join("driver")).ok()).and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
+    lines.push(format!("USB controller: {} · {}", driver.unwrap_or_else(|| "not read".to_owned()), named(&root)));
+    let chain: Vec<&str> = ports.split('.').collect();
+    for depth in 1..chain.len() {
+        let hub = format!("{bus}-{}", chain[..depth].join("."));
+        lines.push(format!("Hub at {hub}: {}", named(&sysfs.join(&hub))));
+    }
+    lines.push(format!("Port: {location}{}", if chain.len() == 1 { " (on the computer itself, no hub)" } else { "" }));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchard_usb::Identity;
+
+    fn device(mode: Mode, pwned: Option<&str>) -> Device {
+        Device { mode, system: None, location: "4-1".to_owned(), address: 7, product: None, identity: Identity { pwned: pwned.map(str::to_owned), ..Identity::default() }, approval_pending: false }
+    }
+
+    fn bench() -> Bench {
+        let (events, _) = channel();
+        Bench::start(crate::exec::Executor::new(None, Path::new("/nonexistent"), events))
+    }
+
+    fn ready(bench: &Bench, device: Option<&Device>, step: Step) -> Ready {
+        bench.steps(device).into_iter().find(|(s, _)| *s == step).expect("the step is listed").1
+    }
+
+    #[test]
+    fn the_mode_names_the_boot_roms_mark() {
+        assert_eq!(mode_label(&device(Mode::Dfu, None)), "DFU, pwned: --");
+        assert_eq!(mode_label(&device(Mode::Dfu, Some("gaster"))), "DFU, pwned: gaster");
+        assert_eq!(mode_label(&device(Mode::Recovery, None)), "recovery");
+    }
+
+    #[test]
+    fn only_the_step_the_device_is_ready_for_can_be_pressed() {
+        let bench = bench();
+        // Nothing connected: nothing to press.
+        assert!(bench.steps(None).iter().all(|(_, r)| matches!(r, Ready::Needs(_))));
+        // Plain DFU: the exploit, and nothing after it.
+        let plain = device(Mode::Dfu, None);
+        assert_eq!(ready(&bench, Some(&plain), Step::Exploit), Ready::Now);
+        assert_eq!(ready(&bench, Some(&plain), Step::Keys), Ready::Needs("needs DFU, pwned: gaster"));
+        assert_eq!(ready(&bench, Some(&plain), Step::Clear), Ready::Needs("needs keys"));
+        // Entered by gaster: the keys, and not the exploit again.
+        let entered = device(Mode::Dfu, Some("gaster"));
+        assert_eq!(ready(&bench, Some(&entered), Step::Exploit), Ready::Needs("already pwned: gaster"));
+        assert_eq!(ready(&bench, Some(&entered), Step::Keys), Ready::Now);
+        // Another tool's mark: neither.
+        let other = device(Mode::Dfu, Some("checkm8"));
+        assert_eq!(ready(&bench, Some(&other), Step::Exploit), Ready::Needs("needs DFU, pwned: --"));
+        // Recovery mode alone does not open the later steps: what comes before them was not sent.
+        let recovery = device(Mode::Recovery, None);
+        assert_eq!(ready(&bench, Some(&recovery), Step::DeviceTree), Ready::Needs("needs patched iBoot in recovery"));
+        assert_eq!(ready(&bench, Some(&recovery), Step::Start), Ready::Needs("needs m1n1 sent"));
+    }
+
+    #[test]
+    fn a_done_step_opens_the_next_one() {
+        let bench = bench();
+        let entered = device(Mode::Dfu, Some("gaster"));
+        bench.shared.done.lock().unwrap().push((Step::Keys, 3.7));
+        assert_eq!(ready(&bench, Some(&entered), Step::Keys), Ready::Done(3.7));
+        assert_eq!(ready(&bench, Some(&entered), Step::Clear), Ready::Now);
+        assert_eq!(ready(&bench, Some(&entered), Step::Ibss), Ready::Needs("needs a cleared DFU state"));
+        // A chip that loads no iBEC has no such step.
+        *bench.shared.two_stage.lock().unwrap() = Some(false);
+        assert!(bench.steps(Some(&entered)).iter().all(|(s, _)| *s != Step::Ibec));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_port_is_found_without_a_device_on_it() {
+        assert_eq!(port_switch("4-1"), Some(Path::new(SYSFS).join("4-0:1.0/usb4-port1/disable")));
+        assert_eq!(port_switch("3-1.2"), Some(Path::new(SYSFS).join("3-1:1.0/3-1-port2/disable")));
+        assert_eq!(port_switch("0x2100000"), None);
+    }
+}

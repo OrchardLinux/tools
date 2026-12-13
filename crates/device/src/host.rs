@@ -16,6 +16,13 @@ use std::time::Duration;
 #[cfg(unix)]
 mod tool;
 
+/// Ends the outside tool that runs now (gaster's worker), if one does: its
+/// caller gets "tool stopped". For a run a person watches and stops.
+pub fn stop_tool() {
+    #[cfg(unix)]
+    tool::stop();
+}
+
 /// One argument of a tool: text passed as it is, or the path of one of the
 /// tool's input files, by its place in [`Tool::files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
