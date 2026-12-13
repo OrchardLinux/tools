@@ -210,8 +210,7 @@ impl Event {
 pub(crate) trait Outbound: Send {
     fn write(&mut self, data: &[u8], alive: &dyn Fn() -> bool) -> Result<(), Fault>;
     /// The OUT endpoint's largest packet (512 at high speed, 1024 at
-    /// SuperSpeed); 0 for a byte stream such as a socket. The disk carrier's
-    /// messages never fill their last packet, so it keeps the default.
+    /// SuperSpeed); 0 for a byte stream such as a socket.
     fn packet(&self) -> usize {
         0
     }
@@ -221,7 +220,7 @@ pub(crate) trait Outbound: Send {
 /// receiver's read is one USB request, which completes only when it is full
 /// or a short packet arrives: a message that is a whole number of packets
 /// would sit in the request while the host waits for the answer (tools#261).
-fn needs_zlp(len: usize, packet: usize) -> bool {
+pub(crate) fn needs_zlp(len: usize, packet: usize) -> bool {
     len > 0 && packet > 0 && len.is_multiple_of(packet)
 }
 

@@ -3,8 +3,12 @@
 use super::*;
 use std::sync::mpsc::{Receiver, Sender};
 
-struct FakeOut(Sender<Vec<u8>>);
+struct FakeOut(Sender<Vec<u8>>, usize);
 impl Outbound for FakeOut {
+    fn packet(&self) -> usize {
+        self.1
+    }
+
     fn write(&mut self, data: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
         self.0.send(data.to_vec()).map_err(|_| Fault::new(Kind::Disconnected, "fake gone"))
     }
@@ -46,6 +50,13 @@ fn request(kind: u16, handle: u64, offset: u64, length: u32, flags: u16) -> Vec<
 /// Runs a session against what the fake sends after its Hello answer
 /// (status STATUS); returns how it ended and everything the host sent.
 fn session(disk: &Disk, status: u32, sends: Vec<Vec<u8>>, close: bool) -> (End, Vec<u8>) {
+    let (end, transfers) = session_transfers(disk, status, 0, 0, sends, close);
+    (end, transfers.into_iter().flatten().collect())
+}
+
+fn session_transfers(
+    disk: &Disk, status: u32, flags: u32, packet: usize, sends: Vec<Vec<u8>>, close: bool,
+) -> (End, Vec<Vec<u8>>) {
     let (host_tx, dev_rx) = mpsc::channel::<Vec<u8>>();
     let (dev_tx, host_rx) = mpsc::channel::<Vec<u8>>();
     let device = std::thread::spawn(move || {
@@ -53,22 +64,23 @@ fn session(disk: &Disk, status: u32, sends: Vec<Vec<u8>>, close: bool) -> (End, 
         let mut answer = b"ORDK".to_vec();
         answer.extend_from_slice(&1u32.to_le_bytes());
         answer.extend_from_slice(&status.to_le_bytes());
-        answer.extend_from_slice(&[0; 4]);
+        answer.extend_from_slice(&flags.to_le_bytes());
         answer.extend_from_slice(&hello[16..32]);
-        dev_tx.send(answer).unwrap();
+        dev_tx.send(answer[..13].to_vec()).unwrap();
+        dev_tx.send(answer[13..].to_vec()).unwrap();
         for piece in sends {
             // Split oddly, as USB transfers may.
             let (a, b) = piece.split_at(piece.len() / 3);
             dev_tx.send(a.to_vec()).unwrap();
             dev_tx.send(b.to_vec()).unwrap();
         }
-        let mut seen = hello;
+        let mut seen = vec![hello];
         // Everything the host answers, until it lets the link go: a slow
         // fsync (a busy CI machine) may keep it quiet for a while.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             match dev_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(more) => seen.extend_from_slice(&more),
+                Ok(more) => seen.push(more),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
                 Err(_) => break,
             }
@@ -80,7 +92,7 @@ fn session(disk: &Disk, status: u32, sends: Vec<Vec<u8>>, close: bool) -> (End, 
         }
         seen
     });
-    let end = serve_link(disk, FakeOut(host_tx), FakeIn(host_rx));
+    let end = serve_link(disk, FakeOut(host_tx, packet), FakeIn(host_rx));
     (end, device.join().unwrap())
 }
 
@@ -144,4 +156,50 @@ fn a_file_without_whole_blocks_or_a_gpt_is_not_a_disk() {
     let blank = dir.path().join("blank.img");
     std::fs::write(&blank, vec![0u8; 8192]).unwrap();
     assert!(Disk::open(&blank).is_err());
+}
+
+#[test]
+fn arm32_read_reply_chunks_end_on_short_packets_and_preserve_the_stream() {
+    let (_dir, disk) = disk_file();
+    let data: Vec<u8> = (0..16384).map(|i| (i % 251) as u8).collect();
+    let mut write = request(1, 1, 65536, 16384, 0);
+    write.extend_from_slice(&data);
+    let requests = vec![write, request(0, 2, 65536, 16384, 0), request(2, 3, 0, 0, 0)];
+    let (end, transfers) = session_transfers(
+        &disk, 0, ARM32_OUT_CHUNKS | (1 << 31), 512, requests.clone(), false,
+    );
+    assert!(matches!(end, End::Detached), "{end:?}");
+    assert_eq!(
+        transfers.iter().map(Vec::len).collect::<Vec<_>>(),
+        [32, 16, 8176, 8176, 48],
+    );
+    let mut expected = hello(&disk).to_vec();
+    expected.extend(reply(1, 0));
+    expected.extend(reply(2, 0));
+    expected.extend(data);
+    assert_eq!(transfers.into_iter().flatten().collect::<Vec<_>>(), expected);
+
+    let (end, transfers) = session_transfers(&disk, 0, 0, 512, requests, false);
+    assert!(matches!(end, End::Detached), "{end:?}");
+    assert_eq!(transfers.iter().map(Vec::len).collect::<Vec<_>>(), [32, 16, 16400]);
+    assert_eq!(transfers.into_iter().flatten().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn zlp_terminates_an_aligned_final_chunk_only_on_usb() {
+    for (length, packet, expected) in [
+        (511, 512, vec![511]),
+        (512, 512, vec![512, 0]),
+        (513, 512, vec![513]),
+        (1024, 1024, vec![1024, 0]),
+        (8176 + 512, 512, vec![8176, 512, 0]),
+        (8176 + 1024, 1024, vec![8176, 1024, 0]),
+        (8176 + 512, 0, vec![8176 + 512]),
+        (8176 * 2, 64, vec![8176, 8176]),
+        (64, 64, vec![64, 0]),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        write_answer(&mut FakeOut(tx, packet), &vec![0; length], ARM32_OUT_CHUNKS).unwrap();
+        assert_eq!(rx.try_iter().map(|bytes| bytes.len()).collect::<Vec<_>>(), expected);
+    }
 }
