@@ -226,9 +226,10 @@ fn pick(heading: &'static str, attention: bool, choices: Vec<Stateful<Div>>) -> 
     div().flex().flex_row().items_center().gap(px(10.)).child(div().font_family(MONO).text_size(px(11.)).text_color(c(if attention { RED } else { MUTED })).child(heading)).child(choices)
 }
 
-/// A small link in the log's head: an icon and a word.
+/// A small link in the log's head: an icon and a word. The arrow's drawing
+/// fills its box where the others leave a margin, so it is set smaller.
 fn link(id: &'static str, symbol: &'static str, label: &'static str, enabled: bool, cx: &mut Context<BootTest>, act: impl Fn(&mut BootTest, &mut Context<BootTest>) + 'static) -> Stateful<Div> {
-    let face = div().id(id).flex().flex_row().items_center().gap(px(6.)).font_family(MONO).text_size(px(12.)).text_color(c(FAINT)).child(icon(symbol, 13., c(FAINT))).child(label);
+    let face = div().id(id).flex().flex_row().items_center().gap(px(6.)).font_family(MONO).text_size(px(12.)).text_color(c(FAINT)).child(icon(symbol, if symbol == "arrow-up-right" { 9. } else { 13. }, c(FAINT))).child(label);
     if !enabled {
         return face.opacity(0.4);
     }
