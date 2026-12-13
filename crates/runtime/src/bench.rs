@@ -339,6 +339,8 @@ struct Shared {
     /// gaster's timing in ms: a request's timeout, and the least and the
     /// most an attempt waits before its abort. gaster's own to begin with.
     timing: Mutex<[u32; 3]>,
+    /// The step that runs now.
+    current: Mutex<Option<Step>>,
 }
 
 /// gaster's own timing, on every system: what differs from it is set by hand.
@@ -380,7 +382,7 @@ impl Bench {
     /// from (m1n1, the firmware, gaster's worker).
     pub fn start(executor: crate::exec::Executor) -> Bench {
         let (commands, received) = channel();
-        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING) });
+        let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING), current: Mutex::new(None) });
         let theirs = shared.clone();
         let cache = executor.cache().to_owned();
         std::thread::spawn(move || {
@@ -431,6 +433,7 @@ impl Bench {
                         }
                     }
                 }
+                *theirs.current.lock().expect("current lock") = None;
                 theirs.running.store(false, Ordering::SeqCst);
             }
         });
@@ -462,6 +465,11 @@ impl Bench {
         self.shared.running.load(Ordering::SeqCst)
     }
 
+    /// The step that runs now: its button is the one that stops it.
+    pub fn running_step(&self) -> Option<Step> {
+        *self.shared.current.lock().expect("current lock")
+    }
+
     /// Starts `step` on `device` as it is listed now, under `settings` (the
     /// cable and the switches, as the window has them): they go into the
     /// step's own line, so a part of the log still says what it ran with.
@@ -471,6 +479,7 @@ impl Bench {
             return;
         }
         say("you", &format!("> {} · {settings} · device: {} at {}", step.label(), mode_label(device), device.location));
+        *self.shared.current.lock().expect("current lock") = Some(step);
         let _ = self.commands.send(Command::Step(step, device.clone()));
     }
 
@@ -1170,7 +1179,7 @@ mod dry_run {
         let name = std::env::var("BOARD").unwrap_or_else(|_| "j71b".to_owned());
         let board = catalog.board(&name).map_err(|e| text(&e)).unwrap();
         let device = Device { mode: Mode::Dfu, system: None, location: "0x1".to_owned(), address: 1, product: None, identity: orchard_usb::Identity { chip: Some(format!("{:x}", board.chip)), board_id: Some(format!("{:x}", board.board)), ..Default::default() }, approval_pending: false };
-        let shared = Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING) };
+        let shared = Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None), needs_keys: Mutex::new(None), built: AtomicBool::new(false), timing: Mutex::new(GASTER_TIMING), current: Mutex::new(None) };
         let mut slot = None;
         let started = Instant::now();
         let made = files(&executor, &shared, &mut slot, &device).map(|f| (f.m1n1.len(), f.stub.len(), f.prepared.as_ref().is_some_and(|p| p.needs_device()))).map_err(|e| text(&e));

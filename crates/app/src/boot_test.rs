@@ -419,6 +419,7 @@ impl Render for BootTest {
                     .collect(),
             )
         });
+        let now = self.bench.running_step();
         let mut next_seen = false;
         let step_rows = steps.into_iter().enumerate().map(|(index, (step, ready))| {
             let ready = match ready {
@@ -447,12 +448,19 @@ impl Render for BootTest {
                 .items_center()
                 .gap(px(8.))
                 .child(div().w(px(14.)).flex_none().child(label((index + 1).to_string(), 13., if enabled || matches!(ready, Ready::Done(_)) { INK } else { FAINT })))
-                .child(button(("step", index), step.label(), enabled, strong, cx, move |this, _| {
-                    if let Some(device) = &target {
-                        this.bench.run(step, device, &this.settings());
-                    }
-                }).w(px(160.)).flex_none())
-                .child(div().flex_1().min_w(px(0.)).child(label(info, 11., color)))
+                .child(if now == Some(step) {
+                    // The step that runs: its button stops it.
+                    button(("step", index), "Stop", true, true, cx, |this, _| this.bench.stop()).w(px(160.)).flex_none()
+                } else {
+                    button(("step", index), step.label(), enabled, strong, cx, move |this, _| {
+                        if let Some(device) = &target {
+                            this.bench.run(step, device, &this.settings());
+                        }
+                    })
+                    .w(px(160.))
+                    .flex_none()
+                })
+                .child(div().flex_1().min_w(px(0.)).child(if now == Some(step) { label(format!("{} runs", step.label()), 11., INK) } else { label(info, 11., color) }))
         }).collect::<Vec<_>>();
 
         // At any time: each press is its own line in the log.
@@ -464,36 +472,41 @@ impl Render for BootTest {
         // gaster's three timing values, each changed a millisecond at a time.
         let timing = self.bench.timing();
         let change = cable && !running;
-        let stepper = |index: usize, name: &'static str, ids: [&'static str; 2], cx: &mut Context<BootTest>| {
-            div()
+        // One row for each: what it is, and its value between a minus and a plus.
+        let timing_row = |index: usize, name: &'static str, ids: [&'static str; 2], last: bool, cx: &mut Context<BootTest>| {
+            let side = |id: &'static str, sign: &'static str, on: bool, by: i32, cx: &mut Context<BootTest>| {
+                let face = div().id(id).w(px(26.)).h(px(24.)).flex().items_center().justify_center().text_size(px(14.)).text_color(c(if on { INK } else { FAINT })).bg(c(if on { BUTTON } else { 0xfafafa })).child(sign);
+                if !on {
+                    return face;
+                }
+                face.cursor_pointer().hover(|s| s.bg(c(0xe8e8e8))).on_click(cx.listener(move |this, _, _, cx| {
+                    let mut timing = this.bench.timing();
+                    timing[index] = timing[index].saturating_add_signed(by);
+                    this.bench.set_timing(timing);
+                    cx.notify();
+                }))
+            };
+            let value = div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(3.))
-                .child(label(name, 11., GREY))
-                .child(button(ids[0], "−", change && timing[index] > 0, false, cx, move |this, _| {
-                    let mut timing = this.bench.timing();
-                    timing[index] = timing[index].saturating_sub(1);
-                    this.bench.set_timing(timing);
-                }).px(px(6.)).py(px(1.)))
-                .child(div().w(px(22.)).flex().justify_center().child(label(timing[index].to_string(), 13., INK)))
-                .child(button(ids[1], "+", change, false, cx, move |this, _| {
-                    let mut timing = this.bench.timing();
-                    timing[index] += 1;
-                    this.bench.set_timing(timing);
-                }).px(px(6.)).py(px(1.)))
+                .border_1()
+                .border_color(c(EDGE))
+                .child(side(ids[0], "−", change && timing[index] > 0, -1, cx))
+                .child(div().w(px(44.)).h(px(24.)).flex().items_center().justify_center().border_l_1().border_r_1().border_color(c(SOFT_EDGE)).bg(c(PAPER)).child(label(format!("{} ms", timing[index]), 13., INK)))
+                .child(side(ids[1], "+", change, 1, cx));
+            let row = div().w_full().flex().flex_row().items_center().justify_between().gap(px(8.)).px(px(8.)).py(px(5.)).child(label(name, 13., INK)).child(value);
+            if last {
+                row
+            } else {
+                row.border_b_1().border_color(c(0xe0e0e0))
+            }
         };
-        let steppers = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(10.))
-            .gap_y(px(4.))
-            .child(stepper(0, "request ms", ["timing-request-less", "timing-request-more"], cx))
-            .child(stepper(1, "abort from", ["timing-least-less", "timing-least-more"], cx))
-            .child(stepper(2, "to", ["timing-most-less", "timing-most-more"], cx));
+        let changed = timing != bench::GASTER_TIMING;
+        let timing_box = boxed()
+            .child(timing_row(0, "A USB request may take", ["timing-request-less", "timing-request-more"], false, cx))
+            .child(timing_row(1, "Shortest wait before the abort", ["timing-least-less", "timing-least-more"], false, cx))
+            .child(timing_row(2, "Longest wait before the abort", ["timing-most-less", "timing-most-more"], true, cx));
         let pair = |a: Stateful<Div>, b: Stateful<Div>| div().w_full().flex().flex_row().gap(px(6.)).child(a.flex_1()).child(b.flex_1());
         let any_time = div()
             .w_full()
@@ -530,11 +543,6 @@ impl Render for BootTest {
             ))
             .child(pair(
                 button("busy", if busy { "Busy CPU: on" } else { "Busy CPU: off" }, cable && !running, false, cx, move |this, _| this.bench.set_busy_cpu(!busy)),
-                button("timing-own", "Timing: gaster's own", cable && !running && timing != bench::GASTER_TIMING, false, cx, |this, _| this.bench.set_timing(bench::GASTER_TIMING)),
-            ))
-            .child(steppers)
-            .child(pair(
-                button("stop", "Stop", running, running, cx, |this, _| this.bench.stop()),
                 button("start-over", "Start over", cable && !running, false, cx, |this, _| this.bench.start_over()),
             ));
 
@@ -555,6 +563,9 @@ impl Render for BootTest {
             .children(step_rows)
             .child(caption("At any time (goes into the log)"))
             .child(any_time)
+            .child(caption(if changed { "Exploit timing (changed from gaster's own)" } else { "Exploit timing (gaster's own)" }))
+            .child(timing_box)
+            .children(changed.then(|| button("timing-own", "Back to gaster's own: 5 ms, 0 ms, 5 ms", change, false, cx, |this, _| this.bench.set_timing(bench::GASTER_TIMING))))
             .child(div().h(px(6.)))
             .child(button("show-log", "Show the log file (and earlier ones)", true, false, cx, |_, _| {
                 // Every start of the window has a log file of its own, kept.
