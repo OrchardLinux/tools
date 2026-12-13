@@ -262,13 +262,14 @@ impl Program {
     }
 
     /// What the program is started with to load `pongo`: the installer's
-    /// arguments for the two it runs this way; the older checkra1n's own
-    /// command-line switches for the same.
+    /// arguments. Both checkra1n versions get the same ones, so a
+    /// difference between them is not one of arguments: both list every
+    /// switch here in their help, and `-c` (the command line, where a build
+    /// also has a window) is ignored by the newer one.
     fn args(self, pongo: &Path) -> Vec<std::ffi::OsString> {
         let switches: &[&str] = match self {
             Program::Palera1n3 | Program::Palera1n2 => &["-p", "-k"],
-            Program::Checkra1n1337 => &["-E", "-p", "-v", "-n", "-k"],
-            Program::Checkra1n012 => &["-c", "-p", "-v", "-k"],
+            Program::Checkra1n1337 | Program::Checkra1n012 => &["-c", "-E", "-p", "-v", "-n", "-k"],
         };
         switches.iter().map(Into::into).chain([pongo.as_os_str().to_owned()]).collect()
     }
