@@ -387,7 +387,7 @@ impl Render for BootTest {
             .flex_col()
             .gap(px(4.))
             .child(div().flex().flex_row().items_center().gap(px(10.)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(SharedString::from(name))).child(div().font_family(MONO).text_size(px(12.)).text_color(c(FAINT)).child(SharedString::from(format!("{detail}{more}")))))
-            .child(div().font_family(MONO).text_size(px(12.)).text_color(c(MUTED)).child(self.computer.clone()));
+            .child(div().w_full().truncate().font_family(MONO).text_size(px(12.)).text_color(c(MUTED)).child(self.computer.clone()));
         let pongo = self.pongo;
         let program = self.program;
         let chain_pick = pick(
@@ -449,7 +449,7 @@ impl Render for BootTest {
                     segment("cable-c", "USB-C", plug == Some("USB-C"), !running, false, cx, |this| this.pick_cable(|this| this.cable_plug = Some("USB-C"))),
                 ],
             ));
-        let header = div().w_full().flex_none().flex().flex_row().items_center().gap(px(24.)).px(px(20.)).py(px(12.)).bg(c(DEEP)).border_b_1().border_color(c(PANEL_LINE)).child(facts).child(chain_pick).children(program_pick).child(cable_pick);
+        let header = div().w_full().flex_none().flex().flex_row().items_center().gap(px(24.)).px(px(20.)).py(px(12.)).bg(c(DEEP)).border_b_1().border_color(c(PANEL_LINE)).child(facts).child(chain_pick).child(cable_pick);
 
         // The device: what it is doing now, and what can be done to it at any time.
         let mode = device.as_ref().map(bench::mode_label).unwrap_or_else(|| "gone".to_owned());
@@ -568,7 +568,8 @@ impl Render for BootTest {
                     .child(hint.flex_1().min_w(px(0.)))
             })
             .collect::<Vec<_>>();
-        let steps_column = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(12.)).child(caption("STEPS")).child(div().w_full().flex().flex_col().gap(px(6.)).children(step_rows));
+        // With Pongo, which program loads it: the first step's own choice, so it stands with the steps.
+        let steps_column = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(12.)).child(caption("STEPS")).children(program_pick).child(div().w_full().flex().flex_col().gap(px(6.)).children(step_rows));
 
         // What the next step runs with.
         let busy = self.bench.busy_cpu();
