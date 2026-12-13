@@ -11,10 +11,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
-- **Boot Test** (`orchard boot-test`): a window that runs the gaster boot
-  chain by hand, one step at a time, and writes every press and everything
-  USB shows into one saved log. For finding out where a setup fails; the
-  installer is unchanged (tools#297).
+- **Boot Test** (`orchard boot-test`): a window that runs a boot chain by
+  hand, one step at a time (gaster's, or Pongo's with palera1n 3 or 2.4 or
+  checkra1n 0.12 or 0.1337), and writes every press and everything USB shows
+  into one saved log. For finding out where a setup fails; the installer is
+  unchanged (tools#297, tools#299).
 - `--disk` sends in pieces a 32-bit device's USB can take, when the device
   asks for them (tlconde, tools#295 with orchard#819).
 - A device put into DFU mode by hand where the installer would restart it

@@ -334,6 +334,7 @@ struct Shared {
 pub struct Bench {
     commands: Sender<Command>,
     shared: Arc<Shared>,
+    cache: std::path::PathBuf,
 }
 
 /// What the steps keep between presses.
@@ -366,6 +367,7 @@ impl Bench {
         let (commands, received) = channel();
         let shared = Arc::new(Shared { running: AtomicBool::new(false), busy_cpu: AtomicBool::new(false), stop: AtomicBool::new(false), done: Mutex::new(Vec::new()), two_stage: Mutex::new(None) });
         let theirs = shared.clone();
+        let cache = executor.cache().to_owned();
         std::thread::spawn(move || {
             let mut work = Work::default();
             for command in received {
@@ -404,7 +406,12 @@ impl Bench {
                 theirs.running.store(false, Ordering::SeqCst);
             }
         });
-        Bench { commands, shared }
+        Bench { commands, shared, cache }
+    }
+
+    /// Orchard's cache, where what the chains are built from is kept.
+    pub fn cache(&self) -> &Path {
+        &self.cache
     }
 
     pub fn running(&self) -> bool {
@@ -823,11 +830,24 @@ fn denied(e: &orchard_usb::Error) -> &'static str {
     }
 }
 
-/// Sends a device running iOS into recovery mode, as the computer it trusts.
-pub fn go_to_recovery(device: &Device) {
+/// Restarts the device into recovery mode: from iOS as the computer it
+/// trusts; from Orchard Linux by switching iBoot's auto-boot off there and
+/// restarting it (orchard_remote::recovery), with `cache` for its SSH
+/// setup. After the second, auto-boot stays off until Back to iOS switches
+/// it on: nothing here does that by itself.
+pub fn go_to_recovery(device: &Device, cache: &Path) {
     say("you", "> Go to recovery");
+    if device.mode == Mode::Linux {
+        say("bench", "asking Orchard Linux to switch iBoot's auto-boot off and restart (as root on its serial console, or over SSH with sudo)");
+        let selector = Selector { location: Some(device.location.clone()), ..Default::default() };
+        match orchard_remote::recovery::restart_into_recovery(cache, &selector) {
+            Ok(()) => say("ok", "Go to recovery: auto-boot is off and the system restarts; it stays off (the device stops in recovery mode at every start) until Back to iOS"),
+            Err(e) => say("failed", &format!("Go to recovery: {}", text(&e))),
+        }
+        return;
+    }
     let Some(udid) = device.identity.udid.as_deref().filter(|_| device.mode == Mode::Normal) else {
-        say("failed", &format!("Go to recovery: needs the device in iOS; it is in {}", mode_label(device)));
+        say("failed", &format!("Go to recovery: needs the device in iOS or Orchard Linux; it is in {}", mode_label(device)));
         return;
     };
     match crate::lockdown::enter_recovery(Path::new(crate::usbmux::SOCKET), udid) {

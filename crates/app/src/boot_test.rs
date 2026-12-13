@@ -340,7 +340,9 @@ impl Render for BootTest {
 
         // The device right now.
         let mode = device.as_ref().map(bench::mode_label).unwrap_or_else(|| "gone".to_owned());
-        let in_ios = device.as_ref().is_some_and(|d| d.mode == Mode::Normal);
+        // From iOS, and from Orchard Linux, which restarts itself into it.
+        let in_ios = device.as_ref().is_some_and(|d| matches!(d.mode, Mode::Normal | Mode::Linux));
+        let cache = self.bench.cache().to_owned();
         let in_recovery = device.as_ref().is_some_and(|d| d.mode == Mode::Recovery);
         let to_recovery = device.clone();
         let to_ios = device.clone();
@@ -351,7 +353,8 @@ impl Render for BootTest {
             .gap(px(6.))
             .child(button("go-recovery", "Go to recovery", cable && in_ios, false, cx, move |_, _| {
                 if let Some(device) = to_recovery.clone() {
-                    BootTest::beside(move || bench::go_to_recovery(&device));
+                    let cache = cache.clone();
+                    BootTest::beside(move || bench::go_to_recovery(&device, &cache));
                 }
             }).flex_1())
             .child(button("back-ios", "Back to iOS", cable && in_recovery, false, cx, move |_, _| {
