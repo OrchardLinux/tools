@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-14
+
 ### Command line
 
 - Linux: `ORCHARD_FASTCHARGE_OFF=1 orchard setup usb` makes Orchard's USB
