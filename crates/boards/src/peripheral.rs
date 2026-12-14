@@ -11,7 +11,7 @@ use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::kernelcache::{self, Kernelcache};
 use orchard_formats::z2fw::{self, Bootloader, Gen1, Profile, N1};
 use orchard_formats::{
-    aop, bluetool, brcm_nvram, cs42l75, dyld_cache, h4isp, im4p, isp_setfile, sgx, trx,
+    aop, bluetool, brcm_nvram, cs42l75, dyld_cache, h4isp, im4p, isp_setfile, sgx, trx, typec_phy,
 };
 use std::collections::HashMap;
 use std::path::{Component, Path};
@@ -69,6 +69,10 @@ enum Step {
     Cs42l75Clp,
     /// SmartIO firmware from the kext with this bundle id.
     Smartio {
+        kext: String,
+    },
+    /// The USB3 PHY SRAM patch from the Type-C PHY kext with this bundle id.
+    TypecPhySram {
         kext: String,
     },
     /// One whole section of a kext, found by bundle id in either kind of
@@ -380,6 +384,9 @@ fn run(
             Step::Smartio { kext } => {
                 kernelcache::smartio(&Kernelcache::new(kernel(kernels, first, &data)?)?, kext)?
                     .to_vec()
+            }
+            Step::TypecPhySram { kext } => {
+                typec_phy::sram(&Kernelcache::new(kernel(kernels, first, &data)?)?, kext)?
             }
             Step::KextSection {
                 bundle,
@@ -780,6 +787,16 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             }
             (Step::Smartio { kext }, &["kext"])
         }
+        "typec-phy-sram-from-kernelcache@1" => {
+            let kext = string("kext")?;
+            if !typec_phy::kexts().any(|k| k == kext) {
+                return Err(Error::new(
+                    Code::Format,
+                    format!("unknown Type-C PHY kext {kext}"),
+                ));
+            }
+            (Step::TypecPhySram { kext }, &["kext"])
+        }
         "section-from-kernelcache@1" => (
             Step::KextSection {
                 bundle: string("bundle")?,
@@ -982,6 +999,36 @@ mod tests {
         assert!(kernelcache::SMARTIO_KEXTS.contains(&"com.apple.driver.AppleT8015SmartIO"));
         assert_eq!(
             plan_of("com.apple.driver.Other").unwrap_err().code,
+            Code::Format
+        );
+    }
+
+    #[test]
+    fn typec_phy_sram_step_takes_a_known_kext() {
+        let plan_of = |kext: &str| {
+            let recipe = recipe(
+                &[("kernelcache", b"kernel")],
+                vec![output(
+                    "lib/firmware/apple/t8027-usb3-sram.bin",
+                    b"fw",
+                    vec![step(
+                        "typec-phy-sram-from-kernelcache@1",
+                        Some("kernelcache"),
+                        &[("kext", kext)],
+                    )],
+                )],
+            );
+            Plan::new(&recipe).map(|plan| plan.build[0].1.clone())
+        };
+        let kext = "com.apple.driver.AppleT8027TypeCPhy";
+        assert_eq!(
+            plan_of(kext).unwrap(),
+            [Step::TypecPhySram { kext: kext.into() }]
+        );
+        assert_eq!(
+            plan_of("com.apple.driver.AppleT8020TypeCPhy")
+                .unwrap_err()
+                .code,
             Code::Format
         );
     }
