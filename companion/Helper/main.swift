@@ -567,9 +567,16 @@ do {
         }
         close(gate)
         // The engine wrote its journal before releasing this worker; the copy
-        // follows it before the APFS call, which may freeze the iPad.
-        SplitCopy.beforeCall(journal: journalDirectory)
-        try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        // follows it before the APFS call, which may freeze the iPad, and the
+        // disk settles. Its line is logged after the call: the log is on that disk.
+        let settled = SplitCopy.beforeCall(journal: journalDirectory)
+        do {
+            try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        } catch {
+            log("worker: " + settled)
+            throw error
+        }
+        log("worker: " + settled)
         exit(0)
     }
     guard embedded != nil || !CommandLine.arguments.contains("--embedded") else {

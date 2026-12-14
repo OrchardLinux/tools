@@ -221,9 +221,16 @@ do {
         }
         close(gate)
         // The engine wrote its journal before releasing this worker; the copy
-        // follows it before the APFS call, which may freeze the device.
-        SplitCopy.beforeCall(journal: stateDirectory)
-        try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        // follows it before the APFS call, which may freeze the device, and the
+        // disk settles. Its line is logged after the call: the log is on that disk.
+        let settled = SplitCopy.beforeCall(journal: stateDirectory)
+        do {
+            try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        } catch {
+            log("worker: " + settled)
+            throw error
+        }
+        log("worker: " + settled)
         exit(0)
     }
     guard geteuid() == 0 else { throw ResizeError("The installer's helper must run as root.") }

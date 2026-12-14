@@ -12,6 +12,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 ### Installer and launcher
 
 - The app lists Minimal Linux by its name, Minimal Alpine.
+- The storage split no longer writes anything on the iPad in the moment
+  the shrink starts, a trigger for iPadOS restarting mid-shrink
+  (omarchy-a#113).
 
 ## [0.4.15] - 2026-12-14
 
