@@ -216,7 +216,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     let mut flow_options = options.flow_options.clone();
     if let (false, Some(id)) = (options.one_app, &options.system) {
         listed = crate::distributions::fetch(&executor)?;
-        let found = listed.iter().find(|d| d.system.id == *id).ok_or_else(|| {
+        let found = crate::distributions::find(&listed, id).ok_or_else(|| {
             let known: Vec<&str> = listed.iter().map(|d| d.system.id.as_str()).collect();
             orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("orchard lists no system {id} (it lists {})", known.join(", ")))
         })?;
@@ -396,7 +396,7 @@ impl<O: Observer> Driver<O> {
         // A link's system: its name and wordmark as soon as the list is in.
         if let (true, Some(id), Event::Systems(_)) = (self.one_app, &self.only_system, &event) {
             let list = self.distributions.lock().expect("distributions").clone();
-            if let Some(d) = list.iter().find(|d| d.system.id == *id) {
+            if let Some(d) = crate::distributions::find(&list, id) {
                 orchard_flow::set_system_name(&d.system.name);
                 self.observer.system(d);
             }
@@ -454,7 +454,7 @@ impl<O: Observer> Driver<O> {
                 }
                 Effect::UseSystem(ref chosen) => {
                     let list = self.distributions.lock().expect("distributions").clone();
-                    match list.iter().find(|d| d.system.id == chosen.id) {
+                    match crate::distributions::find(&list, &chosen.id) {
                         Some(d) => {
                             eprintln!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
                             self.executor.set_system(&d.repository, d.tags.as_deref(), chosen.channel);

@@ -139,6 +139,7 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
                     let offer = |channel| orchard_flow::Offer { channel, orchard: orchard_flow::Orchard::Dev };
                     if i == 0 { vec![offer(orchard_flow::Channel::Stable), offer(orchard_flow::Channel::Dev)] } else { vec![offer(orchard_flow::Channel::Stable)] }
                 },
+                formerly: Vec::new(),
             },
             repository: format!("OrchardLinux/{id}"),
             tags: None,
@@ -328,14 +329,14 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
                 Effect::Fetch(asset) => due.push((at(0.5), Event::AssetReady(asset))),
                 Effect::FetchSystems => {
                     // A link's system: its name and wordmark as the list comes in.
-                    if let Some(d) = next.only_system.as_ref().and_then(|id| systems.iter().find(|d| d.system.id == *id)) {
+                    if let Some(d) = next.only_system.as_ref().and_then(|id| crate::distributions::find(&systems, id)) {
                         orchard_flow::set_system_name(&d.system.name);
                         observer.system(d);
                     }
                     due.push((at(0.8), Event::Systems(systems.iter().map(|d| d.system.clone()).collect())));
                 }
                 Effect::UseSystem(chosen) => {
-                    if let Some(d) = systems.iter().find(|d| d.system.id == chosen.id) {
+                    if let Some(d) = crate::distributions::find(&systems, &chosen.id) {
                         orchard_flow::set_system_name(&d.system.name);
                         observer.system(d);
                     }

@@ -603,7 +603,7 @@ fn which_channel(out: &mut Out, args: &InstallArgs, system: &str, list: Option<&
     if let Some(channel) = args.channel.as_deref().and_then(orchard_flow::Channel::parse) {
         return Ok(Some(channel));
     }
-    let Some(system) = list.and_then(|l| l.iter().find(|d| d.system.id == system)).map(|d| &d.system) else {
+    let Some(system) = list.and_then(|l| orchard_runtime::distributions::find(l, system)).map(|d| &d.system) else {
         return Ok(None);
     };
     let first = system.pick(None);
