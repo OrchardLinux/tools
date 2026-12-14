@@ -234,7 +234,7 @@ channels = [{ name = "stable", orchard = "latest" }]
     fn a_system_for_one_architecture_says_why_not_the_other() {
         let fedora = "[[distribution]]\nid = \"fedora\"\nname = \"Fedora Remix\"\nrepository = \"OrchardLinux/fedora\"\n\
             channels = [{ name = \"stable\" }]\narchitectures = [\"aarch64\"]\n";
-        let why = "Fedora has no 32-bit ARM version (Fedora 37 ended it).";
+        let why = "Fedora has no 32-bit ARM version.";
         let list = parse(&format!("{LIST}{fedora}unavailable = {{ armv7 = \"{why}\" }}\n")).unwrap();
         assert_eq!(list[0].system.unavailable, Unavailable::default(), "both, where it says nothing");
         assert_eq!(list[2].system.unavailable, Unavailable { aarch64: None, armv7: Some(why.into()) });

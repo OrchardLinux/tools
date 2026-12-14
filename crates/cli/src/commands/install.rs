@@ -580,21 +580,20 @@ fn device_arm(global: &Global, demo: bool) -> Option<bool> {
 
 /// Why a system can't be installed on a device of this architecture, if it can't.
 fn unavailable_on(system: &orchard_flow::System, arm: Option<bool>) -> Option<&str> {
-    match arm? {
-        true => system.unavailable.armv7.as_deref(),
-        false => system.unavailable.aarch64.as_deref(),
-    }
+    system.unavailable.why(arm?)
 }
 
 /// The hint under a question's list.
 const PICK_HINT: &str = "↑ ↓ choose · Enter go on · Esc leave";
 
 /// The rows of "Which system?": each system's name, in the list's order;
-/// one the device can't install muted, with why.
+/// one the device can't install muted, with its short tag (`64-bit only`).
+/// Its reason shows in place of the hint while the mark is on it.
 fn system_rows(list: &[orchard_runtime::distributions::Distribution], arm: Option<bool>) -> Vec<Vec<Span>> {
+    let names = list.iter().map(|d| d.system.name.chars().count()).max().unwrap_or(0);
     list.iter()
-        .map(|d| match unavailable_on(&d.system, arm) {
-            Some(why) => vec![s(format!("{:<16}", d.system.name), MUTED), s(format!("not available: {why}"), MUTED)],
+        .map(|d| match arm.and_then(|arm| d.system.unavailable.tag(arm)) {
+            Some(tag) => vec![s(format!("{:<names$}   ", d.system.name), MUTED), s(tag, MUTED)],
             None => vec![s(d.system.name.clone(), FG)],
         })
         .collect()
@@ -626,9 +625,9 @@ fn no_system_said(list: Option<&[orchard_runtime::distributions::Distribution]>)
 fn choose_system(out: &mut Out, list: &[orchard_runtime::distributions::Distribution], arm: Option<bool>) -> Result<String, ExitCode> {
     out.term.blank();
     out.heading("Which system?", None);
-    let takes = |i: usize| unavailable_on(&list[i].system, arm).is_none();
-    let first = (0..list.len()).find(|&i| takes(i)).unwrap_or(0);
-    match out.term.pick_among(&system_rows(list, arm), first, PICK_HINT, takes) {
+    let why_not = |i: usize| unavailable_on(&list[i].system, arm).map(str::to_owned);
+    let first = (0..list.len()).find(|&i| why_not(i).is_none()).unwrap_or(0);
+    match out.term.pick_among(&system_rows(list, arm), first, PICK_HINT, why_not) {
         Some(i) => Ok(list[i].system.id.clone()),
         None => {
             out.muted("Nothing was changed.");
@@ -4348,14 +4347,31 @@ channels = [{ name = "stable" }]
     #[test]
     fn a_system_without_a_32_bit_version_is_shown_so_on_a_32_bit_device() {
         let mut list = listed();
-        list[1].system.unavailable.armv7 = Some("Fedora has no 32-bit ARM version (Fedora 37 ended it).".into());
-        assert_eq!(texts(&system_rows(&list, Some(true))), ["Omarchy A", "Minimal Linux   not available: Fedora has no 32-bit ARM version (Fedora 37 ended it)."]);
+        list[1].system.unavailable.armv7 = Some("Fedora has no 32-bit ARM version.".into());
+        // The short tag only; the reason shows in the hint's place.
+        assert_eq!(texts(&system_rows(&list, Some(true))), ["Omarchy A", "Minimal Linux   64-bit only"]);
         assert_eq!(system_rows(&list, Some(true))[1].iter().map(|(_, color)| *color).collect::<Vec<_>>(), [MUTED, MUTED]);
         // A 64-bit device, or one not known yet: as any other.
         assert_eq!(texts(&system_rows(&list, Some(false))), ["Omarchy A", "Minimal Linux"]);
         assert_eq!(texts(&system_rows(&list, None)), ["Omarchy A", "Minimal Linux"]);
-        assert_eq!(unavailable_on(&list[1].system, Some(true)), Some("Fedora has no 32-bit ARM version (Fedora 37 ended it)."));
+        assert_eq!(unavailable_on(&list[1].system, Some(true)), Some("Fedora has no 32-bit ARM version."));
         assert_eq!(unavailable_on(&list[1].system, None), None);
+    }
+
+    #[test]
+    fn no_row_of_the_system_list_is_wider_than_the_list() {
+        // The most a row takes besides the mark before it: it never wraps
+        // on a terminal of 80 columns.
+        const ROW_WIDTH: usize = 40;
+        // The demo's fifteen systems, each unavailable on the device: the widest rows there are.
+        std::env::set_var("ORCHARD_DEMO_SYSTEMS", "15");
+        let mut list = orchard_runtime::demo::systems();
+        for d in &mut list {
+            d.system.unavailable.armv7 = Some("x".into());
+        }
+        for row in texts(&system_rows(&list, Some(true))) {
+            assert!(row.chars().count() <= ROW_WIDTH, "{row:?}");
+        }
     }
 
     #[test]

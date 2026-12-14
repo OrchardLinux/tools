@@ -1058,6 +1058,23 @@ impl Unavailable {
     pub fn none(&self) -> bool {
         self.aarch64.is_none() && self.armv7.is_none()
     }
+
+    /// Why not on a 32-bit (`arm`) or a 64-bit board, if not.
+    pub fn why(&self, arm: bool) -> Option<&str> {
+        if arm { self.armv7.as_deref() } else { self.aarch64.as_deref() }
+    }
+
+    /// The short tag a list shows where it isn't available (`64-bit only`):
+    /// the architecture it has, else that it has none. The reason is too
+    /// long for a row.
+    pub fn tag(&self, arm: bool) -> Option<&'static str> {
+        self.why(arm)?;
+        Some(match (self.aarch64.is_none(), self.armv7.is_none()) {
+            (true, _) => "64-bit only",
+            (_, true) => "32-bit only",
+            _ => "not available",
+        })
+    }
 }
 
 /// A system the app offers (orchard's list).
@@ -1086,7 +1103,7 @@ impl System {
     /// Why it can't be installed on `device`, if it can't: its line for the
     /// device's architecture.
     pub fn unavailable_on(&self, device: &Device) -> Option<&str> {
-        if device.arm { self.unavailable.armv7.as_deref() } else { self.unavailable.aarch64.as_deref() }
+        self.unavailable.why(device.arm)
     }
 
     /// Whether `id` names it: its id, or one it had before.
