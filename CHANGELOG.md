@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-14
+
 ### Command line
 
 - A system that has no version for the device's kind of chip says so
