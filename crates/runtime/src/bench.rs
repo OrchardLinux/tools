@@ -637,7 +637,7 @@ fn files<'a>(executor: &crate::exec::Executor, shared: &Shared, slot: &'a mut Op
         say("bench", "getting m1n1 and the board's firmware (downloads on first use; the device is not touched)");
         let catalog = Catalog::open(&executor.data()?)?;
         let board = catalog.board_for(number(device.identity.chip.as_deref(), "chip")?, number(device.identity.board_id.as_deref(), "board")?)?;
-        let chip = catalog.chip(board.chip)?;
+        let chip = catalog.board_chip(&board)?;
         if chip.image_format == "img3" {
             return Err(fail("Boot Test does not have the 32-bit chips' steps yet"));
         }

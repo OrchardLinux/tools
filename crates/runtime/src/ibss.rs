@@ -48,7 +48,7 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
 
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(board)?;
-    let chip = catalog.chip(board.chip)?;
+    let chip = catalog.board_chip(&board)?;
     let store = Store::open(Some(executor.cache()))?;
     if chip.image_format == "img3" {
         // The m1n1 of the release the run has (the system's own), else
@@ -436,7 +436,7 @@ pub fn arm_m1n1(executor: &Executor, board: &str, ecid: Option<&str>, purpose: A
     use crate::installed;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(board)?;
-    let chip = catalog.chip(board.chip)?;
+    let chip = catalog.board_chip(&board)?;
     if chip.image_format != "img3" {
         return Ok(None);
     }

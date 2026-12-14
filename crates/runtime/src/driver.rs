@@ -515,7 +515,7 @@ impl<O: Observer> Driver<O> {
                             // The chip from the board data, for what a failure says.
                             let soc = device
                                 .as_ref()
-                                .and_then(|d| Catalog::open(&executor.data().ok()?).and_then(|c| c.chip(c.board(&d.board)?.chip)).ok())
+                                .and_then(|d| Catalog::open(&executor.data().ok()?).and_then(|c| c.board_chip(&c.board(&d.board)?)).ok())
                                 .map(|chip| chip.soc)
                                 .unwrap_or_default();
                             let ecid = device.as_ref().map(|d| d.id.0.clone());

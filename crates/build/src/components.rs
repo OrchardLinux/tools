@@ -379,7 +379,7 @@ pub fn takes_cascadia(root: &Path, described: &crate::platform::Descriptor, boar
     if !routes::present(&catalog) {
         return Ok(cascadia_profile(root, board).is_ok());
     }
-    let chip = catalog.chip(catalog.board(board)?.chip)?;
+    let chip = catalog.board_chip(&catalog.board(board)?)?;
     let routes = routes::read(&catalog)?;
     let route = routes.pick(Kind::Boot, &chip, None, None)?;
     Ok(route.ends.as_deref() == Some("cascadia"))

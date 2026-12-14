@@ -38,7 +38,7 @@ pub fn list(global: &Global) -> Result<Output> {
     for name in catalog.boards()? {
         let b = catalog.board(&name)?;
         let chip = catalog
-            .chip(b.chip)
+            .board_chip(&b)
             .map(|c| c.name)
             .unwrap_or_else(|_| format!("{:#x}", b.chip));
         boards.push(Row {
@@ -133,7 +133,7 @@ impl Report for Board {
 pub fn show(global: &Global, name: &str) -> Result<Output> {
     let catalog = Catalog::open(&global.data_dir()?)?;
     let b = catalog.board(name)?;
-    let chip = catalog.chip(b.chip).ok();
+    let chip = catalog.board_chip(&b).ok();
     // Features in the shared display order, then any the list does not know.
     let mut features = Vec::new();
     for f in catalog.features()? {

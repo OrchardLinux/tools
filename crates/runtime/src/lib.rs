@@ -60,7 +60,7 @@ use std::collections::BTreeMap;
 pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
     // Which boards a start reaches is the boot routes' matter (routes.toml):
     // one without a route is told so when the start is asked for.
-    let reachable = catalog.chip(board.chip).is_ok();
+    let reachable = catalog.board_chip(board).is_ok();
     let product = board.products.first().map(String::as_str).unwrap_or("");
     let (model, sequence) = layout(product);
     Device {
@@ -91,7 +91,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         return known.clone();
     }
     let read = || -> Option<Routes> {
-        let chip = catalog.chip(board.chip).ok()?;
+        let chip = catalog.board_chip(board).ok()?;
         // Board data older than routes.toml: palera1n, as it was.
         if !routes::present(catalog) {
             let any = vec![(Version(0, 0, 0), None)];

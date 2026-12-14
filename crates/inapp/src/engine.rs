@@ -442,7 +442,7 @@ impl Engine {
         if platform.is_none() && self.config.allow_unsupported {
             // No bring-up yet: the kernel of the chip's page size, and the
             // device tree name a later kernel would bring.
-            if let Ok(chip) = catalog.chip(board.chip) {
+            if let Ok(chip) = catalog.board_chip(&board) {
                 let name = format!("apple-{}k", chip.page_size / 1024);
                 platform = release.platforms.iter().find(|p| p.name == name).cloned();
                 devicetree = Some(format!("{}-{}", chip.soc, board.name));
