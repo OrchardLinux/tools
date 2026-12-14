@@ -3,7 +3,15 @@
 //! (DFU, recovery, Pongo, m1n1, and Orchard's own systems with their serial
 //! consoles), plus write access to the port's `disable` control of a device
 //! in DFU, for the USB port reset after checkm8 (replug.rs). ModemManager
-//! is told to leave all of them alone.
+//! and libmtp's mtp-probe are told to leave all of them alone.
+//!
+//! checkra1n 0.12.4 opens the device again the moment it comes back after
+//! the DFU abort (a new device number), and doesn't try again when it is
+//! refused (EACCES). The new node is root's until udev has run every rule
+//! for it, and libmtp's rule (69-libmtp.rules, on Arch and Fedora) first
+//! runs mtp-probe, which opens the device and reads its descriptors: on a
+//! slow computer checkra1n is refused every time (orchard#450). The rule
+//! therefore comes before libmtp's and turns that probe off.
 //!
 //! Installed with pkexec (a graphical password prompt) when there is a
 //! desktop session, else sudo. macOS needs none of this.
@@ -14,7 +22,10 @@ use orchard_cache::{Code, Error, Result};
 use std::path::Path;
 use std::process::Command;
 
-pub const RULES: &str = "/etc/udev/rules.d/70-orchard-installer.rules";
+pub const RULES: &str = "/etc/udev/rules.d/60-orchard-installer.rules";
+/// Where the rule was before it had to come before libmtp's: removed when
+/// the rule is installed.
+const OLD_RULES: &str = "/etc/udev/rules.d/70-orchard-installer.rules";
 const APPLE: u16 = 0x05ac;
 /// DFU, recovery, Pongo, and Orchard's systems: recovery, RAM, installed,
 /// install.
@@ -39,10 +50,17 @@ const FASTCHARGE: &str = "apple-mfi-fastcharge";
 const FASTCHARGE_OFF: &str = "ORCHARD_FASTCHARGE_OFF";
 /// What tells ModemManager to leave a device alone.
 const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
+/// What tells libmtp's rule not to probe a device (mtp-probe).
+const MTP_NO_PROBE: &str = "ENV{MTP_NO_PROBE}=\"1\"";
+
+/// The installed rule, where it is now or where an older orchard put it.
+fn installed() -> Option<String> {
+    std::fs::read_to_string(RULES).or_else(|_| std::fs::read_to_string(OLD_RULES)).ok()
+}
 
 /// Whether the installed rule keeps ModemManager away from the device.
 pub fn keeps_modemmanager_away() -> bool {
-    std::fs::read_to_string(RULES).is_ok_and(|rule| rule.contains(MM_IGNORE))
+    installed().is_some_and(|rule| rule.contains(MM_IGNORE))
 }
 
 /// Whether the rule takes the fast-charge driver off: asked for now, or in
@@ -52,7 +70,7 @@ fn fastcharge_off() -> bool {
     match std::env::var(FASTCHARGE_OFF).ok().as_deref() {
         Some("1") => true,
         Some(_) => false,
-        None => std::fs::read_to_string(RULES).is_ok_and(|rule| rule.contains(FASTCHARGE)),
+        None => installed().is_some_and(|rule| rule.contains(FASTCHARGE)),
     }
 }
 
@@ -68,7 +86,9 @@ fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
     }
     // ModemManager probes every new serial port as a modem: on Orchard's
     // consoles and m1n1's proxy that garbles logins and proxy commands.
-    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\", {MM_IGNORE}");
+    // mtp-probe holds up the access to a new node (see above), and talks to
+    // a boot ROM in the middle of the exploit.
+    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\", {MM_IGNORE}, {MTP_NO_PROBE}");
     let mut lines = vec!["# Orchard: the device's USB stages and m1n1, with their serial consoles, for the logged-in user.".to_owned()];
     let devices = PRODUCTS.iter().map(|product| (APPLE, *product, WITH_CONSOLE.contains(product))).chain([(M1N1.0, M1N1.1, true)]);
     for (vendor, product, console) in devices {
@@ -137,7 +157,7 @@ pub fn needed() -> bool {
         return false;
     }
     match (group().and_then(|g| rules(&g)), std::fs::read_to_string(RULES)) {
-        (Ok(want), Ok(have)) => want != have,
+        (Ok(want), Ok(have)) => want != have || Path::new(OLD_RULES).exists(),
         _ => true,
     }
 }
@@ -156,13 +176,14 @@ fn write_command(text: &str, target: &Path) -> String {
     format!("umask 022 && printf '%s' {} > {new} && chmod 0644 {new} && mv -f {new} {target}", quoted(text))
 }
 
-/// The command that installs `text` as the rule and makes udev apply it to
-/// devices already plugged in.
+/// The command that installs `text` as the rule, removes an older orchard's
+/// in its old place, and makes udev apply it to devices already plugged in.
 fn script(text: &str) -> String {
     format!(
-        "{} && udevadm control --reload-rules && \
+        "{} && rm -f {} && udevadm control --reload-rules && \
          udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor={APPLE:04x}",
-        write_command(text, Path::new(RULES))
+        write_command(text, Path::new(RULES)),
+        quoted(OLD_RULES)
     )
 }
 
@@ -256,8 +277,9 @@ mod tests {
         // m1n1's proxy and the systems' consoles are serial ports as well.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1209\", ATTR{idProduct}==\"316d\""));
         assert_eq!(r.matches("SUBSYSTEM==\"tty\"").count(), 6);
-        // ModemManager leaves every one of them alone.
+        // ModemManager and mtp-probe leave every one of them alone.
         assert_eq!(r.matches("ENV{ID_MM_DEVICE_IGNORE}=\"1\"").count(), r.matches("TAG+=\"uaccess\"").count());
+        assert_eq!(r.matches("ENV{MTP_NO_PROBE}=\"1\"").count(), r.matches("TAG+=\"uaccess\"").count());
         // An installed system's 0x1014 only with an Orchard serial: real Apple
         // hardware presents it too.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1014\", ATTR{serial}==\"*BOARD:*\", MODE=\"0660\""));
@@ -266,7 +288,25 @@ mod tests {
         assert!(!r.contains("SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"05ac\", ATTRS{idProduct}==\"1227\""));
         assert!(rules("evil\"; rm").is_err());
         assert!(!cfg!(target_os = "macos") || !needed(), "never needed on macOS");
-        assert!(script(&r).contains("> '/etc/udev/rules.d/70-orchard-installer.rules.new' && chmod 0644 '/etc/udev/rules.d/70-orchard-installer.rules.new' && mv -f '/etc/udev/rules.d/70-orchard-installer.rules.new' '/etc/udev/rules.d/70-orchard-installer.rules' && udevadm control --reload-rules"));
+        assert!(script(&r).contains("> '/etc/udev/rules.d/60-orchard-installer.rules.new' && chmod 0644 '/etc/udev/rules.d/60-orchard-installer.rules.new' && mv -f '/etc/udev/rules.d/60-orchard-installer.rules.new' '/etc/udev/rules.d/60-orchard-installer.rules' && rm -f '/etc/udev/rules.d/70-orchard-installer.rules' && udevadm control --reload-rules"));
+    }
+
+    /// checkra1n 0.12.4 opens the DFU device again the moment it is back
+    /// after the DFU abort (orchard#450). udev gives this account the new
+    /// node only after every rule ran, and libmtp's 69-libmtp.rules first
+    /// runs mtp-probe on it unless MTP_NO_PROBE is set by then: the rule
+    /// sorts before it, and before the seat rules that apply "uaccess".
+    #[test]
+    fn the_rule_comes_before_libmtp_and_turns_its_probe_off() {
+        let name = |path: &str| Path::new(path).file_name().unwrap().to_str().unwrap().to_owned();
+        let ours = name(RULES);
+        assert!(ours.as_str() < "69-libmtp.rules", "{ours}");
+        assert!(ours.as_str() < "73-seat-late.rules", "{ours}");
+        assert!(ours.as_str() > "50-udev-default.rules", "after udev's defaults, which set the node's mode");
+        assert_eq!(Path::new(RULES).parent(), Path::new(OLD_RULES).parent());
+        let r = rules("staff").unwrap();
+        // The DFU device itself, whatever device number it comes back with.
+        assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\", ENV{ID_MM_DEVICE_IGNORE}=\"1\", ENV{MTP_NO_PROBE}=\"1\""), "{r}");
     }
 
     /// The rule reaches its place through the command alone, quotes and
