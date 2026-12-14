@@ -30,6 +30,13 @@ const INSTALLED: u16 = 0x1014;
 /// m1n1's proxy, which is a serial port too.
 const M1N1: (u16, u16) = (0x1209, 0x316d);
 const DFU: u16 = 0x1227;
+const RECOVERY: u16 = 0x1281;
+/// The kernel's driver that sets an Apple device's charge current
+/// (drivers/usb/misc/apple-mfi-fastcharge.c), by its name in sysfs.
+const FASTCHARGE: &str = "apple-mfi-fastcharge";
+/// `ORCHARD_FASTCHARGE_OFF=1`: the rule also takes that driver off a device
+/// in DFU or recovery mode.
+const FASTCHARGE_OFF: &str = "ORCHARD_FASTCHARGE_OFF";
 /// What tells ModemManager to leave a device alone.
 const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
 
@@ -38,8 +45,24 @@ pub fn keeps_modemmanager_away() -> bool {
     std::fs::read_to_string(RULES).is_ok_and(|rule| rule.contains(MM_IGNORE))
 }
 
+/// Whether the rule takes the fast-charge driver off: asked for now, or in
+/// the installed rule already (it stays until the rule is installed with
+/// `ORCHARD_FASTCHARGE_OFF=0`).
+fn fastcharge_off() -> bool {
+    match std::env::var(FASTCHARGE_OFF).ok().as_deref() {
+        Some("1") => true,
+        Some(_) => false,
+        None => std::fs::read_to_string(RULES).is_ok_and(|rule| rule.contains(FASTCHARGE)),
+    }
+}
+
 /// The rule file for this group.
 pub fn rules(group: &str) -> Result<String> {
+    rules_with(group, fastcharge_off())
+}
+
+/// The rule file for this group, with or without the fast-charge line.
+fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
     if group.is_empty() || !group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err(Error::new(Code::InvalidInput, format!("unsupported group name: {group}")));
     }
@@ -65,6 +88,17 @@ pub fn rules(group: &str) -> Result<String> {
         "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
          ATTR{{idProduct}}==\"{DFU:04x}\", RUN+=\"/bin/sh -c 'chgrp {group} /sys%p/port/disable && chmod g+w /sys%p/port/disable'\""
     ));
+    // Not by default: taking the driver off makes the kernel unconfigure
+    // the device (SET_CONFIGURATION 0), and what that does to a boot ROM
+    // mid-exploit is not known. For a computer where starts fail with the
+    // driver on the device, to try.
+    if fastcharge_off {
+        lines.push("# Takes the kernel's fast-charge driver off a device in DFU or recovery mode (ORCHARD_FASTCHARGE_OFF=1).".to_owned());
+        lines.push(format!(
+            "ACTION==\"bind\", SUBSYSTEM==\"usb\", DRIVER==\"{FASTCHARGE}\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
+             ATTR{{idProduct}}==\"{DFU:04x}|{RECOVERY:04x}\", RUN+=\"/bin/sh -c 'echo %k > /sys/bus/usb/drivers/{FASTCHARGE}/unbind'\""
+        ));
+    }
     Ok(lines.join("\n") + "\n")
 }
 
@@ -254,5 +288,15 @@ mod tests {
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
         assert!(!dir.join("70-orchard's.rules.new").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fast_charge_driver_comes_off_only_when_asked() {
+        let line = "ACTION==\"bind\", SUBSYSTEM==\"usb\", DRIVER==\"apple-mfi-fastcharge\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227|1281\", RUN+=\"/bin/sh -c 'echo %k > /sys/bus/usb/drivers/apple-mfi-fastcharge/unbind'\"";
+        assert!(!rules_with("staff", false).unwrap().contains("fastcharge"));
+        let with = rules_with("staff", true).unwrap();
+        assert!(with.contains(line), "{with}");
+        // The rest of the rule is the same.
+        assert!(with.starts_with(&rules_with("staff", false).unwrap()));
     }
 }

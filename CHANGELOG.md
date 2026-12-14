@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- Linux: `ORCHARD_FASTCHARGE_OFF=1 orchard setup usb` makes Orchard's USB
+  rule take the kernel's fast-charge driver off a device in DFU or recovery
+  mode, to try on a computer where starts fail with that driver on the
+  device (tools#125, #151, #275, #291). Off unless asked for.
 - Linux: on computers where gaster's setup never got a byte out before its
   abort ("before the abort 0 to 0 bytes went out", for as long as it ran),
   the wait before the abort now goes up by itself until bytes go out
