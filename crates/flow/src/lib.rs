@@ -1315,15 +1315,47 @@ pub fn timer(state: &State) -> Option<(&'static str, std::time::Duration)> {
 /// The only way the whole state changes: the screen flow, plus the asset lane
 /// that starts work as early as its inputs allow and holds the write back
 /// until the system and the board's files are ready.
-/// The system this installer installs, from its release ("Omarchy A"); set
-/// once at start. Nothing about it is compiled in.
-static SYSTEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The system this installer installs, from its release ("Omarchy A"): set
+/// at start from the stamped release, and again whenever the user chooses
+/// another system. Nothing about it is compiled in.
+static SYSTEM: SystemName = SystemName::new("the system");
 
-pub fn set_system_name(name: &str) {
-    let _ = SYSTEM.set(name.to_owned());
+/// A name that can change but is read as `&'static str`. Each distinct name
+/// is leaked once and reused when chosen again, so what leaks is bounded by
+/// the number of systems, not the number of choices.
+struct SystemName(std::sync::Mutex<(&'static str, Vec<&'static str>)>);
+
+impl SystemName {
+    const fn new(stand_in: &'static str) -> Self {
+        SystemName(std::sync::Mutex::new((stand_in, Vec::new())))
+    }
+
+    fn set(&self, name: &str) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.0 == name {
+            return;
+        }
+        let name = match slot.1.iter().find(|known| **known == name) {
+            Some(known) => *known,
+            None => {
+                let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+                slot.1.push(leaked);
+                leaked
+            }
+        };
+        slot.0 = name;
+    }
+
+    fn get(&self) -> &'static str {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
 }
 
-/// The system's name, or a neutral stand-in before the release is known.
+/// Names the system every screen speaks of; replaces the name set before.
+pub fn set_system_name(name: &str) {
+    SYSTEM.set(name);
+}
+
 /// How to force-restart a device, as a sentence ending in what shows it
 /// restarting ("…until the Apple logo appears").
 pub fn restart_steps(sequence: Sequence) -> &'static str {
@@ -1352,8 +1384,9 @@ pub fn ssh_command(user: &str, name: Option<&str>) -> String {
     }
 }
 
+/// The system's name, or a neutral stand-in before the release is known.
 pub fn system_name() -> &'static str {
-    SYSTEM.get().map(String::as_str).unwrap_or("the system")
+    SYSTEM.get()
 }
 
 /// Where a start is, read from its log lines (the newest that says): the
@@ -3159,6 +3192,26 @@ fn suggested_size(layout: &Layout, space: &Space) -> u32 {
     let half = layout.total_gb / 2;
     let leaving = layout.total_gb.saturating_sub(layout.ipados_kept_gb() + SUGGESTED_BUFFER_GB);
     half.min(leaving).max(space.minimum_gb()).min(max)
+}
+
+#[cfg(test)]
+mod system_name_tests {
+    use super::SystemName;
+
+    // A slot of its own: the global one is read by tests running alongside.
+    #[test]
+    fn a_later_choice_replaces_the_name() {
+        let name = SystemName::new("the system");
+        assert_eq!(name.get(), "the system");
+        name.set("Omarchy A");
+        name.set("Minimal Linux");
+        assert_eq!(name.get(), "Minimal Linux");
+        name.set("Omarchy A");
+        assert_eq!(name.get(), "Omarchy A");
+        // Choosing a name again reuses it instead of leaking another copy.
+        name.set("Minimal Linux");
+        assert_eq!(name.0.lock().unwrap().1.len(), 2);
+    }
 }
 
 #[cfg(test)]

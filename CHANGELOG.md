@@ -51,6 +51,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   a tag prefix (`tags = "debian-v"`) installs that system's newest release
   whose tag starts with it, so Minimal Debian can be offered next to Minimal
   Alpine from the same repository.
+- After choosing another system, the installer's screens name that system,
+  not Omarchy A (minimal-linux#22).
 - On a Mac, a program that has the iPhone or iPad open (a browser, another
   flashing tool) is named on "Found your iPad", with a link that quits it.
   Nothing waits for it and Continue works as before; the terminal installer
