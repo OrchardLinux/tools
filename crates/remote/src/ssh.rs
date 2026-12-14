@@ -137,7 +137,10 @@ pub fn wait(argv: &[OsString], check: &dyn Fn() -> Result<()>, limit: Duration) 
         }
         match attempt(argv, "true", left.min(Duration::from_secs(3))) {
             Err(e) => return Err(Error::new(Code::NotFound, e.to_string()).context("ssh")),
-            Ok(None) => last = "the connection timed out".into(),
+            // A try cut short by the deadline keeps what an earlier one said:
+            // on a slow computer the last try may not get its answer in time.
+            Ok(None) if last == "no answer" => last = "the connection timed out".into(),
+            Ok(None) => {}
             Ok(Some((true, _))) => return check(),
             Ok(Some((false, said))) => {
                 let lower = said.to_lowercase();
