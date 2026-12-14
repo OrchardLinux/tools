@@ -2868,10 +2868,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::DfuAgain { device, why, .. } => {
                 shared.dfu_again(&mut out, &flow, device, *why, &name, args.wait, first);
             }
-            State::NotPrepared { .. } => {
+            State::NotPrepared { env, .. } => {
                 out.term.live(None);
-                out.fail(orchard_flow::for_device("Your iPad's storage isn't split yet"));
-                out.sub(orchard_flow::for_device(&format!("{name} goes into storage split off from iPadOS. Run again and split the storage first (choose it, or --split).")).to_owned());
+                let (title, what) = orchard_flow::no_room_text(env.as_ref(), &flow.space, &name);
+                out.fail(orchard_flow::for_device(&title));
+                out.sub(orchard_flow::for_device(&what).to_owned());
                 out.event(json!({"event": "needs", "action": "input", "flag": "--split"}));
                 send(Event::Quit);
                 std::thread::sleep(Duration::from_secs(1));

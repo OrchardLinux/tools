@@ -170,6 +170,30 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
     Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, outside_bytes: disk.saturating_sub(blocks(ipados)) }
 }
 
+/// The disk as the install system found it, for the run log: what a
+/// "no room" or a plan failure is read against.
+fn describe_disk(gpt: &Gpt, layout: &Layout) -> String {
+    let gb = |blocks: u64| (blocks * gpt.disk.sector) as f64 / 1e9;
+    let parts: Vec<String> = gpt
+        .partitions
+        .iter()
+        .map(|p| format!("{} \"{}\" {} {:.1} GB", p.number, p.name, if is_ours(p) { "ours" } else { "iPadOS" }, gb(p.blocks)))
+        .collect();
+    let free: Vec<String> = gpt.free.iter().map(|f| format!("{:.1} GB", gb(f.blocks))).collect();
+    let mut text = format!(
+        "disk {:.1} GB ({}), partitions [{}], free [{}], outside iPadOS {:.1} GB",
+        gpt.disk.bytes as f64 / 1e9,
+        gpt.disk.table.as_deref().unwrap_or("gpt"),
+        parts.join(", "),
+        free.join(", "),
+        layout.outside_bytes as f64 / 1e9
+    );
+    for unusable in &gpt.unusable {
+        text.push_str(&format!("; {unusable}"));
+    }
+    text
+}
+
 impl Worker {
     fn run(mut self, jobs: Receiver<Job>) {
         loop {
@@ -535,6 +559,7 @@ impl Worker {
             (gpt, self.erase) = (whole, erase);
         }
         let layout = flow_layout(&gpt);
+        eprintln!("{} install: {}", stamp(), describe_disk(&gpt, &layout));
         self.gpt = Some(gpt);
         self.send(Event::EnvReady { layout });
         Ok(())

@@ -299,6 +299,31 @@ impl Layout {
     }
 }
 
+/// What the installer says when the space outside iPadOS is too small
+/// (`State::NotPrepared`): a title and what to do, with the numbers where
+/// the install system reported the disk. `name` is the system's name.
+pub fn no_room_text(env: Option<&Layout>, space: &Space, name: &str) -> (String, String) {
+    let gb = |bytes: u64| bytes as f64 / GB as f64;
+    match env.map(|l| l.outside_bytes).filter(|bytes| *bytes > 0) {
+        Some(have) => (
+            "There isn't enough room outside iPadOS".to_owned(),
+            format!(
+                "{name} needs {:.1} GB outside iPadOS, and iPadOS's partitions leave {:.1} GB of the {} GB. \
+                 Make at least {:.1} GB free in iPadOS and leave it unpartitioned: the installer makes its own \
+                 partitions there. Then run again (or split the storage with --split, where the installer can).",
+                gb(space.needed_bytes()),
+                gb(have),
+                env.map(|l| l.total_gb).unwrap_or(0),
+                gb(space.needed_bytes())
+            ),
+        ),
+        None => (
+            "Your iPad's storage isn't split yet".to_owned(),
+            format!("{name} goes into storage split off from iPadOS. Run again and split the storage first (choose it, or --split)."),
+        ),
+    }
+}
+
 /// What the split screens offer about a system snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotOffer {
@@ -603,7 +628,9 @@ pub enum State {
         slow: bool,
     },
     ConfirmErase { device: Device, account: Account, layout: Layout, approved: bool },
-    NotPrepared { device: Device },
+    /// The space outside iPadOS is too small for the system: `env` is the
+    /// disk as the install system found it, to say how much there is.
+    NotPrepared { device: Device, env: Option<Layout> },
     Installing {
         device: Device,
         percent: u8,
@@ -2616,7 +2643,7 @@ impl State {
             | KdfuPassword { device, .. }
             | CreateAccount { device, .. }
             | ConfirmErase { device, .. }
-            | NotPrepared { device }
+            | NotPrepared { device, .. }
             | Installing { device, .. }
             | InstallFailed { device }
             | Starting { device, .. }
@@ -2779,7 +2806,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // Nothing planned yet: the account form, as after a boot.
         (S::Found { device, mode: UsbMode::Install, .. }, E::EnvReady { layout }) => {
             if !layout.has_room(&ctx.space) {
-                return (S::NotPrepared { device }, none());
+                return (S::NotPrepared { device, env: Some(layout) }, none());
             }
             let effects = if layout.outside.is_empty() { vec![Effect::PrepareInstall] } else { none() };
             (S::CreateAccount { device, account: Account::default(), env: Some(layout), erase_approved: false, slow: false }, effects)
@@ -3031,7 +3058,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         }
         (S::CreateAccount { device, account, erase_approved, .. }, E::EnvReady { layout }) => {
             if !layout.has_room(&ctx.space) {
-                return (S::NotPrepared { device }, none());
+                return (S::NotPrepared { device, env: Some(layout) }, none());
             }
             if !layout.outside.is_empty() && !erase_approved {
                 // Nothing is written before the erase is approved, which is
@@ -3062,7 +3089,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         ),
         // Back to the split, by the helper it takes. The device has to leave
         // the install system first.
-        (S::NotPrepared { device }, E::Continue) => {
+        (S::NotPrepared { device, .. }, E::Continue) => {
             if rules::helper(&ctx.options, &device).is_some_and(Helper::is_app) {
                 let mode = ctx.at.unwrap_or(UsbMode::Install);
                 return (S::Found { device, mode, confirm_skip: false, restart: true }, none());
@@ -3070,7 +3097,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             to_dfu(ctx, device, Again::Split, ctx.at)
         }
         // Already in DFU when the next step would ask for it: take the step.
-        (S::NotPrepared { device: d }, E::Attached { device, mode: UsbMode::Dfu }) if d.id == device.id => reached_dfu(app, ctx, carried(&d, device), Again::Split),
+        (S::NotPrepared { device: d, .. }, E::Attached { device, mode: UsbMode::Dfu }) if d.id == device.id => reached_dfu(app, ctx, carried(&d, device), Again::Split),
         (S::SplitDone { device: d, .. } | S::InstallFailed { device: d }, E::Attached { device, mode: UsbMode::Dfu | UsbMode::PwnedDfu }) if d.id == device.id => {
             install_from_dfu(carried(&d, device))
         }
