@@ -1774,9 +1774,9 @@ impl Shared {
                 Some(name) => {
                     out.event(json!({"event": "needs", "action": "quit-program", "program": name}));
                     out.warn(orchard_flow::for_device(&format!("{name} is using your iPad")));
-                    out.sub(orchard_flow::for_device("Quit it. While it has your iPad, the installer can't start it. It goes on by itself as soon as your iPad is free."));
+                    out.sub(orchard_flow::for_device("Quit it if starting your iPad doesn't work: it can keep the installer from starting it."));
                 }
-                None => out.sub(orchard_flow::for_device("Your iPad is free again.")),
+                None => {}
             }
             self.used = used;
         }
