@@ -141,6 +141,7 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
                 },
             },
             repository: format!("OrchardLinux/{id}"),
+            tags: None,
             wordmark: (i == 0).then(|| wordmark.trim().to_owned()),
         })
         .collect()

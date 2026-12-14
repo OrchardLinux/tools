@@ -3,7 +3,10 @@
 //! reaches every app without a new app. Each system is a repository's
 //! GitHub releases: `stable` is its latest release, `dev` (or `edge`, as the
 //! system names it) the build its `dev` release names (latest.json), as
-//! orchard's own dev builds.
+//! orchard's own dev builds. One repository can hold several systems: an
+//! entry's `tags` is a tag prefix (`debian-v`), and its `stable` is then the
+//! newest published release whose tag starts with it; such an entry has no
+//! edge or dev channel (one is ignored).
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
@@ -13,6 +16,8 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How an index set from the list is written until it is read.
 const PREFIX: &str = "system:";
+/// The most of a repository's release list read.
+const RELEASES_LIMIT: u64 = 8 << 20;
 
 /// One system of the list, with what the app draws for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +25,9 @@ pub struct Distribution {
     pub system: System,
     /// `OrchardLinux/omarchy-a`.
     pub repository: String,
+    /// The tag prefix of this system's releases in a repository that holds
+    /// several (`debian-v`); None: the repository's latest release.
+    pub tags: Option<String>,
     /// Drawn on the device while it starts.
     pub wordmark: Option<String>,
 }
@@ -39,6 +47,10 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
         let (Some(id), Some(name), Some(repository)) = (text("id"), text("name"), text("repository")) else {
             return Err(format("an entry lacks its id, name or repository"));
         };
+        let tags = text("tags");
+        if tags.as_deref().is_some_and(|t| !plain_tag(t)) {
+            return Err(format("an entry's tags is not a plain tag prefix"));
+        }
         // In order, the first the default; each with the orchard it gets
         // (dev where it says nothing).
         let channels: Vec<Offer> = row
@@ -53,7 +65,8 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
                             None => Orchard::Dev,
                             Some(o) => Orchard::parse(o)?,
                         };
-                        Some(Offer { channel, orchard })
+                        // A tag prefix names releases only: no newest build.
+                        (tags.is_none() || !channel.is_newest()).then_some(Offer { channel, orchard })
                     })
                     .collect()
             })
@@ -61,7 +74,7 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
         if channels.is_empty() {
             continue;
         }
-        out.push(Distribution { system: System { id, name, channels }, repository, wordmark: text("wordmark").map(|w| w.trim().to_owned()) });
+        out.push(Distribution { system: System { id, name, channels }, repository, tags, wordmark: text("wordmark").map(|w| w.trim().to_owned()) });
     }
     Ok(out)
 }
@@ -75,8 +88,31 @@ pub fn fetch(executor: &crate::exec::Executor) -> Result<Vec<Distribution>> {
 
 /// The index of a system's channel, as the executor keeps it until the
 /// release is read ([`resolve`]).
-pub fn index_ref(repository: &str, channel: Channel) -> String {
-    format!("{PREFIX}{repository}#{}", channel.name())
+pub fn index_ref(repository: &str, tags: Option<&str>, channel: Channel) -> String {
+    match tags {
+        Some(tags) => format!("{PREFIX}{repository}@{tags}#{}", channel.name()),
+        None => format!("{PREFIX}{repository}#{}", channel.name()),
+    }
+}
+
+/// A tag or tag prefix that goes into a URL as it is.
+fn plain_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// The tag of the newest published release (no draft, no prerelease) whose
+/// tag starts with `tags`, in a GitHub API release list.
+fn newest_tagged(list: &[u8], tags: &str) -> Result<Option<String>> {
+    let doc: serde_json::Value = serde_json::from_slice(list).map_err(|_| Error::new(Code::Format, "the release list is not JSON"))?;
+    let releases = doc.as_array().ok_or_else(|| Error::new(Code::Format, "the release list is not a list"))?;
+    Ok(releases
+        .iter()
+        .filter(|r| r["draft"].as_bool() == Some(false) && r["prerelease"].as_bool() == Some(false))
+        .filter_map(|r| Some((r["tag_name"].as_str()?, r["published_at"].as_str()?)))
+        .filter(|(tag, _)| tag.starts_with(tags) && plain_tag(tag))
+        // RFC 3339 times in UTC sort as text.
+        .max_by_key(|(_, published)| *published)
+        .map(|(tag, _)| tag.to_owned()))
 }
 
 /// Where an index is: a URL or file as given, or a system's channel looked
@@ -84,7 +120,26 @@ pub fn index_ref(repository: &str, channel: Channel) -> String {
 pub fn resolve(index: &str) -> Result<String> {
     let Some(rest) = index.strip_prefix(PREFIX) else { return Ok(index.to_owned()) };
     let (repository, channel) = rest.split_once('#').unwrap_or((rest, "stable"));
+    let (repository, tags) = match repository.split_once('@') {
+        Some((repository, tags)) => (repository, Some(tags)),
+        None => (repository, None),
+    };
     let releases = format!("https://github.com/{repository}/releases");
+    if let Some(tags) = tags {
+        if Channel::parse(channel).is_some_and(|c| c.is_newest()) {
+            return Err(Error::new(Code::Unsupported, format!("{repository}'s {tags}* releases have no {channel} channel")));
+        }
+        let url = format!("https://api.github.com/repos/{repository}/releases?per_page=100");
+        let network = |e: ureq::Error| Error::new(Code::Network, e.to_string()).context(format!("{repository}'s releases"));
+        let mut response = orchard_cache::http::agent(&url, TIMEOUT)?
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(network)?;
+        let list = response.body_mut().with_config().limit(RELEASES_LIMIT).read_to_vec().map_err(network)?;
+        let tag = newest_tagged(&list, tags)?.ok_or_else(|| Error::new(Code::NotFound, format!("{repository} has no published {tags}* release")))?;
+        return Ok(format!("{releases}/download/{tag}/index.toml"));
+    }
     match Channel::parse(channel) {
         Some(c) if c.is_newest() => {
             let url = format!("{releases}/download/dev/latest.json");
@@ -144,13 +199,41 @@ channels = [{ name = "stable", orchard = "latest" }]
         // A link or a terminal that says dev gets the same build, edge.
         assert_eq!(system.pick(Some(Channel::Dev)), Channel::Edge);
         assert_eq!(parse(LIST).unwrap()[0].system.pick(Some(Channel::Edge)), Channel::Dev);
-        assert_eq!(index_ref("OrchardLinux/omarchy-a", Channel::Edge), "system:OrchardLinux/omarchy-a#edge");
+        assert_eq!(index_ref("OrchardLinux/omarchy-a", None, Channel::Edge), "system:OrchardLinux/omarchy-a#edge");
     }
 
     #[test]
     fn stable_is_the_latest_release_and_other_indexes_stay_as_given() {
-        let index = index_ref("OrchardLinux/minimal-linux", Channel::Stable);
+        let index = index_ref("OrchardLinux/minimal-linux", None, Channel::Stable);
         assert_eq!(resolve(&index).unwrap(), "https://github.com/OrchardLinux/minimal-linux/releases/latest/download/index.toml");
         assert_eq!(resolve("file:///tmp/index.toml").unwrap(), "file:///tmp/index.toml");
+    }
+
+    #[test]
+    fn a_tag_prefix_names_one_system_of_a_repository() {
+        let list = parse(&format!("{LIST}tags = \"debian-v\"\n").replace("channels = [{ name = \"stable\", orchard = \"latest\" }]", "channels = [{ name = \"stable\", orchard = \"latest\" }, { name = \"edge\" }]")).unwrap();
+        assert_eq!(list[0].tags, None);
+        assert_eq!(list[1].tags.as_deref(), Some("debian-v"));
+        assert_eq!(list[1].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Latest }], "no edge for a tag prefix");
+        assert!(parse(&format!("{LIST}tags = \"../x\"\n")).is_err());
+        assert_eq!(index_ref("OrchardLinux/minimal-linux", Some("debian-v"), Channel::Stable), "system:OrchardLinux/minimal-linux@debian-v#stable");
+        let err = resolve("system:OrchardLinux/minimal-linux@debian-v#edge").unwrap_err();
+        assert_eq!(err.code, Code::Unsupported);
+    }
+
+    #[test]
+    fn stable_with_a_tag_prefix_is_its_newest_published_release() {
+        let list = serde_json::json!([
+            {"tag_name": "debian-v0.3.0", "draft": false, "prerelease": true, "published_at": "2026-12-14T09:00:00Z"},
+            {"tag_name": "debian-v0.2.0", "draft": true, "prerelease": false, "published_at": null},
+            {"tag_name": "v0.9.0", "draft": false, "prerelease": false, "published_at": "2026-12-14T08:00:00Z"},
+            {"tag_name": "debian-v0.1.1", "draft": false, "prerelease": false, "published_at": "2026-12-13T10:00:00Z"},
+            {"tag_name": "debian-v0.1.0", "draft": false, "prerelease": false, "published_at": "2026-12-12T10:00:00Z"}
+        ])
+        .to_string();
+        assert_eq!(newest_tagged(list.as_bytes(), "debian-v").unwrap().as_deref(), Some("debian-v0.1.1"));
+        assert_eq!(newest_tagged(list.as_bytes(), "v").unwrap().as_deref(), Some("v0.9.0"));
+        assert_eq!(newest_tagged(list.as_bytes(), "fedora-v").unwrap(), None);
+        assert!(newest_tagged(b"{}", "v").is_err());
     }
 }

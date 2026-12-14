@@ -765,8 +765,8 @@ impl Executor {
 
     /// The system the user chose: its release from now on, and everything
     /// read from the one before forgotten (shared by every clone).
-    pub fn set_system(&self, repository: &str, channel: orchard_flow::Channel) {
-        let index = crate::distributions::index_ref(repository, channel);
+    pub fn set_system(&self, repository: &str, tags: Option<&str>, channel: orchard_flow::Channel) {
+        let index = crate::distributions::index_ref(repository, tags, channel);
         let mut slot = self.index.lock().expect("index lock");
         if *slot == index {
             return;

@@ -2,8 +2,8 @@
 //! the published `linux-orchard-PLATFORM` (the releases) or
 //! `linux-orchard-dev-PLATFORM` (the dev builds) of OrchardLinux/packages,
 //! so the system owns its kernel through its package manager and keeps
-//! following that channel with its ordinary updates. pacman (Arch Linux ARM)
-//! and apk (Alpine). The newest one published is taken: it may lag the
+//! following that channel with its ordinary updates. pacman (Arch Linux ARM),
+//! apk (Alpine) and dpkg (Debian). The newest one published is taken: it may lag the
 //! layer the install tools boot by one dev build, which its next update
 //! brings. One release's comes from kernels.json, where the repository keeps
 //! every release kernel package. Without one (no package for the platform
@@ -121,7 +121,8 @@ pub fn name(platform: &str, dev: bool) -> String {
 }
 
 /// {file, bytes, sha256} of `name` in a repository's built.json (the publish
-/// records each package file's size and SHA-256; apk's index has no SHA-256).
+/// records each package file's size and SHA-256 in the apk and dpkg
+/// repositories; apk's index has no SHA-256).
 pub fn built_entry(built: &[u8], name: &str) -> Result<Option<(String, String, String, u64)>> {
     let doc: Value = serde_json::from_slice(built).map_err(|_| Error::new(Code::Format, "built.json is not JSON"))?;
     let entry = &doc[name];
@@ -131,26 +132,36 @@ pub fn built_entry(built: &[u8], name: &str) -> Result<Option<(String, String, S
     }
 }
 
+/// The repository's release tag for a root of `base` on a kernel
+/// architecture (`arm64`, `arm`), or None when there is none.
+fn tag(base: &str, architecture: &str) -> Option<&'static str> {
+    Some(match (base, architecture) {
+        ("pacman", "arm64") => "repo-aarch64",
+        ("pacman", "arm") => "repo-armv7h",
+        ("apk", "arm64") => "aarch64",
+        ("apk", "arm") => "armv7",
+        ("dpkg", "arm64") => "debian-arm64",
+        ("dpkg", "arm") => "debian-armhf",
+        _ => return None,
+    })
+}
+
 /// The kernel package for a layer's platform on the dev channel (`dev`) or
-/// the releases', for a root of `base` (`pacman`, `apk`); `release` asks for
+/// the releases', for a root of `base` (`pacman`, `apk`, `dpkg`); `release` asks for
 /// one release's (`0.3.25`), which the repository may no longer carry.
 /// `None` when none is published; a repository that can't be reached is an
 /// error like any other asset's, never `None`.
 pub fn resolve(base: &str, layer_gz: &[u8], dev: bool, release: Option<&str>) -> Result<Option<Package>> {
     let (platform, architecture) = layer_platform(layer_gz)?;
     let name = name(&platform, dev);
-    let (tag, found) = match (base, architecture.as_str()) {
-        ("pacman", "arm64" | "arm") => {
-            let tag = if architecture == "arm" { "repo-armv7h" } else { "repo-aarch64" };
-            let Some(db) = get_published(&format!("{REPOSITORY}/{tag}/orchard.db"))? else { return Ok(None) };
-            (tag, pacman_entry(&db, &name)?)
-        }
-        ("apk", "arm64" | "arm") => {
-            let tag = if architecture == "arm" { "armv7" } else { "aarch64" };
-            let Some(built) = get_published(&format!("{REPOSITORY}/{tag}/built.json"))? else { return Ok(None) };
-            (tag, built_entry(&built, &name)?)
-        }
-        _ => return Ok(None),
+    let Some(tag) = tag(base, &architecture) else { return Ok(None) };
+    let found = if base == "pacman" {
+        let Some(db) = get_published(&format!("{REPOSITORY}/{tag}/orchard.db"))? else { return Ok(None) };
+        pacman_entry(&db, &name)?
+    } else {
+        // apk and dpkg: the publish's built.json.
+        let Some(built) = get_published(&format!("{REPOSITORY}/{tag}/built.json"))? else { return Ok(None) };
+        built_entry(&built, &name)?
     };
     let found = match (found, release) {
         // One release's: the newest if it is that one, else the one the
@@ -188,6 +199,35 @@ mod tests {
         assert_eq!((file.as_str(), version.as_str(), sha.as_str(), bytes), ("linux-orchard-dev-apple-16k-20261208.1432-r0.apk", "20261208.1432-r0", "ab", 7));
         assert!(built_entry(built.as_bytes(), "linux-orchard-apple-16k").unwrap().is_none(), "recorded before files were");
         assert!(built_entry(built.as_bytes(), "linux-orchard-apple-4k").unwrap().is_none());
+    }
+
+    #[test]
+    fn each_base_has_its_repository() {
+        assert_eq!(tag("pacman", "arm64"), Some("repo-aarch64"));
+        assert_eq!(tag("pacman", "arm"), Some("repo-armv7h"));
+        assert_eq!(tag("apk", "arm64"), Some("aarch64"));
+        assert_eq!(tag("apk", "arm"), Some("armv7"));
+        assert_eq!(tag("dpkg", "arm64"), Some("debian-arm64"));
+        assert_eq!(tag("dpkg", "arm"), Some("debian-armhf"));
+        assert_eq!(tag("rpm", "arm64"), None);
+        assert_eq!(tag("dpkg", "x86_64"), None);
+    }
+
+    #[test]
+    fn built_json_gives_a_deb_its_checksum() {
+        let built = json!({
+            "linux-orchard-apple-16k": {"file": "linux-orchard-apple-16k_0.3.24-1_arm64.deb", "version": "0.3.24-1", "sha256": "CD", "bytes": 9, "recipe": "x"}
+        })
+        .to_string();
+        let (file, version, sha, bytes) = built_entry(built.as_bytes(), "linux-orchard-apple-16k").unwrap().unwrap();
+        assert_eq!((file.as_str(), version.as_str(), sha.as_str(), bytes), ("linux-orchard-apple-16k_0.3.24-1_arm64.deb", "0.3.24-1", "CD", 9));
+        assert!(stageable(&file));
+        let kernels = json!({"linux-orchard-apple-armv7": {
+            "0.3.24-1": {"file": "linux-orchard-apple-armv7_0.3.24-1_armhf.deb", "sha256": "aa", "bytes": 3}
+        }})
+        .to_string();
+        let (file, version, _, _) = kept(kernels.as_bytes(), "linux-orchard-apple-armv7", "0.3.24").unwrap().unwrap();
+        assert_eq!((file.as_str(), version.as_str()), ("linux-orchard-apple-armv7_0.3.24-1_armhf.deb", "0.3.24-1"));
     }
 
     #[test]

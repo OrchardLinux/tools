@@ -17,6 +17,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   well; n0mahd), and makes the USB-C PHY's SRAM patch from the iPadOS
   kernel, without which their USB-C port runs at USB 2 speed only (from
   Paul Praschl's port).
+- A Debian root (a release with `base = "dpkg"`) gets orchard's kernel as
+  its own Debian package, from the Orchard apt repository, so its ordinary
+  apt upgrade keeps the kernel current.
 - Linux: on computers where gaster's setup never got a byte out before its
   abort ("before the abort 0 to 0 bytes went out", for as long as it ran),
   the wait before the abort now goes up by itself until bytes go out
@@ -44,6 +47,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- One repository can hold several systems: an entry of orchard's list with
+  a tag prefix (`tags = "debian-v"`) installs that system's newest release
+  whose tag starts with it, so Minimal Debian can be offered next to Minimal
+  Alpine from the same repository.
 - On a Mac, a program that has the iPhone or iPad open (a browser, another
   flashing tool) is named on "Found your iPad", with a link that quits it.
   Nothing waits for it and Continue works as before; the terminal installer
