@@ -330,7 +330,8 @@ pub fn serve_running(ecid: u64, path: &Path, stop: &AtomicBool, said: &dyn Fn(Se
             }
             orchard_usb::disk::End::Lost(e) => {
                 // No disk interface yet: the system is still starting its USB.
-                if e.kind != orchard_usb::Kind::Unsupported {
+                // A stall: the device asked for a new session, the link is there.
+                if !matches!(e.kind, orchard_usb::Kind::Unsupported | orchard_usb::Kind::Stall) {
                     tell(Serving::Waiting);
                 }
                 std::thread::sleep(Duration::from_millis(500));

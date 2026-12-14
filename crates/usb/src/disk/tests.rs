@@ -203,3 +203,71 @@ fn zlp_terminates_an_aligned_final_chunk_only_on_usb() {
         assert_eq!(rx.try_iter().map(|bytes| bytes.len()).collect::<Vec<_>>(), expected);
     }
 }
+
+/// The device's side of a link whose reads say when they stop.
+struct WatchedIn(Receiver<Vec<u8>>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Inbound for WatchedIn {
+    fn read(&mut self, timeout: Duration) -> Result<Vec<u8>, Fault> {
+        match self.0.recv_timeout(timeout) {
+            Ok(b) if b.is_empty() => Err(Fault::new(Kind::Stall, "the device halted the endpoint")),
+            Ok(b) => Ok(b),
+            Err(RecvTimeoutError::Timeout) => Err(Fault::new(Kind::Timeout, "quiet")),
+            Err(RecvTimeoutError::Disconnected) => Err(Fault::new(Kind::Disconnected, "unplugged")),
+        }
+    }
+}
+impl Drop for WatchedIn {
+    fn drop(&mut self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Writes after the Hello fail, as when the device stops taking data.
+struct FailingOut(usize);
+impl Outbound for FailingOut {
+    fn write(&mut self, _: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
+        self.0 += 1;
+        if self.0 > 1 {
+            return Err(Fault::new(Kind::Timeout, "the device's disk program stopped taking data"));
+        }
+        Ok(())
+    }
+}
+
+fn attached_answer(disk: &Disk) -> Vec<u8> {
+    let mut answer = b"ORDK".to_vec();
+    answer.extend_from_slice(&1u32.to_le_bytes());
+    answer.extend_from_slice(&0u32.to_le_bytes());
+    answer.extend_from_slice(&0u32.to_le_bytes());
+    answer.extend_from_slice(&disk.id);
+    answer
+}
+
+#[test]
+fn a_session_lost_on_a_write_leaves_no_reader_behind() {
+    // A reader left over keeps the interface claimed and takes the next
+    // session's transfers: its Hello answer, or requests sent again.
+    let (_dir, disk) = disk_file();
+    let (tx, rx) = mpsc::channel();
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tx.send(attached_answer(&disk)).unwrap();
+    tx.send(request(3, 1, 0, 0, 0)).unwrap();
+    let end = serve_link(&disk, FailingOut(0), WatchedIn(rx, gone.clone()));
+    assert!(matches!(&end, End::Lost(e) if e.kind == Kind::Timeout), "{end:?}");
+    assert!(gone.load(std::sync::atomic::Ordering::SeqCst), "the session's reader is still reading");
+    drop(tx);
+}
+
+#[test]
+fn a_halted_in_endpoint_ends_the_session_as_a_stall() {
+    // The device ends a stuck session by halting its IN endpoint.
+    let (_dir, disk) = disk_file();
+    let (tx, rx) = mpsc::channel();
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tx.send(attached_answer(&disk)).unwrap();
+    tx.send(Vec::new()).unwrap();
+    let (out, _seen) = mpsc::channel();
+    let end = serve_link(&disk, FakeOut(out, 0), WatchedIn(rx, gone.clone()));
+    assert!(matches!(&end, End::Lost(e) if e.kind == Kind::Stall), "{end:?}");
+    assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+}
