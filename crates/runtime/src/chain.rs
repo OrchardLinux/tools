@@ -486,11 +486,6 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     if !now_in(session, from)? {
         return Err(fail(if from == Mode::Dfu { "the device is no longer in DFU mode" } else { "the device is not in Pongo" }));
     }
-    // A program that took the device when DFU mode showed up: the start
-    // waits until it has let go (the screens name it).
-    if from == Mode::Dfu && crate::using::wait_free(&session.device().location)? && !now_in(session, from)? {
-        return Err(fail("the device is no longer in DFU mode"));
-    }
     let location = session.device().location.clone();
     // Linux: the device has just shown up in this mode (a replug, Pongo
     // after the exploit); the tool opens it once, and only after udev gave

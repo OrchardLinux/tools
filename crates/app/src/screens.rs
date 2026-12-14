@@ -1207,7 +1207,7 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
             // Locked since it started: what the iPad says of a split can't be
             // read yet, and Continue waits for it.
             let locked = matches!(installer.flow.split_check, Some(orchard_flow::SplitCheck::Locked));
-            let used = crate::install_screens::used_notice(&installer.flow, view.can_continue, cx);
+            let used = crate::install_screens::used_notice(&installer.flow, cx);
             found(installer.app, installer.flow.one_app, device, *mode, view, used, installer.started.elapsed().as_secs_f32(), cx)
                 .when(locked, |d| d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Unlock your iPad and tap Trust."))))
                 .into_any_element()
@@ -1246,7 +1246,7 @@ fn launcher_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         // L.1b: palera1n, Pongo and m1n1 start it and read what's installed
         // (as the installer's 2.1a): the replug dialog can come up here.
         State::Launching { device } => column()
-            .child(div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Starting your {}", kind(device).0))).children(crate::install_screens::used_notice(&installer.flow, false, cx)))
+            .child(title(format!("Starting your {}", kind(device).0)))
             .children(crate::install_screens::attempt_line(installer.flow.start_attempt))
             .child(crate::details::details(installer, cx))
             .into_any_element(),

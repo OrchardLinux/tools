@@ -36,11 +36,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 ### Installer and launcher
 
 - On a Mac, a program that has the iPhone or iPad open (a browser, another
-  flashing tool) is named on "Found your iPad" and on "Starting your iPad",
-  with a link that quits it; a start from DFU mode waits up to two minutes
-  for the device to be free instead of failing at once with "another
-  program is using the device" (orchard#643). The terminal installer names
-  it too.
+  flashing tool) is named on "Found your iPad", with a link that quits it.
+  Nothing waits for it and Continue works as before; the terminal installer
+  names it too (orchard#643).
 - An installed system records which kernel package it got, next to its
   release.
 - Apple TV HD: the storage split works on tvOS 14 and later, whose disk has
