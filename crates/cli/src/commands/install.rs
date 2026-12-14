@@ -555,11 +555,9 @@ fn systems(global: &Global, orchard: &orchard_flow::Orchard) -> Option<Vec<orcha
 /// The hint under a question's list.
 const PICK_HINT: &str = "↑ ↓ choose · Enter go on · Esc leave";
 
-/// The rows of "Which system?": each system's name, and the name that
-/// installs it (`orchard install NAME`), in the list's order.
+/// The rows of "Which system?": each system's name, in the list's order.
 fn system_rows(list: &[orchard_runtime::distributions::Distribution]) -> Vec<Vec<Span>> {
-    let width = list.iter().map(|d| d.system.name.chars().count()).max().unwrap_or(0) + 3;
-    list.iter().map(|d| vec![s(format!("{:<width$}", d.system.name), FG), s(d.system.id.clone(), MUTED)]).collect()
+    list.iter().map(|d| vec![s(d.system.name.clone(), FG)]).collect()
 }
 
 /// The rows of "Which version of SYSTEM?": each channel, and what it is.
@@ -4283,10 +4281,8 @@ channels = [{ name = "stable" }]
 
     #[test]
     fn without_a_system_the_list_is_offered_in_its_order() {
-        // Each system's name as the list gives it, and the name that installs it.
-        let rows = system_rows(&listed());
-        assert_eq!(texts(&rows), ["Omarchy A       omarchy-a", "Minimal Linux   minimal-linux"]);
-        assert_eq!(rows[0][1].1, MUTED);
+        // Each system's name as the list gives it, nothing else.
+        assert_eq!(texts(&system_rows(&listed())), ["Omarchy A", "Minimal Linux"]);
         // A system's channels look alike: one row each, its first marked.
         assert_eq!(texts(&channel_rows(&listed()[0].system)), ["Stable   its latest release", "Dev      its newest build"]);
     }
