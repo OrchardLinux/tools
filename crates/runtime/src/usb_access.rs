@@ -30,11 +30,6 @@ const INSTALLED: u16 = 0x1014;
 /// m1n1's proxy, which is a serial port too.
 const M1N1: (u16, u16) = (0x1209, 0x316d);
 const DFU: u16 = 0x1227;
-const RECOVERY: u16 = 0x1281;
-const PONGO: u16 = 0x4141;
-/// The kernel's driver that sets an Apple device's charge current
-/// (drivers/usb/misc/apple-mfi-fastcharge.c), by its name in sysfs.
-const FASTCHARGE: &str = "apple-mfi-fastcharge";
 /// What tells ModemManager to leave a device alone.
 const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
 
@@ -69,14 +64,6 @@ pub fn rules(group: &str) -> Result<String> {
     lines.push(format!(
         "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
          ATTR{{idProduct}}==\"{DFU:04x}\", RUN+=\"/bin/sh -c 'chgrp {group} /sys%p/port/disable && chmod g+w /sys%p/port/disable'\""
-    ));
-    // The kernel's driver for charging Apple devices faster binds to every
-    // Apple device and sends it requests of its own, also in DFU mode, where
-    // they disturb the boot ROM (the device enumerates again mid-exploit).
-    lines.push("# Takes the kernel's fast-charge driver off a device in DFU mode, recovery mode or Pongo again.".to_owned());
-    lines.push(format!(
-        "ACTION==\"bind\", SUBSYSTEM==\"usb\", DRIVER==\"{FASTCHARGE}\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
-         ATTR{{idProduct}}==\"{DFU:04x}|{RECOVERY:04x}|{PONGO:04x}\", RUN+=\"/bin/sh -c 'echo %k > /sys/bus/usb/drivers/{FASTCHARGE}/unbind'\""
     ));
     Ok(lines.join("\n") + "\n")
 }
@@ -232,8 +219,6 @@ mod tests {
             assert!(r.contains(&format!("ATTR{{idProduct}}==\"{product}\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\"")), "{product}");
         }
         assert!(r.contains("chgrp staff /sys%p/port/disable && chmod g+w /sys%p/port/disable"));
-        // The fast-charge driver comes off a device in DFU mode, recovery mode and Pongo.
-        assert!(r.contains("ACTION==\"bind\", SUBSYSTEM==\"usb\", DRIVER==\"apple-mfi-fastcharge\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227|1281|4141\", RUN+=\"/bin/sh -c 'echo %k > /sys/bus/usb/drivers/apple-mfi-fastcharge/unbind'\""));
         // m1n1's proxy and the systems' consoles are serial ports as well.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1209\", ATTR{idProduct}==\"316d\""));
         assert_eq!(r.matches("SUBSYSTEM==\"tty\"").count(), 6);

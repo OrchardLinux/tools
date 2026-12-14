@@ -22,6 +22,8 @@ pub(crate) fn fix() -> String {
 /// ("sudo: orchard: command not found") and would take root's home.
 fn as_root() -> String {
     let program = std::env::current_exe().map_or_else(|_| "orchard".to_owned(), |path| path.display().to_string());
+    // A path with a space in it is one word only in quotes.
+    let program = if program.contains(' ') { format!("\"{program}\"") } else { program };
     format!("sudo env \"HOME=$HOME\" {program}")
 }
 

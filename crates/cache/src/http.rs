@@ -560,11 +560,59 @@ pub fn pointer<T>(mut fetch: impl FnMut() -> crate::Result<T>) -> crate::Result<
     let mut tries = 0;
     loop {
         match fetch() {
-            Err(e) if tries < 5 && e.message.contains("http status: 404") => {
+            Err(e) if tries < 5 && not_there(&e) => {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::thread::sleep(POINTER_WAIT.with(|w| w.get()));
             }
             other => return other,
         }
+    }
+}
+
+/// "Not found", from either way a file is fetched here: a probe's own
+/// error, or the HTTP library's text.
+fn not_there(e: &crate::Error) -> bool {
+    e.code == crate::Code::NotFound || e.message.contains("http status: 404")
+}
+
+thread_local! {
+    /// Between two tries for a pointer file; a test sets none.
+    static POINTER_WAIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::from_secs(2)) };
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+    use crate::{Code, Error};
+
+    #[test]
+    fn a_pointer_that_is_not_there_is_fetched_again() {
+        POINTER_WAIT.with(|w| w.set(std::time::Duration::ZERO));
+        // Gone twice (a probe's error, then the library's text), then there.
+        let mut calls = 0;
+        let got = pointer(|| {
+            calls += 1;
+            match calls {
+                1 => Err(Error::new(Code::NotFound, "https://x/latest.json is not there (HTTP 404)")),
+                2 => Err(Error::new(Code::Network, "http status: 404")),
+                _ => Ok(calls),
+            }
+        });
+        assert_eq!(got.unwrap(), 3);
+        // Another failure is returned at once.
+        let mut calls = 0;
+        let got: crate::Result<()> = pointer(|| {
+            calls += 1;
+            Err(Error::new(Code::Network, "timed out"))
+        });
+        assert!(got.is_err());
+        assert_eq!(calls, 1);
+        // Never there: six tries, then the error.
+        let mut calls = 0;
+        let got: crate::Result<()> = pointer(|| {
+            calls += 1;
+            Err(Error::new(Code::NotFound, "gone"))
+        });
+        assert_eq!((got.is_err(), calls), (true, 6));
     }
 }

@@ -49,11 +49,21 @@ const ABORT_MAX: &str = "ORCHARD_GASTER_ABORT_MAX";
 /// setup can never win (orchard#236, #412): there the worker raises the
 /// wait by itself, a millisecond for every 500 such attempts
 /// (`ORCHARD_GASTER_ABORT_RAISE`, worker 0.1.5).
+///
+/// A timing set by hand is left as set: with any of the worker's four
+/// variables in the environment, none of this applies.
 fn abort_default(set: bool) -> &'static [(&'static str, &'static str)] {
     match cfg!(target_os = "linux") && !set {
-        true => &[(ABORT_MAX, "0"), ("ORCHARD_GASTER_ABORT_RAISE", "1")],
+        true => &[(ABORT_MAX, "0"), (ABORT_RAISE, "1")],
         false => &[],
     }
+}
+
+const ABORT_RAISE: &str = "ORCHARD_GASTER_ABORT_RAISE";
+
+/// Whether the caller set any of the worker's timing by hand.
+fn timing_set() -> bool {
+    ["ORCHARD_GASTER_USB_TIMEOUT", "ORCHARD_GASTER_ABORT_MIN", ABORT_MAX, ABORT_RAISE].iter().any(|name| std::env::var_os(name).is_some())
 }
 
 /// An outside tool and what it is run with. The entry that uses the tool
@@ -262,7 +272,7 @@ impl Connect for orchard_usb::Host {
         };
         orchard_cache::runlog::hide(ecid);
         let inherit = |command: &mut std::process::Command| {
-            for (name, value) in abort_default(std::env::var_os(ABORT_MAX).is_some()) {
+            for (name, value) in abort_default(timing_set()) {
                 command.env(name, value);
             }
             inherit(command)

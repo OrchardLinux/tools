@@ -11,7 +11,8 @@ use std::time::Duration;
 pub fn program(location: &str) -> Option<(u32, String)> {
     orchard_usb::holders(location).into_iter().find(|(pid, _)| {
         let (path, parents) = process(*pid);
-        counts(&path, &parents, std::process::id())
+        // A process that is gone since the registry was read has no file.
+        !path.is_empty() && counts(&path, &parents, std::process::id())
     })
 }
 
@@ -39,21 +40,37 @@ fn process(pid: u32) -> (String, Vec<u32>) {
     (path, parents)
 }
 
-/// Waits until no such program has the device at `location`: before a start
-/// from DFU mode, which it would break. The screens show who it is from the
-/// driver's own look (`Event::UsedBy`), with the way to quit it.
-pub fn wait_free(location: &str) {
+/// How long a start waits for such a program to let go. Not for good: the
+/// screens offer to start over after a while, and a start that still waited
+/// then would run next to the new one once the program quits.
+pub const WAIT: Duration = Duration::from_secs(120);
+
+/// Waits until no such program has the device at `location`, for at most
+/// [`WAIT`]: before a start from DFU mode, which it would break. The screens
+/// show who it is from the driver's own look (`Event::UsedBy`), with the way
+/// to quit it. Whether it waited at all: the device may have changed since.
+pub fn wait_free(location: &str) -> orchard_cache::Result<bool> {
+    wait_free_with(|| program(location), WAIT, Duration::from_millis(500))
+}
+
+fn wait_free_with(mut look: impl FnMut() -> Option<(u32, String)>, most: Duration, every: Duration) -> orchard_cache::Result<bool> {
+    let started = std::time::Instant::now();
     let mut said = None;
-    while let Some((pid, name)) = program(location) {
+    while let Some((pid, name)) = look() {
         if said != Some(pid) {
             said = Some(pid);
             orchard_cache::runlog::line("wait", &format!("{name} (pid {pid}) has the device open: waiting until it lets go"));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if started.elapsed() >= most {
+            return Err(orchard_cache::Error::new(orchard_cache::Code::Usb, format!("another program is using the device; open in {name} (pid {pid})"))
+                .hint(format!("Quit {name} and start again.")));
+        }
+        std::thread::sleep(every);
     }
     if said.is_some() {
         orchard_cache::runlog::line("wait", "the device is free");
     }
+    Ok(said.is_some())
 }
 
 /// Asks the program to quit, as its own Quit would (SIGTERM).
@@ -76,5 +93,26 @@ mod tests {
         assert!(!counts("/Users/x/.cache/orchard/tools/palera1n", &[900, 77], 77));
         // A palera1n somebody else started.
         assert!(counts("/usr/local/bin/palera1n", &[900], 77));
+    }
+
+    #[test]
+    fn a_start_waits_for_the_program_but_not_for_good() {
+        let none = Duration::ZERO;
+        // Nothing has it: no wait.
+        assert_eq!(wait_free_with(|| None, none, none).unwrap(), false);
+        // It lets go on the third look.
+        let mut looks = 0;
+        let waited = wait_free_with(
+            || {
+                looks += 1;
+                (looks < 3).then(|| (4683, "Brave Browser".to_owned()))
+            },
+            Duration::from_secs(60),
+            none,
+        );
+        assert_eq!((waited.unwrap(), looks), (true, 3));
+        // It never does: the error names it.
+        let error = wait_free_with(|| Some((4683, "Brave Browser".to_owned())), none, none).unwrap_err();
+        assert!(error.message.contains("open in Brave Browser (pid 4683)"), "{}", error.message);
     }
 }

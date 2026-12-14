@@ -22,9 +22,6 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   turns out to be running (tools#264, orchard#711).
 - A device another program has open: the error names the program on a Mac,
   as "Google Chrome (pid 812)", so it is clear what to close (orchard#643).
-- Linux: Orchard's USB rule takes the kernel's fast-charge driver off a
-  device in DFU mode, recovery mode and Pongo, where it disturbed starts
-  (tools#125, #151, #275, #291). `orchard setup usb` installs the new rule.
 - Every run log starts with the computer's CPU and system and, on Linux,
   the USB controller and hubs on the way to the device, so a pasted log
   says what it ran on.
@@ -40,9 +37,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 - On a Mac, a program that has the iPhone or iPad open (a browser, another
   flashing tool) is named on "Found your iPad" and on "Starting your iPad",
-  with a link that quits it; a start from DFU mode waits until the device
-  is free instead of failing with "another program is using the device"
-  (orchard#643). The terminal installer names it too.
+  with a link that quits it; a start from DFU mode waits up to two minutes
+  for the device to be free instead of failing at once with "another
+  program is using the device" (orchard#643). The terminal installer names
+  it too.
 - An installed system records which kernel package it got, next to its
   release.
 

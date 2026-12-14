@@ -701,7 +701,7 @@ fn split_done(layout: Option<&Layout>, omarchy_gb: u32, cx: &mut Context<Install
 pub(crate) fn used_notice(flow: &Flow, before: bool, cx: &mut Context<Installer>) -> Option<Div> {
     let (_, program) = flow.used_by.as_ref()?;
     let body = if before {
-        "Quit it before you go on. While it has your iPad, the installer can't start it."
+        "Quit it before you go on. It can keep the installer from starting your iPad."
     } else {
         "Quit it. While it has your iPad, the installer can't start it."
     };
@@ -811,7 +811,8 @@ fn starting_ipad(installer: &mut Installer, slow: bool, details: bool, cx: &mut 
         panel = panel.children(attempt_line(attempt));
     }
     // 6.6: another program has the device, and the start waits for it.
-    let used = used_notice(&installer.flow, false, cx);
+    // Not while the device restarts by itself: nothing waits for it then.
+    let used = (!matches!(installer.flow.state, orchard_flow::State::Restarting { .. })).then(|| used_notice(&installer.flow, false, cx)).flatten();
     let mut column = match used {
         Some(used) => column().child(header(orchard_flow::for_device("Starting your iPad"), orchard_flow::for_device("The installer goes on by itself as soon as your iPad is free.").to_owned(), TITLE).child(used)),
         None => column()
