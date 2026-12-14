@@ -15,6 +15,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   the installer asks which system to install before the account step.
   It used to wait there for good on "Still downloading the system", with
   nothing downloading (tools#305).
+- An installed system records which kernel package it got, next to its
+  release.
 
 ## [0.4.14] - 2026-12-14
 

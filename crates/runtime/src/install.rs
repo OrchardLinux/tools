@@ -534,6 +534,7 @@ impl Worker {
         let devicetree = self.executor.devicetree(&device.board)?;
         let mut plan = build_plan(&release, &gpt, &devicetree, &map, &platform.layer, (mixin.len() as u64, &mixin_sha))?;
         if let Some((pkg, _)) = &self.executor.kernel_package(&device.board)? {
+            eprintln!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
             plan["kernel_package"] = json!({
                 "path": format!("{STAGING}/{}", pkg.file),
                 "base": pkg.base,

@@ -21,6 +21,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// A package chosen for a layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
+    /// The package's name (`linux-orchard-dev-apple-16k`).
+    pub name: String,
     pub base: String,
     pub file: String,
     pub version: String,
@@ -161,7 +163,7 @@ pub fn resolve(base: &str, layer_gz: &[u8], dev: bool, release: Option<&str>) ->
     if !stageable(&file) {
         return Ok(None);
     }
-    Ok(Some(Package { base: base.to_owned(), url: format!("{REPOSITORY}/{tag}/{file}"), file, version, sha256: sha256.to_ascii_lowercase(), bytes }))
+    Ok(Some(Package { name, base: base.to_owned(), url: format!("{REPOSITORY}/{tag}/{file}"), file, version, sha256: sha256.to_ascii_lowercase(), bytes }))
 }
 
 #[cfg(test)]

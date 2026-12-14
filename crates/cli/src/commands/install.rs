@@ -2837,10 +2837,17 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
             }
-            State::Starting { .. } => {
+            State::Starting { device, .. } => {
                 let took = installed_at.map(|t| t.elapsed().as_secs_f64());
                 out.term.live(None);
-                out.event(json!({"event": "done", "installed_in": took, "ssh": ssh_chosen.then(|| flow.ssh_name.clone().unwrap_or_else(|| format!("{user}@{}", orchard_flow::USB_ADDRESS)))}));
+                // What the device got: its release and, next to it, the kernel package.
+                let installed = handle.executor.release_for(&device.board).unwrap_or_else(|_| release.clone());
+                let kernel = handle.executor.resolved_kernel_package(&device.board);
+                let mut done = installed_record(&installed.name, &installed.version, kernel.as_ref());
+                done["event"] = json!("done");
+                done["installed_in"] = json!(took);
+                done["ssh"] = json!(ssh_chosen.then(|| flow.ssh_name.clone().unwrap_or_else(|| format!("{user}@{}", orchard_flow::USB_ADDRESS))));
+                out.event(done);
                 if installed_at.is_some() {
                     let mut l = bar(32, 32);
                     l.push(s("  100%", FG));
@@ -3835,8 +3842,35 @@ fn not_pwned(out: &mut Out) -> ExitCode {
     finish(out, Exit::NeedsInput, "needs-input", "pwned-dfu")
 }
 
+/// The record of an installed system: its release and the kernel package it
+/// got (none where the platform layer's own files went in).
+fn installed_record(name: &str, version: &str, kernel: Option<&orchard_runtime::kernel_package::Package>) -> Value {
+    json!({
+        "release": {"name": name, "version": version},
+        "kernel_package": kernel.map(|k| json!({"name": k.name, "version": k.version})),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_install_records_its_kernel_package_next_to_its_release() {
+        let package = orchard_runtime::kernel_package::Package {
+            name: "linux-orchard-dev-apple-16k".into(),
+            base: "pacman".into(),
+            file: "linux-orchard-dev-apple-16k-20261213.0949-1-aarch64.pkg.tar.zst".into(),
+            version: "20261213.0949-1".into(),
+            sha256: "ab".into(),
+            bytes: 7,
+            url: "https://example/x".into(),
+        };
+        let record = installed_record("omarchy-a-dev", "0.5.0", Some(&package));
+        assert_eq!(record["release"], json!({"name": "omarchy-a-dev", "version": "0.5.0"}));
+        assert_eq!(record["kernel_package"], json!({"name": "linux-orchard-dev-apple-16k", "version": "20261213.0949-1"}));
+        // A layer built on this computer installs its files, no package.
+        assert_eq!(installed_record("omarchy-a", "0.4.10", None)["kernel_package"], Value::Null);
+    }
+
     use super::*;
 
     fn install_args(given: &[&str]) -> Option<InstallArgs> {
