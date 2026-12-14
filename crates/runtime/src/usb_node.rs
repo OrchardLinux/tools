@@ -13,7 +13,17 @@ use std::time::{Duration, Instant};
 pub(crate) const ACCESS_WAIT: Duration = Duration::from_secs(5);
 
 /// What the account does about it: the rule, else the start as root.
-pub(crate) const FIX: &str = "Install Orchard's USB rule with `orchard setup usb` and reconnect the device. If it is installed already, start orchard with sudo: the tool opened the device again before the rule applied.";
+pub(crate) fn fix() -> String {
+    format!("Install Orchard's USB rule with `orchard setup usb` and reconnect the device. If it is installed already, start orchard as root: the tool opened the device again before the rule applied. sudo does not find orchard by its name, so give it the whole path and your home folder: `{}` and what you ran after `orchard`.", as_root())
+}
+
+/// The start of the command line that runs this orchard as root with the
+/// user's own folders: sudo looks for programs in its own places only
+/// ("sudo: orchard: command not found") and would take root's home.
+fn as_root() -> String {
+    let program = std::env::current_exe().map_or_else(|_| "orchard".to_owned(), |path| path.display().to_string());
+    format!("sudo env \"HOME=$HOME\" {program}")
+}
 
 /// The usbfs node of the device at sysfs `location` ("9-3"):
 /// `/dev/bus/usb/009/086`. None when the device isn't there (any more).
@@ -70,7 +80,7 @@ pub(crate) fn wait_accessible(location: &str) -> Result<(), Error> {
 /// The node stayed refused.
 fn denied(node: &str) -> Error {
     Error::new(Code::Usb, format!("USB permission: this account may not open the device ({node}), and it got no access within {} s", ACCESS_WAIT.as_secs()))
-        .hint(FIX)
+        .hint(fix())
 }
 
 /// What checkra1n and palera1n say when the device's node refused them
@@ -98,7 +108,7 @@ pub(crate) fn refused(name: &str, then: &Error) -> Error {
         Code::Usb,
         format!("USB permission: {name} was refused the device when it reconnected on USB, before the computer gave this account access to it, and timed out ({})", then.message),
     )
-    .hint(FIX)
+    .hint(fix())
 }
 
 /// `failed` as the run's real failure: a USB permission timeout when the
@@ -174,7 +184,9 @@ mod tests {
         assert_eq!(error.code, Code::Usb);
         assert!(error.message.starts_with("USB permission: this account may not open the device ("));
         assert!(error.message.contains("009/086"));
-        assert_eq!(error.hint.as_deref(), Some(FIX));
+        assert_eq!(error.hint, Some(fix()));
+        // The command to run it as root names the program by its path.
+        assert!(fix().contains("sudo env \"HOME=$HOME\" /"), "{}", fix());
         // Not there: the tool's to find.
         assert!(wait_at("9-4", &sysfs, &dev, Duration::from_secs(5)).is_ok());
     }

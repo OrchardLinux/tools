@@ -490,6 +490,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     // Linux: the device has just shown up in this mode (a replug, Pongo
     // after the exploit); the tool opens it once, and only after udev gave
     // this account access.
+    crate::bench::say_usb_path(&location);
     crate::usb_node::wait_accessible(&location)?;
     if let Some(ecid) = &session.identity().ecid {
         orchard_cache::runlog::hide(ecid);

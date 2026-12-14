@@ -1087,6 +1087,20 @@ pub fn computer() -> Vec<String> {
     ]
 }
 
+/// [`usb_path`] into the run log, once for each location in a process: where
+/// a start first knows which port its device is on.
+pub fn say_usb_path(location: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().expect("paths lock");
+    if said.iter().any(|l| l == location) {
+        return;
+    }
+    said.push(location.to_owned());
+    for line in usb_path(location) {
+        say("setup", &line);
+    }
+}
+
 /// The way from the computer to the device at `location` (Linux): the
 /// controller and every hub between, with what they say they are.
 pub fn usb_path(location: &str) -> Vec<String> {

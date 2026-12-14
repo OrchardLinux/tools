@@ -72,9 +72,6 @@ pub fn run() {
     };
     let bench = Bench::start(executor);
     let computer = bench::computer();
-    for line in &computer {
-        bench::say("setup", line);
-    }
     let computer: SharedString = computer.iter().map(|l| l.trim_start_matches("CPU: ").trim_start_matches("System: ").to_owned()).rev().collect::<Vec<_>>().join(" · ").into();
 
     // USB, looked at five times a second: opens nothing, sends nothing.
@@ -85,7 +82,6 @@ pub fn run() {
         let mut watch = bench::Watch::new();
         let mut on: Option<(String, u8, Instant)> = None;
         let mut access = None;
-        let mut paths: Vec<String> = Vec::new();
         let mut held: Vec<(u32, String)> = Vec::new();
         loop {
             let devices = watch.look();
@@ -94,11 +90,8 @@ pub fn run() {
             if key != on.as_ref().map(|(location, address, _)| (location.clone(), *address)) {
                 on = key.map(|(location, address)| (location, address, Instant::now()));
                 access = device.map(|d| bench::access(&d.location));
-                if let Some(d) = device.filter(|d| !paths.contains(&d.location)) {
-                    paths.push(d.location.clone());
-                    for line in bench::usb_path(&d.location) {
-                        bench::say("setup", &line);
-                    }
+                if let Some(d) = device {
+                    bench::say_usb_path(&d.location);
                 }
             } else if let (Some(d), Some((_, _, since)), false) = (device, &on, steps.running()) {
                 // Linux hands a new device to this account a moment after it

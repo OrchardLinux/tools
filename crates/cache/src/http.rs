@@ -551,3 +551,20 @@ mod tests {
         assert!(Http::new("http://example.com/x.ipsw", 10, Duration::from_secs(1)).is_err());
     }
 }
+
+/// Fetches a release's pointer file (`latest.json`), which names its newest
+/// build: again a few times when it is "not found", for up to ten seconds.
+/// A new build replaces the file, and for a moment in between there is none
+/// (a build of ours failed on exactly that).
+pub fn pointer<T>(mut fetch: impl FnMut() -> crate::Result<T>) -> crate::Result<T> {
+    let mut tries = 0;
+    loop {
+        match fetch() {
+            Err(e) if tries < 5 && e.message.contains("http status: 404") => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            other => return other,
+        }
+    }
+}

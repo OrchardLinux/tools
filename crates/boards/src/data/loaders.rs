@@ -165,7 +165,7 @@ pub fn resolve(store: &Store) -> Result<Record> {
 
 /// Reads the newest build's record now.
 pub fn update(store: &Store) -> Result<Record> {
-    let pointer = get(&format!("{RELEASES}/{POINTER}/latest.json"), MAX_TEXT)?;
+    let pointer = orchard_cache::http::pointer(|| get(&format!("{RELEASES}/{POINTER}/latest.json"), MAX_TEXT))?;
     let pointer: Pointer = serde_json::from_slice(&pointer)
         .map_err(|e| Error::new(Code::Format, e.to_string()))
         .context("latest.json")?;
