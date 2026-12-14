@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- Opened (or reopened) while the device already runs the install system,
+  the installer asks which system to install before the account step.
+  It used to wait there for good on "Still downloading the system", with
+  nothing downloading (tools#305).
+
 ## [0.4.14] - 2026-12-14
 
 ### Command line
