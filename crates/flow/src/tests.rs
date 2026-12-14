@@ -3046,7 +3046,7 @@ fn too_small() -> Layout {
 #[test]
 fn the_whole_ipad_is_offered_only_where_ibss_starts_without_ipados() {
     assert!(rules::whole_ipad(&ipad6()), "A7 to A11: iBSS from DFU mode");
-    assert!(!rules::whole_ipad(&xr()), "A12 and A13: the user's board takes it from running iOS");
+    assert!(rules::whole_ipad(&xr()), "A12 and A13: the user's usbliter8 board takes it, as it does");
     assert!(!rules::whole_ipad(&Device { arm: true, ..ipad6() }), "32-bit: LwVM");
     let palera1n_only = Routes { boot: vec![Start::Palera1n, Start::Checkra1n], ..a10() };
     assert!(!rules::whole_ipad(&Device { routes: palera1n_only, ..ipad6() }));
@@ -3076,8 +3076,7 @@ fn erasing_ipados_for_the_whole_ipad_needs_its_own_approval_then_installs_from_d
     let (flow, _) = step(App::Installer, flow, Event::ApproveWholeIpad(true));
     let (flow, e) = step(App::Installer, flow, Event::UseWholeIpad);
     assert!(flow.whole_ipad && !flow.confirming_whole);
-    assert_eq!(flow.options.start, Some(Start::Ibss), "palera1n and checkra1n start nothing without iPadOS");
-    assert_eq!(flow.start_method(), Some(Start::Ibss));
+    assert_eq!(flow.options.start, None, "iPadOS still runs: the install starts as after a split");
     assert!(e.contains(&Effect::EnterRecovery(ipad6().id)), "no split: into recovery mode for the install");
     assert!(matches!(flow.state, State::DfuAgain { why: Again::Install, .. }));
     assert!(!e.iter().any(|e| matches!(e, Effect::StartSplit { .. })));
@@ -3103,6 +3102,54 @@ fn the_whole_ipad_lasts_through_the_round_into_dfu_and_not_beyond_the_run() {
     flow.state = State::Found { device: ipad6(), mode: UsbMode::Dfu, confirm_skip: false, restart: false };
     let (flow, _) = steps_from(flow, vec![Event::Detached { id: ipad6().id }]);
     assert!(matches!(flow.state, State::Connect) && !flow.whole_ipad);
+}
+
+#[test]
+fn on_a12_the_whole_ipad_takes_the_usbliter8_path_from_ipados() {
+    let ctx = Ctx { at: Some(UsbMode::Normal), ..Ctx::default() };
+    let s = State::ChooseSplit { device: xr(), layout: too_small(), omarchy_gb: 0, approved: false };
+    let mut flow = Flow::new();
+    flow.state = s;
+    flow.at = ctx.at.map(|m| (xr().id, m));
+    let (flow, _) = steps_from(flow, vec![Event::AskWholeIpad(true), Event::ApproveWholeIpad(true)]);
+    let (flow, e) = step(App::Installer, flow, Event::UseWholeIpad);
+    assert!(flow.whole_ipad);
+    assert!(matches!(flow.state, State::WaitPwned { why: Again::Install, .. }), "the board takes it from running iPadOS: {:?}", flow.state);
+    assert!(e.contains(&Effect::RestartIpad), "as after \"Your iPad is ready\": a normal restart for the board");
+    assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::RestartFromRecovery(_) | Effect::PrepareRecovery(_))), "nothing restarts it: {e:?}");
+    assert!(!matches!(flow.state, State::DfuAgain { .. }), "no guidance into DFU mode");
+}
+
+#[test]
+fn the_launcher_starts_a_device_found_in_recovery_mode_with_ibss() {
+    let launch = |device: Device, mode: UsbMode, options: Options| {
+        let mut flow = Flow::new();
+        flow.options = options;
+        flow.state = State::Found { device: device.clone(), mode, confirm_skip: false, restart: false };
+        flow.at = Some((device.id.clone(), mode));
+        step(App::Launcher, flow, Event::Continue)
+    };
+    // Recovery mode, as a device without iPadOS comes up: the path after
+    // "Your iPad is ready", into DFU mode, started with iBSS.
+    let (flow, _) = launch(ipad6(), UsbMode::Recovery, Options::default());
+    assert_eq!(flow.options.start, Some(Start::Ibss));
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Install, .. }), "{:?}", flow.state);
+    // A start the user chose stays.
+    let (flow, _) = launch(ipad6(), UsbMode::Recovery, Options { start: Some(Start::Checkra1n), ..Options::default() });
+    assert_eq!(flow.options.start, Some(Start::Checkra1n));
+    // From DFU mode, or in the installer: as before.
+    let (flow, _) = launch(ipad6(), UsbMode::Dfu, Options::default());
+    assert_eq!(flow.options.start, None);
+    let mut flow = Flow::new();
+    flow.state = State::Found { device: ipad6(), mode: UsbMode::Recovery, confirm_skip: false, restart: false };
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(flow.options.start, None);
+    // A12 and A13: their usbliter8 path, unchanged. The board takes the
+    // device; the launcher neither restarts it nor guides it into DFU mode.
+    let (flow, e) = launch(xr(), UsbMode::Recovery, Options::default());
+    assert_eq!(flow.options.start, None);
+    assert!(matches!(flow.state, State::WaitPwned { .. }), "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::RestartFromRecovery(_) | Effect::PrepareRecovery(_))), "{e:?}");
 }
 
 #[test]

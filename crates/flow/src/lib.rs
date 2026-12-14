@@ -940,9 +940,9 @@ pub struct Flow {
     /// Its own "I have a backup and approve these changes."
     pub whole_approved: bool,
     /// The user erased iPadOS (8.21's Erase iPadOS, T.16): the install takes
-    /// the whole disk, and iBSS starts it (palera1n and checkra1n start
-    /// nothing without iPadOS). Kept through the round into DFU mode and the
-    /// install; any way back to iPadOS or the split drops it.
+    /// the whole disk. The way there is the one after a split. Kept through
+    /// the round into DFU mode and the install; any way back to iPadOS or the
+    /// split drops it.
     pub whole_ipad: bool,
     /// The launcher's chosen entry was handed to m1n1 and is starting.
     pub entry_started: bool,
@@ -2197,9 +2197,10 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 flow.confirming_whole = false;
                 flow.whole_approved = false;
                 flow.whole_ipad = true;
-                flow.options.start = Some(Start::Ibss);
+                // The way on after "Your iPad is ready": iPadOS still runs, so
+                // each board goes as it does after a split.
                 let ctx = flow.ctx();
-                let (state, effects) = to_dfu(&ctx, device, Again::Install, ctx.at);
+                let (state, effects) = to_install(&ctx, device);
                 flow.state = state;
                 out.extend(effects);
             }
@@ -2265,6 +2266,16 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Event::Attached { device, .. } if flow.state.device().is_none_or(|d| d.id == device.id) => flow.split_check = None,
         Event::Detached { id } if flow.state.device().is_none_or(|d| d.id == *id) => flow.split_check = None,
         _ => {}
+    }
+    // The launcher, going on from recovery mode: the path after "Your iPad is
+    // ready" (into DFU mode, then the start), started with iBSS where that is
+    // what starts a device without iPadOS.
+    if app == App::Launcher && matches!(event, Event::Continue) {
+        if let State::Found { device, mode, .. } = &flow.state {
+            if rules::starts_from_recovery_with_ibss(&flow.options, device, *mode) {
+                flow.options.start = Some(Start::Ibss);
+            }
+        }
     }
     let ctx = flow.ctx();
     let (state, effects) = update_with(app, &ctx, flow.state, event);
@@ -2920,10 +2931,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::Splitting { device, .. }, E::SplitFinished { ok: false }) => to_dfu(ctx, device, Again::CheckSplit, ctx.at),
         // A device only a board gets into: the board doesn't take it from
         // the helper's (jailbroken) iOS, so it is restarted normally first.
-        (S::SplitDone { device, .. }, E::Continue) if device.routes.needs_pwned() => {
-            (S::WaitPwned { device, why: Again::Install, failed: 0, left: false, restarting: true }, vec![Effect::RestartIpad])
-        }
-        (S::SplitDone { device, .. }, E::Continue) => to_dfu(ctx, device, Again::Install, ctx.at),
+        (S::SplitDone { device, .. }, E::Continue) => to_install(ctx, device),
         // ---- A split a restart interrupted (8.16 to 8.19b) ----
         // 8.17: the helper app is there (or put there again); the user opens it.
         (state @ S::SplitInterrupted { .. }, E::HelperInstalled) => (state, none()),
@@ -3325,6 +3333,16 @@ fn to_dfu(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>) -> (State,
         _ => Vec::new(),
     };
     (dfu_round(device, why, at), effects)
+}
+
+/// From iPadOS on to the install, after "Your iPad is ready" (8.15) or
+/// "Erase iPadOS" (8.21): where the user's board takes the device, iPadOS
+/// restarts for it; elsewhere the round into DFU mode.
+fn to_install(ctx: &Ctx, device: Device) -> (State, Vec<Effect>) {
+    if device.routes.needs_pwned() {
+        return (State::WaitPwned { device, why: Again::Install, failed: 0, left: false, restarting: true }, vec![Effect::RestartIpad]);
+    }
+    to_dfu(ctx, device, Again::Install, ctx.at)
 }
 
 /// Into kDFU from the device's own iOS: kloader, with a key of ours or the
