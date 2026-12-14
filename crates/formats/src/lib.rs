@@ -40,6 +40,7 @@ pub mod osserialize;
 pub mod sgx;
 pub mod tar;
 pub mod trx;
+pub mod typec_phy;
 pub mod udif;
 pub mod z2fw;
 pub mod zip;

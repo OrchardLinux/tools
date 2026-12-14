@@ -97,6 +97,14 @@ command `7` and providers `12`/`13` with `-EINVAL`. A `Property` item
 that is no unit's data (no `SysConfigKey`) and that no provider sends,
 such as the A12Z's `boot-options`, writes Apple's default alone.
 
+The `typec-phy-sram-from-kernelcache@1` step takes `input` (a kernelcache)
+and `kext` (`com.apple.driver.AppleT8027TypeCPhy`) and makes the A12Z's
+USB3 PHY SRAM patch, `apple/t8027-usb3-sram.bin`, which Linux's ausb
+driver needs for SuperSpeed: the kext's tunable tables, found by their
+shape in its `__TEXT.__const`, as records of a little-endian `u16` byte
+offset, a `u16` count and that many `u16` values for the registers at
+offset, offset + 4, … (Paul Praschl's a12z-linux `firmware/usb3-sram.py`).
+
 ## Firmware keys
 
 Boot firmware is built from Apple's, which is encrypted. The keys
