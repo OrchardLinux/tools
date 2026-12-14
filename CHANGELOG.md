@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- On a 32-bit iPad or iPhone whose Linux partition iOS grew over chunks
+  in several places, `orchard install` no longer stops with only "there is
+  no room for a system outside iPadOS": it names the partition, says Linux
+  can use a partition only in one piece, and how to make room instead.
+
 ## [0.4.17] - 2026-12-14
 
 ### Command line
@@ -28,10 +35,6 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   install does.
 - Installing onto an iPad's existing LwVM Linux partition no longer fails
   with "the minimum root size is not LwVM-block aligned".
-- On a 32-bit iPad or iPhone whose Linux partition iOS grew over chunks
-  in several places, `orchard install` no longer stops with only "there is
-  no room for a system outside iPadOS": it names the partition, says Linux
-  can use a partition only in one piece, and how to make room instead.
 
 ### Installer and launcher
 
