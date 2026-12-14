@@ -1036,6 +1036,9 @@ pub struct System {
     pub name: String,
     /// At least one; the first is the one the app starts with.
     pub channels: Vec<Offer>,
+    /// Ids it had before (`formerly` in the list): they still find it, and
+    /// its `id` is what is shown and recorded from then on.
+    pub formerly: Vec<String>,
 }
 
 /// One of a system's channels, and the orchard its devices get and keep
@@ -1047,6 +1050,11 @@ pub struct Offer {
 }
 
 impl System {
+    /// Whether `id` names it: its id, or one it had before.
+    pub fn is(&self, id: &str) -> bool {
+        self.id == id || self.formerly.iter().any(|f| f == id)
+    }
+
     /// Whether it has `channel`.
     pub fn has(&self, channel: Channel) -> bool {
         self.channels.iter().any(|o| o.channel.same(channel))
@@ -1658,7 +1666,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::Systems(list) => {
             let only = flow.only_system.clone();
-            flow.systems = list.into_iter().filter(|s| only.as_ref().is_none_or(|id| *id == s.id)).collect();
+            flow.systems = list.into_iter().filter(|s| only.as_ref().is_none_or(|id| s.is(id))).collect();
             flow.systems_problem = None;
             // A link's system is chosen as the list comes in: Found offers
             // its channel, and installing goes on from there.

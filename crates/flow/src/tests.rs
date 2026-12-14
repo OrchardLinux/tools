@@ -2309,8 +2309,8 @@ fn offer(channel: Channel, orchard: Orchard) -> Offer {
 
 fn systems() -> Vec<System> {
     vec![
-        System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![offer(Channel::Stable, Orchard::Dev), offer(Channel::Dev, Orchard::Dev)] },
-        System { id: "minimal-linux".into(), name: "Minimal Alpine".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)] },
+        System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![offer(Channel::Stable, Orchard::Dev), offer(Channel::Dev, Orchard::Dev)], formerly: Vec::new() },
+        System { id: "minimal-linux".into(), name: "Minimal Alpine".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)], formerly: Vec::new() },
     ]
 }
 
@@ -2373,6 +2373,21 @@ fn a_system_without_a_dev_channel_takes_stable_and_refuses_dev() {
     assert!(matches!(flow.state, State::ChooseSystem { selected: 1, channel: Channel::Stable, .. }));
     let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Stable, .. }));
+}
+
+#[test]
+fn a_link_with_a_former_id_finds_the_system_by_its_id() {
+    let renamed = vec![System { id: "alpine".into(), formerly: vec!["minimal-linux".into()], ..systems().remove(1) }, systems().remove(0)];
+    let mut flow = Flow { one_app: true, only_system: Some("minimal-linux".into()), ..Flow::new() };
+    let mut effects = Vec::new();
+    for event in [Event::Started, Event::Systems(renamed)] {
+        let (next, mut e) = step(App::Installer, flow, event);
+        flow = next;
+        effects.append(&mut e);
+    }
+    // Its current id from then on.
+    assert_eq!(flow.systems.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["alpine"]);
+    assert!(effects.contains(&Effect::UseSystem(Chosen { id: "alpine".into(), channel: Channel::Stable })));
 }
 
 #[test]
@@ -2565,11 +2580,7 @@ fn a_greyed_choice_says_whether_the_model_the_version_or_pwned_dfu_is_why() {
 #[test]
 fn the_first_channel_is_the_default_and_a_channel_brings_its_orchard() {
     // A system whose stable follows orchard's releases and whose dev follows dev.
-    let split = System {
-        id: "split".into(),
-        name: "Split".into(),
-        channels: vec![offer(Channel::Dev, Orchard::Dev), offer(Channel::Stable, Orchard::Latest)],
-    };
+    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Dev, Orchard::Dev), offer(Channel::Stable, Orchard::Latest)], formerly: Vec::new() };
     let mut flow = Flow { one_app: true, ..Flow::new() };
     for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install] {
         flow = step(App::Installer, flow, event).0;
@@ -2587,7 +2598,7 @@ fn the_first_channel_is_the_default_and_a_channel_brings_its_orchard() {
     }
     // An orchard given on the command line stays.
     let mut pinned = Flow { one_app: true, orchard_pinned: true, ..Flow::new() };
-    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Stable, Orchard::Latest)] };
+    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Stable, Orchard::Latest)], formerly: Vec::new() };
     for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::Continue] {
         pinned = step(App::Installer, pinned, event).0;
     }

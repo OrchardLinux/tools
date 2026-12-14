@@ -12,6 +12,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 ### Installer and launcher
 
 - The app lists Minimal Linux by its name, Minimal Alpine.
+- A system can change its name in Orchard's list: its former name still
+  finds it.
 
 ## [0.4.15] - 2026-12-14
 

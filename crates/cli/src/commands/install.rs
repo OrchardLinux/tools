@@ -555,7 +555,7 @@ fn which_channel(out: &mut Out, global: &Global, args: &InstallArgs, system: &st
     let executor = options.executor(tx).ok()?;
     executor.set_orchard(orchard);
     let list = orchard_runtime::distributions::fetch(&executor).ok()?;
-    let system = list.into_iter().find(|d| d.system.id == system)?.system;
+    let system = orchard_runtime::distributions::find(&list, system)?.system.clone();
     let first = system.pick(None);
     if system.channels.len() < 2 || !out.term.tty || out.json {
         return Some(first);
