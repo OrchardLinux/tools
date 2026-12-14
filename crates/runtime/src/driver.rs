@@ -224,7 +224,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         if options.channel.is_some_and(|c| c != channel) {
             return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, options.channel.unwrap_or_default().name())));
         }
-        executor.set_system(&found.repository, channel);
+        executor.set_system(&found.repository, found.tags.as_deref(), channel);
         // The channel's orchard, unless one was given.
         if !options.orchard_pinned {
             flow_options.orchard = found.system.orchard_of(channel);
@@ -457,7 +457,7 @@ impl<O: Observer> Driver<O> {
                     match list.iter().find(|d| d.system.id == chosen.id) {
                         Some(d) => {
                             eprintln!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
-                            self.executor.set_system(&d.repository, chosen.channel);
+                            self.executor.set_system(&d.repository, d.tags.as_deref(), chosen.channel);
                             orchard_flow::set_system_name(&d.system.name);
                             self.observer.system(d);
                         }

@@ -47,6 +47,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- One repository can hold several systems: an entry of orchard's list with
+  a tag prefix (`tags = "debian-v"`) installs that system's newest release
+  whose tag starts with it, so Minimal Debian can be offered next to Minimal
+  Alpine from the same repository.
 - On a Mac, a program that has the iPhone or iPad open (a browser, another
   flashing tool) is named on "Found your iPad", with a link that quits it.
   Nothing waits for it and Continue works as before; the terminal installer
