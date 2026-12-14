@@ -467,9 +467,7 @@ impl Engine {
         let Some(layer) = download::fetch(cache, &platform.layer, &go, &|_| {})? else { return Ok(None) };
         let layer = std::fs::read(layer)?;
         // Orchard's dev channel, as the desktop installer's default: the newest device support.
-        // Only a pacman package can be written into the root from outside it
-        // (finish.rs); an apk or dpkg root gets the layer's files.
-        let resolved = if release.base == "pacman" { kernel_package::resolve(&release.base, &layer, true, None)? } else { None };
+        let resolved = if package_from_outside(&release.base) { kernel_package::resolve(&release.base, &layer, true, None)? } else { None };
         let package = match resolved {
             Some(package) => {
                 self.say(&format!("kernel package {}", package.file));
@@ -670,9 +668,24 @@ fn unpack_board_data(archive: &[u8], dir: &Path) -> Result<()> {
 
 use sha2::Digest as _;
 
+/// Whether a root of `base` takes its kernel package from here: only a
+/// pacman package can be written into the root from outside it (finish.rs).
+/// An apk, dpkg or rpm root gets the platform layer's files.
+fn package_from_outside(base: &str) -> bool {
+    base == "pacman"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pacman_root_gets_its_kernel_package_written_from_outside() {
+        assert!(package_from_outside("pacman"));
+        for base in ["apk", "dpkg", "rpm"] {
+            assert!(!package_from_outside(base), "{base}");
+        }
+    }
 
     #[test]
     fn a_running_shrink_reads_its_progress_from_the_record() {

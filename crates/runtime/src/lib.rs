@@ -77,6 +77,7 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
         },
         os: OsVersion::Unknown,
         routes: routes_of(catalog, board),
+        arm: catalog.chip(board.chip).is_ok_and(|chip| chip.architecture == "arm"),
     }
 }
 
@@ -265,6 +266,7 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
             support: Support::Unsupported,
             os: OsVersion::Unknown,
             routes: Routes::default(),
+            arm: false,
         },
     };
     Some(Seen { device, mode })
@@ -634,6 +636,7 @@ mod tests {
                 support: Support::Supported,
                 os: OsVersion::Unknown,
                 routes: Routes::default(),
+                arm: false,
             },
             mode,
         }

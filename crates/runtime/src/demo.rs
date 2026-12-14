@@ -8,16 +8,28 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 /// The demo's device: the iPad 6, or ORCHARD_DEMO_DEVICE=appletv-hd or
-/// appletv-4k, an Apple TV HD or 4K (1st generation), with the same routes.
+/// appletv-4k, an Apple TV HD or 4K (1st generation), or n42, the iPhone 5
+/// (a 32-bit board), with the same routes.
 fn ipad() -> Device {
     let device = ipad6();
-    let (board, name, product) = match std::env::var("ORCHARD_DEMO_DEVICE").ok().as_deref() {
-        Some("appletv-hd") => ("j42d", "Apple TV HD", "AppleTV5,3"),
-        Some("appletv-4k") => ("j105a", "Apple TV 4K (1st generation)", "AppleTV6,2"),
+    let (board, name, product, arm) = match std::env::var("ORCHARD_DEMO_DEVICE").ok().as_deref() {
+        Some("appletv-hd") => ("j42d", "Apple TV HD", "AppleTV5,3", false),
+        Some("appletv-4k") => ("j105a", "Apple TV 4K (1st generation)", "AppleTV6,2", false),
+        Some("n42") => ("n42", "iPhone 5 (Global)", "iPhone5,2", true),
         _ => return device,
     };
     let (model, sequence) = crate::layout(product);
-    Device { board: board.into(), name: name.into(), model, sequence, ..device }
+    Device { board: board.into(), name: name.into(), model, sequence, arm, ..device }
+}
+
+/// Whether the demo's device is a 32-bit board (ORCHARD_DEMO_DEVICE=n42).
+pub fn arm() -> bool {
+    ipad().arm
+}
+
+/// orchard's list as the demo has it.
+pub fn systems() -> Vec<crate::distributions::Distribution> {
+    demo_systems()
 }
 
 fn ipad6() -> Device {
@@ -30,6 +42,7 @@ fn ipad6() -> Device {
         support: Support::Supported,
         os: OsVersion::Unknown,
         // An A10, as routes.toml has it.
+        arm: false,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },
@@ -120,9 +133,10 @@ fn env_layout(omarchy_gb: u32) -> Layout {
 
 /// orchard's list as the demo has it: Omarchy A and Minimal Alpine;
 /// ORCHARD_DEMO_SYSTEMS=N: the first N of fifteen, to see the list scroll.
+/// Fedora Remix has no 32-bit version, as orchard's list says.
 fn demo_systems() -> Vec<crate::distributions::Distribution> {
     let names = [
-        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Alpine"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora"), ("debian", "Debian"),
+        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Alpine"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora Remix"), ("debian", "Debian"),
         ("nixos", "NixOS"), ("archlinuxarm", "Arch Linux ARM"), ("alpine", "Alpine Linux"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"),
         ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro"), ("omaphone", "Omaphone"), ("omdroid", "Omdroid"),
     ];
@@ -140,6 +154,10 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
                     if i == 0 { vec![offer(orchard_flow::Channel::Stable), offer(orchard_flow::Channel::Dev)] } else { vec![offer(orchard_flow::Channel::Stable)] }
                 },
                 formerly: Vec::new(),
+                unavailable: orchard_flow::Unavailable {
+                    aarch64: None,
+                    armv7: (*id == "fedora").then(|| "Fedora has no 32-bit ARM version (Fedora 37 ended it).".to_owned()),
+                },
             },
             repository: format!("OrchardLinux/{id}"),
             tags: None,
@@ -153,8 +171,10 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
     // Events due at a time, in order.
     let mut due: Vec<(Instant, Event)> = Vec::new();
     let at = |secs: f32| Instant::now() + Duration::from_secs_f32(secs);
-    let mut flow = Flow { one_app, only_system: system, ..Flow::new() };
     let systems = demo_systems();
+    // The terminal's system, as the driver gives it.
+    let named = system.as_deref().filter(|_| !one_app).and_then(|id| crate::distributions::find(&systems, id)).map(|d| vec![d.system.clone()]).unwrap_or_default();
+    let mut flow = Flow { one_app, only_system: system, systems: named, ..Flow::new() };
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.

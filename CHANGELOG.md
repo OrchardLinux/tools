@@ -9,6 +9,23 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- A system that has no version for the device's kind of chip says so
+  before anything is downloaded: on a 32-bit iPhone or iPad, "Which
+  system?" shows it muted with its reason ("Fedora has no 32-bit ARM
+  version") and won't take it, and `orchard install NAME` stops with that
+  line.
+
+### Installer and launcher
+
+- A Fedora root (a release with `base = "rpm"`) gets Orchard's kernel as its
+  own rpm package, from the Orchard dnf repository, so its ordinary dnf
+  upgrade keeps the kernel current.
+- On a 32-bit device, a system without a 32-bit version is listed muted on
+  "Choose a system", with its reason, and can't be chosen; a link to such
+  a system stops on that device with the reason instead of installing.
+
 ## [0.4.16] - 2026-12-14
 
 ### Command line

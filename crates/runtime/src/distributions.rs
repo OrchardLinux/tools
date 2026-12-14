@@ -10,11 +10,15 @@
 //! the system had before (`formerly = ["minimal-linux"]`): a link, a script
 //! or `orchard install NAME` that gives one still finds the system, and its
 //! current `id` is what is shown and recorded from then on. No id, current
-//! or former, may name two systems.
+//! or former, may name two systems. An entry's `architectures` lists the
+//! ones it has (`["aarch64"]`; without it, both), and `unavailable` says
+//! why for each other one (`unavailable = { armv7 = "…" }`): the app and
+//! `orchard install` show it on such a device as not available, with that
+//! line, and never install it there.
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
-use orchard_flow::{Channel, Offer, Orchard, System};
+use orchard_flow::{Channel, Offer, Orchard, System, Unavailable};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -86,7 +90,8 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
         if channels.is_empty() {
             continue;
         }
-        out.push(Distribution { system: System { id, name, channels, formerly }, repository, tags, wordmark: text("wordmark").map(|w| w.trim().to_owned()) });
+        let unavailable = unavailable(row, &name).ok_or_else(|| format(&format!("{id}'s architectures is not a list of names")))?;
+        out.push(Distribution { system: System { id, name, channels, formerly, unavailable }, repository, tags, wordmark: text("wordmark").map(|w| w.trim().to_owned()) });
     }
     // Every id, current or former, names one system.
     let mut seen = std::collections::HashSet::new();
@@ -98,6 +103,19 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
         }
     }
     Ok(out)
+}
+
+/// Where an entry has no version: each architecture `architectures` leaves
+/// out, with its `unavailable` line, or one that says so where the list
+/// gives none (never silent). None: `architectures` is not a list of names.
+fn unavailable(row: &toml::Table, name: &str) -> Option<Unavailable> {
+    let Some(listed) = row.get("architectures") else { return Some(Unavailable::default()) };
+    let listed: Vec<&str> = listed.as_array()?.iter().map(toml::Value::as_str).collect::<Option<_>>()?;
+    let line = |architecture: &str, bits: &str| {
+        let given = row.get("unavailable").and_then(|u| u.get(architecture)).and_then(toml::Value::as_str).map(str::trim).filter(|l| !l.is_empty());
+        (!listed.contains(&architecture)).then(|| given.map_or_else(|| format!("{name} has no {bits} ARM version."), str::to_owned))
+    };
+    Some(Unavailable { aarch64: line("aarch64", "64-bit"), armv7: line("armv7", "32-bit") })
 }
 
 /// The system `id` names in the list: by its id, or one it had before.
@@ -211,6 +229,20 @@ name = "Minimal Alpine"
 repository = "OrchardLinux/alpine"
 channels = [{ name = "stable", orchard = "latest" }]
 "#;
+
+    #[test]
+    fn a_system_for_one_architecture_says_why_not_the_other() {
+        let fedora = "[[distribution]]\nid = \"fedora\"\nname = \"Fedora Remix\"\nrepository = \"OrchardLinux/fedora\"\n\
+            channels = [{ name = \"stable\" }]\narchitectures = [\"aarch64\"]\n";
+        let why = "Fedora has no 32-bit ARM version (Fedora 37 ended it).";
+        let list = parse(&format!("{LIST}{fedora}unavailable = {{ armv7 = \"{why}\" }}\n")).unwrap();
+        assert_eq!(list[0].system.unavailable, Unavailable::default(), "both, where it says nothing");
+        assert_eq!(list[2].system.unavailable, Unavailable { aarch64: None, armv7: Some(why.into()) });
+        // Without its line it still says so.
+        let list = parse(&format!("{LIST}{fedora}")).unwrap();
+        assert_eq!(list[2].system.unavailable.armv7.as_deref(), Some("Fedora Remix has no 32-bit ARM version."));
+        assert!(parse(&format!("{LIST}{}", fedora.replace("[\"aarch64\"]", "\"aarch64\""))).is_err());
+    }
 
     #[test]
     fn the_list_reads_in_its_order_with_channels_and_wordmark() {

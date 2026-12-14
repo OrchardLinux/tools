@@ -258,13 +258,27 @@ pub fn choose_system(installer: &Installer, selected: usize, channel: Channel, c
     // The system: a Select of orchard's list, or the one a link names.
     // As the Options dialog spaces its rows.
     next = next.gap(px(20.));
+    // A system the device can't install is in the list, muted, and says why.
+    let device = flow.state.device();
+    fn why_not<'a>(s: &'a orchard_flow::System, device: Option<&Device>) -> Option<&'a str> {
+        device.and_then(|d| s.unavailable_on(d))
+    }
     next = if flow.systems.len() == 1 {
         next.child(info_row("System", system.name.clone().into()))
     } else {
         let labels = flow.systems.iter().map(|s| SharedString::from(s.name.clone())).collect();
+        let off = flow.systems.iter().map(|s| why_not(s, device).is_some()).collect();
         let at = selected.min(flow.systems.len() - 1);
-        next.child(setting_row("System", div().child(crate::select::select("system", labels, at, true, |this, i| this.select(Event::SelectSystem(i)), installer, cx))))
+        next.child(setting_row("System", div().child(crate::select::select_some("system", labels, off, at, true, |this, i| this.select(Event::SelectSystem(i)), installer, cx))))
     };
+    if let Some(device) = device {
+        let (kind, _) = kind(device);
+        for s in flow.systems.iter() {
+            if let Some(why) = why_not(s, Some(device)) {
+                next = next.child(div().text_size(px(13.)).line_height(px(18.)).text_color(c(FAINT)).child(format!("{} isn't available for this {kind}: {why}", s.name)));
+            }
+        }
+    }
     // The selected system's channels, in the switch: two where it has both,
     // the one it has otherwise (every system has at least one).
     let choices = system.channels.iter().map(|o| (ch_id(o.channel), o.channel.label(), o.channel == channel, true, Event::SetChannel(o.channel))).collect();

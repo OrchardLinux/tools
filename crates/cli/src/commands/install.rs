@@ -539,25 +539,65 @@ fn named_system(args: &InstallArgs) -> Option<String> {
     (plain && !std::path::Path::new(source).exists()).then(|| source.to_owned())
 }
 
-/// orchard's list of systems, from ORCHARD's build. None where it can't be read.
-fn systems(global: &Global, orchard: &orchard_flow::Orchard) -> Option<Vec<orchard_runtime::distributions::Distribution>> {
+/// orchard's list of systems, from ORCHARD's build (the demo's own with
+/// --demo). None where it can't be read.
+fn systems(global: &Global, orchard: &orchard_flow::Orchard, demo: bool) -> Option<Vec<orchard_runtime::distributions::Distribution>> {
+    if demo {
+        return Some(orchard_runtime::demo::systems());
+    }
+    let executor = list_executor(global)?;
+    executor.set_orchard(orchard);
+    orchard_runtime::distributions::fetch(&executor).ok()
+}
+
+/// An executor that only reads (the list, the board data).
+fn list_executor(global: &Global) -> Option<orchard_runtime::exec::Executor> {
     let (tx, _rx) = mpsc::channel();
     let mut options = Options::new(App::Installer);
     options.data = global.data.clone();
     if let Some(cache) = &global.cache {
         options.cache = cache.clone();
     }
-    let executor = options.executor(tx).ok()?;
-    executor.set_orchard(orchard);
-    orchard_runtime::distributions::fetch(&executor).ok()
+    options.executor(tx).ok()
+}
+
+/// Whether the device to install on is a 32-bit board, where that is known
+/// before anything starts: a lone device (or the one named) that its boot
+/// ROM, iBoot or PongoOS names, or the demo's. None: not known until it is
+/// found (a device running iOS, none yet); the run stops then.
+fn device_arm(global: &Global, demo: bool) -> Option<bool> {
+    if demo {
+        return Some(orchard_runtime::demo::arm());
+    }
+    let listed = orchard_usb::list().ok()?;
+    let selector = global.device.selector(None);
+    let apple: Vec<&orchard_usb::Device> = listed.iter().filter(|d| orchard_usb::apple_device(d) && selector.matches(d)).collect();
+    let [one] = apple[..] else { return None };
+    let catalog = orchard_boards::catalog::Catalog::open(&list_executor(global)?.data().ok()?).ok()?;
+    let seen = orchard_runtime::identify(&catalog, one)?;
+    (!seen.device.board.is_empty()).then_some(seen.device.arm)
+}
+
+/// Why a system can't be installed on a device of this architecture, if it can't.
+fn unavailable_on(system: &orchard_flow::System, arm: Option<bool>) -> Option<&str> {
+    match arm? {
+        true => system.unavailable.armv7.as_deref(),
+        false => system.unavailable.aarch64.as_deref(),
+    }
 }
 
 /// The hint under a question's list.
 const PICK_HINT: &str = "↑ ↓ choose · Enter go on · Esc leave";
 
-/// The rows of "Which system?": each system's name, in the list's order.
-fn system_rows(list: &[orchard_runtime::distributions::Distribution]) -> Vec<Vec<Span>> {
-    list.iter().map(|d| vec![s(d.system.name.clone(), FG)]).collect()
+/// The rows of "Which system?": each system's name, in the list's order;
+/// one the device can't install muted, with why.
+fn system_rows(list: &[orchard_runtime::distributions::Distribution], arm: Option<bool>) -> Vec<Vec<Span>> {
+    list.iter()
+        .map(|d| match unavailable_on(&d.system, arm) {
+            Some(why) => vec![s(format!("{:<16}", d.system.name), MUTED), s(format!("not available: {why}"), MUTED)],
+            None => vec![s(d.system.name.clone(), FG)],
+        })
+        .collect()
 }
 
 /// The rows of "Which version of SYSTEM?": each channel, and what it is.
@@ -583,10 +623,12 @@ fn no_system_said(list: Option<&[orchard_runtime::distributions::Distribution]>)
 
 /// No system given: one of orchard's list (not empty), chosen at the
 /// terminal, its first marked. Err: the person left the list.
-fn choose_system(out: &mut Out, list: &[orchard_runtime::distributions::Distribution]) -> Result<String, ExitCode> {
+fn choose_system(out: &mut Out, list: &[orchard_runtime::distributions::Distribution], arm: Option<bool>) -> Result<String, ExitCode> {
     out.term.blank();
     out.heading("Which system?", None);
-    match out.term.pick(&system_rows(list), 0, PICK_HINT) {
+    let takes = |i: usize| unavailable_on(&list[i].system, arm).is_none();
+    let first = (0..list.len()).find(|&i| takes(i)).unwrap_or(0);
+    match out.term.pick_among(&system_rows(list, arm), first, PICK_HINT, takes) {
         Some(i) => Ok(list[i].system.id.clone()),
         None => {
             out.muted("Nothing was changed.");
@@ -1889,7 +1931,13 @@ impl Shared {
             State::Found { .. } => {
                 self.waiting.dfu = false;
             }
-            State::Unsupported { device } => {
+            State::Unsupported { device, not_for: Some(not_for) } => {
+                out.term.live(None);
+                out.fail(format!("{} isn't available for this {}", not_for.system, device.name));
+                out.muted(&not_for.why);
+                return Next::Exit(finish(out, Exit::Unsupported, "unavailable", &not_for.why));
+            }
+            State::Unsupported { device, .. } => {
                 out.term.live(None);
                 out.fail(format!("This {} isn't supported yet", device.name));
                 out.muted("Supported devices: https://github.com/OrchardLinux/orchard/blob/main/docs/compatibility.md");
@@ -1985,7 +2033,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // which never chooses a system, or no list) the run ends at once,
     // saying the names it takes.
     let unnamed = args.source.is_none() && args.index.is_none() && last_build().is_none();
-    let list = if unnamed { systems(global, &first.orchard).filter(|l| !l.is_empty()) } else { None };
+    let list = if unnamed { systems(global, &first.orchard, args.demo).filter(|l| !l.is_empty()) } else { None };
     let answers = match unnamed {
         false => answers(args),
         true if list.is_some() && super::term::interactive() && !global.json && !args.yes => answers_besides_index(args).map(|(password, pin)| (String::new(), password, pin)),
@@ -2053,8 +2101,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         }
     }
     catch_interrupts();
+    // A 32-bit device, where known now: a system without a 32-bit version
+    // is shown so, and isn't installed on it.
+    let arm = if named_system(args).is_some() || list.is_some() { device_arm(global, args.demo) } else { None };
     let named = match &list {
-        Some(list) => match choose_system(&mut out, list) {
+        Some(list) => match choose_system(&mut out, list, arm) {
             Ok(id) => Some(id),
             Err(code) => return code,
         },
@@ -2062,9 +2113,16 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     };
     // A system by its name: which of its channels, chosen where it has more than one.
     let list = match &named {
-        Some(_) if list.is_none() && args.channel.is_none() => systems(global, &first.orchard),
+        Some(_) if list.is_none() => systems(global, &first.orchard, args.demo),
         _ => list,
     };
+    // Not available for this device: said before anything is downloaded.
+    let not_for = named.as_deref().and_then(|id| list.as_deref().and_then(|l| orchard_runtime::distributions::find(l, id))).and_then(|d| Some((d.system.name.clone(), unavailable_on(&d.system, arm)?.to_owned())));
+    if let Some((name, why)) = not_for {
+        out.fail(format!("{name} isn't available for this device"));
+        out.muted(&why);
+        return finish(&mut out, Exit::Unsupported, "unavailable", &why);
+    }
     let system = match named {
         Some(id) => match which_channel(&mut out, args, &id, list.as_deref()) {
             Ok(channel) => Some((id, channel)),
@@ -4181,7 +4239,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "install", "omarchy-a"]).unwrap();
         let mut shared = Shared::new(App::Installer, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default() };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
         let account = Flow { state: State::CreateAccount { device: device.clone(), account: Account::default(), env: None, erase_approved: false, slow: false }, ..Flow::new() };
         shared.see(&mut out, &account);
         out.term.open_prompt(vec![s("  Password           ", SUB)], true);
@@ -4217,7 +4275,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "dfu", "enter"]).unwrap();
         let mut shared = Shared::new(App::Launcher, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default() };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
         let round = Flow {
             state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false },
             ..Flow::new()
@@ -4282,9 +4340,22 @@ channels = [{ name = "stable" }]
     #[test]
     fn without_a_system_the_list_is_offered_in_its_order() {
         // Each system's name as the list gives it, nothing else.
-        assert_eq!(texts(&system_rows(&listed())), ["Omarchy A", "Minimal Linux"]);
+        assert_eq!(texts(&system_rows(&listed(), None)), ["Omarchy A", "Minimal Linux"]);
         // A system's channels look alike: one row each, its first marked.
         assert_eq!(texts(&channel_rows(&listed()[0].system)), ["Stable   its latest release", "Dev      its newest build"]);
+    }
+
+    #[test]
+    fn a_system_without_a_32_bit_version_is_shown_so_on_a_32_bit_device() {
+        let mut list = listed();
+        list[1].system.unavailable.armv7 = Some("Fedora has no 32-bit ARM version (Fedora 37 ended it).".into());
+        assert_eq!(texts(&system_rows(&list, Some(true))), ["Omarchy A", "Minimal Linux   not available: Fedora has no 32-bit ARM version (Fedora 37 ended it)."]);
+        assert_eq!(system_rows(&list, Some(true))[1].iter().map(|(_, color)| *color).collect::<Vec<_>>(), [MUTED, MUTED]);
+        // A 64-bit device, or one not known yet: as any other.
+        assert_eq!(texts(&system_rows(&list, Some(false))), ["Omarchy A", "Minimal Linux"]);
+        assert_eq!(texts(&system_rows(&list, None)), ["Omarchy A", "Minimal Linux"]);
+        assert_eq!(unavailable_on(&list[1].system, Some(true)), Some("Fedora has no 32-bit ARM version (Fedora 37 ended it)."));
+        assert_eq!(unavailable_on(&list[1].system, None), None);
     }
 
     #[test]
@@ -4305,7 +4376,7 @@ channels = [{ name = "stable" }]
         let screen = Screen::default();
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         // No keys to answer it: left, nothing is installed.
-        assert!(choose_system(&mut out, &listed()).is_err());
+        assert!(choose_system(&mut out, &listed(), None).is_err());
         let shown = screen.take();
         assert!(shown.contains("Which system?") && shown.contains("Nothing was changed."), "{shown}");
         // The version question is the same list, left the same way.
@@ -4518,6 +4589,7 @@ channels = [{ name = "stable" }]
             support: Support::Supported,
             os: OsVersion::Unknown,
             routes: Routes::default(),
+            arm: false,
         };
         let options = FlowOptions { stop_in_dfu: true, ..Default::default() };
         // The install system: Orchard doesn't restart it, the buttons do.
@@ -4558,6 +4630,7 @@ channels = [{ name = "stable" }]
             support: orchard_flow::Support::Supported,
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
+            arm: false,
         };
         Run { device, phase }
     }

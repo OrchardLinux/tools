@@ -378,6 +378,12 @@ impl Term {
     /// its number) and Enter, starting at SELECTED; None when they leave
     /// (Esc, q) or without a terminal. The rows stay, the chosen one marked.
     pub fn pick(&mut self, rows: &[Vec<Span>], selected: usize, hint: &str) -> Option<usize> {
+        self.pick_among(rows, selected, hint, |_| true)
+    }
+
+    /// As [`Term::pick`], where only the rows `takes` accepts can be taken:
+    /// Enter on another one does nothing (its row says why).
+    pub fn pick_among(&mut self, rows: &[Vec<Span>], selected: usize, hint: &str, takes: impl Fn(usize) -> bool) -> Option<usize> {
         if !self.tty || rows.is_empty() {
             return None;
         }
@@ -421,7 +427,8 @@ impl Term {
             };
             match moved(at, rows.len(), key) {
                 Move::To(next) => at = next,
-                Move::Take(index) => break Some(index),
+                Move::Take(index) if takes(index) => break Some(index),
+                Move::Take(_) => {}
                 Move::Leave => break None,
             }
         };
