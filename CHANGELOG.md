@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-14
+
 ### Command line
 
 - The 2020 iPad Pros are named with their A12Z chip, not A12X.
