@@ -467,7 +467,10 @@ impl Engine {
         let Some(layer) = download::fetch(cache, &platform.layer, &go, &|_| {})? else { return Ok(None) };
         let layer = std::fs::read(layer)?;
         // Orchard's dev channel, as the desktop installer's default: the newest device support.
-        let package = match kernel_package::resolve(&release.base, &layer, true, None)? {
+        // Only a pacman package can be written into the root from outside it
+        // (finish.rs); an apk or dpkg root gets the layer's files.
+        let resolved = if release.base == "pacman" { kernel_package::resolve(&release.base, &layer, true, None)? } else { None };
+        let package = match resolved {
             Some(package) => {
                 self.say(&format!("kernel package {}", package.file));
                 let receipt = Receipt { url: package.url.clone(), bytes: package.bytes, sha256: package.sha256.clone(), expanded_bytes: None };
@@ -475,7 +478,7 @@ impl Engine {
                 Some(std::fs::read(path)?)
             }
             None => {
-                self.say("no kernel package is published for this platform; the layer's files go in as they are");
+                self.say("no kernel package for this platform and root; the layer's files go in as they are");
                 None
             }
         };

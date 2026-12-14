@@ -43,7 +43,7 @@ pub struct Release {
     pub ready: Option<String>,
     /// The boot entry's kernel command line, when the release sets one.
     pub cmdline: Option<String>,
-    /// The root's package manager (`pacman` or `apk`), for its kernel package.
+    /// The root's package manager (`pacman`, `apk` or `dpkg`), for its kernel package.
     pub base: String,
     /// The least space the system installs in, its root partition (`minimum_bytes`
     /// under `[install]`); the installer adds the boot partition. None: the

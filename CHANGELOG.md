@@ -17,6 +17,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   well; n0mahd), and makes the USB-C PHY's SRAM patch from the iPadOS
   kernel, without which their USB-C port runs at USB 2 speed only (from
   Paul Praschl's port).
+- A Debian root (a release with `base = "dpkg"`) gets orchard's kernel as
+  its own Debian package, from the Orchard apt repository, so its ordinary
+  apt upgrade keeps the kernel current.
 - Linux: on computers where gaster's setup never got a byte out before its
   abort ("before the abort 0 to 0 bytes went out", for as long as it ran),
   the wait before the abort now goes up by itself until bytes go out
