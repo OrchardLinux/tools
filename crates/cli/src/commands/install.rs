@@ -539,13 +539,8 @@ fn named_system(args: &InstallArgs) -> Option<String> {
     (plain && !std::path::Path::new(source).exists()).then(|| source.to_owned())
 }
 
-/// Which of a named system's channels: --channel, else asked where it has
-/// more than one (its first by default), else its first. None: the system
-/// isn't in orchard's list (the run says so when it starts).
-fn which_channel(out: &mut Out, global: &Global, args: &InstallArgs, system: &str, orchard: &orchard_flow::Orchard) -> Option<orchard_flow::Channel> {
-    if let Some(channel) = args.channel.as_deref().and_then(orchard_flow::Channel::parse) {
-        return Some(channel);
-    }
+/// orchard's list of systems, from ORCHARD's build. None where it can't be read.
+fn systems(global: &Global, orchard: &orchard_flow::Orchard) -> Option<Vec<orchard_runtime::distributions::Distribution>> {
     let (tx, _rx) = mpsc::channel();
     let mut options = Options::new(App::Installer);
     options.data = global.data.clone();
@@ -554,21 +549,76 @@ fn which_channel(out: &mut Out, global: &Global, args: &InstallArgs, system: &st
     }
     let executor = options.executor(tx).ok()?;
     executor.set_orchard(orchard);
-    let list = orchard_runtime::distributions::fetch(&executor).ok()?;
-    let system = orchard_runtime::distributions::find(&list, system)?.system.clone();
+    orchard_runtime::distributions::fetch(&executor).ok()
+}
+
+/// The hint under a question's list.
+const PICK_HINT: &str = "↑ ↓ choose · Enter go on · Esc leave";
+
+/// The rows of "Which system?": each system's name, in the list's order.
+fn system_rows(list: &[orchard_runtime::distributions::Distribution]) -> Vec<Vec<Span>> {
+    list.iter().map(|d| vec![s(d.system.name.clone(), FG)]).collect()
+}
+
+/// The rows of "Which version of SYSTEM?": each channel, and what it is.
+fn channel_rows(system: &orchard_flow::System) -> Vec<Vec<Span>> {
+    system
+        .channels
+        .iter()
+        .map(|offer| {
+            let what = if offer.channel.is_newest() { "its newest build" } else { "its latest release" };
+            vec![s(format!("{:<9}", offer.channel.label()), FG), s(what, MUTED)]
+        })
+        .collect()
+}
+
+/// What a run without a system says where it doesn't ask: the names to
+/// give, where orchard's list was read.
+fn no_system_said(list: Option<&[orchard_runtime::distributions::Distribution]>) -> String {
+    match list.filter(|l| !l.is_empty()) {
+        Some(list) => format!("Which system? orchard install NAME: {}", list.iter().map(|d| d.system.id.as_str()).collect::<Vec<_>>().join(", ")),
+        None => "Which system? orchard install NAME (a distribution's name, the URL of its release index, or a file)".to_owned(),
+    }
+}
+
+/// No system given: one of orchard's list (not empty), chosen at the
+/// terminal, its first marked. Err: the person left the list.
+fn choose_system(out: &mut Out, list: &[orchard_runtime::distributions::Distribution]) -> Result<String, ExitCode> {
+    out.term.blank();
+    out.heading("Which system?", None);
+    match out.term.pick(&system_rows(list), 0, PICK_HINT) {
+        Some(i) => Ok(list[i].system.id.clone()),
+        None => {
+            out.muted("Nothing was changed.");
+            Err(finish(out, Exit::Interrupted, "interrupted", "left the choice"))
+        }
+    }
+}
+
+/// Which of a named system's channels: --channel, else chosen where it has
+/// more than one (its first marked), else its first. Ok(None): the system
+/// isn't in orchard's list (the run says so when it starts). Err: the
+/// person left the question.
+fn which_channel(out: &mut Out, args: &InstallArgs, system: &str, list: Option<&[orchard_runtime::distributions::Distribution]>) -> Result<Option<orchard_flow::Channel>, ExitCode> {
+    if let Some(channel) = args.channel.as_deref().and_then(orchard_flow::Channel::parse) {
+        return Ok(Some(channel));
+    }
+    let Some(system) = list.and_then(|l| orchard_runtime::distributions::find(l, system)).map(|d| &d.system) else {
+        return Ok(None);
+    };
     let first = system.pick(None);
     if system.channels.len() < 2 || !out.term.tty || out.json {
-        return Some(first);
+        return Ok(Some(first));
     }
-    let mut prompt = vec![s(format!("  Which version of {}? ", system.name), FG)];
-    for (i, offer) in system.channels.iter().enumerate() {
-        prompt.push(s(format!("{}", i + 1), BLUE));
-        prompt.push(s(format!(" {}  ", offer.channel.label()), MUTED));
+    out.term.blank();
+    out.heading(format!("Which version of {}?", system.name), None);
+    match out.term.pick(&channel_rows(system), 0, PICK_HINT) {
+        Some(i) => Ok(Some(system.channels[i].channel)),
+        None => {
+            out.muted("Nothing was changed.");
+            Err(finish(out, Exit::Interrupted, "interrupted", "left the choice"))
+        }
     }
-    prompt.push(s("[1] ", MUTED));
-    let answer = out.term.ask(prompt, false).unwrap_or_default();
-    let picked = answer.trim().parse::<usize>().ok().and_then(|n| system.channels.get(n.wrapping_sub(1))).map(|o| o.channel);
-    Some(picked.unwrap_or(first))
 }
 
 /// The distribution's release index for SOURCE: a URL or file as it is, else
@@ -1875,7 +1925,7 @@ fn answers(args: &InstallArgs) -> Result<(String, Option<String>, Option<String>
     }
     let given = args.index.as_deref().or(args.source.as_deref()).map(index_for);
     let Some(index) = given.or_else(last_build) else {
-        return wrong("Which system? orchard install NAME (a distribution's name, the URL of its release index, or a file)", "no distribution given");
+        return wrong(&no_system_said(None), "no distribution given");
     };
     answers_besides_index(args).map(|(password, pin)| (index, password, pin))
 }
@@ -1927,7 +1977,20 @@ fn local_install_tools(tools: &orchard_build::install_tools::InstallTools) -> (b
 }
 
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
-    let answers = answers(args);
+    // The orchard given, from the start (Options sent later can't change it).
+    let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
+    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
+    // No system given: one of orchard's list, chosen once the terminal is
+    // ours (below). Where it can't be asked (no terminal, --json, --yes,
+    // which never chooses a system, or no list) the run ends at once,
+    // saying the names it takes.
+    let unnamed = args.source.is_none() && args.index.is_none() && last_build().is_none();
+    let list = if unnamed { systems(global, &first.orchard).filter(|l| !l.is_empty()) } else { None };
+    let answers = match unnamed {
+        false => answers(args),
+        true if list.is_some() && super::term::interactive() && !global.json && !args.yes => answers_besides_index(args).map(|(password, pin)| (String::new(), password, pin)),
+        true => Err((no_system_said(list.as_deref()), "no distribution given".to_owned())),
+    };
     let tools_from = install_tools_from(args.install_tools, args.kernel.is_some(), global.data.as_deref());
     // A kernel of the person's own, and install tools from a checkout, are
     // built before the terminal is taken over: the recipes print to stderr
@@ -1990,14 +2053,25 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         }
     }
     catch_interrupts();
-    // The orchard given, from the start (Options sent later can't change it).
-    let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
-    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
-    // A system by its name: which of its channels, asked where it has more than one.
-    let system = named_system(args).map(|id| {
-        let channel = which_channel(&mut out, global, args, &id, &first.orchard);
-        (id, channel)
-    });
+    let named = match &list {
+        Some(list) => match choose_system(&mut out, list) {
+            Ok(id) => Some(id),
+            Err(code) => return code,
+        },
+        None => named_system(args),
+    };
+    // A system by its name: which of its channels, chosen where it has more than one.
+    let list = match &named {
+        Some(_) if list.is_none() && args.channel.is_none() => systems(global, &first.orchard),
+        _ => list,
+    };
+    let system = match named {
+        Some(id) => match which_channel(&mut out, args, &id, list.as_deref()) {
+            Ok(channel) => Some((id, channel)),
+            Err(code) => return code,
+        },
+        None => None,
+    };
     out.term.live_restart(vec![s("Reading the release", SUB)]);
     // --disk: the file, and how a taken name is settled (asked here when neither flag says).
     let (disk_answers, answers) = mpsc::channel();
@@ -4180,6 +4254,69 @@ mod tests {
         assert_eq!(platform.layer.url, "file:///cache/work/platform-layer/apple-a12-k/platform-apple-a12.tar.gz");
         assert_eq!((platform.layer.bytes, platform.layer.expanded_bytes), (40, Some(90)));
         assert_eq!(platform.layer.sha256, layer.sha256);
+    }
+
+    fn listed() -> Vec<orchard_runtime::distributions::Distribution> {
+        orchard_runtime::distributions::parse(
+            r#"
+schema = 1
+[[distribution]]
+id = "omarchy-a"
+name = "Omarchy A"
+repository = "OrchardLinux/omarchy-a"
+channels = [{ name = "stable" }, { name = "dev" }]
+[[distribution]]
+id = "minimal-linux"
+name = "Minimal Linux"
+repository = "OrchardLinux/distributions"
+channels = [{ name = "stable" }]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn texts(rows: &[Vec<Span>]) -> Vec<String> {
+        rows.iter().map(|row| row.iter().map(|(text, _)| text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn without_a_system_the_list_is_offered_in_its_order() {
+        // Each system's name as the list gives it, nothing else.
+        assert_eq!(texts(&system_rows(&listed())), ["Omarchy A", "Minimal Linux"]);
+        // A system's channels look alike: one row each, its first marked.
+        assert_eq!(texts(&channel_rows(&listed()[0].system)), ["Stable   its latest release", "Dev      its newest build"]);
+    }
+
+    #[test]
+    fn without_a_system_and_no_one_to_ask_the_names_are_said() {
+        assert_eq!(no_system_said(Some(&listed())), "Which system? orchard install NAME: omarchy-a, minimal-linux");
+        // No list: what to give instead.
+        let unread = "Which system? orchard install NAME (a distribution's name, the URL of its release index, or a file)";
+        assert_eq!(no_system_said(None), unread);
+        assert_eq!(no_system_said(Some(&[])), unread);
+    }
+
+    #[test]
+    fn leaving_the_system_list_ends_the_run() {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            return; // the list would wait for keys here
+        }
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        // No keys to answer it: left, nothing is installed.
+        assert!(choose_system(&mut out, &listed()).is_err());
+        let shown = screen.take();
+        assert!(shown.contains("Which system?") && shown.contains("Nothing was changed."), "{shown}");
+        // The version question is the same list, left the same way.
+        assert!(which_channel(&mut out, &install_args(&["omarchy-a"]).unwrap(), "omarchy-a", Some(&listed())).is_err());
+        assert!(screen.take().contains("Which version of Omarchy A?"));
+        // One channel, or --channel: nothing asked.
+        assert_eq!(which_channel(&mut out, &install_args(&["minimal-linux"]).unwrap(), "minimal-linux", Some(&listed())).ok(), Some(Some(orchard_flow::Channel::Stable)));
+        assert_eq!(which_channel(&mut out, &install_args(&["omarchy-a", "--channel", "dev"]).unwrap(), "omarchy-a", None).ok(), Some(Some(orchard_flow::Channel::Dev)));
+        // Not in the list: the run says so when it starts.
+        assert_eq!(which_channel(&mut out, &install_args(&["other"]).unwrap(), "other", Some(&listed())).ok(), Some(None));
+        assert!(!screen.take().contains("Which"));
     }
 
     #[test]

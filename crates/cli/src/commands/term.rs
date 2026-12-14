@@ -68,6 +68,12 @@ pub fn bar(filled: usize, width: usize) -> Vec<Span> {
 
 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// Whether a person is at the run: stdin and stderr are a terminal (what
+/// `Term::new` takes as its `tty`).
+pub fn interactive() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stderr()) && std::io::IsTerminal::is_terminal(&std::io::stdin())
+}
+
 pub struct Term {
     /// The terminal, kept aside before stderr went to the log.
     out: Box<dyn Write + Send>,
@@ -94,7 +100,7 @@ impl Term {
     /// Takes over stderr: the runtime's messages go to LOG (or are dropped),
     /// this writes to the terminal it had.
     pub fn new(log: Option<&std::path::Path>) -> Term {
-        let tty = std::io::IsTerminal::is_terminal(&std::io::stderr()) && std::io::IsTerminal::is_terminal(&std::io::stdin());
+        let tty = interactive();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
         // SAFETY: duplicates fd 2 for our own use, then points fd 2 at the log.
         let out = unsafe { File::from_raw_fd(libc::dup(2)) };
