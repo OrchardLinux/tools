@@ -14,6 +14,7 @@ fn ipad(version: &str) -> Device {
         sequence: Sequence::HomePower,
         support: Support::Supported,
         os: OsVersion::Exact(v(version)),
+        arm: false,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },

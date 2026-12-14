@@ -744,6 +744,20 @@ fn unsupported(device: &Device, cx: &mut Context<Installer>) -> Div {
     column().child(header).child(div().w(px(342.)).flex().flex_col().gap(px(10.)).child(paragraph(leave)).child(link))
 }
 
+/// The system to install isn't available for this device (a link's
+/// system): its name, and the list's reason.
+fn not_available(device: &Device, not_for: &orchard_flow::NotFor) -> Div {
+    let (name, _) = kind(device);
+    let header = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .w_full()
+        .child(title(format!("{} isn't available for this {name}", not_for.system)))
+        .child(model_line(device, "not available", RED));
+    column().child(header).child(div().w(px(342.)).flex().flex_col().gap(px(10.)).child(paragraph(not_for.why.clone())))
+}
+
 /// Where the supported devices are listed.
 const SUPPORTED_DEVICES: &str = "https://github.com/OrchardLinux/orchard/blob/main/docs/compatibility.md";
 
@@ -1212,7 +1226,8 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
                 .when(locked, |d| d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Unlock your iPad and tap Trust."))))
                 .into_any_element()
         }
-        (State::Unsupported { device }, _) => unsupported(device, cx).into_any_element(),
+        (State::Unsupported { device, not_for: Some(not_for) }, _) => not_available(device, not_for).into_any_element(),
+        (State::Unsupported { device, not_for: None }, _) => unsupported(device, cx).into_any_element(),
         (State::Several { devices }, _) => {
             let rows: Vec<(String, String)> = devices.iter().map(|s| (s.device.name.clone(), mode_word(s.mode).unwrap_or(self::kind(&s.device).1).to_owned())).collect();
             several(&rows, installer.app, None, installer.started.elapsed().as_secs_f32()).into_any_element()
