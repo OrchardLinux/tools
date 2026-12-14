@@ -132,14 +132,30 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
 
     say("Sending the patched iBSS");
     let mut dfu = session.dfu()?;
-    dfu.send(pack::file(&images, "ibss.img4")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+    let sent = dfu.send(pack::file(&images, "ibss.img4")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error);
     drop(dfu);
+    // The boot ROM can have taken the iBSS while the answer to the upload's
+    // end got lost (a Mac's "not responding", 0xe00002ed): then the iBSS
+    // runs, and only what shows up on USB says so. The error stands when it
+    // does not show up.
+    let unconfirmed = match sent {
+        Ok(()) => false,
+        Err(e) => {
+            say(&format!("The upload's end was not confirmed ({}); looking whether the iBSS runs", e.message));
+            if !runs_after_unconfirmed(session, two_stage) {
+                return Err(e);
+            }
+            say("The iBSS runs: going on");
+            true
+        }
+    };
 
     if two_stage {
         // The iBSS shows up in DFU mode again, without the boot ROM's mark,
         // and takes the iBEC as an ordinary upload.
         say("Waiting for the iBSS");
-        if let Some(mark) = &session.wait_again(Duration::from_secs(30))?.identity.pwned {
+        let back = if unconfirmed { session.wait_for(Mode::Dfu, Duration::from_secs(30))? } else { session.wait_again(Duration::from_secs(30))? };
+        if let Some(mark) = &back.identity.pwned {
             return Err(fail(format!("the boot ROM is back (marked {mark}); the iBSS did not start")));
         }
         say("Sending the patched iBEC");
@@ -149,6 +165,22 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
     }
 
     restore_kernel(session, &restore, &mut say)
+}
+
+/// After an iBSS upload whose end was not confirmed: whether the iBSS shows
+/// up anyway within half a minute, as it does when it runs: in DFU mode
+/// without the boot ROM's mark where an iBEC follows, else in recovery mode
+/// (the patched iBoot).
+fn runs_after_unconfirmed(session: &mut Session<Host>, two_stage: bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(30);
+    let wanted = if two_stage { Mode::Dfu } else { Mode::Recovery };
+    while Instant::now() < until {
+        if session.wait_for(wanted, Duration::from_secs(1)).is_ok_and(|d| !two_stage || d.identity.pwned.is_none()) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
 }
 
 /// gaster leaves the boot ROM mid-transfer; the iBSS needs a fresh DFU
@@ -172,7 +204,14 @@ fn fresh_dfu_after_gaster(session: &mut Session<Host>, say: &mut dyn FnMut(&str)
                 let cleared = dfu.clear_status(session.timeout(Duration::from_secs(10))?);
                 match after_clear(&cleared) {
                     AfterClear::Reset => {
-                        dfu.reset().map_err(usb::error)?;
+                        // The clear was taken: that is what ends the old
+                        // session. A reset the device no longer takes (it has
+                        // left for its new session already: errno 22 on Linux)
+                        // changes nothing; wait_marked below tells whether the
+                        // boot ROM is back.
+                        if let Err(e) = dfu.reset() {
+                            say(&format!("The USB reset after the DFU clear was not taken ({e}); going on"));
+                        }
                         break;
                     }
                     // Leaving mid-transfer can also end it with a protocol error
