@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-14
+
 ### Command line
 
 - **Boot Test** (`orchard boot-test`): a window that runs a boot chain by
