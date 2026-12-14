@@ -127,7 +127,11 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
         return Ok(Entries { file: path.display().to_string(), made_for: boot.record.clone(), entries }.into());
     }
 
-    // The device, in DFU mode, as `orchard run` takes it.
+    // The device, in DFU mode, as `orchard run` takes it: one running iOS
+    // is guided there first, and a jailbroken 32-bit one goes into kDFU from
+    // its own iOS, as install and launch take it.
+    args.kdfu.apply().map_err(|e| Error::new(Code::InvalidInput, e))?;
+    super::run::guide_first(global, args.wait, !args.kdfu.no_kloader)?;
     let wait = match args.wait {
         0 => Duration::from_secs(u64::MAX / 4),
         s => Duration::from_secs(s),
