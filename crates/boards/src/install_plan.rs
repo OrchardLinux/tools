@@ -617,7 +617,7 @@ pub fn whole_disk(layout: &Layout) -> Result<(Layout, Vec<Value>)> {
             _ => free.push(Free { start, blocks }),
         }
     }
-    Ok((Layout { disk: layout.disk.clone(), partitions: Vec::new(), free }, erase))
+    Ok((Layout { disk: layout.disk.clone(), partitions: Vec::new(), free, unusable: Vec::new() }, erase))
 }
 
 /// Sizes of what is written, as the release states them.
