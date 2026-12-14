@@ -176,3 +176,15 @@ fn no_wait_parses() {
     assert!(args(&["--no-wait"]).no_wait);
     assert!(!args(&[]).no_wait);
 }
+
+#[test]
+fn a_device_running_ios_is_taken_into_dfu_mode_first() {
+    let device = |mode| Device { mode, system: None, location: "1".into(), address: 1, product: None, identity: Default::default(), approval_pending: false };
+    // iOS (a jailbroken 32-bit board goes into kDFU from there) and recovery mode.
+    assert!(elsewhere(&[device(Mode::Normal)]));
+    assert!(elsewhere(&[device(Mode::Recovery)]));
+    // Already in DFU mode, or nothing Orchard takes there: only waited for.
+    assert!(!elsewhere(&[device(Mode::Dfu)]));
+    assert!(!elsewhere(&[device(Mode::Linux)]), "a Linux that isn't ours");
+    assert!(!elsewhere(&[]));
+}

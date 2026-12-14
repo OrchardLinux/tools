@@ -244,16 +244,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     // The one device in DFU mode, and the board its chip and board numbers name.
     // A session follows it from here on, at its port, with its lock.
-    // A device on USB that isn't in DFU mode yet: guided there first, as
-    // `orchard dfu enter` (on a terminal; JSON and scripts keep waiting).
-    if !global.json && std::io::IsTerminal::is_terminal(&std::io::stdout()) && find(global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
-        let other = orchard_usb::list().map_err(usb::error)?.iter().any(|d| {
-            matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some())
-        });
-        if other && !super::install::guide_to_dfu(global, args.wait).0 {
-            return Err(Error::new(Code::NoDevice, "the device did not reach DFU mode"));
-        }
-    }
+    guide_first(global, args.wait, true)?;
     let found = find(global, Duration::from_secs(args.wait))?;
     // Where a board enters the boot ROM, the person brings the device into
     // pwned DFU mode; run waits for that, as install and launch do.
@@ -720,6 +711,27 @@ fn call(proxy: &mut Box<dyn M1n1Proxy>, deadline: &Deadline, operation: u64, arg
 
 /// The one device in DFU mode that --ecid and --location leave, waited for
 /// up to `wait`.
+/// A device on USB that isn't in DFU mode yet is guided there first, as
+/// `orchard dfu enter` does it (on a terminal; JSON and scripts keep
+/// waiting): iOS into recovery mode, then the button steps; a jailbroken
+/// 32-bit board whose data enters by `kdfu` goes into kDFU from its own iOS
+/// (kloader), unless `kloader` is off.
+pub(crate) fn guide_first(global: &Global, wait: u64, kloader: bool) -> Result<()> {
+    if global.json || !std::io::IsTerminal::is_terminal(&std::io::stdout()) || !find(global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
+        return Ok(());
+    }
+    if elsewhere(&orchard_usb::list().map_err(usb::error)?) && !super::install::guide_to_dfu(global, wait, kloader).0 {
+        return Err(Error::new(Code::NoDevice, "the device did not reach DFU mode"));
+    }
+    Ok(())
+}
+
+/// Whether a device on USB runs something Orchard takes into DFU mode from:
+/// iOS, recovery mode, or a system of ours.
+fn elsewhere(devices: &[Device]) -> bool {
+    devices.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some()))
+}
+
 pub(crate) fn find(global: &Global, wait: Duration) -> Result<Device> {
     let until = Instant::now() + wait;
     loop {

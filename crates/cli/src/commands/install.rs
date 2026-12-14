@@ -217,7 +217,7 @@ pub struct KdfuFlags {
 
 impl KdfuFlags {
     /// Hands the flags to the runtime.
-    fn apply(&self) -> Result<(), String> {
+    pub(crate) fn apply(&self) -> Result<(), String> {
         use orchard_runtime::kloader;
         if let Some(path) = &self.kloader {
             let Some(file) = kloader::binary_at(path) else {
@@ -3910,14 +3910,16 @@ fn back_to_ios(global: &Global, ecid: &str) -> Option<&'static str> {
 /// mode by itself, then the guided button steps), ending there without
 /// starting anything.
 pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
-    guide_to_dfu(global, wait).1
+    guide_to_dfu(global, wait, true).1
 }
 
-/// The guided way into DFU mode; true when the device got there.
-pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
+/// The guided way into DFU mode; true when the device got there. A board
+/// that enters kDFU from its own jailbroken iOS goes there as install and
+/// launch take it (kloader over SSH), unless `kloader` is off.
+pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -3976,6 +3978,11 @@ pub(crate) fn guide_to_dfu(global: &Global, wait: u64) -> (bool, ExitCode) {
             }
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
             State::DfuAgain { device, why, .. } => shared.dfu_again(&mut out, &flow, device, *why, "", wait, first),
+            State::EnteringKdfu { .. } | State::KdfuPassword { .. } => {
+                if let Some(code) = shared.kdfu(&mut out, &flow.state, &flow.start_log, first, &send) {
+                    return (false, code);
+                }
+            }
             _ => {}
         }
     }

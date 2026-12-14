@@ -545,7 +545,11 @@ impl<O: Observer> Driver<O> {
                 Effect::EnterKdfu { ref id, ref password } => {
                     let (udid, board) = (self.udids.get(id).cloned(), next.state.device().map(|d| d.board.clone()));
                     let ecid = id.0.clone();
-                    let purpose = if self.app == App::Launcher { crate::ibss::ArmUse::Launch } else { crate::ibss::ArmUse::Install };
+                    // Into DFU mode only (`orchard dfu enter`, `run`,
+                    // `launch --disk`): nothing starts the installed system's
+                    // entries, so any m1n1 that starts on the board will do.
+                    let launches = self.app == App::Launcher && !next.options.stop_in_dfu;
+                    let purpose = if launches { crate::ibss::ArmUse::Launch } else { crate::ibss::ArmUse::Install };
                     let (executor, events, password) = (self.executor.clone(), self.events.clone(), password.clone());
                     std::thread::spawn(move || {
                         let (Some(udid), Some(board)) = (udid, board) else {

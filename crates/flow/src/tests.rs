@@ -2779,6 +2779,27 @@ fn a_kdfu_board_in_ios_is_installed_through_kdfu_without_a_board() {
 }
 
 #[test]
+fn into_dfu_mode_only_takes_a_kdfu_board_into_kdfu_from_ios() {
+    // `orchard dfu enter`, `run` and `launch --disk` stop in DFU mode: a
+    // jailbroken 32-bit board gets there through kDFU, as install and launch
+    // take it, and nothing starts.
+    let phone = n42();
+    let options = Options { stop_in_dfu: true, ..Options::default() };
+    let ctx = Ctx { options: options.clone(), at: Some(UsbMode::Normal), ..Ctx::default() };
+    let (s, e) = update_with(App::Launcher, &ctx, State::Found { device: phone.clone(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, Event::Continue);
+    assert_eq!(e, vec![Effect::EnterKdfu { id: phone.id.clone(), password: None }]);
+    assert_eq!(s, entering(phone.clone()));
+    let ctx = Ctx { options: options.clone(), at: Some(UsbMode::PwnedDfu), ..Ctx::default() };
+    let (s, e) = update_with(App::Launcher, &ctx, s, seen(phone.clone(), UsbMode::PwnedDfu));
+    assert!(e.is_empty(), "{e:?}");
+    assert!(matches!(s, State::Found { mode: UsbMode::Dfu, .. }), "{s:?}");
+    // kloader off: left to the person, as before.
+    let ctx = Ctx { options: Options { kloader: false, ..options }, at: Some(UsbMode::Normal), ..Ctx::default() };
+    let (_, e) = update_with(App::Launcher, &ctx, State::Found { device: phone.clone(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, Event::Continue);
+    assert!(!e.iter().any(|e| matches!(e, Effect::EnterKdfu { .. })), "{e:?}");
+}
+
+#[test]
 fn kdfu_off_in_the_options_leaves_the_board_to_the_user() {
     let ctx = Ctx { options: Options { kloader: false, ..Options::default() }, at: Some(UsbMode::Normal), ..Ctx::default() };
     let (s, e) = update_with(App::Launcher, &ctx, State::Found { device: n42(), mode: UsbMode::Normal, confirm_skip: false, restart: false }, Event::Continue);

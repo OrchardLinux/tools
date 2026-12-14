@@ -18,6 +18,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   stops with the reason.
 - install.sh names Minimal Alpine by its id, `alpine`, in its hint
   (`orchard install alpine`).
+- `orchard launch` puts a jailbroken 32-bit device into kDFU by itself, as
+  install does.
 
 ### Installer and launcher
 
