@@ -32,6 +32,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   boards is read straight from Apple's iOS 8 or 9 restore file, about 50 MB
   of 1.8 GB for an iPad, with the keys the board data publishes. `orchard fw
   ls`, `cat` and `build` read these images too (tools#306 with orchard#833).
+- `orchard launch --disk` on a 32-bit device (iPad 2, iPad 3, iPad mini 1,
+  iPhone 5) brings up the USB disk: it uses the device's own 32-bit install
+  tools from the configured Orchard build (tlconde, tools#301).
 
 ### Installer and launcher
 
