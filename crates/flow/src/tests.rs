@@ -2953,7 +2953,18 @@ fn fedora() -> System {
     }
 }
 
-const FEDORA_WHY: &str = "Fedora has no 32-bit ARM version (Fedora 37 ended it).";
+const FEDORA_WHY: &str = "Fedora has no 32-bit ARM version.";
+
+#[test]
+fn a_list_tags_a_system_by_the_architecture_it_has() {
+    let fedora = fedora().unavailable;
+    assert_eq!((fedora.tag(true), fedora.tag(false)), (Some("64-bit only"), None));
+    let old = Unavailable { aarch64: Some("x".into()), armv7: None };
+    assert_eq!((old.tag(false), old.tag(true)), (Some("32-bit only"), None));
+    let none = Unavailable { aarch64: Some("x".into()), armv7: Some("y".into()) };
+    assert_eq!(none.tag(true), Some("not available"));
+    assert_eq!(Unavailable::default().tag(true), None);
+}
 
 fn run_flow(mut flow: Flow, events: Vec<Event>) -> (Flow, Vec<Effect>) {
     let mut effects = Vec::new();

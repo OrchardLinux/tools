@@ -59,20 +59,25 @@ pub fn select(
     select_some(id, labels, Vec::new(), selected, enabled, pick, installer, cx)
 }
 
-/// A Select whose choices marked in `off` are shown muted and can't be
-/// taken (the screen says why beside it).
+/// A Select whose choices with a tag in `off` (`64-bit only`) are shown
+/// muted, with their tag, and can't be taken.
 #[allow(clippy::too_many_arguments)]
 pub fn select_some(
     id: &'static str,
     labels: Vec<SharedString>,
-    off: Vec<bool>,
+    off: Vec<Option<SharedString>>,
     selected: usize,
     enabled: bool,
     pick: impl Fn(&mut Installer, usize) + 'static,
     installer: &Installer,
     cx: &mut Context<Installer>,
 ) -> AnyElement {
-    let is_off = Rc::new(move |i: usize| off.get(i).copied().unwrap_or(false));
+    let tag_of = |i: usize| off.get(i).cloned().flatten();
+    let tags: Vec<Option<SharedString>> = (0..labels.len()).map(tag_of).collect();
+    let is_off = Rc::new({
+        let tags = tags.clone();
+        move |i: usize| tags.get(i).is_some_and(Option::is_some)
+    });
     let pick: Pick = Rc::new(pick);
     let count = labels.len();
     let open = installer.select_open.filter(|o| o.id == id).map(|o| o.highlight);
@@ -80,8 +85,13 @@ pub fn select_some(
     // Select is as wide as its widest choice in the menu, where the check
     // and the menu's inset take MENU_EXTRA more than the Select gives.
     let mut value = div().flex().flex_col().child(div().child(labels.get(selected).cloned().unwrap_or_default()));
-    for label in &labels {
-        value = value.child(div().h(px(0.)).overflow_hidden().whitespace_nowrap().pl(px(MENU_EXTRA)).child(label.clone()));
+    for (label, tag) in labels.iter().zip(&tags) {
+        // A tagged choice is as wide as its name and its tag in the menu.
+        let shown: SharedString = match tag {
+            Some(tag) => format!("{label}   {tag}").into(),
+            None => label.clone(),
+        };
+        value = value.child(div().h(px(0.)).overflow_hidden().whitespace_nowrap().pl(px(MENU_EXTRA)).child(shown));
     }
     let mut trigger = div()
         .id(id)
@@ -176,6 +186,9 @@ pub fn select_some(
                 .whitespace_nowrap()
                 .child(check.flex_none())
                 .child(div().flex_1().min_w(px(0.)).truncate().child(label));
+            if let Some(tag) = tags[i].clone() {
+                row = row.child(div().flex_none().child(tag));
+            }
             row = match (current, off) {
                 (_, true) => row.text_color(c(MUTED)),
                 (true, false) => row.text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD),
