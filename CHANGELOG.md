@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- Linux: on computers where gaster's setup never got a byte out before its
+  abort ("before the abort 0 to 0 bytes went out", for as long as it ran),
+  the wait before the abort now goes up by itself until bytes go out
+  (worker 0.1.5; orchard#236, #412).
 - A start by the iBSS route no longer ends with "DFU reset: failed to reset
   device (errno 22)" when the device has already left for its new DFU
   session after the clear (photonxor, orchard#236), nor, on a Mac, with
