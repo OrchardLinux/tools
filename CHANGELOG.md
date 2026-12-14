@@ -20,6 +20,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   (`orchard install alpine`).
 - `orchard launch` puts a jailbroken 32-bit device into kDFU by itself, as
   install does.
+- Installing onto an iPad's existing LwVM Linux partition no longer fails
+  with "the minimum root size is not LwVM-block aligned".
 
 ### Installer and launcher
 
