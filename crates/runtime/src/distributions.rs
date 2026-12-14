@@ -175,7 +175,7 @@ wordmark = '''
 '''
 [[distribution]]
 id = "minimal-linux"
-name = "Minimal Linux"
+name = "Minimal Alpine"
 repository = "OrchardLinux/alpine"
 channels = [{ name = "stable", orchard = "latest" }]
 "#;

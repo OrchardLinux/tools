@@ -9,6 +9,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- The app lists Minimal Linux by its name, Minimal Alpine.
+
 ## [0.4.15] - 2026-12-14
 
 ### Command line
