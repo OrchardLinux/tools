@@ -1,17 +1,19 @@
 //! Files from a firmware archive (IPSW): its own members, or files inside
 //! the filesystem of one of its disk images.
-use super::apfs::{Container, OpenFile};
+use super::apfs::{self, Container};
 use super::archive::Archive;
 use super::disk_image::DiskImage;
-use crate::catalog::{Board, Catalog, Input, Ipsw, Kind, Location, Recipe};
+use super::encrypted_image::Encrypted;
+use super::hfs;
+use crate::catalog::{Board, Catalog, Input, Ipsw, Kind, Location, PublicKey, Recipe};
 use orchard_cache::http::Http;
 use orchard_cache::source::{FileSource, Paged, Slice, Source};
 use orchard_cache::store::{sha256, Key, Store};
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::apfs::DirEntry;
 use orchard_formats::build_manifest::{Identity, Manifest};
-use orchard_formats::{img3, kernelcache, udif};
-use std::collections::hash_map::{Entry, HashMap};
+use orchard_formats::{encrcdsa, img3, kernelcache, udif};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -66,7 +68,11 @@ impl Target {
     pub fn open(&self) -> Result<Firmware> {
         match self {
             Target::Location(location) => Firmware::open(location),
-            Target::Board { recipe, .. } => Firmware::open_recipe(recipe),
+            Target::Board { board, recipe } => {
+                let mut firmware = Firmware::open_recipe(recipe)?;
+                firmware.add_keys(public_keys(board, recipe, &recipe.ipsw));
+                Ok(firmware)
+            }
         }
     }
 
@@ -136,14 +142,11 @@ impl<'a> Inputs<'a> {
                 }
             }
         }
-        let ipsw = &self.recipe.ipsw;
-        let firmware = match self.firmware.entry(ipsw.url.clone()) {
-            Entry::Occupied(f) => f.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Firmware::open_ipsw(ipsw)?),
-        };
+        let (board, recipe) = (self.board, self.recipe);
+        let firmware = self.firmware(&recipe.ipsw)?;
         let class = firmware
             .manifest
-            .identity_for(self.board.chip, self.board.board)?
+            .identity_for(board.chip, board.board)?
             .device_class
             .clone();
         let at = ImagePath {
@@ -158,6 +161,17 @@ impl<'a> Inputs<'a> {
             .into_iter()
             .map(|file| Paged::new(file, PAGE, PAGES))
             .collect())
+    }
+
+    /// The opened firmware of `ipsw`, with the keys the recipe and the
+    /// board's data publish for it.
+    fn firmware(&mut self, ipsw: &Ipsw) -> Result<&mut Firmware> {
+        if !self.firmware.contains_key(&ipsw.url) {
+            let mut firmware = Firmware::open_ipsw(ipsw)?;
+            firmware.add_keys(public_keys(self.board, self.recipe, ipsw));
+            self.firmware.insert(ipsw.url.clone(), firmware);
+        }
+        Ok(self.firmware.get_mut(&ipsw.url).expect("just inserted"))
     }
 
     fn input(&self, name: &str) -> Result<&'a Input> {
@@ -211,11 +225,8 @@ impl<'a> Inputs<'a> {
                 cached: true,
             });
         }
-        let firmware = match self.firmware.entry(ipsw.url.clone()) {
-            Entry::Occupied(f) => f.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Firmware::open_ipsw(ipsw)?),
-        };
-        let bytes = firmware.input(name, input, self.board, limit)?;
+        let board = self.board;
+        let bytes = self.firmware(ipsw)?.input(name, input, board, limit)?;
         self.store.put(&key, &bytes)?;
         Ok(Fetched {
             bytes,
@@ -224,14 +235,83 @@ impl<'a> Inputs<'a> {
     }
 }
 
-type Filesystem<'a> = Container<Slice<DiskImage<Slice<&'a mut Box<dyn Source>>>>>;
+/// The keys published for the encrypted members of `ipsw`: the recipe's
+/// own, and those the board's boot data has for the same firmware.
+fn public_keys(board: &Board, recipe: &Recipe, ipsw: &Ipsw) -> BTreeMap<String, PublicKey> {
+    let mut keys = BTreeMap::new();
+    if let Ok(data) = board.boot_data() {
+        for firmware in data.firmware.values() {
+            if firmware.ipsw.sha256 == ipsw.sha256 {
+                keys.extend(firmware.keys.clone());
+            }
+        }
+    }
+    if recipe.ipsw.sha256 == ipsw.sha256 {
+        keys.extend(recipe.keys.clone());
+    }
+    keys
+}
+
+/// A system disk image as the disk it describes, decrypted where the
+/// firmware encrypts it.
+type Image<'a> = DiskImage<Box<dyn Source + 'a>>;
+
+/// The filesystem of a system image: APFS, or HFS+ in the 32-bit boards'
+/// restore images.
+enum Filesystem<'a> {
+    Apfs(Container<Slice<Image<'a>>>),
+    Hfs(hfs::Volume<Image<'a>>),
+}
+
+impl Filesystem<'_> {
+    /// Runs `apfs` on the volume `name` picks (the only one when `None`),
+    /// or `hfs` on the HFS+ volume, which is the only one its image has.
+    fn volume<T>(
+        &mut self,
+        name: Option<&str>,
+        apfs: impl FnOnce(&mut apfs::Volume<'_, Slice<Image<'_>>>) -> Result<T>,
+        hfs: impl FnOnce(&mut hfs::Volume<Image<'_>>) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Filesystem::Apfs(fs) => {
+                let mut volume = match name {
+                    Some(name) => fs.volume_named(name)?,
+                    None => only_volume(fs)?,
+                };
+                apfs(&mut volume)
+            }
+            Filesystem::Hfs(volume) => hfs(volume),
+        }
+    }
+}
 
 /// A system file read in parts: see [`Firmware::open_files`].
-pub type SystemFile<'a> = OpenFile<Slice<DiskImage<Slice<&'a mut Box<dyn Source>>>>>;
+pub enum SystemFile<'a> {
+    Apfs(apfs::OpenFile<Slice<Image<'a>>>),
+    Hfs(hfs::OpenFile<Image<'a>>),
+}
+
+impl Source for SystemFile<'_> {
+    fn size(&self) -> u64 {
+        match self {
+            SystemFile::Apfs(file) => file.size(),
+            SystemFile::Hfs(file) => file.size(),
+        }
+    }
+
+    fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        match self {
+            SystemFile::Apfs(file) => file.fetch(offset, len),
+            SystemFile::Hfs(file) => file.fetch(offset, len),
+        }
+    }
+}
 
 pub struct Firmware {
     archive: Archive<Box<dyn Source>>,
     manifest: Manifest,
+    /// Published keys of encrypted members, by member.
+    keys: BTreeMap<String, PublicKey>,
 }
 
 impl Firmware {
@@ -265,7 +345,17 @@ impl Firmware {
     fn from_source(source: Box<dyn Source>) -> Result<Firmware> {
         let mut archive = Archive::open(source)?;
         let manifest = Manifest::parse(&archive.read(MANIFEST, MAX_MANIFEST)?).context(MANIFEST)?;
-        Ok(Firmware { archive, manifest })
+        Ok(Firmware {
+            archive,
+            manifest,
+            keys: BTreeMap::new(),
+        })
+    }
+
+    /// Keys published for this firmware's encrypted members, by member:
+    /// without one, an encrypted system image or kernel can't be read.
+    pub fn add_keys(&mut self, keys: BTreeMap<String, PublicKey>) {
+        self.keys.extend(keys);
     }
 
     /// Reads one recipe input for a board and checks it against the
@@ -318,7 +408,8 @@ impl Firmware {
                             .context(&identity.device_class)
                     })?;
                 let image = self.member(&member, limit)?;
-                decode_kernelcache(&image, &member, board, limit).context(&member)?
+                decode_kernelcache(&image, &member, board, self.keys.get(&member), limit)
+                    .context(&member)?
             }
         };
         if let Some(expected) = &input.sha256 {
@@ -350,40 +441,47 @@ impl Firmware {
 
     /// A file inside a disk image, refusing files larger than `limit`.
     pub fn read(&mut self, at: &ImagePath, limit: u64) -> Result<Vec<u8>> {
-        let mut fs = self.filesystem(at)?;
-        let mut volume = match at.volume {
-            Some(name) => fs.volume_named(name)?,
-            None => only_volume(&mut fs)?,
-        };
-        volume.read(at.path, limit)
+        self.filesystem(at)?.volume(
+            at.volume,
+            |volume| volume.read(at.path, limit),
+            |volume| volume.read(at.path, limit),
+        )
     }
 
     /// Part of a file inside a disk image: only what holds it is fetched.
     pub fn read_range(&mut self, at: &ImagePath, offset: u64, bytes: u64) -> Result<Vec<u8>> {
-        let mut fs = self.filesystem(at)?;
-        let mut volume = match at.volume {
-            Some(name) => fs.volume_named(name)?,
-            None => only_volume(&mut fs)?,
-        };
-        volume.read_range(at.path, offset, bytes)
+        self.filesystem(at)?.volume(
+            at.volume,
+            |volume| volume.read_range(at.path, offset, bytes),
+            |volume| volume.read_range(at.path, offset, bytes),
+        )
     }
 
     /// Files inside one disk image's volume, each a source that fetches
     /// only the image chunks holding what is read from it. `at` names the
     /// image and volume; its path is not used.
     pub fn open_files(&mut self, at: &ImagePath, paths: &[&str]) -> Result<Vec<SystemFile<'_>>> {
-        let volume = at.volume;
-        self.filesystem(at)?.open_files(volume, paths)
+        Ok(match self.filesystem(at)? {
+            Filesystem::Apfs(fs) => fs
+                .open_files(at.volume, paths)?
+                .into_iter()
+                .map(SystemFile::Apfs)
+                .collect(),
+            Filesystem::Hfs(volume) => volume
+                .open_files(paths)?
+                .into_iter()
+                .map(SystemFile::Hfs)
+                .collect(),
+        })
     }
 
     /// A directory inside a disk image.
     pub fn list(&mut self, at: &ImagePath) -> Result<Vec<DirEntry>> {
-        let mut fs = self.filesystem(at)?;
-        let mut volume = match at.volume {
-            Some(name) => fs.volume_named(name)?,
-            None => only_volume(&mut fs)?,
-        };
-        volume.list(at.path)
+        self.filesystem(at)?.volume(
+            at.volume,
+            |volume| volume.list(at.path),
+            |volume| volume.list(at.path),
+        )
     }
 
     /// The build identity for a board, or the only one the firmware has.
@@ -415,27 +513,60 @@ impl Firmware {
                     ),
                 )
             })?;
-        let image = DiskImage::open(self.archive.stored(&name)?).context(&name)?;
-        let apfs: Vec<_> = image
+        let mut file = self.archive.random(&name)?;
+        let start = file
+            .read_at(0, file.size().min(8) as usize)
+            .context(&name)?;
+        if encrcdsa::is(&start) {
+            let key = self
+                .keys
+                .get(&name)
+                .ok_or_else(|| {
+                    Error::new(
+                        Code::NotFound,
+                        "this system image is encrypted, and the board's data has no key for it",
+                    )
+                })
+                .and_then(PublicKey::image_key)
+                .context(&name)?;
+            // Decrypted chunks are kept: the filesystem's trees are read in
+            // many small pieces near each other.
+            let image = Encrypted::open(file, key).context(&name)?;
+            file = Box::new(Paged::new(image, PAGE, PAGES));
+        }
+        let image = DiskImage::open(file).context(&name)?;
+        let systems: Vec<_> = image
             .partitions()
             .iter()
-            .filter(|p| p.name.contains("Apple_APFS"))
+            .filter(|p| p.name.contains("Apple_APFS") || p.name.contains("Apple_HFS"))
             .cloned()
             .collect();
-        let [partition] = apfs.as_slice() else {
+        let [partition] = systems.as_slice() else {
             return Err(Error::new(
                 Code::Format,
-                format!("{name} does not have exactly one APFS partition"),
+                format!("{name} does not have exactly one APFS or HFS+ partition"),
             ));
         };
         let start = partition.first_sector * udif::SECTOR;
-        Container::open(Slice::new(image, start, partition.sectors * udif::SECTOR)?).context(&name)
+        if partition.name.contains("Apple_HFS") {
+            return Ok(Filesystem::Hfs(
+                hfs::Volume::open(image, start).context(&name)?,
+            ));
+        }
+        let partition = Slice::new(image, start, partition.sectors * udif::SECTOR)?;
+        Ok(Filesystem::Apfs(Container::open(partition).context(&name)?))
     }
 }
 
 /// A public IMG3 key belongs to a particular restore member. Match the
 /// ciphertext digest too, including when reading a local IPSW.
-fn decode_kernelcache(bytes: &[u8], member: &str, board: &Board, limit: u64) -> Result<Vec<u8>> {
+fn decode_kernelcache(
+    bytes: &[u8],
+    member: &str,
+    board: &Board,
+    published: Option<&PublicKey>,
+    limit: u64,
+) -> Result<Vec<u8>> {
     if !bytes.starts_with(b"3gmI") {
         return Ok(kernelcache::decode(bytes)?);
     }
@@ -444,18 +575,22 @@ fn decode_kernelcache(bytes: &[u8], member: &str, board: &Board, limit: u64) -> 
     let key = if image.encrypted {
         let digest = sha256(bytes);
         let location = Location::Member(member.to_owned());
-        let data = board.boot_data()?;
-        let public = data
-            .firmware
-            .values()
-            .find_map(|firmware| {
+        let pinned = board.boot_data().ok().and_then(|data| {
+            data.firmware.values().find_map(|firmware| {
                 let input = firmware.inputs.get("KernelCache")?;
                 if input.location == location && input.sha256.as_ref() == Some(&digest) {
-                    firmware.keys.get(member)
+                    firmware.keys.get(member).cloned()
                 } else {
                     None
                 }
             })
+        });
+        // Else the key published for this member of the firmware being
+        // read: a wrong one doesn't give a kernel, and the caller checks
+        // what is made from it.
+        let public = pinned
+            .as_ref()
+            .or(published)
             .ok_or_else(|| Error::new(Code::NotFound, "no public IMG3 key for this kernelcache"))?;
         Some(public.decode("img3")?)
     } else {
@@ -464,7 +599,7 @@ fn decode_kernelcache(bytes: &[u8], member: &str, board: &Board, limit: u64) -> 
     Ok(kernelcache::decode_img3(&image, key.as_ref(), limit)?)
 }
 
-fn only_volume<'a, S: Source>(fs: &'a mut Container<S>) -> Result<super::apfs::Volume<'a, S>> {
+fn only_volume<'a, S: Source>(fs: &'a mut Container<S>) -> Result<apfs::Volume<'a, S>> {
     match fs.volume_count() {
         1 => fs.volume(0),
         n => Err(

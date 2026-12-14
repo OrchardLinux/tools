@@ -1,10 +1,12 @@
 //! Members of a ZIP archive such as an IPSW, read without fetching the
 //! whole archive.
+use super::stored_deflate::{Index, Plan, StoredDeflate};
 use orchard_cache::source::{Slice, Source};
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::zip::{self, Entry, Method};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 /// Directories larger than this are refused. Real IPSWs stay far below it.
 const MAX_DIRECTORY: u64 = 64 << 20;
@@ -15,6 +17,8 @@ pub struct Archive<S> {
     source: S,
     entries: BTreeMap<String, Entry>,
     directory: u64,
+    /// Deflated members read at random so far: see [`Archive::random`].
+    indexes: BTreeMap<String, Arc<Index>>,
 }
 
 impl<S: Source> Archive<S> {
@@ -54,6 +58,7 @@ impl<S: Source> Archive<S> {
             source,
             entries,
             directory: directory.offset,
+            indexes: BTreeMap::new(),
         })
     }
 
@@ -96,6 +101,32 @@ impl<S: Source> Archive<S> {
             );
         }
         Slice::new(&mut self.source, start, entry.size).context(name)
+    }
+
+    /// Random access to a disk image member: a stored member's bytes as
+    /// they are, a deflated member's where the encoder stored them (see
+    /// [`StoredDeflate`]). Nothing is inflated or fetched whole. Partial
+    /// reads are not covered by the member's CRC-32. Where a deflated
+    /// member's bytes are is found once per archive.
+    pub fn random(&mut self, name: &str) -> Result<Box<dyn Source + '_>> {
+        self.random_with(name, Plan::default())
+    }
+
+    pub fn random_with(&mut self, name: &str, plan: Plan) -> Result<Box<dyn Source + '_>> {
+        let (entry, start) = self.locate(name)?;
+        let bytes = Slice::new(&mut self.source, start, entry.compressed_size).context(name)?;
+        match entry.method {
+            Method::Stored => Ok(Box::new(bytes)),
+            Method::Deflate => Ok(Box::new(match self.indexes.get(name) {
+                Some(index) => StoredDeflate::reopen(bytes, entry.size, index.clone()),
+                None => {
+                    let member = StoredDeflate::open_with(bytes, entry.size, plan).context(name)?;
+                    self.indexes.insert(name.to_owned(), member.index());
+                    member
+                }
+            })),
+            Method::Other(_) => unreachable!("rejected by locate"),
+        }
     }
 
     fn copy_from(&mut self, entry: &Entry, start: u64, out: &mut impl Write) -> Result<u64> {
@@ -302,6 +333,36 @@ mod tests {
         assert_eq!(slice.size(), 5000);
         assert_eq!(slice.read_at(4998, 2).unwrap(), [7, 7]);
         assert!(archive.stored("BuildManifest.plist").is_err());
+    }
+
+    #[test]
+    fn random_access_into_a_deflated_member_of_stored_blocks() {
+        use crate::data::stored_deflate::tests::{deflate, noise};
+        let (start, rest) = (vec![b'e'; 3000], noise(40_000));
+        let packed = deflate(&start, &rest, &[16383, 16383, 7234]);
+        let plain = [start, rest].concat();
+        let mut bytes = zip(&[
+            ("a.dmg", &packed, false),
+            ("b", b"compressible".repeat(50).as_slice(), true),
+        ]);
+        // Rewrite the first member as deflated: its sizes and CRC-32 are
+        // the plain bytes', the method is DEFLATE.
+        let crc = crc32fast::hash(&plain).to_le_bytes();
+        let size = (plain.len() as u32).to_le_bytes();
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        for (header, method) in [(0, 8), (central, 10)] {
+            bytes[header + method] = 8;
+            bytes[header + method + 6..header + method + 10].copy_from_slice(&crc);
+            bytes[header + method + 14..header + method + 18].copy_from_slice(&size);
+        }
+        let mut archive = Archive::open(bytes).unwrap();
+        assert_eq!(archive.read("a.dmg", 1 << 20).unwrap(), plain);
+        let mut image = archive.random("a.dmg").unwrap();
+        assert_eq!(image.size(), plain.len() as u64);
+        assert_eq!(image.read_at(2990, 30_000).unwrap(), plain[2990..32_990]);
+        drop(image);
+        // A member compressed throughout has no bytes to read in place.
+        assert!(archive.random("b").is_err());
     }
 
     #[test]

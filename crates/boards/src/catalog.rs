@@ -98,6 +98,9 @@ pub struct Recipe {
     pub ipsw: Ipsw,
     pub inputs: BTreeMap<String, Input>,
     pub outputs: Vec<Output>,
+    /// Published keys of the firmware's encrypted members, by member: the
+    /// system image and kernel of the iOS 8 and 9 restore images.
+    pub keys: BTreeMap<String, PublicKey>,
 }
 
 /// A file a peripheral recipe makes.
@@ -240,8 +243,11 @@ pub struct Firmware {
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct PublicKey {
+    /// `img3` for a boot image or kernel, `encrcdsa` for a system image.
     pub kind: String,
     pub key: String,
+    /// An `img3` key's; a system image has none.
+    #[serde(default)]
     pub iv: String,
     pub source: String,
 }
@@ -274,6 +280,25 @@ impl PublicKey {
             key,
             iv: iv.try_into().unwrap(),
         })
+    }
+}
+
+impl PublicKey {
+    /// The key of an encrypted system image: its AES-128 key, then the
+    /// HMAC key its chunks' IVs are made with.
+    pub fn image_key(&self) -> Result<[u8; orchard_formats::encrcdsa::KEY]> {
+        orchard_formats::crypto::hex(&self.key)
+            .ok()
+            .and_then(|key| key.try_into().ok())
+            .filter(|_| {
+                self.kind == "encrcdsa" && self.iv.is_empty() && !self.source.trim().is_empty()
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    Code::Format,
+                    "invalid public system image key (values suppressed)",
+                )
+            })
     }
 }
 
@@ -352,6 +377,7 @@ impl BootData {
             ipsw: firmware.ipsw.clone(),
             inputs: firmware.inputs.clone(),
             outputs: Vec::new(),
+            keys: firmware.keys.clone(),
         })
     }
 }
@@ -532,7 +558,7 @@ impl Board {
                 let data = self.boot_data()?;
                 // Data that names the firmware and no chains: that firmware.
                 if let (true, Some(firmware)) = (data.chains.is_empty(), data.firmware.values().next()) {
-                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new() });
+                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new(), keys: firmware.keys.clone() });
                 }
                 let (_, chain) = data.sole_chain().or_else(|_| {
                     // For a plain look at the firmware, any chain's recipe does.
@@ -840,6 +866,8 @@ struct RecipeFile {
     inputs: BTreeMap<String, InputFile>,
     #[serde(default)]
     outputs: Vec<OutputFile>,
+    #[serde(default)]
+    keys: BTreeMap<String, PublicKey>,
 }
 
 #[derive(Deserialize)]
@@ -1007,6 +1035,7 @@ impl RecipeFile {
             ipsw: self.ipsw,
             inputs,
             outputs,
+            keys: self.keys,
         })
     }
 }

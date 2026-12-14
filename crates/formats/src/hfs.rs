@@ -112,6 +112,26 @@ struct Fork {
     extents: Vec<(u32, u32)>,
 }
 
+/// A file's data, for reading parts of it: see [`Volume::file`].
+#[derive(Debug, Clone)]
+pub struct File {
+    fork: Fork,
+}
+
+impl File {
+    pub fn size(&self) -> u64 {
+        self.fork.size
+    }
+}
+
+/// What a folder's entry is: see [`Volume::list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Listed {
+    Folder,
+    File,
+    Symlink,
+}
+
 /// Which B-tree a record search walks.
 #[derive(Clone, Copy)]
 enum Tree {
@@ -289,6 +309,11 @@ impl<D: Disk> Volume<D> {
 
     /// The catalog file record at `path` (`a/b/c`, relative to the root).
     fn lookup(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.find(path, 2)
+    }
+
+    /// The catalog record at `path` of a folder (`kind` 1) or file (2).
+    fn find(&mut self, path: &str, kind: u16) -> Result<Vec<u8>> {
         let names: Vec<&str> = path.trim_matches('/').split('/').collect();
         if names.iter().any(|n| n.is_empty() || *n == "." || *n == "..") {
             return Err(Error("invalid HFS file path"));
@@ -313,7 +338,7 @@ impl<D: Disk> Volume<D> {
             }
             record = found.remove(0);
             let last = i == names.len() - 1;
-            let (min, kind) = if last { (248, 2) } else { (88, 1) };
+            let (min, kind) = if last && kind == 2 { (248, 2) } else { (88, 1) };
             if record.len() < min || u16_at(&record, 0)? != kind {
                 return Err(Error("unexpected HFS catalog record"));
             }
@@ -344,6 +369,62 @@ impl<D: Disk> Volume<D> {
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let record = self.lookup(path)?;
         self.contents(&record)
+    }
+
+    /// The file at `path` for reading in parts. A file the filesystem
+    /// compressed has no parts to read: [`Volume::read`] reads it whole.
+    pub fn file(&mut self, path: &str) -> Result<File> {
+        let record = self.lookup(path)?;
+        if record[41] & UF_COMPRESSED != 0 {
+            return Err(Error(
+                "HFS file is compressed, so it can't be read in parts",
+            ));
+        }
+        let fork = self.fork(&record[88..168], Some((0, u32_at(&record, 8)?)))?;
+        Ok(File { fork })
+    }
+
+    /// `len` bytes of a file at `offset`.
+    pub fn read_file(&mut self, file: &File, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.read_fork(&file.fork, offset, len)
+    }
+
+    /// How many bytes [`Volume::read`] gives for the file at `path`.
+    pub fn file_size(&mut self, path: &str) -> Result<u64> {
+        let record = self.lookup(path)?;
+        if record[41] & UF_COMPRESSED == 0 {
+            return u64_at(&record, 88);
+        }
+        let attribute = self.xattr(u32_at(&record, 8)?, decmpfs::ATTRIBUTE)?;
+        Ok(Header::parse(&attribute)?.size)
+    }
+
+    /// The names in the folder at `path` (`/` for the root), in the
+    /// catalog's order.
+    pub fn list(&mut self, path: &str) -> Result<Vec<(String, Listed)>> {
+        let folder = match path.trim_matches('/') {
+            "" => 2,
+            path => u32_at(&self.find(path, 1)?, 8)?,
+        };
+        let prefix = |k: &[u8]| -> Result<u64> { Ok(u64::from(u32_at(k, 0)?)) };
+        let mut out = Vec::new();
+        for (key, value) in self.records(Tree::Catalog, u64::from(folder), &prefix)? {
+            let kind = match u16_at(&value, 0)? {
+                1 => Listed::Folder,
+                2 if value.get(48..56) == Some(b"slnkrhap") => Listed::Symlink,
+                2 => Listed::File,
+                // Thread records point back at the folder itself.
+                _ => continue,
+            };
+            if key.len() != 6 + 2 * usize::from(u16_at(&key, 4)?) {
+                return Err(Error("invalid HFS catalog name"));
+            }
+            out.push((
+                utf16be(&key[6..]).ok_or(Error("invalid HFS catalog name"))?,
+                kind,
+            ));
+        }
+        Ok(out)
     }
 
     /// Every leaf record of a B-tree, in key order.

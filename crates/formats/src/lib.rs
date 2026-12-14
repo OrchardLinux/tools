@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod decmpfs;
 pub mod der;
 pub mod dyld_cache;
+pub mod encrcdsa;
 pub mod fat32;
 pub mod fat32_read;
 pub mod fdt;
