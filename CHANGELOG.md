@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.18] - 2026-12-15
+
 ### Command line
 
 - `orchard install` offers the whole iPad (the installer's "Use the whole
