@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- Linux: `ORCHARD_FASTCHARGE_OFF=1 orchard setup usb` makes Orchard's USB
+  rule take the kernel's fast-charge driver off a device in DFU or recovery
+  mode, to try on a computer where starts fail with that driver on the
+  device (tools#125, #151, #275, #291). Off unless asked for.
 - The 2020 iPad Pros (A12Z) get their touch and SuperSpeed USB firmware:
   the tool now converts touch firmware whose start-up waits on the
   controller and carries tap-to-wake calibration (the iPad Pro 3's as

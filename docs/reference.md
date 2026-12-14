@@ -141,6 +141,7 @@ to the run's log.
 | `ORCHARD_READY_SECONDS=N` | how long the installer listens after an install for the started system to say it is ready, which turns the end's "is starting" into "is ready" (180); 0: not at all |
 | `ORCHARD_UNRESPONSIVE_SECONDS=N` | how long a device running iPadOS may go unanswered after it is plugged in before the installer says it isn't responding (10) |
 | `ORCHARD_PORT_RESET_SECONDS=N` | seconds after the exploit before the USB port is reset (Linux, 10 by default); 0: no reset |
+| `ORCHARD_FASTCHARGE_OFF=1` | with `orchard setup usb` (Linux): the USB rule also takes the kernel's fast-charge driver (`apple-mfi-fastcharge`) off a device in DFU or recovery mode, for a computer where starts fail with it on the device (`dmesg` names it next to the failing device). It stays in the rule until `ORCHARD_FASTCHARGE_OFF=0 orchard setup usb` |
 | `ORCHARD_BUSY_CPU=1` | as `--busy-cpu` ([install.md](install.md#when-the-exploit-never-gets-in)) |
 | `ORCHARD_KEEP_AWAKE=1` | keeps the CPU out of deep sleep while the exploit runs (Linux) |
 | `ORCHARD_PWNED_DFU_SECONDS=N` | how long `launch` and `run` wait for a device whose boot ROM a board enters (`usbliter8`) to show up in pwned DFU mode before they end with status 5 (600); `--no-wait` does not wait. With `--json` the wait is announced as `{"event": "needs", "action": "pwned-dfu"}` |
