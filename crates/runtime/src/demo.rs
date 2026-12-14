@@ -118,11 +118,11 @@ fn env_layout(omarchy_gb: u32) -> Layout {
     }
 }
 
-/// orchard's list as the demo has it: Omarchy A and Minimal Linux;
+/// orchard's list as the demo has it: Omarchy A and Minimal Alpine;
 /// ORCHARD_DEMO_SYSTEMS=N: the first N of fifteen, to see the list scroll.
 fn demo_systems() -> Vec<crate::distributions::Distribution> {
     let names = [
-        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Linux"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora"), ("debian", "Debian"),
+        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Alpine"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora"), ("debian", "Debian"),
         ("nixos", "NixOS"), ("archlinuxarm", "Arch Linux ARM"), ("alpine", "Alpine Linux"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"),
         ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro"), ("omaphone", "Omaphone"), ("omdroid", "Omdroid"),
     ];
@@ -313,7 +313,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
                 // how many, default 3; 0 shows "nothing to start").
                 Effect::ListEntries(_) => {
                     let n: usize = std::env::var("ORCHARD_DEMO_ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-                    let names = [("Omarchy A", "6.12.4"), ("Omarchy A", "6.12.3"), ("Minimal Linux", "6.11.9"), ("Alpine Linux", "6.12.1"), ("Arch Linux ARM", "6.12.4"), ("Debian", "6.1.119"), ("Fedora", "6.11.10")];
+                    let names = [("Omarchy A", "6.12.4"), ("Omarchy A", "6.12.3"), ("Minimal Alpine", "6.11.9"), ("Alpine Linux", "6.12.1"), ("Arch Linux ARM", "6.12.4"), ("Debian", "6.1.119"), ("Fedora", "6.11.10")];
                     let entries = (0..n)
                         .map(|i| {
                             let (title, kernel) = names[i % names.len()];

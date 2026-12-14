@@ -1054,11 +1054,11 @@ fn launcher_asked_to_ask_starts_no_single_entry_by_itself() {
 #[test]
 fn launcher_lets_the_user_choose_between_several_entries() {
     let s = launching();
-    let entries = vec![entry("a", "Omarchy A", false), entry("b", "Omarchy A", true), entry("c", "Minimal Linux", false)];
+    let entries = vec![entry("a", "Omarchy A", false), entry("b", "Omarchy A", true), entry("c", "Minimal Alpine", false)];
     let (s, _) = update(App::Launcher, s, Event::EntriesListed(entries));
     assert!(matches!(s, State::ChooseEntry { selected: 1, .. }), "the default is preselected");
     let (s, e) = run(App::Launcher, s, vec![Event::SelectEntry(2), Event::Continue]);
-    assert!(matches!(s, State::Starting { ref title, .. } if title == "Minimal Linux"));
+    assert!(matches!(s, State::Starting { ref title, .. } if title == "Minimal Alpine"));
     assert_eq!(e, vec![Effect::BootEntry("c".into())]);
 }
 
@@ -2310,7 +2310,7 @@ fn offer(channel: Channel, orchard: Orchard) -> Offer {
 fn systems() -> Vec<System> {
     vec![
         System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![offer(Channel::Stable, Orchard::Dev), offer(Channel::Dev, Orchard::Dev)] },
-        System { id: "minimal-linux".into(), name: "Minimal Linux".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)] },
+        System { id: "minimal-linux".into(), name: "Minimal Alpine".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)] },
     ]
 }
 
