@@ -13,9 +13,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 - A system that has no version for the device's kind of chip says so
   before anything is downloaded: on a 32-bit iPhone or iPad, "Which
-  system?" shows it muted with its reason ("Fedora has no 32-bit ARM
-  version") and won't take it, and `orchard install NAME` stops with that
-  line.
+  system?" shows it muted as "64-bit only" and won't take it (with the mark
+  on it, its reason stands in the hint's place), and `orchard install NAME`
+  stops with the reason.
 - install.sh names Minimal Alpine by its id, `alpine`, in its hint
   (`orchard install alpine`).
 
@@ -25,8 +25,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   own rpm package, from the Orchard dnf repository, so its ordinary dnf
   upgrade keeps the kernel current.
 - On a 32-bit device, a system without a 32-bit version is listed muted on
-  "Choose a system", with its reason, and can't be chosen; a link to such
-  a system stops on that device with the reason instead of installing.
+  "Choose a system" as "64-bit only" and can't be chosen; a link to such a
+  system stops on that device with the reason instead of installing.
 
 ## [0.4.16] - 2026-12-14
 

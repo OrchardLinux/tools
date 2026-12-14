@@ -156,7 +156,7 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
                 formerly: Vec::new(),
                 unavailable: orchard_flow::Unavailable {
                     aarch64: None,
-                    armv7: (*id == "fedora").then(|| "Fedora has no 32-bit ARM version (Fedora 37 ended it).".to_owned()),
+                    armv7: (*id == "fedora").then(|| "Fedora has no 32-bit ARM version.".to_owned()),
                 },
             },
             repository: format!("OrchardLinux/{id}"),

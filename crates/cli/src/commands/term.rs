@@ -378,12 +378,13 @@ impl Term {
     /// its number) and Enter, starting at SELECTED; None when they leave
     /// (Esc, q) or without a terminal. The rows stay, the chosen one marked.
     pub fn pick(&mut self, rows: &[Vec<Span>], selected: usize, hint: &str) -> Option<usize> {
-        self.pick_among(rows, selected, hint, |_| true)
+        self.pick_among(rows, selected, hint, |_| None)
     }
 
-    /// As [`Term::pick`], where only the rows `takes` accepts can be taken:
-    /// Enter on another one does nothing (its row says why).
-    pub fn pick_among(&mut self, rows: &[Vec<Span>], selected: usize, hint: &str, takes: impl Fn(usize) -> bool) -> Option<usize> {
+    /// As [`Term::pick`], where a row `why_not` gives a reason for can't be
+    /// taken: Enter on it does nothing, and while the mark is on it its
+    /// reason stands in the hint's place, on one line.
+    pub fn pick_among(&mut self, rows: &[Vec<Span>], selected: usize, hint: &str, why_not: impl Fn(usize) -> Option<String>) -> Option<usize> {
         if !self.tty || rows.is_empty() {
             return None;
         }
@@ -414,7 +415,8 @@ impl Term {
                 let text = self.paint(&all);
                 let _ = writeln!(self.out, "\r\x1b[2K{text}");
             }
-            let text = self.paint(&[s(format!("  {hint}"), MUTED)]);
+            let under = why_not(at).map_or_else(|| format!("  {hint}"), |why| one_line(&format!("  {why}"), self.columns()));
+            let text = self.paint(&[s(under, MUTED)]);
             let _ = writeln!(self.out, "\r\x1b[2K{text}");
             let _ = self.out.flush();
             // Read from the terminal itself: Rust's stdin keeps what follows a
@@ -427,7 +429,7 @@ impl Term {
             };
             match moved(at, rows.len(), key) {
                 Move::To(next) => at = next,
-                Move::Take(index) if takes(index) => break Some(index),
+                Move::Take(index) if why_not(index).is_none() => break Some(index),
                 Move::Take(_) => {}
                 Move::Leave => break None,
             }
@@ -602,9 +604,29 @@ fn restore(t: libc::termios) {
     }
 }
 
+/// `text` on one line of a terminal `columns` wide: cut with … where it
+/// would wrap.
+fn one_line(text: &str, columns: usize) -> String {
+    // The last column stays free: some terminals wrap on it.
+    let room = columns.saturating_sub(1).max(1);
+    if text.chars().count() <= room {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(room - 1).collect();
+    cut.push('…');
+    cut
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_stays_on_one_line() {
+        assert_eq!(one_line("  Fedora has no 32-bit ARM version.", 80), "  Fedora has no 32-bit ARM version.");
+        assert_eq!(one_line("  Fedora has no 32-bit ARM version.", 20), "  Fedora has no 32…");
+        assert_eq!(one_line("  Fedora has no 32-bit ARM version.", 20).chars().count(), 19);
+    }
 
     #[test]
     fn the_mark_moves_within_the_list_and_keys_choose() {
