@@ -394,7 +394,10 @@ fn lwvm_plan(
             let old = header.as_ref().expect("the match arm requires an LwVM header");
             let boot_bytes = wanted.checked_mul(block).ok_or_else(|| Error::new(Code::Format, "the LwVM boot size overflows"))?;
             // Inspect collapses the device-checked, identical header pair to this copy.
-            let split = lwvm::split_linux_tail(old, old, part.number as usize, &partuuid, boot_bytes, floor)
+            // A release's minimum is any byte count (Omarchy A's are whole
+            // half gigabytes); the split takes it in whole LwVM blocks.
+            let least_root = floor.next_multiple_of(lwvm::HEADER_BYTES as u64);
+            let split = lwvm::split_linux_tail(old, old, part.number as usize, &partuuid, boot_bytes, least_root)
                 .map_err(|e| Error::new(Code::Format, format!("splitting the existing LwVM Linux entry: {e}")))?;
             let ([source_extent], [root_extent], [boot_extent]) =
                 (split.source.extents.as_slice(), split.root.extents.as_slice(), split.boot.extents.as_slice())
@@ -808,43 +811,47 @@ mod tests {
         let target = choose(&layout, PY_FLOOR).unwrap();
         assert!(matches!(&target.kind, Kind::Replace(part) if part.partuuid == linux_id));
 
-        let made = plan(
-            &layout,
-            &target,
-            Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20, minimum_bytes: PY_FLOOR },
-            json!({"bytes": 1}),
-            json!({"path": "/run/orchard/layer"}),
-            entry("Minimal", None, "s5l8942x-p105"),
-            None,
-            None,
-            &mut uuids(),
-        )
-        .unwrap();
-        let chunk = snapshot.chunk_bytes / 4096;
-        let partial = snapshot.chunk_bytes / 2 / 4096;
-        let boot_chunks = LWVM_BOOT_BYTES / snapshot.chunk_bytes;
-        assert_eq!(
-            made["root"],
-            json!({"number": linux.number, "start": first * chunk,
-                   "blocks": (chunks - boot_chunks) * chunk - partial, "partuuid": linux_id,
-                   "create": false, "split": true,
-                   "fs_uuid": "00000003-0000-4000-8000-000000000000", "fs": "ext4", "label": "minimal"})
-        );
-        assert_eq!(
-            made["boot"],
-            json!({"create": true, "number": 4, "start": (first + chunks - boot_chunks) * chunk,
-                   "blocks": boot_chunks * chunk, "partuuid": "00000001-0000-4000-8000-000000000000",
-                   "fs_uuid": "00000002"})
-        );
-        let hex = made["disk"]["header"].as_str().unwrap();
-        let header: Vec<u8> = (0..lwvm::HEADER_BYTES)
-            .map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap())
-            .collect();
-        let after = lwvm::parse(&header, &header, Some(64_000_000_000)).unwrap();
-        assert_eq!(after.partitions[..2], initial.partitions[..]);
-        assert_eq!(after.partitions[2].partuuid, linux_id);
-        assert_eq!(after.partitions[2].bytes, (chunks - boot_chunks) * snapshot.chunk_bytes - snapshot.chunk_bytes / 2);
-        assert_eq!((after.partitions[3].kind.as_str(), after.partitions[3].bytes), (XBOOTLDR, LWVM_BOOT_BYTES));
+        // A release's minimum need not be a whole LwVM block: Minimal
+        // Alpine's 1.5 GB, Omarchy A's 6 GB (arm64) and 5 GB (armv7).
+        for minimum in [PY_FLOOR, 1_500_000_000, 5_000_000_000, 6_000_000_000] {
+            let made = plan(
+                &layout,
+                &target,
+                Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20, minimum_bytes: minimum },
+                json!({"bytes": 1}),
+                json!({"path": "/run/orchard/layer"}),
+                entry("Minimal", None, "s5l8942x-p105"),
+                None,
+                None,
+                &mut uuids(),
+            )
+            .unwrap();
+            let chunk = snapshot.chunk_bytes / 4096;
+            let partial = snapshot.chunk_bytes / 2 / 4096;
+            let boot_chunks = LWVM_BOOT_BYTES / snapshot.chunk_bytes;
+            assert_eq!(
+                made["root"],
+                json!({"number": linux.number, "start": first * chunk,
+                       "blocks": (chunks - boot_chunks) * chunk - partial, "partuuid": linux_id,
+                       "create": false, "split": true,
+                       "fs_uuid": "00000003-0000-4000-8000-000000000000", "fs": "ext4", "label": "minimal"})
+            );
+            assert_eq!(
+                made["boot"],
+                json!({"create": true, "number": 4, "start": (first + chunks - boot_chunks) * chunk,
+                       "blocks": boot_chunks * chunk, "partuuid": "00000001-0000-4000-8000-000000000000",
+                       "fs_uuid": "00000002"})
+            );
+            let hex = made["disk"]["header"].as_str().unwrap();
+            let header: Vec<u8> = (0..lwvm::HEADER_BYTES)
+                .map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap())
+                .collect();
+            let after = lwvm::parse(&header, &header, Some(64_000_000_000)).unwrap();
+            assert_eq!(after.partitions[..2], initial.partitions[..]);
+            assert_eq!(after.partitions[2].partuuid, linux_id);
+            assert_eq!(after.partitions[2].bytes, (chunks - boot_chunks) * snapshot.chunk_bytes - snapshot.chunk_bytes / 2);
+            assert_eq!((after.partitions[3].kind.as_str(), after.partitions[3].bytes), (XBOOTLDR, LWVM_BOOT_BYTES));
+        }
     }
 
     /// An iPhone 5 (N42, 16 GB, 16 MiB chunks) after the iOS resize step has
