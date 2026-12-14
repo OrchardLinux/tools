@@ -16,6 +16,19 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   iPadOS and leave it unpartitioned, instead of only "Your iPad's storage
   isn't split yet". The run log records the disk as the install system
   found it.
+- On iOS 12 to 14, a system snapshot that one quick look at the storage
+  couldn't read ("Volume … has no entry in the container object map") is
+  offered for removal again instead of being kept: the split no longer
+  offers 0 GB because of it (orchard#450). Whether it may go is decided by
+  the careful read right before it is removed, as before (Resize APFS
+  0.6.2).
+- Linux: `orchard setup usb` installs its rule as
+  `/etc/udev/rules.d/60-orchard-installer.rules` (the old
+  `70-orchard-installer.rules` is removed) and keeps libmtp's mtp-probe off
+  the device. checkra1n no longer stops with EACCES at "issuing DFU abort"
+  on computers where that probe kept the device from the user's account
+  when it came back (orchard#450); no `setcap` on checkra1n is needed.
+  `orchard install` asks to install the new rule once.
 - On a 32-bit iPad or iPhone whose Linux partition iOS grew over chunks
   in several places, `orchard install` no longer stops with only "there is
   no room for a system outside iPadOS": it names the partition, says Linux

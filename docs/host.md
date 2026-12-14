@@ -108,7 +108,7 @@ it runs it. Without a name it only shows what `doctor` shows.
 
 | Name | Does |
 | --- | --- |
-| `usb` | installs the udev rule (`/etc/udev/rules.d/70-orchard-installer.rules`) and has udev apply it; asks for your password (a window in a desktop session, else `sudo`). Reconnect a device that is plugged in |
+| `usb` | installs the udev rule (`/etc/udev/rules.d/60-orchard-installer.rules`, which replaces an older `70-orchard-installer.rules`) and has udev apply it; asks for your password (a window in a desktop session, else `sudo`). Reconnect a device that is plugged in |
 | `usbipd` (WSL) | installs usbipd-win with `winget.exe install usbipd` when it is missing, then shares every USB identity of the device with WSL (one Windows administrator prompt) and attaches a device that is plugged in |
 | `python`, `git`, `podman` | installs the package: with glu, else Homebrew, on macOS; with apt, dnf or pacman through `sudo` on Linux |
 | `podman`, on macOS | also creates its VM if there is none, and starts it |
