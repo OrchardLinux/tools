@@ -676,7 +676,7 @@ fn a_round_that_begins_in_the_install_system_waits_for_the_users_restart() {
     assert_eq!(e, vec![Effect::EnterRecovery(ipad6().id)]);
     assert_eq!(phase(&update(app, s, recovery(ipad6())).0), Some(recovery::Phase::ready()));
     // The same for storage that isn't prepared.
-    let (s, e) = update_with(app, &ctx, State::NotPrepared { device: ipad6() }, Event::Continue);
+    let (s, e) = update_with(app, &ctx, State::NotPrepared { device: ipad6(), env: None }, Event::Continue);
     assert!(e.is_empty() && matches!(s, State::DfuAgain { why: Again::Split, .. }));
 }
 
@@ -1601,7 +1601,7 @@ fn dfu_where_the_next_step_asks_for_it_takes_that_step() {
     assert!(matches!(s, State::CreateAccount { env: None, .. }) && e == vec![Effect::BootInstallEnv(d.id.clone())]);
     let (s, _) = go(State::InstallFailed { device: d.clone() });
     assert!(matches!(s, State::CreateAccount { env: None, .. }));
-    let (s, e) = go(State::NotPrepared { device: d.clone() });
+    let (s, e) = go(State::NotPrepared { device: d.clone(), env: None });
     assert!(matches!(s, State::WaitingForIpados { .. }) && e == vec![Effect::BootIpadosWithOverlay(d.id.clone())]);
     // The install system restarted into DFU: boot it again, keeping the account.
     let (s, e) = go(State::ConfirmErase { device: d.clone(), account: account(), layout: l.clone(), approved: true });
@@ -2944,7 +2944,7 @@ fn dfu_mode_by_hand_after_the_split_or_a_failed_install_installs() {
         assert_eq!(e, vec![Effect::BootInstallEnv(ipad.id.clone())]);
         assert!(matches!(s, State::CreateAccount { env: None, .. }));
     }
-    let (s, e) = run(app, State::NotPrepared { device: ipad.clone() }, vec![Event::Detached { id: ipad.id.clone() }, dfu(ipad6())]);
+    let (s, e) = run(app, State::NotPrepared { device: ipad.clone(), env: None }, vec![Event::Detached { id: ipad.id.clone() }, dfu(ipad6())]);
     assert_eq!(e, vec![Effect::BootIpadosWithOverlay(ipad.id)]);
     assert!(matches!(s, State::WaitingForIpados { .. }));
 }
@@ -3114,4 +3114,18 @@ fn the_whole_ipad_is_not_offered_on_a_board_that_needs_its_own() {
     }
     let (flow, _) = step(App::Installer, flow, Event::AskWholeIpad(true));
     assert!(!flow.confirming_whole);
+}
+
+/// Too little room outside iPadOS: the message gives the numbers and what
+/// to do (linux#333); without a reported disk it is the split hint.
+#[test]
+fn no_room_says_how_much_is_needed_and_there() {
+    let space = Space::of(Some(5_000_000_000), None);
+    let env = Layout { total_gb: 64, ipados_gb: 60, outside_bytes: 3_200_000_000, ..fresh() };
+    let (title, what) = crate::no_room_text(Some(&env), &space, "Omarchy A");
+    assert_eq!(title, "There isn't enough room outside iPadOS");
+    assert!(what.starts_with("Omarchy A needs 5.5 GB outside iPadOS, and iPadOS's partitions leave 3.2 GB of the 64 GB."), "{what}");
+    assert!(what.contains("leave it unpartitioned"), "{what}");
+    let (title, _) = crate::no_room_text(None, &space, "Omarchy A");
+    assert_eq!(title, "Your iPad's storage isn't split yet");
 }

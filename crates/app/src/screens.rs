@@ -1410,7 +1410,7 @@ pub fn quit_copy(state: &State) -> Option<(&'static str, String)> {
             format!("Your {k} is in DFU mode. To use it normally again, restart it: {s}.", k = kind(device), s = restart_steps(device)),
         ),
         // In the install system.
-        State::CreateAccount { device, .. } | State::ConfirmErase { device, .. } | State::NotPrepared { device } | State::InstallFailed { device } => (
+        State::CreateAccount { device, .. } | State::ConfirmErase { device, .. } | State::NotPrepared { device, .. } | State::InstallFailed { device } => (
             "Quit Orchard?",
             format!("Your {k} is in a special startup mode for the installer. To use it normally again, restart it: {s}.", k = kind(device), s = restart_steps(device)),
         ),

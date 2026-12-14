@@ -11,6 +11,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- When there isn't enough room outside iPadOS, `orchard install` says how
+  much the system needs and how much there is, and to make that room in
+  iPadOS and leave it unpartitioned, instead of only "Your iPad's storage
+  isn't split yet". The run log records the disk as the install system
+  found it.
 - On a 32-bit iPad or iPhone whose Linux partition iOS grew over chunks
   in several places, `orchard install` no longer stops with only "there is
   no room for a system outside iPadOS": it names the partition, says Linux
