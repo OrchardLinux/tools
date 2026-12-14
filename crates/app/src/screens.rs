@@ -369,6 +369,23 @@ pub fn secondary(id: &'static str, label: &'static str, padding_x: f32, padding_
     pressable(button, |s| s.border_color(c(BLUE)), cx, move |this, _, _| this.send(event.clone()))
 }
 
+/// The red outlined button: another way that erases something ("Use the
+/// whole iPad instead", the designs' destructive secondary Button).
+pub fn destructive(id: &'static str, label: &'static str, padding_x: f32, padding_y: f32, event: Event, cx: &mut Context<Installer>) -> impl IntoElement {
+    let button = div()
+        .id(id)
+        .px(px(padding_x))
+        .py(px(padding_y))
+        .border_1()
+        .border_color(ca(0xf7768e80))
+        .hover(|s| s.border_color(c(RED)).bg(ca(0xf7768e0f)))
+        .text_size(px(14.))
+        .text_color(c(RED))
+        .cursor_pointer()
+        .child(label);
+    pressable(button, |s| s.border_color(c(RED)), cx, move |this, _, _| this.send(event.clone()))
+}
+
 /// The small outlined button (the title bar's "Restart to update"): 12 px,
 /// as the designs' secondary small Button. Disabled, it is the same at 40 %
 /// and takes no clicks.
@@ -835,6 +852,10 @@ pub fn overlay(installer: &Installer, cx: &mut Context<Installer>) -> Option<Any
             let (connected, stuck) = (installer.flow.companion, installer.link_stuck());
             crate::install_screens::split_erase_dialog(&layout, approved, connected, stuck, installer.seconds(), &focus, cx)
         }
+        crate::DialogKind::WholeIpad => {
+            let (layout, approved) = installer.whole_shown.clone()?;
+            crate::install_screens::whole_ipad_dialog(&layout, approved, &focus, cx)
+        }
         crate::DialogKind::Snapshot => {
             let (_, offer) = installer.snapshot_shown.clone()?;
             crate::install_screens::snapshot_dialog(offer, &focus, cx)
@@ -904,7 +925,7 @@ fn with_default_on_enter(dialog: Div, cx: &mut Context<Installer>) -> Div {
             cx.notify();
         } else if matches!(this.flow.state, State::Found { confirm_skip: true, .. }) {
             this.send(Event::CancelSkip);
-        } else if matches!(this.flow.state, State::ConfirmErase { .. }) || this.flow.confirming_split {
+        } else if matches!(this.flow.state, State::ConfirmErase { .. }) || this.flow.confirming_split || this.flow.confirming_whole {
             this.send(Event::Cancel);
         } else if this.flow.confirming_snapshot {
             this.send(Event::AskRemoveSnapshot(false));
@@ -945,6 +966,8 @@ pub fn open_dialog(installer: &Installer) -> Option<crate::DialogKind> {
         Some(crate::DialogKind::Erase)
     } else if installer.flow.confirming_split {
         Some(crate::DialogKind::SplitErase)
+    } else if installer.flow.confirming_whole {
+        Some(crate::DialogKind::WholeIpad)
     } else if installer.flow.confirming_snapshot || installer.flow.confirming_restart {
         Some(crate::DialogKind::Snapshot)
     } else if installer.flow.boot_stalled {

@@ -360,6 +360,28 @@ pub fn snapshot_failure(layout: &Layout, offer: SnapshotOffer, reason: &str) -> 
     (title, body)
 }
 
+/// 8.21's title and text (the app): what erasing iPadOS means. The
+/// terminal (T.16) says the same with its own command for later starts.
+pub fn whole_ipad_confirm(layout: &Layout) -> (&'static str, String) {
+    (for_device("Use the whole iPad?"), whole_ipad_body(layout, "Orchard Launcher"))
+}
+
+/// What erasing iPadOS means, with how later starts go (`launcher`: Orchard
+/// Launcher in the app, `orchard launch` in the terminal).
+pub fn whole_ipad_body(layout: &Layout, launcher: &str) -> String {
+    let total = layout.total_gb;
+    let system = system_name();
+    for_device(&format!(
+        "iPadOS, your apps and your data are erased, and {system} takes all {total} GB. Your iPad then starts only with a computer, through {launcher}. This can't be undone here: to get iPadOS back, restore your iPad with Finder or iTunes."
+    ))
+    .to_owned()
+}
+
+/// The red list's title in 8.21: "iPadOS (16 GB) will be erased".
+pub fn whole_ipad_alert_title(layout: &Layout) -> String {
+    for_device(&format!("iPadOS ({} GB) will be erased", layout.ipados_gb)).to_owned()
+}
+
 /// What to do when iPadOS can't spare enough (both apps), where no snapshot
 /// box offers its removal already: free space. Only the companion's report
 /// decides whether there is a snapshot; nothing is guessed from the numbers.
@@ -718,6 +740,13 @@ pub enum Event {
     /// The user approved that (split screen): the companion renames it and
     /// the iPad restarts.
     RestartSnapshot,
+    /// "Use the whole iPad instead" (true) opens 8.21; Cancel (false) closes it.
+    AskWholeIpad(bool),
+    /// 8.21's backup approval.
+    ApproveWholeIpad(bool),
+    /// 8.21's Erase iPadOS: no split; the round into DFU mode for the
+    /// install follows, started with iBSS, and the install takes the whole disk.
+    UseWholeIpad,
     /// The companion renamed it; the iPad restarts by itself (or the answer
     /// didn't come: the next layout decides).
     SnapshotRenamed,
@@ -906,6 +935,15 @@ pub struct Flow {
     pub ssh_name: Option<String>,
     /// The split erases partitions: its confirmation dialog is open.
     pub confirming_split: bool,
+    /// "Use the whole iPad?" (8.21) is open over the split screen.
+    pub confirming_whole: bool,
+    /// Its own "I have a backup and approve these changes."
+    pub whole_approved: bool,
+    /// The user erased iPadOS (8.21's Erase iPadOS, T.16): the install takes
+    /// the whole disk, and iBSS starts it (palera1n and checkra1n start
+    /// nothing without iPadOS). Kept through the round into DFU mode and the
+    /// install; any way back to iPadOS or the split drops it.
+    pub whole_ipad: bool,
     /// The launcher's chosen entry was handed to m1n1 and is starting.
     pub entry_started: bool,
     /// The launcher asks which entry to start even when there is one: a
@@ -1334,13 +1372,19 @@ impl Flow {
         self.state.device().and_then(|d| rules::start(&self.options, d, pwned))
     }
 
+    /// The split screen offers "Use the whole iPad instead" (8.1 to 8.20):
+    /// on every split screen of a board that starts without iPadOS.
+    pub fn whole_ipad_offered(&self) -> bool {
+        matches!(&self.state, State::ChooseSplit { device, .. } if rules::whole_ipad(device))
+    }
+
     /// The companion is removing or renaming the snapshot.
     pub fn snapshot_busy(&self) -> bool {
         self.removing_snapshot || self.renaming_snapshot
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
+        Flow { used_by: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2139,6 +2183,33 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.companion = true;
             return (flow, out);
         }
+        Event::AskWholeIpad(ask) => {
+            flow.confirming_whole = ask && flow.whole_ipad_offered() && !flow.snapshot_busy() && !flow.confirming_split;
+            flow.whole_approved = false;
+            return (flow, out);
+        }
+        Event::ApproveWholeIpad(approved) => {
+            flow.whole_approved = approved && flow.confirming_whole;
+            return (flow, out);
+        }
+        Event::UseWholeIpad => {
+            if let (true, true, State::ChooseSplit { device, .. }) = (flow.confirming_whole, flow.whole_approved, flow.state.clone()) {
+                flow.confirming_whole = false;
+                flow.whole_approved = false;
+                flow.whole_ipad = true;
+                flow.options.start = Some(Start::Ibss);
+                let ctx = flow.ctx();
+                let (state, effects) = to_dfu(&ctx, device, Again::Install, ctx.at);
+                flow.state = state;
+                out.extend(effects);
+            }
+            return (flow, out);
+        }
+        Event::Cancel if flow.confirming_whole => {
+            flow.confirming_whole = false;
+            flow.whole_approved = false;
+            return (flow, out);
+        }
         // A split starts only while the companion can take it.
         Event::Continue if matches!(flow.state, State::ChooseSplit { .. }) && !flow.companion => return (flow, out),
         // A split that erases partitions is confirmed in a dialog first.
@@ -2255,7 +2326,17 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         flow.start_attempt = 0;
         flow.start_log.clear();
     }
+    // Back in iPadOS, at the split, or elsewhere from the start: iPadOS
+    // stayed, and the whole disk is no longer what the user chose.
+    if matches!(
+        flow.state,
+        State::Connect | State::Several { .. } | State::ChooseSplit { .. } | State::Splitting { .. } | State::SplitDone { .. } | State::Found { mode: UsbMode::Normal, .. }
+    ) {
+        flow.whole_ipad = false;
+    }
     if !matches!(flow.state, State::ChooseSplit { .. }) {
+        flow.confirming_whole = false;
+        flow.whole_approved = false;
         flow.confirming_split = false;
         flow.removing_snapshot = false;
         flow.confirming_snapshot = false;

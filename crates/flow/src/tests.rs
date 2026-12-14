@@ -3035,3 +3035,83 @@ fn a_named_64_bit_only_system_stops_on_a_32_bit_device_before_its_root_is_downlo
         assert!(fetches(&e).contains(&Asset::RootImage));
     }
 }
+
+// ---- Use the whole iPad (8.1 to 8.21, T.16) ----
+
+/// The 16 GB iPad of the design: iPadOS can't spare 10 GB.
+fn too_small() -> Layout {
+    Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+}
+
+#[test]
+fn the_whole_ipad_is_offered_only_where_ibss_starts_without_ipados() {
+    assert!(rules::whole_ipad(&ipad6()), "A7 to A11: iBSS from DFU mode");
+    assert!(!rules::whole_ipad(&xr()), "A12 and A13: the user's board takes it from running iOS");
+    assert!(!rules::whole_ipad(&Device { arm: true, ..ipad6() }), "32-bit: LwVM");
+    let palera1n_only = Routes { boot: vec![Start::Palera1n, Start::Checkra1n], ..a10() };
+    assert!(!rules::whole_ipad(&Device { routes: palera1n_only, ..ipad6() }));
+    // On every split screen, room or not.
+    for layout in [fresh(), split_before(), too_small()] {
+        let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout }]);
+        assert!(flow.whole_ipad_offered());
+    }
+}
+
+#[test]
+fn erasing_ipados_for_the_whole_ipad_needs_its_own_approval_then_installs_from_dfu_with_ibss() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: too_small() }]);
+    let mut flow = flow;
+    flow.at = Some((ipad6().id, UsbMode::Normal));
+    let (flow, e) = step(App::Installer, flow, Event::AskWholeIpad(true));
+    assert!(flow.confirming_whole && !flow.whole_approved && e.is_empty(), "8.21 opens");
+    // Not approved: Erase iPadOS does nothing.
+    let (flow, e) = step(App::Installer, flow, Event::UseWholeIpad);
+    assert!(flow.confirming_whole && e.is_empty() && matches!(flow.state, State::ChooseSplit { .. }));
+    // Cancel closes it, and the approval goes with it.
+    let (flow, _) = step(App::Installer, flow, Event::ApproveWholeIpad(true));
+    let (flow, _) = step(App::Installer, flow, Event::Cancel);
+    assert!(!flow.confirming_whole && !flow.whole_approved && !flow.whole_ipad);
+    let (flow, _) = step(App::Installer, flow, Event::AskWholeIpad(true));
+    assert!(!flow.whole_approved, "asked again from the start");
+    let (flow, _) = step(App::Installer, flow, Event::ApproveWholeIpad(true));
+    let (flow, e) = step(App::Installer, flow, Event::UseWholeIpad);
+    assert!(flow.whole_ipad && !flow.confirming_whole);
+    assert_eq!(flow.options.start, Some(Start::Ibss), "palera1n and checkra1n start nothing without iPadOS");
+    assert_eq!(flow.start_method(), Some(Start::Ibss));
+    assert!(e.contains(&Effect::EnterRecovery(ipad6().id)), "no split: into recovery mode for the install");
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Install, .. }));
+    assert!(!e.iter().any(|e| matches!(e, Effect::StartSplit { .. })));
+}
+
+#[test]
+fn the_whole_ipad_lasts_through_the_round_into_dfu_and_not_beyond_the_run() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: too_small() }]);
+    let mut flow = flow;
+    flow.at = Some((ipad6().id, UsbMode::Normal));
+    let (flow, _) = step(App::Installer, flow, Event::AskWholeIpad(true));
+    let (flow, _) = step(App::Installer, flow, Event::ApproveWholeIpad(true));
+    let (flow, _) = step(App::Installer, flow, Event::UseWholeIpad);
+    assert!(flow.whole_ipad);
+    // Still in iPadOS on its way into recovery mode, or unplugged and
+    // back: the round into DFU mode goes on, and so does the choice.
+    let (flow, _) = step(App::Installer, flow, seen(ipad6(), UsbMode::Normal));
+    let (flow, _) = step(App::Installer, flow, Event::Detached { id: ipad6().id });
+    let (flow, _) = step(App::Installer, flow, seen(ipad6(), UsbMode::Normal));
+    assert!(flow.whole_ipad && matches!(flow.state, State::DfuAgain { why: Again::Install, .. }));
+    // Unplugged from the Found screen: back at Connect, the choice is gone.
+    let mut flow = flow;
+    flow.state = State::Found { device: ipad6(), mode: UsbMode::Dfu, confirm_skip: false, restart: false };
+    let (flow, _) = steps_from(flow, vec![Event::Detached { id: ipad6().id }]);
+    assert!(matches!(flow.state, State::Connect) && !flow.whole_ipad);
+}
+
+#[test]
+fn the_whole_ipad_is_not_offered_on_a_board_that_needs_its_own() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: too_small() }]);
+    let mut flow = flow;
+    if let State::ChooseSplit { device, .. } = &mut flow.state {
+        device.routes.boot = vec![Start::Palera1n];
+    }
+    let (flow, _) = step(App::Installer, flow, Event::AskWholeIpad(true));
+    assert!(!flow.confirming_whole);
+}

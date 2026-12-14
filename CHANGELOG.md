@@ -28,6 +28,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   install does.
 - Installing onto an iPad's existing LwVM Linux partition no longer fails
   with "the minimum root size is not LwVM-block aligned".
+- `orchard install` offers the whole iPad on A7 to A11 devices (the
+  installer's "Use the whole iPad instead"): press y at the split, then type
+  yes to erase iPadOS. Where iPadOS can't spare enough, it asks that instead
+  of stopping.
 
 ### Installer and launcher
 
@@ -37,6 +41,14 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On a 32-bit device, a system without a 32-bit version is listed muted on
   "Choose a system" as "64-bit only" and can't be chosen; a link to such a
   system stops on that device with the reason instead of installing.
+- "Use the whole iPad instead" on every split screen of an A7 to A11 device,
+  for devices too small for both systems such as 16 GB iPads: after "Use the
+  whole iPad?" with its own backup approval and "Erase iPadOS", iPadOS's
+  partitions are deleted (the partition table stays), the system gets the
+  whole disk, and the iPad is started with the ibss route, the one that
+  starts it without iPadOS. Needs a system whose install tools can erase
+  (orchard's install system with the `erase` feature); with older ones the
+  install stops before anything is written.
 
 ## [0.4.16] - 2026-12-14
 

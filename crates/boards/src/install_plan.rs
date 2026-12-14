@@ -4,7 +4,8 @@
 //! the plan against its live table again before it changes anything.
 //!
 //! The rules: APFS and every partition that is not a Linux type are never
-//! touched. A target is a free range or one existing Linux partition to
+//! touched, unless the user chose the whole disk ([`whole_disk`]: the plan
+//! then names every partition it erases). A target is a free range or one existing Linux partition to
 //! replace. The disk has at most one XBOOTLDR boot partition: an existing one
 //! is reused, a missing one is made at the start of the target.
 use orchard_cache::{Code, Error, Result};
@@ -565,6 +566,33 @@ pub fn choose(layout: &Layout, floor: u64) -> Result<Target> {
         .ok_or_else(|| Error::new(Code::NotFound, "there is no room for a system outside iPadOS"))
 }
 
+/// The whole disk for the system: the layout as it is once every partition
+/// on it is gone (iPadOS's included), and those partitions as the plan's
+/// `erase` names them. Only on a GPT disk, and only after the user approved
+/// erasing iPadOS: the table itself stays (orchard docs/remove-ios.md), the
+/// install system deletes the named partitions from it and checks each
+/// against its live table first (docs/install-protocol.md, `erase`).
+pub fn whole_disk(layout: &Layout) -> Result<(Layout, Vec<Value>)> {
+    if layout.lwvm() {
+        return Err(Error::new(Code::Format, "the whole disk is offered on GPT disks only"));
+    }
+    let erase = layout
+        .partitions
+        .iter()
+        .map(|p| json!({"number": p.number, "partuuid": p.partuuid, "start": p.start, "blocks": p.blocks}))
+        .collect();
+    let mut ranges: Vec<(u64, u64)> = layout.free.iter().map(|f| (f.start, f.blocks)).chain(layout.partitions.iter().map(|p| (p.start, p.blocks))).collect();
+    ranges.sort();
+    let mut free: Vec<Free> = Vec::new();
+    for (start, blocks) in ranges {
+        match free.last_mut() {
+            Some(last) if last.start + last.blocks >= start => last.blocks = last.blocks.max(start + blocks - last.start),
+            _ => free.push(Free { start, blocks }),
+        }
+    }
+    Ok((Layout { disk: layout.disk.clone(), partitions: Vec::new(), free }, erase))
+}
+
 /// Sizes of what is written, as the release states them.
 #[derive(Debug, Clone, Copy)]
 pub struct Sizes {
@@ -704,6 +732,34 @@ mod tests {
 
     fn sizes() -> Sizes {
         Sizes { image_expanded: 3_318_181_888, layer_expanded: 26_440_929, minimum_bytes: FLOOR }
+    }
+
+    /// iPadOS erased: its container and anything else go, the space joins
+    /// the free run after it, and the system gets the whole disk with a new
+    /// boot partition at its start.
+    #[test]
+    fn the_whole_disk_erases_every_partition_and_keeps_the_table() {
+        let disk = layout(vec![part(1, 6, 100 * G, APFS), part(2, 100 * G + 6, G, XBOOTLDR), part(3, 101 * G + 6, 10 * G, ROOT_ARM64)], vec![Free { start: 111 * G + 6, blocks: 5 * G }]);
+        let (whole, erase) = whole_disk(&disk).unwrap();
+        assert!(whole.partitions.is_empty());
+        assert_eq!(whole.free, vec![Free { start: 6, blocks: 116 * G }]);
+        // Space between partitions that the inspect didn't list stays out.
+        let gap = layout(vec![part(1, 6, 100 * G, APFS)], vec![Free { start: 101 * G + 6, blocks: G }]);
+        assert_eq!(whole_disk(&gap).unwrap().0.free, vec![Free { start: 6, blocks: 100 * G }, Free { start: 101 * G + 6, blocks: G }]);
+        assert_eq!(whole.disk, disk.disk, "the same table, by its checksum");
+        assert_eq!(erase.iter().map(|e| e["number"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(erase[0], json!({"number": 1, "partuuid": "p1", "start": 6, "blocks": 100 * G}));
+        let target = choose(&whole, FLOOR).unwrap();
+        assert!(target.creates_boot && target.kind == Kind::Free);
+        let made = plan(&whole, &target, sizes(), json!({}), json!({}), entry("Omarchy A", None, "t8010-j71b"), None, None, &mut uuids()).unwrap();
+        assert_eq!(made["boot"]["create"], json!(true));
+        assert_eq!(made["boot"]["start"], json!(256), "aligned to 1 MiB");
+        assert_eq!(made["remove"], Value::Null);
+    }
+
+    #[test]
+    fn the_whole_disk_is_for_gpt_disks_only() {
+        assert!(whole_disk(&Layout::from_inspect(&lwvm_inspect()).unwrap()).is_err());
     }
 
     /// LwVM disks against orchard's Python (`install_layout`): its targets

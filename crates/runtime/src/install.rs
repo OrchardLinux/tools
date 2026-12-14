@@ -72,12 +72,14 @@ pub enum Job {
     Start(Account),
     /// Stream again from the start after a cut-off.
     Restart,
+    /// The user approved erasing iPadOS: the system gets the whole disk.
+    WholeDisk(bool),
 }
 
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default() }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default() }.run(rx));
     tx
 }
 
@@ -94,6 +96,12 @@ struct Worker {
     /// smaller messages and keep-alives.
     arm32: bool,
     gpt: Option<Gpt>,
+    /// The user approved erasing iPadOS (8.21, T.16): every partition goes,
+    /// and the system gets the whole disk.
+    whole_disk: bool,
+    /// The partitions the plan erases for that, as `install_plan::whole_disk`
+    /// names them; `gpt` is then the disk as it is without them.
+    erase: Vec<Value>,
     /// A fresh session was already tried after a protocol error.
     protocol_retried: bool,
     /// Likewise after the install system went silent.
@@ -117,6 +125,18 @@ enum Interrupted {
     Start(Account),
 }
 
+/// The receiver's feature for a plan with `erase` (orchard docs/install-protocol.md).
+const ERASE: &str = "erase";
+/// Why a whole-disk install stops on an install system without `erase`.
+const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
+
+/// A partition that is the installer's (Linux or its boot partition); every
+/// other one is iPadOS's.
+fn is_ours(p: &install_plan::Partition) -> bool {
+    let kind = p.kind.to_ascii_lowercase();
+    kind == install_plan::ROOT_ARM64 || kind == install_plan::LINUX_DATA || kind == XBOOTLDR
+}
+
 /// The flow's view of the disk: iPadOS is what the installer never touches;
 /// everything else, free space included, becomes Omarchy's.
 pub fn flow_layout(gpt: &Gpt) -> Layout {
@@ -124,10 +144,7 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
     let total = if gpt.disk.bytes > 0 { (gpt.disk.bytes as f64 / 1e9).round() as u32 } else {
         gb(gpt.partitions.iter().map(|p| p.blocks).sum::<u64>() + gpt.free.iter().map(|f| f.blocks).sum::<u64>())
     };
-    let ours = |p: &install_plan::Partition| {
-        let kind = p.kind.to_ascii_lowercase();
-        kind == install_plan::ROOT_ARM64 || kind == install_plan::LINUX_DATA || kind == XBOOTLDR
-    };
+    let ours = is_ours;
     let ipados: u64 = gpt.partitions.iter().filter(|p| !ours(p)).map(|p| p.blocks).sum();
     let outside = gpt
         .partitions
@@ -193,6 +210,10 @@ impl Worker {
                     self.start(&account)
                 }
                 Job::Restart => self.stream(),
+                Job::WholeDisk(whole) => {
+                    self.whole_disk = whole;
+                    continue;
+                }
             };
             if let Err(e) = result {
                 self.report_failure(e);
@@ -500,7 +521,19 @@ impl Worker {
 
     fn inspect(&mut self) -> std::result::Result<(), Fail> {
         let value = self.session()?.inspect()?;
-        let gpt = Gpt::from_inspect(&value)?;
+        let mut gpt = Gpt::from_inspect(&value)?;
+        self.erase.clear();
+        // iPadOS erased: the flow sees the whole disk as room, and the plan
+        // names what goes. Only a receiver that can carry that out gets it;
+        // an older one would refuse the plan after the account is typed.
+        if self.whole_disk && gpt.partitions.iter().any(|p| !is_ours(p)) {
+            if !self.session()?.info()?.features.iter().any(|f| f == ERASE) {
+                return Err(Fail::Other(Error::new(Code::Unsupported, WHOLE_DISK_UNSUPPORTED)));
+            }
+            let (whole, erase) = install_plan::whole_disk(&gpt)?;
+            eprintln!("{} install: the whole disk; erasing {} partitions", stamp(), erase.len());
+            (gpt, self.erase) = (whole, erase);
+        }
         let layout = flow_layout(&gpt);
         self.gpt = Some(gpt);
         self.send(Event::EnvReady { layout });
@@ -533,6 +566,9 @@ impl Worker {
         let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
         let devicetree = self.executor.devicetree(&device.board)?;
         let mut plan = build_plan(&release, &gpt, &devicetree, &map, &platform.layer, (mixin.len() as u64, &mixin_sha))?;
+        if !self.erase.is_empty() {
+            plan["erase"] = json!(self.erase);
+        }
         if let Some((pkg, _)) = &self.executor.kernel_package(&device.board)? {
             eprintln!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
             plan["kernel_package"] = json!({
@@ -839,6 +875,8 @@ mod tests {
             device: None,
             arm32: true,
             gpt: None,
+            whole_disk: false,
+            erase: Vec::new(),
             protocol_retried: false,
             silence_retried: false,
             lost_to: None,
@@ -982,6 +1020,7 @@ mod install_system_tests {
             stream: None,
             record: None,
             error: None,
+            features: Vec::new(),
         }
     }
 

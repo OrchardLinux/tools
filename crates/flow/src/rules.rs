@@ -170,6 +170,17 @@ pub fn kdfu_from_ios(options: &Options, device: &Device, mode: UsbMode) -> bool 
     mode == UsbMode::Normal && options.kloader && device.routes.kdfu && device.routes.boot.contains(&Start::Ibss)
 }
 
+/// Whether `device` can take a system on its whole disk, iPadOS erased
+/// ("Use the whole iPad instead", 8.1 to 8.21): only where iBSS starts it,
+/// since palera1n and checkra1n start nothing without iPadOS (orchard#714:
+/// 0 of 10 starts without it, iBSS the first time). Not where the user's
+/// own board starts it (A12, A13), which takes it from running iOS only;
+/// not on the 32-bit boards, whose disk is LwVM with no writer for the
+/// whole of it yet (orchard#610).
+pub fn whole_ipad(device: &Device) -> bool {
+    device.routes.boot.contains(&Start::Ibss) && !device.routes.needs_pwned() && !device.arm
+}
+
 /// Whether `helper` works on `device`, by its chip and what is known of its
 /// version.
 pub fn helper_fit(device: &Device, helper: Helper) -> Fit {

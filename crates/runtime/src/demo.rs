@@ -80,6 +80,7 @@ fn earlier_system(gb: u32) -> Vec<Partition> {
 /// What iPadOS reports before the split: 128 GB, 41 GB used.
 /// ORCHARD_DEMO_EXISTING=1: an earlier system of 32 GB is there, so the
 /// split asks before it erases it.
+/// ORCHARD_DEMO_SMALL=1: a 16 GB iPad, too small for both systems.
 /// ORCHARD_DEMO_SNAPSHOT=1: iPadOS 12's update snapshot holds the space
 /// (an iPad Air on iPadOS 12.5.8: 32 GB, 13 GB used, APFS's minimum 32 GB),
 /// until the demo removes it. `=running`: iPadOS runs from it until the demo
@@ -109,6 +110,10 @@ fn ipados_layout() -> Layout {
             outside: Vec::new(),
             outside_bytes: 0,
         };
+    }
+    // ORCHARD_DEMO_SMALL=1: the 16 GB iPad of the design (8.3, 8.20), 14 GB used.
+    if std::env::var_os("ORCHARD_DEMO_SMALL").is_some() {
+        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
     }
     if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
         return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0 };
@@ -316,7 +321,14 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
                     }
                     due.push((at(1.), Event::Detached { id: ipad().id }));
                     due.push((at(3.), attached(UsbMode::Install)));
-                    due.push((at(5.), Event::EnvReady { layout: env_layout(*omarchy_gb) }));
+                    // iPadOS erased (8.21): the whole disk is room.
+                    let layout = if next.whole_ipad {
+                        let total = ipados_layout().total_gb;
+                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+                    } else {
+                        env_layout(*omarchy_gb)
+                    };
+                    due.push((at(5.), Event::EnvReady { layout }));
                 }
                 Effect::StartInstall(_) => {
                     for i in 1..=50u8 {
