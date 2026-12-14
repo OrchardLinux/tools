@@ -9,6 +9,14 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Installs on the iPad 2, iPad 3, iPad mini 1 and iPhone 5 no longer stop
+  at "compressed, so it can't be read at random": the firmware of these
+  boards is read straight from Apple's iOS 8 or 9 restore file, about 50 MB
+  of 1.8 GB for an iPad, with the keys the board data publishes. `orchard fw
+  ls`, `cat` and `build` read these images too (tools#306 with orchard#833).
+
 ### Installer and launcher
 
 - Opened (or reopened) while the device already runs the install system,
