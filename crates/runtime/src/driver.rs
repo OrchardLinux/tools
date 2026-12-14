@@ -817,11 +817,8 @@ impl<O: Observer> Driver<O> {
                         // With one device named, the flow hears of no other.
                         // A device that does not tell its ECID (the installed
                         // system, Pongo) is the named one at the port it was at.
-                        if let Some(only) = &self.only {
-                            let told = devices.iter().find(|d| watcher.ecid(d).is_some_and(|ecid| only.is(d, Some(&ecid))));
-                            if let Some(device) = told {
-                                named_at = Some(device.location.clone());
-                            }
+                        if let Some(only) = &mut self.only {
+                            only.observe(&devices, &watcher, &mut named_at);
                         }
                         while let Ok(program) = using_rx.try_recv() {
                             using_asked = false;
@@ -831,8 +828,7 @@ impl<O: Observer> Driver<O> {
                         }
                         let (named, unnamed): (Vec<_>, Vec<_>) = devices.iter().cloned().partition(|d| {
                             self.only.as_ref().is_none_or(|only| {
-                                let ecid = watcher.ecid(d);
-                                only.is(d, ecid.as_deref()) || (ecid.is_none() && named_at.as_deref() == Some(d.location.as_str()))
+                                only.includes(d, watcher.ecid(d).as_deref(), named_at.as_deref())
                             })
                         });
                         // Who else has the run's device open, where there is exactly one.
@@ -852,7 +848,7 @@ impl<O: Observer> Driver<O> {
                         // shows up: until then it is not known to be another.
                         let asked = |d: &orchard_usb::Device| {
                             d.mode == orchard_usb::Mode::Normal
-                                && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
+                                && self.only.as_ref().is_some_and(crate::Only::needs_ecid)
                                 && watcher.ecid(d).is_none()
                         };
                         // A device in iOS that has yet to tell its ECID may be the

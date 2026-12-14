@@ -1265,7 +1265,7 @@ fn options(app: Kind) -> Options {
     let text = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let (ecid, location) = (text("--ecid"), text("--location"));
     if ecid.is_some() || location.is_some() {
-        options.only = Some(orchard_runtime::Only { ecid: ecid.map(|e| orchard_runtime::ecid_key(&e)), location });
+        options.only = Some(orchard_runtime::Only::Named { ecid: ecid.map(|e| orchard_runtime::ecid_key(&e)), location });
     }
     // Device actions (palera1n, splitting, installing): always in a release
     // build; a debug build only with --live.

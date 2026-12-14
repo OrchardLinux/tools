@@ -9,6 +9,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- `orchard launch` follows an automatically selected device by its ECID
+  when it reappears at a different USB location, instead of waiting at the
+  old location until the kDFU timeout. `--location` still pins a USB location.
+
 ### Installer and launcher
 
 - With checkra1n 0.1337 (the start on A7 devices), Details shows
