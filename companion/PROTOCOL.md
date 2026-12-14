@@ -89,10 +89,14 @@ Answers are `{"ok": …}` or `{"error": {"message": "…"}}`.
   container to `apfs_bytes` and leaves the space after it unallocated; the
   installer's plan makes the Linux partitions later. Refused unless
   `revision` is the current layout's, and while an operation runs.
-  `replacing`: the ids of all partitions after APFS, which the user
-  approved erasing on the split screen. It must name exactly all of them;
-  the split removes their GPT entries in its verified GPT write, so it
-  always leaves iPadOS and free space after it (resize-apfs's plan).
+  `replacing`: the ids of the Linux partitions right after APFS, up to the
+  first partition of any other kind, which the user approved erasing on the
+  split screen. It must name exactly all of them and nothing else; the split
+  removes their GPT entries in its verified GPT write, so it always leaves
+  iPadOS and free space after it (resize-apfs's plan). Any other partition
+  after APFS stays and ends the split's space: tvOS 14 and later keep
+  Apple's recovery system in a second APFS partition at the end of an Apple
+  TV HD's disk.
 - `remove_snapshot` → the new snapshot, as `snapshot` answers it. iPadOS 12-14:
   removes the system snapshot `layout.systemSnapshot` names (iPadOS's update
   snapshot, or checkra1n's orig-fs), whose blocks keep APFS from shrinking
