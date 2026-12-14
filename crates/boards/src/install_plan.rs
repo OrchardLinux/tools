@@ -15,6 +15,37 @@ use serde_json::{json, Value};
 pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 pub const ROOT_ARM64: &str = "b921b045-1df0-41c3-af44-4c6f280d3fae";
 pub const LINUX_DATA: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+const LINUX_HOME: &str = "933ac7e1-2eb4-4f13-b844-0e14e2aef915";
+const LINUX_SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
+
+/// Whether a partition type is a Linux one as resize-apfs counts them
+/// (`Partition.isLinux`): the split may only erase these.
+pub fn is_linux(kind: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    [LINUX_DATA, ROOT_ARM64, XBOOTLDR, LINUX_HOME, LINUX_SWAP].contains(&kind.as_str())
+}
+
+/// What a split shares out after iOS's APFS partition, from the partitions
+/// as (first LBA, type GUID): the indexes of the Linux partitions right after
+/// it, in disk order, up to the first partition of any other kind, and the
+/// last sector the split may use (just before that partition, else the
+/// disk's last usable one). Any other partition after it stays: tvOS 14 and
+/// later keep Apple's recovery system in a second APFS partition at the end
+/// of an Apple TV HD's disk (orchard#820). resize-apfs's
+/// `StorageLayout.replaceableFollowing`; the host, the companion's helper and
+/// the in-app installer all count so.
+pub fn split_run(apfs_last: u64, last_usable: u64, partitions: &[(u64, &str)]) -> (Vec<usize>, u64) {
+    let mut after: Vec<usize> = (0..partitions.len()).filter(|&i| partitions[i].0 > apfs_last).collect();
+    after.sort_by_key(|&i| partitions[i].0);
+    let mut run = Vec::new();
+    for i in after {
+        if !is_linux(partitions[i].1) {
+            return (run, partitions[i].0 - 1);
+        }
+        run.push(i);
+    }
+    (run, last_usable)
+}
 const MIB: u64 = 1 << 20;
 /// A new boot partition (orchard docs/boot-contract.md): a system's kernel,
 /// initrd and device tree take about 10 MB, so it holds dozens. One that is
@@ -625,6 +656,21 @@ pub fn entry(name: &str, cmdline: Option<&str>, devicetree: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_split_stops_at_the_first_partition_that_is_not_linux() {
+        const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
+        // Apple TV HD, tvOS 14 and later: Container, then RecoveryOSContainer at the end.
+        let tv = [(6, APFS), (7_741_850, APFS)];
+        assert_eq!(super::split_run(7_741_849, 7_812_494, &tv), (vec![], 7_741_849));
+        // After a split: Linux partitions between the two stay replaceable.
+        let split = [(6, APFS), (7_741_850, APFS), (5_000_000, super::XBOOTLDR), (5_200_000, super::ROOT_ARM64)];
+        assert_eq!(super::split_run(4_999_999, 7_812_494, &split), (vec![2, 3], 7_741_849));
+        // An iPhone or iPad: everything after APFS up to the end.
+        assert_eq!(super::split_run(4_999_999, 7_812_494, &split[2..]), (vec![0, 1], 7_812_494));
+        assert!(super::is_linux("0FC63DAF-8483-4772-8E79-3D69D8477DE4"));
+        assert!(!super::is_linux(APFS));
+    }
+
     use super::*;
 
     const GIB: u64 = 1 << 30;

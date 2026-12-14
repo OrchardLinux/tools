@@ -85,7 +85,13 @@ enum SplitCopy {
         case .stopped, .unknown: status = "stopped"
         }
         let before = op.plan.before
-        let apfsFirst = before.partitions.first { $0.id == before.backingPartitionID }?.firstLBA ?? before.firstUsableLBA
+        let apfs = before.partitions.first { $0.id == before.backingPartitionID }
+        let apfsFirst = apfs?.firstLBA ?? before.firstUsableLBA
+        // The split's space ends before the first partition after APFS that
+        // isn't Linux (tvOS's recovery container), as the host counts it
+        // (companion.rs, splittable_bytes): resuming compares the two.
+        let splitLast = before.partitions.filter { $0.firstLBA > (apfs?.lastLBA ?? before.lastUsableLBA) && !$0.isLinux }
+            .map(\.firstLBA).min().map { $0 - 1 } ?? before.lastUsableLBA
         let step = op.apfsStep.map { Step(number: $0.number, planned: max($0.number, $0.plannedCount), fromBytes: $0.fromBytes, targetBytes: $0.targetBytes) }
         var restarts = 0
         if status != "completed", let previous, let step, previous.step?.fromBytes == step.fromBytes {
@@ -94,7 +100,7 @@ enum SplitCopy {
             restarts = previous.restarts
         }
         return Record(operation: op.id.uuidString, status: status, approvedApfsBytes: op.plan.targetBytes,
-                      splittableBytes: (before.lastUsableLBA - apfsFirst + 1) * before.sectorSize,
+                      splittableBytes: (splitLast - apfsFirst + 1) * before.sectorSize,
                       startedFromBytes: before.containerBytes, apfsBytes: op.observedCapacityBytes ?? before.containerBytes,
                       step: step, stepStartedAt: op.stepStartedAt.timeIntervalSince1970, restarts: restarts,
                       boot: boot, route: previous?.route,

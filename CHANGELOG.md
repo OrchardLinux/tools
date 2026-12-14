@@ -15,6 +15,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   rule take the kernel's fast-charge driver off a device in DFU or recovery
   mode, to try on a computer where starts fail with that driver on the
   device (tools#125, #151, #275, #291). Off unless asked for.
+- The 2020 iPad Pros (A12Z) get their touch and SuperSpeed USB firmware:
+  the tool now converts touch firmware whose start-up waits on the
+  controller and carries tap-to-wake calibration (the iPad Pro 3's as
+  well; n0mahd), and makes the USB-C PHY's SRAM patch from the iPadOS
+  kernel, without which their USB-C port runs at USB 2 speed only (from
+  Paul Praschl's port).
 - Linux: on computers where gaster's setup never got a byte out before its
   abort ("before the abort 0 to 0 bytes went out", for as long as it ran),
   the wait before the abort now goes up by itself until bytes go out
@@ -36,17 +42,21 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   boards is read straight from Apple's iOS 8 or 9 restore file, about 50 MB
   of 1.8 GB for an iPad, with the keys the board data publishes. `orchard fw
   ls`, `cat` and `build` read these images too (tools#306 with orchard#833).
+- `orchard launch --disk` on a 32-bit device (iPad 2, iPad 3, iPad mini 1,
+  iPhone 5) brings up the USB disk: it uses the device's own 32-bit install
+  tools from the configured Orchard build (tlconde, tools#301).
 
 ### Installer and launcher
 
 - On a Mac, a program that has the iPhone or iPad open (a browser, another
-  flashing tool) is named on "Found your iPad" and on "Starting your iPad",
-  with a link that quits it; a start from DFU mode waits up to two minutes
-  for the device to be free instead of failing at once with "another
-  program is using the device" (orchard#643). The terminal installer names
-  it too.
+  flashing tool) is named on "Found your iPad", with a link that quits it.
+  Nothing waits for it and Continue works as before; the terminal installer
+  names it too (orchard#643).
 - An installed system records which kernel package it got, next to its
   release.
+- Apple TV HD: the storage split works on tvOS 14 and later, whose disk has
+  a second, small APFS partition for Apple's recovery system; it stays
+  untouched (orchard#820).
 
 ## [0.4.14] - 2026-12-14
 

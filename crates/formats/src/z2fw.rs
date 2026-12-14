@@ -17,6 +17,8 @@ const WAIT: u32 = 3;
 const CONFIG: u32 = 4;
 const RAW_XFER: u32 = 5;
 const CALIBRATION: u32 = 6;
+/// `LOAD_COMMAND_POLL`: poll an HBPP register; see `poll_record` for the 20-byte layout.
+const POLL: u32 = 7;
 
 const PACKET_PREFIX: &[u8] = b"\x18\xe1\x30\x01";
 const HBPP_INIT: &[u8] = b"\x1a\xa1\x18\xe1";
@@ -24,6 +26,10 @@ const REQUEST_CALIBRATION: &[u8] = b"\x1f\x01";
 const DEFAULT_WAIT_MS: u32 = 1000;
 
 /// apple_z2 calibration providers, by ADT property name.
+///
+/// Indices are the ABI provider IDs encoded in `LOAD_COMMAND_SEND_CALIBRATION_V2`
+/// (`6`) records and must stay aligned with `enum apple_z2_calibration_provider`
+/// in Linux's `apple_z2.c` and `dt_set_touchscreen()` in m1n1's `devicetree.c`.
 const PROVIDERS: &[&str] = &[
     "multi-touch-calibration",
     "orb-gap-cal",
@@ -37,6 +43,8 @@ const PROVIDERS: &[&str] = &[
     "prox-calibration",
     "pbr-calibration",
     "kona-2h-calibration",
+    "ttw-touch-calibration",
+    "ttw-firefly-calibration",
 ];
 
 type Record = (u32, Vec<u8>);
@@ -503,6 +511,10 @@ pub fn from_gen1(p: &Profile, packet: &str, board: &Gen1) -> Result<Vec<u8>> {
 /// `z2fw-from-mtfw@1` and `@2`: an MTFW personality listing HBPP load items
 /// (makez2fw's item path). Each calibration property loads Apple's default,
 /// then a calibration record, so a unit without the property keeps it.
+/// `Poll` items emit `LOAD_COMMAND_POLL` (`7`) records while keeping the
+/// `Z2FW` container header version at `1` (backwards-compatible for
+/// personalities without `Poll` items; unpatched drivers reject opcode `7`
+/// with `-EINVAL`).
 /// Without a `bootloader` (`@1`) each binary is one blob counting its words
 /// minus one; with one (`@2`) it is split into blobs of at most `blob_size`
 /// bytes at advancing addresses, counted as `hbpp_version` asks, as
@@ -563,14 +575,26 @@ pub fn from_mtfw(
                 if truthy(item.get("Payload")) {
                     records.extend(blobs(address, data(item, "Payload")?)?);
                 }
+                let property = item.get("Property").and_then(Value::as_str).unwrap_or("");
+                // A property that is no unit's data (no SysConfig key) and
+                // that apple_z2 cannot send, such as the A12Z's
+                // "boot-options", keeps Apple's default alone, as iPadOS
+                // does when the device tree has no such property.
+                if !PROVIDERS.contains(&property)
+                    && !truthy(item.get("SysConfigKey"))
+                    && truthy(item.get("Payload"))
+                {
+                    continue;
+                }
                 records.push(calibration_record(
-                    item.get("Property").and_then(Value::as_str).unwrap_or(""),
+                    property,
                     &Value::Integer(address.into()),
                     item.get("MaxSize")
                         .ok_or(Error("calibration item has no size"))?,
                     &mut providers,
                 )?);
             }
+            "Poll" => records.push(poll_record(item, address)?),
             _ => return Err(Error("unsupported HBPP item type")),
         }
     }
@@ -951,6 +975,36 @@ fn one_config<'a>(items: &'a [Value], protocol: &str) -> Result<&'a Value> {
             "MTFW personality does not have exactly one config for this protocol",
         )),
     }
+}
+
+/// Z2FW command 7 (`LOAD_COMMAND_POLL`): poll an HBPP register until
+/// `(read & mask) == value` or `timeout_ms` elapses.
+///
+/// Binary payload layout (20 bytes, 5 little-endian `u32` words; matches
+/// `struct apple_z2_fw_poll` in Linux's `apple_z2.c`):
+/// - `0x00..0x04`: `address` (`__le32`) — 32-bit HBPP register address to read
+/// - `0x04..0x08`: `mask` (`__le32`) — bitmask applied to the read value (`0` matches any value)
+/// - `0x08..0x0c`: `value` (`__le32`) — expected value after masking (`(read & mask) == value`)
+/// - `0x0c..0x10`: `timeout_ms` (`__le32`) — poll timeout in milliseconds (`0..=60_000`)
+/// - `0x10..0x14`: `read_on_error` (`__le32`) — optional diagnostic register address to read on
+///   timeout (`0` when `ReadOnError` is omitted)
+fn poll_record(item: &Value, address: u32) -> Result<Record> {
+    let get = |k: &str| item.get(k).ok_or(Error("poll item is incomplete"));
+    let mask = uint(get("Mask")?, u32::MAX)?;
+    let value = uint(get("Value")?, u32::MAX)?;
+    if value & !mask != 0 {
+        return Err(Error("poll value has bits outside mask"));
+    }
+    let timeout_ms = uint(get("TimeoutMs")?, 60_000)?;
+    let read_on_error = item
+        .get("ReadOnError")
+        .map(|r| uint(r, u32::MAX))
+        .transpose()?
+        .unwrap_or(0);
+    Ok((
+        POLL,
+        le32s(&[address, mask, value, timeout_ms, read_on_error]),
+    ))
 }
 
 /// A calibration record: apple_z2 sends the provider's device tree property
@@ -1506,6 +1560,168 @@ mod tests {
             blob_size: 6,
         };
         assert!(from_mtfw(Z2, "P,1", false, Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn z2_poll_and_ttw_calibration_records() {
+        const Z2_POLL_TTW: &[u8] = br#"<dict><key>K1,1</key><array>
+            <dict><key>Type</key><string>ReadModifyWrite</string>
+                <key>Address</key><integer size="32">0x400b0000</integer>
+                <key>Mask</key><integer size="32">0x1</integer>
+                <key>Value</key><integer size="32">0x1</integer></dict>
+            <dict><key>Type</key><string>Poll</string>
+                <key>Address</key><integer size="32">0x400b00c0</integer>
+                <key>Mask</key><integer size="32">0x3</integer>
+                <key>Value</key><integer size="32">0x3</integer>
+                <key>TimeoutMs</key><integer size="32">0x3e8</integer>
+                <key>ReadOnError</key><integer size="32">0x400b00d0</integer></dict>
+            <dict><key>Type</key><string>Poll</string>
+                <key>Address</key><integer size="32">0x400b00d0</integer>
+                <key>Mask</key><integer size="32">0x0</integer>
+                <key>Value</key><integer size="32">0x0</integer>
+                <key>TimeoutMs</key><integer size="32">0x3e8</integer></dict>
+            <dict><key>Type</key><string>Property</string>
+                <key>Property</key><string>ttw-touch-calibration</string>
+                <key>Address</key><integer size="32">0x80167800</integer>
+                <key>MaxSize</key><integer size="32">0x600</integer>
+                <key>Payload</key><data>AAECAwQFBgc=</data></dict>
+            <dict><key>Type</key><string>Property</string>
+                <key>Property</key><string>ttw-firefly-calibration</string>
+                <key>Address</key><integer size="32">0x80167e00</integer>
+                <key>MaxSize</key><integer size="32">0x600</integer>
+                <key>Payload</key><data>CAkKCwwNDg8=</data></dict>
+            <dict><key>Type</key><string>Config</string><key>Config</key>
+                <dict><key>Protocol</key><string>Z2</string></dict></dict>
+        </array></dict>"#;
+
+        let bootloader = Bootloader {
+            hbpp_version: 0x104,
+            blob_size: 0x3f0,
+        };
+        let fw = from_mtfw(Z2_POLL_TTW, "K1,1", false, Some(&bootloader)).unwrap();
+        assert_eq!(&fw[..8], le32s(&[MAGIC, 1]));
+
+        let records = read_records(&fw);
+        assert_eq!(
+            records.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [
+                INIT,
+                SEND,        // ReadModifyWrite
+                POLL,        // Poll 0x400b00c0 with ReadOnError
+                POLL,        // Poll 0x400b00d0 without ReadOnError
+                SEND,        // default payload for ttw-touch-calibration
+                CALIBRATION, // provider 12
+                SEND,        // default payload for ttw-firefly-calibration
+                CALIBRATION, // provider 13
+                WAIT,
+            ]
+        );
+        assert_eq!(
+            records[2].1,
+            le32s(&[0x400b_00c0, 0x3, 0x3, 1000, 0x400b_00d0])
+        );
+        assert_eq!(records[2].1.len(), 20);
+        assert_eq!(records[3].1, le32s(&[0x400b_00d0, 0, 0, 1000, 0]));
+        assert_eq!(
+            decode_blob(&records[4].1, 0x104).unwrap(),
+            (0x8016_7800, (0..8).collect())
+        );
+        assert_eq!(records[5].1, le32s(&[0x8016_7800, 0x600, 12]));
+        assert_eq!(
+            decode_blob(&records[6].1, 0x104).unwrap(),
+            (0x8016_7e00, (8..16).collect())
+        );
+        assert_eq!(records[7].1, le32s(&[0x8016_7e00, 0x600, 13]));
+    }
+
+    #[test]
+    fn a_property_no_provider_sends_keeps_its_default() {
+        let personality = |sysconfig: &str| {
+            format!(
+                r#"<dict><key>K1,1</key><array>
+            <dict><key>Type</key><string>Property</string>
+                <key>Property</key><string>boot-options</string>{sysconfig}
+                <key>Address</key><integer size="32">0x40081f80</integer>
+                <key>MaxSize</key><integer size="32">0x80</integer>
+                <key>Payload</key><data>AAECAwQFBgc=</data></dict>
+            <dict><key>Type</key><string>Config</string><key>Config</key>
+                <dict><key>Protocol</key><string>Z2</string></dict></dict>
+        </array></dict>"#
+            )
+        };
+        let fw = from_mtfw(personality("").as_bytes(), "K1,1", false, None).unwrap();
+        let records = read_records(&fw);
+        assert_eq!(
+            records.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [INIT, SEND, WAIT]
+        );
+        assert_eq!(
+            decode_blob(&records[1].1, MINUS_ONE_SINCE).unwrap(),
+            (0x4008_1f80, (0..8).collect())
+        );
+        // A unit's own data the driver cannot send is refused.
+        let unit = personality("<key>SysConfigKey</key><string>BtOp</string>");
+        assert!(from_mtfw(unit.as_bytes(), "K1,1", false, None).is_err());
+    }
+
+    #[test]
+    fn z2_poll_rejects_invalid_items() {
+        let wrap = |poll_fields: &str| {
+            format!(
+                r#"<dict><key>P,1</key><array>
+                    <dict><key>Type</key><string>Poll</string>
+                        <key>Address</key><integer size="32">0x400b00c0</integer>
+                        {poll_fields}</dict>
+                    <dict><key>Type</key><string>Config</string><key>Config</key>
+                        <dict><key>Protocol</key><string>Z2</string></dict></dict>
+                </array></dict>"#
+            )
+        };
+        for bad in [
+            // Missing Mask
+            r#"<key>Value</key><integer>0</integer><key>TimeoutMs</key><integer>1000</integer>"#,
+            // Missing Value
+            r#"<key>Mask</key><integer>3</integer><key>TimeoutMs</key><integer>1000</integer>"#,
+            // Missing TimeoutMs
+            r#"<key>Mask</key><integer>3</integer><key>Value</key><integer>3</integer>"#,
+            // TimeoutMs above 60_000 ms cap
+            r#"<key>Mask</key><integer>3</integer><key>Value</key><integer>3</integer><key>TimeoutMs</key><integer>60001</integer>"#,
+            // Value has bits outside Mask (unsatisfiable)
+            r#"<key>Mask</key><integer>3</integer><key>Value</key><integer>4</integer><key>TimeoutMs</key><integer>1000</integer>"#,
+            // Non-integer ReadOnError
+            r#"<key>Mask</key><integer>3</integer><key>Value</key><integer>3</integer><key>TimeoutMs</key><integer>1000</integer><key>ReadOnError</key><true/>"#,
+        ] {
+            assert!(
+                from_mtfw(wrap(bad).as_bytes(), "P,1", false, None).is_err(),
+                "expected error for poll fields: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ttw_calibration_providers_map_to_12_and_13() {
+        let n = Value::Integer;
+        let mut providers = Vec::new();
+        assert_eq!(
+            calibration_record("ttw-touch-calibration", &n(0x8016_7800), &n(0x600), &mut providers)
+                .unwrap(),
+            (CALIBRATION, le32s(&[0x8016_7800, 0x600, 12]))
+        );
+        assert_eq!(
+            calibration_record(
+                "ttw-firefly-calibration",
+                &n(0x8016_7e00),
+                &n(0x600),
+                &mut providers
+            )
+            .unwrap(),
+            (CALIBRATION, le32s(&[0x8016_7e00, 0x600, 13]))
+        );
+        // Duplicate TTW provider is rejected.
+        assert!(
+            calibration_record("ttw-touch-calibration", &n(0x8017_0000), &n(0x100), &mut providers)
+                .is_err()
+        );
     }
 
     #[test]
