@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-14
+
 ### Command line
 
 - `orchard launch --disk` starts a new session when the device asks for
