@@ -2913,3 +2913,15 @@ fn dfu_mode_by_hand_after_the_split_or_a_failed_install_installs() {
     assert_eq!(e, vec![Effect::BootIpadosWithOverlay(ipad.id)]);
     assert!(matches!(s, State::WaitingForIpados { .. }));
 }
+
+#[test]
+fn a_program_using_the_device_is_kept_until_it_lets_go() {
+    let (flow, effects) = step(App::Installer, Flow::new(), Event::UsedBy(Some((4683, "Brave Browser".into()))));
+    assert_eq!(flow.used_by, Some((4683, "Brave Browser".to_owned())));
+    assert!(effects.is_empty());
+    // Asking to quit it changes nothing by itself: the notice stays until it has let go.
+    let (flow, _) = step(App::Installer, flow, Event::QuitUser);
+    assert!(flow.used_by.is_some());
+    let (flow, _) = step(App::Installer, flow, Event::UsedBy(None));
+    assert_eq!(flow.used_by, None);
+}

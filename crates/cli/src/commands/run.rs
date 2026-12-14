@@ -202,6 +202,7 @@ impl Args {
 pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // The run log: what is said here and what the tools print, in one file.
     if orchard_cache::runlog::start("run", &super::run_title()).is_some() {
+        orchard_runtime::session_log::computer();
         orchard_cache::runlog::capture_stderr(true);
     }
     let started = Instant::now();
