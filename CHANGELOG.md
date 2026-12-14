@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- With checkra1n 0.1337 (the start on A7 devices), Details shows
+  checkra1n's messages and the step it is at ("Setting up the exploit")
+  instead of its source file lines and "Waiting", and a failed start names
+  checkra1n's error (orchard#54).
+
 ## [0.4.18] - 2026-12-15
 
 ### Command line
