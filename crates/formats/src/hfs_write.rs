@@ -475,6 +475,37 @@ mod tests {
     }
 
     #[test]
+    fn files_are_read_in_parts_and_folders_listed() {
+        use crate::hfs::Listed;
+        let image = write(&sample(), &options()).unwrap();
+        let mut volume = Volume::open(image.as_slice(), 0).unwrap();
+        let file = volume.file("/many/file-200").unwrap();
+        assert_eq!(file.size(), 5200);
+        assert_eq!(volume.file_size("many/file-200").unwrap(), 5200);
+        assert_eq!(volume.read_file(&file, 4090, 20).unwrap(), [200; 20]);
+        assert!(volume.read_file(&file, 5190, 11).is_err());
+        assert!(volume.file("/many").is_err());
+        assert!(volume.file("/many/none").is_err());
+        let mut root = volume.list("/").unwrap();
+        root.sort();
+        assert_eq!(
+            root,
+            [
+                ("bin".to_owned(), Listed::Folder),
+                ("empty".to_owned(), Listed::File),
+                ("link".to_owned(), Listed::Symlink),
+                ("many".to_owned(), Listed::Folder),
+            ]
+        );
+        assert_eq!(
+            volume.list("/bin/").unwrap(),
+            [("tool".to_owned(), Listed::File)]
+        );
+        assert_eq!(volume.list("many").unwrap().len(), 300);
+        assert!(volume.list("/bin/tool").is_err());
+    }
+
+    #[test]
     fn written_volumes_read_back_entry_for_entry() {
         let entries = sample();
         let image = write(&entries, &options()).unwrap();

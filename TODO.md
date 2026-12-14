@@ -43,37 +43,16 @@ windows' screens. What marks a held-back device in the registry has to be
 read off one while the question is open; the next new identity (the install
 system, an installed system) will ask again.
 
-## Firmware of the 32-bit boards
-
-To do with the Cascadia flow, not before: reading a 32-bit board's firmware
-inputs, so that `fw build p105 --type peripheral` and then the installer
-make its files.
-
-Today it stops at the first input: a 32-bit restore image's root filesystem
-is an encrypted disk image and its kernel an encrypted IMG3, and both need
-the board's firmware keys. What is missing is small, because the means to
-get the keys are here already: the boot firmware of the 32-bit chains is
-built from IMG3 with keys from the key store, a file, the board data or the
-device (`crates/boards/src/boot_firmware.rs`, `data/firmware_keys.rs`,
-`crates/formats/src/img3.rs`). To add, after orchard's readers
-(`src/orchard/apple/legacy_images.py`, `remote_ipsw.py`):
-
-- the kernel input: an IMG3 kernelcache decrypted with its key and
-  decompressed (`img3_kernelcache`);
-- the root filesystem inputs: the encrypted disk image read at random
-  (`Encrcdsa`), under the image reader the 64-bit boards use;
-- the keys for both from the same sources as the boot firmware's.
-
-The step that follows is ported and checked against Python on a made-up
-kernel (`sgx543-from-kernelcache@1`); p105's real file has not been made.
-`install` meets it on a 32-bit board whose recipe takes these inputs (the
-iPad mini's does): its firmware step stops there.
-
 ## Not run on a device yet
 
 These came in with the cut-over from orchard's Python and were checked with
 tests and the scripted demo only:
 
+- the firmware of the 32-bit boards in `install`: `fw build --type
+  peripheral` makes every output of the j2a, k93, n42 and p105 recipes from
+  Apple's restore images (the encrypted system image read in place, the
+  IMG3 kernel with its published key); no install has run past that step
+  with it;
 - `--ecid` and `--location` for `install` and `launch`;
 - the guided run from recovery mode in `install` and `launch` (the steps,
   Enter and Esc, the countdown): seen in the demo
