@@ -3204,12 +3204,12 @@ mod system_name_tests {
         let name = SystemName::new("the system");
         assert_eq!(name.get(), "the system");
         name.set("Omarchy A");
-        name.set("Minimal Linux");
-        assert_eq!(name.get(), "Minimal Linux");
+        name.set("Minimal Alpine");
+        assert_eq!(name.get(), "Minimal Alpine");
         name.set("Omarchy A");
         assert_eq!(name.get(), "Omarchy A");
         // Choosing a name again reuses it instead of leaking another copy.
-        name.set("Minimal Linux");
+        name.set("Minimal Alpine");
         assert_eq!(name.0.lock().unwrap().1.len(), 2);
     }
 }

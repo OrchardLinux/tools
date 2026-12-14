@@ -147,7 +147,11 @@ too). The engine's own journal stays where it is
 
 - When: by the worker right before each APFS call (the engine wrote its
   journal before releasing it), and by the helper whenever the operation
-  changes (every second it compares).
+  changes (every second it compares) while no APFS call is in flight. The
+  worker then writes out the cache and waits until the disk has shown no
+  write for 5 s (at most 30 s) before it calls: a write still in flight as
+  the call starts can deadlock iPadOS (omarchy-a#113). Its log line says
+  which, and how long before the call the last write was.
 - `status`: `running`, `completed` or `stopped` (the engine's `unknown` is
   `stopped`). `approved_apfs_bytes` is the plan's target, the size the user
   approved; `apfs_bytes` the container as last measured.
