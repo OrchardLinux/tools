@@ -542,9 +542,13 @@ fn named_system(args: &InstallArgs) -> Option<String> {
 /// orchard's list of systems, from ORCHARD's build (the demo's own with
 /// --demo). None where it can't be read.
 fn systems(global: &Global, orchard: &orchard_flow::Orchard, demo: bool) -> Option<Vec<orchard_runtime::distributions::Distribution>> {
+    // A release carries no demo: there, --demo stops at the start.
+    #[cfg(debug_assertions)]
     if demo {
         return Some(orchard_runtime::demo::systems());
     }
+    #[cfg(not(debug_assertions))]
+    let _ = demo;
     let executor = list_executor(global)?;
     executor.set_orchard(orchard);
     orchard_runtime::distributions::fetch(&executor).ok()
@@ -566,9 +570,13 @@ fn list_executor(global: &Global) -> Option<orchard_runtime::exec::Executor> {
 /// ROM, iBoot or PongoOS names, or the demo's. None: not known until it is
 /// found (a device running iOS, none yet); the run stops then.
 fn device_arm(global: &Global, demo: bool) -> Option<bool> {
+    // A release carries no demo: there, --demo stops at the start.
+    #[cfg(debug_assertions)]
     if demo {
         return Some(orchard_runtime::demo::arm());
     }
+    #[cfg(not(debug_assertions))]
+    let _ = demo;
     let listed = orchard_usb::list().ok()?;
     let selector = global.device.selector(None);
     let apple: Vec<&orchard_usb::Device> = listed.iter().filter(|d| orchard_usb::apple_device(d) && selector.matches(d)).collect();

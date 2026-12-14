@@ -8,14 +8,18 @@
 //! it is in the file, a flush once it is on the disk (`F_FULLFSYNC` on
 //! macOS). The device keeps every request until it is answered, so a host
 //! that loses the link opens a new session with the same disk and the
-//! device sends again what is still owed.
+//! device sends again what is still owed. A device that finds its session
+//! stuck halts its IN endpoint: the host's read stalls, and it starts a new
+//! session the same way.
 use crate::error::{Fault, Kind};
 use crate::install::{needs_zlp, Inbound, Outbound};
 use crate::{Device, Error};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const CLASS: u8 = 0xff;
@@ -146,11 +150,16 @@ enum Incoming {
     Request(Request),
 }
 
-/// Takes the byte stream apart: the Hello answer, then requests.
-fn reader(mut input: impl Inbound, to: mpsc::Sender<Result<Incoming, Fault>>) {
+/// Takes the byte stream apart: the Hello answer, then requests. It ends
+/// with its session (`ended`): a reader left over would keep the interface
+/// claimed and take the next session's first transfers.
+fn reader(mut input: impl Inbound, to: mpsc::Sender<Result<Incoming, Fault>>, ended: &AtomicBool) {
     let mut buffer: Vec<u8> = Vec::new();
     let mut greeted = false;
     loop {
+        if ended.load(Ordering::SeqCst) {
+            return;
+        }
         match input.read(Duration::from_millis(500)) {
             Ok(bytes) => buffer.extend_from_slice(&bytes),
             Err(f) if f.kind == Kind::Timeout => continue,
@@ -307,11 +316,22 @@ fn write_answer(out: &mut impl Outbound, bytes: &[u8], flags: u32) -> Result<(),
 }
 
 /// One session over an opened link: Hello, then answers until the link goes
-/// or the device lets the disk go.
-pub(crate) fn serve_link(disk: &Disk, mut out: impl Outbound, input: impl Inbound) -> End {
-    let lost = |fault: Fault| End::Lost(Error { action: "serve the disk", kind: fault.kind, detail: fault.detail });
+/// or the device lets the disk go. Its reader has stopped when it returns.
+pub(crate) fn serve_link(disk: &Disk, out: impl Outbound, input: impl Inbound) -> End {
+    let ended = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || reader(input, tx));
+    let reading = {
+        let ended = ended.clone();
+        std::thread::spawn(move || reader(input, tx, &ended))
+    };
+    let end = session(disk, out, rx);
+    ended.store(true, Ordering::SeqCst);
+    let _ = reading.join();
+    end
+}
+
+fn session(disk: &Disk, mut out: impl Outbound, rx: mpsc::Receiver<Result<Incoming, Fault>>) -> End {
+    let lost = |fault: Fault| End::Lost(Error { action: "serve the disk", kind: fault.kind, detail: fault.detail });
     if let Err(f) = out.write(&hello(disk), &within(WRITE_TIMEOUT)) {
         return lost(f);
     }
@@ -480,8 +500,11 @@ mod usb_link {
         // A fresh session on the device: what was half-sent is dropped, and
         // the device sends again what it still owes.
         interface.set_alt_setting(0).wait()?;
-        let input = interface.endpoint::<Bulk, In>(ep_in)?;
+        let mut input = interface.endpoint::<Bulk, In>(ep_in)?;
         let output = interface.endpoint::<Bulk, Out>(ep_out)?;
+        // The device halts its IN endpoint to end a stuck session, and
+        // clears that itself on the Hello; this clears this computer's side.
+        let _ = input.clear_halt().wait();
         Ok((UsbOut(output, opened), UsbIn(input)))
     }
 }
