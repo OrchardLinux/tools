@@ -173,6 +173,10 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
     };
     let wait = if std::env::var_os("ORCHARD_DEMO_UNPLUGGED").is_some() { 9. } else { 1.5 };
     due.push((at(wait), attached(opening)));
+    // ORCHARD_DEMO_USED=1: a browser has the device open until it is quit.
+    if std::env::var_os("ORCHARD_DEMO_USED").is_some() {
+        due.push((at(wait + 0.5), Event::UsedBy(Some((1, "Brave Browser".into())))));
+    }
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let (next, effects) = step(app, flow, event);
         observer.stepped(&next);
@@ -370,6 +374,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
             flow = feed(flow, event, &mut due, &mut omarchy_gb);
         }
         match input.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::QuitUser) => due.push((at(1.), Event::UsedBy(None))),
             Ok(event) => flow = feed(flow, event, &mut due, &mut omarchy_gb),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,

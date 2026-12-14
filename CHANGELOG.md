@@ -34,6 +34,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- On a Mac, a program that has the iPhone or iPad open (a browser, another
+  flashing tool) is named on "Found your iPad" and on "Starting your iPad",
+  with a link that quits it; a start from DFU mode waits until the device
+  is free instead of failing with "another program is using the device"
+  (orchard#643). The terminal installer names it too.
 - An installed system records which kernel package it got, next to its
   release.
 

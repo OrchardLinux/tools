@@ -1313,6 +1313,8 @@ struct Shared {
     last: String,
     waiting: Waiting,
     stalled: bool,
+    /// The program last said to be using the device.
+    used: Option<String>,
     /// The devices last listed for "More than one device connected".
     others_said: Vec<orchard_flow::Other>,
     /// The exploit's attempt and palera1n's stage last shown.
@@ -1368,7 +1370,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1764,6 +1766,19 @@ impl Shared {
             out.sub(orchard_flow::for_device("Starting it has stalled. Unplugging the cable at your iPad and plugging it back in usually fixes this. It continues by itself."));
         } else if !flow.boot_stalled {
             self.stalled = false;
+        }
+        // Another program has the device open: named once, with what to do.
+        let used = flow.used_by.as_ref().map(|(_, name)| name.clone());
+        if used != self.used {
+            match &used {
+                Some(name) => {
+                    out.event(json!({"event": "needs", "action": "quit-program", "program": name}));
+                    out.warn(orchard_flow::for_device(&format!("{name} is using your iPad")));
+                    out.sub(orchard_flow::for_device("Quit it. While it has your iPad, the installer can't start it. It goes on by itself as soon as your iPad is free."));
+                }
+                None => out.sub(orchard_flow::for_device("Your iPad is free again.")),
+            }
+            self.used = used;
         }
         // The guided run's phases, one event per change.
         match flow.state.recovery() {
