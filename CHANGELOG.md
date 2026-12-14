@@ -16,6 +16,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   system?" shows it muted as "64-bit only" and won't take it (with the mark
   on it, its reason stands in the hint's place), and `orchard install NAME`
   stops with the reason.
+- install.sh names Minimal Alpine by its id, `alpine`, in its hint
+  (`orchard install alpine`).
 
 ### Installer and launcher
 
