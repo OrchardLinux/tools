@@ -124,6 +124,10 @@ pub struct Layout {
     pub disk: Disk,
     pub partitions: Vec<Partition>,
     pub free: Vec<Free>,
+    /// Linux entries of an LwVM disk that the device's kernel did not add,
+    /// each said as the person reads it: a partition no system can go into.
+    #[serde(default)]
+    pub unusable: Vec<String>,
 }
 
 impl Layout {
@@ -185,6 +189,21 @@ impl Layout {
         }
         partitions.sort_by_key(|p| p.start);
         let chunk = snapshot.chunk_bytes;
+        // A Linux entry whose chunks lie in several runs (iOS grows an entry
+        // over whatever chunks are free) is one the kernel's reader skips.
+        let unusable = snapshot
+            .partitions
+            .iter()
+            .filter(|entry| entry.kind.eq_ignore_ascii_case(LINUX_DATA) && !partitions.iter().any(|p| p.number == entry.number as u64))
+            .map(|entry| {
+                let size = format!("partition {} \"{}\", {:.1} GB", entry.number, entry.name, entry.bytes as f64 / 1e9);
+                if entry.extents.len() > 1 {
+                    format!("the Linux {size} lies in {} separate pieces on the flash; Linux can use a partition only in one piece", entry.extents.len())
+                } else {
+                    format!("the device's kernel did not add the Linux {size}")
+                }
+            })
+            .collect();
         // An iPhone 5 whose Data iOS has shrunk (resize-hfs-n42) but whose
         // table is still the restore's: the new entries go into iOS's own
         // release of Data's tail, in the same header. The device's kernel
@@ -211,6 +230,7 @@ impl Layout {
             },
             partitions,
             free,
+            unusable,
         })
     }
 
@@ -559,10 +579,17 @@ fn lwvm_plan(
 /// The installer's choice: everything outside iPadOS is Omarchy's, so the
 /// one target, or the largest of several, for a root of at least `floor`.
 pub fn choose(layout: &Layout, floor: u64) -> Result<Target> {
-    targets(layout, floor)?
-        .into_iter()
-        .max_by_key(|t| t.blocks)
-        .ok_or_else(|| Error::new(Code::NotFound, "there is no room for a system outside iPadOS"))
+    targets(layout, floor)?.into_iter().max_by_key(|t| t.blocks).ok_or_else(|| {
+        let error = Error::new(Code::NotFound, "there is no room for a system outside iPadOS");
+        if layout.unusable.is_empty() {
+            return error;
+        }
+        error.hint(format!(
+            "{}. Delete that partition in iPadOS (gptfdisk /dev/rdisk0: d, its number, w) and leave its space free: \
+             the installer makes its own partitions there, in one piece",
+            layout.unusable.join("; ")
+        ))
+    })
 }
 
 /// Sizes of what is written, as the release states them.
@@ -686,7 +713,7 @@ mod tests {
     }
 
     fn layout(partitions: Vec<Partition>, free: Vec<Free>) -> Layout {
-        Layout { disk: Disk { path: "/dev/nvme0n1".into(), sector: SECTOR, bytes: 128 * GIB, table_sha256: "t".into(), table: None, entries: None, chunk_bytes: None, header: None }, partitions, free }
+        Layout { disk: Disk { path: "/dev/nvme0n1".into(), sector: SECTOR, bytes: 128 * GIB, table_sha256: "t".into(), table: None, entries: None, chunk_bytes: None, header: None }, partitions, free, unusable: Vec::new() }
     }
 
     fn uuids() -> impl FnMut() -> String {
@@ -774,6 +801,45 @@ mod tests {
         assert_eq!((after.partitions[2].kind.as_str(), after.partitions[2].name.as_str()), (XBOOTLDR, "Boot"));
         assert_eq!((after.partitions[3].kind.as_str(), after.partitions[3].partuuid.as_str()), (LINUX_DATA, made["root"]["partuuid"].as_str().unwrap()));
         assert_eq!(after.partitions[3].extents.len(), 1);
+    }
+
+    /// A Linux entry iOS grew over chunks in several places (infirms'
+    /// iPad mini 1, linux#333): the kernel skips it, so with no free space
+    /// left there is no target, and the error says which partition and
+    /// what to do instead of only that there is no room.
+    #[test]
+    fn a_scattered_linux_entry_is_named_when_there_is_no_room() {
+        let base = include_bytes!("testdata-lwvm-shrunk.bin");
+        let initial = lwvm::parse(base, base, None).unwrap();
+        let (first, chunks) = lwvm::free_space(base, &initial)[0];
+        let (mut header, linux) = lwvm::allocate_free(base, base, "44444444-5555-4666-8777-888888888888", first, chunks).unwrap();
+        // Its first two chunks swapped: logically in order, physically not.
+        let word = |at: u64| 0x800 + at as usize * 2;
+        let (a, b) = (word(first), word(first + 1));
+        let (x, y) = ([header[a], header[a + 1]], [header[b], header[b + 1]]);
+        header[a..a + 2].copy_from_slice(&y);
+        header[b..b + 2].copy_from_slice(&x);
+        let sum = lwvm::checksum(&header);
+        header[0x2c..0x30].copy_from_slice(&sum.to_le_bytes());
+        let snapshot = lwvm::parse(&header, &header, None).unwrap();
+        assert!(snapshot.partitions[linux.number - 1].extents.len() > 1);
+        // What the kernel adds: iOS's two partitions, not the scattered one.
+        let kernel: Vec<Value> = snapshot.partitions[..2]
+            .iter()
+            .map(|p| json!({"number": p.number, "start": p.extents[0].physical / 512, "sectors": p.bytes / 512, "fs": null, "fs_uuid": null, "label": null}))
+            .collect();
+        let inspect = json!({
+            "disk": {"path": "/dev/applesftl0", "sector": 4096, "bytes": snapshot.media_bytes, "table": "lwvm", "table_sha256": "t",
+                     "chunk_bytes": snapshot.chunk_bytes, "header": header.iter().map(|b| format!("{b:02x}")).collect::<String>()},
+            "kernel": kernel,
+        });
+        let layout = Layout::from_inspect(&inspect).unwrap();
+        assert_eq!(layout.unusable.len(), 1, "{:?}", layout.unusable);
+        let error = choose(&layout, PY_FLOOR).unwrap_err().to_string();
+        assert!(error.starts_with("there is no room for a system outside iPadOS"), "{error}");
+        assert!(error.contains(&format!("partition {}", linux.number)) && error.contains("separate pieces") && error.contains("Delete that partition"), "{error}");
+        // A layout the kernel reads in full names nothing.
+        assert!(Layout::from_inspect(&lwvm_inspect()).unwrap().unusable.is_empty());
     }
 
     #[test]

@@ -146,6 +146,7 @@ pub fn run(disk: &Disk, inputs: &Inputs, report: &dyn Fn(Step)) -> Result<Record
             })
             .collect(),
         free: after.free().into_iter().filter(|&(start, _)| start > ios.last && start <= last).map(|(start, blocks)| Free { start, blocks: blocks.min(last + 1 - start) }).collect(),
+        unusable: Vec::new(),
     };
     let target = install_plan::choose(&layout, inputs.minimum_bytes)?;
     let entry = install_plan::entry(inputs.name, inputs.cmdline, &format!("{}.dtb", inputs.devicetree));
