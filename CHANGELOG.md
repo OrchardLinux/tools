@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard launch --disk` starts a new session when the device asks for
+  one, so a system whose disk session got stuck carries on instead of
+  hanging (orchard#870); after a session lost on a write, the next one
+  starts cleanly.
 - A system that has no version for the device's kind of chip says so
   before anything is downloaded: on a 32-bit iPhone or iPad, "Which
   system?" shows it muted as "64-bit only" and won't take it (with the mark
