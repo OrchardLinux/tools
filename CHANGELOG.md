@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-14
+
 ### Command line
 
 - `orchard install` without a system asks which one, from Orchard's list:
