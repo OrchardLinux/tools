@@ -2488,6 +2488,34 @@ fn reopened_without_a_system_the_install_asks_for_one_instead_of_failing() {
     assert_eq!(e, vec![Effect::BootInstallEnv(ipad6().id)]);
 }
 
+/// Reported 2026-12-14 (iPhone 6, Linux Mint): the one app found the install
+/// system already running, went to the account form with no system
+/// chosen, and waited there for good ("Still downloading the system")
+/// with nothing fetched. "Choose a system" comes first; the install
+/// system's report is kept, and the account form follows the choice with
+/// the system's files on their way.
+#[test]
+fn install_system_found_running_asks_for_a_system_before_the_account() {
+    let (flow, e) = one_app(vec![seen(ipad6(), UsbMode::Install), Event::EnvReady { layout: installed_layout() }]);
+    assert!(matches!(flow.state, State::ChooseSystem { mode: UsbMode::Install, .. }), "{:?}", flow.state);
+    assert!(!e.contains(&Effect::PrepareInstall), "{e:?}");
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
+    assert!(flow.system.is_some() && !flow.assets.held && flow.after_system.is_none());
+    // The system's files are fetched; the install is prepared once they are in.
+    assert!(e.contains(&Effect::PrepareInstall) || flow.write_waiting, "{e:?}");
+    for asset in assets::FROM_SYSTEM {
+        assert_ne!(*flow.assets.get(asset), AssetState::NotStarted, "{asset:?} never fetched");
+    }
+    // A link names its system: no question, the form once the list is in.
+    let mut linked = Flow { one_app: true, only_system: Some("omarchy-a".into()), ..Flow::new() };
+    for event in [Event::Started, seen(ipad6(), UsbMode::Install), Event::EnvReady { layout: installed_layout() }, Event::Systems(systems())] {
+        linked = step(App::Installer, linked, event).0;
+    }
+    assert!(matches!(linked.state, State::CreateAccount { env: Some(_), .. }), "{:?}", linked.state);
+    assert!(!linked.assets.held);
+}
+
 /// `events` on `flow`, in the window (the installer program).
 fn steps_from(mut flow: Flow, events: Vec<Event>) -> (Flow, Vec<Effect>) {
     let mut effects = Vec::new();
