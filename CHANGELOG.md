@@ -17,6 +17,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - `orchard launch` starts an A7 to A11 device it finds in recovery mode
   with the ibss route by itself, so a device whose iPadOS was erased starts
   without choosing a route.
+- On a 32-bit iPad or iPhone whose Linux partition iOS grew over chunks
+  in several places, `orchard install` no longer stops with only "there is
+  no room for a system outside iPadOS": it names the partition, says Linux
+  can use a partition only in one piece, and how to make room instead.
 
 ### Installer and launcher
 
