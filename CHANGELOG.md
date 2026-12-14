@@ -11,6 +11,21 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- A start by the iBSS route no longer ends with "DFU reset: failed to reset
+  device (errno 22)" when the device has already left for its new DFU
+  session after the clear (photonxor, orchard#236), nor, on a Mac, with
+  "not responding" (0xe00002ed) after the iBSS was sent, when the iBSS
+  turns out to be running (tools#264, orchard#711).
+- A device another program has open: the error names the program on a Mac,
+  as "Google Chrome (pid 812)", so it is clear what to close (orchard#643).
+- Linux: Orchard's USB rule takes the kernel's fast-charge driver off a
+  device in DFU mode, recovery mode and Pongo, where it disturbed starts
+  (tools#125, #151, #275, #291). `orchard setup usb` installs the new rule.
+- Every run log starts with the computer's CPU and system and, on Linux,
+  the USB controller and hubs on the way to the device, so a pasted log
+  says what it ran on.
+- Where a start has to run as root on Linux, the hint gives the whole
+  command: sudo does not find `orchard` by its name (trond72, tools#275).
 - Installs on the iPad 2, iPad 3, iPad mini 1 and iPhone 5 no longer stop
   at "compressed, so it can't be read at random": the firmware of these
   boards is read straight from Apple's iOS 8 or 9 restore file, about 50 MB
@@ -19,10 +34,6 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
-- Opened (or reopened) while the device already runs the install system,
-  the installer asks which system to install before the account step.
-  It used to wait there for good on "Still downloading the system", with
-  nothing downloading (tools#305).
 - An installed system records which kernel package it got, next to its
   release.
 
@@ -63,6 +74,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Opened (or reopened) while the device already runs the install system,
+  the installer asks which system to install before the account step.
+  It used to wait there for good on "Still downloading the system", with
+  nothing downloading (tools#305).
 - The split no longer makes iPads restart while shrinking iPadOS: it waits
   until iPadOS has finished its startup writes and keeps its own helper off
   the disk during each step (ricktav, jannyg for the logs and tests).
