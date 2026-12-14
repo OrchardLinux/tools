@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- `orchard install` without a system asks which one, from Orchard's list:
+  a list to choose from with the arrow keys and Enter, as the version
+  question now is too. Without a terminal, or with `--json` or `--yes`, it
+  stops and names the systems it takes.
+
 ## [0.4.15] - 2026-12-14
 
 ### Command line
