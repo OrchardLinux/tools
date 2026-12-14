@@ -575,8 +575,19 @@ pub fn from_mtfw(
                 if truthy(item.get("Payload")) {
                     records.extend(blobs(address, data(item, "Payload")?)?);
                 }
+                let property = item.get("Property").and_then(Value::as_str).unwrap_or("");
+                // A property that is no unit's data (no SysConfig key) and
+                // that apple_z2 cannot send, such as the A12Z's
+                // "boot-options", keeps Apple's default alone, as iPadOS
+                // does when the device tree has no such property.
+                if !PROVIDERS.contains(&property)
+                    && !truthy(item.get("SysConfigKey"))
+                    && truthy(item.get("Payload"))
+                {
+                    continue;
+                }
                 records.push(calibration_record(
-                    item.get("Property").and_then(Value::as_str).unwrap_or(""),
+                    property,
                     &Value::Integer(address.into()),
                     item.get("MaxSize")
                         .ok_or(Error("calibration item has no size"))?,
@@ -1621,6 +1632,36 @@ mod tests {
             (0x8016_7e00, (8..16).collect())
         );
         assert_eq!(records[7].1, le32s(&[0x8016_7e00, 0x600, 13]));
+    }
+
+    #[test]
+    fn a_property_no_provider_sends_keeps_its_default() {
+        let personality = |sysconfig: &str| {
+            format!(
+                r#"<dict><key>K1,1</key><array>
+            <dict><key>Type</key><string>Property</string>
+                <key>Property</key><string>boot-options</string>{sysconfig}
+                <key>Address</key><integer size="32">0x40081f80</integer>
+                <key>MaxSize</key><integer size="32">0x80</integer>
+                <key>Payload</key><data>AAECAwQFBgc=</data></dict>
+            <dict><key>Type</key><string>Config</string><key>Config</key>
+                <dict><key>Protocol</key><string>Z2</string></dict></dict>
+        </array></dict>"#
+            )
+        };
+        let fw = from_mtfw(personality("").as_bytes(), "K1,1", false, None).unwrap();
+        let records = read_records(&fw);
+        assert_eq!(
+            records.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [INIT, SEND, WAIT]
+        );
+        assert_eq!(
+            decode_blob(&records[1].1, MINUS_ONE_SINCE).unwrap(),
+            (0x4008_1f80, (0..8).collect())
+        );
+        // A unit's own data the driver cannot send is refused.
+        let unit = personality("<key>SysConfigKey</key><string>BtOp</string>");
+        assert!(from_mtfw(unit.as_bytes(), "K1,1", false, None).is_err());
     }
 
     #[test]

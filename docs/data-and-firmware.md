@@ -93,7 +93,9 @@ version at `1` and encode MTFW `Poll` items as command `7`
 (`6`) maps `ttw-touch-calibration` to provider `12` and
 `ttw-firefly-calibration` to provider `13`. Personalities without `Poll`
 or TTW calibration items produce unchanged bytes; older kernels reject
-command `7` and providers `12`/`13` with `-EINVAL`.
+command `7` and providers `12`/`13` with `-EINVAL`. A `Property` item
+that is no unit's data (no `SysConfigKey`) and that no provider sends,
+such as the A12Z's `boot-options`, writes Apple's default alone.
 
 ## Firmware keys
 
