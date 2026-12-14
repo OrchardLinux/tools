@@ -145,7 +145,7 @@ to the run's log.
 | `ORCHARD_KEEP_AWAKE=1` | keeps the CPU out of deep sleep while the exploit runs (Linux) |
 | `ORCHARD_PWNED_DFU_SECONDS=N` | how long `launch` and `run` wait for a device whose boot ROM a board enters (`usbliter8`) to show up in pwned DFU mode before they end with status 5 (600); `--no-wait` does not wait. With `--json` the wait is announced as `{"event": "needs", "action": "pwned-dfu"}` |
 | `ORCHARD_GASTER_RECONNECT_SECONDS=N` | how long the ibss route waits for the device to connect again after gaster, and again for its new DFU session (30) |
-| `ORCHARD_GASTER_USB_TIMEOUT=MS`, `ORCHARD_GASTER_ABORT_MIN=MS`, `ORCHARD_GASTER_ABORT_MAX=MS` | gaster's timing on the ibss route, for a computer where it does not get in: a request's timeout (5), and the least and the most an attempt waits before its abort (0, and the request's timeout; on Linux the most is 0 unless set). The run log's `SETUP` lines show how the attempts went |
+| `ORCHARD_GASTER_USB_TIMEOUT=MS`, `ORCHARD_GASTER_ABORT_MIN=MS`, `ORCHARD_GASTER_ABORT_MAX=MS` | gaster's timing on the ibss route, for a computer where it does not get in: a request's timeout (5), and the least and the most an attempt waits before its abort (0, and the request's timeout). On Linux, with none of these set, the most is 0 and goes up by itself, a millisecond for every 500 attempts that got no byte out (`ORCHARD_GASTER_ABORT_RAISE=1`; set it yourself to have that with your own timing). The run log's `SETUP` lines show how the attempts went |
 
 ### build and inputs
 

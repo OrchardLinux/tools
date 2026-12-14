@@ -717,6 +717,11 @@ impl<O: Observer> Driver<O> {
         let mut named_at: Option<String> = None;
         // The devices this run holds, so that no other work touches them.
         let mut held = crate::held::Held::default();
+        // Another program that has the run's device open, looked up once a
+        // second off this loop (it asks the system's registry).
+        let (using_tx, using_rx) = mpsc::channel::<Option<(u32, String)>>();
+        let mut using_next = Instant::now();
+        let mut using_asked = false;
         loop {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
@@ -799,12 +804,31 @@ impl<O: Observer> Driver<O> {
                                 named_at = Some(device.location.clone());
                             }
                         }
+                        while let Ok(program) = using_rx.try_recv() {
+                            using_asked = false;
+                            if program != flow.used_by {
+                                flow = self.feed(flow, Event::UsedBy(program));
+                            }
+                        }
                         let (named, unnamed): (Vec<_>, Vec<_>) = devices.iter().cloned().partition(|d| {
                             self.only.as_ref().is_none_or(|only| {
                                 let ecid = watcher.ecid(d);
                                 only.is(d, ecid.as_deref()) || (ecid.is_none() && named_at.as_deref() == Some(d.location.as_str()))
                             })
                         });
+                        // Who else has the run's device open, where there is exactly one.
+                        if !using_asked && Instant::now() >= using_next && cfg!(target_os = "macos") {
+                            using_next = Instant::now() + Duration::from_secs(1);
+                            match named.as_slice() {
+                                [device] => {
+                                    using_asked = true;
+                                    let (tx, location) = (using_tx.clone(), device.location.clone());
+                                    std::thread::spawn(move || drop(tx.send(crate::using::program(&location))));
+                                }
+                                _ if flow.used_by.is_some() => flow = self.feed(flow, Event::UsedBy(None)),
+                                _ => {}
+                            }
+                        }
                         // A device running iOS says who it is a moment after it
                         // shows up: until then it is not known to be another.
                         let asked = |d: &orchard_usb::Device| {
@@ -988,6 +1012,11 @@ impl<O: Observer> Driver<O> {
             // User input and work results, as they come; USB every half second.
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(_) if await_ios.is_some() => {}
+                Ok(Event::QuitUser) => {
+                    if let Some((pid, name)) = &flow.used_by {
+                        crate::using::quit(*pid, name);
+                    }
+                }
                 Ok(event) => flow = self.feed(flow, event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,

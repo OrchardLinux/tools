@@ -13,6 +13,7 @@ mod m1n1_bulk;
 mod network;
 mod others;
 mod serial_port;
+mod holders;
 mod wire;
 
 pub mod boot_manager;
@@ -31,6 +32,8 @@ pub use identity::{classify, Identity, Mode, System};
 pub use network::{interface_name as network_interface_name, network_interfaces};
 pub use serial_port::serial_ports;
 pub use others::{apple_device, ecid_key, ecid_keys, ecid_named, others, Target};
+pub use holders::holders;
+pub use wire::reset_device;
 
 use serde::Serialize;
 

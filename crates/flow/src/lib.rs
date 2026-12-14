@@ -668,6 +668,11 @@ pub enum Event {
     /// The system just installed and started says it is ready (its
     /// release's ready file is there): the end screen says "is ready".
     SystemReady,
+    /// Another program has the device open (its process number and name),
+    /// or no longer: a start can't have the device until it lets go.
+    UsedBy(Option<(u32, String)>),
+    /// The person asked to quit that program (the notice's link).
+    QuitUser,
     /// palera1n sits after checkm8: the device needs its cable plugged in
     /// again at the device (palera1n's "Checkmate?" without the device back).
     BootStalled,
@@ -876,6 +881,8 @@ pub struct Flow {
     pub install_problem: Option<String>,
     /// The account is asked again to continue an install found under way.
     pub resuming: bool,
+    /// Another program that has the device open, by process number and name.
+    pub used_by: Option<(u32, String)>,
     /// palera1n waits for the device to be replugged (the dialog shows).
     pub boot_stalled: bool,
     /// palera1n has started booting iPadOS (2.1 instead of 2.1a).
@@ -964,6 +971,10 @@ pub struct Flow {
     /// restarted it into recovery mode: put into DFU mode by hand from
     /// there, it goes on as Continue would have, from DFU mode.
     pub left_for_dfu: Option<Device>,
+    /// What an install system found running said before a system was
+    /// chosen (the one app, started or reopened while it ran): given again
+    /// once one is, since nothing of a system is fetched until then.
+    pub after_system: Option<Event>,
 }
 
 /// A system's channel: its latest release, or its newest build of main.
@@ -1238,7 +1249,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None }
+        Flow { used_by: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1467,8 +1478,14 @@ pub fn for_device(text: &str) -> &'static str {
 }
 
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
-    let (flow, effects) = by_hand_into_dfu(app, flow, event);
-    let (flow, effects) = system_first(flow, effects);
+    let (flow, effects) = match system_before_account(flow, event) {
+        Ok(done) => done,
+        Err((flow, event)) => {
+            let (flow, effects) = by_hand_into_dfu(app, flow, event);
+            system_first(flow, effects)
+        }
+    };
+    let (flow, effects) = after_system(app, flow, effects);
     match flow.state.device() {
         Some(device) => set_device_model(device.model),
         // Nothing connected: the words are for no device in particular.
@@ -1524,6 +1541,44 @@ fn by_hand_into_dfu(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect
             step_inner(app, flow, event)
         }
     }
+}
+
+/// The one app found an install system already running (started or
+/// reopened while it ran) and no system is chosen: the account form would
+/// wait for a system's files that are never fetched ("Still downloading
+/// the system", for good). "Choose a system" comes first, as Install on
+/// Found leads there (a link's system is chosen as the list comes in);
+/// what the install system said is kept and given again once one is.
+fn system_before_account(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effect>), (Flow, Event)> {
+    let waits = matches!(event, Event::EnvReady { .. } | Event::AccountNeeded | Event::Reconnected { stream_incomplete: true });
+    let found = match &flow.state {
+        State::Found { device, mode: UsbMode::Install, restart: false, .. } => Some(device.clone()),
+        _ => None,
+    };
+    let (true, true, None, Some(device)) = (flow.one_app, waits, &flow.system, found) else { return Err((flow, event)) };
+    flow.after_system = Some(event);
+    if flow.only_system.is_some() {
+        return Ok((flow, Vec::new()));
+    }
+    flow.app = Some(App::Installer);
+    let (selected, channel) = flow.system_start();
+    flow.state = State::ChooseSystem { device, mode: UsbMode::Install, selected, channel };
+    Ok(ahead(flow, selected))
+}
+
+/// A system is chosen and the install system is found again: what it said
+/// before goes on from there. Off USB, it is forgotten.
+fn after_system(app: App, mut flow: Flow, mut effects: Vec<Effect>) -> (Flow, Vec<Effect>) {
+    if matches!(flow.state, State::Connect) {
+        flow.after_system = None;
+    }
+    if flow.system.is_none() || !matches!(flow.state, State::Found { mode: UsbMode::Install, restart: false, .. }) {
+        return (flow, effects);
+    }
+    let Some(event) = flow.after_system.take() else { return (flow, effects) };
+    let (flow, more) = step_inner(app, flow, event);
+    effects.extend(more);
+    (flow, effects)
 }
 
 /// The one app never starts the install system without a system chosen
@@ -1912,6 +1967,12 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.unresponsive = on;
             return (flow, out);
         }
+        Event::UsedBy(program) => {
+            flow.used_by = program;
+            return (flow, out);
+        }
+        // The runtime quits it; the notice goes when it has let go.
+        Event::QuitUser => return (flow, out),
         Event::BootStalled => {
             flow.boot_stalled = true;
             return (flow, out);

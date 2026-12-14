@@ -657,6 +657,12 @@ impl Executor {
         slot.as_ref().map(|(_, t)| t.clone())
     }
 
+    /// The kernel package this run resolved for the board, if it resolved
+    /// one: what an install put on the device, for its record. Never fetches.
+    pub fn resolved_kernel_package(&self, board: &str) -> Option<Package> {
+        self.kernel.lock().expect("kernel lock").get(board).cloned().flatten().map(|(pkg, _)| pkg)
+    }
+
     /// The board's kernel package as the KernelPackage asset resolved it,
     /// resolved now for a board the asset didn't run for: a board told
     /// apart only later (iOS names one model for two boards, DFU mode the

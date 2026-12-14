@@ -908,6 +908,7 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>(),
             outputs,
+            keys: Default::default(),
         }
     }
 

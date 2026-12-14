@@ -103,6 +103,9 @@ impl Term {
         // The file is the run log: stderr goes into it as orchard's lines,
         // next to the tools' output. Without one, stderr is dropped.
         let log_path = log_path.and_then(|p| orchard_cache::runlog::start_at(&p, &super::run_title()).map(|p| p.to_owned()));
+        if log_path.is_some() {
+            orchard_runtime::session_log::computer();
+        }
         if !orchard_cache::runlog::capture_stderr(false) {
             if let Ok(null) = File::options().write(true).open("/dev/null") {
                 use std::os::fd::AsRawFd;

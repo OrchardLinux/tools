@@ -45,6 +45,7 @@ mod usb_node;
 pub mod helper_app;
 mod held;
 pub mod usbmux;
+pub mod using;
 pub mod replug;
 pub mod resize_app;
 pub use orchard_boards::release;

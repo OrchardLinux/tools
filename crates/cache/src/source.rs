@@ -29,6 +29,23 @@ pub trait Source {
         }
         Ok(data)
     }
+
+    /// Several ranges (offset, length), in the order asked. A remote source
+    /// fetches them in one round trip where its server can; the others read
+    /// them one after another.
+    fn read_ranges(&mut self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        ranges
+            .iter()
+            .map(|&(offset, len)| self.read_at(offset, len))
+            .collect()
+    }
+
+    /// Another reader of the same bytes that a second thread can use while
+    /// this one is busy, where the source can give one: a remote file can
+    /// (another connection), so its parts can be fetched side by side.
+    fn fork(&self) -> Option<Box<dyn Source + Send>> {
+        None
+    }
 }
 
 impl<S: Source + ?Sized> Source for &mut S {
@@ -39,6 +56,14 @@ impl<S: Source + ?Sized> Source for &mut S {
     fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         (**self).fetch(offset, len)
     }
+
+    fn read_ranges(&mut self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        (**self).read_ranges(ranges)
+    }
+
+    fn fork(&self) -> Option<Box<dyn Source + Send>> {
+        (**self).fork()
+    }
 }
 
 impl<S: Source + ?Sized> Source for Box<S> {
@@ -48,6 +73,14 @@ impl<S: Source + ?Sized> Source for Box<S> {
 
     fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         (**self).fetch(offset, len)
+    }
+
+    fn read_ranges(&mut self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        (**self).read_ranges(ranges)
+    }
+
+    fn fork(&self) -> Option<Box<dyn Source + Send>> {
+        (**self).fork()
     }
 }
 
@@ -114,6 +147,29 @@ impl<S: Source> Source for Slice<S> {
 
     fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         self.source.read_at(self.base + offset, len)
+    }
+
+    fn read_ranges(&mut self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let mut moved = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            if offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.size)
+            {
+                return Err(Error::new(Code::Format, "read past the end of the source"));
+            }
+            moved.push((self.base + offset, len));
+        }
+        self.source.read_ranges(&moved)
+    }
+
+    fn fork(&self) -> Option<Box<dyn Source + Send>> {
+        let source = self.source.fork()?;
+        Some(Box::new(Slice {
+            source,
+            base: self.base,
+            size: self.size,
+        }))
     }
 }
 
@@ -242,5 +298,17 @@ mod tests {
         assert_eq!(slice.read_at(5, 3).unwrap(), [15, 16, 17]);
         assert!(slice.read_at(18, 3).is_err());
         assert!(Slice::new(vec![0; 10], 5, 6).is_err());
+    }
+
+    #[test]
+    fn ranges_pass_through_a_slice() {
+        let data: Vec<u8> = (0..100).collect();
+        let mut slice = Slice::new(Logged(data, Vec::new()), 10, 20).unwrap();
+        assert_eq!(
+            slice.read_ranges(&[(0, 2), (18, 2)]).unwrap(),
+            [vec![10, 11], vec![28, 29]]
+        );
+        assert!(slice.read_ranges(&[(0, 2), (19, 2)]).is_err());
+        assert_eq!(slice.source.1, [(10, 2), (28, 2)]);
     }
 }

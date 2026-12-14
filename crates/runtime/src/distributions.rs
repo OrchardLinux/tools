@@ -88,7 +88,7 @@ pub fn resolve(index: &str) -> Result<String> {
     match Channel::parse(channel) {
         Some(c) if c.is_newest() => {
             let url = format!("{releases}/download/dev/latest.json");
-            let mut http = Http::probe(&url, TIMEOUT).map_err(|e| e.context(format!("{repository}'s newest build")))?;
+            let mut http = orchard_cache::http::pointer(|| Http::probe(&url, TIMEOUT)).map_err(|e| e.context(format!("{repository}'s newest build")))?;
             let size = http.size() as usize;
             if size > 64 << 10 {
                 return Err(Error::new(Code::Format, format!("{url} is larger than expected")));

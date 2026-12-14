@@ -11,10 +11,48 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
-- **Boot Test** (`orchard boot-test`): a window that runs the gaster boot
-  chain by hand, one step at a time, and writes every press and everything
-  USB shows into one saved log. For finding out where a setup fails; the
-  installer is unchanged (tools#297).
+- Linux: on computers where gaster's setup never got a byte out before its
+  abort ("before the abort 0 to 0 bytes went out", for as long as it ran),
+  the wait before the abort now goes up by itself until bytes go out
+  (worker 0.1.5; orchard#236, #412).
+- A start by the iBSS route no longer ends with "DFU reset: failed to reset
+  device (errno 22)" when the device has already left for its new DFU
+  session after the clear (photonxor, orchard#236), nor, on a Mac, with
+  "not responding" (0xe00002ed) after the iBSS was sent, when the iBSS
+  turns out to be running (tools#264, orchard#711).
+- A device another program has open: the error names the program on a Mac,
+  as "Google Chrome (pid 812)", so it is clear what to close (orchard#643).
+- Every run log starts with the computer's CPU and system and, on Linux,
+  the USB controller and hubs on the way to the device, so a pasted log
+  says what it ran on.
+- Where a start has to run as root on Linux, the hint gives the whole
+  command: sudo does not find `orchard` by its name (trond72, tools#275).
+- Installs on the iPad 2, iPad 3, iPad mini 1 and iPhone 5 no longer stop
+  at "compressed, so it can't be read at random": the firmware of these
+  boards is read straight from Apple's iOS 8 or 9 restore file, about 50 MB
+  of 1.8 GB for an iPad, with the keys the board data publishes. `orchard fw
+  ls`, `cat` and `build` read these images too (tools#306 with orchard#833).
+
+### Installer and launcher
+
+- On a Mac, a program that has the iPhone or iPad open (a browser, another
+  flashing tool) is named on "Found your iPad" and on "Starting your iPad",
+  with a link that quits it; a start from DFU mode waits up to two minutes
+  for the device to be free instead of failing at once with "another
+  program is using the device" (orchard#643). The terminal installer names
+  it too.
+- An installed system records which kernel package it got, next to its
+  release.
+
+## [0.4.14] - 2026-12-14
+
+### Command line
+
+- **Boot Test** (`orchard boot-test`): a window that runs a boot chain by
+  hand, one step at a time (gaster's, or Pongo's with palera1n 3 or 2.4 or
+  checkra1n 0.12 or 0.1337), and writes every press and everything USB shows
+  into one saved log. For finding out where a setup fails; the installer is
+  unchanged (tools#297, tools#299).
 - `--disk` sends in pieces a 32-bit device's USB can take, when the device
   asks for them (tlconde, tools#295 with orchard#819).
 - A device put into DFU mode by hand where the installer would restart it
@@ -43,6 +81,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Opened (or reopened) while the device already runs the install system,
+  the installer asks which system to install before the account step.
+  It used to wait there for good on "Still downloading the system", with
+  nothing downloading (tools#305).
 - The split no longer makes iPads restart while shrinking iPadOS: it waits
   until iPadOS has finished its startup writes and keeps its own helper off
   the disk during each step (ricktav, jannyg for the logs and tests).

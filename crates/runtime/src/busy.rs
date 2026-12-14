@@ -122,6 +122,17 @@ pub fn split() -> Option<(usize, Vec<usize>)> {
     Some((tool, cores))
 }
 
+/// Runs `work` on `core` only, with nothing else started: for a caller that
+/// keeps the other cores busy itself, for longer than one piece of work.
+pub fn on_core<T>((core, others): (usize, Vec<usize>), work: impl FnOnce() -> T) -> T {
+    stay_on(core);
+    let done = work();
+    let mut all = others;
+    all.push(core);
+    stay_on_all(&all);
+    done
+}
+
 /// [`around`] with the cores given.
 pub fn around_with<T>(tool: &str, (core, others): (usize, Vec<usize>), work: impl FnOnce() -> T) -> T {
     eprintln!("busy CPU: {tool} on core {core}, {} cores kept busy until it ends", others.len());
