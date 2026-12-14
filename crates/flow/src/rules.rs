@@ -172,13 +172,23 @@ pub fn kdfu_from_ios(options: &Options, device: &Device, mode: UsbMode) -> bool 
 
 /// Whether `device` can take a system on its whole disk, iPadOS erased
 /// ("Use the whole iPad instead", 8.1 to 8.21): only where iBSS starts it,
-/// since palera1n and checkra1n start nothing without iPadOS (orchard#714:
-/// 0 of 10 starts without it, iBSS the first time). Not where the user's
-/// own board starts it (A12, A13), which takes it from running iOS only;
-/// not on the 32-bit boards, whose disk is LwVM with no writer for the
-/// whole of it yet (orchard#610).
+/// since palera1n and checkra1n start nothing once iPadOS is gone (orchard#714:
+/// 0 of 10 starts without it, iBSS the first time). On A12 and A13 the
+/// user's usbliter8 board takes it into the boot ROM on its usual path
+/// (untested without iPadOS). Not on the 32-bit boards, whose disk is LwVM
+/// with no writer for the whole of it yet (orchard#610).
 pub fn whole_ipad(device: &Device) -> bool {
-    device.routes.boot.contains(&Start::Ibss) && !device.routes.needs_pwned() && !device.arm
+    device.routes.boot.contains(&Start::Ibss) && !device.arm
+}
+
+/// Whether the launcher starts `device`, found in recovery mode, with iBSS
+/// by itself: a device whose iPadOS was erased comes up in recovery mode on
+/// every start, and only iBSS starts it then. iBSS starts a device that
+/// still has iPadOS just as well, so recovery mode is all the device needs
+/// to say. A board's usbliter8 path (A12, A13) goes on as it does; a start
+/// the user chose stays.
+pub fn starts_from_recovery_with_ibss(options: &Options, device: &Device, mode: UsbMode) -> bool {
+    mode == UsbMode::Recovery && options.start.is_none() && whole_ipad(device) && !device.routes.needs_pwned()
 }
 
 /// Whether `helper` works on `device`, by its chip and what is known of its
