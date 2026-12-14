@@ -15,6 +15,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - The storage split no longer writes anything on the iPad in the moment
   the shrink starts, a trigger for iPadOS restarting mid-shrink
   (omarchy-a#113).
+- A system can change its name in Orchard's list: its former name still
+  finds it.
 
 ## [0.4.15] - 2026-12-14
 

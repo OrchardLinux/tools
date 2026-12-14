@@ -6,7 +6,11 @@
 //! orchard's own dev builds. One repository can hold several systems: an
 //! entry's `tags` is a tag prefix (`debian-v`), and its `stable` is then the
 //! newest published release whose tag starts with it; such an entry has no
-//! edge or dev channel (one is ignored).
+//! edge or dev channel (one is ignored). An entry's `formerly` lists ids
+//! the system had before (`formerly = ["minimal-linux"]`): a link, a script
+//! or `orchard install NAME` that gives one still finds the system, and its
+//! current `id` is what is shown and recorded from then on. No id, current
+//! or former, may name two systems.
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
@@ -71,12 +75,40 @@ pub fn parse(text: &str) -> Result<Vec<Distribution>> {
                     .collect()
             })
             .unwrap_or_default();
+        // Ids it had before: they still find it (`find`).
+        let formerly = match row.get("formerly") {
+            None => Vec::new(),
+            Some(v) => v
+                .as_array()
+                .and_then(|a| a.iter().map(|f| f.as_str().filter(|f| plain_id(f)).map(str::to_owned)).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| format(&format!("{id}'s formerly is not a list of plain names")))?,
+        };
         if channels.is_empty() {
             continue;
         }
-        out.push(Distribution { system: System { id, name, channels }, repository, tags, wordmark: text("wordmark").map(|w| w.trim().to_owned()) });
+        out.push(Distribution { system: System { id, name, channels, formerly }, repository, tags, wordmark: text("wordmark").map(|w| w.trim().to_owned()) });
+    }
+    // Every id, current or former, names one system.
+    let mut seen = std::collections::HashSet::new();
+    for d in &out {
+        for id in std::iter::once(&d.system.id).chain(&d.system.formerly) {
+            if !seen.insert(id.as_str()) {
+                return Err(format(&format!("{id} names more than one system")));
+            }
+        }
     }
     Ok(out)
+}
+
+/// The system `id` names in the list: by its id, or one it had before.
+pub fn find<'a>(list: &'a [Distribution], id: &str) -> Option<&'a Distribution> {
+    list.iter().find(|d| d.system.is(id))
+}
+
+/// A system's id as `orchard install NAME` takes it: lowercase letters,
+/// digits and dashes.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// The list from the chosen Orchard's build.
@@ -188,6 +220,32 @@ channels = [{ name = "stable", orchard = "latest" }]
         assert_eq!(list[1].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Latest }]);
         assert_eq!(list[0].wordmark.as_deref(), Some("<svg/>"));
         assert!(parse("schema = 2\n").is_err());
+    }
+
+    #[test]
+    fn a_system_is_found_by_its_id_or_one_it_had_before() {
+        // Without formerly: none.
+        let list = parse(LIST).unwrap();
+        assert!(list.iter().all(|d| d.system.formerly.is_empty()));
+        let renamed = LIST.replace("id = \"minimal-linux\"", "id = \"alpine\"\nformerly = [\"minimal-linux\"]");
+        let list = parse(&renamed).unwrap();
+        assert_eq!(list[1].system.formerly, ["minimal-linux"]);
+        // Its id and its former id both find it; the id is the one it goes by.
+        assert_eq!(find(&list, "alpine").map(|d| d.system.id.as_str()), Some("alpine"));
+        assert_eq!(find(&list, "minimal-linux").map(|d| d.system.id.as_str()), Some("alpine"));
+        assert_eq!(find(&list, "omarchy-a").map(|d| d.system.id.as_str()), Some("omarchy-a"));
+        assert!(find(&list, "debian").is_none());
+    }
+
+    #[test]
+    fn an_id_never_names_two_systems() {
+        // A former id that is another system's id, or another's former id, or not a plain name.
+        let taken = LIST.replace("id = \"minimal-linux\"", "id = \"alpine\"\nformerly = [\"omarchy-a\"]");
+        assert!(parse(&taken).unwrap_err().to_string().contains("omarchy-a names more than one system"));
+        let twice = LIST.replace("id = \"minimal-linux\"", "id = \"alpine\"\nformerly = [\"old\"]").replace("id = \"omarchy-a\"", "id = \"omarchy-a\"\nformerly = [\"old\"]");
+        assert!(parse(&twice).is_err());
+        assert!(parse(&LIST.replace("id = \"minimal-linux\"", "id = \"alpine\"\nformerly = \"minimal-linux\"")).is_err());
+        assert!(parse(&LIST.replace("id = \"minimal-linux\"", "id = \"alpine\"\nformerly = [\"Minimal Linux\"]")).is_err());
     }
 
     #[test]
