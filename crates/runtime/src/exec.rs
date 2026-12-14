@@ -502,7 +502,7 @@ impl Executor {
         if !routes::present(&catalog) && self.boot.is_none() && crate::flags::chosen_boot().is_none() {
             return Ok(routes::Route { name: "palera1n".into(), kind: Kind::Boot, ends: Some("m1n1".into()), named: false, fits: Vec::new(), source: String::new() });
         }
-        let chip = catalog.chip(catalog.board(board)?.chip)?;
+        let chip = catalog.board_chip(&catalog.board(board)?)?;
         // The window's Options, else what the run was started with.
         let asked = crate::flags::chosen_boot().or_else(|| self.boot.clone());
         routes::read(&catalog)?.pick(Kind::Boot, &chip, None, asked.as_deref()).cloned()

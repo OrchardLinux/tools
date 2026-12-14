@@ -213,7 +213,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
         executor.set_orchard(&orchard);
     }
-    let arm = catalog.chip(board.chip)?.architecture == "arm";
+    let arm = catalog.board_chip(&board)?.architecture == "arm";
     let tools = std::fs::read(executor.download(&executor.orchard_build(arm)?.install_tools)?)?;
     let add_on = install_env::disk_add_on(&tools, ecid)?;
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);

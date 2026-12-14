@@ -109,7 +109,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         .filter(|seen| !seen.device.board.is_empty())
         .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
     let board = catalog.board(&seen.device.board)?;
-    let chip = catalog.chip(board.chip)?;
+    let chip = catalog.board_chip(&board)?;
     if !routes.reaches(Kind::Access, route, &chip)? {
         return Err(Error::new(Code::Unsupported, format!("{route} does not work on the {} chip", chip.name)));
     }

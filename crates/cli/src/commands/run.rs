@@ -356,7 +356,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     }
     let ibss = route.name == "ibss";
     // The 32-bit chips take a 32-bit m1n1 and a zImage.
-    let arm = catalog.chip(board.chip)?.architecture == "arm";
+    let arm = catalog.board_chip(&board)?.architecture == "arm";
     if let Some(m1n1) = &local_m1n1 {
         let fits = match (ibss, arm) {
             (true, true) => m1n1::is_macho_arm(m1n1),
@@ -747,7 +747,7 @@ pub(crate) fn find(global: &Global, wait: Duration) -> Result<Device> {
 fn board_enters(catalog: &Catalog, device: &Device) -> bool {
     let entry = orchard_runtime::identify(catalog, device)
         .and_then(|seen| catalog.board(&seen.device.board).ok())
-        .and_then(|board| catalog.chip(board.chip).ok())
+        .and_then(|board| catalog.board_chip(&board).ok())
         .map(|chip| chip.entry.clone())
         .unwrap_or_default();
     !entry.is_empty() && device.identity.pwned.is_none()

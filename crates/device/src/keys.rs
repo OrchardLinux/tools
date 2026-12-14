@@ -90,7 +90,7 @@ fn needs_entry<D: Connect>(catalog: &Catalog, board: &Board, session: &Session<D
     }
     // gaster enters the chips the `ibss` boot route works on.
     use orchard_boards::routes::{self, Kind};
-    let chip = catalog.chip(board.chip)?;
+    let chip = catalog.board_chip(board)?;
     let fits = routes::read(catalog)?.offers(Kind::Boot, &chip, None).into_iter().any(|offer| offer.route.name == "ibss" && offer.why_not.is_none());
     if !fits {
         return Err(Error::new(Code::Unsupported, format!("gaster does not enter the {} chip", chip.name)));

@@ -11,6 +11,7 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- The 2020 iPad Pros are named with their A12Z chip, not A12X.
 - `orchard install` without a system asks which one, from Orchard's list:
   a list to choose from with the arrow keys and Enter, as the version
   question now is too. Without a terminal, or with `--json` or `--yes`, it

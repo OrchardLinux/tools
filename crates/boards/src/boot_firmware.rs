@@ -267,7 +267,7 @@ struct Stage {
 impl Plan {
     pub fn new(catalog: &Catalog, board: &Board, chain: Option<&str>) -> Result<Self> {
         let data = board.boot_data()?;
-        let chip = catalog.chip(board.chip)?;
+        let chip = catalog.board_chip(board)?;
         // The `iboot` chain needs no recipe: the open patcher of the chip's
         // image format on every stage the chip loads, from the board's
         // firmware.

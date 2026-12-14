@@ -22,6 +22,10 @@ pub struct Board {
     /// Chip and board numbers as the device reports them in DFU mode.
     pub chip: u32,
     pub board: u32,
+    /// The chip's marketing name on this board where it differs from the
+    /// chip file's (`[device] chip_name`): `A12Z` on the 2020 iPad Pros,
+    /// whose chip is the A12X's. [`Catalog::board_chip`] applies it.
+    pub chip_name: Option<String>,
     /// Support status: `supported` for a board Orchard builds for.
     pub status: String,
     /// Kernel platform and DTB name.
@@ -418,6 +422,16 @@ impl Catalog {
         load(name, &dir).context(dir.join("device.toml").display())
     }
 
+    /// The chip of `board`, named as the board names it (`[device]
+    /// chip_name`) where it does: what a user is shown of the chip.
+    pub fn board_chip(&self, board: &Board) -> Result<Chip> {
+        let mut chip = self.chip(board.chip)?;
+        if let Some(name) = &board.chip_name {
+            chip.name = name.clone();
+        }
+        Ok(chip)
+    }
+
     /// The chip with this CPID.
     pub fn chip(&self, cpid: u32) -> Result<Chip> {
         let dir = self.root.join("chips");
@@ -621,6 +635,7 @@ struct DeviceSection {
     name: String,
     #[serde(default)]
     apple_products: Vec<String>,
+    chip_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -649,6 +664,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
         products: file.device.apple_products,
         chip: file.matching.dfu.chip,
         board: file.matching.dfu.board,
+        chip_name: file.device.chip_name,
         status: file.support.status,
         platform: file.kernel.platform,
         dtb: file.kernel.dtb,
@@ -1164,6 +1180,27 @@ mod tests {
         .unwrap();
         let catalog = Catalog::open(root.path()).unwrap();
         (root, catalog)
+    }
+
+    #[test]
+    fn a_board_names_its_chip_where_it_says_so() {
+        let (root, catalog) = sample();
+        board(root.path(), "x3", 0x8010, 0x0c, false);
+        let file = root.path().join("devices/x3/device.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(
+            &file,
+            text.replace("[match.dfu]", "chip_name = \"A10X\"\n[match.dfu]"),
+        )
+        .unwrap();
+        let named = catalog.board("x3").unwrap();
+        assert_eq!(named.chip_name.as_deref(), Some("A10X"));
+        let chip = catalog.board_chip(&named).unwrap();
+        assert_eq!((chip.name.as_str(), chip.soc.as_str()), ("A10X", "t8010"));
+        // A board that names none shows the chip file's name.
+        let plain = catalog.board("x1").unwrap();
+        assert_eq!(plain.chip_name, None);
+        assert_eq!(catalog.board_chip(&plain).unwrap().name, "A10");
     }
 
     #[test]
