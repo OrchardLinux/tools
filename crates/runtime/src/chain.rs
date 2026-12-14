@@ -606,7 +606,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
 /// palera1n's last error line, without colors and timestamp: "palera1n:
 /// Unable to perform checkm8 …".
 fn last_error(log: &std::path::Path) -> Option<String> {
-    let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
+    let text = joined(&String::from_utf8_lossy(&std::fs::read(log).ok()?));
     let line = text.lines().rev().find(|l| l.contains("<Error>"))?;
     let plain = strip_ansi(line);
     let message = plain.split("<Error>").nth(1)?.trim_start_matches(':').trim().to_owned();
@@ -639,13 +639,35 @@ pub(crate) fn strip_ansi(text: &str) -> String {
 
 const RESTARTED: &str = "it restarted normally instead";
 
+/// checkra1n 0.1337 writes each entry on two lines: the date, the level
+/// and its source line ("| - [12/14/26 18:18:49] <Info>
+/// src/stage1/checkrain.c:272:PerformCheckm8():"), then the message
+/// ("| ----> Setting up the exploit"). Each such pair as one line, as
+/// palera1n writes them: the date, the level and the message.
+fn joined(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = strip_ansi(raw);
+        if let Some(message) = line.trim().strip_prefix("| ---->") {
+            if let Some(last) = out.last_mut().filter(|l| l.contains("] <")) {
+                let end = last.find("] <").and_then(|at| last[at..].find('>').map(|e| at + e + 1)).unwrap_or(last.len());
+                last.truncate(end);
+                last.push(' ');
+                last.push_str(message.trim());
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 /// palera1n's log as readable lines: the time of day and the message, no
 /// colors, no banner; a line repeated in a row once with "(×N)". The last
 /// `keep` lines.
 fn readable(text: &str, keep: usize) -> Vec<String> {
     let mut out: Vec<(String, usize)> = Vec::new();
-    for raw in text.lines() {
-        let line = strip_ansi(raw);
+    for line in joined(text).lines() {
         let line = line.trim();
         let (time, rest) = match (line.find('['), line.find(']')) {
             (Some(a), Some(b)) if a < b => (line[a + 1..b].split_whitespace().last().unwrap_or("").to_owned(), line[b + 1..].trim()),
@@ -1024,6 +1046,19 @@ mod palera1n_errors {
             vec!["05:07:01  Setting up the exploit", "05:07:02  UaF race: heuristic strategy failed, setup packet was not accepted (×2)", "05:07:45  Error: Unable to perform checkm8: ffffffff"]
         );
         assert_eq!(readable(v24, 1), vec!["05:07:45  Error: Unable to perform checkm8: ffffffff"]);
+    }
+
+    #[test]
+    fn readable_lines_from_checkra1n_0_1337() {
+        // orchard#54 (2026-12-14): each entry on two lines, the message on the second.
+        let log = "#\n# Checkra1n 0.1337.3\n#\n | - [12/14/26 18:18:49] <Info> src/stage1/checkrain.c:272:PerformCheckm8(): \n | ----> Setting up the exploit\n -\n | - [12/14/26 18:18:49] <Verbose> src/stage1/darwin/usb_primitives.c:89:DFUUseAfterFreeRace(): \n | ----> Entered initial checkm8 state after 1 steps\n -\n | - [12/14/26 18:19:20] <Error> src/stage1/checkrain.c:300:PerformCheckm8(): \n | ----> Unable to perform checkm8\n -\n";
+        let lines = readable(log, 10);
+        assert_eq!(lines, vec!["18:18:49  Setting up the exploit", "18:18:49  Entered initial checkm8 state after 1 steps", "18:19:20  Error: Unable to perform checkm8"]);
+        assert_eq!(orchard_flow::start_stage(&lines[..2]), Some("Setting up the exploit"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkra1n.log");
+        std::fs::write(&path, log).unwrap();
+        assert_eq!(last_error(&path).as_deref(), Some("palera1n: Unable to perform checkm8"));
     }
 }
 
