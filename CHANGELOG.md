@@ -9,6 +9,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- install.sh names Minimal Alpine by its id, `alpine`, in its hint
+  (`orchard install alpine`).
+
 ## [0.4.16] - 2026-12-14
 
 ### Command line
