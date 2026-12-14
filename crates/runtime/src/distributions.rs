@@ -176,7 +176,7 @@ wordmark = '''
 [[distribution]]
 id = "minimal-linux"
 name = "Minimal Linux"
-repository = "OrchardLinux/minimal-linux"
+repository = "OrchardLinux/distributions"
 channels = [{ name = "stable", orchard = "latest" }]
 "#;
 
@@ -204,8 +204,8 @@ channels = [{ name = "stable", orchard = "latest" }]
 
     #[test]
     fn stable_is_the_latest_release_and_other_indexes_stay_as_given() {
-        let index = index_ref("OrchardLinux/minimal-linux", None, Channel::Stable);
-        assert_eq!(resolve(&index).unwrap(), "https://github.com/OrchardLinux/minimal-linux/releases/latest/download/index.toml");
+        let index = index_ref("OrchardLinux/distributions", None, Channel::Stable);
+        assert_eq!(resolve(&index).unwrap(), "https://github.com/OrchardLinux/distributions/releases/latest/download/index.toml");
         assert_eq!(resolve("file:///tmp/index.toml").unwrap(), "file:///tmp/index.toml");
     }
 
@@ -216,8 +216,8 @@ channels = [{ name = "stable", orchard = "latest" }]
         assert_eq!(list[1].tags.as_deref(), Some("debian-v"));
         assert_eq!(list[1].system.channels, [Offer { channel: Channel::Stable, orchard: Orchard::Latest }], "no edge for a tag prefix");
         assert!(parse(&format!("{LIST}tags = \"../x\"\n")).is_err());
-        assert_eq!(index_ref("OrchardLinux/minimal-linux", Some("debian-v"), Channel::Stable), "system:OrchardLinux/minimal-linux@debian-v#stable");
-        let err = resolve("system:OrchardLinux/minimal-linux@debian-v#edge").unwrap_err();
+        assert_eq!(index_ref("OrchardLinux/distributions", Some("debian-v"), Channel::Stable), "system:OrchardLinux/distributions@debian-v#stable");
+        let err = resolve("system:OrchardLinux/distributions@debian-v#edge").unwrap_err();
         assert_eq!(err.code, Code::Unsupported);
     }
 
