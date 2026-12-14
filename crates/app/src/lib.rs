@@ -236,6 +236,8 @@ pub enum DialogKind {
     Replug,
     /// The split erases partitions: confirm (2.3).
     SplitErase,
+    /// "Use the whole iPad?": erase iPadOS (8.21).
+    WholeIpad,
     /// Remove the system snapshot, or restart and remove it: confirm
     /// (8.1c, 8.3g).
     Snapshot,
@@ -450,6 +452,8 @@ pub struct Installer {
     pub split_erase_shown: Option<(orchard_flow::Layout, bool)>,
     /// The snapshot dialog's content, kept while it fades out.
     pub snapshot_shown: Option<(orchard_flow::Layout, orchard_flow::SnapshotOffer)>,
+    /// 8.21 as last shown (layout, approved), kept while it fades out.
+    pub whole_shown: Option<(orchard_flow::Layout, bool)>,
     /// The failed asset's dialog's content, likewise: "Try again" clears the
     /// failure while the dialog still fades out.
     pub download_shown: Option<(orchard_flow::assets::Asset, orchard_flow::Cause, String)>,
@@ -1127,6 +1131,9 @@ impl Installer {
                 }
                 if let orchard_flow::State::ChooseSplit { layout, approved, .. } = &self.flow.state {
                     self.split_erase_shown = Some((layout.clone(), *approved));
+                    if self.flow.confirming_whole {
+                        self.whole_shown = Some((layout.clone(), self.flow.whole_approved));
+                    }
                     if let Some((_, offer)) = layout.snapshot_offer() {
                         self.snapshot_shown = Some((layout.clone(), offer));
                     }
@@ -1183,7 +1190,7 @@ impl Installer {
                     cx.notify();
                 } else if matches!(this.flow.state, orchard_flow::State::Found { confirm_skip: true, .. }) {
                     this.send(Event::CancelSkip);
-                } else if matches!(this.flow.state, orchard_flow::State::ConfirmErase { .. }) || this.flow.confirming_split {
+                } else if matches!(this.flow.state, orchard_flow::State::ConfirmErase { .. }) || this.flow.confirming_split || this.flow.confirming_whole {
                     this.send(Event::Cancel);
                 } else if this.flow.confirming_snapshot {
                     this.send(Event::AskRemoveSnapshot(false));
@@ -1479,6 +1486,7 @@ pub fn run(app: Kind) {
                     erase_shown: None,
                     split_erase_shown: None,
                     snapshot_shown: None,
+                    whole_shown: None,
                     download_shown: None,
                     quitting: None,
                     companion_lost_at: None,

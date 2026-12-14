@@ -2,7 +2,7 @@
 //! dialog (1.5), the split (2.x) and the install (3.x), as the .pen file
 //! designs them. Copy is the approved copy, verbatim; the few lines the
 //! designs don't cover are marked.
-use crate::screens::{column, event_link, icon, paragraph, pressable, primary, secondary, status, steps_natural, title, Part, Step, Tone};
+use crate::screens::{column, destructive, event_link, icon, paragraph, pressable, primary, secondary, status, steps_natural, title, Part, Step, Tone};
 use crate::theme::*;
 use crate::Installer;
 use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px, Context, Div, FontWeight, MouseButton, SharedString};
@@ -442,6 +442,9 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, flow: &Flow, stu
     if little && connected {
         buttons = buttons.child(secondary("check-again", "Check again", 18., 9., Event::Retry, cx));
     }
+    if flow.whole_ipad_offered() {
+        buttons = buttons.child(whole_ipad_button(cx));
+    }
     // The companion's connection dropped: it comes back by itself. Not back
     // after 15 s: the USB link is stuck; a replug clears it.
     if !connected {
@@ -529,7 +532,113 @@ fn no_room(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Installe
     if let Some(snapshot) = snapshot_box(layout, flow, seconds, cx) {
         col = col.child(snapshot);
     }
-    col.child(actions().child(gated("check-again", "Check again", !flow.snapshot_busy(), Event::Retry, cx)))
+    let mut buttons = actions().child(gated("check-again", "Check again", !flow.snapshot_busy(), Event::Retry, cx));
+    if flow.whole_ipad_offered() {
+        buttons = buttons.child(whole_ipad_button(cx));
+    }
+    col.child(buttons)
+}
+
+/// "Use the whole iPad instead" (8.1 to 8.20): secondary and red, after the
+/// screen's other buttons, on every split screen of a board that starts
+/// without iPadOS.
+fn whole_ipad_button(cx: &mut Context<Installer>) -> impl IntoElement {
+    destructive("whole-ipad", orchard_flow::for_device(WHOLE_IPAD_BUTTON), 18., 9., Event::AskWholeIpad(true), cx)
+}
+
+const WHOLE_IPAD_BUTTON: &str = "Use the whole iPad instead";
+
+/// 8.21's backup approval: the split's checkbox, for this dialog's own
+/// approval.
+fn approve_whole(approved: bool, cx: &mut Context<Installer>) -> impl IntoElement {
+    let boxed = div().id("approve-whole").w(px(16.)).h(px(16.)).flex().items_center().justify_center().cursor_pointer().border_1();
+    let boxed = if approved { boxed.bg(c(BLUE)).border_color(c(BLUE)).child(icon("check", 12., c(ON_BLUE))) } else { boxed.border_color(c(0x565f89)) };
+    let ring = if approved { c(TITLE) } else { c(BLUE) };
+    let boxed = pressable(boxed, move |s| s.border_color(ring), cx, move |this, _, _| this.send(Event::ApproveWholeIpad(!approved)));
+    let label = div()
+        .id("approve-whole-label")
+        .cursor_pointer()
+        .text_size(px(14.))
+        .text_color(c(TEXT))
+        .child("I have a backup and approve these changes.")
+        .on_click(cx.listener(move |this, _, _, _| this.send(Event::ApproveWholeIpad(!approved))));
+    div().flex().flex_row().items_center().gap(px(10.)).child(boxed).child(label)
+}
+
+/// 8.21: "Use the whole iPad?", over the split screen. What goes: iPadOS,
+/// and any partition after it. Cancel is the safe default.
+pub fn whole_ipad_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    let cancel = div()
+        .id("cancel-whole")
+        .track_focus(focus)
+        .px(px(16.))
+        .py(px(8.))
+        .border_1()
+        .border_color(c(0x3b4261))
+        .hover(|s| s.border_color(c(0x565f89)).bg(c(PANEL)))
+        .text_size(px(14.))
+        .text_color(c(TEXT))
+        .cursor_pointer()
+        .child("Cancel");
+    let cancel = if crate::keyboard() { cancel.focus(|s| s.border_color(c(BLUE))) } else { cancel };
+    let cancel = cancel.on_click(cx.listener(|this, _, _, _| this.send(Event::Cancel)));
+    let (title, body) = orchard_flow::whole_ipad_confirm(layout);
+    crate::screens::dialog(480.)
+        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(title))
+        .child(crate::screens::paragraph(body))
+        .child(whole_ipad_alert(layout))
+        .child(approve_whole(approved, cx))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(10.))
+                .pt(px(4.))
+                .child(cancel)
+                .child(gated("erase-ipados", orchard_flow::for_device("Erase iPadOS"), approved, Event::UseWholeIpad, cx)),
+        )
+}
+
+/// 8.21's red list: iPadOS, then any partition after it.
+fn whole_ipad_alert(layout: &Layout) -> Div {
+    let row = |name: String, filesystem: String, gb: u32| {
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(12.))
+            .font_family(MONO)
+            .text_size(px(12.))
+            .child(div().w(px(120.)).flex_none().whitespace_nowrap().text_color(c(TEXT)).child(name))
+            .child(div().w(px(70.)).flex_none().whitespace_nowrap().text_color(c(SUBTITLE)).child(filesystem))
+            .child(div().whitespace_nowrap().text_color(c(SUBTITLE)).child(format!("{gb} GB")))
+    };
+    let mut rows = div().w_full().flex().flex_col().gap(px(3.)).pl(px(23.)).child(row(orchard_flow::for_device("iPadOS").to_owned(), "APFS".into(), layout.ipados_gb));
+    for p in &layout.outside {
+        rows = rows.child(row(p.name.clone(), p.filesystem.clone(), p.gb));
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .px(px(16.))
+        .py(px(12.))
+        .bg(ca(0xf7768e0f))
+        .border_1()
+        .border_color(ca(0xf7768e59))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("triangle-alert", 15., c(RED)))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(RED)).child(orchard_flow::whole_ipad_alert_title(layout))),
+        )
+        .child(rows)
 }
 
 /// The split's three steps (2.4, 2.4b, 2.5): done, now, later.

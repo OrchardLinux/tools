@@ -166,6 +166,10 @@ pub struct Info {
     /// The completion record, once `done`.
     pub record: Option<Value>,
     pub error: Option<Refusal>,
+    /// What this receiver does beyond protocol 1's first version: `erase`,
+    /// a plan that erases partitions to give the system the whole disk.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 /// Something the device reports by itself.

@@ -928,6 +928,47 @@ fn after_row(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     out.term.line(after);
 }
 
+/// The offer on a split there is room for: "Press y to use the whole iPad
+/// instead"; anything else splits.
+fn whole_ipad_asked(out: &mut Out) -> bool {
+    let question = orchard_flow::for_device("  Press y to use the whole iPad instead (iPadOS is erased), or Enter to split the storage: ");
+    out.term.ask(vec![s(question, FG)], false).is_some_and(|a| matches!(a.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
+}
+
+/// T.16: what using the whole iPad erases, and the consent, typed out in
+/// full. Without "yes" nothing changes.
+fn whole_ipad_consent(out: &mut Out, layout: &Layout) -> bool {
+    out.term.blank();
+    out.heading(orchard_flow::for_device("Use the whole iPad"), None);
+    out.para(&orchard_flow::whole_ipad_body(layout, "orchard launch"));
+    out.term.blank();
+    let row = |name: &str, filesystem: &str, gb: u32| vec![s("  ✕ ", RED), s(format!("{name:<16}"), FG), s(format!("{filesystem:<16}"), SUB), s(format!("{gb} GB"), SUB)];
+    out.term.line(row(orchard_flow::for_device("iPadOS"), "apfs", layout.ipados_gb));
+    for p in &layout.outside {
+        out.term.line(row(&p.name, &p.filesystem, p.gb));
+    }
+    out.term.blank();
+    let prompt = vec![s(orchard_flow::for_device("  I have a backup and want to erase iPadOS. Type "), FG), s("yes", BLUE), s(" to continue: ", FG)];
+    match out.term.ask(prompt, false) {
+        Some(t) if t.trim() == "yes" => {
+            out.event(json!({"event": "approved", "by": "typed", "what": "erase-ipados"}));
+            true
+        }
+        _ => {
+            out.muted(orchard_flow::for_device("Not approved; iPadOS stays."));
+            false
+        }
+    }
+}
+
+/// Erase iPadOS (8.21's button): no split; the round into DFU mode for the
+/// install follows, with iBSS.
+fn use_whole_ipad(send: &impl Fn(Event)) {
+    send(Event::AskWholeIpad(true));
+    send(Event::ApproveWholeIpad(true));
+    send(Event::UseWholeIpad);
+}
+
 /// The red list of what gets erased, and the consent.
 fn erase_consent(out: &mut Out, layout: &Layout, yes: bool, title: &str, intro: &str) -> bool {
     out.term.blank();
@@ -2681,6 +2722,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                             continue;
                         }
                     }
+                    // Where iBSS starts it, the whole iPad is offered on every
+                    // split (T.16): asked in the run, never by a flag.
+                    let whole = flow.whole_ipad_offered() && out.term.tty;
                     if max < min {
                         out.fail(orchard_flow::for_device(&format!("{name} needs at least {min} GB, and iPadOS can spare {max} GB right now")).to_owned());
                         match orchard_flow::no_room_hint(layout) {
@@ -2688,6 +2732,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                             // A kept snapshot: its title (the note above said
                             // the rest; the question was the offer).
                             None => out.para(&(orchard_flow::snapshot_title(layout) + ".")),
+                        }
+                        if whole && whole_ipad_consent(&mut out, layout) {
+                            use_whole_ipad(&send);
+                            continue;
                         }
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));
@@ -2698,6 +2746,14 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));
                         return finish(&mut out, Exit::Usage, "usage", "split too small");
+                    }
+                    if whole && args.split.is_none() && !args.yes && whole_ipad_asked(&mut out) {
+                        if whole_ipad_consent(&mut out, layout) {
+                            use_whole_ipad(&send);
+                            continue;
+                        }
+                        // Not approved: the split, as if never asked.
+                        out.term.blank();
                     }
                     let gb = loop {
                         let gb = match args.split.flatten() {

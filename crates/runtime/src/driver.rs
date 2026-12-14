@@ -253,6 +253,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         linux_at: Default::default(),
         cache: options.cache.clone(),
         app_options: flow_options,
+        whole_disk: false,
         orchard_pinned: options.orchard_pinned,
         login: Default::default(),
         checkra1n: Default::default(),
@@ -355,6 +356,8 @@ struct Driver<O: Observer> {
     /// The Options as they start; the environment's switches count until
     /// the user changes one.
     app_options: orchard_flow::Options,
+    /// What the install worker was last told about erasing iPadOS.
+    whole_disk: bool,
     /// An Apple sign-in that waits for its code.
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
@@ -402,6 +405,12 @@ impl<O: Observer> Driver<O> {
             }
         }
         let (next, effects) = step(self.app, flow, event);
+        // Erasing iPadOS reaches the install worker before its install
+        // system shows up, so its first look at the disk is the whole of it.
+        if next.whole_ipad != self.whole_disk {
+            self.whole_disk = next.whole_ipad;
+            let _ = self.jobs.send(Job::WholeDisk(next.whole_ipad));
+        }
         // The Options' "Orchard version": what is fetched from here on is that Orchard's.
         self.executor.set_orchard(&next.options.orchard);
         self.observer.stepped(&next);
