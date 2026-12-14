@@ -698,6 +698,12 @@ impl<O: Observer> Driver<O> {
         start.one_app = self.one_app;
         start.orchard_pinned = self.orchard_pinned;
         start.only_system = self.only_system.clone().filter(|_| self.one_app);
+        // The terminal's system, as the list has it: the flow stops on a
+        // device it isn't available for, before anything of it is downloaded.
+        if let (false, Some(id)) = (self.one_app, &self.only_system) {
+            let list = self.distributions.lock().expect("distributions").clone();
+            start.systems = crate::distributions::find(&list, id).map(|d| vec![d.system.clone()]).unwrap_or_default();
+        }
         start.channel = self.channel;
         // The iPad's copy of a split's record is read whenever it is found
         // running iPadOS (split_check); the launcher's flow ignores it.

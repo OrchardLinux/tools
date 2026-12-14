@@ -1518,6 +1518,7 @@ mod tests {
             support: Support::Supported,
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
+            arm: false,
         }
     }
 
@@ -1566,6 +1567,7 @@ mod tests {
             support: Support::Supported,
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
+            arm: false,
         };
         let installing = |percent| State::Installing { device: device.clone(), percent, link: Link::Up, streamed: false, step: None };
         let starting = State::Starting { device: device.clone(), title: "System".into() };

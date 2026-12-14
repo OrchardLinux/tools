@@ -177,6 +177,9 @@ pub struct Device {
     pub support: Support,
     pub os: OsVersion,
     pub routes: Routes,
+    /// A 32-bit board (armv7): a system without a 32-bit version is shown
+    /// as not available on it, with its reason.
+    pub arm: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,7 +518,9 @@ pub enum State {
     /// Nothing is connected yet ("Connect your device").
     Connect,
     Several { devices: Vec<Seen> },
-    Unsupported { device: Device },
+    /// The device isn't supported, or (`not_for`) the system to install
+    /// isn't available for it: its name and the list's reason.
+    Unsupported { device: Device, not_for: Option<NotFor> },
     /// One device, in `mode`: what comes next follows from the mode, the
     /// device and the Options ([`rules::found`]).
     /// `restart`: the user was asked to restart it normally, for a step
@@ -1029,6 +1034,32 @@ impl Channel {
     }
 }
 
+/// A system that isn't available for a device: its name and why (orchard's
+/// list, `unavailable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotFor {
+    pub system: String,
+    pub why: String,
+}
+
+/// Where a system can't be installed, and why: orchard's list gives each
+/// architecture a system lacks its line (`unavailable = { armv7 = "…" }`).
+/// None: it runs there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unavailable {
+    /// On the 64-bit boards (aarch64).
+    pub aarch64: Option<String>,
+    /// On the 32-bit boards (armv7).
+    pub armv7: Option<String>,
+}
+
+impl Unavailable {
+    /// Whether it says nothing: the system runs on every board.
+    pub fn none(&self) -> bool {
+        self.aarch64.is_none() && self.armv7.is_none()
+    }
+}
+
 /// A system the app offers (orchard's list).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct System {
@@ -1039,6 +1070,8 @@ pub struct System {
     /// Ids it had before (`formerly` in the list): they still find it, and
     /// its `id` is what is shown and recorded from then on.
     pub formerly: Vec<String>,
+    /// The architectures it has no version for, each with its reason.
+    pub unavailable: Unavailable,
 }
 
 /// One of a system's channels, and the orchard its devices get and keep
@@ -1050,6 +1083,12 @@ pub struct Offer {
 }
 
 impl System {
+    /// Why it can't be installed on `device`, if it can't: its line for the
+    /// device's architecture.
+    pub fn unavailable_on(&self, device: &Device) -> Option<&str> {
+        if device.arm { self.unavailable.armv7.as_deref() } else { self.unavailable.aarch64.as_deref() }
+    }
+
     /// Whether `id` names it: its id, or one it had before.
     pub fn is(&self, id: &str) -> bool {
         self.id == id || self.formerly.iter().any(|f| f == id)
@@ -1204,10 +1243,37 @@ impl Flow {
 
     /// The system the list shows selected on "Choose a system", and the
     /// channel: the one chosen before (or a link's), else its first.
-    fn system_start(&self) -> (usize, Channel) {
-        let at = self.system.as_ref().and_then(|c| self.systems.iter().position(|s| s.id == c.id)).unwrap_or(0);
+    fn system_start(&self, device: &Device) -> (usize, Channel) {
+        let chosen = self.system.as_ref().and_then(|c| self.systems.iter().position(|s| s.id == c.id));
+        let at = chosen.or_else(|| self.first_available(device)).unwrap_or(0);
         let wanted = self.system.as_ref().map(|c| c.channel).or(self.channel);
         (at, self.channel_of(at, wanted))
+    }
+
+    /// The first system of the list `device` can install.
+    fn first_available(&self, device: &Device) -> Option<usize> {
+        self.systems.iter().position(|s| s.unavailable_on(device).is_none())
+    }
+
+    /// Whether the system at `at` can't be installed on `device`.
+    fn unavailable_at(&self, at: usize, device: &Device) -> bool {
+        self.systems.get(at).is_some_and(|s| s.unavailable_on(device).is_some())
+    }
+
+    /// The system to install, where the flow knows it: the one chosen, or
+    /// the one the terminal names (the only one it is given).
+    fn system_to_install(&self) -> Option<&System> {
+        match &self.system {
+            Some(c) => self.systems.iter().find(|s| s.id == c.id),
+            None if !self.one_app && self.systems.len() == 1 => self.systems.first(),
+            None => None,
+        }
+    }
+
+    /// Whether the root waits for the board: a system that some boards
+    /// can't install downloads nothing before the device says which it is.
+    fn root_waits(&self) -> bool {
+        self.assets.board.is_none() && self.system_to_install().is_some_and(|s| !s.unavailable.none())
     }
 
     /// `wanted`, where the system at `at` has it, else its first channel.
@@ -1602,7 +1668,7 @@ fn system_before_account(mut flow: Flow, event: Event) -> Result<(Flow, Vec<Effe
         return Ok((flow, Vec::new()));
     }
     flow.app = Some(App::Installer);
-    let (selected, channel) = flow.system_start();
+    let (selected, channel) = flow.system_start(&device);
     flow.state = State::ChooseSystem { device, mode: UsbMode::Install, selected, channel };
     Ok(ahead(flow, selected))
 }
@@ -1635,7 +1701,7 @@ fn system_first(mut flow: Flow, mut effects: Vec<Effect>) -> (Flow, Vec<Effect>)
     effects.retain(|e| !matches!(e, Effect::BootInstallEnv(_)));
     let mode = flow.ctx().at.unwrap_or(UsbMode::Dfu);
     flow.app = Some(App::Installer);
-    let (selected, channel) = flow.system_start();
+    let (selected, channel) = flow.system_start(&device);
     flow.state = State::ChooseSystem { device, mode, selected, channel };
     let (flow, more) = ahead(flow, selected);
     effects.extend(more);
@@ -1656,7 +1722,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 out.push(Effect::FetchSystems);
             }
             // The launcher installs nothing: only what starts the device.
-            let first: &[Asset] = if app == App::Launcher { &[Asset::Chain] } else { &assets::AT_START };
+            let first: &[Asset] = match app {
+                App::Launcher => &[Asset::Chain],
+                _ if flow.root_waits() => &[],
+                _ => &assets::AT_START,
+            };
             out.extend(fetch(flow.assets.start(first)));
             return (flow, out);
         }
@@ -1674,8 +1744,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 let chosen = Chosen { id: system.id.clone(), channel: system.pick(flow.channel) };
                 return use_system(flow, chosen);
             }
-            if let State::ChooseSystem { selected, channel, .. } = &flow.state {
-                let at = (*selected).min(flow.systems.len().saturating_sub(1));
+            if let State::ChooseSystem { device, selected, channel, .. } = &flow.state {
+                let mut at = (*selected).min(flow.systems.len().saturating_sub(1));
+                if flow.unavailable_at(at, device) {
+                    at = flow.first_available(device).unwrap_or(at);
+                }
                 let picked = flow.channel_of(at, Some(*channel));
                 if let State::ChooseSystem { selected, channel, .. } = &mut flow.state {
                     *selected = at;
@@ -1698,7 +1771,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             let device = flow.state.device().cloned().expect("a device");
             let mode = flow.ctx().at.unwrap_or(UsbMode::Normal);
             flow.app = Some(App::Installer);
-            let (selected, channel) = flow.system_start();
+            let (selected, channel) = flow.system_start(&device);
             flow.state = State::ChooseSystem { device, mode, selected, channel };
             return ahead(flow, selected);
         }
@@ -1712,6 +1785,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::SelectSystem(at) if at < flow.systems.len() => {
             let wanted = match &flow.state {
+                // One the device can't install can't be chosen: the list says why.
+                State::ChooseSystem { device, .. } if flow.unavailable_at(at, device) => return (flow, out),
                 State::ChooseSystem { channel, .. } => *channel,
                 _ => return (flow, out),
             };
@@ -1738,7 +1813,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         // installer's ("Make room").
         Event::Continue if matches!(flow.state, State::ChooseSystem { .. }) => {
             let State::ChooseSystem { device, mode, selected, channel } = flow.state.clone() else { unreachable!() };
-            let Some(system) = flow.systems.get(selected) else { return (flow, out) };
+            let Some(system) = flow.systems.get(selected).filter(|s| s.unavailable_on(&device).is_none()) else { return (flow, out) };
             let chosen = Chosen { id: system.id.clone(), channel };
             // What was fetched ahead is taken as it is; another choice now.
             let (mut flow, mut out) = if flow.system.as_ref() == Some(&chosen) { (flow, Vec::new()) } else { use_system(flow, chosen) };
@@ -2201,6 +2276,18 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     if !flow.starting(app) {
         flow.held.clear();
     }
+    // The system to install isn't available for the device found (a link's,
+    // or the terminal's): it stops there with the list's reason, before
+    // anything of it is downloaded.
+    if app == App::Installer && !matches!(flow.state, State::Unsupported { .. } | State::ChooseSystem { .. }) {
+        let not_for = flow.state.device().and_then(|d| {
+            let system = flow.system_to_install()?;
+            Some(NotFor { system: system.name.clone(), why: system.unavailable_on(d)?.to_owned() })
+        });
+        if let (Some(not_for), Some(device)) = (not_for, flow.state.device().cloned()) {
+            flow.state = State::Unsupported { device, not_for: Some(not_for) };
+        }
+    }
     // The board is known from Found on: start its assets once.
     // (The launcher installs nothing: its Chain started at the start.)
     if flow.state.device().is_some() && !matches!(flow.state, State::Unsupported { .. }) {
@@ -2209,6 +2296,10 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 flow.assets.for_board(&board);
             }
             out.extend(fetch(flow.assets.start(&assets::WITH_BOARD)));
+            // The root that waited for the board.
+            if flow.system_to_install().is_some_and(|s| !s.unavailable.none()) {
+                out.extend(fetch(flow.assets.start(&assets::AT_START)));
+            }
         }
         // The tools of the helper and the start in effect for this device.
         out.extend(fetch(flow.assets.start(&[Asset::Palera1n])));
@@ -2407,7 +2498,7 @@ impl State {
         use State::*;
         match self {
             Connect | Several { .. } | UsbAccessNeeded => None,
-            Unsupported { device }
+            Unsupported { device, .. }
             | Found { device, .. }
             | Restarting { device, .. }
             | HelperInstalling { device }
@@ -2540,7 +2631,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::Found { device: first, mode: at, .. }, E::Attached { device, mode }) if first.id != device.id => {
             (S::Several { devices: vec![Seen { device: first, mode: at }, Seen { device, mode }] }, none())
         }
-        (S::Unsupported { device: first }, E::Attached { device, mode }) if first.id != device.id => {
+        (S::Unsupported { device: first, .. }, E::Attached { device, mode }) if first.id != device.id => {
             (S::Several { devices: vec![Seen { device: first, mode: ctx.at.unwrap_or(mode) }, Seen { device, mode }] }, none())
         }
         (S::Several { mut devices }, E::Attached { device, mode }) => {
@@ -2559,7 +2650,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 _ => (S::Several { devices }, none()),
             }
         }
-        (S::Found { device, .. } | S::Unsupported { device }, E::Detached { id }) if device.id == id => (S::start(), none()),
+        (S::Found { device, .. } | S::Unsupported { device, .. }, E::Detached { id }) if device.id == id => (S::start(), none()),
 
         // ---- Found ----
         // The device in another mode. One that was asked to restart
@@ -2572,7 +2663,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 _ => found(device, mode),
             }
         }
-        (S::Unsupported { device: d }, E::Attached { device, mode }) if d.id == device.id => found(carried(&d, device), mode),
+        (S::Unsupported { device: d, .. }, E::Attached { device, mode }) if d.id == device.id => found(carried(&d, device), mode),
         // "Which iPadOS is on it?", while the device hasn't said.
         (S::Found { device, mode, confirm_skip, restart }, E::SelectVersion(os))
             if !matches!(device.os, OsVersion::Exact(_)) && matches!(os, OsVersion::AtLeast15 | OsVersion::Below15) =>
@@ -2986,6 +3077,10 @@ fn carried(before: &Device, now: Device) -> Device {
 /// takes the choice (the runtime stops what it no longer needs).
 fn ahead(flow: Flow, at: usize) -> (Flow, Vec<Effect>) {
     let Some(system) = flow.systems.get(at) else { return (flow, Vec::new()) };
+    // Nothing of a system the device can't install.
+    if flow.state.device().is_some_and(|d| system.unavailable_on(d).is_some()) {
+        return (flow, Vec::new());
+    }
     let wanted = flow.system.as_ref().filter(|c| c.id == system.id).map(|c| c.channel).or(flow.channel);
     let chosen = Chosen { id: system.id.clone(), channel: system.pick(wanted) };
     if flow.system.as_ref() == Some(&chosen) {
@@ -3022,7 +3117,9 @@ fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
     flow.system = Some(chosen.clone());
     flow.assets.held = false;
     out.push(Effect::UseSystem(chosen));
-    out.extend(flow.assets.start(&assets::AT_START).into_iter().map(Effect::Fetch));
+    if !flow.root_waits() {
+        out.extend(flow.assets.start(&assets::AT_START).into_iter().map(Effect::Fetch));
+    }
     if flow.assets.board.is_some() {
         out.extend(flow.assets.start(&assets::WITH_BOARD).into_iter().map(Effect::Fetch));
     }
@@ -3039,7 +3136,7 @@ fn same_unit(before: &Device, now: &Device) -> bool {
 /// One device is on USB, in `mode`.
 fn found(device: Device, mode: UsbMode) -> (State, Vec<Effect>) {
     if device.support == Support::Unsupported {
-        return (State::Unsupported { device }, Vec::new());
+        return (State::Unsupported { device, not_for: None }, Vec::new());
     }
     (State::Found { device, mode, confirm_skip: false, restart: false }, Vec::new())
 }
@@ -3228,7 +3325,7 @@ mod device_words {
 
     #[test]
     fn a_start_that_didnt_work_keeps_its_reason_for_dfu_mode_again() {
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default() };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
         let flow = Flow { state: State::WaitingForIpados { device, slow: false }, ..Flow::new() };
         let (flow, _) = step(App::Installer, flow, Event::StartAttempt(3));
         assert_eq!(flow.start_attempt, 3);

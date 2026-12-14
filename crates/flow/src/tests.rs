@@ -11,6 +11,7 @@ fn ipad6() -> Device {
         support: Support::Supported,
         os: OsVersion::Unknown,
         routes: a10(),
+        arm: false,
     }
 }
 
@@ -42,6 +43,7 @@ fn xr() -> Device {
         model: Model::IphoneNoHome,
         sequence: Sequence::VolumeSequence,
         support: Support::Supported,
+        arm: false,
         os: OsVersion::Unknown,
         routes: Routes {
             access: vec![Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }],
@@ -1540,7 +1542,7 @@ fn a_release_states_the_space_it_needs() {
 
 #[test]
 fn between_the_minimum_and_the_recommendation_the_split_goes_on() {
-    let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default() };
+    let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
     let omarchy = crate::Space::of(Some(6_000_000_000), Some(16_000_000_000));
     let flow = Flow { state: State::WaitingForIpados { device: device.clone(), slow: false }, ..Flow::new() };
     // Before the release is read, 8 GB is no room.
@@ -1765,7 +1767,7 @@ fn a_device_whose_work_is_over_is_free_for_other_work() {
         State::Starting { device: device.clone(), title: "System".into() },
         State::InstallFailed { device: device.clone() },
         State::NothingInstalled { device: device.clone() },
-        State::Unsupported { device: device.clone() },
+        State::Unsupported { device: device.clone(), not_for: None },
     ] {
         assert!(over.device().is_some() && over.working().is_none(), "{over:?}");
     }
@@ -2309,8 +2311,8 @@ fn offer(channel: Channel, orchard: Orchard) -> Offer {
 
 fn systems() -> Vec<System> {
     vec![
-        System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![offer(Channel::Stable, Orchard::Dev), offer(Channel::Dev, Orchard::Dev)], formerly: Vec::new() },
-        System { id: "minimal-linux".into(), name: "Minimal Alpine".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)], formerly: Vec::new() },
+        System { id: "omarchy-a".into(), name: "Omarchy A".into(), channels: vec![offer(Channel::Stable, Orchard::Dev), offer(Channel::Dev, Orchard::Dev)], formerly: Vec::new(), unavailable: Default::default() },
+        System { id: "minimal-linux".into(), name: "Minimal Alpine".into(), channels: vec![offer(Channel::Stable, Orchard::Dev)], formerly: Vec::new(), unavailable: Default::default() },
     ]
 }
 
@@ -2580,7 +2582,7 @@ fn a_greyed_choice_says_whether_the_model_the_version_or_pwned_dfu_is_why() {
 #[test]
 fn the_first_channel_is_the_default_and_a_channel_brings_its_orchard() {
     // A system whose stable follows orchard's releases and whose dev follows dev.
-    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Dev, Orchard::Dev), offer(Channel::Stable, Orchard::Latest)], formerly: Vec::new() };
+    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Dev, Orchard::Dev), offer(Channel::Stable, Orchard::Latest)], formerly: Vec::new(), unavailable: Default::default() };
     let mut flow = Flow { one_app: true, ..Flow::new() };
     for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install] {
         flow = step(App::Installer, flow, event).0;
@@ -2598,7 +2600,7 @@ fn the_first_channel_is_the_default_and_a_channel_brings_its_orchard() {
     }
     // An orchard given on the command line stays.
     let mut pinned = Flow { one_app: true, orchard_pinned: true, ..Flow::new() };
-    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Stable, Orchard::Latest)], formerly: Vec::new() };
+    let split = System { id: "split".into(), name: "Split".into(), channels: vec![offer(Channel::Stable, Orchard::Latest)], formerly: Vec::new(), unavailable: Default::default() };
     for event in [Event::Started, Event::Systems(vec![split]), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::Continue] {
         pinned = step(App::Installer, pinned, event).0;
     }
@@ -2743,6 +2745,7 @@ fn n42() -> Device {
         support: Support::Supported,
         os: OsVersion::Exact(Version(8, 4, 1)),
         routes: Routes { access: vec![], boot: vec![Start::Ibss], kdfu: true },
+        arm: true,
     }
 }
 
@@ -2935,4 +2938,68 @@ fn a_program_using_the_device_is_kept_until_it_lets_go() {
     assert!(flow.used_by.is_some());
     let (flow, _) = step(App::Installer, flow, Event::UsedBy(None));
     assert_eq!(flow.used_by, None);
+}
+
+// ---- A system without a version for every board ----
+
+/// Fedora as orchard's list has it: aarch64 only, with its reason.
+fn fedora() -> System {
+    System {
+        id: "fedora".into(),
+        name: "Fedora Remix".into(),
+        channels: vec![offer(Channel::Stable, Orchard::Dev)],
+        formerly: Vec::new(),
+        unavailable: Unavailable { aarch64: None, armv7: Some(FEDORA_WHY.into()) },
+    }
+}
+
+const FEDORA_WHY: &str = "Fedora has no 32-bit ARM version (Fedora 37 ended it).";
+
+fn run_flow(mut flow: Flow, events: Vec<Event>) -> (Flow, Vec<Effect>) {
+    let mut effects = Vec::new();
+    for event in events {
+        let (next, mut e) = step(App::Installer, flow, event);
+        flow = next;
+        effects.append(&mut e);
+    }
+    (flow, effects)
+}
+
+#[test]
+fn a_32_bit_device_cannot_choose_a_64_bit_only_system() {
+    let list = vec![fedora(), systems().remove(1)];
+    let flow = Flow { one_app: true, ..Flow::new() };
+    let (flow, e) = run_flow(flow, vec![Event::Started, Event::Systems(list.clone()), seen(n42(), UsbMode::Normal), Event::Install]);
+    // The list starts on the first one it can install, and fetches nothing of Fedora.
+    assert!(matches!(flow.state, State::ChooseSystem { selected: 1, .. }), "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(c) if c.id == "fedora")));
+    assert_eq!(flow.systems[0].unavailable_on(flow.state.device().unwrap()), Some(FEDORA_WHY));
+    // Fedora's row can't be taken.
+    let (flow, e) = step(App::Installer, flow, Event::SelectSystem(0));
+    assert!(e.is_empty());
+    assert!(matches!(flow.state, State::ChooseSystem { selected: 1, .. }));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(!e.iter().any(|e| matches!(e, Effect::UseSystem(c) if c.id == "fedora")));
+    assert_eq!(flow.system.as_ref().map(|c| c.id.as_str()), Some("minimal-linux"));
+    // A 64-bit device takes it as any other.
+    let (flow, _) = run_flow(Flow { one_app: true, ..Flow::new() }, vec![Event::Started, Event::Systems(list), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
+    assert!(matches!(flow.state, State::ChooseSystem { selected: 0, .. }));
+    assert_eq!(flow.system.as_ref().map(|c| c.id.as_str()), Some("fedora"));
+}
+
+#[test]
+fn a_named_64_bit_only_system_stops_on_a_32_bit_device_before_its_root_is_downloaded() {
+    // A link (the one app) and the terminal (`orchard install fedora`) alike.
+    let link = Flow { one_app: true, only_system: Some("fedora".into()), ..Flow::new() };
+    let terminal = Flow { systems: vec![fedora()], ..Flow::new() };
+    for (flow, first) in [(link, vec![Event::Started, Event::Systems(vec![fedora()])]), (terminal, vec![Event::Started])] {
+        let (flow, e) = run_flow(flow, first);
+        assert!(!fetches(&e).contains(&Asset::RootImage), "nothing before the board is known");
+        let (stopped, e) = run_flow(flow.clone(), vec![seen(n42(), UsbMode::Normal)]);
+        assert_eq!(stopped.state, State::Unsupported { device: n42(), not_for: Some(NotFor { system: "Fedora Remix".into(), why: FEDORA_WHY.into() }) });
+        assert!(fetches(&e).is_empty(), "{e:?}");
+        // On a 64-bit device its root comes once the board is known.
+        let (_, e) = run_flow(flow, vec![seen(on(ipad6(), "16.5"), UsbMode::Normal)]);
+        assert!(fetches(&e).contains(&Asset::RootImage));
+    }
 }

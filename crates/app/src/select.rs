@@ -56,6 +56,23 @@ pub fn select(
     installer: &Installer,
     cx: &mut Context<Installer>,
 ) -> AnyElement {
+    select_some(id, labels, Vec::new(), selected, enabled, pick, installer, cx)
+}
+
+/// A Select whose choices marked in `off` are shown muted and can't be
+/// taken (the screen says why beside it).
+#[allow(clippy::too_many_arguments)]
+pub fn select_some(
+    id: &'static str,
+    labels: Vec<SharedString>,
+    off: Vec<bool>,
+    selected: usize,
+    enabled: bool,
+    pick: impl Fn(&mut Installer, usize) + 'static,
+    installer: &Installer,
+    cx: &mut Context<Installer>,
+) -> AnyElement {
+    let is_off = Rc::new(move |i: usize| off.get(i).copied().unwrap_or(false));
     let pick: Pick = Rc::new(pick);
     let count = labels.len();
     let open = installer.select_open.filter(|o| o.id == id).map(|o| o.highlight);
@@ -95,6 +112,7 @@ pub fn select(
         trigger.tab_index(0).tab_stop(false)
     };
     let on_key = pick.clone();
+    let key_off = is_off.clone();
     trigger = trigger
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
             // The click that just closed it (outside the menu) doesn't open it again.
@@ -115,6 +133,7 @@ pub fn select(
                 (Some(h), "up") => this.open_select(id, h.saturating_sub(1), count),
                 (Some(_), "home") => this.open_select(id, 0, count),
                 (Some(_), "end") => this.open_select(id, last, count),
+                (Some(h), "enter" | "space") if key_off(h) => return,
                 (Some(h), "enter" | "space") => {
                     this.close_select();
                     on_key(this, h);
@@ -141,6 +160,7 @@ pub fn select(
         }
         for (i, label) in labels.into_iter().enumerate() {
             let current = i == selected;
+            let off = is_off(i);
             let check = if current { icon("check", 14., c(BLUE)) } else { div().w(px(14.)).h(px(14.)) };
             let mut row = div()
                 .id((id, i))
@@ -154,10 +174,16 @@ pub fn select(
                 .px(px(12.))
                 .text_size(px(14.))
                 .whitespace_nowrap()
-                .cursor_pointer()
                 .child(check.flex_none())
                 .child(div().flex_1().min_w(px(0.)).truncate().child(label));
-            row = if current { row.text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD) } else { row.text_color(c(TEXT)) };
+            row = match (current, off) {
+                (_, true) => row.text_color(c(MUTED)),
+                (true, false) => row.text_color(c(BLUE)).font_weight(FontWeight::SEMIBOLD),
+                (false, false) => row.text_color(c(TEXT)),
+            };
+            if !off {
+                row = row.cursor_pointer();
+            }
             if i == highlight {
                 row = row.bg(ca(0x7aa2f726));
             }
@@ -170,6 +196,9 @@ pub fn select(
                     }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if off {
+                        return;
+                    }
                     this.close_select();
                     chosen(this, i);
                     cx.notify();
