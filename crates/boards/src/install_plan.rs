@@ -586,8 +586,10 @@ pub fn choose(layout: &Layout, floor: u64) -> Result<Target> {
             return error;
         }
         error.hint(format!(
-            "{}. Delete that partition in iPadOS (gptfdisk /dev/rdisk0: d, its number, w) and leave its space free: \
-             the installer makes its own partitions there, in one piece",
+            "{}. In iPadOS, delete that partition and right away create one Linux partition over the space in one \
+             piece (gptfdisk /dev/rdisk0s1: d, its number, n, the defaults, type 8300, w), before iOS restarts: iOS takes \
+             space that no partition holds back into its Data partition. The installer makes its boot partition \
+             from the new partition's end",
             layout.unusable.join("; ")
         ))
     })
@@ -893,7 +895,7 @@ mod tests {
         assert_eq!(layout.unusable.len(), 1, "{:?}", layout.unusable);
         let error = choose(&layout, PY_FLOOR).unwrap_err().to_string();
         assert!(error.starts_with("there is no room for a system outside iPadOS"), "{error}");
-        assert!(error.contains(&format!("partition {}", linux.number)) && error.contains("separate pieces") && error.contains("Delete that partition"), "{error}");
+        assert!(error.contains(&format!("partition {}", linux.number)) && error.contains("separate pieces") && error.contains("delete that partition") && error.contains("before iOS restarts"), "{error}");
         // A layout the kernel reads in full names nothing.
         assert!(Layout::from_inspect(&lwvm_inspect()).unwrap().unusable.is_empty());
     }

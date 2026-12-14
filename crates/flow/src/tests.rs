@@ -3169,10 +3169,15 @@ fn the_whole_ipad_is_not_offered_on_a_board_that_needs_its_own() {
 fn no_room_says_how_much_is_needed_and_there() {
     let space = Space::of(Some(5_000_000_000), None);
     let env = Layout { total_gb: 64, ipados_gb: 60, outside_bytes: 3_200_000_000, ..fresh() };
-    let (title, what) = crate::no_room_text(Some(&env), &space, "Omarchy A");
+    let (title, what) = crate::no_room_text(Some(&env), &space, "Omarchy A", false);
     assert_eq!(title, "There isn't enough room outside iPadOS");
     assert!(what.starts_with("Omarchy A needs 5.5 GB outside iPadOS, and iPadOS's partitions leave 3.2 GB of the 64 GB."), "{what}");
     assert!(what.contains("leave it unpartitioned"), "{what}");
-    let (title, _) = crate::no_room_text(None, &space, "Omarchy A");
+    let (title, _) = crate::no_room_text(None, &space, "Omarchy A", false);
     assert_eq!(title, "Your iPad's storage isn't split yet");
+    // On LwVM free space doesn't stay: iOS takes it back into Data at its
+    // next restart (linux#333), so the room is kept as one Linux partition.
+    let (_, what) = crate::no_room_text(Some(&env), &space, "Omarchy A", true);
+    assert!(what.contains("keep the room as one Linux partition") && what.contains("before iOS restarts"), "{what}");
+    assert!(!what.contains("unpartitioned"), "{what}");
 }

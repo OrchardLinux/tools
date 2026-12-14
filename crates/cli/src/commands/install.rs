@@ -2868,9 +2868,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::DfuAgain { device, why, .. } => {
                 shared.dfu_again(&mut out, &flow, device, *why, &name, args.wait, first);
             }
-            State::NotPrepared { env, .. } => {
+            State::NotPrepared { device, env } => {
                 out.term.live(None);
-                let (title, what) = orchard_flow::no_room_text(env.as_ref(), &flow.space, &name);
+                // 32-bit boards are the LwVM ones.
+                let (title, what) = orchard_flow::no_room_text(env.as_ref(), &flow.space, &name, device.arm);
                 out.fail(orchard_flow::for_device(&title));
                 out.sub(orchard_flow::for_device(&what).to_owned());
                 out.event(json!({"event": "needs", "action": "input", "flag": "--split"}));

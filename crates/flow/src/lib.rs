@@ -301,22 +301,39 @@ impl Layout {
 
 /// What the installer says when the space outside iPadOS is too small
 /// (`State::NotPrepared`): a title and what to do, with the numbers where
-/// the install system reported the disk. `name` is the system's name.
-pub fn no_room_text(env: Option<&Layout>, space: &Space, name: &str) -> (String, String) {
+/// the install system reported the disk. `name` is the system's name;
+/// `lwvm`, a 32-bit device, whose iOS partitions its flash with LwVM.
+///
+/// On LwVM, iOS takes space that no partition holds back into its Data
+/// partition when it restarts (linux#333: an iPad mini 1 on iOS 9.3.6 grew
+/// Data and its file system back over 32 GB left free), while a Linux
+/// partition survives restarts. So there the room has to be one Linux
+/// partition, in one piece, which the installer splits its boot partition
+/// off.
+pub fn no_room_text(env: Option<&Layout>, space: &Space, name: &str, lwvm: bool) -> (String, String) {
     let gb = |bytes: u64| bytes as f64 / GB as f64;
     match env.map(|l| l.outside_bytes).filter(|bytes| *bytes > 0) {
-        Some(have) => (
-            "There isn't enough room outside iPadOS".to_owned(),
-            format!(
-                "{name} needs {:.1} GB outside iPadOS, and iPadOS's partitions leave {:.1} GB of the {} GB. \
-                 Make at least {:.1} GB free in iPadOS and leave it unpartitioned: the installer makes its own \
-                 partitions there. Then run again (or split the storage with --split, where the installer can).",
-                gb(space.needed_bytes()),
-                gb(have),
-                env.map(|l| l.total_gb).unwrap_or(0),
-                gb(space.needed_bytes())
-            ),
-        ),
+        Some(have) => {
+            let (needed, total) = (gb(space.needed_bytes()), env.map(|l| l.total_gb).unwrap_or(0));
+            let what = if lwvm {
+                format!(
+                    "{name} needs {needed:.1} GB outside iPadOS, and iPadOS's partitions leave {:.1} GB of the {total} GB. \
+                     iOS takes space that no partition holds back into its Data partition when it restarts, so keep \
+                     the room as one Linux partition: shrink Data in iOS, then right away, before iOS restarts, create \
+                     one Linux partition over all of the freed space (gptfdisk /dev/rdisk0s1: n, the defaults, type 8300, w). \
+                     Don't resize it later. The installer makes its boot partition from its end. Then run again.",
+                    gb(have)
+                )
+            } else {
+                format!(
+                    "{name} needs {needed:.1} GB outside iPadOS, and iPadOS's partitions leave {:.1} GB of the {total} GB. \
+                     Make at least {needed:.1} GB free in iPadOS and leave it unpartitioned: the installer makes its own \
+                     partitions there. Then run again (or split the storage with --split, where the installer can).",
+                    gb(have)
+                )
+            };
+            ("There isn't enough room outside iPadOS".to_owned(), what)
+        }
         None => (
             "Your iPad's storage isn't split yet".to_owned(),
             format!("{name} goes into storage split off from iPadOS. Run again and split the storage first (choose it, or --split)."),

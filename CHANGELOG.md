@@ -18,10 +18,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   with the ibss route by itself, so a device whose iPadOS was erased starts
   without choosing a route.
 - When there isn't enough room outside iPadOS, `orchard install` says how
-  much the system needs and how much there is, and to make that room in
-  iPadOS and leave it unpartitioned, instead of only "Your iPad's storage
-  isn't split yet". The run log records the disk as the install system
-  found it.
+  much the system needs and how much there is, and how to make that room,
+  instead of only "Your iPad's storage isn't split yet". On a 32-bit iPad
+  or iPhone that is one Linux partition made right after shrinking Data,
+  not free space: iOS takes free space back into Data when it restarts.
+  The run log records the disk as the install system found it.
 - On iOS 12 to 14, a system snapshot that one quick look at the storage
   couldn't read ("Volume … has no entry in the container object map") is
   offered for removal again instead of being kept: the split no longer
@@ -38,7 +39,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On a 32-bit iPad or iPhone whose Linux partition iOS grew over chunks
   in several places, `orchard install` no longer stops with only "there is
   no room for a system outside iPadOS": it names the partition, says Linux
-  can use a partition only in one piece, and how to make room instead.
+  can use a partition only in one piece, and how to make it again in one
+  piece.
 
 ### Installer and launcher
 
