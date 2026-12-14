@@ -11,6 +11,7 @@ use crate::image::Map;
 use crate::install::{self, Inputs, Step};
 use orchard_boards::catalog::Catalog;
 use orchard_boards::firmware_build::{self, Request};
+use orchard_boards::install_plan::{self, LINUX_DATA};
 use orchard_boards::kernel_package;
 use orchard_boards::release::{self, Platform, Receipt, Release};
 use orchard_cache::{Code, Error, Result};
@@ -91,6 +92,10 @@ pub struct Engine {
     /// confirm, and that a restart clears it. The engine refuses every split
     /// until then; this stays the reason shown instead of its generic refusal.
     unknown_outcome: Mutex<Option<String>>,
+    /// iOS's APFS partition (its GPT partition GUID) in the last storage
+    /// report: the one resize-apfs found holding the running system. The
+    /// install keeps it and everything that isn't Linux after it.
+    ios_partition: Mutex<Option<String>>,
 }
 
 fn now() -> f64 {
@@ -136,6 +141,7 @@ impl Engine {
             probed: Mutex::new((String::new(), Vec::new())),
             log: Mutex::new(log),
             unknown_outcome: Mutex::new(None),
+            ios_partition: Mutex::new(None),
         });
         engine.say(&format!("started for {} ({})", engine.config.machine, engine.config.index));
         let worker = engine.clone();
@@ -263,7 +269,15 @@ impl Engine {
         let (ios_first, ios_last) = (int(ios, "firstLBA")?, int(ios, "lastLBA")?);
         let revision = layout["revision"].as_str().ok_or_else(|| bad("revision"))?.to_owned();
         let mut issue = layout["issue"].as_str().map(str::to_owned);
-        let following: Vec<&Value> = partitions.iter().filter(|p| p["firstLBA"].as_u64().is_some_and(|first| first > ios_last)).collect();
+        // The Linux partitions right after iOS, up to the first other one
+        // (tvOS's recovery container), which stays and ends the split's space.
+        let kinds: Vec<(u64, &str)> = partitions
+            .iter()
+            .map(|p| (p["firstLBA"].as_u64().unwrap_or(0), if p["kind"] == "linux" { LINUX_DATA } else { p["typeGUID"].as_str().unwrap_or("") }))
+            .collect();
+        let (run, split_last) = install_plan::split_run(ios_last, int(layout, "lastUsableLBA")?, &kinds);
+        let following: Vec<&Value> = run.into_iter().map(|i| &partitions[i]).collect();
+        *self.ios_partition.lock().expect("iOS partition lock") = Some(backing.to_owned());
         // What the partitions hold, read once per layout.
         let mut probed = self.probed.lock().expect("probe lock");
         if probed.0 != revision {
@@ -291,7 +305,7 @@ impl Engine {
             ios_bytes: (ios_last - ios_first + 1) * sector,
             ios_used_bytes: int(layout, "allocatedBytes")?,
             ios_min_bytes: layout["minimumContainerBytes"].as_u64(),
-            outside_bytes: int(layout, "lastUsableLBA")?.saturating_sub(ios_last) * sector,
+            outside_bytes: split_last.saturating_sub(ios_last) * sector,
             outside,
             issue,
         };
@@ -504,6 +518,7 @@ impl Engine {
             let platform = prepared.platform.as_ref().ok_or_else(|| Error::new(Code::Unsupported, "no platform for this board"))?;
             let devicetree = prepared.devicetree.as_deref().ok_or_else(|| Error::new(Code::Unsupported, "no device tree for this board"))?;
             let disk = Disk::open(&self.config.disk)?;
+            let ios_partition = self.ios_partition.lock().expect("iOS partition lock").clone().ok_or_else(|| Error::new(Code::NotFound, "the storage report is not read yet"))?;
             let work = install::work_dir(&self.config.cache);
             let _ = std::fs::remove_dir_all(&work);
             std::fs::create_dir_all(&work)?;
@@ -526,6 +541,7 @@ impl Engine {
                 timezone: self.config.timezone.as_deref(),
                 tools: &self.config.tools,
                 work: &work,
+                ios_partition: &ios_partition,
                 now: now() as u64,
             };
             let shown = AtomicU64::new(u64::MAX);

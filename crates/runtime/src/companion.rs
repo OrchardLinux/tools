@@ -2,6 +2,7 @@
 //! companion overlay (companion/PROTOCOL.md), through usbmux. Reports the
 //! storage layout and the split's progress to the flow as events.
 use crate::usbmux;
+use orchard_boards::install_plan;
 use orchard_cache::{Code, Error, Result};
 use orchard_flow::{Device, Event, HeldSnapshot, Layout, Partition, SplitProgress};
 use serde::Deserialize;
@@ -59,6 +60,8 @@ pub struct StoragePartition {
     pub first_lba: i64,
     #[serde(rename = "lastLBA")]
     pub last_lba: i64,
+    #[serde(rename = "typeGUID", default)]
+    pub type_guid: String,
     pub contents: String,
 }
 
@@ -243,11 +246,27 @@ impl StorageLayout {
         Ok(self)
     }
 
-    /// Bytes from the start of iPadOS's container to the end of the disk:
-    /// what is split between iPadOS and Omarchy A.
+    /// The Linux partitions right after APFS, in disk order, and the last
+    /// sector the split may use: up to the first partition after APFS of any
+    /// other kind (tvOS's recovery container), else the end of the disk
+    /// (`install_plan::split_run`).
+    fn split_run(&self) -> (Vec<&StoragePartition>, i64) {
+        let apfs = self.apfs().unwrap();
+        let kinds: Vec<(u64, &str)> = self
+            .partitions
+            .iter()
+            .map(|p| (p.first_lba.max(0) as u64, if p.kind == "linux" { install_plan::LINUX_DATA } else { p.type_guid.as_str() }))
+            .collect();
+        let (run, last) = install_plan::split_run(apfs.last_lba.max(0) as u64, self.last_usable_lba.max(0) as u64, &kinds);
+        (run.into_iter().map(|i| &self.partitions[i]).collect(), last as i64)
+    }
+
+    /// Bytes from the start of iPadOS's container to the end of the space a
+    /// split shares out (`split_run`): what is split between iPadOS and
+    /// Omarchy A. The companion's helper counts the same (SplitCopy).
     pub fn splittable_bytes(&self) -> i64 {
         let apfs = self.apfs().unwrap();
-        (self.last_usable_lba - apfs.first_lba + 1) * self.sector_size
+        (self.split_run().1 - apfs.first_lba + 1) * self.sector_size
     }
 
     /// The flow's view: iPadOS uses what APFS has allocated, and keeps at
@@ -270,9 +289,9 @@ impl StorageLayout {
             reason: s.reason.clone().filter(|r| !r.trim().is_empty()),
         });
         let outside = self
-            .partitions
-            .iter()
-            .filter(|p| p.first_lba > apfs.last_lba)
+            .split_run()
+            .0
+            .into_iter()
             .map(|p| Partition {
                 name: p.name.clone(),
                 filesystem: p.contents.clone(),
@@ -290,11 +309,11 @@ impl StorageLayout {
         }
     }
 
-    /// The partitions after APFS: the split removes them all (the user
-    /// approved erasing them), leaving iPadOS and free space after it.
+    /// The Linux partitions right after APFS: the split removes them all
+    /// (the user approved erasing them), leaving iPadOS and free space after
+    /// it. Any other partition after APFS stays.
     pub fn following(&self) -> Vec<String> {
-        let apfs = self.apfs().unwrap();
-        self.partitions.iter().filter(|p| p.first_lba > apfs.last_lba).map(|p| p.id.clone()).collect()
+        self.split_run().0.into_iter().map(|p| p.id.clone()).collect()
     }
 
     /// Whether the storage is already split with this container size: APFS
@@ -1043,6 +1062,45 @@ mod tests {
         let s = parse(raw);
         assert_eq!(s.layout.following(), vec!["C".to_string(), "D".to_string()]);
         assert!(parse(snapshot()).layout.following().is_empty());
+    }
+
+    /// Apple TV HD on tvOS 14 and later (orchard#820): a second, small APFS
+    /// partition for Apple's recovery system ends the disk.
+    fn apple_tv() -> Value {
+        let mut raw = snapshot();
+        let layout = &mut raw["layout"];
+        layout["sectorSize"] = json!(4096);
+        layout["lastUsableLBA"] = json!(7_812_494);
+        layout["backingPartitionID"] = json!("B");
+        layout["partitions"] = json!([
+            {"id": "B", "name": "Container", "bsdName": "disk0s1", "kind": "apfs", "firstLBA": 6, "lastLBA": 7_741_849, "typeGUID": "7C3457EF-0000-11AA-AA11-00306543ECAC", "contents": "APFS"},
+            {"id": "R", "name": "RecoveryOSContainer", "bsdName": "disk0s2", "kind": "apfs", "firstLBA": 7_741_850, "lastLBA": 7_812_494, "typeGUID": "7C3457EF-0000-11AA-AA11-00306543ECAC", "contents": "APFS"}
+        ]);
+        layout["containerBytes"] = json!(7_741_844i64 * 4096);
+        raw
+    }
+
+    #[test]
+    fn the_apple_tv_recovery_container_is_never_split_or_replaced() {
+        let s = parse(apple_tv());
+        assert!(s.layout.following().is_empty());
+        assert_eq!(s.layout.splittable_bytes(), 7_741_844 * 4096);
+        let l = s.layout.flow_layout();
+        assert!(l.outside.is_empty());
+        assert_eq!(l.outside_bytes, 0);
+        // After a split: the Linux partitions are replaced, the recovery container stays.
+        let mut raw = apple_tv();
+        raw["layout"]["partitions"][0]["lastLBA"] = json!(4_999_999);
+        raw["layout"]["containerBytes"] = json!(4_999_994i64 * 4096);
+        raw["layout"]["partitions"].as_array_mut().unwrap().extend([
+            json!({"id": "C", "name": "boot", "bsdName": "disk0s3", "kind": "other", "firstLBA": 5_000_000, "lastLBA": 5_249_999, "typeGUID": "BC13C2FF-59E6-4262-A352-B275FD6F7172", "contents": "x"}),
+            json!({"id": "D", "name": "omarchy-a", "bsdName": "disk0s4", "kind": "other", "firstLBA": 5_250_000, "lastLBA": 7_741_849, "typeGUID": "B921B045-1DF0-41C3-AF44-4C6F280D3FAE", "contents": "x"}),
+        ]);
+        let s = parse(raw);
+        assert_eq!(s.layout.following(), vec!["C".to_string(), "D".to_string()]);
+        assert_eq!(s.layout.splittable_bytes(), 7_741_844 * 4096, "the same however it is split");
+        assert_eq!(s.layout.flow_layout().outside.len(), 2);
+        assert_eq!(s.layout.flow_layout().outside_bytes, 2_741_850 * 4096);
     }
 
     #[test]

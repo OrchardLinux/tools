@@ -25,6 +25,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   nothing downloading (tools#305).
 - An installed system records which kernel package it got, next to its
   release.
+- Apple TV HD: the storage split works on tvOS 14 and later, whose disk has
+  a second, small APFS partition for Apple's recovery system; it stays
+  untouched (orchard#820).
 
 ## [0.4.14] - 2026-12-14
 
