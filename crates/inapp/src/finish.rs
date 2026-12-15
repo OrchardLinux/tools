@@ -135,7 +135,8 @@ fn layer_files(layer: &[u8]) -> Result<Vec<KernelFile>> {
     for file in tar::read(&unpacked)?.files {
         let path = file.path.trim_start_matches("./");
         let allowed = ["usr/lib/", "usr/share/alsa/ucm2/", "usr/share/wireplumber/", "usr/share/licenses/"];
-        let orchard_command = matches!(path, "usr/bin/orchard-keyboard" | "usr/bin/orchard-pair");
+        // orchard's own commands (orchard's producers/platform_layer.py writes usr/bin/orchard-*).
+        let orchard_command = path.strip_prefix("usr/bin/orchard-").is_some_and(|name| !name.is_empty() && !name.contains('/'));
         let alsa_card = path
             .strip_prefix("usr/share/alsa/cards/")
             .and_then(|name| name.strip_suffix(".conf"))
@@ -432,7 +433,9 @@ pub mod tests {
     #[test]
     fn a_platform_layer_cannot_install_unowned_paths() {
         for path in [
-            "usr/bin/orchard-other",
+            "usr/bin/other",
+            "usr/bin/orchard-",
+            "usr/bin/orchard-x/y",
             "usr/share/alsa/cards/README",
             "usr/share/alsa/cards/subdir/card.conf",
             "usr/share/alsa/cards/.conf",
