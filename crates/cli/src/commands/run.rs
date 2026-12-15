@@ -73,8 +73,9 @@ pub struct Args {
     /// Upload the kernel through m1n1's proxy even where one upload would do
     #[arg(long)]
     proxy: bool,
-    /// The boot route from DFU mode (palera1n, checkra1n, ibss, autogo); otherwise
-    /// ORCHARD_BOOT, else the first that fits the device
+    /// The boot route from DFU mode (ibss, palera1n, checkra1n, autogo);
+    /// otherwise ORCHARD_BOOT, else the first that fits the device: ibss,
+    /// the default wherever it works
     #[arg(long, value_name = "ROUTE")]
     boot: Option<String>,
     /// Linux: run the exploit on one CPU core and keep the others busy until

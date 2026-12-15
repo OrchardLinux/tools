@@ -11,6 +11,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard install`, `launch` and `run` start iPads and iPhones that support
+  it through iBSS by default; `--palera1n` and `--checkra1n` still choose
+  those, and `--help` names the default.
 - `orchard launch` without `--ecid` or `--location` follows its device as
   `orchard install` does: when the device comes back at another USB port
   (kDFU from iOS, a restart), the launch goes on there instead of waiting at
@@ -22,6 +25,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- iPads and iPhones that support it now start through iBSS by default;
+  checkra1n and palera1n stay available in Options. Options lists the
+  default first, highlighted, and names the system it starts ("Start
+  Omarchy A with").
 - Installs accept Orchard's keyboard and pairing commands and ALSA speaker
   settings in the platform layer.
 - Choosing another channel of the system (Stable or Edge) while its

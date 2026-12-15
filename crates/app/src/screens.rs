@@ -1033,7 +1033,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
     };
     let mut segments = div().flex().flex_row().border_1().border_color(c(0x3b4261));
     let mut greyed = Vec::new();
-    let (label, explanation): (&str, String) = match kind_of {
+    let (label, explanation): (String, String) = match kind_of {
         OptionsFor::Helper => {
             for (at, (id, text, helper)) in [
                 ("helper-dopamine", "Dopamine", Helper::Dopamine),
@@ -1055,23 +1055,29 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 Some(_) => format!("Restarts your {name} via DFU mode into a temporary jailbreak."),
                 None => String::new(),
             };
-            ("Start the resize helper with", line)
+            ("Start the resize helper with".to_owned(), line)
         }
         OptionsFor::Start => {
-            for (at, (id, text, start)) in [("start-palera1n", "palera1n", Start::Palera1n), ("start-checkra1n", "checkra1n", Start::Checkra1n), ("start-ibss", "iBSS", Start::Ibss)].into_iter().enumerate() {
-                let choice = view.starts.iter().find(|c| c.value == start).copied();
-                let (selected, available) = choice.map_or((false, false), |c| (c.selected, c.available));
-                if !available {
-                    greyed.push((at, choice.and_then(|c| c.why).unwrap_or(rules::Unavailable::Device)));
+            // In the flow's order: the device's default first, highlighted
+            // until another is chosen.
+            for (at, choice) in view.starts.iter().copied().enumerate() {
+                let (id, text) = match choice.value {
+                    Start::Palera1n => ("start-palera1n", "palera1n"),
+                    Start::Checkra1n => ("start-checkra1n", "checkra1n"),
+                    Start::Ibss => ("start-ibss", "iBSS"),
+                };
+                if !choice.available {
+                    greyed.push((at, choice.why.unwrap_or(rules::Unavailable::Device)));
                 }
-                segments = segments.child(segment(at, id, text, selected, available, Options { start: Some(start), ..options.clone() }, cx));
+                segments = segments.child(segment(at, id, text, choice.selected, choice.available, Options { start: Some(choice.value), ..options.clone() }, cx));
             }
             let line = match view.starts.iter().find(|c| c.selected).map(|c| c.value) {
                 Some(Start::Ibss) => format!("Loads a patched iBoot, which starts {sys}."),
                 Some(_) => format!("Loads PongoOS, which starts {sys}."),
                 None => String::new(),
             };
-            ("Start Omarchy with", line)
+            // The chosen system, by its name (not always Omarchy).
+            (format!("Start {sys} with"), line)
         }
     };
     let done = |body: Div, cx: &mut Context<Installer>| {

@@ -28,7 +28,7 @@ fn a10() -> Routes {
             Access { helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
             Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] },
         ],
-        boot: vec![Start::Palera1n, Start::Checkra1n, Start::Ibss],
+        boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
         kdfu: false,
     }
 }
@@ -267,7 +267,11 @@ fn amethyst_takes_its_versions_in_the_datas_order() {
 fn from_pwned_dfu_only_ibss_starts() {
     use rules::{start, start_fits};
     let options = Options::default();
-    assert_eq!(start(&options, &ipad6(), false), Some(Start::Palera1n));
+    // iBSS is the default where the device takes it; palera1n when chosen.
+    assert_eq!(start(&options, &ipad6(), false), Some(Start::Ibss));
+    let palera1n = Options { start: Some(Start::Palera1n), ..Options::default() };
+    assert_eq!(start(&palera1n, &ipad6(), false), Some(Start::Palera1n));
+    assert_eq!(start(&palera1n, &ipad6(), true), Some(Start::Ibss));
     assert_eq!(start(&options, &ipad6(), true), Some(Start::Ibss));
     assert!(!start_fits(&ipad6(), Start::Palera1n, true));
     assert_eq!(start(&options, &xr(), true), Some(Start::Ibss));
@@ -291,6 +295,16 @@ fn the_options_grey_what_cannot_work_and_keep_their_rows() {
     // macOS has neither Linux row.
     let o = options(OptionsFor::Helper, &defaults, &on(ipad6(), "16.5"), false, false);
     assert!(!o.port_reset_shown && !o.busy_cpu_shown);
+    // The device's default start first and highlighted; the others after it.
+    let o = options(OptionsFor::Start, &defaults, &ipad6(), false, true);
+    assert_eq!(o.starts.iter().map(|c| (c.value, c.selected)).collect::<Vec<_>>(), vec![(Start::Ibss, true), (Start::Palera1n, false), (Start::Checkra1n, false)]);
+    assert!(!o.palera1n_enabled);
+    let chosen = Options { start: Some(Start::Checkra1n), ..Options::default() };
+    let o = options(OptionsFor::Start, &chosen, &ipad6(), false, true);
+    assert_eq!(o.starts.iter().map(|c| (c.value, c.selected)).collect::<Vec<_>>(), vec![(Start::Ibss, false), (Start::Palera1n, false), (Start::Checkra1n, true)]);
+    // On the XR iBSS alone, the others greyed after it.
+    let o = options(OptionsFor::Start, &defaults, &xr(), true, true);
+    assert_eq!(o.starts.iter().map(|c| (c.value, c.available)).collect::<Vec<_>>(), vec![(Start::Ibss, true), (Start::Palera1n, false), (Start::Checkra1n, false)]);
     // Starting from pwned DFU mode.
     let o = options(OptionsFor::Start, &defaults, &ipad6(), true, true);
     assert_eq!(o.starts.iter().filter(|c| c.available).map(|c| c.value).collect::<Vec<_>>(), vec![Start::Ibss]);
@@ -1636,6 +1650,8 @@ fn iphone() -> Other {
 fn another_device_holds_the_start_until_it_is_gone() {
     let app = App::Installer;
     let mut flow = Flow::new();
+    // palera1n takes the first device it finds; iBSS, the default, would not wait.
+    flow.options.start = Some(Start::Palera1n);
     flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false };
     let (flow, _) = step(app, flow, Event::Others(vec![Other { name: "iPad (6th generation)".into(), mode: "dfu".into(), held_by: None }, iphone()]));
     assert!(flow.refusing());
@@ -1680,6 +1696,7 @@ fn an_addressed_ibss_start_does_not_wait_for_other_devices() {
 fn a_held_start_is_dropped_when_the_flow_moves_on() {
     let app = App::Installer;
     let mut flow = Flow::new();
+    flow.options.start = Some(Start::Palera1n);
     flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false };
     let (flow, _) = step(app, flow, Event::Others(vec![iphone(), iphone()]));
     let (flow, _) = step(app, flow, dfu(ipad6()));
@@ -1703,7 +1720,9 @@ fn once_the_install_system_is_up_others_dont_stop_it() {
 #[test]
 fn the_launcher_holds_its_start_too_and_lets_go_once_the_system_starts() {
     let app = App::Launcher;
-    let (flow, _) = step(app, Flow::new(), Event::Others(vec![iphone(), iphone()]));
+    let mut palera1n = Flow::new();
+    palera1n.options.start = Some(Start::Palera1n);
+    let (flow, _) = step(app, palera1n, Event::Others(vec![iphone(), iphone()]));
     assert!(flow.refusing());
     assert_eq!(view_flow(app, &flow).1, ScreenKind::Several);
     // The iPad in DFU: Start doesn't go through, also not afterwards by itself.

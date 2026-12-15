@@ -504,6 +504,12 @@ impl Catalog {
 }
 
 impl Board {
+    /// Whether the board data has the board's boot data (`boot.json`): the
+    /// Apple firmware its patched iBoot is made from.
+    pub fn has_boot_data(&self) -> bool {
+        self.dir.join("boot.json").is_file()
+    }
+
     /// The board's boot data, read from `boot.json`.
     pub fn boot_data(&self) -> Result<BootData> {
         let path = self.dir.join("boot.json");
