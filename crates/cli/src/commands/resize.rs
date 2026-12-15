@@ -347,6 +347,16 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         .filter(|a| a.product.is_some() && (a.build.is_some() || a.version.is_some()));
     if let Some(a) = &running {
         say(&format!("{} runs iOS {} ({})", a.product.as_deref().unwrap_or_default(), a.version.as_deref().unwrap_or("?"), a.build.as_deref().unwrap_or("build not told")));
+        // Its download runs while iOS is still up, before the device is asked for.
+        let early = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| {
+            let found = orchard_runtime::restore_firmware::find(a.product.as_deref()?, a.build.as_deref(), a.version.as_deref()).ok()?;
+            say(&format!("Fetching Apple's restore ramdisk and kernel of iOS {} ({})", found.version, found.build));
+            let store = orchard_cache::store::Store::open(global.cache.as_deref()).ok()?;
+            Some(orchard_boards::ramdisk::fetch_url(&store, &board, &found.url).map(drop))
+        });
+        if let Some(Err(e)) = early {
+            return Err(e);
+        }
         say("Put it into DFU mode now");
     } else if args.ios_build.is_none() {
         return Err(Error::new(Code::NeedsInput, "which iOS the device has is read while iOS runs").hint("connect it running iOS first, or name its build with --ios-build"));
