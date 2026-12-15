@@ -3675,10 +3675,12 @@ fn usb_line(d: &orchard_usb::Device) -> String {
 }
 
 /// Before any device is touched or held: the one Apple device a launch
-/// that names none is for. From then on the run is for that device alone,
-/// at its USB port (the same through all its modes): a device that shows up
-/// or changes state elsewhere is neither taken nor waited for. With several
-/// on USB the run ends at once, touching none and holding none: it can't
+/// that names none is for. Its port names it only for what runs before the
+/// flow (a system of ours already running there); the flow then follows it
+/// as an install does, by its ECID once it has told it, so a device that
+/// comes back at another USB port (kDFU, a restart) is still the one, and
+/// another Apple device that shows up stops the run until it is gone. With
+/// several on USB the run ends at once, touching none and holding none: it can't
 /// know which is meant, and one that left USB for a moment (restarting, or
 /// worked on by other work) must not make another the only one.
 /// Ok(None): USB can't be listed here; the flow says why.
@@ -3748,8 +3750,9 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         return finish(&mut out, Exit::Usage, "usage", &e);
     }
     out.term.line(vec![s("Orchard", TITLE)]);
-    // No device named: the one on USB, found before any is touched, and
-    // the run is for it alone from here on, as with --location.
+    // No device named: the one on USB, found before any is touched. Its
+    // port names it for the checks before the flow.
+    let named = global;
     let pinned;
     let global = if args.demo || global.device.ecid.is_some() || global.device.location.is_some() {
         global
@@ -3796,6 +3799,11 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
     catch_interrupts();
     let restart_linux = restarts_linux(args);
+    // The flow: only what the person named (--ecid, --location), never the
+    // port the lone device was found at. With none named the driver follows
+    // the device as an install's does (its target, by its ECID across USB
+    // ports), so a device that comes back elsewhere is not left behind.
+    let global = named;
     let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {

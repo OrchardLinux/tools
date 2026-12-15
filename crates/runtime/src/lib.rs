@@ -760,6 +760,26 @@ mod tests {
         assert_eq!(others(&w, &[pongo, phone]), 1);
     }
 
+    /// A launch that names no device runs its flow as an install does: the
+    /// device is its target by its ECID, so it is still the one when it comes
+    /// back at another USB port (kDFU from iOS, a restart), and another device
+    /// at its first port is not.
+    #[test]
+    fn a_launch_follows_its_device_to_another_port() {
+        let id = DeviceId(ecid_key("1234"));
+        let mut w = Watcher::default();
+        let udid = "0123456789abcdef0123456789abcdef01234567";
+        w.learn(udid, lockdown::Answers { ecid: Some("1234".into()), ..Default::default() });
+        let ios = usb_at(orchard_usb::Mode::Normal, udid, "2-1");
+        let kdfu = usb_at(orchard_usb::Mode::Dfu, "CPID:8942 ECID:0000000000001234", "2-2");
+        let stranger = usb_at(orchard_usb::Mode::Dfu, "CPID:8942 ECID:00000000000004D2", "2-1");
+        assert!(w.is_target(&ios, &id));
+        assert!(w.is_target(&kdfu, &id));
+        assert!(w.others(std::slice::from_ref(&kdfu), Some(&id)).is_empty());
+        assert!(!w.is_target(&stranger, &id));
+        assert_eq!(w.others(&[kdfu, stranger], Some(&id)).len(), 1);
+    }
+
     #[test]
     fn another_device_is_never_the_ipad() {
         let catalog = Catalog::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join("orchard").as_path());
