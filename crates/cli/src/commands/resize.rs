@@ -59,7 +59,7 @@ pub struct Args {
     #[arg(long, requires = "ramdisk")]
     erase_linux: bool,
     /// --ramdisk: a folder with the route's programs in place of the
-    /// companion's (companion/Ramdisk/build.sh), and optionally kpf.bin
+    /// published ones (ramdisk/build.sh), and optionally kpf.bin
     #[arg(long, hide = true, value_name = "DIR", requires = "ramdisk")]
     ramdisk_files: Option<std::path::PathBuf>,
     /// --ramdisk: the installed iOS's build (such as 21H461), for a device

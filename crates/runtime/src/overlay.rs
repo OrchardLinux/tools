@@ -67,14 +67,7 @@ pub struct Companion {
     /// The tvOS app (its files and executable, as `app` and
     /// `app_executable`), where the companion has one.
     pub tv_app: Option<App>,
-    /// The ramdisk route's programs (companion/Ramdisk), where the
-    /// companion has them: the starter that goes into Apple's restore
-    /// ramdisk, and the full program put there once it runs.
-    pub ramdisk: Option<(Vec<u8>, Vec<u8>)>,
 }
-
-/// The ramdisk route's programs in the companion: its folder and their names.
-pub const RAMDISK_PROGRAMS: (&str, &str, &str) = ("ramdisk", "orchard-ramdisk-starter", "orchard-ramdisk");
 
 /// An app bundle's files (path inside the bundle, contents, mode) and its
 /// executable.
@@ -114,7 +107,6 @@ impl Companion {
             helper: file("orchard-companion").ok_or_else(|| format("the companion has no helper"))?,
             entry: file("orchard-companion-entry").ok_or_else(|| format("the companion has no entry program"))?,
             tv_app,
-            ramdisk: file(&format!("{}/{}", RAMDISK_PROGRAMS.0, RAMDISK_PROGRAMS.1)).zip(file(&format!("{}/{}", RAMDISK_PROGRAMS.0, RAMDISK_PROGRAMS.2))),
         })
     }
 
@@ -131,7 +123,6 @@ impl Companion {
             helper: std::fs::read(dir.join("orchard-companion"))?,
             entry: std::fs::read(dir.join("orchard-companion-entry"))?,
             tv_app: if tv.is_dir() { Some(app_dir(&tv)?) } else { None },
-            ramdisk: std::fs::read(dir.join(RAMDISK_PROGRAMS.0).join(RAMDISK_PROGRAMS.1)).ok().zip(std::fs::read(dir.join(RAMDISK_PROGRAMS.0).join(RAMDISK_PROGRAMS.2)).ok()),
         })
     }
 }
@@ -492,7 +483,6 @@ mod tests {
             helper: b"\xcf\xfa\xed\xfe helper".to_vec(),
             entry: b"\xcf\xfa\xed\xfe entry".to_vec(),
             tv_app: Some((vec![("Info.plist".into(), b"<plist/>".to_vec(), 0o644), ("OrchardCompanion".into(), b"\xcf\xfa\xed\xfe tv app".to_vec(), 0o644)], "OrchardCompanion".into())),
-            ramdisk: None,
         }
     }
 

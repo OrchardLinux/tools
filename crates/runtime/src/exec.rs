@@ -637,6 +637,19 @@ impl Executor {
         crate::companion_asset::unpack(&std::fs::read(&file)?)
     }
 
+    /// The ramdisk route's starter and full program ([`crate::ramdisk_asset`]):
+    /// from the folder given, else the pinned ones, downloaded into the cache
+    /// once and checked against their checksum, else the checkout's.
+    pub fn ramdisk_programs(&self, dir: Option<&Path>) -> Result<(Vec<u8>, Vec<u8>)> {
+        use crate::ramdisk_asset as asset;
+        if let Some(dir) = dir.map(Path::to_owned).or_else(asset::checkout) {
+            return asset::from_dir(&dir);
+        }
+        let pin = asset::pinned().ok_or_else(asset::missing)?;
+        let file = self.download(&pin.receipt())?;
+        asset::from_archive(&crate::companion_asset::unpack(&std::fs::read(&file)?)?)
+    }
+
     /// The iPad companion, as [`Executor::companion_archive`] finds it.
     pub fn companion(&self) -> Result<crate::overlay::Companion> {
         match self.companion_dir() {

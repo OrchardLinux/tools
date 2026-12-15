@@ -2,12 +2,12 @@
 //! started from DFU mode with our program in it, which answers the
 //! companion's protocol there. iOS itself never starts.
 //!
-//! Experimental and taken only when named. Its two programs come with the
-//! iPad companion (companion/Ramdisk), fetched like it; a folder given
-//! instead (`--ramdisk-files`, as `--companion DIR` for the companion) holds
-//! them as companion/Ramdisk/build.sh builds them, and may hold `kpf.bin`,
-//! the kernel patcher of orchard's Pongo build, which the chips that go
-//! through Pongo need. Pongo itself is the run's own, or `--pongo`'s.
+//! Experimental and taken only when named. Its two programs are a tool of
+//! their own ([`crate::ramdisk_asset`]), fetched when the route runs; a
+//! folder given instead (`--ramdisk-files`, as `--companion DIR` for the
+//! companion) holds them as ramdisk/build.sh builds them, and may hold
+//! `kpf.bin`, the kernel patcher of orchard's Pongo build, which the chips
+//! that go through Pongo need. Pongo itself is the run's own, or `--pongo`'s.
 use crate::chain::{self, Ramdisk};
 use crate::companion::Client;
 use crate::exec::Executor;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// ramdisk boot goes through Pongo, which brings the Secure Enclave up first.
 const THROUGH_PONGO: [&str; 2] = ["t8010", "t8011"];
 
-/// Where the starter looks for the full program (companion/Ramdisk/orchard-ramdisk.c).
+/// Where the starter looks for the full program (ramdisk/orchard-ramdisk.c).
 const FULL: &str = "/mnt10/bin/orchard-ramdisk";
 
 /// What the device said of its iOS while it ran: the restore firmware is
@@ -67,11 +67,7 @@ pub fn firmware(catalog: &Catalog, device: &Device, installed: &Installed) -> Re
 /// Starts the ramdisk on the device in DFU mode, waits for it on USB and
 /// puts the full program there. `say` gets each step.
 pub fn start(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
-    let read = |dir: &Path, name: &str| std::fs::read(dir.join(name)).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", dir.join(name).display())));
-    let (starter, full) = match files {
-        Some(dir) => (read(dir, crate::overlay::RAMDISK_PROGRAMS.1)?, read(dir, crate::overlay::RAMDISK_PROGRAMS.2)?),
-        None => executor.companion()?.ramdisk.ok_or_else(|| Error::new(Code::NotFound, "this companion has no programs for the ramdisk route"))?,
-    };
+    let (starter, full) = executor.ramdisk_programs(files)?;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
     let chip = catalog.board_chip(&board)?;

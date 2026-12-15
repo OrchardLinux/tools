@@ -29,8 +29,8 @@ needs a forced restart by its buttons.
 
 ## Running it
 
-The route's two programs come with the iPad companion, so a released
-`orchard` needs nothing else:
+The route's two programs are published with each release and fetched when
+the route runs, so a released `orchard` needs nothing else:
 
 ```
 orchard install --access ramdisk
@@ -49,8 +49,8 @@ From a checkout, on a Mac with Xcode (the iOS SDK) and `ldid`:
 
 ```
 cargo build -p orchard-cli
-companion/Ramdisk/build.sh
-target/debug/orchard install --access ramdisk --ramdisk-files companion/Ramdisk/out
+ramdisk/build.sh
+target/debug/orchard install --access ramdisk
 ```
 
 ## What to send back
