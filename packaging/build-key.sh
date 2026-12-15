@@ -17,8 +17,8 @@
 # - programs: what the compiled programs and the app bundles are made of
 #   (the sources, the vendored crates, the toolchain, the build and bundle
 #   scripts, the icons, the companion, whose pin packaging writes into
-#   them, and of the workflow its env block and build jobs, from `macos:` to
-#   the dev job's "Take the dev build's programs", less comments and blank
+#   them, and of the workflow its env block and build steps, from the Mac
+#   job's "The macOS programs" to the dev job's "Take the dev build's programs", less comments and blank
 #   lines). The same as the dev build's (PROGRAMS-KEY): its programs are
 #   published again instead of compiled. Not the install scripts, the rest
 #   of the workflow or the tests: those reach no program.
@@ -59,10 +59,10 @@ git rev-parse --verify --quiet "$commit^{commit}" >/dev/null || { echo "build-ke
   git ls-tree -r "$commit" -- "${paths[@]}"
   if [[ $part == programs ]]; then
     git show "$commit:.github/workflows/release.yml" | awk '
-      /^env:/ || /^  macos:$/ { on = 1; seen++ }
+      /^env:/ || /^      # ---- The macOS programs ----$/ { on = 1; seen++ }
       /^jobs:/ || /- name: Take the dev build.s programs$/ { on = 0 }
       on && !/^[[:space:]]*(#|$)/ { print }
-      END { if (seen != 2) { print "build-key.sh: the workflow has no env block or macos job" > "/dev/stderr"; exit 1 } }'
+      END { if (seen != 2) { print "build-key.sh: the workflow has no env block or no macOS programs part" > "/dev/stderr"; exit 1 } }'
   fi
   if [[ -n $manifests ]]; then
     # The manifests, less the workspace's version and the workspace crates'.

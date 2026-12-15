@@ -104,6 +104,13 @@ jobs:
       companion-name: ${{ steps.builds.outputs.companion-name }}
       companion-pin: ${{ steps.builds.outputs.companion-pin }}
       companion-build: ${{ steps.builds.outputs.companion-build }}
+      ramdisk-name: ${{ steps.builds.outputs.ramdisk-name }}
+      ramdisk-pin: ${{ steps.builds.outputs.ramdisk-pin }}
+      ramdisk-build: ${{ steps.builds.outputs.ramdisk-build }}
+      mac-test: ${{ steps.builds.outputs.mac-test }}
+      layout: ${{ steps.builds.outputs.layout }}
+      layout-commit: ${{ steps.builds.outputs.layout-commit }}
+      mac: ${{ steps.builds.outputs.mac }}
     steps:
       # The whole tree: the build key hashes it.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -181,10 +188,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           FORCE_BUILD: ${{ inputs.rehearse_build }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           key=$(packaging/build-key.sh)
           programs=$(packaging/build-key.sh --part programs)
           companion=$(packaging/companion.sh name)
+          ramdisk=$(packaging/ramdisk.sh name)
           read -ra names <<< "$PROGRAMS"
           files=$(packaging/dev-build.sh list)
           dev() { packaging/dev-build.sh read "$files" "$1" || true; }
@@ -198,6 +207,11 @@ jobs:
           pin=$(timeout 60 gh api "repos/$GH_REPO/releases/tags/companion" \
             --jq ".assets[] | select(.name == \"$companion\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"" 2>/dev/null) || pin=
           echo "companion $companion: ${pin:-not published yet}"
+          # The same for the ramdisk route's programs.
+          ramdisk_pin=$(timeout 60 gh api "repos/$GH_REPO/releases/tags/ramdisk" \
+            --jq ".assets[] | select(.name == \"$ramdisk\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"" 2>/dev/null) || ramdisk_pin=
+          [[ "$ramdisk_pin" == orchard-ramdisk-* ]] || ramdisk_pin=
+          echo "ramdisk programs $ramdisk: ${ramdisk_pin:-not published yet}"
           same=false programs_same=false
           if [[ "$complete" == true ]]; then
             [[ -n "$dev_key" && "$dev_key" == "$key" ]] && same=true
@@ -211,6 +225,8 @@ jobs:
             echo "programs-key=$programs"
             echo "companion-name=$companion"
             echo "companion-pin=$pin"
+            echo "ramdisk-name=$ramdisk"
+            echo "ramdisk-pin=$ramdisk_pin"
           } >> "$GITHUB_OUTPUT"
           if [[ "$EVENT" == pull_request ]]; then
             if [[ "$same" == true ]]; then
@@ -220,7 +236,26 @@ jobs:
             else
               echo "::notice::Merged, this builds a new dev build$([[ -z "$pin" ]] && echo ', and the iPad companion')."
             fi
-            printf '%s\n' build=false promote-dev=false programs-build=false companion-build=false >> "$GITHUB_OUTPUT"
+            # What of a pull request needs a Mac, decided here: a Mac runner
+            # is the slowest thing to get, so none starts to find nothing to do.
+            # The tests on macOS: only for programs' sources the dev build
+            # doesn't have (those were tested when it was built).
+            mac_test=true
+            [[ "$programs_same" == true ]] && mac_test=false
+            # The screens' layout check: only when their code or the fonts changed.
+            layout=false
+            if timeout 60 git fetch --quiet --no-tags --depth=1 origin "$BASE" \
+               && git diff --quiet "$BASE" HEAD -- companion ios-installer crates/app/assets/fonts; then
+              layout=false
+            else
+              layout=true
+            fi
+            mac=false
+            [[ "$mac_test" == true || "$layout" == true ]] && mac=true
+            echo "a Mac for this pull request: $mac (tests on macOS: $mac_test, the screens' layout: $layout)"
+            printf '%s\n' build=false promote-dev=false programs-build=false companion-build=false ramdisk-build=false \
+              "mac-test=$mac_test" "layout=$layout" "mac=$mac" \
+              "layout-commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' ios-installer/build.sh)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           build=true promote=false programs_build=true
@@ -231,10 +266,14 @@ jobs:
             programs_build=false
             echo "::notice::The dev build's programs ($dev_build) are of these sources: they are published again, not compiled."
           fi
-          companion_build=false
+          companion_build=false ramdisk_build=false
           [[ "$programs_build" == true && -z "$pin" ]] && companion_build=true
+          [[ "$programs_build" == true && -z "$ramdisk_pin" ]] && ramdisk_build=true
+          # One Mac for everything that needs one: the tests, the companion,
+          # the ramdisk route's programs, both macOS programs and their packages.
           printf '%s\n' "build=$build" "promote-dev=$promote" "programs-build=$programs_build" \
-            "companion-build=$companion_build" >> "$GITHUB_OUTPUT"
+            "companion-build=$companion_build" "ramdisk-build=$ramdisk_build" \
+            "mac-test=$programs_build" layout=false "mac=$programs_build" layout-commit= >> "$GITHUB_OUTPUT"
 
   test:
     name: Test on ${{ matrix.name }}
@@ -243,9 +282,8 @@ jobs:
     # compiles no program (an install script changed) runs only the scripts'
     # tests.
     if: github.event_name == 'pull_request' || needs.plan.outputs.build == 'true'
-    # Always an Intel Mac: GitHub is short of arm64 Mac runners and drops a
-    # job that gets none within 15 minutes, pull requests included.
-    runs-on: ${{ matrix.runner || 'macos-15-intel' }}
+    # On Linux; the tests on macOS run in the one Mac job (mac).
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       CODE: ${{ github.event_name == 'pull_request' || needs.plan.outputs.programs-build == 'true' }}
@@ -257,7 +295,6 @@ jobs:
             runner: ubuntu-22.04
           - name: Linux aarch64
             runner: ubuntu-22.04-arm
-          - name: macOS
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -364,110 +401,195 @@ jobs:
           test -s "$RUNNER_TEMP/payload/out/$PLATFORM/linux.bin"
           grep -q "$PLATFORM kernel: its source key matches" build.log
 
-  # Every screen of the companion and the in-app installer at the size of every
-  # iPhone, iPod touch and iPad, and the companion's tvOS screens at the Apple
-  # TV's 1920x1080 in a tvOS simulator (companion/App/LayoutCheck.swift): fails on a
-  # width the layout leaves to iOS (iOS 12 drew such a page two letters wide),
-  # broken or cut-off text and anything off the screen. Only when their code or
-  # the fonts change.
-  ios-layout:
-    name: Check the iOS screens' layout
-    if: github.event_name == 'pull_request'
+  # Everything that needs a Mac, on one runner: waiting for a Mac runner is
+  # the slowest part of a run, so there is one wait, and none at all when the
+  # plan finds nothing for a Mac to do. Each part runs only when the plan
+  # asks for it:
+  # - the tests on macOS (programs' sources the dev build doesn't have);
+  # - the screens' layout check (a pull request that changes the companion,
+  #   the in-app installer or the fonts): every screen at the size of every
+  #   iPhone, iPod touch and iPad, and the companion's tvOS screens in a tvOS
+  #   simulator (companion/App/LayoutCheck.swift);
+  # - the ramdisk route's programs and the iPad companion, each only when
+  #   these sources' file isn't published yet: built here, on Apple's SDKs,
+  #   and added to their release under their source key's name. A name is
+  #   never published twice with other contents;
+  # - both macOS programs, the pins written into them, and the downloads.
+  # Always an Intel Mac: GitHub is short of arm64 Mac runners and drops a
+  # job that gets none within 15 minutes, pull requests included.
+  mac:
+    name: Everything on the Mac
+    needs: plan
+    if: needs.plan.outputs.mac == 'true'
     runs-on: macos-15-intel
-    timeout-minutes: 20
+    timeout-minutes: 100
+    permissions:
+      contents: write
+    # One at a time while a file may be published; any other run on its own.
+    concurrency:
+      group: ${{ (needs.plan.outputs.companion-build == 'true' || needs.plan.outputs.ramdisk-build == 'true') && 'publish-tools' || format('mac-{0}', github.run_id) }}
+      cancel-in-progress: false
+    outputs:
+      companion-pin: ${{ steps.companion.outputs.pin }}
+      ramdisk-pin: ${{ steps.ramdisk.outputs.pin }}
+    env:
+      TEST: ${{ needs.plan.outputs.mac-test }}
+      LAYOUT: ${{ needs.plan.outputs.layout }}
+      COMPANION: ${{ needs.plan.outputs.companion-build }}
+      RAMDISK: ${{ needs.plan.outputs.ramdisk-build }}
+      PROGRAMS_BUILD: ${{ needs.plan.outputs.programs-build }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          fetch-depth: 0
 
-      - name: See whether the screens changed
-        id: changed
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+      - name: Install the Rust toolchain
+        if: env.TEST == 'true' || env.PROGRAMS_BUILD == 'true'
         run: |
-          if git diff --quiet "$BASE" HEAD -- companion ios-installer crates/app/assets/fonts; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' ios-installer/build.sh)" >> "$GITHUB_OUTPUT"
-          fi
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin --toolchain 1.98.0
 
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        if: env.TEST == 'true' || env.PROGRAMS_BUILD == 'true'
+        with:
+          # Saved on main, restored by pull requests.
+          shared-key: mac
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      # ---- The tests on macOS ----
+      # orchard's board data: a test reads every board's firmware recipe, so a
+      # step orchard gains and the installer lacks fails here, not at a tester.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: steps.changed.outputs.run == 'true'
+        if: env.TEST == 'true'
+        with:
+          repository: OrchardLinux/orchard
+          path: orchard-data
+          persist-credentials: false
+
+      # Without the iPad companion, which is fetched, not built in.
+      - name: Test
+        if: env.TEST == 'true'
+        env:
+          ORCHARD_TEST_DATA: ${{ github.workspace }}/orchard-data
+        run: cargo test --workspace
+
+      - name: Try the install scripts
+        if: env.TEST == 'true'
+        timeout-minutes: 2
+        run: packaging/test-install-scripts.sh
+
+      # The build keys and promotion, which itself runs on a Mac.
+      - name: Try the release scripts
+        if: env.TEST == 'true'
+        timeout-minutes: 2
+        run: packaging/test-release.sh
+
+      # A pull request: the command line's smoke test on the debug build.
+      # Main and tags try the release build below.
+      - name: Try the command line
+        if: env.TEST == 'true' && github.event_name == 'pull_request'
+        env:
+          ORCHARD_BUILD: ${{ github.sha }}
+        run: |
+          cargo build -p orchard-cli
+          packaging/smoke-cli.sh target/debug/orchard
+
+      # ---- The screens' layout ----
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: env.LAYOUT == 'true'
         with:
           repository: OrchardLinux/resize-apfs
-          ref: ${{ steps.changed.outputs.commit }}
+          ref: ${{ needs.plan.outputs.layout-commit }}
           path: resize-apfs
           persist-credentials: false
 
-      - name: The companion
-        if: steps.changed.outputs.run == 'true'
+      - name: "Layout: the companion"
+        if: env.LAYOUT == 'true'
         run: companion/build.sh --check-layout
 
-      - name: The in-app installer
-        if: steps.changed.outputs.run == 'true'
+      - name: "Layout: the in-app installer"
+        if: env.LAYOUT == 'true'
         env:
           RESIZE_APFS: ${{ github.workspace }}/resize-apfs
         run: ios-installer/build-simulator.sh --check-layout
 
-  # Only when these sources' companion isn't published yet (companion/, the
-  # pinned resize-apfs commit and Xcode, the fonts it carries): built, then
-  # added to the `companion` release under its source key's name. A name
-  # published once is never replaced (no --clobber): a run that finds it
-  # there takes that one. Runs beside the program builds; only packaging waits for it.
-  companion:
-    name: Build the iPad companion
-    needs: plan
-    if: needs.plan.outputs.companion-build == 'true'
-    # An Intel Mac: GitHub is short of arm64 Mac runners and drops a job that
-    # gets none within 15 minutes (as gaster's and resize-apfs's builds do).
-    runs-on: macos-15-intel
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    concurrency:
-      group: companion
-      cancel-in-progress: false
-    outputs:
-      pin: ${{ steps.publish.outputs.pin }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Read the pinned resize-apfs commit and Xcode
-        id: pin
+      # ---- What is published once per state of its sources ----
+      - name: Install ldid and zstd
+        if: env.COMPANION == 'true' || env.RAMDISK == 'true'
         run: |
-          echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
-          echo "xcode=$(sed -n 's/^XCODE=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: OrchardLinux/resize-apfs
-          ref: ${{ steps.pin.outputs.commit }}
-          path: resize-apfs
-          persist-credentials: false
-
-      - name: Build
-        env:
-          RESIZE_APFS: ${{ github.workspace }}/resize-apfs
-          DEVELOPER_DIR: /Applications/Xcode_${{ steps.pin.outputs.xcode }}.app/Contents/Developer
-        run: |
-          xcodebuild -version
-          # ldid's own static build, checked: brew built ldid's dependencies from
-          # source on this runner (openssl took minutes) and failed to link them.
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
           echo "d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6  $RUNNER_TEMP/bin/ldid" | shasum -a 256 -c -
           chmod +x "$RUNNER_TEMP/bin/ldid"
-          export PATH="$RUNNER_TEMP/bin:$PATH"
-          ldid 2>&1 | head -1 || true
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           command -v zstd >/dev/null || brew install zstd
+
+      - name: Read the companion's pinned resize-apfs commit and Xcode
+        id: pin
+        if: env.COMPANION == 'true' || env.RAMDISK == 'true'
+        run: |
+          echo "commit=$(sed -n 's/^RESIZE_APFS_COMMIT=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
+          echo "xcode=$(sed -n 's/^XCODE=//p' companion/build.sh)" >> "$GITHUB_OUTPUT"
+
+      # Two C programs: built with the Xcode the companion is built with.
+      - name: Build the ramdisk route's programs
+        if: env.RAMDISK == 'true'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_${{ steps.pin.outputs.xcode }}.app/Contents/Developer
+        run: |
+          xcodebuild -version
+          ramdisk/build.sh
+
+      - name: Publish the ramdisk route's programs
+        id: ramdisk
+        if: env.RAMDISK == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAME: ${{ needs.plan.outputs.ramdisk-name }}
+        run: |
+          file=$RUNNER_TEMP/$NAME
+          packaging/ramdisk.sh pack ramdisk/out "$file"
+          if ! gh release view ramdisk >/dev/null 2>&1; then
+            {
+              printf '%s\n\n' "The ramdisk route's programs, one file per state of their sources (orchard-ramdisk-<source key>.tar.zst)."
+              printf '%s\n' 'Orchard fetches the one its build pins when that route runs. Files are only ever added here.'
+            } > notes.md
+            gh release create ramdisk --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Orchard's ramdisk route programs" --notes-file notes.md || gh release view ramdisk >/dev/null
+          fi
+          if gh release upload ramdisk "$file"; then
+            pin=$(packaging/ramdisk.sh pin "$NAME" "$file")
+          else
+            pin=$(gh api "repos/$GH_REPO/releases/tags/ramdisk" \
+              --jq ".assets[] | select(.name == \"$NAME\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"")
+            [[ -n "$pin" ]] || { echo "Couldn't publish $NAME, and it isn't there" >&2; exit 1; }
+          fi
+          echo "::notice::The ramdisk route's programs: $pin"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: env.COMPANION == 'true'
+        with:
+          repository: OrchardLinux/resize-apfs
+          ref: ${{ steps.pin.outputs.commit }}
+          path: resize-apfs-companion
+          persist-credentials: false
+
+      - name: Build the iPad companion
+        if: env.COMPANION == 'true'
+        env:
+          RESIZE_APFS: ${{ github.workspace }}/resize-apfs-companion
+          DEVELOPER_DIR: /Applications/Xcode_${{ steps.pin.outputs.xcode }}.app/Contents/Developer
+        run: |
+          xcodebuild -version
+          ldid 2>&1 | head -1 || true
           companion/build.sh
 
-      - name: Publish
-        id: publish
+      - name: Publish the iPad companion
+        id: companion
+        if: env.COMPANION == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -487,7 +609,6 @@ jobs:
           if gh release upload companion "$file"; then
             pin=$(packaging/companion.sh pin "$NAME" "$file")
           else
-            # Published meanwhile by another run: that one, as it is.
             pin=$(gh api "repos/$GH_REPO/releases/tags/companion" \
               --jq ".assets[] | select(.name == \"$NAME\" and .digest != null) | \"\(.name) \(.size) \(.digest | ltrimstr(\"sha256:\"))\"")
             [[ -n "$pin" ]] || { echo "Couldn't publish $NAME, and it isn't there" >&2; exit 1; }
@@ -495,103 +616,56 @@ jobs:
           echo "::notice::The iPad companion: $pin"
           echo "pin=$pin" >> "$GITHUB_OUTPUT"
 
-  # One job per architecture, side by side: the whole-program optimisation
-  # of each binary is most of the time. Only when the programs' sources
-  # changed; nothing waits for the companion.
-  macos:
-    name: Build for macOS ${{ matrix.target }}
-    needs: plan
-    if: needs.plan.outputs.programs-build == 'true'
-    # Built for an explicit target, so the result is the same on either kind
-    # of Mac; an Intel one because arm64 runners are short (see companion).
-    runs-on: macos-15-intel
-    timeout-minutes: 30
-    strategy:
-      fail-fast: true
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install the Rust toolchain
-        run: |
-          rustup toolchain install 1.98.0 --profile minimal
-          rustup target add ${{ matrix.target }} --toolchain 1.98.0
-
-      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
-        with:
-          # One per target: rust-cache leaves `key` out of the entry name.
-          shared-key: build-${{ matrix.target }}
-
-      - name: Build
+      # ---- The macOS programs ----
+      - name: Build for both kinds of Mac
+        if: env.PROGRAMS_BUILD == 'true'
         env:
-          # The installer's run log and the command line name the commit.
           ORCHARD_BUILD: ${{ github.sha }}
-        run: packaging/ci-build.sh ${{ matrix.target }}
-
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: build-${{ matrix.target }}
-          path: out/build/${{ matrix.target }}
-          if-no-files-found: error
-
-  # The companion's pin written into every program, then the downloads: an
-  # app for each kind of Mac, the universal app that apps from before that
-  # split update through, and the command line on its own (universal).
-  macos-package:
-    name: Package for macOS
-    needs: [plan, macos, companion]
-    if: ${{ always() && needs.macos.result == 'success' && (needs.companion.result == 'success' || needs.companion.result == 'skipped') }}
-    runs-on: macos-15-intel
-    timeout-minutes: 15
-    env:
-      PIN: ${{ needs.companion.outputs.pin || needs.plan.outputs.companion-pin }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          pattern: build-*-apple-darwin
-          path: built
-
-      # Artifacts don't keep the mode. Writing the pin breaks the linker's
-      # signatures: everything is signed again below.
-      - name: Write the companion's pin
         run: |
-          chmod +x built/*/*
-          packaging/set-companion.sh "$PIN" built/build-*-apple-darwin/*
+          # Named here again: this part of the workflow is in the programs' key
+          # (packaging/build-key.sh), the toolchain with it.
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin --toolchain 1.98.0
+          packaging/ci-build.sh aarch64-apple-darwin
+          packaging/ci-build.sh x86_64-apple-darwin
 
-      # The command line, as a person first meets it: installed by install.sh,
-      # then used without a device. One file for Apple Silicon and Intel,
-      # signed ad hoc as the linker signs each half: what install.sh and
-      # `orchard update` download.
+      # The pins written into every program, then the downloads: an app
+      # bundle is signed when it is made, the command line here.
+      - name: Write the companion's and the ramdisk programs' pins
+        if: env.PROGRAMS_BUILD == 'true'
+        env:
+          PIN: ${{ steps.companion.outputs.pin || needs.plan.outputs.companion-pin }}
+          RAMDISK_PIN: ${{ steps.ramdisk.outputs.pin || needs.plan.outputs.ramdisk-pin }}
+        run: |
+          chmod +x out/build/*-apple-darwin/*
+          packaging/set-companion.sh "$PIN" out/build/*-apple-darwin/*
+          packaging/set-ramdisk.sh "$RAMDISK_PIN" out/build/*-apple-darwin/*
+
       - name: Install and try the command line
+        if: env.PROGRAMS_BUILD == 'true'
         run: |
           mkdir -p out/generic
-          lipo -create -output out/generic/orchard-macos built/build-{aarch64,x86_64}-apple-darwin/orchard
+          lipo -create -output out/generic/orchard-macos out/build/{aarch64,x86_64}-apple-darwin/orchard
           codesign --force --sign - out/generic/orchard-macos
           codesign --verify --strict out/generic/orchard-macos
           packaging/smoke-cli.sh out/generic/orchard-macos
 
       - name: Package
+        if: env.PROGRAMS_BUILD == 'true'
         run: |
-          packaging/build-macos.sh Orchard-macOS-arm64.zip built/build-aarch64-apple-darwin/orchard-app
-          packaging/build-macos.sh Orchard-macOS-x86_64.zip built/build-x86_64-apple-darwin/orchard-app
-          lipo -create -output "$RUNNER_TEMP/orchard-app" built/build-{aarch64,x86_64}-apple-darwin/orchard-app
+          packaging/build-macos.sh Orchard-macOS-arm64.zip out/build/aarch64-apple-darwin/orchard-app
+          packaging/build-macos.sh Orchard-macOS-x86_64.zip out/build/x86_64-apple-darwin/orchard-app
+          lipo -create -output "$RUNNER_TEMP/orchard-app" out/build/{aarch64,x86_64}-apple-darwin/orchard-app
           packaging/build-macos.sh Orchard-macOS.zip "$RUNNER_TEMP/orchard-app"
           for zip in Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip; do
             rm -rf "$RUNNER_TEMP/check" && ditto -x -k "out/generic/$zip" "$RUNNER_TEMP/check"
             codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
             lipo -archs "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard"
-            # This Mac runs the Intel ones.
             [[ "$zip" == *arm64* ]] || "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version
           done
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: env.PROGRAMS_BUILD == 'true'
         with:
           name: macos
           path: |
@@ -668,7 +742,7 @@ jobs:
   # artifact for promotion either way.
   dev:
     name: Publish the dev build
-    needs: [plan, test, companion, macos-package, linux]
+    needs: [plan, test, mac, linux]
     # Runs whatever happened before it, so that a failed, cancelled or
     # skipped build fails it instead of leaving the dev build silently old.
     if: ${{ always() && needs.plan.outputs.build == 'true' }}
@@ -686,7 +760,8 @@ jobs:
       PROGRAMS_KEY: ${{ needs.plan.outputs.programs-key }}
       DEV_FILES: ${{ needs.plan.outputs.dev-files }}
       BUILT: ${{ needs.plan.outputs.programs-build }}
-      PIN: ${{ needs.companion.outputs.pin || needs.plan.outputs.companion-pin }}
+      PIN: ${{ needs.mac.outputs.companion-pin || needs.plan.outputs.companion-pin }}
+      RAMDISK_PIN: ${{ needs.mac.outputs.ramdisk-pin || needs.plan.outputs.ramdisk-pin }}
     steps:
       - name: Require every test and build
         env:
@@ -694,8 +769,7 @@ jobs:
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
           if [[ "$BUILT" == true ]]; then
-            jq -e '([.plan, .test, ."macos-package", .linux] | all(.result == "success"))
-                   and (.companion.result == "success" or .companion.result == "skipped")' <<< "$NEEDS" >/dev/null
+            jq -e '[.plan, .test, .mac, .linux] | all(.result == "success")' <<< "$NEEDS" >/dev/null
           else
             jq -e '[.plan, .test] | all(.result == "success")' <<< "$NEEDS" >/dev/null
           fi
@@ -707,6 +781,7 @@ jobs:
             install.sh
             packaging/distribution-install.sh
             packaging/set-companion.sh
+            packaging/set-ramdisk.sh
             packaging/dev-build.sh
             Cargo.toml
           sparse-checkout-cone-mode: false
@@ -727,9 +802,11 @@ jobs:
         run: |
           for arch in x86_64 aarch64; do
             ../source/packaging/set-companion.sh "$PIN" "orchard-linux-$arch"
+            ../source/packaging/set-ramdisk.sh "$RAMDISK_PIN" "orchard-linux-$arch"
             rm -rf stage && mkdir stage
             tar -C stage -xzpf "Orchard-linux-$arch.tar.gz"
             ../source/packaging/set-companion.sh "$PIN" stage/orchard
+            ../source/packaging/set-ramdisk.sh "$RAMDISK_PIN" stage/orchard
             tar -C stage -czf "Orchard-linux-$arch.tar.gz" .
             rm -rf stage
           done
