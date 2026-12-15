@@ -241,6 +241,14 @@ nothing of ours enters their boot ROM, and no helper runs in their iOS.
   chunks of the chosen free space. The install
   system writes the new header only if it adds exactly these over free
   space and changes nothing else.
+- A Linux partition that already holds all of Linux's space is split
+  instead: the boot partition takes its last chunks where they lie in one
+  piece, else the last run of its chunks that does (m1n1 reads a boot
+  partition only in one piece), and the root keeps the rest. The partition
+  may lie in several pieces on the flash, as iOS 8 and 9 make one: the
+  device's kernel shows it on its second disk, `applesftlNlwvm`, and the
+  install system writes the root there; its kernel needs the NAND writer
+  (OrchardLinux/linux#333).
 - `launch` then starts m1n1 by the same route, which boots the boot
   partition's default entry, as on every other board.
 - A board whose firmware recipe takes files from iOS's kernel or root file

@@ -173,6 +173,49 @@ fn the_qualified_p105_linux_tail_plans_one_xbootldr_without_touching_ios() {
     );
 }
 
+/// A Linux entry iOS grew in three pieces, the 16 GB iPad mini 1's way
+/// (docs/bring-up/p105-16gb.md in orchard): its last chunks in LwVM order
+/// lie back to back, so the boot partition takes them; the root keeps the
+/// rest in order, still scattered, and the kernel shows it on its view disk
+/// where it showed the whole entry.
+#[test]
+fn a_scattered_linux_entry_gives_its_last_chunks_to_the_boot_partition() {
+    let (base, linux) = allocated_linux(345);
+    let owner = (linux.number - 1) as u16;
+    // Logical 0..199 at 601.., 200..299 at 846.., 300..344 at 801...
+    let mut pieces = base.clone();
+    for physical in 601..946 {
+        set_word(&mut pieces, physical, 0xf111);
+    }
+    for (first, logical, count) in [(601u64, 0u16, 200u16), (846, 200, 100), (801, 300, 45)] {
+        for i in 0..count {
+            set_word(&mut pieces, first + i as u64, owner << 12 | (logical + i));
+        }
+    }
+    seal(&mut pieces);
+    let before = lwvm::parse(&pieces, &pieces, None).unwrap();
+    let chunk = before.chunk_bytes;
+    assert_eq!(before.partitions[linux.number - 1].extents.len(), 3);
+    let place = lwvm::place(&before, linux.number).unwrap();
+    assert_eq!(place, lwvm::Place { scattered: true, start: chunk, bytes: 345 * chunk });
+    let made = lwvm::split_linux_tail(&pieces, &pieces, linux.number, BOOT_ID, 8 * chunk, 8 << 30).unwrap();
+    assert_eq!((made.tail_first_chunk, made.tail_chunks), (838, 8));
+    let after = lwvm::parse(&made.header, &made.header, None).unwrap();
+    assert_eq!(after.partitions[..2], before.partitions[..2]);
+    let root = &after.partitions[linux.number - 1];
+    let runs: Vec<(u64, u64)> = root.extents.iter().map(|e| (e.physical / chunk, e.bytes / chunk)).collect();
+    assert_eq!(runs, [(601, 200), (846, 100), (801, 37)]);
+    assert_eq!(lwvm::place(&after, linux.number).unwrap(), lwvm::Place { scattered: true, start: chunk, bytes: 337 * chunk });
+    assert_eq!(lwvm::place(&after, made.boot.number).unwrap(), lwvm::Place { scattered: false, start: 838 * chunk, bytes: 8 * chunk });
+    // Only the count, checksum, the root's end, the new descriptor and the
+    // eight words that change hands differ: the root's order is kept.
+    let changed: Vec<usize> = (0..lwvm::HEADER_BYTES).filter(|&i| pieces[i] != made.header[i]).collect();
+    let words = 0x800 + 838 * 2..0x800 + 846 * 2;
+    let source_end = 0x200 + (linux.number - 1) * 0x80 + 40;
+    let slot = 0x200 + before.partitions.len() * 0x80;
+    assert!(changed.iter().all(|at| (0x28..0x30).contains(at) || (source_end..source_end + 8).contains(at) || (slot..slot + 0x80).contains(at) || words.contains(at)), "{changed:?}");
+}
+
 #[test]
 fn partial_final_root_chunks_survive_every_whole_tail_size() {
     let (base, linux) = allocated_linux(345);
@@ -293,7 +336,22 @@ fn unsafe_linux_tail_splits_are_refused_before_a_plan_exists() {
             .len(),
         2
     );
-    assert!(call(&fragmented, linux.number, BOOT_ID, 8 * chunk, 8 << 30).contains("contiguous"));
+    // Scattered is no reason to refuse: the boot partition takes the last
+    // eight chunks in LwVM order that lie back to back (937..944), and the
+    // root keeps logical chunk 344 at 946, now its last.
+    let scattered = lwvm::split_linux_tail(&fragmented, &fragmented, linux.number, BOOT_ID, 8 * chunk, 8 << 30).unwrap();
+    assert_eq!((scattered.tail_first_chunk, scattered.tail_chunks), (937, 8));
+    assert_eq!(scattered.root.extents.len(), 2);
+    assert_eq!(scattered.root.extents.last().unwrap().physical, 946 * chunk);
+    // Chunks that lie apart everywhere leave no run for it.
+    let mut interleaved = allocated.clone();
+    for logical in 0..345u16 {
+        let physical = if logical % 2 == 0 { 601 + logical as u64 / 2 } else { 945 - logical as u64 / 2 };
+        set_word(&mut interleaved, physical, source_owner << 12 | logical);
+    }
+    seal(&mut interleaved);
+    assert!(lwvm::parse(&interleaved, &interleaved, None).is_ok());
+    assert!(call(&interleaved, linux.number, BOOT_ID, 8 * chunk, 8 << 30).contains("back to back"));
 
     let (short, short_linux) = allocated_linux(330);
     let short_snapshot = lwvm::parse(&short, &short, None).unwrap();

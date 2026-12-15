@@ -111,6 +111,11 @@ pub struct Partition {
     /// An LwVM entry's attributes; any (encryption) rule it out as a target.
     #[serde(default)]
     pub attributes: u64,
+    /// An LwVM entry whose chunks are scattered: the device's kernel shows
+    /// it on its view disk (`applesftlNlwvm`), and `start` is where it lies
+    /// there ([`lwvm::place`]).
+    #[serde(default)]
+    pub scattered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -126,7 +131,8 @@ pub struct Layout {
     pub partitions: Vec<Partition>,
     pub free: Vec<Free>,
     /// Linux entries of an LwVM disk that the device's kernel did not add,
-    /// each said as the person reads it: a partition no system can go into.
+    /// each said as the person reads it: a partition no system can go into
+    /// with this install system.
     #[serde(default)]
     pub unusable: Vec<String>,
 }
@@ -141,10 +147,12 @@ impl Layout {
 
     /// The layout of an LwVM disk, from the header the install system
     /// hands over and the partitions its kernel made of it
-    /// (`install_direct.inspect_lwvm`). The kernel's reader says where a
-    /// partition lies, the header what it is; a partition whose chunks are
-    /// scattered, which the kernel skips, is not offered, and one that lies
-    /// elsewhere than its entry says stops the install.
+    /// (`install_direct.inspect_lwvm`): those on the disk itself
+    /// (`kernel`), and those whose chunks are scattered, on the kernel's
+    /// view disk (`view`, OrchardLinux/linux#333). The kernel says where a
+    /// partition lies, the header what it is; one that lies elsewhere than
+    /// [`lwvm::place`] says for its entry stops the install. A scattered
+    /// entry an install system without the view lists is not offered.
     fn from_lwvm(value: &Value) -> Result<Layout> {
         let bad = |what: &str| Error::new(Code::Format, format!("unreadable LwVM layout: {what}"));
         let disk = &value["disk"];
@@ -163,14 +171,18 @@ impl Layout {
         }
         let snapshot = lwvm::parse(&header, &header, Some(media)).map_err(|e| Error::new(Code::Format, format!("the LwVM header: {e}")))?;
         let mut partitions = Vec::new();
-        for seen in value["kernel"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let mut listed = Vec::new();
+        for (key, scattered) in [("kernel", false), ("view", true)] {
+            listed.extend(value[key].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|seen| (scattered, seen)));
+        }
+        for (scattered, seen) in listed {
             let (Some(index), Some(start), Some(sectors)) = (seen["number"].as_u64(), seen["start"].as_u64(), seen["sectors"].as_u64()) else {
-                return Err(bad("kernel"));
+                return Err(bad(if scattered { "view" } else { "kernel" }));
             };
             let Some(entry) = snapshot.partitions.iter().find(|p| p.number as u64 == index) else {
                 continue;
             };
-            let in_place = entry.extents.len() == 1 && entry.extents[0].physical == start * 512 && entry.bytes == sectors * 512;
+            let in_place = lwvm::place(&snapshot, entry.number) == Some(lwvm::Place { scattered, start: start * 512, bytes: sectors * 512 });
             if !in_place {
                 return Err(Error::new(Code::Format, format!("partition {index} lies elsewhere than its LwVM entry says")));
             }
@@ -186,12 +198,14 @@ impl Layout {
                 fs_uuid: field("fs_uuid"),
                 label: field("label"),
                 attributes: entry.attributes,
+                scattered,
             });
         }
-        partitions.sort_by_key(|p| p.start);
+        partitions.sort_by_key(|p| (p.scattered, p.start));
         let chunk = snapshot.chunk_bytes;
         // A Linux entry whose chunks lie in several runs (iOS grows an entry
-        // over whatever chunks are free) is one the kernel's reader skips.
+        // over whatever chunks are free) is on the kernel's view disk; an
+        // install system whose kernel has none lists nothing for it.
         let unusable = snapshot
             .partitions
             .iter()
@@ -199,7 +213,7 @@ impl Layout {
             .map(|entry| {
                 let size = format!("partition {} \"{}\", {:.1} GB", entry.number, entry.name, entry.bytes as f64 / 1e9);
                 if entry.extents.len() > 1 {
-                    format!("the Linux {size} lies in {} separate pieces on the flash; Linux can use a partition only in one piece", entry.extents.len())
+                    format!("the device's kernel did not add the Linux {size}, which lies in {} separate pieces on the flash", entry.extents.len())
                 } else {
                     format!("the device's kernel did not add the Linux {size}")
                 }
@@ -235,8 +249,8 @@ impl Layout {
         })
     }
 
-    /// Whether the disk is partitioned with LwVM (32-bit boards): it has no
-    /// boot partition, and a root goes into one Linux entry.
+    /// Whether the disk is partitioned with LwVM (32-bit boards): a root
+    /// goes into one Linux entry, in one piece or scattered.
     pub fn lwvm(&self) -> bool {
         self.disk.table.as_deref() == Some("lwvm")
     }
@@ -324,7 +338,8 @@ pub fn targets(layout: &Layout, floor: u64) -> Result<Vec<Target>> {
 
 /// The targets of an LwVM disk (`install_layout.lwvm_options`): free space
 /// a new Linux entry can take, where an entry is left, and the Linux
-/// partitions a root fits in. Nothing is aligned: chunks are the unit.
+/// partitions a root fits in, in one piece or scattered. Nothing is
+/// aligned: chunks are the unit.
 fn lwvm_targets(layout: &Layout, floor: u64) -> Vec<Target> {
     let block = layout.disk.sector;
     let mut out = Vec::new();
@@ -346,8 +361,9 @@ fn lwvm_targets(layout: &Layout, floor: u64) -> Vec<Target> {
 
 /// The plan for an LwVM disk (`install_layout.lwvm_plan`): the root fills
 /// the chosen Linux partition, which keeps its place and identity, or a new
-/// Linux entry over a free run. No partition is removed and there is no
-/// boot partition: the boot entry goes to the root's own /boot.
+/// Linux entry over a free run. No partition is removed. A scattered root
+/// is planned where the kernel's view disk shows it (`"scattered": true`);
+/// the install system writes it through that disk.
 #[allow(clippy::too_many_arguments)]
 fn lwvm_plan(
     layout: &Layout,
@@ -377,6 +393,10 @@ fn lwvm_plan(
     // where nothing on the device starts it. A header without room for it
     // stops the install: a system m1n1 cannot start is no install.
     let existing = layout.partitions.iter().find(|p| p.kind.eq_ignore_ascii_case(XBOOTLDR) && p.attributes == 0);
+    if let Some(part) = existing.filter(|p| p.scattered) {
+        return Err(Error::new(Code::Format, format!("the boot partition (LwVM partition {}) lies in pieces, and m1n1 reads a boot partition only in one piece", part.number))
+            .hint("delete it in iOS and run again: the installer makes a boot partition in one piece"));
+    }
     let chunk_blocks = layout
         .disk
         .chunk_bytes
@@ -388,6 +408,8 @@ fn lwvm_plan(
     let mut next = entries + 1;
     let mut header = layout.disk.header.clone();
     let mut root_split = false;
+    // A scattered root lies on the kernel's view disk.
+    let mut root_scattered = matches!(&target.kind, Kind::Replace(part) if part.scattered);
     let add = |header: &mut Option<Vec<u8>>, kind: &str, name: &str, partuuid: &str, start: u64, blocks: u64| -> Result<()> {
         let (Some(old), Some(chunk)) = (header.as_ref(), chunk_blocks) else {
             return Err(Error::new(Code::Format, "the install system handed over no LwVM header to add an entry to"));
@@ -406,9 +428,13 @@ fn lwvm_plan(
                 && entries < 8
                 && !layout.free.iter().any(|free| free.blocks >= wanted) =>
         {
-            // resize-hfs can hand the installer one Linux entry over every
-            // released chunk. Keep its leading bytes and identity as root,
-            // and plan a new XBOOTLDR entry over whole chunks at its tail.
+            // resize-hfs, or a person in iOS, can hand the installer one
+            // Linux entry over all of Linux's space, in one piece or
+            // scattered. Keep its leading bytes and identity as root, and
+            // plan a new XBOOTLDR entry over whole chunks of it that lie
+            // back to back, its last in LwVM order where they do
+            // (lwvm::split_linux_tail): m1n1 reads a boot partition only in
+            // one piece.
             let Kind::Replace(part) = &target.kind else { unreachable!() };
             let partuuid = uuid();
             let fs_uuid: String = uuid().replace('-', "")[..8].to_ascii_uppercase();
@@ -420,36 +446,24 @@ fn lwvm_plan(
             let least_root = floor.next_multiple_of(lwvm::HEADER_BYTES as u64);
             let split = lwvm::split_linux_tail(old, old, part.number as usize, &partuuid, boot_bytes, least_root)
                 .map_err(|e| Error::new(Code::Format, format!("splitting the existing LwVM Linux entry: {e}")))?;
-            let ([source_extent], [root_extent], [boot_extent]) =
-                (split.source.extents.as_slice(), split.root.extents.as_slice(), split.boot.extents.as_slice())
-            else {
-                return Err(Error::new(Code::Format, "the split LwVM entries are not contiguous"));
-            };
+            let differ = || Error::new(Code::Format, "the split LwVM entries differ from the selected install target");
             let chunk = layout.disk.chunk_bytes.ok_or_else(|| Error::new(Code::Format, "the LwVM chunk size is missing"))?;
-            let chunk_blocks = chunk / block;
+            let before = lwvm::parse(old, old, Some(layout.disk.bytes)).map_err(|_| differ())?;
+            let after = lwvm::parse(&split.header, &split.header, Some(layout.disk.bytes)).map_err(|_| differ())?;
             let expected_root_blocks = part.blocks.checked_sub(wanted)
                 .ok_or_else(|| Error::new(Code::Format, "the LwVM Linux entry is smaller than its boot tail"))?;
-            let expected_boot_start = expected_root_blocks.div_ceil(chunk_blocks).checked_mul(chunk_blocks)
-                .and_then(|offset| part.start.checked_add(offset))
-                .ok_or_else(|| Error::new(Code::Format, "the split LwVM geometry overflows"))?;
-            let expected_source_bytes = part.blocks.checked_mul(block)
-                .ok_or_else(|| Error::new(Code::Format, "the LwVM source size overflows"))?;
-            let expected_root_bytes = expected_root_blocks.checked_mul(block)
-                .ok_or_else(|| Error::new(Code::Format, "the LwVM root size overflows"))?;
-            let expected_source_start = part.start.checked_mul(block)
-                .ok_or_else(|| Error::new(Code::Format, "the LwVM source start overflows"))?;
-            let expected_boot_start_bytes = expected_boot_start.checked_mul(block)
-                .ok_or_else(|| Error::new(Code::Format, "the LwVM boot start overflows"))?;
-            let expected_boot_number = entries.checked_add(1)
-                .ok_or_else(|| Error::new(Code::Format, "the LwVM descriptor number overflows"))?;
+            let bytes = |blocks: u64| blocks.checked_mul(block).ok_or_else(differ);
+            let expected_boot_number = entries.checked_add(1).ok_or_else(differ)?;
+            // Where the kernel shows the source now, and root and boot once the header is written.
+            let source_place = lwvm::place(&before, part.number as usize).ok_or_else(differ)?;
+            let root_place = lwvm::place(&after, part.number as usize).ok_or_else(differ)?;
+            let boot_place = lwvm::place(&after, split.boot.number).ok_or_else(differ)?;
             if split.source.number as u64 != part.number
                 || split.source.partuuid != part.partuuid
                 || split.source.kind != LINUX_DATA
                 || split.source.attributes != 0
-                || split.source.bytes != expected_source_bytes
-                || source_extent.logical != 0
-                || source_extent.physical != expected_source_start
-                || source_extent.bytes != expected_source_bytes
+                || split.source.bytes != bytes(part.blocks)?
+                || source_place != (lwvm::Place { scattered: part.scattered, start: bytes(part.start)?, bytes: bytes(part.blocks)? })
                 || split.root.number != split.source.number
                 || split.root.partuuid != part.partuuid
                 || split.root.kind != LINUX_DATA
@@ -457,10 +471,9 @@ fn lwvm_plan(
                 || split.root.name != split.source.name
                 || split.root.begin != split.source.begin
                 || split.root.end != split.boot.begin
-                || split.root.bytes != expected_root_bytes
-                || root_extent.logical != 0
-                || root_extent.physical != expected_source_start
-                || root_extent.bytes != expected_root_bytes
+                || split.root.bytes != bytes(expected_root_blocks)?
+                || root_place.bytes != split.root.bytes
+                || !root_place.start.is_multiple_of(block)
                 || split.boot.number as u64 != expected_boot_number
                 || split.boot.partuuid != partuuid
                 || split.boot.kind != XBOOTLDR
@@ -468,17 +481,15 @@ fn lwvm_plan(
                 || split.boot.name != "Boot"
                 || split.boot.end != split.source.end
                 || split.boot.bytes != boot_bytes
-                || boot_extent.logical != 0
-                || boot_extent.physical != expected_boot_start_bytes
-                || boot_extent.bytes != boot_bytes
-                || split.tail_first_chunk.checked_mul(chunk) != Some(expected_boot_start_bytes)
+                || boot_place != (lwvm::Place { scattered: false, start: split.tail_first_chunk * chunk, bytes: boot_bytes })
                 || split.tail_chunks.checked_mul(chunk) != Some(boot_bytes)
             {
-                return Err(Error::new(Code::Format, "the split LwVM entries differ from the selected install target"));
+                return Err(differ());
             }
-            start = part.start;
+            start = root_place.start / block;
             blocks = expected_root_blocks;
-            let boot_start = expected_boot_start;
+            root_scattered = root_place.scattered;
+            let boot_start = boot_place.start / block;
             let boot_number = split.boot.number;
             header = Some(split.header);
             root_split = true;
@@ -563,6 +574,9 @@ fn lwvm_plan(
     if root_split {
         root["split"] = Value::Bool(true);
     }
+    if root_scattered {
+        root["scattered"] = Value::Bool(true);
+    }
     Ok(json!({
         "version": PLAN_VERSION,
         "disk": disk,
@@ -586,10 +600,9 @@ pub fn choose(layout: &Layout, floor: u64) -> Result<Target> {
             return error;
         }
         error.hint(format!(
-            "{}. In iPadOS, delete that partition and right away create one Linux partition over the space in one \
-             piece (gptfdisk /dev/rdisk0s1: d, its number, n, the defaults, type 8300, w), before iOS restarts: iOS takes \
-             space that no partition holds back into its Data partition. The installer makes its boot partition \
-             from the new partition's end",
+            "{}. Its install system predates scattered LwVM partitions: update Orchard (orchard update), or give a \
+             newer kernel with --kernel, and run again. Keep the partition as it is: iOS takes space that no partition \
+             holds back into its Data partition when it restarts",
             layout.unusable.join("; ")
         ))
     })
@@ -739,7 +752,7 @@ mod tests {
     const G: u64 = GIB / SECTOR;
 
     fn part(number: u64, start: u64, blocks: u64, kind: &str) -> Partition {
-        Partition { number, start, blocks, name: String::new(), kind: kind.into(), partuuid: format!("p{number}"), fs: None, fs_uuid: None, label: None, attributes: 0 }
+        Partition { number, start, blocks, name: String::new(), kind: kind.into(), partuuid: format!("p{number}"), fs: None, fs_uuid: None, label: None, attributes: 0, scattered: false }
     }
 
     fn layout(partitions: Vec<Partition>, free: Vec<Free>) -> Layout {
@@ -861,17 +874,17 @@ mod tests {
         assert_eq!(after.partitions[3].extents.len(), 1);
     }
 
-    /// A Linux entry iOS grew over chunks in several places (infirms'
-    /// iPad mini 1, linux#333): the kernel skips it, so with no free space
-    /// left there is no target, and the error says which partition and
-    /// what to do instead of only that there is no room.
-    #[test]
-    fn a_scattered_linux_entry_is_named_when_there_is_no_room() {
+    /// A header whose Linux entry (over all of the free space) has its
+    /// first two chunks swapped: logically in order, physically not, as iOS
+    /// grows an entry over whatever chunks are free (infirms' iPad mini 1,
+    /// linux#333). The inspect lists it on the view disk when `view`, as an
+    /// install system does whose kernel maps scattered partitions, else not
+    /// at all.
+    fn scattered_inspect(view: bool) -> (Value, lwvm::Snapshot, lwvm::Partition) {
         let base = include_bytes!("testdata-lwvm-shrunk.bin");
         let initial = lwvm::parse(base, base, None).unwrap();
         let (first, chunks) = lwvm::free_space(base, &initial)[0];
         let (mut header, linux) = lwvm::allocate_free(base, base, "44444444-5555-4666-8777-888888888888", first, chunks).unwrap();
-        // Its first two chunks swapped: logically in order, physically not.
         let word = |at: u64| 0x800 + at as usize * 2;
         let (a, b) = (word(first), word(first + 1));
         let (x, y) = ([header[a], header[a + 1]], [header[b], header[b + 1]]);
@@ -881,23 +894,102 @@ mod tests {
         header[0x2c..0x30].copy_from_slice(&sum.to_le_bytes());
         let snapshot = lwvm::parse(&header, &header, None).unwrap();
         assert!(snapshot.partitions[linux.number - 1].extents.len() > 1);
-        // What the kernel adds: iOS's two partitions, not the scattered one.
         let kernel: Vec<Value> = snapshot.partitions[..2]
             .iter()
             .map(|p| json!({"number": p.number, "start": p.extents[0].physical / 512, "sectors": p.bytes / 512, "fs": null, "fs_uuid": null, "label": null}))
             .collect();
-        let inspect = json!({
+        let mut inspect = json!({
             "disk": {"path": "/dev/applesftl0", "sector": 4096, "bytes": snapshot.media_bytes, "table": "lwvm", "table_sha256": "t",
                      "chunk_bytes": snapshot.chunk_bytes, "header": header.iter().map(|b| format!("{b:02x}")).collect::<String>()},
             "kernel": kernel,
         });
+        if view {
+            // The view disk lists it from its second chunk on.
+            inspect["view"] = json!([{"number": linux.number, "start": snapshot.chunk_bytes / 512, "sectors": linux.bytes / 512,
+                                      "fs": null, "fs_uuid": null, "label": null}]);
+        }
+        (inspect, snapshot, linux)
+    }
+
+    /// An install system that predates scattered LwVM partitions lists none:
+    /// with no free space left there is no target, and the error says which
+    /// partition it is and to update, not to delete it.
+    #[test]
+    fn a_scattered_linux_entry_the_install_system_does_not_list_is_named() {
+        let (inspect, _, linux) = scattered_inspect(false);
         let layout = Layout::from_inspect(&inspect).unwrap();
         assert_eq!(layout.unusable.len(), 1, "{:?}", layout.unusable);
         let error = choose(&layout, PY_FLOOR).unwrap_err().to_string();
         assert!(error.starts_with("there is no room for a system outside iPadOS"), "{error}");
-        assert!(error.contains(&format!("partition {}", linux.number)) && error.contains("separate pieces") && error.contains("delete that partition") && error.contains("before iOS restarts"), "{error}");
+        assert!(error.contains(&format!("partition {}", linux.number)) && error.contains("separate pieces") && error.contains("predates"), "{error}");
+        assert!(!error.contains("delete") && !error.contains("one piece"), "{error}");
         // A layout the kernel reads in full names nothing.
         assert!(Layout::from_inspect(&lwvm_inspect()).unwrap().unusable.is_empty());
+    }
+
+    /// The same entry on the view disk is the target: the boot partition
+    /// takes its last chunks, which lie back to back, and the root, still
+    /// scattered, stays on the view disk where it was, one boot partition
+    /// smaller.
+    #[test]
+    fn a_scattered_linux_entry_is_split_and_its_root_planned_on_the_view_disk() {
+        let (inspect, snapshot, linux) = scattered_inspect(true);
+        let layout = Layout::from_inspect(&inspect).unwrap();
+        assert!(layout.unusable.is_empty() && layout.free.is_empty());
+        let target = choose(&layout, PY_FLOOR).unwrap();
+        let Kind::Replace(part) = &target.kind else { panic!("{target:?}") };
+        assert!(part.scattered && part.number == linux.number as u64);
+        let chunk = snapshot.chunk_bytes / 4096;
+        let sizes = Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20, minimum_bytes: PY_FLOOR };
+        let made = plan(&layout, &target, sizes, json!({"bytes": 1}), json!({"path": "/run/orchard/layer"}), entry("Minimal", None, "s5l8942x-p105"), None, None, &mut uuids()).unwrap();
+        let boot_chunks = LWVM_BOOT_BYTES / snapshot.chunk_bytes;
+        let all = linux.bytes / snapshot.chunk_bytes;
+        let first = linux.extents[0].physical / snapshot.chunk_bytes;
+        assert_eq!(made["root"]["scattered"], json!(true));
+        assert_eq!(made["root"]["split"], json!(true));
+        assert_eq!(placed(&made["root"]), (Some(linux.number as u64), Some(chunk), Some((all - boot_chunks) * chunk)));
+        assert_eq!(placed(&made["boot"]), (Some(linux.number as u64 + 1), Some((first + all - boot_chunks) * chunk), Some(boot_chunks * chunk)));
+        assert!(made["boot"].get("scattered").is_none());
+        // The view disk's place for it must be the one the header gives.
+        let mut moved = inspect.clone();
+        moved["view"][0]["start"] = json!(2 * snapshot.chunk_bytes / 512);
+        assert!(Layout::from_inspect(&moved).unwrap_err().message.contains("lies elsewhere"));
+        // A partition the view disk lists that is in one piece is not on it.
+        let mut wrong = lwvm_inspect();
+        wrong["view"] = wrong["kernel"].clone();
+        wrong["kernel"] = json!([]);
+        assert!(Layout::from_inspect(&wrong).unwrap_err().message.contains("lies elsewhere"));
+    }
+
+    /// Reinstalling over a scattered root that a boot partition already
+    /// sits beside: the root is replaced where the view disk shows it.
+    #[test]
+    fn a_scattered_root_beside_a_boot_partition_is_replaced_on_the_view_disk() {
+        let (inspect, snapshot, linux) = scattered_inspect(true);
+        let layout = Layout::from_inspect(&inspect).unwrap();
+        let target = choose(&layout, PY_FLOOR).unwrap();
+        let sizes = Sizes { image_expanded: 1 << 30, layer_expanded: 1 << 20, minimum_bytes: PY_FLOOR };
+        let first = plan(&layout, &target, sizes, json!({"bytes": 1}), json!({"path": "/run/orchard/layer"}), entry("Minimal", None, "s5l8942x-p105"), None, None, &mut uuids()).unwrap();
+        // The table as the first install left it, as the next inspect gives it.
+        let hex = first["disk"]["header"].as_str().unwrap().to_owned();
+        let header: Vec<u8> = (0..4096).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect();
+        let after = lwvm::parse(&header, &header, None).unwrap();
+        let shown = |number: usize, view: bool| {
+            let place = lwvm::place(&after, number).unwrap();
+            assert_eq!(place.scattered, view);
+            json!({"number": number, "start": place.start / 512, "sectors": place.bytes / 512, "fs": "ext4", "fs_uuid": null, "label": null})
+        };
+        let mut again = inspect.clone();
+        again["disk"]["header"] = json!(hex);
+        again["kernel"] = json!([shown(1, false), shown(2, false), shown(linux.number + 1, false)]);
+        again["view"] = json!([shown(linux.number, true)]);
+        let layout = Layout::from_inspect(&again).unwrap();
+        let target = choose(&layout, PY_FLOOR).unwrap();
+        let made = plan(&layout, &target, sizes, json!({"bytes": 1}), json!({"path": "/run/orchard/layer"}), entry("Minimal", None, "s5l8942x-p105"), None, None, &mut uuids()).unwrap();
+        assert_eq!(made["boot"]["create"], json!(false));
+        assert_eq!(made["root"]["scattered"], json!(true));
+        assert!(made["root"].get("split").is_none() && made["disk"].get("header").is_none());
+        assert_eq!(placed(&made["root"]), (Some(linux.number as u64), Some(snapshot.chunk_bytes / 4096), first["root"]["blocks"].as_u64()));
     }
 
     #[test]

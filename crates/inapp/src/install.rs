@@ -143,6 +143,7 @@ pub fn run(disk: &Disk, inputs: &Inputs, report: &dyn Fn(Step)) -> Result<Record
                 fs_uuid: None,
                 label: None,
                 attributes: 0,
+                scattered: false,
             })
             .collect(),
         free: after.free().into_iter().filter(|&(start, _)| start > ios.last && start <= last).map(|(start, blocks)| Free { start, blocks: blocks.min(last + 1 - start) }).collect(),
