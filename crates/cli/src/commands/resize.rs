@@ -48,15 +48,15 @@ pub struct Args {
     /// where Xcode has an account (Linux always signs this way)
     #[arg(long, conflicts_with = "team")]
     xtool: bool,
-    /// Experimental: resize from Apple's restore ramdisk, without starting
-    /// iOS. Runs the split the installer runs, without an app on the device.
-    #[arg(long, hide = true, conflicts_with_all = ["access", "palera1n", "checkra1n", "dopamine", "amethyst"], )]
+    /// Experimental: resize from Apple's restore system, without starting
+    /// iOS and without an app on the device (A7 to A10, iOS 12 or later)
+    #[arg(long, conflicts_with_all = ["access", "palera1n", "checkra1n", "dopamine", "amethyst"], )]
     ramdisk: bool,
-    /// --ramdisk: the GB to free for Linux; asked for where not given
-    #[arg(long, hide = true, value_name = "GB", requires = "ramdisk")]
+    /// --ramdisk: the GB for Linux after iOS; asked for where not given
+    #[arg(long, value_name = "GB", requires = "ramdisk")]
     size: Option<u32>,
     /// --ramdisk: the partitions after iOS (an installed Linux) may be erased
-    #[arg(long, hide = true, requires = "ramdisk")]
+    #[arg(long, requires = "ramdisk")]
     erase_linux: bool,
     /// --ramdisk: a folder with the route's programs in place of the
     /// companion's (companion/Ramdisk/build.sh), and optionally kpf.bin

@@ -132,6 +132,24 @@ come with each Resize APFS release from 0.6.0 on. To install afterwards,
 `orchard install` without resizing (`--no-split`), or Skip at "make room" in
 the installer app ([install.md](install.md)).
 
+## Without starting iOS: `--ramdisk`
+
+Experimental. `orchard resize --ramdisk` puts no app on the device: it starts
+Apple's own restore system from DFU mode with a program of ours in it, and
+the computer does the resize, as `install --split` does. Nothing is restored
+or updated, and no jailbreak is used. For A7 to A10 devices with iOS 12 or
+later; the route is taken only when named.
+
+1. Connect the device running iOS, unlocked: the command reads which iOS it
+   has, and fetches that version's restore ramdisk and kernel from Apple.
+2. Put it into DFU mode when asked.
+3. The command shows the storage and asks for the GB for Linux after iOS;
+   `--size GB` answers it. It then shrinks iOS and restarts into it.
+
+The resize removes the Linux partitions after iOS, as the installer's split
+does. Where there are some, the command asks first; `--erase-linux` answers
+that.
+
 ## Options
 
 - `--wait SECONDS` waits for the device in DFU mode.

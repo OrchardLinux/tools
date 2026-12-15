@@ -531,7 +531,9 @@ impl Executor {
     /// The kernel patcher of orchard's Pongo build, a Pongo module: the
     /// ramdisk route sends it itself, where palera1n sends its own.
     pub fn pongo_kernel_patcher(&self) -> Result<Vec<u8>> {
-        Err(Error::new(Code::NotFound, "orchard's kernel patcher for Pongo is not published yet").hint("give a folder with kpf.bin with --ramdisk-files"))
+        // Published beside Pongo (orchard boot/quiet/README.md), by the chosen Orchard.
+        let path = self.orchard_file("pongo-kpf.bin").map_err(|e| e.hint("an Orchard build from before the ramdisk route has no kernel patcher; a folder with kpf.bin does too (--ramdisk-files)"))?;
+        std::fs::read(&path).map_err(|e| Error::new(Code::Io, format!("{}: {e}", path.display())))
     }
 
     /// The Pongo every boot sends: `--pongo`'s, else the release's.
