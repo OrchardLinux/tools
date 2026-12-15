@@ -408,6 +408,17 @@ impl Inbound for SocketIn {
     }
 }
 
+/// What a read on the device's IN endpoint got. A read its timeout ended
+/// keeps the bytes that came before: the device sends a request in pieces
+/// (`orchard-disk-usb`, a few KiB each), and a pause between two of them
+/// must not lose the first.
+fn received(status: Result<(), nusb::transfer::TransferError>, bytes: &[u8]) -> Result<Vec<u8>, Fault> {
+    match status {
+        Err(nusb::transfer::TransferError::Cancelled) if !bytes.is_empty() => Ok(bytes.to_vec()),
+        status => status.map(|()| bytes.to_vec()).map_err(Fault::from),
+    }
+}
+
 /// The real link: the disk program's vendor interface, found by class,
 /// subclass and protocol on the device at the discovered location.
 mod usb_link {
@@ -451,8 +462,7 @@ mod usb_link {
             let packet = self.0.max_packet_size().max(1);
             let len = ((1 << 20) + 4096usize).div_ceil(packet) * packet;
             let done = self.0.transfer_blocking(Buffer::new(len), timeout);
-            done.status?;
-            Ok(done.buffer[..done.actual_len].to_vec())
+            received(done.status, &done.buffer[..done.actual_len])
         }
     }
 

@@ -15,6 +15,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   `orchard install` does: when the device comes back at another USB port
   (kDFU from iOS, a restart), the launch goes on there instead of waiting at
   the old port until the kDFU timeout. `--location` still pins a USB port.
+- `orchard launch --disk` keeps the bytes of a disk request that arrived
+  before a pause on the cable, so a device that sends its requests in small
+  pieces (Orchard's disk program on devices with little memory, orchard#870)
+  doesn't lose its session when one piece comes late.
 
 ### Installer and launcher
 
