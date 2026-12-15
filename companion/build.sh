@@ -177,6 +177,10 @@ done
 ldid -SHelper/helper.entitlements.plist "$out/orchard-companion"
 ldid -SHelper/helper.entitlements.plist "$out/orchard-companion-entry"
 
+# The ramdisk route's programs (Ramdisk/README.md): not part of the overlay
+# or the app, fetched with the companion for that route alone.
+Ramdisk/build.sh "$out/ramdisk"
+
 # The helper travels in the Dopamine app with a line in front of it: signing
 # the app with an Apple ID re-signs every program it finds, which would cost
 # the helper its own signature (StorageAccess takes the line off).

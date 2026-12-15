@@ -104,8 +104,8 @@ pub struct InstallArgs {
     /// starting it (experimental); otherwise the first that fits the device
     #[arg(long, value_name = "ROUTE", value_parser = ACCESS_ROUTES)]
     pub access: Option<String>,
-    /// Experimental, with --access ramdisk: the folder with the route's
-    /// programs, while they are not published (also ORCHARD_RAMDISK_FILES)
+    /// With --access ramdisk: a folder with the route's programs in place
+    /// of the companion's (also ORCHARD_RAMDISK_FILES)
     #[arg(long, hide = true, value_name = "DIR", env = "ORCHARD_RAMDISK_FILES")]
     pub ramdisk_files: Option<PathBuf>,
     /// A Pongo to use instead of the release's, as `orchard run --pongo`
@@ -2084,8 +2084,8 @@ fn local_install_tools(tools: &orchard_build::install_tools::InstallTools) -> (b
 }
 
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
-    // The ramdisk route's programs, while unpublished: the run's driver
-    // reads their folder from the environment (driver::Options::new).
+    // The ramdisk route's programs from a folder: the run's driver reads
+    // it from the environment (driver::Options::new).
     if let Some(files) = &args.ramdisk_files {
         // Before any thread of the run starts.
         unsafe { std::env::set_var("ORCHARD_RAMDISK_FILES", files) };

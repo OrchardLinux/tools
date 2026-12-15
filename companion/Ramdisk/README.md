@@ -29,28 +29,29 @@ needs a forced restart by its buttons.
 
 ## Running it
 
-On a Mac with Xcode (the iOS SDK) and `ldid`:
+The route's two programs come with the iPad companion, so a released
+`orchard` needs nothing else:
 
 ```
-cargo build -p orchard-cli
-ramdisk/build.sh
-```
-
-Connect the device running iOS and unlocked: the tool reads its iOS build
-there, to fetch that version's restore ramdisk and kernel from Apple. Then:
-
-```
-target/debug/orchard install --access ramdisk --ramdisk-files ramdisk/out
+orchard install --access ramdisk
 ```
 
 or, for the split alone (asks for the GB for Linux, then restarts into iOS):
 
 ```
-target/debug/orchard resize --ramdisk --ramdisk-files ramdisk/out
+orchard resize --ramdisk
 ```
 
-A10 and A10X also need orchard's Pongo with the ramdisk switch (not merged
-yet): `--pongo FILE`, and its kernel patcher as `kpf.bin` in the folder.
+Connect the device running iOS and unlocked first: the tool reads its iOS
+build there, to fetch that version's restore ramdisk and kernel from Apple.
+
+From a checkout, on a Mac with Xcode (the iOS SDK) and `ldid`:
+
+```
+cargo build -p orchard-cli
+companion/Ramdisk/build.sh
+target/debug/orchard install --access ramdisk --ramdisk-files companion/Ramdisk/out
+```
 
 ## What to send back
 

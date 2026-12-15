@@ -70,8 +70,8 @@ pub struct Options {
     /// The flow's options from its first step, before a `SetOptions` event.
     pub flow_options: orchard_flow::Options,
     pub cache: PathBuf,
-    /// The ramdisk access route's programs, while they are not published
-    /// (`--ramdisk-files`, crate::ramdisk_access).
+    /// The ramdisk access route's programs from a folder, in place of the
+    /// companion's (`--ramdisk-files`, crate::ramdisk_access).
     pub ramdisk_files: Option<PathBuf>,
 }
 
@@ -89,7 +89,7 @@ impl Options {
             companion: None,
             // `install --pongo`, as `run --pongo`.
             pongo: std::env::var_os("ORCHARD_PONGO").map(PathBuf::from),
-            // Until the route's programs are published, their folder.
+            // `install --ramdisk-files`.
             ramdisk_files: std::env::var_os("ORCHARD_RAMDISK_FILES").map(PathBuf::from),
             boot: None,
             m1n1: None,
@@ -574,9 +574,7 @@ impl<O: Observer> Driver<O> {
                         std::thread::spawn(move || {
                             let Some(device) = device else { return };
                             let say = |message: &str| eprintln!("{} ramdisk: {message}", crate::install::stamp());
-                            let started = files
-                                .ok_or_else(|| orchard_cache::Error::new(orchard_cache::Code::NotFound, "the ramdisk route's programs are not published yet; give their folder with --ramdisk-files"))
-                                .and_then(|files| crate::ramdisk_access::start(&executor, &device, &installed, &files, Duration::from_secs(300), &say));
+                            let started = crate::ramdisk_access::start(&executor, &device, &installed, files.as_deref(), Duration::from_secs(300), &say);
                             match started {
                                 Ok(ramdisk) => drop(jobs.send(CompanionJob::Attach { udid: ramdisk.udid, device, token: ramdisk.token, port: orchard_boards::ramdisk::PROBE_PORT })),
                                 Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),

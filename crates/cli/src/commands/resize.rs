@@ -50,7 +50,7 @@ pub struct Args {
     xtool: bool,
     /// Experimental: resize from Apple's restore ramdisk, without starting
     /// iOS. Runs the split the installer runs, without an app on the device.
-    #[arg(long, hide = true, conflicts_with_all = ["access", "palera1n", "checkra1n", "dopamine", "amethyst"], requires = "ramdisk_files")]
+    #[arg(long, hide = true, conflicts_with_all = ["access", "palera1n", "checkra1n", "dopamine", "amethyst"], )]
     ramdisk: bool,
     /// --ramdisk: the GB to free for Linux; asked for where not given
     #[arg(long, hide = true, value_name = "GB", requires = "ramdisk")]
@@ -58,10 +58,9 @@ pub struct Args {
     /// --ramdisk: the partitions after iOS (an installed Linux) may be erased
     #[arg(long, hide = true, requires = "ramdisk")]
     erase_linux: bool,
-    /// --ramdisk: the folder with orchard-ramdisk-starter and orchard-ramdisk
-    /// (tools ramdisk/build.sh), and kpf.bin for the chips that go through
-    /// Pongo
-    #[arg(long, hide = true, value_name = "DIR")]
+    /// --ramdisk: a folder with the route's programs in place of the
+    /// companion's (companion/Ramdisk/build.sh), and optionally kpf.bin
+    #[arg(long, hide = true, value_name = "DIR", requires = "ramdisk")]
     ramdisk_files: Option<std::path::PathBuf>,
     /// --ramdisk: the installed iOS's build (such as 21H461), for a device
     /// that is in DFU mode already and can't be asked
@@ -321,7 +320,7 @@ pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
 fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
     use orchard_flow::Event;
     use orchard_runtime::companion::{self, Job};
-    let files = args.ramdisk_files.as_deref().expect("clap requires it");
+    let files = args.ramdisk_files.as_deref();
     // The restore ramdisk has to be the installed iOS's own: the device says
     // which that is while iOS runs, not in DFU mode.
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
