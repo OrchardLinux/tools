@@ -308,8 +308,8 @@ impl Layout {
 /// partition when it restarts (linux#333: an iPad mini 1 on iOS 9.3.6 grew
 /// Data and its file system back over 32 GB left free), while a Linux
 /// partition survives restarts. So there the room has to be one Linux
-/// partition, in one piece, which the installer splits its boot partition
-/// off.
+/// partition, which the installer splits its boot partition off; in one
+/// piece or in several, as iOS makes it.
 pub fn no_room_text(env: Option<&Layout>, space: &Space, name: &str, lwvm: bool) -> (String, String) {
     let gb = |bytes: u64| bytes as f64 / GB as f64;
     match env.map(|l| l.outside_bytes).filter(|bytes| *bytes > 0) {
@@ -321,7 +321,7 @@ pub fn no_room_text(env: Option<&Layout>, space: &Space, name: &str, lwvm: bool)
                      iOS takes space that no partition holds back into its Data partition when it restarts, so keep \
                      the room as one Linux partition: shrink Data in iOS, then right away, before iOS restarts, create \
                      one Linux partition over all of the freed space (gptfdisk /dev/rdisk0s1: n, the defaults, type 8300, w). \
-                     Don't resize it later. The installer makes its boot partition from its end. Then run again.",
+                     The installer makes its boot partition from it. Then run again.",
                     gb(have)
                 )
             } else {
