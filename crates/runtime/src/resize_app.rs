@@ -14,7 +14,11 @@ use plist::Value;
 use std::path::PathBuf;
 use std::time::Duration;
 
-const LATEST: &str = "https://api.github.com/repos/OrchardLinux/resize-apfs/releases/latest";
+/// Redirects to the newest release's page, whose last part is its tag. The
+/// release pages, not GitHub's API: the API allows 60 unauthenticated
+/// requests an hour per address and then answers 403.
+const LATEST: &str = "https://github.com/OrchardLinux/resize-apfs/releases/latest";
+const DOWNLOAD: &str = "https://github.com/OrchardLinux/resize-apfs/releases/download";
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The app's members in the release, below its top folder.
 const APP: &str = "out/device/ResizeAPFS.app/";
@@ -22,6 +26,10 @@ const HELPER: &str = "out/device/resize-helper";
 const OLDER_APP: &str = "out/device-ios12/ResizeAPFS.app/";
 const OLDER_HELPER: &str = "out/device-ios12/resize-helper";
 const ACCESS: &str = "out/device/access/";
+/// The app's part for Amethyst (iOS 12 and 13), with Amethyst's executable
+/// built from its source in `host/`.
+const AMETHYST_ACCESS: &str = "out/device-ios12/access/";
+const AMETHYST_HOST: &str = "host/Amethyst";
 const ENTRY: &str = "out/device/resize-overlay-entry";
 /// The helper's launchd job: the one property list in the release's Device
 /// folder. Its file name is the one the release's entry program loads.
@@ -43,16 +51,21 @@ pub struct App {
     pub older: Option<Older>,
     /// The app's part for the route without DFU, where the release has one.
     pub access: Option<Access>,
+    /// The same for Amethyst (iOS 12 and 13), where the release has one.
+    pub amethyst: Option<Access>,
 }
 
-/// What goes into the pinned Dopamine app to make it Resize APFS: the
-/// library with the app's interface, its Info.plist to take names, icon and
-/// fonts from, and its resources (the helper among them).
+/// What goes into the pinned Dopamine or Amethyst app to make it Resize
+/// APFS: the library with the app's interface, its Info.plist to take names,
+/// icon and fonts from, and its resources (the helper among them).
 pub struct Access {
     pub info: Vec<u8>,
     pub library: Vec<u8>,
     /// Path below the app bundle and contents.
     pub resources: Vec<(String, Vec<u8>)>,
+    /// Amethyst's executable built from its source, in place of the
+    /// official stripped one; None for Dopamine.
+    pub host: Option<Vec<u8>>,
 }
 
 /// The app and its helper as built for iOS 12 to 14, which the checkra1n
@@ -73,25 +86,30 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>> {
     response.body_mut().with_config().limit(limit).read_to_vec().map_err(network)
 }
 
+/// The tag in the address the newest release's page redirects to.
+fn tag_of(location: &str) -> Option<String> {
+    let tag = location.trim_end_matches('/').rsplit_once("/releases/tag/")?.1;
+    (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).then(|| tag.to_owned())
+}
+
 /// The newest release: its version, and its ZIP with the checksum the
-/// release publishes beside it.
+/// release publishes beside it (`ResizeAPFS-<tag>.zip` and `.zip.sha256`).
 fn newest() -> Result<(String, Receipt)> {
-    let release: serde_json::Value = serde_json::from_slice(&get(LATEST, 1 << 20)?).map_err(|_| format("GitHub's answer is not JSON"))?;
-    let version = release["tag_name"].as_str().ok_or_else(|| format("no version"))?.to_owned();
-    let asset = |suffix: &str| {
-        release["assets"].as_array().into_iter().flatten().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(suffix)))
-    };
-    let zip = asset(".zip").ok_or_else(|| format("no ZIP"))?;
-    let sums = asset(".zip.sha256").and_then(|a| a["browser_download_url"].as_str()).ok_or_else(|| format("no checksum"))?;
-    let sums = String::from_utf8(get(sums, 4096)?).map_err(|_| format("the checksum is not text"))?;
+    let network = |e: ureq::Error| Error::new(Code::Network, e.to_string()).context(LATEST);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(TIMEOUT))
+        .build()
+        .into();
+    let response = agent.get(LATEST).call().map_err(network)?;
+    let location = response.headers().get("Location").and_then(|v| v.to_str().ok()).ok_or_else(|| format("no newest release"))?;
+    let version = tag_of(location).ok_or_else(|| format(format!("no release tag in {location}")))?;
+    let zip = format!("{DOWNLOAD}/{version}/ResizeAPFS-{version}.zip");
+    let sums = String::from_utf8(get(&format!("{zip}.sha256"), 4096)?).map_err(|_| format("the checksum is not text"))?;
     let sha256 = sums.split_whitespace().next().filter(|h| h.len() == 64).ok_or_else(|| format("the checksum is not a SHA-256"))?;
-    let receipt = Receipt {
-        url: zip["browser_download_url"].as_str().ok_or_else(|| format("no download address"))?.to_owned(),
-        bytes: zip["size"].as_u64().ok_or_else(|| format("no size"))?,
-        sha256: sha256.to_owned(),
-        expanded_bytes: None,
-    };
-    Ok((version, receipt))
+    let bytes = orchard_cache::source::Source::size(&http::Http::probe(&zip, TIMEOUT)?);
+    Ok((version, Receipt { url: zip, bytes, sha256: sha256.to_owned(), expanded_bytes: None }))
 }
 
 /// The newest release of the app, downloaded once and checked.
@@ -126,22 +144,31 @@ pub fn latest(executor: &Executor) -> Result<App> {
         true => None,
         false => Some(Older { app: older_app, helper: read(OLDER_HELPER)? }),
     };
-    let mut resources = Vec::new();
-    for name in &names {
-        if let Some(path) = name.strip_prefix(&top).and_then(|n| n.strip_prefix(ACCESS)).and_then(|n| n.strip_prefix("Resources/")).filter(|p| !p.is_empty() && !p.ends_with('/')) {
-            resources.push((path.to_owned(), read(&format!("{ACCESS}Resources/{path}"))?));
+    let has = |name: &str| names.iter().any(|n| n.strip_prefix(&top) == Some(name));
+    let mut part = |prefix: &str, host: Option<&str>| -> Result<Option<Access>> {
+        if !has(&format!("{prefix}ResizeAccess.dylib")) || host.is_some_and(|h| !has(&format!("{prefix}{h}"))) {
+            return Ok(None);
         }
-    }
-    let access = match names.iter().any(|n| n.strip_prefix(&top) == Some(&format!("{ACCESS}ResizeAccess.dylib")[..])) {
-        true => Some(Access { info: read(&format!("{ACCESS}Info.plist"))?, library: read(&format!("{ACCESS}ResizeAccess.dylib"))?, resources }),
-        false => None,
+        let mut resources = Vec::new();
+        for name in &names {
+            if let Some(path) = name.strip_prefix(&top).and_then(|n| n.strip_prefix(prefix)).and_then(|n| n.strip_prefix("Resources/")).filter(|p| !p.is_empty() && !p.ends_with('/')) {
+                resources.push((path.to_owned(), read(&format!("{prefix}Resources/{path}"))?));
+            }
+        }
+        let host = match host {
+            Some(h) => Some(read(&format!("{prefix}{h}"))?),
+            None => None,
+        };
+        Ok(Some(Access { info: read(&format!("{prefix}Info.plist"))?, library: read(&format!("{prefix}ResizeAccess.dylib"))?, resources, host }))
     };
+    let access = part(ACCESS, None)?;
+    let amethyst = part(AMETHYST_ACCESS, Some(AMETHYST_HOST))?;
     let info = files.iter().find(|(p, _, _)| p == "Info.plist").ok_or_else(|| format("the app has no Info.plist"))?;
     let executable = Value::from_reader(std::io::Cursor::new(&info.1))
         .ok()
         .and_then(|v| v.as_dictionary()?.get("CFBundleExecutable")?.as_string().map(str::to_owned))
         .ok_or_else(|| format("the app names no executable"))?;
-    Ok(App { version, files, executable, helper, entry, job, job_name, older, access })
+    Ok(App { version, files, executable, helper, entry, job, job_name, older, access, amethyst })
 }
 
 impl App {
@@ -165,6 +192,7 @@ impl App {
         let payload = Payload {
             app: &self.files,
             app_executable: &self.executable,
+            tv_app: None,
             helper: ("/usr/libexec/resize-helper", &self.helper),
             entry: ("/usr/libexec/resize-overlay-entry", &self.entry),
             job: (&job_path, bytes),
@@ -177,5 +205,28 @@ impl App {
         let path = dir.join(format!("resize-apfs-{}.dmg", self.version));
         std::fs::write(&path, image)?;
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn the_tag_comes_from_the_release_page_address() {
+        assert_eq!(tag_of("https://github.com/OrchardLinux/resize-apfs/releases/tag/v0.5.1").as_deref(), Some("v0.5.1"));
+        assert_eq!(tag_of("https://github.com/OrchardLinux/resize-apfs/releases/tag/v0.5.1/").as_deref(), Some("v0.5.1"));
+        assert_eq!(tag_of("https://github.com/OrchardLinux/resize-apfs/releases"), None);
+        assert_eq!(tag_of("https://github.com/OrchardLinux/resize-apfs/releases/tag/"), None);
+        assert_eq!(tag_of("https://github.com/OrchardLinux/resize-apfs/releases/tag/../x?y"), None);
+    }
+
+    /// Against GitHub: `cargo test -p orchard-runtime -- --ignored newest_release`.
+    #[test]
+    #[ignore]
+    fn newest_release_is_found_without_the_api() {
+        let (version, receipt) = newest().unwrap();
+        assert!(version.starts_with('v'), "{version}");
+        assert!(receipt.bytes > 1 << 20 && receipt.sha256.len() == 64, "{receipt:?}");
     }
 }

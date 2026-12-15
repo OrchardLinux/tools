@@ -124,6 +124,26 @@ pub fn line(source: &str, text: &str) {
     }
 }
 
+/// As [`line`], for a panic about to abort the process: never waits on the
+/// log's lock for long (the panic may have struck while this thread held
+/// it). False where the log isn't started or couldn't be written to.
+pub fn line_urgent(source: &str, text: &str) -> bool {
+    let Some(log) = LOG.get() else { return false };
+    let seconds = log.started.elapsed().as_secs_f64();
+    let mut entry = String::new();
+    for part in cleaned(text).split(['\n', '\r']).map(str::trim_end).filter(|l| !l.trim().is_empty()) {
+        entry.push_str(&format!("[{seconds:05.1}] [{source}] {part}\n"));
+    }
+    for _ in 0..20 {
+        match log.file.try_lock() {
+            Ok(mut file) => return file.write_all(entry.as_bytes()).and_then(|()| file.flush()).is_ok(),
+            Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner().write_all(entry.as_bytes()).is_ok(),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    false
+}
+
 /// The log's last `n` lines.
 pub fn tail(n: usize) -> Vec<String> {
     let Some(text) = path().and_then(|p| std::fs::read(p).ok()) else {
@@ -208,7 +228,7 @@ pub fn release_stderr() {
 }
 
 /// YYYY-MM-DD HH:MM:SS, local time.
-fn date_time() -> String {
+pub(crate) fn date_time() -> String {
     // SAFETY: localtime_r fills the struct it is given.
     unsafe {
         let now = libc::time(std::ptr::null_mut());

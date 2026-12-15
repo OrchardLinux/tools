@@ -9,8 +9,8 @@ scripts, run as commands, so a build can be redone by hand from what
 nothing itself, so a payload's format is its producer's.
 
 - **Recipes** come from `--data DIR`, else from a copy of orchard's newest
-  nightly in the cache (`recipes/TAG`), fetched once and refreshed by `data
-  update`. The nightly's source is the state its published components were
+  dev build in the cache (`recipes/TAG`), fetched once and refreshed by `data
+  update`. The dev build's source is the state its published components were
   built from, so a build from it finds them by key.
 - **Projects**: `orchard.toml` says what a directory builds (`[payload]` or
   `[release]`), never for which board; a directory with only the older
@@ -20,9 +20,9 @@ nothing itself, so a payload's format is its producer's.
 - **Components** are directories at `components/NAME/KEY` in the cache,
   never written after they are made. The key is the SHA-256 of the inputs
   that decide the content, written as orchard's Python writes JSON:
-  orchard's CI publishes nightly components under keys computed that way.
-  A build takes the nightly's m1n1 and static tools when its own key is the
-  same, and `inputs` also the nightly's kernel bundle; a payload's kernel is
+  orchard's CI publishes dev build components under keys computed that way.
+  A build takes the dev build's m1n1 and static tools when its own key is the
+  same, and `inputs` also the dev build's kernel bundle; a payload's kernel is
   always built here, from the editable tree (`ORCHARD_PUBLISHED=off` builds
   everything here). Which files make up a key is the recipes' to say:
   `producers/contract.toml` in the data lists them, with the version of the

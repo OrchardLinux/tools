@@ -4,27 +4,37 @@
 //! [`orchard_flow::Event::Detached`]. Discovery only lists devices; nothing is
 //! opened or sent. Effects are carried out by executors added one at a time.
 pub mod access_checkra1n;
+pub mod afc;
+pub mod split_check;
 pub mod access_dopamine;
 pub mod autogo;
+pub mod bench;
 pub mod busy;
 pub mod chain;
+pub mod channel;
 pub mod companion;
+pub mod companion_asset;
+// The scripted demo (--demo): development builds only, never in a release.
+#[cfg(debug_assertions)]
 pub mod demo;
 pub mod disk_file;
+pub mod distributions;
 pub mod driver;
 pub mod exec;
 pub mod flags;
+pub mod handoff;
 pub mod ibss;
+pub mod kloader;
 pub mod install;
+pub mod installed;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
-pub mod stamp;
+mod leftovers;
 pub mod orchard_tools;
 pub mod ssh_config;
 pub mod ssh_keys;
 pub mod timezone;
 pub mod session_log;
-pub mod setup_launcher;
 pub mod lockdown;
 pub mod overlay;
 pub mod ready;
@@ -35,9 +45,11 @@ mod usb_node;
 pub mod helper_app;
 mod held;
 pub mod usbmux;
+pub mod using;
 pub mod replug;
 pub mod resize_app;
 pub use orchard_boards::release;
+pub mod terminal;
 pub mod tools;
 
 use orchard_boards::catalog::{Board, Catalog};
@@ -48,7 +60,7 @@ use std::collections::BTreeMap;
 pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
     // Which boards a start reaches is the boot routes' matter (routes.toml):
     // one without a route is told so when the start is asked for.
-    let reachable = catalog.chip(board.chip).is_ok();
+    let reachable = catalog.board_chip(board).is_ok();
     let product = board.products.first().map(String::as_str).unwrap_or("");
     let (model, sequence) = layout(product);
     Device {
@@ -65,6 +77,7 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
         },
         os: OsVersion::Unknown,
         routes: routes_of(catalog, board),
+        arm: catalog.chip(board.chip).is_ok_and(|chip| chip.architecture == "arm"),
     }
 }
 
@@ -79,11 +92,11 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         return known.clone();
     }
     let read = || -> Option<Routes> {
-        let chip = catalog.chip(board.chip).ok()?;
+        let chip = catalog.board_chip(board).ok()?;
         // Board data older than routes.toml: palera1n, as it was.
         if !routes::present(catalog) {
             let any = vec![(Version(0, 0, 0), None)];
-            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n] });
+            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false });
         }
         let all = routes::read(catalog).ok()?;
         let version = |v: &routes::Version| Version::parse(&v.to_string());
@@ -96,6 +109,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                     "palera1n" => Helper::Palera1n,
                     "checkra1n" => Helper::Checkra1n,
                     "dopamine" => Helper::Dopamine,
+                    "amethyst" => Helper::Amethyst,
                     _ => return None,
                 };
                 let fits = on_chip(offer.route);
@@ -118,10 +132,19 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 Some(Access { helper, versions })
             })
             .collect();
-        let boot = all
+        // In preference order: the chip's default routes first, then those
+        // it takes only when asked for (`--palera1n` on a board whose
+        // default is ibss), which a start may still name.
+        // A route the board's data can't serve (ibss without its iBoot
+        // firmware) is not among them.
+        let (asked, default): (Vec<_>, Vec<_>) = all
             .offers(Kind::Boot, &chip, None)
             .into_iter()
-            .filter(|offer| !offer.route.named && !on_chip(offer.route).is_empty())
+            .filter(|offer| !offer.route.named && !on_chip(offer.route).is_empty() && offer.route.board_lacks(board).is_none())
+            .partition(|offer| offer.route.asked_only(&chip));
+        let boot = default
+            .into_iter()
+            .chain(asked)
             .filter_map(|offer| match offer.route.name.as_str() {
                 "palera1n" => Some(Start::Palera1n),
                 "checkra1n" => Some(Start::Checkra1n),
@@ -129,7 +152,9 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                 _ => None,
             })
             .collect();
-        Some(Routes { access, boot })
+        // Entered from its own jailbroken iOS (kloader), where the board says so.
+        let kdfu = board.entries.iter().any(|e| e == "kdfu");
+        Some(Routes { access, boot, kdfu })
     };
     let routes = read().unwrap_or_default();
     READ.lock().expect("routes lock").insert(board.name.clone(), routes.clone());
@@ -154,6 +179,21 @@ pub fn layout(product: &str) -> (Model, Sequence) {
             _ => (Model::IphoneHome, Sequence::HomePower),
         };
     }
+    // iPod touch (iPod5,1 to iPod9,1): a Home button and Top, like the iPads with one.
+    if generation("iPod").is_some() {
+        return (Model::Ipod, Sequence::HomePower);
+    }
+    // Apple TV: no buttons on the box. The Apple TV 4K (1st generation,
+    // AppleTV6,2: devices/j105a) reaches USB only through a cable at its
+    // hidden diagnostics port, which brings it back in DFU mode after a
+    // restart from recovery mode; the Apple TV HD (AppleTV5,3: devices/j42d)
+    // enters DFU mode with Menu and Play/Pause held on the Siri Remote.
+    if product == "AppleTV6,2" {
+        return (Model::AppleTvCable, Sequence::Cable);
+    }
+    if generation("AppleTV").is_some() {
+        return (Model::AppleTvRemote, Sequence::MenuPlayPause);
+    }
     // iPads without a Home button: the 2018 and 2020 iPad Pros (iPad8,x) and every iPad from iPad13,x on
     // (iPad Air 4 and later, iPad mini 6, iPad 10). They enter DFU with the volume sequence and Top.
     match generation("iPad") {
@@ -163,7 +203,7 @@ pub fn layout(product: &str) -> (Model, Sequence) {
 }
 
 /// The one device a run is for, named by the person: its ECID, the USB port
-/// it is at, or both. Every other device is one too many.
+/// it is at, or both. Other connected devices are outside this run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Only {
     pub ecid: Option<String>,
@@ -171,15 +211,19 @@ pub struct Only {
 }
 
 impl Only {
+    pub(crate) fn at_requested_port(&self, usb: &orchard_usb::Device) -> bool {
+        self.location.as_deref().is_none_or(|location| usb.location == location)
+    }
+
     /// Whether a listed device is the named one; `ecid` is what is known of
     /// its ECID. A device that has not told its ECID yet is not it yet.
     pub fn is(&self, usb: &orchard_usb::Device, ecid: Option<&str>) -> bool {
-        let at = self.location.as_deref().is_none_or(|location| usb.location == location);
         let named = match self.ecid.as_deref() {
-            Some(wanted) => ecid.is_some_and(|known| ecid_key(known) == ecid_key(wanted)),
+            // Typed in hex, or in decimal as ideviceinfo prints it.
+            Some(wanted) => ecid.is_some_and(|known| orchard_usb::ecid_named(known, wanted)),
             None => true,
         };
-        at && named
+        self.at_requested_port(usb) && named
     }
 }
 
@@ -191,8 +235,8 @@ pub struct Seen {
 }
 
 /// Identifies a listed USB device: its mode and the board its chip and board
-/// numbers name. Modes the flow does not track yet, and devices without an
-/// ECID, are left out.
+/// numbers name (DFU, recovery mode and Pongo say them). Modes the flow does
+/// not track yet, and devices without an ECID, are left out.
 pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
     let id = &usb.identity;
     let ecid = &ecid_key(id.ecid.as_deref()?);
@@ -207,6 +251,10 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
         orchard_usb::Mode::Dfu if usb.identity.pwned.is_some() || kdfu => UsbMode::PwnedDfu,
         orchard_usb::Mode::Dfu => UsbMode::Dfu,
         orchard_usb::Mode::Recovery => UsbMode::Recovery,
+        // PongoOS names the device as the boot ROM does (CPID, BDID, ECID):
+        // one left there by an earlier start is known by its own ECID, with
+        // nothing kept on this computer (tools#164).
+        orchard_usb::Mode::Pongo => UsbMode::Pongo,
         _ => return None,
     };
     let device = match found {
@@ -220,6 +268,7 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
             support: Support::Unsupported,
             os: OsVersion::Unknown,
             routes: Routes::default(),
+            arm: false,
         },
     };
     Some(Seen { device, mode })
@@ -366,6 +415,18 @@ impl Watcher {
         orchard_usb::others(&listing, target).into_iter().cloned().collect()
     }
 
+    /// Whether a listed device is `target` itself: by its ECID where both
+    /// are known, else by the port the target was last seen at. Unlike an
+    /// empty `others`, this is not true of a device the rule merely ignores.
+    pub fn is_target(&self, device: &orchard_usb::Device, target: &DeviceId) -> bool {
+        let told = device.identity.udid.as_deref().and_then(|u| self.told.get(u)).and_then(|t| t.ecid.clone());
+        let ecid = device.identity.ecid.clone().or(told);
+        match (ecid.as_deref(), (!target.0.contains('-')).then_some(target.0.as_str())) {
+            (Some(a), Some(b)) => orchard_usb::ecid_key(a) == orchard_usb::ecid_key(b),
+            _ => self.locations.get(target).is_some_and(|at| *at == device.location),
+        }
+    }
+
     /// Identifies a listing and returns the events since the last one.
     pub fn see(&mut self, catalog: &Catalog, listing: &[orchard_usb::Device]) -> Vec<Event> {
         let mut now = Vec::new();
@@ -395,6 +456,7 @@ impl Watcher {
                     _ => catalog.board(board).ok().map(|b| describe(catalog, &b, &format!("board-{board}"))),
                 };
                 if let Some(device) = device {
+                    self.locations.insert(device.id.clone(), usb.location.clone());
                     now.push(Seen { device, mode: UsbMode::Installed });
                 }
             } else if let (Some(mode), Some(ecid)) = (orchard_mode(usb), usb.identity.ecid.as_deref()) {
@@ -476,6 +538,8 @@ mod tests {
         assert!(only(None, Some("0x1100000")).is(&device, None));
         assert!(!only(None, Some("0x1200000")).is(&device, ecid.as_deref()));
         assert!(!only(Some("ab"), Some("0x1200000")).is(&device, ecid.as_deref()));
+        let other_port = usb_at(orchard_usb::Mode::Normal, "", "0x2100000");
+        assert!(!only(None, Some("0x100000")).at_requested_port(&other_port));
         assert!(Only::default().is(&device, None));
     }
 
@@ -534,6 +598,35 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A device left in Pongo by an earlier start is found as it is, with
+    /// no DFU sighting in this run: Pongo's serial names its chip, board and
+    /// ECID as the boot ROM's does (tools#164). Its ECID tells it from
+    /// another device in Pongo.
+    #[test]
+    fn a_device_in_pongo_is_known_by_its_own_ecid() {
+        let root = std::env::temp_dir().join(format!("orchard-pongo-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        };
+        write("devices/j85/device.toml", "[device]\nname = \"iPad mini 2\"\n[match.dfu]\nchip = 0x8960\nboard = 10\n[support]\nstatus = \"supported\"\n");
+        write("chips/s5l8960x.toml", "cpid = 0x8960\nname = \"A7\"\nsoc = \"s5l8960x\"\narchitecture = \"arm64\"\n");
+        let catalog = Catalog::open(&root).unwrap();
+        let pongo = |ecid: &str, at: &str| usb_at(orchard_usb::Mode::Pongo, &format!("CPID:8960 BDID:0A ECID:{ecid} SRTG:[PongoOS-2.6.3-e98323f8]"), at);
+        let mut w = Watcher::default();
+        let events = w.see(&catalog, &[pongo("000012345678ABCD", "port-1")]);
+        match &events[..] {
+            [Event::Attached { device, mode: UsbMode::Pongo }] => {
+                assert_eq!((device.id.0.as_str(), device.board.as_str()), ("12345678abcd", "j85"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Another iPad in Pongo is another device, whatever port it is at.
+        let events = w.see(&catalog, &[pongo("000012345678ABCD", "port-1"), pongo("00000000000000B2", "port-2")]);
+        assert!(matches!(&events[..], [Event::Attached { device, mode: UsbMode::Pongo }] if device.id.0 == "b2"), "{events:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn seen(ecid: &str, mode: UsbMode) -> Seen {
         Seen {
             device: Device {
@@ -545,6 +638,7 @@ mod tests {
                 support: Support::Supported,
                 os: OsVersion::Unknown,
                 routes: Routes::default(),
+                arm: false,
             },
             mode,
         }
@@ -556,9 +650,11 @@ mod tests {
 
     fn usb_at(mode: orchard_usb::Mode, serial: &str, location: &str) -> orchard_usb::Device {
         orchard_usb::Device {
+            approval_pending: false,
             mode,
             system: None,
             location: location.into(),
+            address: 1,
             product: None,
             identity: match mode {
                 orchard_usb::Mode::Normal => orchard_usb::Identity::from_udid(serial),
@@ -598,6 +694,16 @@ mod tests {
     }
 
     #[test]
+    fn a_named_ecid_may_be_typed_in_decimal() {
+        // Made up: 0x5f6e7d8c9b, as ideviceinfo prints it.
+        let only = Only { ecid: Some("409875614875".into()), location: None };
+        let phone = usb(orchard_usb::Mode::Normal, "2222222222222222222222222222222222222222");
+        assert!(only.is(&phone, Some("0000005f6e7d8c9b")));
+        assert!(!only.is(&phone, Some("0000005f6e7d8c9c")));
+        assert!(!only.is(&phone, None), "a device that has not told its ECID is not it yet");
+    }
+
+    #[test]
     fn layouts_by_product() {
         assert_eq!(layout("iPad7,5"), (Model::IpadHome, Sequence::HomePower));
         assert_eq!(layout("iPad11,6"), (Model::IpadHome, Sequence::HomePower)); // iPad 8
@@ -611,6 +717,10 @@ mod tests {
         assert_eq!(layout("iPhone10,6"), (Model::IphoneNoHome, Sequence::VolumeSequence));
         assert_eq!(layout("iPhone11,8"), (Model::IphoneNoHome, Sequence::VolumeSequence));
         assert_eq!(layout("iPhone12,8"), (Model::IphoneHome, Sequence::VolumeSequence));
+        assert_eq!(layout("iPod9,1"), (Model::Ipod, Sequence::HomePower));
+        assert_eq!(layout("iPod5,1"), (Model::Ipod, Sequence::HomePower));
+        assert_eq!(layout("AppleTV6,2"), (Model::AppleTvCable, Sequence::Cable));
+        assert_eq!(layout("AppleTV5,3"), (Model::AppleTvRemote, Sequence::MenuPlayPause));
     }
 
     #[test]
@@ -650,6 +760,26 @@ mod tests {
         assert_eq!(others(&w, std::slice::from_ref(&modern)), 1);
         // Plugged in mid-run, while the iPad runs Pongo.
         assert_eq!(others(&w, &[pongo, phone]), 1);
+    }
+
+    /// A launch that names no device runs its flow as an install does: the
+    /// device is its target by its ECID, so it is still the one when it comes
+    /// back at another USB port (kDFU from iOS, a restart), and another device
+    /// at its first port is not.
+    #[test]
+    fn a_launch_follows_its_device_to_another_port() {
+        let id = DeviceId(ecid_key("1234"));
+        let mut w = Watcher::default();
+        let udid = "0123456789abcdef0123456789abcdef01234567";
+        w.learn(udid, lockdown::Answers { ecid: Some("1234".into()), ..Default::default() });
+        let ios = usb_at(orchard_usb::Mode::Normal, udid, "2-1");
+        let kdfu = usb_at(orchard_usb::Mode::Dfu, "CPID:8942 ECID:0000000000001234", "2-2");
+        let stranger = usb_at(orchard_usb::Mode::Dfu, "CPID:8942 ECID:00000000000004D2", "2-1");
+        assert!(w.is_target(&ios, &id));
+        assert!(w.is_target(&kdfu, &id));
+        assert!(w.others(std::slice::from_ref(&kdfu), Some(&id)).is_empty());
+        assert!(!w.is_target(&stranger, &id));
+        assert_eq!(w.others(&[kdfu, stranger], Some(&id)).len(), 1);
     }
 
     #[test]

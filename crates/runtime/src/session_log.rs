@@ -1,5 +1,5 @@
 //! The installer's or launcher's run log (`orchard_cache::runlog`):
-//! `logs/<date>-<time>-installer.log` in the cache, with everything on stderr (the
+//! `logs/<date>-<time>-app.log` in the cache, with everything on stderr (the
 //! flags, "exploit attempt", the driver's log) as orchard's own lines next
 //! to the tools' output. Started from the app menu there is no terminal to
 //! read them in; the Details' Copy includes the file's end.
@@ -11,7 +11,20 @@ pub fn start(name: &str) -> Option<&'static Path> {
     let title = format!("orchard {}, {} {} ({name})", version(), std::env::consts::OS, std::env::consts::ARCH);
     let path = orchard_cache::runlog::start(name, &title)?;
     orchard_cache::runlog::capture_stderr(true);
+    computer();
     Some(path)
+}
+
+/// The computer into the run log, once per process: the CPU and the system,
+/// which a report of a failed start needs and people leave out. For a log
+/// another crate started (the command line's), it calls this itself.
+pub fn computer() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        for line in crate::bench::computer().iter().skip(1) {
+            orchard_cache::runlog::line("setup", line);
+        }
+    });
 }
 
 /// The version, and in a published build the commit it was built from, as

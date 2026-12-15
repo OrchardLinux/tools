@@ -6,7 +6,7 @@ use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicI32, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
     Mutex,
 };
 use std::time::{Duration, Instant};
@@ -17,6 +17,14 @@ const POLL: Duration = Duration::from_millis(20);
 /// Signal handlers belong to the whole process, so one runner at a time
 /// installs them.
 static RUNNER: Mutex<()> = Mutex::new(());
+
+/// Set by `stop`: the tool that runs now is ended. Cleared when a tool starts.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Ends the tool that runs now, if one does; its caller gets "tool stopped".
+pub(super) fn stop() {
+    STOPPED.store(true, Ordering::SeqCst);
+}
 
 /// The signal that arrived while a tool ran, or 0.
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
@@ -115,6 +123,7 @@ fn run(command: &mut Command, timeout: Duration) -> Result<()> {
         .lock()
         .map_err(|_| Error::new(Code::Io, "tool runner: poisoned lock"))?;
     let signals = Signals::install()?;
+    STOPPED.store(false, Ordering::SeqCst);
     let result = supervise(command, timeout);
     // A signal can arrive just as the tool ends. It is read once the earlier
     // handlers are back, so every signal either shows here or acts as usual.
@@ -133,6 +142,9 @@ fn supervise(command: &mut Command, timeout: Duration) -> Result<()> {
     loop {
         if let Some(error) = interruption() {
             return Err(error);
+        }
+        if STOPPED.swap(false, Ordering::SeqCst) {
+            return Err(Error::new(Code::Io, "tool stopped"));
         }
         if let Some(status) = group.0.try_wait()? {
             return match status.success() {

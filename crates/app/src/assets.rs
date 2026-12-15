@@ -12,13 +12,15 @@ macro_rules! embed {
 static FILES: &[(&str, &[u8])] = embed!(
     "icons/app-window.svg", "icons/arrow-up-right.svg", "icons/check.svg", "icons/chevron-right.svg", "icons/copy.svg",
     "icons/circle-alert.svg", "icons/circle.svg", "icons/eye.svg", "icons/info.svg", "icons/laptop.svg", "icons/life-buoy.svg",
-    "icons/play.svg", "icons/plug-zap.svg", "icons/plug.svg", "icons/power-off.svg", "icons/square.svg", "icons/tablet.svg", "icons/triangle-alert.svg",
+    "icons/play.svg", "icons/plug-zap.svg", "icons/plug.svg", "icons/power-off.svg", "icons/rotate-ccw.svg", "icons/sliders-horizontal.svg", "icons/square.svg", "icons/tablet.svg", "icons/trash-2.svg", "icons/triangle-alert.svg",
     "device/alert.svg", "device/check.svg", "device/notch-screen-fill.svg", "device/notch-screen-line.svg",
     "device/spoke-1.svg", "device/spoke-2.svg", "device/spoke-3.svg", "device/spoke-4.svg",
     "device/spoke-5.svg", "device/spoke-6.svg", "device/spoke-7.svg", "device/spoke-8.svg",
     "device/unplugged.svg", "device/ring-track.svg", "device/ring-arc.svg",
     "device/shadow-ipad-home.png", "device/shadow-ipad-no-home.png",
     "device/shadow-iphone-home.png", "device/shadow-iphone-no-home.png",
+    "device/appletv-cable.svg", "device/appletv-cable-glow.svg", "device/appletv-cord.svg", "device/appletv-cord-glow.svg",
+    "device/shadow-appletv-box.png", "device/shadow-appletv-remote.png",
 );
 
 pub static FONTS: &[&[u8]] = &[
@@ -27,15 +29,27 @@ pub static FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 
-/// The system's wordmark, from the installer's stamp (none in the launcher).
-pub static WORDMARK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+/// The system's wordmark, from orchard's list, once a system is chosen.
+pub static WORDMARK: Wordmark = Wordmark(std::sync::Mutex::new(None));
+
+pub struct Wordmark(std::sync::Mutex<Option<Vec<u8>>>);
+
+impl Wordmark {
+    pub fn get(&self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn set(&self, svg: Option<Vec<u8>>) {
+        *self.0.lock().unwrap() = svg;
+    }
+}
 
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == "device/wordmark.svg" {
-            return Ok(WORDMARK.get().map(|w| Cow::Borrowed(w.as_slice())));
+            return Ok(WORDMARK.get().map(Cow::Owned));
         }
         Ok(FILES.iter().find(|(p, _)| *p == path).map(|(_, data)| Cow::Borrowed(*data)))
     }

@@ -9,8 +9,873 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- On 32-bit iPads and iPhones a Linux partition that iOS stored in several
+  pieces on the flash is now a place to install into, instead of an error
+  asking to delete and recreate it in one piece: the root goes into its
+  pieces, and the boot partition into a run of them that lies in one piece.
+  This needs a device kernel that writes such partitions (OrchardLinux/linux#333).
+- The installer's download percentage now keeps moving instead of freezing
+  until the window redraws.
+
+## [0.4.19] - 2026-12-15
+
+### Command line
+
+- `orchard install`, `launch` and `run` start iPads and iPhones that support
+  it through iBSS by default; `--palera1n` and `--checkra1n` still choose
+  those, and `--help` names the default.
+- `orchard launch` without `--ecid` or `--location` follows its device as
+  `orchard install` does: when the device comes back at another USB port
+  (kDFU from iOS, a restart), the launch goes on there instead of waiting at
+  the old port until the kDFU timeout. `--location` still pins a USB port.
+- `orchard launch --disk` keeps the bytes of a disk request that arrived
+  before a pause on the cable, so a device that sends its requests in small
+  pieces (Orchard's disk program on devices with little memory, orchard#870)
+  doesn't lose its session when one piece comes late.
+- Firmware files already prepared for a device are kept when they match the
+  recipe: an install no longer reads the camera's tuning files out of the
+  iPadOS download again every time (minutes on an iPad Air 2, tools#341),
+  and a connection that drops while reading them is tried again instead of
+  ending the install with "not a dyld shared cache".
 
 ### Installer and launcher
+
+- iPads and iPhones that support it now start through iBSS by default;
+  checkra1n and palera1n stay available in Options. Options lists the
+  default first, highlighted, and names the system it starts ("Start
+  Omarchy A with").
+- Installs accept Orchard's keyboard and pairing commands and ALSA speaker
+  settings in the platform layer.
+- Choosing another channel of the system (Stable or Edge) while its
+  kernel package was still downloading no longer leaves Create your
+  account on "Still downloading Omarchy A." for good: the kernel package
+  is downloaded again for the new channel.
+- When the storage split's helper can't tell how the device's storage is
+  laid out, the installer says why after a minute instead of waiting for
+  good; and the split now finds tvOS's system on an Apple TV HD with tvOS
+  26 (orchard#892).
+- With checkra1n 0.1337 (the start on A7 devices), Details shows
+  checkra1n's messages and the step it is at ("Setting up the exploit")
+  instead of its source file lines and "Waiting", and a failed start names
+  checkra1n's error (orchard#54).
+- On A7 devices (iPhone 5s, iPad Air, iPad mini 2 and 3), a gaster start
+  whose patch the boot ROM doesn't run no longer drops the device into
+  recovery mode: gaster resets it again, and if that doesn't help it stops
+  with the device still in DFU mode, and the error says to enter DFU mode
+  again, with the cable straight into the computer (orchard#895).
+- Details' Copy names the launcher in the launcher, leaves out "the system"
+  where no system was chosen, and lists the start's lines under the tool
+  that ran (gaster and the patched iBSS, checkra1n, palera1n) instead of
+  always "palera1n".
+
+## [0.4.18] - 2026-12-15
+
+### Command line
+
+- `orchard install` offers the whole iPad (the installer's "Use the whole
+  iPad instead"): press y at the split, then type yes to erase iPadOS.
+  Where iPadOS can't spare enough, it asks that instead of stopping.
+- `orchard launch` starts an A7 to A11 device it finds in recovery mode
+  with the ibss route by itself, so a device whose iPadOS was erased starts
+  without choosing a route.
+- When there isn't enough room outside iPadOS, `orchard install` says how
+  much the system needs and how much there is, and how to make that room,
+  instead of only "Your iPad's storage isn't split yet". On a 32-bit iPad
+  or iPhone that is one Linux partition made right after shrinking Data,
+  not free space: iOS takes free space back into Data when it restarts.
+  The run log records the disk as the install system found it.
+- On iOS 12 to 14, a system snapshot that one quick look at the storage
+  couldn't read ("Volume … has no entry in the container object map") is
+  offered for removal again instead of being kept: the split no longer
+  offers 0 GB because of it (orchard#450). Whether it may go is decided by
+  the careful read right before it is removed, as before (Resize APFS
+  0.6.2).
+- Linux: `orchard setup usb` installs its rule as
+  `/etc/udev/rules.d/60-orchard-installer.rules` (the old
+  `70-orchard-installer.rules` is removed) and keeps libmtp's mtp-probe off
+  the device. checkra1n no longer stops with EACCES at "issuing DFU abort"
+  on computers where that probe kept the device from the user's account
+  when it came back (orchard#450); no `setcap` on checkra1n is needed.
+  `orchard install` asks to install the new rule once.
+- On a 32-bit iPad or iPhone whose Linux partition iOS grew over chunks
+  in several places, `orchard install` no longer stops with only "there is
+  no room for a system outside iPadOS": it names the partition, says Linux
+  can use a partition only in one piece, and how to make it again in one
+  piece.
+
+### Installer and launcher
+
+- "Use the whole iPad instead" on every split screen of an A7 to A13
+  device, for devices too small for both systems such as 16 GB iPads: after
+  "Use the whole iPad?" with its own backup approval and "Erase iPadOS", the
+  install goes on as after a split (on A12 and A13 through the usbliter8
+  board, untested there), iPadOS's partitions are deleted (the partition
+  table stays) and the system gets the whole disk. Needs a system whose
+  install tools can erase (orchard's install system with the `erase`
+  feature); with older ones the install stops before anything is written.
+- The launcher starts an A7 to A11 device it finds in recovery mode, as a
+  device without iPadOS always comes up, with the ibss route by itself; the
+  way there is the one after "Your iPad is ready".
+
+## [0.4.17] - 2026-12-14
+
+### Command line
+
+- `orchard launch --disk` starts a new session when the device asks for
+  one, so a system whose disk session got stuck carries on instead of
+  hanging (orchard#870); after a session lost on a write, the next one
+  starts cleanly.
+- A system that has no version for the device's kind of chip says so
+  before anything is downloaded: on a 32-bit iPhone or iPad, "Which
+  system?" shows it muted as "64-bit only" and won't take it (with the mark
+  on it, its reason stands in the hint's place), and `orchard install NAME`
+  stops with the reason.
+- install.sh names Minimal Alpine by its id, `alpine`, in its hint
+  (`orchard install alpine`).
+- `orchard launch` puts a jailbroken 32-bit device into kDFU by itself, as
+  install does.
+- Installing onto an iPad's existing LwVM Linux partition no longer fails
+  with "the minimum root size is not LwVM-block aligned".
+
+### Installer and launcher
+
+- A Fedora root (a release with `base = "rpm"`) gets Orchard's kernel as its
+  own rpm package, from the Orchard dnf repository, so its ordinary dnf
+  upgrade keeps the kernel current.
+- On a 32-bit device, a system without a 32-bit version is listed muted on
+  "Choose a system" as "64-bit only" and can't be chosen; a link to such a
+  system stops on that device with the reason instead of installing.
+
+## [0.4.16] - 2026-12-14
+
+### Command line
+
+- The 2020 iPad Pros are named with their A12Z chip, not A12X.
+- `orchard install` without a system asks which one, from Orchard's list:
+  a list to choose from with the arrow keys and Enter, as the version
+  question now is too. Without a terminal, or with `--json` or `--yes`, it
+  stops and names the systems it takes.
+
+### Installer and launcher
+
+- The app lists Minimal Linux by its name, Minimal Alpine.
+- The storage split no longer writes anything on the iPad in the moment
+  the shrink starts, a trigger for iPadOS restarting mid-shrink
+  (omarchy-a#113).
+- A system can change its name in Orchard's list: its former name still
+  finds it.
+
+## [0.4.15] - 2026-12-14
+
+### Command line
+
+- Linux: `ORCHARD_FASTCHARGE_OFF=1 orchard setup usb` makes Orchard's USB
+  rule take the kernel's fast-charge driver off a device in DFU or recovery
+  mode, to try on a computer where starts fail with that driver on the
+  device (tools#125, #151, #275, #291). Off unless asked for.
+- The 2020 iPad Pros (A12Z) get their touch and SuperSpeed USB firmware:
+  the tool now converts touch firmware whose start-up waits on the
+  controller and carries tap-to-wake calibration (the iPad Pro 3's as
+  well; n0mahd), and makes the USB-C PHY's SRAM patch from the iPadOS
+  kernel, without which their USB-C port runs at USB 2 speed only (from
+  Paul Praschl's port).
+- A Debian root (a release with `base = "dpkg"`) gets orchard's kernel as
+  its own Debian package, from the Orchard apt repository, so its ordinary
+  apt upgrade keeps the kernel current.
+- Linux: on computers where gaster's setup never got a byte out before its
+  abort ("before the abort 0 to 0 bytes went out", for as long as it ran),
+  the wait before the abort now goes up by itself until bytes go out
+  (worker 0.1.5; orchard#236, #412).
+- A start by the iBSS route no longer ends with "DFU reset: failed to reset
+  device (errno 22)" when the device has already left for its new DFU
+  session after the clear (photonxor, orchard#236), nor, on a Mac, with
+  "not responding" (0xe00002ed) after the iBSS was sent, when the iBSS
+  turns out to be running (tools#264, orchard#711).
+- A device another program has open: the error names the program on a Mac,
+  as "Google Chrome (pid 812)", so it is clear what to close (orchard#643).
+- Every run log starts with the computer's CPU and system and, on Linux,
+  the USB controller and hubs on the way to the device, so a pasted log
+  says what it ran on.
+- Where a start has to run as root on Linux, the hint gives the whole
+  command: sudo does not find `orchard` by its name (trond72, tools#275).
+- Installs on the iPad 2, iPad 3, iPad mini 1 and iPhone 5 no longer stop
+  at "compressed, so it can't be read at random": the firmware of these
+  boards is read straight from Apple's iOS 8 or 9 restore file, about 50 MB
+  of 1.8 GB for an iPad, with the keys the board data publishes. `orchard fw
+  ls`, `cat` and `build` read these images too (tools#306 with orchard#833).
+- `orchard launch --disk` on a 32-bit device (iPad 2, iPad 3, iPad mini 1,
+  iPhone 5) brings up the USB disk: it uses the device's own 32-bit install
+  tools from the configured Orchard build (tlconde, tools#301).
+
+### Installer and launcher
+
+- One repository can hold several systems: an entry of orchard's list with
+  a tag prefix (`tags = "debian-v"`) installs that system's newest release
+  whose tag starts with it, so Minimal Debian can be offered next to Minimal
+  Alpine from the same repository.
+- After choosing another system, the installer's screens name that system,
+  not Omarchy A (minimal-linux#22).
+- On a Mac, a program that has the iPhone or iPad open (a browser, another
+  flashing tool) is named on "Found your iPad", with a link that quits it.
+  Nothing waits for it and Continue works as before; the terminal installer
+  names it too (orchard#643).
+- An installed system records which kernel package it got, next to its
+  release.
+- Apple TV HD: the storage split works on tvOS 14 and later, whose disk has
+  a second, small APFS partition for Apple's recovery system; it stays
+  untouched (orchard#820).
+
+## [0.4.14] - 2026-12-14
+
+### Command line
+
+- **Boot Test** (`orchard boot-test`): a window that runs a boot chain by
+  hand, one step at a time (gaster's, or Pongo's with palera1n 3 or 2.4 or
+  checkra1n 0.12 or 0.1337), and writes every press and everything USB shows
+  into one saved log. For finding out where a setup fails; the installer is
+  unchanged (tools#297, tools#299).
+- `--disk` sends in pieces a 32-bit device's USB can take, when the device
+  asks for them (tlconde, tools#295 with orchard#819).
+- A device put into DFU mode by hand where the installer would restart it
+  into recovery mode ("Next, make room", after the split, after a failed
+  install) is taken from there: the round goes on without the restart into
+  recovery mode, in the apps and in the terminal (brkosebay, tools#165).
+- Installing no longer fails now and then with "the device answered before the
+  transfer ended" after a file had arrived completely.
+- When a device drops off USB more than once during a start, the installer
+  asks to reconnect the cable each time, not only the first: also when
+  PongoOS was sent but never shows up on USB (SeanPedersen, orchard#686).
+- `orchard launch` continues from a device already in PongoOS instead of
+  asking for a restart and a new DFU round (ricktav reported it, tools#164).
+- `orchard kernel add` works on systems from older installers, can take the
+  device password without a terminal (`--password-file`), says why when
+  sudo refuses, and writes boot entries m1n1 lists (the device tree keeps
+  the board's file name) under a short title (`Omarchy A dev-flip2`).
+- `orchard launch --entry` on a device running its installed system
+  restarts it straight into recovery mode instead of iOS, saving a round.
+  Where that can't be done it says why, shows the button steps and goes
+  on as soon as the device is in recovery or DFU mode.
+- A plain `orchard launch` starts the default system without a menu; the
+  list shows only with `--list` or where no entry is the default. Its rows
+  name each system once, a dev kernel's by its own word ("Omarchy A
+  dev-flip2"), in aligned columns that fit the terminal instead of wrapping.
+
+### Installer and launcher
+
+- Opened (or reopened) while the device already runs the install system,
+  the installer asks which system to install before the account step.
+  It used to wait there for good on "Still downloading the system", with
+  nothing downloading (tools#305).
+- The split no longer makes iPads restart while shrinking iPadOS: it waits
+  until iPadOS has finished its startup writes and keeps its own helper off
+  the disk during each step (ricktav, jannyg for the logs and tests).
+
+- After the installer removes iOS's system snapshot (orig-fs), it no longer
+  goes on reporting it as present: the split shows the space iOS really
+  holds, and where there still isn't enough room it says to delete apps or
+  files instead of blaming the snapshot (li0nic, orchard#618).
+
+## [0.4.13] - 2026-12-11
+
+### Command line
+
+- `orchard install` gives a system the space its release says it needs
+  instead of a fixed 10 GB: Omarchy A installs from about 7 GB, so a 16 GB
+  iPad with 8 GB to spare can take it. Below the release's recommended size
+  (16 GB for Omarchy A) the split asks "This is less than the recommended
+  16 GB … Install anyway? (y/N)"; `--yes` answers it. A release that states
+  nothing still needs 10 GB. A new boot partition is 512 MiB instead of
+  1 GiB, which leaves the system half a gigabyte more; one that is there is
+  kept.
+
+- Mesa developers build an image with their own Mesa the way kernel
+  developers do: `orchard build` in a Mesa checkout builds Omarchy A for
+  the chosen board with that Mesa, and `orchard build --mesa DIR` (or
+  `mesa` in `orchard.local.toml`) does it from a distribution checkout.
+  Mesa's build stays in the tree, in `.orchard-out/`, so after an edit
+  only the changed files compile instead of all of Mesa. No other
+  checkout is needed: without an Omarchy A or packages checkout beside the
+  tree, orchard keeps one of each in its cache. `orchard build` in a
+  kernel tree likewise builds the board's kernel from it, as `--kernel .`
+  does. The output says which tree it picked up, and `--explain` shows it.
+- `orchard dfu enter` on an A12 or A13 phone running Linux restarts it into
+  recovery mode, as on every other board, instead of waiting without a word
+  for pwned DFU mode. Where the phone refuses the restart, it says why and
+  shows the buttons.
+- An install started with `sudo` (on Linux, where checkra1n or palera1n can
+  need it) also imports the SSH keys of the user who ran `sudo`, so plain
+  `ssh` as that user signs in, not only as root.
+- Apple TV 4K (2nd generation): Orchard can patch the iBSS of tvOS 27.2.1
+  and 26.5 for the ibss route its board data asks for. Before, it refused
+  every iBSS this Apple TV has. tvOS 26.6 is still refused.
+
+### Installer and launcher
+
+- The installer app and the iPhone and iPad app also give a system the space
+  its release needs instead of a fixed 10 GB, so Omarchy A fits on a 16 GB
+  iPad with 8 GB to spare; a split below its recommended size goes ahead.
+
+## [0.4.12] - 2026-12-11
+
+### Command line
+
+- Firmware recipes can take camera set-files from the A7 iPads and minis
+  and the iPhone 6 and 6 Plus, whose iOS 12 keeps them in one dyld cache
+  of 1.27 GB: the tool now reads a dyld cache in parts, only where the
+  camera code and its set-files are, about 4 MB of the restore image
+  instead of the whole cache. The iOS 15 caches of the A8X and A9 boards
+  are read the same way when they aren't cached yet: the iPad Air 2's
+  firmware takes 66 MB, where its caches alone were 750 MB. `orchard fw
+  build` says how much it downloaded.
+- Firmware recipes can take the firmware of Apple's VXD390 H.264 video
+  decoder from a decoded 32-bit kernelcache
+  (`vxd390-firmware-from-kernelcache@1`), for the iPhone 5. Any board
+  whose AppleVXD390 firmware has the same layout can use it.
+
+### Installer and launcher
+
+- When the iPad restarts while iPadOS is shrinking for the storage split, the
+  installer no longer waits forever: it finds the iPad back in iPadOS without
+  its helper, says so ("Next, finish the split"), gets the helper going again
+  by the way that works for that iPad (through DFU mode with palera1n or
+  checkra1n, or by opening the Orchard Installer app with Dopamine or
+  Amethyst, A12 and A13 included) and continues at the size the user
+  approved, without asking again. After two restarts at the same point it
+  stops and says so; where 10 GB or more are already free it offers to
+  install Omarchy A in that space. The iPad keeps the record of the split
+  (any computer sees the same), and its panic reports go into the run log.
+  The terminal installer does the same.
+- The terminal installer says why a split was refused and asks again,
+  instead of waiting without a word. An iPad restarted after "Restart your
+  iPad, then try again" is found again instead of the split screen waiting
+  for it, an iPad whose split is still running is never sent into recovery
+  mode when the installer is opened again (checkra1n), and a helper that
+  starts a second time in one run gets its storage shown.
+
+## [0.4.11] - 2026-12-11
+
+### Installer and launcher
+
+- Installs no longer hang when a file ends exactly on a USB packet
+  boundary (about one file in 512, such as the iPad Pro 12.9-inch's
+  firmware archive): the installer now ends such a message with a
+  zero-length packet, so the device takes it at once.
+
+## [0.4.10] - 2026-12-11
+
+### Command line
+
+- A board that enters kDFU from its own jailbroken iOS (the iPhone 5)
+  is taken there by the installer and the launcher: kloader over SSH,
+  then the ibss route, asking for iOS's root password where no key
+  signs in. Orchard carries the kloader executable; the user only needs a
+  supported jailbreak with OpenSSH (`--ios-key`, `--ios-password-file`,
+  `--no-kloader`; `--kloader` overrides the embedded build).
+- With more than one Apple device on USB and none named, `orchard launch`
+  lists them (in iOS, DFU mode, recovery, Pongo, m1n1 or a running system)
+  and stops with exit code 5 without touching or locking any. Before, it
+  could take one phone out of iOS and hold another device's port while
+  another orchard used it. Name the device with `--ecid` or `--location`.
+- `--ecid` also takes the decimal number `ideviceinfo` prints.
+- A launch goes on from where the device is: from m1n1's proxy it starts
+  the entry, and with the installed system running a plain launch is done.
+  Where it can't go on, it restarts the device into its own system instead
+  of waiting for it, and entries that can't start are each named with
+  their problem instead of "Nothing to start". An install from m1n1's
+  proxy or a running system also restarts the device into iOS first.
+- On the iPhone 5, a launch sends a 32-bit m1n1 that starts its installed
+  system (the release's, kept for that device), chosen while the phone is
+  still in iOS.
+- `orchard kernel add`, `remove` and `list` put a development kernel and
+  its modules next to an installed system's own, as an extra boot entry
+  that `orchard launch --entry` starts; the system's own entries stay the
+  default.
+- `orchard install --install-tools checkout` builds the install system's
+  tools (the boot hook, the USB receiver, `install_device.py`) from an
+  orchard checkout, so a change to them can be tried on a device before it
+  merges. It is the default when `--kernel` is given and the board data is
+  an orchard git checkout. It never falls back to the published tools when
+  its build fails, and every run says which install tools it uses.
+
+### Installer and launcher
+
+- The "Not enough free space" screen shows the space Omarchy A needs again,
+  in a red box at the end of the storage bar, instead of a clipped "GB"
+  past the bar's end.
+- The system snapshot box reads "A system snapshot holds at least X GB"
+  where the space was counted (otherwise "A system snapshot holds space"),
+  in the apps and the terminal installer alike.
+- A locally built 32-bit release (one whose index lists only its 32-bit
+  system) installs on the 32-bit boards instead of failing with "this
+  release has no system for the 32-bit boards". A 64-bit-only release is
+  still refused on those boards with that message.
+
+## [0.4.9] - 2026-12-10
+
+### Installer and launcher
+
+- A device plugged back into another port of the computer after the
+  exploit (as the "Reconnect the cable" hint invites) is found there: the
+  installer and launcher follow it instead of failing with "Pongo did not
+  appear on USB". They do so only when nothing is left at the old port and
+  it is the one Apple device in the mode they wait for, with its own ECID
+  where it reports one; the install system still has to name the device by
+  its ECID before anything is written.
+
+## [0.4.8] - 2026-12-10
+
+### Installer and launcher
+
+- On iPadOS 12 to 14, the split screens show the system snapshot box with
+  Remove (or Restart and remove) whenever the iPad reports a system
+  snapshot. A full iPad (such as a 16 GB iPad Air with 15 GB used) could
+  get "APFS can't shrink iPadOS below 16 GB right now … Resize APFS (orchard
+  resize) shows what holds it" instead, because the installer hid the
+  snapshot when its estimates disagreed. The box names only a number the
+  iPad measured (the space only the snapshot uses), no longer promises how
+  much iPadOS can give once it is gone (the iPad measures that after the
+  removal), and the bar no longer shows a "GB held" part worked out from
+  other numbers. A snapshot that can't be removed is shown with the reason.
+  Without a snapshot, a full iPad is asked to delete apps or files, in the
+  app and in `orchard install`; nothing points to `orchard resize`.
+
+## [0.4.7] - 2026-12-10
+
+### Command line
+
+- When its error output or standard output is already closed (as by ssh
+  through `orchard net-proxy`), `orchard` still ends with the error's own
+  exit status (7 for a connection timeout), with `--json` too.
+
+### Installer and launcher
+
+- While iPadOS (or iOS) shrinks for the split, the installer shows how far
+  it has got: a bar with the part already released and the step running
+  now, how many GB of how many are released and the percent, in the app, in
+  `orchard install` and in the installer app on the device itself. The app
+  also says when the device last confirmed the split and how long it has
+  run, from the device's own record, and the guess "This can take around 30
+  minutes." is gone.
+
+## [0.4.6] - 2026-12-10
+
+### Installer and launcher
+
+- On a Mac, installing on a device with iOS 12 or 13 no longer stops at
+  macOS saying "xtool" is damaged or can't be verified: xtool is unpacked
+  with its app intact, as its developer signed and notarized it, and the
+  tools Orchard downloads and checks itself (xtool, palera1n, checkra1n)
+  no longer carry macOS's quarantine flag, which made Gatekeeper refuse
+  them when the Orchard app was downloaded with a browser.
+- A finished install on an iPhone 5 (and the other 32-bit devices) no
+  longer ends with "failed" right after the system says it is starting.
+
+## [0.4.5] - 2026-12-09
+
+### Command line
+
+- A crash now leaves its message and stack in the run log (or in
+  `~/Library/Logs/Orchard/orchard.log`, `$XDG_STATE_HOME/orchard/orchard.log`
+  where no run log is started) before the program ends, and the reason an
+  install failed is in the run log too.
+
+### Installer and launcher
+
+- The window no longer closes by itself when the account step gives way to
+  another screen (an install that failed, the iPad back in DFU mode): the
+  account form vanished while it was still fading out, and Orchard aborted.
+- In DFU mode, Found your iPad offers Start (the system installed on it,
+  straight away) and Install a new system, with Options, in place of
+  Continue alone.
+- Reopened with no system chosen yet (after a crash, say), an install from
+  DFU mode asks Choose a system first, in place of failing at once with "No
+  system is chosen to install" every time Start was pressed.
+- A round into DFU mode for the install, from Linux, says the iPad can go
+  straight into DFU mode with its buttons, not only restart normally first.
+- Quitting (⌘Q, the close button, the menu) waits while a start is being
+  handed to the iPad (Starting the installed system, the install system's
+  or iPadOS's start), as during an install: quitting there left the iPad
+  stuck halfway.
+
+## [0.4.4] - 2026-12-09
+
+### Command line
+
+- `orchard build` makes a kernel's configuration from the kernel's own
+  defconfig, as orchard's builds now do (orchard#730), and still takes
+  orchard's published kernels both from dev builds made that way and from
+  older ones that keep a config copy.
+- The Apple TV's DFU steps are its own: on the Apple TV HD, hold Menu and
+  Play/Pause on the Siri Remote while Orchard restarts it from recovery
+  mode, and keep holding about 8 s; the Apple TV 4K (1st generation) needs
+  no buttons, Orchard restarts it and its diagnostics cable brings it back
+  in DFU mode (press the cable's button, if it has one). Where tvOS can't
+  be reached, the 4K's steps are to unplug the power cord and plug it back
+  in. Before, both were told to hold Home and Power, which they don't have.
+
+### Installer and launcher
+
+- The Apple TV is drawn as itself: the box with the Siri Remote (Apple TV
+  HD), or the box with the diagnostics cable and the power cord (Apple TV
+  4K), with the remote's buttons, the cable or the power cord lit in the
+  steps that use them, and red outlines when something went wrong, in place
+  of an iPad.
+- The Apple TV's DFU steps, as on the command line: Start, then hold Menu
+  and Play/Pause 2 s and keep holding until the window changes (Apple TV
+  HD), or press the cable's button, if it has one, and wait (Apple TV 4K);
+  the 4K's power cord steps where tvOS can't be reached.
+- The installer's app on the Apple TV has its own layered tvOS icon, the
+  pear with its wink, in place of a blank one.
+- The window shows when an update is downloading and offers Restart to
+  update (disabled while an install or start can't be interrupted).
+- After an install or an update on macOS, Finder and the Dock show
+  Orchard's new icon straight away instead of the old cached one.
+
+## [0.4.3] - 2026-12-09
+
+### Command line
+
+- Firmware recipes can add the placeholder Wi-Fi address to a text NVRAM
+  that has none (`nvram-add-macaddr@1`), for the iPad 2's BCM4329, whose
+  firmware never brings Wi-Fi up without it.
+- An Apple TV is called an Apple TV, with tvOS, no longer an iPad, and its
+  `ssh` name is `appletv`; the lines about unlocking it are left out, as it
+  has no Lock Screen (tools#226).
+- "Nightly" is now "dev": `orchard update --dev` and `install.sh --dev`
+  take the newest build of main (the release `dev`). Builds and the app's
+  dev and edge channels find the newest builds of orchard and of each
+  system through their `dev` releases.
+- Installing on the 32-bit boards over the m1n1 route: the installer sends
+  its data in frames the 32-bit USB controller takes and keeps the session
+  alive, checks the device by the ECID on its USB connection, and plans the
+  LwVM split byte for byte before anything is written.
+
+### Installer and launcher
+
+- The Apple TV 4K (J105a) starts tvOS with the installer's helper, so the
+  split install that keeps tvOS can run there (tools#226). The helper's boot
+  image left out palera1n's Apple TV loader, which tvOS needs, and the TV
+  stayed black; iPads are unchanged.
+- An Apple TV is called an Apple TV in every text that names the device,
+  with tvOS, no longer an iPad; the steps and notes about unlocking it are
+  left out, as it has no Lock Screen (tools#226).
+- During the split on the Apple TV, the TV shows the installer's own app with
+  the iPad's screens ("Waiting for your computer" to "Done on your Apple TV"),
+  sized for the TV, in place of palera1n's TV loader app.
+
+## [0.4.2] - 2026-12-09
+
+### Installer and launcher
+
+- Systems can name their newest-build channel edge, as Omarchy A does: the
+  Version switch shows "Edge", and `orchard install omarchy-a --channel edge`
+  and `install.sh --channel edge` take it. dev keeps working as before.
+
+## [0.4.1] - 2026-12-09
+
+### Command line
+
+- "Reconnect the cable" comes up after 15 seconds when the device doesn't
+  come back after the exploit, on every computer, instead of after about
+  30 seconds; on Linux it no longer waits for the USB port resets to give up
+  first (orchard#686).
+- An iPod touch is called an iPod touch, no longer an iPad (tools#202).
+- On Linux, the USB permission rule installs from the password dialog again:
+  the dialog could not read the file the installer had prepared for it
+  (orchard#510).
+- iPhone 6 Plus and other A8 phones on iOS 12 no longer restart right after
+  `orchard install`'s helper starts on the checkra1n route (tools#204): the
+  helper's storage check reads the disk through iOS's cache again, and reads
+  it directly only once, right before orig-fs is removed.
+- A device that drops off USB and comes back in the same mode faster than
+  Orchard looks (seen behind a USB 2.0 hub) no longer makes a start time out
+  after the upload (tools#212).
+- On Linux, `orchard ssh` and the other commands reach an installed system
+  even when udev renamed its USB network interface after Orchard found it
+  (tools#210).
+
+### Installer and launcher
+
+- "Reconnect the cable" comes up after 15 seconds when the device doesn't
+  come back after the exploit, and the split's "The connection stopped"
+  after 15 seconds instead of 20 (orchard#686).
+- An iPod touch is called an iPod touch in every text that names the
+  device, no longer an iPad (tools#202).
+- On Linux, the USB permission rule installs from the password dialog again
+  (orchard#510).
+- iPhone 6 Plus and other A8 phones on iOS 12 no longer restart right after
+  the helper starts on the checkra1n route (tools#204).
+- A device that drops off USB and comes back in the same mode faster than
+  Orchard looks (seen behind a USB 2.0 hub) no longer makes a start time out
+  after the upload (tools#212).
+
+## [0.4.0] - 2026-12-08
+
+### Command line
+
+- `orchard build` takes orchard's recipes from the newest build's own source
+  (`orchard-source.tar.gz`), so it reuses that build's kernel and m1n1 instead
+  of compiling them: a dev build's source names the kernel and m1n1 it built.
+- `orchard install --orchard dev|latest|v0.3.25` chooses which build of
+  orchard the device gets: its kernel, boot files, board data and install
+  tools, all from that one build. dev, the default, is the newest dev build
+  (every change merged into orchard, linux and m1n1), and the device keeps
+  following the dev builds with its updates; latest follows the releases.
+  The installed system gets that build's kernel package, on Alpine-based
+  systems too, so its kernel updates with the system. `ORCHARD_VERSION`
+  sets it without the flag.
+
+- `orchard dfu enter` now takes a device running Orchard Linux (a RAM
+  payload or an installed system) into DFU mode, instead of ending at "Linux
+  is running": it restarts the device into recovery mode and guides it on
+  from there with the short button steps, as from iOS. Where it can't
+  restart it (an installed system that this computer can't sign in to, or
+  whose sudo asks for a password), it shows the full button steps. `orchard
+  run` does the same.
+- `ssh` through `orchard net-proxy` no longer leaves a crash report when the
+  device can't be reached: the proxy ends with its error status instead of
+  aborting because ssh had already closed its error output.
+- Firmware recipes can make the iPhone 8 Plus's camera set-files and video
+  encoder firmware: a recipe input may be a range of a system file in
+  another restore image, of which only the blocks that hold it are
+  downloaded, and `ave2-firmware-from-kernelcache@1` reads kernelcaches
+  that have AppleAVE2 merged into the kernel.
+
+### Installer and launcher
+
+- Orchard has a new icon: the winking pear, light on dark (installer-app.pen's
+  "App icon nouveau"), on macOS, in Linux menus, and on the iPad and iPhone
+  for the in-app installer and the storage companion.
+- Orchard asks what you want once it finds your device: Install, or Start a
+  system. Install leads to "Choose a system", the systems orchard lists
+  (Omarchy A, Minimal Linux) with a Stable or Dev switch where a system
+  has both, then to making room as before; a distribution's install link
+  opens with its system chosen. Start a system starts what is installed,
+  and leads into installing when nothing is. In DFU mode, Continue starts
+  what is installed.
+  Each channel of a system brings the orchard its devices follow (orchard's
+  dev builds or its releases), as orchard's list says; a system's first
+  channel is fetched ahead while you decide, and choosing another stops what
+  only the first one needed (it resumes if you come back). `orchard install NAME [--channel stable|dev]` (the channel asked where a system has both)
+  does the same on the terminal.
+- DFU mode's notes (the Mac asking to restore the device, why a start
+  didn't work) sit right under the device's line instead of far apart.
+- The installer, the launcher and the command line are one app, Orchard:
+  one download, which updates itself. `curl -fsSL
+  https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh`
+  puts Orchard.app into ~/Applications on macOS (and `orchard` on PATH,
+  leading into it), or on Linux with a display the `orchard` program with a
+  menu entry; `orchard app` opens its window. A distribution's install.sh
+  installs the same app and opens it to install that system. The window
+  looks for a newer release when it opens and takes it for its next start,
+  and `orchard update` replaces the whole app. The separate "Install
+  <system>" and "Orchard Installer" apps and `orchard-launcher` that earlier
+  installs left are removed. `--cli`, and Linux without a display, install
+  the command line on its own, as before.
+- A new install always gets the newest kernel of Orchard's dev builds,
+  instead of the one the distribution release was built with, and the
+  launcher starts devices with the dev builds' Pongo and m1n1.
+- Starting an installed system no longer ends at "Nothing to start" when
+  the device's storage answers late: the launcher reads it a second time
+  before saying nothing is installed, and the run log lists what it found.
+- On Linux, quitting the installer no longer ends in a crash report with
+  NVIDIA's graphics driver: the app closed itself from a background thread
+  while its window was still drawing (orchard#413).
+- On macOS, Orchard now comes as one app for Apple silicon Macs and one for
+  Intel Macs instead of one for both, each about half the download;
+  install.sh and the app's own updates take the one for your Mac. Apps
+  installed before this update themselves as before.
+- Orchard is about 4.5 MB smaller (the Linux programs about half their size,
+  the macOS command line about 8 MB): the iPad companion that resizes
+  iPadOS is no longer built in. The first storage split downloads the
+  companion this Orchard was built and tested with (about 4.5 MB), checks it
+  against the checksum Orchard carries and keeps it in Orchard's cache.
+- The installer window takes `--ecid` and `--location` like the command
+  line, so you can name the device it works on before it starts. The
+  checks for other connected devices still apply.
+
+## [0.3.23] - 2026-12-07
+
+### Command line
+
+- Firmware recipes can take one file out of a ZIP archive inside the IPSW
+  (`zip-member@1`), for the iPhone 6s and 6s Plus modem's boot loader in
+  the baseband bundle.
+
+### Installer and launcher
+
+- Save log, on the screen after a failed step, now opens the folder the
+  logs are really written to (`~/Library/Caches/orchard/logs` on a Mac,
+  `~/.cache/orchard/logs` on Linux). It opened an empty temporary folder.
+
+## [0.3.22] - 2026-12-07
+
+### Installer and launcher
+
+- On Linux, a device in DFU mode no longer drops off USB within seconds
+  while the installer or launcher starts it. A checkra1n or palera1n from
+  an earlier attempt was left running when the window was closed or a start
+  was stopped, and took every device that entered DFU mode. Now every tool
+  they start ends with the start or the window, and one left running by an
+  older version is stopped before the next start (the run log says so).
+- On Fedora 42 and later, starting palera1n no longer fails with "No such
+  file or directory": it no longer needs the `script` program, which those
+  systems don't install by default.
+
+## [0.3.21] - 2026-12-07
+
+### Command line
+
+- `orchard` and the installer are about 26 MB smaller per architecture (`orchard-macos` from 68 MB to about 16 MB): the iPad companion inside them is now compressed, so `orchard update` on macOS works again from v0.3.20 and earlier.
+
+### Installer and launcher
+
+- On iPads and iPhones with iOS 12 to 14, removing the system snapshot
+  (orig-fs) to make room is no longer refused because the storage was read
+  while iOS was writing to it. When it is refused, the message says why:
+  iOS runs from it, boots from it, would revert to it, or its details could
+  not be read. The device's log lists every snapshot it found.
+- On iOS 12 and 13 (the Amethyst route) the Storage access pages no longer
+  tell you to reopen Orchard Installer within 20 seconds: that applies only
+  where the screen restarts before access, which Amethyst never does.
+
+## [0.3.20] - 2026-12-05
+
+### Installer and launcher
+
+- On iOS 12 the app on the iPad or iPhone shows its Storage access page as
+  designed: its text was a column a few letters wide that pushed Continue
+  off the screen. Every screen of the app on the device and of the in-app
+  installer now fits every iPhone, iPod touch and iPad upright and on its
+  side, scrolling where a screen is taller than the display.
+
+## [0.3.19] - 2026-12-05
+
+### Installer and launcher
+
+- iPads and iPhones on iOS 12.0 to 13.7 can split their storage without DFU
+  mode: the installer offers Amethyst, signs its helper app with your Apple
+  ID through xtool and installs it. The device restarts once on the way;
+  open Orchard Installer again when it is back. It is the first choice on
+  those versions, ahead of checkra1n, and the only one on A12 and A13
+  devices there.
+
+### Command line
+
+- `orchard install --access amethyst` takes the same route from the terminal.
+
+## [0.3.18] - 2026-12-05
+
+### Installer and launcher
+
+- On a Mac, installing on an iPad mini 2 no longer stops early in DFU mode
+  with "DFU clear status: unknown (error 0xe00002ed)": Orchard connects to
+  it again, checks that it is ready and goes on (theChristopher16).
+
+### Command line
+
+- `orchard resize` no longer fails with "http status: 403" after many runs
+  from one network: it finds the newest Resize APFS through the release page,
+  not GitHub's API, which allows 60 lookups an hour.
+- `orchard resize --amethyst` also works on iOS 12.0 and 12.1: Resize APFS
+  0.5.1 brings the Swift runtime those versions lack.
+- The iPhone 5's GPU firmware and its graphics event template now build from
+  Apple's files, as the iPad mini 1's and iPad 2's do: the firmware build for
+  the iPhone 5 used to stop without them (brkosebay).
+
+## [0.3.17] - 2026-12-05
+
+### Installer and launcher
+
+- On iPadOS 12 to 14 the split no longer shows a system snapshot's space as
+  used: an iPad with 11 GB in use used to read "32 GB used" and "can spare
+  0 GB". The split screen and the terminal show what the snapshot holds and
+  offer to remove it, whatever the room. Where iPadOS runs from it, the
+  installer restarts the iPad without it, walks you through starting it
+  again and then removes it (ionutm87).
+
+- A long storage split finishes in one go: iOS no longer stops the
+  phone's helper partway for using too much memory, which ended the split
+  with "The previous worker returned after the helper restarted" until a
+  smaller size for Linux was chosen (grierj).
+
+- On Linux, running Orchard as root leaves the USB access rule for your
+  regular account in place.
+
+- With the device named (`--ecid`, `--location`), other devices on USB no
+  longer hold the install or launch up: devices running m1n1 or Linux
+  elsewhere don't count, and the ibss route and checkra1n's start of iOS
+  go ahead beside them. checkra1n waits, and stops, while another device
+  it could take is in DFU, recovery or Pongo mode (brkosebay).
+
+- On Linux, ModemManager no longer probes the device's serial console or
+  m1n1's port as a modem, which garbled logins and starts: Orchard's USB
+  rule tells it to leave them alone. Orchard asks once for your password to
+  update the rule, and `orchard doctor` then no longer flags a running
+  ModemManager.
+
+### Command line
+
+- `orchard install` builds more camera and audio firmware from Apple's own
+  images: the iPhone 6s cameras' tuning files (set-files) from iOS's shared
+  library cache (jeroentrappers), the iPhone 5 cameras' firmware and
+  set-files from iOS 8.4.1 (brkosebay), and the SmartIO firmware the iPad
+  Pro (1st generation) needs for audio (danlovaj). Orchard's device
+  recipes use them as they land.
+
+- On Linux, an A12 device entered by a usbliter8 board starts by the ibss
+  route: the boot request can end in a USB protocol error while the iBSS
+  takes over, and the run no longer stops there (17xande).
+
+- On Linux, the iPhone 5s and other A7 devices start by the ibss route:
+  the boot ROM's new DFU session after gaster can show as a USB protocol
+  error instead of a disconnect, and the start no longer stops there
+  (ashtonamory).
+
+- The A13 iPhones (iPhone 11, 11 Pro, 11 Pro Max, SE 2nd generation) get
+  their boot firmware built as the A12's: their patched iBSS takes the same
+  borrowed manifest, so no manifest of your own is needed.
+
+- `orchard build` makes RAM payloads for every 32-bit board, such as the
+  iPad 4: the kernel goes behind m1n1's 32-bit build, as `orchard run`
+  starts them. The loader follows the board's boot route, so the iPad 3rd
+  generation gets m1n1 too; a platform's `loader` line is no longer read.
+
+- A 32-bit board whose firmware is not encrypted, such as the iPad 4 on
+  iOS 10.3.4, boots past its iBSS after a Pico's checkm8: Orchard sends
+  the plain iBEC there instead of stopping for an encrypted one.
+
+- `orchard resize --amethyst` makes room on iOS 12.2 to 13.7 without DFU
+  mode and from any computer, Linux included: Resize APFS comes inside the
+  Amethyst app, signed with your Apple ID. The iPhone 5s, iPad Air and iPad
+  mini 2 and 3 can now make room without a Mac.
+
+- Touch firmware builds for the iPad Pro 9.7-inch Cellular (J128), whose
+  touch settings leave out the "Power Off On Reset" flag. Firmware for
+  devices whose settings carry the flag is unchanged.
+
+- On Linux, `orchard doctor` says when fwupd or ModemManager is running,
+  with the command that stops it: either can take the device as it comes
+  back on USB during a start (fwupd its USB interface, ModemManager its
+  serial console). usbmuxd is still needed and not flagged (li0nic).
+
+## [0.3.16] - 2026-12-03
+
+### Installer and launcher
+
+- The erase confirmation accepts yes reliably again: an Esc or arrow key
+  pressed before it no longer turns "yes" into a refusal. Typing the next
+  password or PIN right after Enter no longer loses its first keys.
+
+## [0.3.15] - 2026-12-03
+
+
+### Installer and launcher
+
+- The terminal installer shows 'Reconnect the cable' while you type your
+  password, instead of waiting silently.
 
 - On Linux, a start through palera1n or checkra1n begins only once the
   computer has given your account access to the device, so the tool is no

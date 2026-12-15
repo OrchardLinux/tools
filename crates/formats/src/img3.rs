@@ -23,23 +23,28 @@ pub struct Image<'a> {
 /// as `krnl`) around `data`: a patched iBoot takes it as it would Apple's.
 pub fn unsigned(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let ident: Vec<u8> = kind.iter().rev().copied().collect();
-    let padded = data.len().next_multiple_of(4);
-    let mut tags = Vec::with_capacity(44 + padded);
-    tags.extend(b"EPYT");
-    tags.extend(32u32.to_le_bytes());
-    tags.extend(4u32.to_le_bytes());
-    tags.extend(&ident);
-    tags.extend([0; 16]);
-    tags.extend(b"ATAD");
-    tags.extend((12 + padded as u32).to_le_bytes());
-    tags.extend((data.len() as u32).to_le_bytes());
-    tags.extend(data);
-    tags.resize(44 + padded, 0);
+    let tag = |magic: &[u8; 4], payload: &[u8]| {
+        let padded = (12 + payload.len()).next_multiple_of(4);
+        let mut out = Vec::with_capacity(padded);
+        out.extend(magic.iter().rev());
+        out.extend((padded as u32).to_le_bytes());
+        out.extend((payload.len() as u32).to_le_bytes());
+        out.extend(payload);
+        out.resize(padded, 0);
+        out
+    };
+    // Keep this byte-for-byte identical to the IMG3 accepted by the N42's
+    // patched iBEC (Legacy iOS Kit/iBoot32Patcher --ticket): a compact TYPE,
+    // DATA, and SEPO=1.  In particular, the old iBoot does not accept the
+    // generic unsigned container without SEPO even though newer ones do.
+    let mut tags = tag(b"TYPE", &ident);
+    tags.extend(tag(b"DATA", data));
+    tags.extend(tag(b"SEPO", &1u32.to_le_bytes()));
     let mut image = Vec::with_capacity(20 + tags.len());
     image.extend(b"3gmI");
     image.extend((20 + tags.len() as u32).to_le_bytes());
     image.extend((tags.len() as u32).to_le_bytes());
-    image.extend((tags.len() as u32).to_le_bytes());
+    image.extend(0u32.to_le_bytes());
     image.extend(&ident);
     image.extend(tags);
     image
@@ -218,6 +223,20 @@ mod tests {
             key: hex("000102030405060708090a0b0c0d0e0f").unwrap(),
             iv: [0; 16],
         }
+    }
+
+    #[test]
+    fn unsigned_legacy_image_has_the_ticket_patched_layout() {
+        let image = unsigned(b"krnl", b"abc");
+        assert_eq!(image.len(), 68);
+        assert_eq!(&image[..4], b"3gmI");
+        assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 0);
+        assert_eq!(&image[20..24], b"EPYT");
+        assert_eq!(&image[32..36], b"lnrk");
+        assert_eq!(&image[36..40], b"ATAD");
+        assert_eq!(&image[52..56], b"OPES");
+        assert_eq!(u32::from_le_bytes(image[64..68].try_into().unwrap()), 1);
+        assert_eq!(Image::parse(&image).unwrap().decode(None).unwrap(), b"abc");
     }
 
     #[test]

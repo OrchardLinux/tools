@@ -1,6 +1,6 @@
 #!/bin/sh
 # What a person does first with the command line, on this computer and
-# without a device: install it as install.sh does, then let it look at the
+# without a device: install it as install.sh --cli does, then let it look at the
 # computer, fetch orchard's data and build a board's boot firmware.
 #   packaging/smoke-cli.sh PROGRAM      PROGRAM: the built orchard
 set -eu
@@ -21,13 +21,13 @@ mkdir "$work/builds"
 cp "$program" "$work/builds/$asset"
 printf 'smoke\n' > "$work/builds/BUILD"
 (cd "$work/builds" && { sha256sum "$asset" BUILD 2>/dev/null || shasum -a 256 "$asset" BUILD; } > SHA256SUMS)
-ORCHARD_BUILDS_URL="file://$work/builds" ORCHARD_BIN="$work/bin" HOME="$work/home" sh install.sh
+ORCHARD_BUILDS_URL="file://$work/builds" ORCHARD_BIN="$work/bin" HOME="$work/home" sh install.sh --cli
 orchard="$work/bin/orchard"
 [ -x "$orchard" ]
 
 # A changed download is refused and nothing is installed over the program.
 printf 'x' >> "$work/builds/$asset"
-if ORCHARD_BUILDS_URL="file://$work/builds" ORCHARD_BIN="$work/bin" HOME="$work/home" sh install.sh >/dev/null 2>&1; then
+if ORCHARD_BUILDS_URL="file://$work/builds" ORCHARD_BIN="$work/bin" HOME="$work/home" sh install.sh --cli >/dev/null 2>&1; then
     echo 'install.sh took a file that does not match its checksum' >&2
     exit 1
 fi

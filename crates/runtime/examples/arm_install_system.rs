@@ -21,7 +21,7 @@ fn main() {
     let layer = std::fs::read(executor.download(&rel.platform_for(board).unwrap().layer).unwrap()).unwrap();
     let tree = executor.devicetree(board).unwrap();
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb")).unwrap();
-    let tools = std::fs::read(executor.download(&rel.install_tools).unwrap()).unwrap();
+    let tools = std::fs::read(executor.download(rel.install_tools().unwrap()).unwrap()).unwrap();
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid: 0x1234, disk_file: false }).unwrap();
     println!("kernel {} bytes, initrd {}, tree {}, add-on {}", boot.kernel.len(), boot.initrd.len(), boot.tree.len(), add_on.len());
 

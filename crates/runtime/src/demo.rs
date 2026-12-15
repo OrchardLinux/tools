@@ -7,7 +7,32 @@ use orchard_flow::{step, Access, App, Device, DeviceId, Effect, Event, Flow, Hel
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+/// The demo's device: the iPad 6, or ORCHARD_DEMO_DEVICE=appletv-hd or
+/// appletv-4k, an Apple TV HD or 4K (1st generation), or n42, the iPhone 5
+/// (a 32-bit board), with the same routes.
 fn ipad() -> Device {
+    let device = ipad6();
+    let (board, name, product, arm) = match std::env::var("ORCHARD_DEMO_DEVICE").ok().as_deref() {
+        Some("appletv-hd") => ("j42d", "Apple TV HD", "AppleTV5,3", false),
+        Some("appletv-4k") => ("j105a", "Apple TV 4K (1st generation)", "AppleTV6,2", false),
+        Some("n42") => ("n42", "iPhone 5 (Global)", "iPhone5,2", true),
+        _ => return device,
+    };
+    let (model, sequence) = crate::layout(product);
+    Device { board: board.into(), name: name.into(), model, sequence, arm, ..device }
+}
+
+/// Whether the demo's device is a 32-bit board (ORCHARD_DEMO_DEVICE=n42).
+pub fn arm() -> bool {
+    ipad().arm
+}
+
+/// orchard's list as the demo has it.
+pub fn systems() -> Vec<crate::distributions::Distribution> {
+    demo_systems()
+}
+
+fn ipad6() -> Device {
     Device {
         id: DeviceId("de30".into()),
         board: "j71b".into(),
@@ -17,13 +42,16 @@ fn ipad() -> Device {
         support: Support::Supported,
         os: OsVersion::Unknown,
         // An A10, as routes.toml has it.
+        arm: false,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },
+                Access { helper: Helper::Amethyst, versions: vec![(Version(12, 0, 0), Some(Version(13, 7, 0)))] },
                 Access { helper: Helper::Checkra1n, versions: vec![(Version(12, 0, 0), Some(Version(14, 8, 1)))] },
                 Access { helper: Helper::Dopamine, versions: vec![(Version(15, 0, 0), Some(Version(18, 7, 1))), (Version(26, 0, 0), Some(Version(26, 0, 1)))] },
             ],
-            boot: vec![Start::Palera1n, Start::Checkra1n, Start::Ibss],
+            boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
+            kdfu: false,
         },
     }
 }
@@ -52,11 +80,45 @@ fn earlier_system(gb: u32) -> Vec<Partition> {
 /// What iPadOS reports before the split: 128 GB, 41 GB used.
 /// ORCHARD_DEMO_EXISTING=1: an earlier system of 32 GB is there, so the
 /// split asks before it erases it.
+/// ORCHARD_DEMO_SMALL=1: a 16 GB iPad, too small for both systems.
+/// ORCHARD_DEMO_SNAPSHOT=1: iPadOS 12's update snapshot holds the space
+/// (an iPad Air on iPadOS 12.5.8: 32 GB, 13 GB used, APFS's minimum 32 GB),
+/// until the demo removes it. `=running`: iPadOS runs from it until the demo
+/// renames it (restart and remove). `=room`: 64 GB, 20 GB used, 19 GB held,
+/// so the split has room with it too.
+static SNAPSHOT_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SNAPSHOT_RENAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn ipados_layout() -> Layout {
-    if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, outside: earlier_system(32), outside_bytes: 0 };
+    if let Some(kind) = std::env::var_os("ORCHARD_DEMO_SNAPSHOT") {
+        let gone = SNAPSHOT_GONE.load(std::sync::atomic::Ordering::Relaxed);
+        let renamed = SNAPSHOT_RENAMED.load(std::sync::atomic::Ordering::Relaxed);
+        let running = kind == "running" && !renamed;
+        let (total, used, held) = if kind == "room" { (64, 20, 19) } else { (32, 13, 19) };
+        return Layout {
+            total_gb: total,
+            ipados_gb: total,
+            ipados_used_gb: used,
+            ipados_floor_gb: if gone { used } else { used + held },
+            snapshot: (!gone).then(|| orchard_flow::HeldSnapshot {
+                name: if renamed { "orig-fs".into() } else { "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483".into() },
+                frees_gb: Some(held),
+                removable: !running,
+                runs_from: running,
+                reason: None,
+            }),
+            outside: Vec::new(),
+            outside_bytes: 0,
+        };
     }
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, outside: Vec::new(), outside_bytes: 0 }
+    // ORCHARD_DEMO_SMALL=1: the 16 GB iPad of the design (8.3, 8.20), 14 GB used.
+    if std::env::var_os("ORCHARD_DEMO_SMALL").is_some() {
+        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+    }
+    if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
+        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0 };
+    }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
 }
 
 /// What the install system reports: empty space after a split, which asked
@@ -67,17 +129,57 @@ fn env_layout(omarchy_gb: u32) -> Layout {
         total_gb: 128,
         ipados_gb: 128 - omarchy_gb,
         ipados_used_gb: 41,
+        ipados_floor_gb: 0,
+        snapshot: None,
         outside: if SPLIT.load(std::sync::atomic::Ordering::Relaxed) { Vec::new() } else { earlier_system(omarchy_gb) },
         outside_bytes: 0,
     }
 }
 
+/// orchard's list as the demo has it: Omarchy A and Minimal Alpine;
+/// ORCHARD_DEMO_SYSTEMS=N: the first N of fifteen, to see the list scroll.
+/// Fedora Remix has no 32-bit version, as orchard's list says.
+fn demo_systems() -> Vec<crate::distributions::Distribution> {
+    let names = [
+        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Alpine"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora Remix"), ("debian", "Debian"),
+        ("nixos", "NixOS"), ("archlinuxarm", "Arch Linux ARM"), ("alpine", "Alpine Linux"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"),
+        ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro"), ("omaphone", "Omaphone"), ("omdroid", "Omdroid"),
+    ];
+    let n: usize = std::env::var("ORCHARD_DEMO_SYSTEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, names.len());
+    let wordmark = include_str!("../../../packaging/omarchy-a-wordmark.svg");
+    names[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name))| crate::distributions::Distribution {
+            system: orchard_flow::System {
+                id: (*id).into(),
+                name: (*name).into(),
+                channels: {
+                    let offer = |channel| orchard_flow::Offer { channel, orchard: orchard_flow::Orchard::Dev };
+                    if i == 0 { vec![offer(orchard_flow::Channel::Stable), offer(orchard_flow::Channel::Dev)] } else { vec![offer(orchard_flow::Channel::Stable)] }
+                },
+                formerly: Vec::new(),
+                unavailable: orchard_flow::Unavailable {
+                    aarch64: None,
+                    armv7: (*id == "fedora").then(|| "Fedora has no 32-bit ARM version.".to_owned()),
+                },
+            },
+            repository: format!("OrchardLinux/{id}"),
+            tags: None,
+            wordmark: (i == 0).then(|| wordmark.trim().to_owned()),
+        })
+        .collect()
+}
+
 /// Runs the flow against the script until the receiver closes.
-pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
+pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
     // Events due at a time, in order.
     let mut due: Vec<(Instant, Event)> = Vec::new();
     let at = |secs: f32| Instant::now() + Duration::from_secs_f32(secs);
-    let mut flow = Flow::new();
+    let systems = demo_systems();
+    // The terminal's system, as the driver gives it.
+    let named = system.as_deref().filter(|_| !one_app).and_then(|id| crate::distributions::find(&systems, id)).map(|d| vec![d.system.clone()]).unwrap_or_default();
+    let mut flow = Flow { one_app, only_system: system, systems: named, ..Flow::new() };
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -98,6 +200,10 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
     };
     let wait = if std::env::var_os("ORCHARD_DEMO_UNPLUGGED").is_some() { 9. } else { 1.5 };
     due.push((at(wait), attached(opening)));
+    // ORCHARD_DEMO_USED=1: a browser has the device open until it is quit.
+    if std::env::var_os("ORCHARD_DEMO_USED").is_some() {
+        due.push((at(wait + 0.5), Event::UsedBy(Some((1, "Brave Browser".into())))));
+    }
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let (next, effects) = step(app, flow, event);
         observer.stepped(&next);
@@ -112,7 +218,15 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                     due.push((at(7.), attached(mode)));
                 }
                 // Into recovery mode: off USB, then there.
-                Effect::EnterRecovery(_) => {
+                // ORCHARD_DEMO_TVOS=unreachable: the restart into recovery
+                // mode doesn't go (the Apple TV 4K's power cord steps).
+                Effect::EnterRecovery(_) if std::env::var("ORCHARD_DEMO_TVOS").as_deref() == Ok("unreachable") => {
+                    due.push((at(1.), Event::RecoveryFailed("the device has not trusted this computer".into())));
+                    // The power cord out, then back in: DFU mode.
+                    due.push((at(12.), Event::Detached { id: ipad().id }));
+                    due.push((at(16.), attached(UsbMode::Dfu)));
+                }
+                Effect::EnterRecovery(_) | Effect::RestartLinuxIntoRecovery(_) => {
                     due.push((at(0.6), Event::Detached { id: ipad().id }));
                     due.push((at(4.), attached(UsbMode::Recovery)));
                 }
@@ -140,7 +254,7 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                         due.push((at(1.2), Event::StartAttempt(3)));
                         let log: Vec<String> = ["05:17:10  Setting up the exploit", "05:17:12  UaF race: heuristic strategy failed, setup packet was not accepted (×148)", "05:17:26  Entered initial checkm8 state after 149 steps", "05:17:26  Checkmate!", "05:17:26  Device should now reconnect in download mode", "05:17:33  Entered download mode", "05:17:33  Booting PongoOS..."].iter().map(|l| l.to_string()).collect();
                         for (i, k) in [1usize, 2, 3, 4, 5, 6, 7].into_iter().enumerate() {
-                            due.push((at(1.3 + i as f32 * 0.3), Event::StartLog(log[..k].to_vec())));
+                            due.push((at(1.3 + i as f32 * 0.3), Event::StartLog("palera1n".into(), log[..k].to_vec())));
                         }
                     }
                     due.push((at(3.8), Event::BootBooting));
@@ -149,6 +263,18 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                     due.push((at(5.), Event::IpadosReady { layout: ipados_layout() }));
                 }
                 Effect::RefreshLayout => due.push((at(1.), Event::IpadosReady { layout: ipados_layout() })),
+                // Renamed: the iPad restarts into normal iPadOS; the round into
+                // DFU mode and the start follow as after Continue.
+                Effect::RenameSnapshot { .. } => {
+                    SNAPSHOT_RENAMED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    due.push((at(2.), Event::SnapshotRenamed));
+                    due.push((at(3.), Event::Detached { id: ipad().id }));
+                    due.push((at(6.), attached(UsbMode::Normal)));
+                }
+                Effect::RemoveSnapshot { .. } => {
+                    SNAPSHOT_GONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    due.push((at(4.), Event::IpadosReady { layout: ipados_layout() }));
+                }
                 Effect::StartSplit { omarchy_gb: gb } => {
                     *omarchy_gb = gb;
                     // ORCHARD_DEMO_REFUSE=1: the first split is refused, to see that screen.
@@ -158,7 +284,34 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                         due.push((at(2.), Event::IpadosReady { layout: ipados_layout() }));
                     } else {
                         SPLIT.store(true, std::sync::atomic::Ordering::Relaxed);
-                        due.push((at(8.), Event::SplitFinished { ok: true }));
+                        // The companion's progress every few seconds: steps of
+                        // a fifth of the shrink, each confirmed as it ends.
+                        // ORCHARD_DEMO_SPLIT=held: it stays at 8.11b's moment
+                        // (12 minutes in, 12.4 of 32 GB released) and doesn't end.
+                        let layout = ipados_layout();
+                        let before = u64::from(layout.ipados_gb) * 1_000_000_000;
+                        let target = u64::from(layout.total_gb.saturating_sub(gb)) * 1_000_000_000;
+                        let now = orchard_flow::progress::unix_now();
+                        let progress = |measured: u64, step: u64, ran: u64| orchard_flow::SplitProgress {
+                            before_bytes: before,
+                            target_bytes: target,
+                            measured_bytes: measured,
+                            step_target_bytes: Some(step.max(target)),
+                            confirmed_at: Some(now + ran.saturating_sub(4)),
+                            started_at: Some(now),
+                        };
+                        if before > target && std::env::var("ORCHARD_DEMO_SPLIT").as_deref() == Ok("held") {
+                            let measured = before - (before - target) * 31 / 80;
+                            due.push((at(1.), Event::SplitProgress(orchard_flow::SplitProgress { started_at: Some(now - 12 * 60), confirmed_at: Some(now - 3), ..progress(measured, measured - (before - target) * 21 / 320, 0) })));
+                        } else {
+                            if before > target {
+                                let fifth = (before - target) / 5;
+                                for i in 0..4u64 {
+                                    due.push((at(1. + 1.75 * i as f32), Event::SplitProgress(progress(before - fifth * i, before - fifth * (i + 1), 2 * i))));
+                                }
+                            }
+                            due.push((at(8.), Event::SplitFinished { ok: true }));
+                        }
                     }
                 }
                 Effect::BootInstallEnv(_) => {
@@ -168,7 +321,14 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                     }
                     due.push((at(1.), Event::Detached { id: ipad().id }));
                     due.push((at(3.), attached(UsbMode::Install)));
-                    due.push((at(5.), Event::EnvReady { layout: env_layout(*omarchy_gb) }));
+                    // iPadOS erased (8.21): the whole disk is room.
+                    let layout = if next.whole_ipad {
+                        let total = ipados_layout().total_gb;
+                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+                    } else {
+                        env_layout(*omarchy_gb)
+                    };
+                    due.push((at(5.), Event::EnvReady { layout }));
                 }
                 Effect::StartInstall(_) => {
                     for i in 1..=50u8 {
@@ -186,7 +346,7 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                 // how many, default 3; 0 shows "nothing to start").
                 Effect::ListEntries(_) => {
                     let n: usize = std::env::var("ORCHARD_DEMO_ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-                    let names = [("Omarchy A", "6.12.4"), ("Omarchy A", "6.12.3"), ("Minimal Linux", "6.11.9"), ("Alpine Linux", "6.12.1"), ("Arch Linux ARM", "6.12.4"), ("Debian", "6.1.119"), ("Fedora", "6.11.10")];
+                    let names = [("Omarchy A", "6.12.4"), ("Omarchy A", "6.12.3"), ("Minimal Alpine", "6.11.9"), ("Alpine Linux", "6.12.1"), ("Arch Linux ARM", "6.12.4"), ("Debian", "6.1.119"), ("Fedora", "6.11.10")];
                     let entries = (0..n)
                         .map(|i| {
                             let (title, kernel) = names[i % names.len()];
@@ -199,6 +359,20 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                 Effect::BootEntry(_) => due.push((at(1.5), Event::EntryStarted)),
                 Effect::Quit => observer.quit(),
                 Effect::Fetch(asset) => due.push((at(0.5), Event::AssetReady(asset))),
+                Effect::FetchSystems => {
+                    // A link's system: its name and wordmark as the list comes in.
+                    if let Some(d) = next.only_system.as_ref().and_then(|id| crate::distributions::find(&systems, id)) {
+                        orchard_flow::set_system_name(&d.system.name);
+                        observer.system(d);
+                    }
+                    due.push((at(0.8), Event::Systems(systems.iter().map(|d| d.system.clone()).collect())));
+                }
+                Effect::UseSystem(chosen) => {
+                    if let Some(d) = crate::distributions::find(&systems, &chosen.id) {
+                        orchard_flow::set_system_name(&d.system.name);
+                        observer.system(d);
+                    }
+                }
                 _ => {}
             }
         }
@@ -234,6 +408,7 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
             flow = feed(flow, event, &mut due, &mut omarchy_gb);
         }
         match input.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::QuitUser) => due.push((at(1.), Event::UsedBy(None))),
             Ok(event) => flow = feed(flow, event, &mut due, &mut omarchy_gb),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,

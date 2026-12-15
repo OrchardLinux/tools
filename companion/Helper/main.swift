@@ -41,19 +41,45 @@ let maxLine = 1 << 20
 @_silgen_name("oc_springboard_launch") func oc_springboard_launch(_ bundleID: UnsafePointer<CChar>) -> Int32
 @_silgen_name("oc_restart") func oc_restart() -> Int32
 
-/// The overlay's app, which the helper registers with iPadOS itself.
+/// The overlay's app, which the helper registers with iPadOS itself: at
+/// palera1n's loader path, or on tvOS at its TV loader path (the image
+/// palera1n mounts there holds the companion's tvOS app).
 let overlayBundleID = "org.orchardlinux.companion"
-let appPath = overlay + "/Applications/palera1nLoader.app"
+let appPath = [overlay + "/Applications/palera1nLoader.app", overlay + "/Applications/palera1nLoaderTV.app"]
+    .first { FileManager.default.fileExists(atPath: $0 + "/OrchardCompanion") } ?? overlay + "/Applications/palera1nLoader.app"
 let uicache = overlay + "/usr/bin/uicache"
 let started = Date()
 /// When the helper started; operations before it belong to an earlier boot.
 let helperStarted = started
 
+/// The helper's log lines while the engine keeps the disk quiet (an APFS call in
+/// flight, or the wait before one: DeviceEngine.keepsDiskQuiet). The log is a
+/// file on the data partition, so they stay in memory and are written after.
+final class HeldLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    /// Set once the engine exists.
+    var quiet: () -> Bool = { false }
+
+    func write(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        if quiet() {
+            // Bounded: a call never logs much, but memory must not grow without end.
+            if lines.count < 2000 { lines.append(line) }
+            return
+        }
+        for held in lines { print(held) }
+        lines.removeAll()
+        print(line)
+        fflush(stdout)
+    }
+}
+let heldLog = HeldLog()
+
 /// A line in the helper's log with seconds since the helper started, to see
 /// where the time between boot and the app goes.
 func log(_ message: String) {
-    print(String(format: "[%7.1fs] ", Date().timeIntervalSince(started)) + message)
-    fflush(stdout)
+    heldLog.write(String(format: "[%7.1fs] ", Date().timeIntervalSince(started)) + message)
 }
 
 /// Gets the app onto the screen without the user looking for it: opens it
@@ -81,27 +107,29 @@ final class Launcher: @unchecked Sendable {
             var registered = embedded != nil, lastRegister = Date.distantPast
             while true {
                 Thread.sleep(forTimeInterval: 1)
-                lock.lock(); let open = wanted; lock.unlock()
-                if !registered {
-                    if installed() {
-                        registered = true
-                        log("app registered with iPadOS")
-                    } else if FileManager.default.fileExists(atPath: appPath + "/OrchardCompanion"),
-                              Date().timeIntervalSince(lastRegister) > 3 {
-                        lastRegister = Date()
-                        log("registering the app: uicache exit \(spawn([uicache, "-p", appPath]))")
+                autoreleasepool {
+                    lock.lock(); let open = wanted; lock.unlock()
+                    if !registered {
+                        if installed() {
+                            registered = true
+                            log("app registered with iPadOS")
+                        } else if FileManager.default.fileExists(atPath: appPath + "/OrchardCompanion"),
+                                  Date().timeIntervalSince(lastRegister) > 3 {
+                            lastRegister = Date()
+                            log("registering the app: uicache exit \(spawn([uicache, "-p", appPath]))")
+                        }
+                        return
                     }
-                    continue
+                    guard open else { return }
+                    if oc_running(process) != 0 {
+                        log("app running")
+                        lock.lock(); wanted = false; lock.unlock()
+                        return
+                    }
+                    let viaLS = openWithLaunchServices()
+                    let viaSB = viaLS ? 0 : oc_springboard_launch(bundleID)
+                    log("opening the app: LaunchServices \(viaLS), SpringBoard \(viaSB)")
                 }
-                guard open else { continue }
-                if oc_running(process) != 0 {
-                    log("app running")
-                    lock.lock(); wanted = false; lock.unlock()
-                    continue
-                }
-                let viaLS = openWithLaunchServices()
-                let viaSB = viaLS ? 0 : oc_springboard_launch(bundleID)
-                log("opening the app: LaunchServices \(viaLS), SpringBoard \(viaSB)")
             }
         }
     }
@@ -172,6 +200,8 @@ let systemName: String = {
 
 final class Status: @unchecked Sendable {
     private let lock = NSLock()
+    /// True while the engine keeps the disk quiet: the file is not rewritten then.
+    var quiet: () -> Bool = { false }
     private var lastPing: Date?
     /// The engine's last snapshot, so the file can be written without waiting
     /// for the next (slow) inspection.
@@ -185,6 +215,7 @@ final class Status: @unchecked Sendable {
     /// The file with the current connection and the last snapshot: on connect,
     /// and every second from its own thread (not held up by inspections).
     func rewrite() {
+        if quiet() { return }
         lock.lock(); let snapshot = lastSnapshot; lock.unlock()
         write(snapshot)
     }
@@ -216,6 +247,13 @@ final class Status: @unchecked Sendable {
         chmod(url.path, 0o644)
     }
 }
+
+/// This boot (kern.bootsessionuuid), as the engine names it.
+let boot = DeviceEngine.bootIdentity()
+
+/// What started this helper, for the split's copy: the app inside Dopamine or
+/// Amethyst, palera1n's overlay, or checkra1n's session (neither of the others).
+let route = embedded != nil ? "app" : FileManager.default.fileExists(atPath: overlay) ? "palera1n" : "checkra1n"
 
 final class Server: @unchecked Sendable {
     let engine: DeviceEngine
@@ -254,17 +292,39 @@ final class Server: @unchecked Sendable {
         lockFD = open(journalDirectory + "/helper.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw ResizeError("Another companion helper owns the operation journal.") }
         try FileManager.default.createDirectory(atPath: statusDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        // A copy left running in another boot: the iPad restarted during that step.
+        SplitCopy.helperStarted(route: route)
         let source = DeviceSource(path: "/dev/disk0", fixtureSectorSize: nil, writesEnabled: true)
         engine = try DeviceEngine(source: source, directory: URL(fileURLWithPath: journalDirectory),
                                   executable: URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path)
+        // Each system snapshot check, with what it read (every snapshot's markers and
+        // parse notes): a refused removal can be diagnosed from this log alone.
+        engine.log = { log($0) }
+        // While an APFS call is in flight, or the engine waits for a quiet disk before
+        // one, the helper writes nothing to the disk (tools#283): no status file, no
+        // log line, no USB copy. Requests are answered from memory.
+        let engine = engine
+        status.quiet = { engine.keepsDiskQuiet }
+        heldLog.quiet = { engine.keepsDiskQuiet }
     }
 
     func run() throws {
         log("helper started")
+        // The first answer is the engine's verdict on this boot: a record left
+        // running reads "unknown" until the first inspection, and an installer
+        // that asked in between was told to restart the iPad (the make-room map's
+        // first answer after a restart).
+        engine.refresh()
+        let first = try? engine.snapshot()
+        publish(first)
+        SplitCopy.update(first?.operation, boot: boot)
+        log("first inspection done")
         launcher.run()
         Thread.detachNewThread { [status] in
             while true {
-                status.rewrite()
+                autoreleasepool {
+                    status.rewrite()
+                }
                 Thread.sleep(forTimeInterval: 1)
             }
         }
@@ -272,10 +332,15 @@ final class Server: @unchecked Sendable {
         // engine is synchronous and lock-guarded, iOS 12 has no async).
         Thread.detachNewThread { [self] in
             while true {
-                engine.refresh()
-                let snapshot = try? engine.snapshot()
-                publish(snapshot)
-                status.update(snapshot)
+                autoreleasepool {
+                    engine.refresh()
+                    let snapshot = try? engine.snapshot()
+                    publish(snapshot)
+                    status.update(snapshot)
+                    // The copy any computer reads over USB (SplitCopy.swift); the worker
+                    // writes it itself right before its call.
+                    if !engine.keepsDiskQuiet { SplitCopy.update(snapshot?.operation, boot: boot) }
+                }
                 Thread.sleep(forTimeInterval: 1)
             }
         }
@@ -346,58 +411,90 @@ final class Server: @unchecked Sendable {
         var buffer = Data()
         var authenticated = false
         while let line = readLine(fd, &buffer) {
-            guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  object.count == 1, let (name, body) = object.first else { return }
-            let args = body as? [String: Any] ?? [:]
-            if !authenticated {
-                guard name == "hello", let given = args["token"] as? String,
-                      constantTimeEqual(given.lowercased(), token) else { return }
-                authenticated = true
-                adopt(fd)
-                status.pinged()
-                // The app shows the computer as connected right away.
-                status.rewrite()
-                log("the computer connected")
-                launcher.want()
-                reply(fd, ok: ["protocol": protocolVersion, "ecid": ecid() as Any? ?? NSNull(), "machine": machine()])
-                continue
-            }
-            status.pinged()
-            do {
-                switch name {
-                case "ping": reply(fd, ok: [:])
-                case "restart":
-                    // The installer quit: back to normal iPadOS.
-                    guard engine.idleForRestart else { throw ResizeError("The storage is being split; restart later.") }
-                    reply(fd, ok: [:])
-                    log("restarting for the installer")
-                    Thread.detachNewThread {
-                        Thread.sleep(forTimeInterval: 0.5)
-                        // The kernel's own restart (no tool needed: works on any route).
-                        log("restart: \(oc_restart())")
-                    }
-                case "log":
-                    // The helper's own log (timings from boot to the app), its last 64 KiB.
-                    let data = FileManager.default.contents(atPath: logPath) ?? Data()
-                    reply(fd, ok: ["text": String(decoding: data.suffix(65536), as: UTF8.self)])
-                case "snapshot": try reply(fd, okJSON: latestSnapshot())
-                case "split":
-                    guard let bytes = (args["apfs_bytes"] as? NSNumber)?.int64Value,
-                          let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
-                    else { throw ResizeError("A split needs apfs_bytes and the layout's revision.") }
-                    // Partitions after APFS the user approved erasing, when the size needs their space.
-                    let replacing = (args["replacing"] as? [String] ?? []).compactMap(UUID.init(uuidString:))
-                    guard replacing.count == (args["replacing"] as? [String] ?? []).count else { throw ResizeError("replacing holds an invalid partition id.") }
-                    let plan = try engine.plan(PlanRequest(revision: revision, requestedBytes: bytes, createLinux: false, replacing: replacing))
-                    let data = try JSONEncoder().encode(engine.start(StartRequest(planID: plan.id, requestID: UUID())))
-                    try reply(fd, okJSON: data)
-                    // The copy shows the running split from now on.
-                    publish(try? engine.snapshot())
-                default: throw ResizeError("Unknown request.")
+            let keepOpen: Bool = autoreleasepool {
+                guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                      object.count == 1, let (name, body) = object.first else { return false }
+                let args = body as? [String: Any] ?? [:]
+                if !authenticated {
+                    guard name == "hello", let given = args["token"] as? String,
+                          constantTimeEqual(given.lowercased(), token) else { return false }
+                    authenticated = true
+                    adopt(fd)
+                    status.pinged()
+                    // The app shows the computer as connected right away.
+                    status.rewrite()
+                    log("the computer connected")
+                    launcher.want()
+                    reply(fd, ok: ["protocol": protocolVersion, "ecid": ecid() as Any? ?? NSNull(), "machine": machine(), "boot": boot,
+                                   "started": helperStarted.timeIntervalSince1970])
+                    return true
                 }
-            } catch {
-                reply(fd, error: error.localizedDescription)
+                status.pinged()
+                do {
+                    switch name {
+                    case "ping": reply(fd, ok: [:])
+                    case "restart":
+                        // The installer quit: back to normal iPadOS.
+                        guard engine.idleForRestart else { throw ResizeError("The storage is being split; restart later.") }
+                        reply(fd, ok: [:])
+                        log("restarting for the installer")
+                        Thread.detachNewThread {
+                            Thread.sleep(forTimeInterval: 0.5)
+                            // The kernel's own restart (no tool needed: works on any route).
+                            log("restart: \(oc_restart())")
+                        }
+                    case "log":
+                        // The helper's own log (timings from boot to the app), its last 64 KiB.
+                        let data = FileManager.default.contents(atPath: logPath) ?? Data()
+                        reply(fd, ok: ["text": String(decoding: data.suffix(65536), as: UTF8.self)])
+                    case "snapshot": try reply(fd, okJSON: latestSnapshot())
+                    case "split":
+                        guard let bytes = (args["apfs_bytes"] as? NSNumber)?.int64Value,
+                              let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
+                        else { throw ResizeError("A split needs apfs_bytes and the layout's revision.") }
+                        // Partitions after APFS the user approved erasing, when the size needs their space.
+                        let replacing = (args["replacing"] as? [String] ?? []).compactMap(UUID.init(uuidString:))
+                        guard replacing.count == (args["replacing"] as? [String] ?? []).count else { throw ResizeError("replacing holds an invalid partition id.") }
+                        let plan = try engine.plan(PlanRequest(revision: revision, requestedBytes: bytes, createLinux: false, replacing: replacing))
+                        let data = try JSONEncoder().encode(engine.start(StartRequest(planID: plan.id, requestID: UUID())))
+                        try reply(fd, okJSON: data)
+                        // The copy shows the running split from now on, and the app's
+                        // status file says so before the engine first keeps the disk quiet.
+                        let started = try? engine.snapshot()
+                        publish(started)
+                        status.update(started)
+                    case "remove_snapshot":
+                        // iPadOS 12-14: the system snapshot that keeps APFS from shrinking,
+                        // which the user approved removing. The engine checks it again (the
+                        // layout's revision, the name, that iPadOS neither runs from it nor
+                        // reverts to it) and inspects the storage afterwards.
+                        guard let name = args["name"] as? String, !name.isEmpty,
+                              let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
+                        else { throw ResizeError("Removing a snapshot needs its name and the layout's revision.") }
+                        log("removing the snapshot \(name)")
+                        let snapshot = try engine.removeSnapshot(SnapshotRequest(revision: revision, name: name))
+                        log("removed the snapshot \(name)")
+                        try reply(fd, okJSON: JSONEncoder().encode(snapshot))
+                        publish(snapshot)
+                    case "rename_snapshot":
+                        // iPadOS 12-14 runs from its update snapshot: renamed (to
+                        // checkra1n's orig-fs) so the next start runs without it,
+                        // which the user approved. The engine checks it again,
+                        // answers, then restarts the device itself.
+                        guard let name = args["name"] as? String, !name.isEmpty,
+                              let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
+                        else { throw ResizeError("Renaming a snapshot needs its name and the layout's revision.") }
+                        log("renaming the snapshot \(name); the device restarts")
+                        let snapshot = try engine.renameSnapshot(SnapshotRequest(revision: revision, name: name))
+                        try reply(fd, okJSON: JSONEncoder().encode(snapshot))
+                    default: throw ResizeError("Unknown request.")
+                    }
+                } catch {
+                    reply(fd, error: error.localizedDescription)
+                }
+                return true
             }
+            if !keepOpen { return }
         }
     }
 
@@ -469,7 +566,17 @@ do {
             throw ResizeError("Worker was not released by its supervising helper; no mutation was attempted.")
         }
         close(gate)
-        try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        // The engine wrote its journal before releasing this worker; the copy
+        // follows it before the APFS call, which may freeze the iPad, and the
+        // disk settles. Its line is logged after the call: the log is on that disk.
+        let settled = SplitCopy.beforeCall(journal: journalDirectory)
+        do {
+            try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        } catch {
+            log("worker: " + settled)
+            throw error
+        }
+        log("worker: " + settled)
         exit(0)
     }
     guard embedded != nil || !CommandLine.arguments.contains("--embedded") else {

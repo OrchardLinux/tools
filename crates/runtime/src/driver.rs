@@ -27,8 +27,19 @@ pub struct Options {
     pub app: App,
     /// Board data to use instead of the release's own (development).
     pub data: Option<PathBuf>,
-    /// The release index (from the stamp).
+    /// The release index (a URL or file; development, tests).
     pub index: Option<String>,
+    /// The one app (the window): Found asks Install or Start a system, and
+    /// the system is chosen from orchard's list in the flow.
+    pub one_app: bool,
+    /// The system of orchard's list to install (`--system`): the one app
+    /// lists only it; the terminal installs it.
+    pub system: Option<String>,
+    /// Its channel (`--channel`); None: the system's first.
+    pub channel: Option<orchard_flow::Channel>,
+    /// The orchard was given (ORCHARD_VERSION, --orchard): a channel's own
+    /// orchard doesn't replace it.
+    pub orchard_pinned: bool,
     /// A local release build instead of the published one.
     pub local: Option<PathBuf>,
     /// A companion directory instead of the built-in one (development).
@@ -40,6 +51,9 @@ pub struct Options {
     /// A platform whose layer is a file on this computer, installed in
     /// place of the release's own (a kernel built here).
     pub platform: Option<orchard_boards::release::Platform>,
+    /// Install tools made here, installed in place of the chosen Orchard's
+    /// on boards of their root architecture (`true`: the 32-bit one).
+    pub install_tools: Option<(bool, orchard_boards::release::Receipt)>,
     /// Install into this disk file instead of the device's storage (`--disk`).
     pub disk_file: Option<crate::disk_file::DiskFile>,
     /// The boot route to take (`--boot`); None: ORCHARD_BOOT, else the
@@ -53,6 +67,8 @@ pub struct Options {
     /// effects are reported and skipped, so the flow can be clicked through
     /// safely with a real device attached.
     pub live: bool,
+    /// The flow's options from its first step, before a `SetOptions` event.
+    pub flow_options: orchard_flow::Options,
     pub cache: PathBuf,
 }
 
@@ -62,16 +78,22 @@ impl Options {
             app,
             data: None,
             index: None,
+            one_app: false,
+            system: None,
+            channel: None,
+            orchard_pinned: false,
             local: None,
             companion: None,
             pongo: None,
             boot: None,
             m1n1: None,
             platform: None,
+            install_tools: None,
             disk_file: None,
             only: None,
             fetch: true,
             live: false,
+            flow_options: orchard_flow::Options::default(),
             // orchard's cache (the cache crate's place, or ORCHARD_CACHE),
             // shared with resize-apfs and the command line.
             cache: std::env::var_os("ORCHARD_CACHE")
@@ -105,9 +127,13 @@ impl Options {
         if let Some(platform) = &self.platform {
             executor = executor.with_platform_layer(platform.clone());
         }
+        if let Some((arm, tools)) = &self.install_tools {
+            executor = executor.with_install_tools(*arm, tools.clone());
+        }
         if let Some(disk) = &self.disk_file {
             executor = executor.with_disk_file(disk.clone());
         }
+        executor.set_orchard(&self.flow_options.orchard);
         Ok(executor)
     }
 }
@@ -119,10 +145,15 @@ pub trait Observer: Send + 'static {
     fn stepped(&mut self, _flow: &Flow) {}
     /// The flow after every event.
     fn changed(&mut self, flow: &Flow);
+    /// A terminal install failure for which this front end only watches for iOS.
+    fn await_ios<'a>(&self, _state: &'a orchard_flow::State) -> Option<&'a orchard_flow::Device> { None }
     /// Each effect, before it is carried out.
     fn effect(&mut self, _effect: &Effect) {}
     /// Each USB event, before the flow sees it.
     fn usb(&mut self, _event: &Event) {}
+    /// The system chosen (or named) from orchard's list: its name and
+    /// wordmark for the window.
+    fn system(&mut self, _system: &crate::distributions::Distribution) {}
     /// Something that went wrong outside the flow (USB access).
     fn problem(&mut self, message: &str) {
         eprintln!("{message}");
@@ -139,16 +170,37 @@ pub struct Handle {
     /// Send user input (Continue, Skip, the account …) here.
     pub events: Sender<Event>,
     pub executor: Executor,
+    launcher: Option<Sender<crate::launcher::Job>>,
+}
+
+impl Handle {
+    /// The launcher ends without starting an entry: a device that m1n1 holds
+    /// with its entries listed restarts into its own system instead of
+    /// waiting in the proxy. Returns once the restart is out (or after 10 s).
+    pub fn leave_m1n1(&self) {
+        let Some(jobs) = &self.launcher else { return };
+        let (done, out) = mpsc::channel();
+        if jobs.send(crate::launcher::Job::Leave(done)).is_ok() {
+            let _ = out.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
 }
 
 /// Starts the demo script instead of the driver: no USB, no work, no device
 /// (see demo.rs). Its handle has an executor only for the release's name.
+/// In development builds only: a release carries no demo.
+#[cfg(not(debug_assertions))]
+pub fn start_demo(_options: Options, _observer: impl Observer) -> Result<Handle> {
+    Err(orchard_cache::Error::new(orchard_cache::Code::Unsupported, "the demo is only in development builds"))
+}
+
+#[cfg(debug_assertions)]
 pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
-    let handle = Handle { events: tx.clone(), executor };
-    let app = options.app;
-    std::thread::spawn(move || crate::demo::run(app, observer, rx, tx));
+    let handle = Handle { events: tx.clone(), executor, launcher: None };
+    let (app, one_app, system) = (options.app, options.one_app, options.system.clone());
+    std::thread::spawn(move || crate::demo::run(app, one_app, system, observer, rx, tx));
     Ok(handle)
 }
 
@@ -158,19 +210,51 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     crate::flags::log_active();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
+    // The terminal names its system: orchard's list says where it is.
+    let mut observer = observer;
+    let mut listed = Vec::new();
+    let mut flow_options = options.flow_options.clone();
+    if let (false, Some(id)) = (options.one_app, &options.system) {
+        listed = crate::distributions::fetch(&executor)?;
+        let found = crate::distributions::find(&listed, id).ok_or_else(|| {
+            let known: Vec<&str> = listed.iter().map(|d| d.system.id.as_str()).collect();
+            orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("orchard lists no system {id} (it lists {})", known.join(", ")))
+        })?;
+        let channel = found.system.pick(options.channel);
+        if options.channel.is_some_and(|c| c != channel) {
+            return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, options.channel.unwrap_or_default().name())));
+        }
+        executor.set_system(&found.repository, found.tags.as_deref(), channel);
+        // The channel's orchard, unless one was given.
+        if !options.orchard_pinned {
+            flow_options.orchard = found.system.orchard_of(channel);
+            executor.set_orchard(&flow_options.orchard);
+        }
+        orchard_flow::set_system_name(&found.system.name);
+        observer.system(found);
+    }
     let catalog = Catalog::open(&executor.data()?)?;
     executor.check_boot()?;
-    let handle = Handle { events: tx.clone(), executor: executor.clone() };
+    let launcher_jobs = crate::launcher::spawn(executor.clone(), tx.clone());
+    let handle = Handle { events: tx.clone(), executor: executor.clone(), launcher: Some(launcher_jobs.clone()) };
     let driver = Driver {
         app: options.app,
+        one_app: options.one_app,
+        only_system: options.system.clone(),
+        channel: options.channel,
+        distributions: std::sync::Arc::new(std::sync::Mutex::new(listed)),
         fetch: options.fetch,
         live: options.live,
         only: options.only.clone(),
         jobs: installing::spawn(executor.clone(), tx.clone()),
-        launcher_jobs: crate::launcher::spawn(executor.clone(), tx.clone()),
+        launcher_jobs,
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
-        app_options: orchard_flow::Options::default(),
+        linux_at: Default::default(),
+        cache: options.cache.clone(),
+        app_options: flow_options,
+        whole_disk: false,
+        orchard_pinned: options.orchard_pinned,
         login: Default::default(),
         checkra1n: Default::default(),
         executor,
@@ -226,8 +310,34 @@ fn enter_recovery(udid: Option<String>, events: Sender<Event>) {
     });
 }
 
+/// Restarts a device running Orchard Linux into recovery mode, on a thread
+/// of its own: iBoot's auto-boot off, then a restart. Why it didn't go
+/// comes back as Event::RecoveryFailed, and nothing on the device changed.
+fn restart_linux(cache: std::path::PathBuf, location: Option<String>, events: Sender<Event>) {
+    std::thread::spawn(move || {
+        let Some(location) = location else {
+            let _ = events.send(Event::RecoveryFailed("where the device is on USB is not known".into()));
+            return;
+        };
+        let device = orchard_device::select::Selector { location: Some(location), ..Default::default() };
+        match orchard_remote::recovery::restart_into_recovery(&cache, &device) {
+            Ok(()) => eprintln!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
+            Err(e) => {
+                eprintln!("{} linux: restart into recovery mode: {e}", crate::install::stamp());
+                let _ = events.send(Event::RecoveryFailed(e.to_string()));
+            }
+        }
+    });
+}
+
 struct Driver<O: Observer> {
     app: App,
+    one_app: bool,
+    orchard_pinned: bool,
+    only_system: Option<String>,
+    channel: Option<orchard_flow::Channel>,
+    /// orchard's list of systems, once read.
+    distributions: std::sync::Arc<std::sync::Mutex<Vec<crate::distributions::Distribution>>>,
     fetch: bool,
     live: bool,
     only: Option<crate::Only>,
@@ -238,9 +348,16 @@ struct Driver<O: Observer> {
     companion_jobs: Sender<CompanionJob>,
     /// The UDID each device had while it ran iOS, for what is asked of it there.
     udids: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
+    /// The USB location of each device seen running Orchard Linux, to reach
+    /// it there.
+    linux_at: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
+    /// orchard's cache: this computer's SSH keys for the device's systems.
+    cache: std::path::PathBuf,
     /// The Options as they start; the environment's switches count until
     /// the user changes one.
     app_options: orchard_flow::Options,
+    /// What the install worker was last told about erasing iPadOS.
+    whole_disk: bool,
     /// An Apple sign-in that waits for its code.
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
@@ -276,10 +393,26 @@ impl<O: Observer> Driver<O> {
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         // Failures carry their reason only in the event: keep it.
-        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
+        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
             self.observer.problem(&format!("failed: {event:?}"));
         }
+        // A link's system: its name and wordmark as soon as the list is in.
+        if let (true, Some(id), Event::Systems(_)) = (self.one_app, &self.only_system, &event) {
+            let list = self.distributions.lock().expect("distributions").clone();
+            if let Some(d) = crate::distributions::find(&list, id) {
+                orchard_flow::set_system_name(&d.system.name);
+                self.observer.system(d);
+            }
+        }
         let (next, effects) = step(self.app, flow, event);
+        // Erasing iPadOS reaches the install worker before its install
+        // system shows up, so its first look at the disk is the whole of it.
+        if next.whole_ipad != self.whole_disk {
+            self.whole_disk = next.whole_ipad;
+            let _ = self.jobs.send(Job::WholeDisk(next.whole_ipad));
+        }
+        // The Options' "Orchard version": what is fetched from here on is that Orchard's.
+        self.executor.set_orchard(&next.options.orchard);
         self.observer.stepped(&next);
         for effect in effects {
             self.observer.effect(&effect);
@@ -296,15 +429,50 @@ impl<O: Observer> Driver<O> {
                     | Effect::PrepareRecovery(_)
                     | Effect::RestartFromRecovery(_)
                     | Effect::EnterRecovery(_)
+                    | Effect::RestartLinuxIntoRecovery(_)
                     | Effect::InstallHelper(_)
                     | Effect::InstallHelperAgain(_)
                     | Effect::RemoveHelper(_)
+                    | Effect::EnterKdfu { .. }
             );
             if acts_on_device && !self.live {
                 self.observer.problem(&format!("not live: skipped {effect:?} (run with --live to act on the device)"));
                 continue;
             }
             match effect {
+                Effect::FetchSystems => {
+                    // Until it can be read: every 10 s, the screen says why meanwhile.
+                    let (executor, events, slot) = (self.executor.clone(), self.events.clone(), self.distributions.clone());
+                    std::thread::spawn(move || loop {
+                        match crate::distributions::fetch(&executor) {
+                            Ok(list) => {
+                                let systems = list.iter().map(|d| d.system.clone()).collect();
+                                *slot.lock().expect("distributions") = list;
+                                let _ = events.send(Event::Systems(systems));
+                                return;
+                            }
+                            Err(e) => {
+                                eprintln!("{} systems: {e} (trying again in 10 s)", crate::install::stamp());
+                                if events.send(Event::SystemsFailed(e.to_string())).is_err() {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_secs(10));
+                            }
+                        }
+                    });
+                }
+                Effect::UseSystem(ref chosen) => {
+                    let list = self.distributions.lock().expect("distributions").clone();
+                    match crate::distributions::find(&list, &chosen.id) {
+                        Some(d) => {
+                            eprintln!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
+                            self.executor.set_system(&d.repository, d.tags.as_deref(), chosen.channel);
+                            orchard_flow::set_system_name(&d.system.name);
+                            self.observer.system(d);
+                        }
+                        None => self.observer.problem(&format!("system {} is not in orchard's list", chosen.id)),
+                    }
+                }
                 Effect::Notify(text) => records::notify(&text),
                 Effect::RequestUsbAccess => {
                     let events = self.events.clone();
@@ -320,7 +488,11 @@ impl<O: Observer> Driver<O> {
                         let _ = rx.recv_timeout(Duration::from_secs(3));
                     }
                 }
-                Effect::Quit => self.observer.quit(),
+                Effect::Quit => {
+                    // Nothing it started outlives the window.
+                    crate::terminal::stop_all();
+                    self.observer.quit()
+                }
                 Effect::PrepareInstall => drop(self.jobs.send(Job::Prepare)),
                 Effect::StartInstall(account) => drop(self.jobs.send(Job::Start(account))),
                 Effect::RestartStream => drop(self.jobs.send(Job::Restart)),
@@ -332,7 +504,12 @@ impl<O: Observer> Driver<O> {
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
+                Effect::ContinueSplit { apfs_bytes, splittable_bytes } => {
+                    drop(self.companion_jobs.send(CompanionJob::ContinueSplit { apfs_bytes, splittable_bytes }))
+                }
                 Effect::RefreshLayout => drop(self.companion_jobs.send(CompanionJob::Refresh)),
+                Effect::RemoveSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RemoveSnapshot { name: name.clone() })),
+                Effect::RenameSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RenameSnapshot { name: name.clone() })),
                 Effect::PrepareRecovery(id) => crate::recovery_mode::spawn(id, false, self.events.clone()),
                 Effect::RestartFromRecovery(id) => crate::recovery_mode::spawn(id, true, self.events.clone()),
                 Effect::BootInstallEnv(_) | Effect::BootIpadosWithOverlay(_) => {
@@ -347,11 +524,13 @@ impl<O: Observer> Driver<O> {
                             // The chip from the board data, for what a failure says.
                             let soc = device
                                 .as_ref()
-                                .and_then(|d| Catalog::open(&executor.data().ok()?).and_then(|c| c.chip(c.board(&d.board)?.chip)).ok())
+                                .and_then(|d| Catalog::open(&executor.data().ok()?).and_then(|c| c.board_chip(&c.board(&d.board)?)).ok())
                                 .map(|chip| chip.soc)
                                 .unwrap_or_default();
-                            let started = crate::overlay::Companion::embedded()
-                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, &companion.helper, &token, orchard_flow::system_name()));
+                            let ecid = device.as_ref().map(|d| d.id.0.clone());
+                            let started = executor
+                                .companion()
+                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, ecid.as_deref(), &companion.helper, &token, orchard_flow::system_name()));
                             match (started, device) {
                                 (Ok(session), Some(device)) => {
                                     let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token });
@@ -369,6 +548,40 @@ impl<O: Observer> Driver<O> {
                 // goes on when the device gets there another way (a restart
                 // into recovery mode by hand), and the helper app says so.
                 Effect::EnterRecovery(id) => enter_recovery(self.udids.get(&id).cloned(), self.events.clone()),
+                Effect::RestartLinuxIntoRecovery(id) => restart_linux(self.cache.clone(), self.linux_at.get(&id).cloned(), self.events.clone()),
+                // kDFU from the device's own iOS: kloader over SSH, on a
+                // thread of its own; the flow waits for kDFU on USB.
+                Effect::EnterKdfu { ref id, ref password } => {
+                    let (udid, board) = (self.udids.get(id).cloned(), next.state.device().map(|d| d.board.clone()));
+                    let ecid = id.0.clone();
+                    // Into DFU mode only (`orchard dfu enter`, `run`,
+                    // `launch --disk`): nothing starts the installed system's
+                    // entries, so any m1n1 that starts on the board will do.
+                    let launches = self.app == App::Launcher && !next.options.stop_in_dfu;
+                    let purpose = if launches { crate::ibss::ArmUse::Launch } else { crate::ibss::ArmUse::Install };
+                    let (executor, events, password) = (self.executor.clone(), self.events.clone(), password.clone());
+                    std::thread::spawn(move || {
+                        let (Some(udid), Some(board)) = (udid, board) else {
+                            let _ = events.send(Event::KdfuFailed("the device is not known to usbmuxd".into()));
+                            return;
+                        };
+                        let lines = std::sync::Mutex::new(Vec::new());
+                        let say = |step: &str| {
+                            eprintln!("{} kdfu: {step}", crate::install::stamp());
+                            let mut lines = lines.lock().expect("lines lock");
+                            lines.push(step.to_owned());
+                            let _ = events.send(Event::StartLog("kloader".into(), lines.clone()));
+                        };
+                        let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, purpose, password, &say);
+                        eprintln!("{} kdfu: {outcome:?}", crate::install::stamp());
+                        let _ = events.send(match outcome {
+                            crate::kloader::Outcome::Launched => Event::KdfuLaunched,
+                            crate::kloader::Outcome::NeedsPassword => Event::KdfuNeedsPassword,
+                            crate::kloader::Outcome::Refused(why) => Event::KdfuRefused(why),
+                            crate::kloader::Outcome::Failed(why) => Event::KdfuFailed(why),
+                        });
+                    });
+                }
                 Effect::RemoveHelper(_) => {
                     let slot = self.checkra1n.clone();
                     std::thread::spawn(move || {
@@ -379,11 +592,15 @@ impl<O: Observer> Driver<O> {
                         }
                     });
                 }
-                // The helper app (Dopamine): signed and installed on a
-                // thread of its own; once it is there, the companion's
+                // The helper app (Dopamine, Amethyst): signed and installed
+                // on a thread of its own; once it is there, the companion's
                 // connection is tried with its token.
                 Effect::InstallHelper(ref id) | Effect::InstallHelperAgain(ref id) => {
                     let again = matches!(effect, Effect::InstallHelperAgain(_));
+                    let host = match next.helper() {
+                        Some(orchard_flow::Helper::Amethyst) => crate::access_dopamine::Host::Amethyst,
+                        _ => crate::access_dopamine::Host::Dopamine,
+                    };
                     let (udid, device) = (self.udids.get(id).cloned(), next.state.device().cloned());
                     let (executor, events, jobs) = (self.executor.clone(), self.events.clone(), self.companion_jobs.clone());
                     std::thread::spawn(move || {
@@ -399,9 +616,9 @@ impl<O: Observer> Driver<O> {
                         let say = |step: &str| {
                             let mut lines = lines.lock().expect("lines lock");
                             lines.push(step.to_owned());
-                            let _ = events.send(Event::StartLog(lines.clone()));
+                            let _ = events.send(Event::StartLog("the helper app's install".into(), lines.clone()));
                         };
-                        let _ = events.send(match crate::helper_app::install(&executor, &udid, &say) {
+                        let _ = events.send(match crate::helper_app::install(&executor, &udid, host, &say) {
                             crate::helper_app::Outcome::Installed { token } => {
                                 let _ = jobs.send(CompanionJob::Attach { udid, device, token });
                                 Event::HelperInstalled
@@ -451,12 +668,15 @@ impl<O: Observer> Driver<O> {
                 effect if self.fetch => {
                     // Which tools: the ones of the helper and start in effect.
                     if effect == Effect::Fetch(orchard_flow::Asset::Palera1n) {
-                        self.executor.want(crate::exec::tools_of(self.app, &next));
+                        self.executor.want(crate::exec::tools_of(next.app_for(self.app), &next));
                     }
                     self.executor.run(&effect, next.state.device())
                 }
                 _ => {}
             }
+        }
+        if self.observer.await_ios(&next.state).is_some() {
+            let _ = self.jobs.send(Job::Close);
         }
         self.observer.changed(&next);
         next
@@ -486,7 +706,22 @@ impl<O: Observer> Driver<O> {
         // Sightings in normal or recovery mode wait a moment: a device passes
         // through them on its way to DFU, and screens shouldn't flicker.
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
-        let mut flow = self.feed(Flow::new(), Event::Started);
+        let mut start = Flow::new();
+        start.options = self.app_options.clone();
+        start.one_app = self.one_app;
+        start.orchard_pinned = self.orchard_pinned;
+        start.only_system = self.only_system.clone().filter(|_| self.one_app);
+        // The terminal's system, as the list has it: the flow stops on a
+        // device it isn't available for, before anything of it is downloaded.
+        if let (false, Some(id)) = (self.one_app, &self.only_system) {
+            let list = self.distributions.lock().expect("distributions").clone();
+            start.systems = crate::distributions::find(&list, id).map(|d| vec![d.system.clone()]).unwrap_or_default();
+        }
+        start.channel = self.channel;
+        // The iPad's copy of a split's record is read whenever it is found
+        // running iPadOS (split_check); the launcher's flow ignores it.
+        start.split_checks = true;
+        let mut flow = self.feed(start, Event::Started);
         // Linux: the user's account can't reach the device until the udev rule is in.
         if usb_access::needed() {
             flow = self.feed(flow, Event::UsbAccessDenied);
@@ -501,7 +736,13 @@ impl<O: Observer> Driver<O> {
         let mut named_at: Option<String> = None;
         // The devices this run holds, so that no other work touches them.
         let mut held = crate::held::Held::default();
+        // Another program that has the run's device open, looked up once a
+        // second off this loop (it asks the system's registry).
+        let (using_tx, using_rx) = mpsc::channel::<Option<(u32, String)>>();
+        let mut using_next = Instant::now();
+        let mut using_asked = false;
         loop {
+            let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
             if kind != waiting.0 {
                 waiting = (kind, Instant::now(), false);
@@ -530,9 +771,12 @@ impl<O: Observer> Driver<O> {
                                 }
                             }
                         }
+                        // A fixed port is known before lockdown supplies an ECID.
+                        // Other ports are still listed for tools that require exclusive USB access.
+                        let requested_port = |d: &orchard_usb::Device| self.only.as_ref().is_none_or(|only| only.at_requested_port(d));
                         // A device plugged in running iPadOS: ask it who it is,
                         // one question at a time, at most every 5 s.
-                        for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal) {
+                        for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)) {
                             let due = |u: &str| lockdown_next.get(u).is_none_or(|t| Instant::now() >= *t);
                             if let Some(udid) = usb.identity.udid.clone().filter(|u| !watcher.knows(u) && due(u) && !asking.contains(u)) {
                                 lockdown_next.insert(udid.clone(), Instant::now() + Duration::from_secs(5));
@@ -544,9 +788,18 @@ impl<O: Observer> Driver<O> {
                                 });
                             }
                         }
+                        // The CLI is ending this install. Leave the receiver alone: reopening it
+                        // cancels its reboot. Use the same USB and lockdown answers as Connect.
+                        if let Some(device) = &await_ios {
+                            if installing::back_in_ios(&watcher, &devices, &device.id) {
+                                self.feed(flow, Event::Attached { device: device.clone(), mode: UsbMode::Normal });
+                                return;
+                            }
+                            continue;
+                        }
                         // A device unplugged starts again when it comes back.
                         let plugged: std::collections::BTreeSet<String> =
-                            devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal).filter_map(|d| d.identity.udid.clone()).collect();
+                            devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)).filter_map(|d| d.identity.udid.clone()).collect();
                         plugged_since.retain(|u, _| plugged.contains(u));
                         failed.retain(|u| plugged.contains(u));
                         for udid in &plugged {
@@ -570,12 +823,31 @@ impl<O: Observer> Driver<O> {
                                 named_at = Some(device.location.clone());
                             }
                         }
+                        while let Ok(program) = using_rx.try_recv() {
+                            using_asked = false;
+                            if program != flow.used_by {
+                                flow = self.feed(flow, Event::UsedBy(program));
+                            }
+                        }
                         let (named, unnamed): (Vec<_>, Vec<_>) = devices.iter().cloned().partition(|d| {
                             self.only.as_ref().is_none_or(|only| {
                                 let ecid = watcher.ecid(d);
                                 only.is(d, ecid.as_deref()) || (ecid.is_none() && named_at.as_deref() == Some(d.location.as_str()))
                             })
                         });
+                        // Who else has the run's device open, where there is exactly one.
+                        if !using_asked && Instant::now() >= using_next && cfg!(target_os = "macos") {
+                            using_next = Instant::now() + Duration::from_secs(1);
+                            match named.as_slice() {
+                                [device] => {
+                                    using_asked = true;
+                                    let (tx, location) = (using_tx.clone(), device.location.clone());
+                                    std::thread::spawn(move || drop(tx.send(crate::using::program(&location))));
+                                }
+                                _ if flow.used_by.is_some() => flow = self.feed(flow, Event::UsedBy(None)),
+                                _ => {}
+                            }
+                        }
                         // A device running iOS says who it is a moment after it
                         // shows up: until then it is not known to be another.
                         let asked = |d: &orchard_usb::Device| {
@@ -583,7 +855,24 @@ impl<O: Observer> Driver<O> {
                                 && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
                                 && watcher.ecid(d).is_none()
                         };
-                        let mut unnamed: Vec<_> = unnamed.into_iter().filter(|d| orchard_usb::apple_device(d) && !asked(d)).collect();
+                        // A device in iOS that has yet to tell its ECID may be the
+                        // named one: until it has, the others are not reported as
+                        // all there is ("the device you named is not among these").
+                        let unidentified = devices.iter().any(|d| asked(d));
+                        // With the device named (--ecid, --location) the flow never
+                        // waits for other devices to go: it knows which one is its own,
+                        // and everything of ours is addressed to it (its ECID, its port).
+                        // What can't be addressed is guarded where it runs, not here:
+                        // palera1n and checkra1n take the first device they find, so
+                        // their starts check for a device they could take right before
+                        // and while they run (chain::alone, access_checkra1n::start_ios).
+                        // Refusing the whole flow instead stopped runs that were safe:
+                        // a second phone in iOS held up a launch by the ibss route.
+                        let target_named = self.only.is_some();
+                        let mut unnamed: Vec<_> = unnamed
+                            .into_iter()
+                            .filter(|d| orchard_usb::apple_device(d) && !asked(d))
+                            .collect();
                         // One piece of work on a device at a time: a device in
                         // DFU mode is taken before the flow hears of it, and one
                         // that other work holds is left to it.
@@ -625,18 +914,32 @@ impl<O: Observer> Driver<O> {
                                     self.udids.insert(device.id.clone(), udid);
                                 }
                             }
+                            if let Event::Attached { device, mode: UsbMode::Installed } = seen {
+                                if let Some(at) = watcher.location(&device.id) {
+                                    self.linux_at.insert(device.id.clone(), at.to_owned());
+                                }
+                            }
                         }
                         // Other Apple devices besides the one being worked on:
-                        // neither app goes on until they're gone.
+                        // neither app goes on until they're gone. An explicit
+                        // --ecid/--location isolates this run, so once that
+                        // device is known, unrelated connected devices do not
+                        // stop it.
                         {
                             let target = flow.state.device().map(|d| d.id.clone());
-                            let mut others = if target.is_none() && !unnamed.is_empty() {
+                            let mut others = if self.only.is_some() && (target.is_some() || unidentified) {
+                                Vec::new()
+                            } else if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.
                                 listed_devices(&catalog, &watcher, &unnamed, None)
-                            } else if watcher.others(&devices, target.as_ref()).is_empty() {
-                                Vec::new()
                             } else {
-                                listed_devices(&catalog, &watcher, &devices, flow.state.device())
+                                // The ones in the way, and the target with them:
+                                // not the devices the rule leaves alone.
+                                let mut shown = if target_named { Vec::new() } else { watcher.others(&devices, target.as_ref()) };
+                                if !shown.is_empty() {
+                                    shown.extend(devices.iter().filter(|d| target.as_ref().is_some_and(|t| watcher.is_target(d, t))).cloned());
+                                }
+                                listed_devices(&catalog, &watcher, &shown, flow.state.device())
                             };
                             // A device other work holds says so in place of its mode.
                             for (device, holder) in &in_use {
@@ -677,17 +980,32 @@ impl<O: Observer> Driver<O> {
                             self.observer.usb(&event);
                             // The companion and the install system are the installer's; the
                             // launcher leaves them alone (an installer may be running too).
-                            let installer = self.app == App::Installer;
+                            let installer = flow.app_for(self.app) == App::Installer;
                             if let (true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, &event) {
                                 let udid = watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone());
                                 // The token of the helper that runs there: the
                                 // helper app's on the route without DFU, else
                                 // the overlay's.
                                 let token = |udid: &str| match flow.helper() {
-                                    Some(orchard_flow::Helper::Dopamine) => crate::helper_app::token(&self.executor, udid),
+                                    Some(orchard_flow::Helper::Dopamine | orchard_flow::Helper::Amethyst) => crate::helper_app::token(&self.executor, udid),
                                     Some(orchard_flow::Helper::Checkra1n) => self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone()),
                                     _ => self.executor.companion_token(),
                                 };
+                                // What the iPad says of a split (installer-app.pen g72vG):
+                                // read from the device every time, never kept here.
+                                if let Some(udid) = udid.clone() {
+                                    let watched = match &flow.state {
+                                        orchard_flow::State::Splitting { device: d, link, reopened, .. } if d.id == device.id => crate::split_check::Watched {
+                                            stayed: *link == orchard_flow::Link::Up && !*reopened,
+                                            detached: *link == orchard_flow::Link::Lost,
+                                        },
+                                        _ => crate::split_check::Watched::default(),
+                                    };
+                                    crate::split_check::spawn(udid, self.cache.join("logs"), watched, self.events.clone());
+                                } else {
+                                    // Nothing to ask it with: nothing is known, and Continue goes on.
+                                    let _ = self.events.send(Event::SplitChecked(orchard_flow::SplitCheck::Unknown { helper: false }));
+                                }
                                 if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
                                     let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token });
                                 }
@@ -702,12 +1020,22 @@ impl<O: Observer> Driver<O> {
                     }
                     Err(e) => {
                         self.observer.problem(&format!("usb: {e}"));
-                        flow = self.feed(flow, Event::UsbAccessDenied);
+                        // Linux under root has no rule of its own to offer;
+                        // every other host keeps asking as before.
+                        if await_ios.is_none() && (!cfg!(target_os = "linux") || usb_access::current_user_uses_usb_rule()) {
+                            flow = self.feed(flow, Event::UsbAccessDenied);
+                        }
                     }
                 }
             }
             // User input and work results, as they come; USB every half second.
             match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(_) if await_ios.is_some() => {}
+                Ok(Event::QuitUser) => {
+                    if let Some((pid, name)) = &flow.used_by {
+                        crate::using::quit(*pid, name);
+                    }
+                }
                 Ok(event) => flow = self.feed(flow, event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -726,7 +1054,7 @@ fn listed_devices(
     target: Option<&orchard_flow::Device>,
 ) -> Vec<orchard_flow::Other> {
     // Whether a listed device is the one being installed on (orchard_usb::others).
-    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.others(std::slice::from_ref(d), Some(&t.id)).is_empty());
+    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.is_target(d, &t.id));
     devices
         .iter()
         .filter(|d| orchard_usb::apple_device(d))

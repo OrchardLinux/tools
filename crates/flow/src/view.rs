@@ -45,6 +45,9 @@ pub struct DeviceView {
     /// The no-Home-button tab before a device is known: an iPhone with a
     /// Home button drawn in front of the iPad, both taking these steps.
     pub pair: bool,
+    /// The power cord is highlighted: it goes out and back in (the Apple TV
+    /// 4K's way into DFU mode where tvOS can't be reached, 5.22).
+    pub cord: bool,
 }
 
 /// Which screen design the state shows; the text column's key.
@@ -55,6 +58,14 @@ pub enum ScreenKind {
     Connect,
     Several,
     Unsupported,
+    // In the order the flow goes (the window slides a later screen in from
+    // the right): the one app's Found, then "Choose a system", then Found
+    // as the installer's ("Make room").
+    /// The one app's Found: Install, or Start a system.
+    InstallOrStart,
+    /// The one app's "Choose a system": which system to install, and its
+    /// channel.
+    ChooseSystem,
     /// One screen for every mode a device is found in; what it says comes
     /// from [`rules::found`].
     Found,
@@ -77,11 +88,21 @@ pub enum ScreenKind {
     SplittingReopened,
     Reconnect,
     SplitDone,
+    /// 8.16 / 8.17: the split a restart interrupted, by the helper in effect.
+    SplitInterrupted,
+    /// 8.19 / 8.19b: stopped after restarts at the same step.
+    SplitStopped,
     /// A round into DFU mode: the device restarting into recovery mode,
     /// then the guided run from there.
     DfuAgain,
     /// The user brings the device into pwned DFU mode.
     WaitPwned,
+    /// The installer takes the device from its own iOS into kDFU (kloader).
+    EnteringKdfu,
+    /// The same, when it didn't get there: why, and Try again.
+    KdfuFailed,
+    /// iOS's root password, for the sign-in over the cable.
+    KdfuPassword,
     CreateAccount,
     ConfirmErase,
     NotPrepared,
@@ -89,7 +110,7 @@ pub enum ScreenKind {
     InstallFailed,
     Starting,
     Launching,
-    ChooseSystem,
+    ChooseEntry,
     NothingInstalled,
 }
 
@@ -104,7 +125,50 @@ pub fn view_flow(app: App, flow: &crate::Flow) -> (DeviceView, ScreenKind) {
     if flow.refusing() {
         return view(app, &State::Several { devices: Vec::new() });
     }
-    view_with(app, &flow.options, &flow.state)
+    let app = flow.app_for(app);
+    if flow.asks_install_or_start() {
+        if let State::Found { device, confirm_skip: false, restart: false, .. } = &flow.state {
+            if device.support != crate::Support::Unsupported {
+                let (device, _) = view_with(app, &flow.options, &flow.state);
+                return (device, ScreenKind::InstallOrStart);
+            }
+        }
+    }
+    let (mut device, mut kind) = view_with(app, &flow.options, &flow.state);
+    // The split screen against the space the chosen system needs.
+    if let State::ChooseSplit { layout, .. } = &flow.state {
+        kind = split_kind(layout, &flow.space);
+    }
+    // tvOS couldn't be reached: the power cord out and back in (5.22),
+    // waiting for DFU mode, until a run from recovery mode takes over.
+    if flow.power_cord && matches!(flow.state, State::DfuAgain { recovery: None, seen: None | Some(UsbMode::Normal), .. }) {
+        device = DeviceView { cord: true, rings: true, buttons: None, ..device };
+    }
+    // The one app's Make room: the device was found two screens ago; the
+    // check confirms only that (Found), so here it is lit with nothing on
+    // it, as on "Choose a system".
+    if flow.one_app && flow.app == Some(App::Installer) && matches!(kind, ScreenKind::Found | ScreenKind::SkipConfirmation) {
+        if let State::Found { device: d, mode, restart, .. } = &flow.state {
+            let next = rules::found(app, &flow.options, d, *mode, *restart).next;
+            if matches!(next, rules::Next::RoomAfterRestart | rules::Next::RoomWithHelperApp | rules::Next::RoomGuided | rules::Next::RoomFromDfu) {
+                device.glyph = Glyph::None;
+            }
+        }
+    }
+    (device, kind)
+}
+
+/// The split screen: no room below the system's minimum, little room below
+/// [`crate::RECOMMENDED_OMARCHY_GB`].
+fn split_kind(layout: &crate::Layout, space: &crate::Space) -> ScreenKind {
+    let max = layout.max_omarchy_gb();
+    if max < space.minimum_gb() {
+        ScreenKind::ChooseSplitNoRoom
+    } else if max < crate::RECOMMENDED_OMARCHY_GB {
+        ScreenKind::ChooseSplitLittleRoom
+    } else {
+        ScreenKind::ChooseSplit
+    }
 }
 
 /// [`view_with`] with the Options as they start.
@@ -113,6 +177,17 @@ pub fn view(app: App, state: &State) -> (DeviceView, ScreenKind) {
 }
 
 pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceView, ScreenKind) {
+    let (device, kind) = view_state(app, options, state);
+    // An Apple TV has no screen: no glyph and no lit screen on its drawing,
+    // only the states its outlines, buttons and cables show (Device states ·
+    // Apple TV in installer-app.pen).
+    if device.model.is_apple_tv() {
+        return (DeviceView { glyph: Glyph::None, screen: Screen::Off, ..device }, kind);
+    }
+    (device, kind)
+}
+
+fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView, ScreenKind) {
     use Glyph as G;
     use State as S;
     let model = |s: &State| s.device().map(|d| d.model);
@@ -125,6 +200,7 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         buttons: None,
         rings: false,
         pair: false,
+        cord: false,
     };
     let lit = |m: Model, glyph: Glyph| DeviceView { screen: Screen::Lit, glyph, ..off(m) };
     let error = |m: Model, glyph: Glyph| DeviceView { tint: Tint::Error, glyph, ..off(m) };
@@ -154,23 +230,16 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         // On, waiting for the user's taps on it.
         S::HelperSteps { .. } => (lit(m, G::None), ScreenKind::HelperSteps),
         S::WaitingForIpados { .. } => (lit(m, G::Spinner), ScreenKind::WaitingForIpados),
-        S::ChooseSplit { layout, .. } => {
-            let max = layout.max_omarchy_gb();
-            let kind = if max < crate::MIN_OMARCHY_GB {
-                ScreenKind::ChooseSplitNoRoom
-            } else if max < crate::RECOMMENDED_OMARCHY_GB {
-                ScreenKind::ChooseSplitLittleRoom
-            } else {
-                ScreenKind::ChooseSplit
-            };
-            (DeviceView { visible: false, ..lit(m, G::None) }, kind)
-        }
+        S::ChooseSplit { layout, .. } => (DeviceView { visible: false, ..lit(m, G::None) }, split_kind(layout, &crate::Space::default())),
         S::Splitting { link: Link::Lost, reopened: false, .. } => {
             (DeviceView { rings: true, ..error(m, G::Unplugged) }, ScreenKind::Reconnect)
         }
         S::Splitting { reopened: true, .. } => (lit(m, G::Spinner), ScreenKind::SplittingReopened),
         S::Splitting { .. } => (lit(m, G::Spinner), ScreenKind::Splitting),
         S::SplitDone { .. } => (DeviceView { visible: false, ..lit(m, G::None) }, ScreenKind::SplitDone),
+        // As Found: the device found running iPadOS, with what comes next.
+        S::SplitInterrupted { .. } => (lit(m, G::Check), ScreenKind::SplitInterrupted),
+        S::SplitStopped { .. } => (error(m, G::Alert), ScreenKind::SplitStopped),
         // In recovery mode: the guided run. Its waves only while it waits
         // for Start; the buttons' glow follows the run (the app's).
         S::DfuAgain { device, recovery: Some(run), .. } => {
@@ -182,6 +251,11 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         // device is busy.
         S::DfuAgain { .. } => (lit(m, G::Spinner), ScreenKind::DfuAgain),
         S::WaitPwned { .. } => (DeviceView { rings: true, ..off(m) }, ScreenKind::WaitPwned),
+        S::EnteringKdfu { problem: Some(_), .. } => (error(m, G::Alert), ScreenKind::KdfuFailed),
+        // kloader leaves the screen dark until the iBSS runs.
+        S::EnteringKdfu { left: true, .. } => (DeviceView { rings: true, ..off(m) }, ScreenKind::EnteringKdfu),
+        S::EnteringKdfu { .. } => (lit(m, G::Spinner), ScreenKind::EnteringKdfu),
+        S::KdfuPassword { .. } => (lit(m, G::Check), ScreenKind::KdfuPassword),
         // Busy while the install system starts; then just on, waiting for
         // the user (the form says when it's ready).
         S::CreateAccount { env: None, .. } => (lit(m, G::Spinner), ScreenKind::CreateAccount),
@@ -199,8 +273,9 @@ pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceVi
         S::Starting { .. } if app == App::Launcher => (lit(m, G::Check), ScreenKind::Starting),
         S::Starting { .. } => (lit(m, G::Wordmark), ScreenKind::Starting),
         S::Launching { .. } => (lit(m, G::Spinner), ScreenKind::Launching),
-        S::ChooseSystem { .. } => (lit(m, G::None), ScreenKind::ChooseSystem),
+        S::ChooseEntry { .. } => (lit(m, G::None), ScreenKind::ChooseEntry),
         S::NothingInstalled { .. } => (off(m), ScreenKind::NothingInstalled),
+        S::ChooseSystem { .. } => (lit(m, G::None), ScreenKind::ChooseSystem),
     }
 }
 

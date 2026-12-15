@@ -22,6 +22,10 @@ pub struct Board {
     /// Chip and board numbers as the device reports them in DFU mode.
     pub chip: u32,
     pub board: u32,
+    /// The chip's marketing name on this board where it differs from the
+    /// chip file's (`[device] chip_name`): `A12Z` on the 2020 iPad Pros,
+    /// whose chip is the A12X's. [`Catalog::board_chip`] applies it.
+    pub chip_name: Option<String>,
     /// Support status: `supported` for a board Orchard builds for.
     pub status: String,
     /// Kernel platform and DTB name.
@@ -65,6 +69,13 @@ pub struct Chip {
     /// board the device is plugged into, which leaves its mark in DFU mode.
     #[serde(default)]
     pub entry: String,
+    /// Which 32-bit m1n1 starts on the chip: `board` where the board's own
+    /// build does, and a generic one only if it arms the chip's watchdog by
+    /// its chip-id (the A6's iBEC leaves it off, and nothing else brings a
+    /// hung start back to iOS); else the generic one stands in where a board
+    /// has none.
+    #[serde(default)]
+    pub m1n1: String,
 }
 
 /// A feature from `features.toml`: its key and its label.
@@ -91,6 +102,9 @@ pub struct Recipe {
     pub ipsw: Ipsw,
     pub inputs: BTreeMap<String, Input>,
     pub outputs: Vec<Output>,
+    /// Published keys of the firmware's encrypted members, by member: the
+    /// system image and kernel of the iOS 8 and 9 restore images.
+    pub keys: BTreeMap<String, PublicKey>,
 }
 
 /// A file a peripheral recipe makes.
@@ -145,6 +159,16 @@ pub enum Location {
     Member(String),
     /// A file in the system volume, relative to its root.
     System(String),
+    /// Hash-pinned region of a file in the IPSW system volume: of the
+    /// recipe's own image, or of another restore image `restore` names (a
+    /// part of the dyld cache that a later iOS keeps where it can't be
+    /// read at random).
+    SystemRange {
+        path: String,
+        offset: u64,
+        bytes: u64,
+        restore: Option<Ipsw>,
+    },
     /// The decoded kernel (the Mach-O inside the IM4P), which is what a
     /// recipe's hash for it covers. `board` names another board's kernel by
     /// its device class, such as `n102ap`; `restore` another restore image,
@@ -168,6 +192,18 @@ impl std::fmt::Display for Location {
                 write!(f, "member {member} in {} {}", restore.version, restore.build)
             }
             Location::System(p) => write!(f, "system file {p}"),
+            Location::SystemRange {
+                path,
+                offset,
+                bytes,
+                restore,
+            } => {
+                write!(f, "system file {path}, {bytes} bytes at {offset}")?;
+                match restore {
+                    Some(ipsw) => write!(f, " in {} {}", ipsw.version, ipsw.build),
+                    None => Ok(()),
+                }
+            }
             Location::Kernelcache { board, restore } => {
                 write!(f, "kernelcache")?;
                 if let Some(board) = board {
@@ -211,8 +247,11 @@ pub struct Firmware {
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct PublicKey {
+    /// `img3` for a boot image or kernel, `encrcdsa` for a system image.
     pub kind: String,
     pub key: String,
+    /// An `img3` key's; a system image has none.
+    #[serde(default)]
     pub iv: String,
     pub source: String,
 }
@@ -245,6 +284,25 @@ impl PublicKey {
             key,
             iv: iv.try_into().unwrap(),
         })
+    }
+}
+
+impl PublicKey {
+    /// The key of an encrypted system image: its AES-128 key, then the
+    /// HMAC key its chunks' IVs are made with.
+    pub fn image_key(&self) -> Result<[u8; orchard_formats::encrcdsa::KEY]> {
+        orchard_formats::crypto::hex(&self.key)
+            .ok()
+            .and_then(|key| key.try_into().ok())
+            .filter(|_| {
+                self.kind == "encrcdsa" && self.iv.is_empty() && !self.source.trim().is_empty()
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    Code::Format,
+                    "invalid public system image key (values suppressed)",
+                )
+            })
     }
 }
 
@@ -323,6 +381,7 @@ impl BootData {
             ipsw: firmware.ipsw.clone(),
             inputs: firmware.inputs.clone(),
             outputs: Vec::new(),
+            keys: firmware.keys.clone(),
         })
     }
 }
@@ -361,6 +420,16 @@ impl Catalog {
             return Err(Error::new(Code::NotFound, "no such board in the data").context(name));
         }
         load(name, &dir).context(dir.join("device.toml").display())
+    }
+
+    /// The chip of `board`, named as the board names it (`[device]
+    /// chip_name`) where it does: what a user is shown of the chip.
+    pub fn board_chip(&self, board: &Board) -> Result<Chip> {
+        let mut chip = self.chip(board.chip)?;
+        if let Some(name) = &board.chip_name {
+            chip.name = name.clone();
+        }
+        Ok(chip)
     }
 
     /// The chip with this CPID.
@@ -435,6 +504,12 @@ impl Catalog {
 }
 
 impl Board {
+    /// Whether the board data has the board's boot data (`boot.json`): the
+    /// Apple firmware its patched iBoot is made from.
+    pub fn has_boot_data(&self) -> bool {
+        self.dir.join("boot.json").is_file()
+    }
+
     /// The board's boot data, read from `boot.json`.
     pub fn boot_data(&self) -> Result<BootData> {
         let path = self.dir.join("boot.json");
@@ -503,7 +578,7 @@ impl Board {
                 let data = self.boot_data()?;
                 // Data that names the firmware and no chains: that firmware.
                 if let (true, Some(firmware)) = (data.chains.is_empty(), data.firmware.values().next()) {
-                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new() });
+                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new(), keys: firmware.keys.clone() });
                 }
                 let (_, chain) = data.sole_chain().or_else(|_| {
                     // For a plain look at the firmware, any chain's recipe does.
@@ -566,6 +641,7 @@ struct DeviceSection {
     name: String,
     #[serde(default)]
     apple_products: Vec<String>,
+    chip_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -594,6 +670,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
         products: file.device.apple_products,
         chip: file.matching.dfu.chip,
         board: file.matching.dfu.board,
+        chip_name: file.device.chip_name,
         status: file.support.status,
         platform: file.kernel.platform,
         dtb: file.kernel.dtb,
@@ -811,6 +888,8 @@ struct RecipeFile {
     inputs: BTreeMap<String, InputFile>,
     #[serde(default)]
     outputs: Vec<OutputFile>,
+    #[serde(default)]
+    keys: BTreeMap<String, PublicKey>,
 }
 
 #[derive(Deserialize)]
@@ -875,6 +954,7 @@ struct InputFile {
 struct InputLocation {
     zip: Option<String>,
     rootfs: Option<String>,
+    range: Option<[u64; 2]>,
     kernelcache: Option<KernelcacheFile>,
     restore: Option<Ipsw>,
 }
@@ -900,6 +980,7 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
     let InputLocation {
         zip,
         rootfs,
+        range,
         kernelcache,
         restore,
     } = input.ipsw;
@@ -908,25 +989,43 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
         Some(KernelcacheFile::Own(true)) => Some(None),
         Some(KernelcacheFile::Board(board)) => Some(Some(board)),
     };
-    // Another restore image than the recipe's: for an archive member or a
-    // named board's kernel, and the input pinned (orchard's recipe.supported).
+    // Another restore image than the recipe's: for an archive member, a
+    // named board's kernel or a range of a system file, and the input pinned
+    // (orchard's recipe.supported).
     if restore.is_some()
         && (input.sha256.is_none()
-            || rootfs.is_some()
-            || !(zip.is_some() || matches!(kernelcache, Some(Some(_)))))
+            || !(zip.is_some()
+                || matches!(kernelcache, Some(Some(_)))
+                || (rootfs.is_some() && range.is_some())))
     {
         return Err(Error::new(
             Code::Format,
-            "an input from another restore image needs its sha256 and a member or board",
+            "an input from another restore image needs its sha256 and a member, board or file range",
         )
         .context(format!("input {name}")));
+    }
+    if range.is_some() && (rootfs.is_none() || input.sha256.is_none()) {
+        return Err(
+            Error::new(Code::Format, "a file range requires rootfs and sha256").context(&name),
+        );
     }
     let location = match (zip, rootfs, kernelcache) {
         (Some(member), None, None) => match restore {
             Some(restore) => Location::MemberOf { member, restore },
             None => Location::Member(member),
         },
-        (None, Some(path), None) => Location::System(path),
+        (None, Some(path), None) => match range {
+            Some([offset, bytes]) if bytes > 0 && offset.checked_add(bytes).is_some() => {
+                Location::SystemRange {
+                    path,
+                    offset,
+                    bytes,
+                    restore,
+                }
+            }
+            Some(_) => return Err(Error::new(Code::Format, "invalid file range").context(&name)),
+            None => Location::System(path),
+        },
         (None, None, Some(board)) => Location::Kernelcache { board, restore },
         _ => {
             return Err(Error::new(Code::Format, "needs exactly one location")
@@ -958,6 +1057,7 @@ impl RecipeFile {
             ipsw: self.ipsw,
             inputs,
             outputs,
+            keys: self.keys,
         })
     }
 }
@@ -1089,6 +1189,27 @@ mod tests {
     }
 
     #[test]
+    fn a_board_names_its_chip_where_it_says_so() {
+        let (root, catalog) = sample();
+        board(root.path(), "x3", 0x8010, 0x0c, false);
+        let file = root.path().join("devices/x3/device.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(
+            &file,
+            text.replace("[match.dfu]", "chip_name = \"A10X\"\n[match.dfu]"),
+        )
+        .unwrap();
+        let named = catalog.board("x3").unwrap();
+        assert_eq!(named.chip_name.as_deref(), Some("A10X"));
+        let chip = catalog.board_chip(&named).unwrap();
+        assert_eq!((chip.name.as_str(), chip.soc.as_str()), ("A10X", "t8010"));
+        // A board that names none shows the chip file's name.
+        let plain = catalog.board("x1").unwrap();
+        assert_eq!(plain.chip_name, None);
+        assert_eq!(catalog.board_chip(&plain).unwrap().name, "A10");
+    }
+
+    #[test]
     fn reads_chips_and_features() {
         let (_root, catalog) = sample();
         let chip = catalog.chip(0x8010).unwrap();
@@ -1179,14 +1300,61 @@ mod tests {
             read.inputs["gfx"].location.to_string(),
             "member Firmware/agx/armfw_g11p.im4p in 17.1.1 21B91"
         );
-        // Pinned, and never a system file of another image.
+        // Pinned, and never a whole system file of another image.
         for refused in [
             format!(r#"{{"ipsw": {{"zip": "Firmware/agx/armfw_g11p.im4p", {restore}}}}}"#),
             format!(r#"{{"ipsw": {{"rootfs": "usr/sbin/BlueTool", {restore}}}, "sha256": "dd"}}"#),
         ] {
             let e = recipe(&refused).unwrap_err();
             assert_eq!(e.code, Code::Format);
-            assert!(e.message.contains("needs its sha256 and a member or board"), "{}", e.message);
+            assert!(e.message.contains("needs its sha256 and a member, board"), "{}", e.message);
+        }
+        // A range of one is: what holds it is all that is fetched.
+        let read = recipe(&format!(
+            r#"{{"ipsw": {{"rootfs": "System/cache", "range": [4096, 168], {restore}}}, "sha256": "dd"}}"#
+        ))
+        .unwrap();
+        let Location::SystemRange { restore: Some(image), .. } = &read.inputs["gfx"].location else {
+            panic!("not a range in another image");
+        };
+        assert_eq!(image.build, "21B91");
+        assert_eq!(
+            read.inputs["gfx"].location.to_string(),
+            "system file System/cache, 168 bytes at 4096 in 17.1.1 21B91"
+        );
+    }
+
+    #[test]
+    fn reads_a_pinned_range_of_a_system_file() {
+        let recipe = |input: &str| {
+            peripheral_recipe(&format!(
+                r#"{{"schema": 2, {IPSW}, "inputs": {{"pds": {input}}}, "outputs": []}}"#
+            ))
+        };
+        let read =
+            recipe(r#"{"ipsw": {"rootfs": "System/cache", "range": [4096, 168]}, "sha256": "ee"}"#)
+                .unwrap();
+        assert_eq!(
+            read.inputs["pds"].location,
+            Location::SystemRange {
+                path: "System/cache".into(),
+                offset: 4096,
+                bytes: 168,
+                restore: None
+            }
+        );
+        assert_eq!(
+            read.inputs["pds"].location.to_string(),
+            "system file System/cache, 168 bytes at 4096"
+        );
+        // A range is always pinned, never empty and never past the end of u64.
+        for refused in [
+            r#"{"ipsw": {"rootfs": "System/cache", "range": [0, 168]}}"#,
+            r#"{"ipsw": {"rootfs": "System/cache", "range": [0, 0]}, "sha256": "ee"}"#,
+            r#"{"ipsw": {"rootfs": "System/cache", "range": [18446744073709551615, 2]}, "sha256": "ee"}"#,
+            r#"{"ipsw": {"zip": "Firmware/x.im4p", "range": [0, 1]}, "sha256": "ee"}"#,
+        ] {
+            assert_eq!(recipe(refused).unwrap_err().code, Code::Format, "{refused}");
         }
     }
 
@@ -1226,7 +1394,7 @@ mod tests {
         ] {
             let e = recipe(&refused).unwrap_err();
             assert_eq!(e.code, Code::Format);
-            assert!(e.message.contains("needs its sha256 and a member or board"), "{}", e.message);
+            assert!(e.message.contains("needs its sha256 and a member, board"), "{}", e.message);
         }
         // A board's kernel in the recipe's own image.
         let own = recipe(r#"{"ipsw": {"kernelcache": "j71tap"}}"#).unwrap();

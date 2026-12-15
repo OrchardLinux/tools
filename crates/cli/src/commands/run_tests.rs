@@ -135,9 +135,11 @@ fn only_the_pongo_routes_take_a_pongo() {
 
 fn dfu(ecid: &str, pwned: Option<&str>) -> Device {
     Device {
+        approval_pending: false,
         mode: Mode::Dfu,
         system: None,
         location: "1-1".into(),
+        address: 1,
         product: None,
         identity: orchard_usb::Identity { ecid: Some(ecid.into()), pwned: pwned.map(str::to_owned), ..Default::default() },
     }
@@ -173,4 +175,16 @@ fn the_wait_ends_when_the_same_device_is_in_pwned_dfu_mode() {
 fn no_wait_parses() {
     assert!(args(&["--no-wait"]).no_wait);
     assert!(!args(&[]).no_wait);
+}
+
+#[test]
+fn a_device_running_ios_is_taken_into_dfu_mode_first() {
+    let device = |mode| Device { mode, system: None, location: "1".into(), address: 1, product: None, identity: Default::default(), approval_pending: false };
+    // iOS (a jailbroken 32-bit board goes into kDFU from there) and recovery mode.
+    assert!(elsewhere(&[device(Mode::Normal)]));
+    assert!(elsewhere(&[device(Mode::Recovery)]));
+    // Already in DFU mode, or nothing Orchard takes there: only waited for.
+    assert!(!elsewhere(&[device(Mode::Dfu)]));
+    assert!(!elsewhere(&[device(Mode::Linux)]), "a Linux that isn't ours");
+    assert!(!elsewhere(&[]));
 }

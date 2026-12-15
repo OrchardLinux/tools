@@ -133,12 +133,18 @@ fn layer_files(layer: &[u8]) -> Result<Vec<KernelFile>> {
     flate2::read::GzDecoder::new(layer).take(512 << 20).read_to_end(&mut unpacked).map_err(|e| fail("the platform layer", e))?;
     let mut out = Vec::new();
     for file in tar::read(&unpacked)?.files {
-        let path = file.path.trim_start_matches("./").to_owned();
+        let path = file.path.trim_start_matches("./");
         let allowed = ["usr/lib/", "usr/share/alsa/ucm2/", "usr/share/wireplumber/", "usr/share/licenses/"];
-        if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
-            return Err(fail("the platform layer", "it may hold only files under /usr/lib, /usr/share/alsa/ucm2, /usr/share/wireplumber and /usr/share/licenses"));
+        // orchard's own commands (orchard's producers/platform_layer.py writes usr/bin/orchard-*).
+        let orchard_command = path.strip_prefix("usr/bin/orchard-").is_some_and(|name| !name.is_empty() && !name.contains('/'));
+        let alsa_card = path
+            .strip_prefix("usr/share/alsa/cards/")
+            .and_then(|name| name.strip_suffix(".conf"))
+            .is_some_and(|driver| !driver.is_empty() && !driver.contains('/'));
+        if !(allowed.iter().any(|prefix| path.starts_with(prefix)) || orchard_command || alsa_card) {
+            return Err(fail("the platform layer", format!("it cannot install {path}")));
         }
-        out.push(KernelFile { path, mode: if file.mode & 0o111 != 0 { 0o755 } else { 0o644 }, mtime: None, data: file.data.to_vec() });
+        out.push(KernelFile { path: path.to_owned(), mode: if file.mode & 0o111 != 0 { 0o755 } else { 0o644 }, mtime: None, data: file.data.to_vec() });
     }
     Ok(out)
 }
@@ -400,9 +406,44 @@ pub mod tests {
             tar::Entry { path: &format!("{v}/kernel/drivers/a.ko"), mode: 0o644, data: b"MODULE" },
             tar::Entry { path: "usr/lib/orchard/boot-entries", mode: 0o755, data: b"#!/bin/sh\n" },
         ];
+        pack_layer(&entries)
+    }
+
+    fn pack_layer(entries: &[tar::Entry<'_>]) -> Vec<u8> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(&tar::write(&entries).unwrap()).unwrap();
+        gz.write_all(&tar::write(entries).unwrap()).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn platform_commands_and_alsa_card_configs_are_installable() {
+        let entries = [
+            tar::Entry { path: "usr/bin/orchard-keyboard", mode: 0o755, data: b"KEYBOARD" },
+            tar::Entry { path: "usr/bin/orchard-pair", mode: 0o755, data: b"PAIR" },
+            tar::Entry { path: "usr/share/alsa/cards/simple-card.conf", mode: 0o644, data: b"ALSA" },
+        ];
+        let files = layer_files(&pack_layer(&entries)).unwrap();
+        for entry in entries {
+            let file = files.iter().find(|file| file.path == entry.path).unwrap();
+            assert_eq!(file.mode, entry.mode);
+            assert_eq!(file.data, entry.data);
+        }
+    }
+
+    #[test]
+    fn a_platform_layer_cannot_install_unowned_paths() {
+        for path in [
+            "usr/bin/other",
+            "usr/bin/orchard-",
+            "usr/bin/orchard-x/y",
+            "usr/share/alsa/cards/README",
+            "usr/share/alsa/cards/subdir/card.conf",
+            "usr/share/alsa/cards/.conf",
+        ] {
+            let layer = pack_layer(&[tar::Entry { path, mode: 0o644, data: b"unowned" }]);
+            let error = layer_files(&layer).err().unwrap();
+            assert!(error.to_string().contains(path), "{error}");
+        }
     }
 
     fn system<'a>(entry: &'a Value, account: &'a Value, secrets: &'a Account) -> System<'a> {

@@ -35,7 +35,7 @@ pub enum Tool {
     /// The iBSS route's way into the boot ROM.
     Gaster,
     /// The app the helper app is put into.
-    Dopamine,
+    Host(crate::access_dopamine::Host),
 }
 
 /// The tools of the helper and the start in effect in `flow`.
@@ -52,7 +52,8 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
         match flow.helper() {
             Some(Helper::Palera1n) => add(Tool::Palera1n { two }),
             Some(Helper::Checkra1n) => add(Tool::Checkra1n),
-            Some(Helper::Dopamine) => add(Tool::Dopamine),
+            Some(Helper::Dopamine) => add(Tool::Host(crate::access_dopamine::Host::Dopamine)),
+            Some(Helper::Amethyst) => add(Tool::Host(crate::access_dopamine::Host::Amethyst)),
             None => {}
         }
     }
@@ -68,6 +69,26 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
     tools
 }
 
+/// How often the system (with its channel) and the orchard have changed.
+#[derive(Default)]
+struct Epochs {
+    system: std::sync::atomic::AtomicU64,
+    orchard: std::sync::atomic::AtomicU64,
+}
+
+impl Epochs {
+    fn now(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.system.load(SeqCst), self.orchard.load(SeqCst))
+    }
+}
+
+thread_local! {
+    /// On a fetch's thread: whether a newer choice no longer needs it.
+    static STALE: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+
 #[derive(Clone)]
 pub struct Executor {
     /// A board data directory given for development (`--data`).
@@ -80,9 +101,14 @@ pub struct Executor {
     release: Arc<Mutex<Option<Release>>>,
     /// The release's manifest for the 32-bit boards, once read.
     release_arm: Arc<Mutex<Option<Release>>>,
-    /// Where the release index is: the published one, or a local build's.
-    index: String,
-    /// A companion built into a directory, until the installer embeds it.
+    /// Where the release index is: the published one, a local build's, or
+    /// a system of orchard's list and its channel (`system:` + repository
+    /// `#` channel, read when the release is), as the user chose it.
+    index: Arc<Mutex<String>>,
+    /// How often the system (with its channel) and the orchard have changed:
+    /// a download started for an earlier one is no longer needed.
+    epochs: Arc<Epochs>,
+    /// A companion built into a directory, in place of the pinned one.
     companion: Option<PathBuf>,
     /// The built overlay and the token in it.
     overlay: Arc<Mutex<Option<(PathBuf, String)>>>,
@@ -107,12 +133,20 @@ pub struct Executor {
     /// A platform whose layer is a file on this computer, taken in place of
     /// the release's own (`install --kernel`).
     platform: Option<release::Platform>,
+    /// Install tools made on this computer, taken in place of the chosen
+    /// Orchard's for the root architecture they are for (`true`: the 32-bit
+    /// one): `install` with an orchard checkout.
+    install_tools: Option<(bool, release::Receipt)>,
     /// One download per file at a time: whoever comes second waits and takes
     /// the finished file (two writers on one partial file broke each other).
     downloads: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
     tools: Arc<Mutex<Option<crate::orchard_tools::Tools>>>,
     /// Each device's serial number, where iBoot gave it (recovery mode).
     serials: Arc<Mutex<HashMap<String, String>>>,
+    /// The Orchard the device gets (the Options' "Orchard version").
+    orchard: Arc<Mutex<orchard_flow::Orchard>>,
+    /// That Orchard's build, per architecture (true: 32-bit), once read.
+    builds: Arc<Mutex<HashMap<bool, crate::channel::Build>>>,
 }
 
 impl Executor {
@@ -123,7 +157,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: String::new(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -160,7 +194,26 @@ impl Executor {
         }
         let Effect::Fetch(asset) = effect else { return };
         let (me, asset, board) = (self.clone(), *asset, device.map(|d| d.board.clone()));
+        // What the asset is for: the system and channel (its root), the
+        // orchard (the board's layer, firmware, Pongo and m1n1), both (the
+        // kernel package), or neither (the tools, the overlay).
+        let (system, orchard) = match asset {
+            Asset::RootImage => (true, false),
+            Asset::KernelPackage => (true, true),
+            Asset::PlatformLayer | Asset::Firmware | Asset::Chain => (false, true),
+            Asset::Palera1n | Asset::Overlay => (false, false),
+        };
+        let epochs = self.epochs.clone();
+        let started = epochs.now();
+        let stale = move || {
+            let now = epochs.now();
+            (system && now.0 != started.0) || (orchard && now.1 != started.1)
+        };
         std::thread::spawn(move || {
+            // A newer choice stops it: its download ends between two chunks,
+            // keeping what it got (it resumes if that choice comes back), and
+            // nothing is reported for it.
+            STALE.with(|s| *s.borrow_mut() = Some(Box::new(stale.clone())));
             // Network trouble is normal: tried again quietly, waiting a
             // little longer each time. Only what retrying can't fix (a file
             // that doesn't match, a board the release lacks) or a network
@@ -168,7 +221,15 @@ impl Executor {
             const WAITS: [u64; 9] = [2, 3, 5, 10, 15, 30, 30, 60, 60];
             let mut waits = WAITS.iter();
             let event = loop {
+                if stale() {
+                    eprintln!("fetch {asset:?}: no longer needed (another system, channel or orchard)");
+                    return;
+                }
                 match me.fetch(asset, board.as_deref()) {
+                    _ if stale() => {
+                        eprintln!("fetch {asset:?}: stopped, no longer needed");
+                        return;
+                    }
                     Ok(()) => break Event::AssetReady(asset),
                     Err(e) if matches!(e.code, Code::Network | Code::Io | Code::Timeout) => match waits.next() {
                         Some(&secs) => {
@@ -195,12 +256,24 @@ impl Executor {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
+                // The space the system needs, for the split, as soon as its
+                // release is read and before its root is downloaded.
+                let _ = self.events.send(Event::Space(orchard_flow::Space::of(rel.minimum_bytes, rel.recommended_bytes)));
                 self.download(&rel.root_map)?;
                 *ROOT_IMAGE.lock().expect("root image lock") = Some((rel.root.sha256.clone(), 0, rel.root.bytes));
                 self.download(&rel.root).map(drop)
             }
             Asset::PlatformLayer => {
                 let board = need_board()?;
+                // orchard's build has the board's layer whatever the system
+                // (and its channel): before one is chosen, from the build.
+                if self.index().is_empty() {
+                    let build = self.orchard_build(self.is_arm(board))?;
+                    let platform = build.platforms.iter().find(|p| p.boards.iter().any(|b| b == board)).ok_or_else(|| {
+                        Error::new(Code::NotFound, format!("Orchard {} does not cover {board} yet", build.name))
+                    })?;
+                    return self.download(&platform.layer).map(drop);
+                }
                 let rel = self.release_for(board)?;
                 let platform = rel.platform_for(board).ok_or_else(|| {
                     Error::new(Code::NotFound, format!("{} {} does not cover {board} yet", rel.name, rel.version))
@@ -211,14 +284,19 @@ impl Executor {
                 let tools = self.orchard_tools()?;
                 self.download(&tools.pongo)?;
                 self.download(&tools.m1n1)?;
-                if self.index.is_empty() {
+                if self.index().is_empty() {
                     return Ok(());
                 }
                 let rel = match board {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
-                self.download(&rel.install_tools).map(drop)
+                if let Some(board) = board {
+                    if let Some(loader) = rel.m1n1_armv7_for(board) {
+                        self.download(loader)?;
+                    }
+                }
+                self.download(rel.install_tools()?).map(drop)
             }
             Asset::Firmware => {
                 let board = need_board()?;
@@ -259,7 +337,7 @@ impl Executor {
                             let store = orchard_cache::store::Store::open(Some(&self.cache))?;
                             orchard_usb::Host.gaster_worker(&store)?;
                         }
-                        Tool::Dopamine => crate::access_dopamine::fetch(self)?,
+                        Tool::Host(host) => crate::access_dopamine::fetch(self, host)?,
                     }
                 }
                 Ok(())
@@ -272,7 +350,16 @@ impl Executor {
                     .ok_or_else(|| Error::new(Code::NotFound, format!("{} does not cover {board} yet", rel.name)))?
                     .layer;
                 let layer_bytes = std::fs::read(self.download(layer)?)?;
-                let found = match kernel_package::resolve(&rel.base, &layer_bytes, &layer.sha256)? {
+                // A layer built on this computer has no package: its files go in.
+                let local = self.platform.as_ref().is_some_and(|p| p.layer.sha256 == layer.sha256);
+                let orchard = self.orchard.lock().expect("orchard lock").clone();
+                let release = match &orchard {
+                    orchard_flow::Orchard::Version(tag) => Some(tag.trim_start_matches('v').to_owned()),
+                    _ => None,
+                };
+                let dev = orchard == orchard_flow::Orchard::Dev;
+                let resolved = if local { None } else { kernel_package::resolve(&rel.base, &layer_bytes, dev, release.as_deref())? };
+                let found = match resolved {
                     Some(pkg) => {
                         let receipt = Receipt {
                             url: pkg.url.clone(),
@@ -289,11 +376,7 @@ impl Executor {
                 Ok(())
             }
             Asset::Overlay => {
-                // A companion directory given for development, else the built-in one.
-                let companion = match &self.companion {
-                    Some(dir) => crate::overlay::Companion::from_dir(dir)?,
-                    None => crate::overlay::Companion::embedded()?,
-                };
+                let companion = self.companion()?;
                 let pin = palera1n_pin(std::env::consts::OS, std::env::consts::ARCH)
                     .ok_or_else(|| Error::new(Code::NotFound, "palera1n publishes no build for this computer"))?;
                 let receipt = Receipt { url: format!("{PALERA1N_RELEASE}/{}", pin.asset), bytes: pin.size, sha256: pin.sha256.into(), expanded_bytes: None };
@@ -376,6 +459,29 @@ impl Executor {
         self
     }
 
+    /// Installs these install tools instead of the chosen Orchard's on a
+    /// board of the root architecture they are for (`arm`: the 32-bit one).
+    /// The file is checked like a download.
+    pub fn with_install_tools(mut self, arm: bool, tools: release::Receipt) -> Executor {
+        self.install_tools = Some((arm, tools));
+        self
+    }
+
+    /// Whether `board` can take the install tools given for this run: made
+    /// for one root architecture, they never let a device of the other one
+    /// fall back to the published tools.
+    pub fn check_install_tools(&self, board: &str) -> Result<()> {
+        match &self.install_tools {
+            Some((arm, _)) if *arm != self.is_arm(board) => {
+                let (made, other) = if *arm { ("32-bit", "64-bit") } else { ("64-bit", "32-bit") };
+                Err(Error::new(Code::InvalidInput, format!(
+                    "the install tools made here are for {made} boards and {board} is a {other} one: name its board with --device"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The launcher's m1n1 given for this run, if one was.
     pub fn given_m1n1(&self) -> Result<Option<Vec<u8>>> {
         self.m1n1.as_deref().map(|path| std::fs::read(path).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", path.display())))).transpose()
@@ -387,8 +493,9 @@ impl Executor {
         self
     }
 
-    /// The boot route for `board`: the one asked for, which must work on its
-    /// chip, else the first in the data that does. Board data from before
+    /// The boot route for `board`: the one asked for, which must work on it,
+    /// else the first in the data that does (ibss, where the board has its
+    /// iBoot firmware). Board data from before
     /// routes.toml has palera1n, the one route there was then.
     pub fn boot_route(&self, board: &str) -> Result<orchard_boards::routes::Route> {
         use orchard_boards::routes::{self, Kind};
@@ -396,10 +503,11 @@ impl Executor {
         if !routes::present(&catalog) && self.boot.is_none() && crate::flags::chosen_boot().is_none() {
             return Ok(routes::Route { name: "palera1n".into(), kind: Kind::Boot, ends: Some("m1n1".into()), named: false, fits: Vec::new(), source: String::new() });
         }
-        let chip = catalog.chip(catalog.board(board)?.chip)?;
+        let board = catalog.board(board)?;
+        let chip = catalog.board_chip(&board)?;
         // The window's Options, else what the run was started with.
         let asked = crate::flags::chosen_boot().or_else(|| self.boot.clone());
-        routes::read(&catalog)?.pick(Kind::Boot, &chip, None, asked.as_deref()).cloned()
+        routes::read(&catalog)?.pick_on(Kind::Boot, &chip, &board, None, asked.as_deref()).cloned()
     }
 
     /// Fails when a boot route was asked for that the data does not have.
@@ -426,22 +534,67 @@ impl Executor {
         }
     }
 
-    /// Orchard's tools (Pongo, m1n1, board data): orchard's newest release,
-    /// looked up once per run.
+    /// Takes another Orchard (the Options' "Orchard version"): what was read
+    /// for the one before (its build, the release's platforms, the tools,
+    /// the board data, the kernel packages) is read again for this one.
+    pub fn set_orchard(&self, orchard: &orchard_flow::Orchard) {
+        let mut current = self.orchard.lock().expect("orchard lock");
+        if *current == *orchard {
+            return;
+        }
+        eprintln!("orchard: {}", orchard.name());
+        *current = orchard.clone();
+        self.epochs.orchard.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.builds.lock().expect("builds lock").clear();
+        *self.release.lock().expect("release lock") = None;
+        *self.release_arm.lock().expect("release lock") = None;
+        *self.tools.lock().expect("tools lock") = None;
+        *self.data.lock().expect("data lock") = None;
+        self.kernel.lock().expect("kernel lock").clear();
+    }
+
+    /// One more file of the chosen Orchard's build (the iBSS route's m1n1),
+    /// checked against the build's SHA256SUMS.
+    pub fn orchard_file(&self, name: &str) -> Result<PathBuf> {
+        let orchard = self.orchard.lock().expect("orchard lock").clone();
+        self.download(&crate::channel::published(&orchard, name)?)
+    }
+
+    /// The chosen Orchard's build for the boards of one architecture, read once.
+    pub fn orchard_build(&self, arm: bool) -> Result<crate::channel::Build> {
+        if let Some(b) = self.builds.lock().expect("builds lock").get(&arm) {
+            return Ok(b.clone());
+        }
+        let orchard = self.orchard.lock().expect("orchard lock").clone();
+        let b = crate::channel::build(&orchard, arm)?;
+        eprintln!("orchard: {} from {}", orchard.name(), b.base);
+        self.builds.lock().expect("builds lock").insert(arm, b.clone());
+        Ok(b)
+    }
+
+    /// Orchard's tools (Pongo, m1n1, board data) from the chosen Orchard:
+    /// the installer's from its build, the launcher's the last set fetched
+    /// for it (refreshed in the background); looked up once per run.
     pub fn orchard_tools(&self) -> Result<crate::orchard_tools::Tools> {
         let mut slot = self.tools.lock().expect("tools lock");
         if let Some(t) = slot.as_ref() {
             return Ok(t.clone());
         }
-        // The installer takes the newest now; the launcher starts with what
-        // it has and refreshes in the background.
-        let t = if self.index.is_empty() {
+        // The launcher starts with what it has and refreshes in the background.
+        let t = if self.index().is_empty() {
             let me = self.clone();
-            crate::orchard_tools::latest(&self.cache, move |r| {
+            let orchard = self.orchard.lock().expect("orchard lock").clone();
+            crate::orchard_tools::latest(&self.cache, &orchard, move |r| {
                 let _ = me.download(r);
             })?
         } else {
-            crate::orchard_tools::newest(&self.cache)?
+            let b = self.orchard_build(false)?;
+            let missing = |what: &str| Error::new(Code::NotFound, format!("Orchard {} has no {what}", b.name));
+            crate::orchard_tools::Tools {
+                pongo: b.pongo.clone().ok_or_else(|| missing("Pongo"))?,
+                m1n1: b.m1n1.clone().ok_or_else(|| missing("m1n1"))?,
+                board_data: b.board_data.clone(),
+            }
         };
         *slot = Some(t.clone());
         Ok(t)
@@ -451,6 +604,32 @@ impl Executor {
     pub fn with_companion(mut self, dir: &Path) -> Executor {
         self.companion = Some(dir.to_owned());
         self
+    }
+
+    /// The companion built into a directory that is taken: the one given,
+    /// else in a build without a pin the checkout's.
+    fn companion_dir(&self) -> Option<PathBuf> {
+        self.companion.clone().or_else(crate::companion_asset::checkout)
+    }
+
+    /// The iPad companion's archive (a tar, see [`crate::companion_asset`]):
+    /// from the directory given, else the pinned one, downloaded into the
+    /// cache once and checked against its checksum.
+    pub fn companion_archive(&self) -> Result<Vec<u8>> {
+        if let Some(dir) = self.companion_dir() {
+            return crate::companion_asset::archive_of_dir(&dir);
+        }
+        let pin = crate::companion_asset::pinned().ok_or_else(crate::companion_asset::missing)?;
+        let file = self.download(&pin.receipt())?;
+        crate::companion_asset::unpack(&std::fs::read(&file)?)
+    }
+
+    /// The iPad companion, as [`Executor::companion_archive`] finds it.
+    pub fn companion(&self) -> Result<crate::overlay::Companion> {
+        match self.companion_dir() {
+            Some(dir) => crate::overlay::Companion::from_dir(&dir),
+            None => crate::overlay::Companion::from_archive(&self.companion_archive()?),
+        }
     }
 
     /// The overlay the Overlay asset built.
@@ -478,6 +657,12 @@ impl Executor {
             }
         }
         slot.as_ref().map(|(_, t)| t.clone())
+    }
+
+    /// The kernel package this run resolved for the board, if it resolved
+    /// one: what an install put on the device, for its record. Never fetches.
+    pub fn resolved_kernel_package(&self, board: &str) -> Option<Package> {
+        self.kernel.lock().expect("kernel lock").get(board).cloned().flatten().map(|(pkg, _)| pkg)
     }
 
     /// The board's kernel package as the KernelPackage asset resolved it,
@@ -511,14 +696,14 @@ impl Executor {
         let dir = match &self.explicit_data {
             Some(dir) => dir.clone(),
             None => {
-                let built_on = match self.index.is_empty() {
+                let built_on = match self.index().is_empty() {
                     true => None,
                     false => self.release()?.board_data,
                 };
                 let receipt = match built_on {
                     Some(receipt) => receipt,
                     None => {
-                        if !self.index.is_empty() {
+                        if !self.index().is_empty() {
                             eprintln!("board data: the release names no orchard release it was built on; using orchard's newest");
                         }
                         self.orchard_tools()?.board_data
@@ -569,20 +754,48 @@ impl Executor {
         Ok(dir)
     }
 
-    /// The release index to install from (the stamp's).
-    pub fn with_index(mut self, url: &str) -> Executor {
-        self.index = url.to_owned();
+    /// The release index to install from.
+    pub fn with_index(self, url: &str) -> Executor {
+        *self.index.lock().expect("index lock") = url.to_owned();
         self
+    }
+
+    /// Where the release index is, as set (empty: no system chosen yet).
+    pub fn index(&self) -> String {
+        self.index.lock().expect("index lock").clone()
+    }
+
+    /// The system the user chose: its release from now on, and everything
+    /// read from the one before forgotten (shared by every clone).
+    pub fn set_system(&self, repository: &str, tags: Option<&str>, channel: orchard_flow::Channel) {
+        let index = crate::distributions::index_ref(repository, tags, channel);
+        let mut slot = self.index.lock().expect("index lock");
+        if *slot == index {
+            return;
+        }
+        *slot = index;
+        drop(slot);
+        self.epochs.system.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.release.lock().expect("release lock") = None;
+        *self.release_arm.lock().expect("release lock") = None;
+        self.kernel.lock().expect("kernel lock").clear();
+        *self.tools.lock().expect("tools lock") = None;
+        *self.data.lock().expect("data lock") = None;
     }
 
     /// Installs a local release build instead of the published one: its
     /// directory (with `index.toml`), or its `index.toml`. Files are read
     /// where they are and checked like downloads.
-    pub fn with_local_release(mut self, path: &Path) -> Result<Executor> {
+    pub fn with_local_release(self, path: &Path) -> Result<Executor> {
         let path = std::fs::canonicalize(path).map_err(|e| Error::from(e).context(path.display()))?;
         let index = if path.is_dir() { path.join("index.toml") } else { path };
-        self.index = format!("file://{}", index.display());
+        *self.index.lock().expect("index lock") = format!("file://{}", index.display());
         Ok(self)
+    }
+
+    /// Whether this run reads a release (a stamp, --index or a local build).
+    pub fn has_index(&self) -> bool {
+        !self.index().is_empty()
     }
 
     /// The current release, read once from the index.
@@ -611,13 +824,16 @@ impl Executor {
         if let Some(rel) = slot.as_ref() {
             return Ok(rel.clone());
         }
-        if self.index.is_empty() {
-            return Err(Error::new(Code::InvalidInput, "this installer has no release to install (it isn't stamped)"));
+        let index_ref = self.index();
+        if index_ref.is_empty() {
+            return Err(Error::new(Code::InvalidInput, "no system is chosen to install"));
         }
-        let index = match self.index.strip_prefix("file://") {
+        // A system of orchard's list: its channel's index, looked up now.
+        let at = crate::distributions::resolve(&index_ref)?;
+        let index = match at.strip_prefix("file://") {
             Some(path) => std::fs::read(path).map_err(|e| Error::from(e).context(path))?,
             None => {
-                let mut http = Http::probe(&self.index, TIMEOUT)?;
+                let mut http = Http::probe(&at, TIMEOUT)?;
                 let size = http.size() as usize;
                 http.fetch(0, size)?
             }
@@ -626,18 +842,44 @@ impl Executor {
         // A release's manifest given itself is read as it is; an index pins
         // the one to read.
         let mut rel = if release::is_release(&text) {
-            release::parse_release(&text, release::base_of(&self.index))?
+            release::parse_release(&text, release::base_of(&at))?
         } else {
-            let manifest = match arm {
-                true => release::parse_index_arm(&text, release::base_of(&self.index))?,
-                false => release::parse_index(&text, release::base_of(&self.index))?,
+            // A 32-bit board takes the index's 32-bit entry, or the one
+            // release of an index without it when that is a 32-bit one.
+            let (manifest, check_armv7) = match arm {
+                true => release::parse_index_arm(&text, release::base_of(&at))?,
+                false => (release::parse_index(&text, release::base_of(&at))?, false),
             };
             let bytes = get(&manifest)?;
             let text = String::from_utf8(bytes).map_err(|_| Error::new(Code::Format, "release is not UTF-8"))?;
-            release::parse_release(&text, release::base_of(&manifest.url))?
+            let rel = release::parse_release(&text, release::base_of(&manifest.url))?;
+            if check_armv7 && !rel.is_armv7(|board| self.is_arm(board)) {
+                return Err(release::no_armv7());
+            }
+            rel
         };
+        // Everything but the root from the chosen Orchard's build (the
+        // platforms' layers, the install tools, the board data, the
+        // loaders), so they fit each other and the device gets that Orchard.
+        // A local release build that carries its own installs as it was built.
+        let carries_own = at.starts_with("file://") && !rel.platforms.is_empty() && rel.install_tools.is_some();
+        if !carries_own {
+            let build = self.orchard_build(arm)?;
+            rel.platforms = build.platforms;
+            rel.install_tools = Some(build.install_tools);
+            rel.board_data = Some(build.board_data);
+            rel.pongo = build.pongo.or(rel.pongo);
+            rel.m1n1 = build.m1n1.or(rel.m1n1);
+            if !build.cascadia.is_empty() {
+                rel.cascadia = build.cascadia;
+            }
+        }
         if let Some(platform) = &self.platform {
             rel.set_platform(platform.clone());
+        }
+        // Asked for, they win over a release's own too.
+        if let Some((_, tools)) = self.install_tools.as_ref().filter(|(for_arm, _)| *for_arm == arm) {
+            rel.install_tools = Some(tools.clone());
         }
         *slot = Some(rel.clone());
         Ok(rel)
@@ -681,6 +923,10 @@ impl Executor {
         };
         let mut http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
         while offset < receipt.bytes {
+            // A newer choice no longer needs it: what came so far stays.
+            if STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale())) {
+                return Err(Error::new(Code::Io, "stopped: no longer needed"));
+            }
             let len = CHUNK.min((receipt.bytes - offset) as usize);
             let chunk = http.fetch(offset, len)?;
             hash.update(&chunk);
@@ -864,6 +1110,85 @@ mod tests {
         let wrong = other.release().unwrap().platform_for("aa1").unwrap().layer.clone();
         std::fs::write(&layer, b"a layer built here").unwrap();
         assert_eq!(other.download(&wrong).unwrap_err().code, Code::Format);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_install_tools_replace_the_releases_for_their_architecture_only() {
+        let dir = std::env::temp_dir().join(format!("local-tools-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        // A local release that carries its own install tools.
+        let manifest = format!(
+            "schema = 2\nkind = \"orchard.install\"\nname = \"Distro\"\nversion = \"1\"\n[root]\n{}[root.map]\n{}[install_tools]\n{}\
+             [platforms.wide]\nboards = [\"aa1\"]\n[platforms.wide.layer]\n{}",
+            entry("root"),
+            entry("map"),
+            entry("install-tools.tar.gz"),
+            entry("platform-wide.tar.gz")
+        );
+        std::fs::write(dir.join("release.toml"), manifest).unwrap();
+        let file = dir.join("install-tools.tar.gz");
+        std::fs::write(&file, b"tools made here").unwrap();
+        let ours = Receipt { url: format!("file://{}", file.display()), bytes: 15, sha256: hex(&Sha256::digest(b"tools made here")), expanded_bytes: None };
+        let executor = || {
+            let (events, _) = std::sync::mpsc::channel();
+            Executor::new(Some(&dir), &dir.join("cache"), events).with_local_release(&dir.join("release.toml")).unwrap()
+        };
+        let published = executor().release().unwrap().install_tools.unwrap();
+        assert!(published.url.starts_with("https://"));
+        // The 64-bit root's release takes them in place of its own …
+        let me = executor().with_install_tools(false, ours.clone());
+        let tools = me.release().unwrap().install_tools.unwrap();
+        assert_eq!(tools, ours);
+        assert_eq!(me.download(&tools).unwrap(), file);
+        // … but not the 32-bit root's tools.
+        assert_eq!(executor().with_install_tools(true, ours.clone()).release().unwrap().install_tools.unwrap(), published);
+        // A device of the other architecture is refused, not given the published ones.
+        // (Without board data every board counts as a 64-bit one.)
+        assert!(me.check_install_tools("aa1").is_ok());
+        assert!(executor().check_install_tools("aa1").is_ok());
+        let error = executor().with_install_tools(true, ours).check_install_tools("aa1").unwrap_err();
+        assert!(error.message.contains("made here are for 32-bit boards"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 32-bit board installs the `[releases.armv7]` root of an index with
+    /// two, and the one root of an index without it only when that root is
+    /// a 32-bit one.
+    #[test]
+    fn a_32_bit_board_takes_a_32_bit_root_from_either_index_shape() {
+        let dir = std::env::temp_dir().join(format!("armv7-index-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        let manifest = |file: &str, architecture: &str| -> String {
+            let text = format!(
+                "schema = 2\nkind = \"orchard.install\"\nname = \"Distro\"\nversion = \"{architecture}\"\narchitecture = \"{architecture}\"\n\
+                 [root]\n{}[root.map]\n{}[install_tools]\n{}[platforms.p]\nboards = [\"aa1\"]\n[platforms.p.layer]\n{}",
+                entry("root"),
+                entry("map"),
+                entry("tools"),
+                entry("layer")
+            );
+            std::fs::write(dir.join(file), &text).unwrap();
+            format!("file = \"{file}\"\nbytes = {}\nsha256 = \"{}\"\n", text.len(), hex(&Sha256::digest(text.as_bytes())))
+        };
+        let index = |name: &str, body: String| {
+            std::fs::write(dir.join(name), format!("schema = 2\nkind = \"orchard.index\"\n{body}")).unwrap();
+            let (events, _) = std::sync::mpsc::channel();
+            Executor::new(Some(&dir), &dir.join("cache"), events).with_local_release(&dir.join(name)).unwrap()
+        };
+        let (wide, narrow) = (manifest("release.toml", "aarch64"), manifest("release-armv7.toml", "armv7"));
+        let dual = index("dual.toml", format!("[release]\n{wide}[releases.armv7]\n{narrow}"));
+        assert_eq!(dual.load_release(true).unwrap().version, "armv7");
+        assert_eq!(dual.load_release(false).unwrap().version, "aarch64");
+        let single = index("armv7.toml", format!("[release]\n{narrow}"));
+        assert_eq!(single.load_release(true).unwrap().version, "armv7");
+        let wrong = index("aarch64.toml", format!("[release]\n{wide}"));
+        assert_eq!(wrong.load_release(true).unwrap_err().to_string(), release::NO_ARMV7);
+        assert_eq!(wrong.load_release(false).unwrap().version, "aarch64");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

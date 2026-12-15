@@ -2,11 +2,11 @@
 //! dialog (1.5), the split (2.x) and the install (3.x), as the .pen file
 //! designs them. Copy is the approved copy, verbatim; the few lines the
 //! designs don't cover are marked.
-use crate::screens::{column, icon, paragraph, pressable, primary, secondary, steps_natural, title, trouble_link, Part, Step};
+use crate::screens::{column, destructive, event_link, icon, paragraph, pressable, primary, secondary, status, steps_natural, title, Part, Step, Tone};
 use crate::theme::*;
 use crate::Installer;
 use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px, Context, Div, FontWeight, MouseButton, SharedString};
-use orchard_flow::{Account, Event, Layout, Link, State, MIN_OMARCHY_GB};
+use orchard_flow::{Account, Event, Flow, Layout, Link, SnapshotOffer, State};
 use std::time::Instant;
 
 /// The text column's width on the full-width split screens (960 − 2 × 72).
@@ -163,13 +163,22 @@ fn erase_alert(layout: &Layout) -> Div {
         .child(rows)
 }
 
-/// A yellow notice: heading and body.
-fn notice(head: impl Into<SharedString>, body: impl Into<SharedString>, with_icon: bool) -> Div {
-    let mut top = div().flex().flex_row().items_center().gap(px(8.));
-    if with_icon {
-        top = top.child(icon("triangle-alert", 15., c(AMBER)));
-    }
-    top = top.child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(AMBER)).child(head.into()));
+/// A notice's tone (the designs' Notice component).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeTone {
+    /// Worth knowing, or an offer: amber.
+    Warning,
+    /// Something failed: red, the failure as its title, the reason below.
+    Danger,
+}
+
+/// The designs' Notice: a tinted box with an icon, a title and a text. More
+/// (a link, a status) goes in as further children. Every box looks like this.
+fn notice(tone: NoticeTone, head: impl Into<SharedString>, body: impl Into<SharedString>) -> Div {
+    let (color, fill, line) = match tone {
+        NoticeTone::Warning => (AMBER, 0xe0af680f, 0xe0af6852),
+        NoticeTone::Danger => (RED, 0xf7768e0f, 0xf7768e52),
+    };
     div()
         .w_full()
         .flex()
@@ -177,11 +186,75 @@ fn notice(head: impl Into<SharedString>, body: impl Into<SharedString>, with_ico
         .gap(px(6.))
         .px(px(16.))
         .py(px(12.))
-        .bg(ca(0xe0af680f))
+        .bg(ca(fill))
         .border_1()
-        .border_color(ca(0xe0af6852))
-        .child(top)
+        .border_color(ca(line))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("triangle-alert", 15., c(color)))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(color)).child(head.into())),
+        )
         .child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(SUBTITLE)).child(body.into()))
+}
+
+/// The system snapshot's box on the split screens (8.1b to 8.1e, 8.3b to
+/// 8.3j), whatever the room: what it holds and the way to remove it, its
+/// progress, or why the iPad refused; for one that can't go, why. None
+/// only without a snapshot.
+fn snapshot_box(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Installer>) -> Option<Div> {
+    let (_, offer) = layout.snapshot_offer()?;
+    let mut boxed = match &flow.snapshot_problem {
+        Some(reason) => {
+            let (title, body) = orchard_flow::snapshot_failure(layout, offer, reason);
+            notice(NoticeTone::Danger, title, body)
+        }
+        None => notice(NoticeTone::Warning, orchard_flow::snapshot_title(layout), orchard_flow::snapshot_body(layout, offer)),
+    };
+    let row = div().flex().flex_row().pt(px(4.));
+    boxed = if offer == SnapshotOffer::Kept {
+        boxed
+    } else if flow.removing_snapshot {
+        boxed.child(row.child(status("Removing the snapshot…", seconds)))
+    } else if flow.renaming_snapshot {
+        boxed.child(row.child(status(orchard_flow::for_device("Renaming the snapshot and restarting your iPad…"), seconds)))
+    } else {
+        let link = match offer {
+            SnapshotOffer::Remove => event_link("remove-snapshot", "trash-2", "Remove snapshot…", Tone::Danger, Event::AskRemoveSnapshot(true), cx),
+            SnapshotOffer::RestartAndRemove => event_link("restart-snapshot", "rotate-ccw", "Restart and remove…", Tone::Danger, Event::AskRestartSnapshot(true), cx),
+            SnapshotOffer::Kept => unreachable!("handled above"),
+        };
+        boxed.child(row.child(link))
+    };
+    Some(boxed)
+}
+
+/// 8.1c / 8.3g: before the snapshot goes (it can't be brought back).
+/// Cancel is the safe way out; Remove or Restart takes the step.
+pub fn snapshot_dialog(offer: SnapshotOffer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    let (title, body) = orchard_flow::snapshot_confirm(offer);
+    let (cancel, label, go) = match offer {
+        SnapshotOffer::Remove | SnapshotOffer::Kept => (Event::AskRemoveSnapshot(false), "Remove", Event::RemoveSnapshot),
+        SnapshotOffer::RestartAndRemove => (Event::AskRestartSnapshot(false), "Restart", Event::RestartSnapshot),
+    };
+    crate::screens::dialog(480.)
+        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(title))
+        .child(crate::screens::paragraph(body))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .items_center()
+                .gap(px(10.))
+                .pt(px(4.))
+                .child(secondary("cancel-snapshot", "Cancel", 16., 8., cancel, cx))
+                .child(crate::screens::default_button("confirm-snapshot", label, go, focus, cx)),
+        )
 }
 
 /// The two values above the split bar.
@@ -216,7 +289,8 @@ fn split_labels(ipados_gb: u32, omarchy_gb: u32) -> Div {
 enum OmarchyNote {
     None,
     Replaces,
-    Needs,
+    /// The least the system needs, in GB (its release).
+    Needs(u32),
 }
 
 /// The split bar: iPadOS (with its used part), the divider, Omarchy A.
@@ -224,25 +298,40 @@ enum OmarchyNote {
 fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Option<(&gpui::FocusHandle, bool)>, cx: &mut Context<Installer>) -> impl IntoElement {
     let total = layout.total_gb.max(1) as f32;
     let ipados_w = SPLIT_WIDTH * (total - omarchy_gb) / total;
-    // The used part keeps its true size; the label is clipped when the
-    // divider comes close (the flow never lets iPadOS go below what it uses).
+    // The used part keeps its true size: its label always inside it,
+    // clipped when it is too narrow (the flow never lets iPadOS go below
+    // what it keeps).
     let used_w = (SPLIT_WIDTH * layout.ipados_used_gb as f32 / total - 24.).max(0.);
-    let used_label = if layout.ipados_used_gb as f32 / total > 0.85 { c(FAINT) } else { c(MUTED) };
-    let ipados = div()
-        .h_full()
-        .w(px(ipados_w))
-        .flex_none()
+    let part = |w: f32, fill: u32, label: String, color: u32| {
+        div()
+            .w(px(w))
+            .h(px(32.))
+            .flex_none()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(10.))
+            .bg(c(fill))
+            .child(div().flex_none().font_family(MONO).text_size(px(11.)).text_color(c(color)).whitespace_nowrap().child(label))
+    };
+    let needs = matches!(note, OmarchyNote::Needs(_));
+    let minimum_gb = if let OmarchyNote::Needs(gb) = note { gb } else { 0 };
+    let ipados = div().h_full();
+    // Not enough room (8.3): the Needed box keeps its label's width, and
+    // iPadOS takes the rest of the bar.
+    let ipados = if needs { ipados.flex_1().min_w(px(0.)) } else { ipados.w(px(ipados_w)).flex_none() };
+    let ipados = ipados
         .overflow_hidden()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.))
+        .gap(px(4.))
         .px(px(12.))
         .bg(c(0x1f2335))
         .border_1()
         .border_color(c(PANEL_LINE))
-        .child(div().w(px(used_w)).h(px(32.)).flex_none().bg(c(LINE)))
-        .child(div().flex_none().font_family(MONO).text_size(px(11.)).text_color(used_label).whitespace_nowrap().child(format!("{} GB used", layout.ipados_used_gb)));
+        .child(part(used_w, LINE, format!("{} GB used", layout.ipados_used_gb), FAINT));
     let mut omarchy = div().flex_1().min_w(px(0.)).h_full().overflow_hidden().flex().flex_row().items_center().justify_end().px(px(12.));
     if omarchy_gb > 0. {
         omarchy = omarchy.bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.)));
@@ -250,13 +339,25 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
     omarchy = match note {
         OmarchyNote::None => omarchy,
         OmarchyNote::Replaces => omarchy.child(div().whitespace_nowrap().font_family(MONO).text_size(px(11.)).text_color(ca(0x1a1b26cc)).child("replaces existing Linux")),
-        OmarchyNote::Needs => omarchy.child(div().font_family(MONO).text_size(px(11.)).text_color(c(RED)).whitespace_nowrap().child(format!("needs {MIN_OMARCHY_GB} GB"))),
+        OmarchyNote::Needs(_) => omarchy,
     };
+    let needed = div()
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .p(px(10.))
+        .bg(ca(RED << 8 | 0x14))
+        .border_1()
+        .border_color(ca(RED << 8 | 0x80))
+        .child(div().font_family(MONO).text_size(px(11.)).text_color(c(RED)).whitespace_nowrap().child(format!("needs {minimum_gb} GB")));
     // The divider, and its focus ring drawn last (above the gradient),
     // centred on the 4 px handle.
     let ring = draggable.is_some_and(|(_, ring)| ring);
-    let handle = div().w(px(4.)).h(px(72.)).flex_none().bg(c(TEXT));
-    let mut bar = div().id("split-bar").relative().w_full().h(px(56.)).flex().flex_row().items_center().child(ipados).child(handle).child(omarchy);
+    let handle = div().w(px(4.)).h(px(72.)).flex_none().bg(c(if needs { RED } else { TEXT }));
+    let mut bar = div().id("split-bar").relative().w_full().h(px(56.)).flex().flex_row().items_center().child(ipados).child(handle);
+    bar = if needs { bar.child(needed) } else { bar.child(omarchy) };
     if ring {
         bar = bar.child(div().absolute().left(px(ipados_w - 4.)).top(px(-12.)).w(px(12.)).h(px(80.)).border_1().border_color(c(BLUE)));
     }
@@ -304,12 +405,15 @@ fn split_subtitle() -> String {
     format!("Drag the divider to choose how much space {} gets. Your apps and data stay where they are.", sys())
 }
 
-/// 2.2 / 2.2b / 2.3: choose the split.
+/// 2.2 / 2.2b / 2.3: choose the split; 8.1b to 8.1e with a system snapshot.
 #[allow(clippy::too_many_arguments)]
-fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, connected: bool, stuck: bool, problem: Option<&str>, focus: &gpui::FocusHandle, ring: bool, cx: &mut Context<Installer>) -> Div {
+fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, flow: &Flow, stuck: bool, seconds: f32, focus: &gpui::FocusHandle, ring: bool, cx: &mut Context<Installer>) -> Div {
+    let connected = flow.companion;
     let max = layout.max_omarchy_gb();
     let replaces = !layout.outside.is_empty();
-    let little = max < orchard_flow::RECOMMENDED_OMARCHY_GB;
+    let snapshot = snapshot_box(layout, flow, seconds, cx);
+    // Little room, and no snapshot box that offers more: say how to get more.
+    let little = max < orchard_flow::RECOMMENDED_OMARCHY_GB && !layout.offers_snapshot_removal();
     let slider = div()
         .w_full()
         .flex()
@@ -318,44 +422,55 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, connected: bool,
         .child(split_labels(layout.total_gb - shown_gb.round() as u32, shown_gb.round() as u32))
         .child(split_bar(layout, shown_gb, if replaces { OmarchyNote::Replaces } else { OmarchyNote::None }, Some((focus, ring)), cx));
     let mut col = div().w_full().flex().flex_col().gap(px(22.)).child(header("Split the storage", split_subtitle(), TITLE)).child(slider);
+    if let Some(snapshot) = snapshot {
+        col = col.child(snapshot);
+    }
     if little {
         col = col.child(notice(
+            NoticeTone::Warning,
             orchard_flow::for_device(&format!("iPadOS can only spare {max} GB")).to_owned(),
             orchard_flow::for_device(&format!("That's enough for {}, but tight. For more room, delete some apps or files on your iPad and check again.", sys())).to_owned(),
-            true,
         ));
     }
     // With partitions to erase, Continue opens the confirmation dialog (the
-    // red list and the backup approval live there, as on install).
+    // red list and the backup approval live there, as on install). Nothing
+    // splits while the snapshot is being removed or renamed.
     let label = if replaces { "Continue" } else { "Split storage" };
-    let ready = if replaces { connected } else { approved && connected };
+    let idle = connected && !flow.snapshot_busy();
+    let ready = if replaces { idle } else { approved && idle };
     let mut buttons = actions().w_full().child(gated("split", label, ready, Event::Continue, cx));
     if little && connected {
-        buttons = buttons.child(secondary("check-again", "Check again", 16., 9., Event::Retry, cx));
+        buttons = buttons.child(secondary("check-again", "Check again", 18., 9., Event::Retry, cx));
     }
-    // The companion's connection dropped: it comes back by itself.
+    if flow.whole_ipad_offered() {
+        buttons = buttons.child(whole_ipad_button(cx));
+    }
+    // The companion's connection dropped: it comes back by itself. Not back
+    // after 15 s: the USB link is stuck; a replug clears it.
     if !connected {
-        // Not back after 20 s: the USB link is stuck; a replug clears it.
-        let (line, color) = if stuck { (orchard_flow::for_device(STUCK_LINE), AMBER) } else { ("Reconnecting…", MUTED) };
-        buttons = buttons.child(div().ml(px(16.)).flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.)).text_color(c(color)).child(line));
-    } else if let Some(problem) = problem {
-        // Why the last split didn't happen (the iPad's own words).
-        let line = orchard_flow::for_device(&format!("Your iPad didn't split the storage: {problem}")).to_owned();
-        buttons = buttons.child(div().ml(px(16.)).flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.)).text_color(c(RED)).child(line));
+        buttons = buttons.child(if stuck {
+            div().ml(px(16.)).flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(STUCK_LINE))
+        } else {
+            div().ml(px(16.)).child(status("Reconnecting…", seconds))
+        });
     }
-    if replaces {
-        col.child(buttons)
-    } else {
-        col.child(approve(approved, cx)).child(buttons)
+    // Why the last split didn't happen (the iPad's own words), in its box.
+    let refused = flow.split_problem.as_deref().filter(|_| connected).map(|problem| notice(NoticeTone::Danger, orchard_flow::for_device("Your iPad didn't split the storage"), problem.to_owned()));
+    if !replaces {
+        col = col.child(approve(approved, cx));
     }
+    if let Some(refused) = refused {
+        col = col.child(refused);
+    }
+    col.child(buttons)
 }
 
-/// The companion's connection hasn't come back after 20 s (2.2s, 2.3s).
+/// The companion's connection hasn't come back after 15 s (2.2s, 2.3s).
 const STUCK_LINE: &str = "The connection stopped. Unplug the cable from your iPad and plug it back in.";
 
 /// 2.3's confirmation, opened by Continue: what the split erases and the
 /// backup approval (draft copy). Cancel is the safe default.
-pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuck: bool, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuck: bool, seconds: f32, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
     let cancel = div()
         .id("cancel-split")
         .track_focus(focus)
@@ -378,8 +493,11 @@ pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuc
         // The companion's connection dropped: its own line above the buttons;
         // Split storage waits for it.
         .when(!connected, |d| {
-            let (line, color) = if stuck { (orchard_flow::for_device(STUCK_LINE), AMBER) } else { ("Reconnecting…", MUTED) };
-            d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(color)).child(line))
+            if stuck {
+                d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(STUCK_LINE)))
+            } else {
+                d.child(status("Reconnecting…", seconds))
+            }
         })
         .child(
             div()
@@ -395,22 +513,132 @@ pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuc
         )
 }
 
-/// 2.2c: not enough free space.
-fn no_room(layout: &Layout, cx: &mut Context<Installer>) -> Div {
+/// 2.2c: not enough free space; 8.3b to 8.3j with a system snapshot,
+/// whose box offers its way on.
+fn no_room(layout: &Layout, flow: &Flow, seconds: f32, cx: &mut Context<Installer>) -> Div {
     let free = layout.max_omarchy_gb();
-    let subtitle = orchard_flow::for_device(&format!(
-        "{} needs at least {MIN_OMARCHY_GB} GB, and iPadOS only has {free} GB free right now. Delete some apps or files on your iPad, then check again.",
-        sys()
-    ))
-    .to_owned();
-    div()
+    let minimum = flow.space.minimum_gb();
+    let mut subtitle = orchard_flow::for_device(&format!("{} needs at least {minimum} GB, and iPadOS can spare {free} GB right now.", sys())).to_owned();
+    if let Some(hint) = orchard_flow::no_room_hint(layout) {
+        subtitle = format!("{subtitle} {hint}");
+    }
+    let mut col = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(22.))
         .child(header(orchard_flow::for_device("Not enough free space on your iPad"), subtitle, TITLE))
-        .child(div().w_full().flex().flex_col().gap(px(12.)).child(split_labels(layout.total_gb, 0)).child(split_bar(layout, 0., OmarchyNote::Needs, None, cx)))
-        .child(actions().child(primary("check-again", "Check again", 18., 9., Event::Retry, cx)))
+        .child(div().w_full().flex().flex_col().gap(px(12.)).child(split_labels(layout.total_gb, 0)).child(split_bar(layout, 0., OmarchyNote::Needs(minimum), None, cx)));
+    if let Some(snapshot) = snapshot_box(layout, flow, seconds, cx) {
+        col = col.child(snapshot);
+    }
+    let mut buttons = actions().child(gated("check-again", "Check again", !flow.snapshot_busy(), Event::Retry, cx));
+    if flow.whole_ipad_offered() {
+        buttons = buttons.child(whole_ipad_button(cx));
+    }
+    col.child(buttons)
+}
+
+/// "Use the whole iPad instead" (8.1 to 8.20): secondary and red, after the
+/// screen's other buttons, on every split screen of a board that starts
+/// without iPadOS.
+fn whole_ipad_button(cx: &mut Context<Installer>) -> impl IntoElement {
+    destructive("whole-ipad", orchard_flow::for_device(WHOLE_IPAD_BUTTON), 18., 9., Event::AskWholeIpad(true), cx)
+}
+
+const WHOLE_IPAD_BUTTON: &str = "Use the whole iPad instead";
+
+/// 8.21's backup approval: the split's checkbox, for this dialog's own
+/// approval.
+fn approve_whole(approved: bool, cx: &mut Context<Installer>) -> impl IntoElement {
+    let boxed = div().id("approve-whole").w(px(16.)).h(px(16.)).flex().items_center().justify_center().cursor_pointer().border_1();
+    let boxed = if approved { boxed.bg(c(BLUE)).border_color(c(BLUE)).child(icon("check", 12., c(ON_BLUE))) } else { boxed.border_color(c(0x565f89)) };
+    let ring = if approved { c(TITLE) } else { c(BLUE) };
+    let boxed = pressable(boxed, move |s| s.border_color(ring), cx, move |this, _, _| this.send(Event::ApproveWholeIpad(!approved)));
+    let label = div()
+        .id("approve-whole-label")
+        .cursor_pointer()
+        .text_size(px(14.))
+        .text_color(c(TEXT))
+        .child("I have a backup and approve these changes.")
+        .on_click(cx.listener(move |this, _, _, _| this.send(Event::ApproveWholeIpad(!approved))));
+    div().flex().flex_row().items_center().gap(px(10.)).child(boxed).child(label)
+}
+
+/// 8.21: "Use the whole iPad?", over the split screen. What goes: iPadOS,
+/// and any partition after it. Cancel is the safe default.
+pub fn whole_ipad_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    let cancel = div()
+        .id("cancel-whole")
+        .track_focus(focus)
+        .px(px(16.))
+        .py(px(8.))
+        .border_1()
+        .border_color(c(0x3b4261))
+        .hover(|s| s.border_color(c(0x565f89)).bg(c(PANEL)))
+        .text_size(px(14.))
+        .text_color(c(TEXT))
+        .cursor_pointer()
+        .child("Cancel");
+    let cancel = if crate::keyboard() { cancel.focus(|s| s.border_color(c(BLUE))) } else { cancel };
+    let cancel = cancel.on_click(cx.listener(|this, _, _, _| this.send(Event::Cancel)));
+    let (title, body) = orchard_flow::whole_ipad_confirm(layout);
+    crate::screens::dialog(480.)
+        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(title))
+        .child(crate::screens::paragraph(body))
+        .child(whole_ipad_alert(layout))
+        .child(approve_whole(approved, cx))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(10.))
+                .pt(px(4.))
+                .child(cancel)
+                .child(gated("erase-ipados", orchard_flow::for_device("Erase iPadOS"), approved, Event::UseWholeIpad, cx)),
+        )
+}
+
+/// 8.21's red list: iPadOS, then any partition after it.
+fn whole_ipad_alert(layout: &Layout) -> Div {
+    let row = |name: String, filesystem: String, gb: u32| {
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(12.))
+            .font_family(MONO)
+            .text_size(px(12.))
+            .child(div().w(px(120.)).flex_none().whitespace_nowrap().text_color(c(TEXT)).child(name))
+            .child(div().w(px(70.)).flex_none().whitespace_nowrap().text_color(c(SUBTITLE)).child(filesystem))
+            .child(div().whitespace_nowrap().text_color(c(SUBTITLE)).child(format!("{gb} GB")))
+    };
+    let mut rows = div().w_full().flex().flex_col().gap(px(3.)).pl(px(23.)).child(row(orchard_flow::for_device("iPadOS").to_owned(), "APFS".into(), layout.ipados_gb));
+    for p in &layout.outside {
+        rows = rows.child(row(p.name.clone(), p.filesystem.clone(), p.gb));
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .px(px(16.))
+        .py(px(12.))
+        .bg(ca(0xf7768e0f))
+        .border_1()
+        .border_color(ca(0xf7768e59))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("triangle-alert", 15., c(RED)))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(RED)).child(orchard_flow::whole_ipad_alert_title(layout))),
+        )
+        .child(rows)
 }
 
 /// The split's three steps (2.4, 2.4b, 2.5): done, now, later.
@@ -455,13 +683,35 @@ fn split_steps(lost: bool, grow: Option<bool>, seconds: f32) -> Div {
         .child(row("Check the result", 2, false))
 }
 
-fn minutes(since: Instant) -> u64 {
-    since.elapsed().as_secs() / 60
+/// 8.11b: how far the shrink has got: the released part of the bar in the
+/// gradient, the running step lighter after it, what is released and the
+/// percent below.
+fn shrink_progress(p: &orchard_flow::SplitProgress) -> Div {
+    let (done, running) = p.fractions();
+    let track = div()
+        .w_full()
+        .h(px(6.))
+        .relative()
+        .bg(c(PANEL))
+        .border_1()
+        .border_color(c(PANEL_LINE))
+        .child(div().absolute().left(px(0.)).top(px(0.)).h(px(4.)).w(gpui::relative(done)).bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.))))
+        .child(div().absolute().left(gpui::relative(done)).top(px(0.)).h(px(4.)).w(gpui::relative(running)).bg(ca(0x7aa2f759)));
+    div().w_full().flex().flex_col().gap(px(10.)).child(track).child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .child(div().text_size(px(13.)).text_color(c(MUTED)).child(p.released_text()))
+            .child(div().font_family(MONO).text_size(px(12.)).text_color(c(MUTED)).child(format!("{}%", p.percent()))),
+    )
 }
 
 /// 2.4 / 2.4b / 2.5: splitting, after a relaunch, or the link lost.
 /// `ipados`: iPadOS's size (GB) after and before the split, when known.
-fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, stuck: bool, since: Instant, seconds: f32) -> Div {
+/// `progress`: how far the shrink has got, once the companion said (8.11b).
+fn splitting(link: Link, reopened: bool, continuing: Option<u32>, ipados: Option<(u32, u32)>, progress_now: Option<&orchard_flow::SplitProgress>, stuck: bool, since: Instant, seconds: f32) -> Div {
     let lost = link == Link::Lost;
     // Growing into removed partitions is quick; shrinking APFS takes long.
     // None: the same size, only the old partitions go.
@@ -477,22 +727,26 @@ fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, stuck: bool
             .child(header(orchard_flow::for_device("Reconnect your iPad"), orchard_flow::for_device("The connection to your iPad was lost. Plug it back in to continue."), RED))
             .child(progress);
     }
-    let subtitle = if reopened {
+    let subtitle = if let Some(gb) = continuing {
+        // 8.18: a split a restart interrupted goes on at the approved size.
+        orchard_flow::for_device(&format!("Continuing after a restart: iPadOS is shrinking to {gb} GB.")).to_owned()
+    } else if reopened {
         orchard_flow::for_device("The installer was closed while the storage was being split. Checking on your iPad…").to_owned()
     } else {
         match (ipados, grow) {
             (Some((gb, _)), Some(true)) => orchard_flow::for_device(&format!("iPadOS is growing to {gb} GB. This takes a moment.")).to_owned(),
-            (Some((gb, _)), Some(false)) => orchard_flow::for_device(&format!("iPadOS is shrinking to {gb} GB. This can take around 30 minutes.")).to_owned(),
+            (Some((gb, _)), Some(false)) => orchard_flow::for_device(&format!("iPadOS is shrinking to {gb} GB.")).to_owned(),
             (Some(_), None) => format!("Removing the old {} partitions. This takes a moment.", sys()),
-            (None, _) => "This can take around 30 minutes.".to_owned(),
+            (None, _) => orchard_flow::for_device("iPadOS is shrinking.").to_owned(),
         }
     };
-    // Not designed beyond the example line: only what the window knows.
-    let status = format!("still working · {} min so far", minutes(since));
+    // The engine's times once the companion sent them (8.11b), else only
+    // what the window knows.
+    let status = orchard_flow::progress::liveness_text(progress_now, orchard_flow::progress::unix_now(), since.elapsed().as_secs());
     // Only after a minute (fading in), its place kept from the start so
-    // nothing moves (after a relaunch too).
+    // nothing moves (after a relaunch too); at once with the engine's word.
     let after = since.elapsed().as_secs_f32();
-    let visible = ((after - 60.) / 0.4).clamp(0., 1.);
+    let visible = if progress_now.and_then(|p| p.confirmed_at).is_some() { 1. } else { ((after - 60.) / 0.4).clamp(0., 1.) };
     let liveness = div()
         .opacity(visible)
         .flex()
@@ -510,11 +764,12 @@ fn splitting(link: Link, reopened: bool, ipados: Option<(u32, u32)>, stuck: bool
     column()
         .gap(px(24.))
         .child(header("Splitting the storage", subtitle, TITLE))
+        .children(progress_now.filter(|_| grow == Some(false)).map(shrink_progress))
         .child(progress.child(liveness))
         .child(notice(
+            NoticeTone::Warning,
             orchard_flow::for_device("Keep your iPad connected and leave it alone"),
             "It may freeze or look idle for a long time. That doesn't mean it's finished or failed. Don't restart or unplug it. Closing this window won't stop it.",
-            true,
         ))
 }
 
@@ -548,6 +803,81 @@ fn split_done(layout: Option<&Layout>, omarchy_gb: u32, cx: &mut Context<Install
     .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)))
 }
 
+/// 8.16 / 8.17: the iPad restarted while the storage was being split. As
+/// 2.8: another program has the device open. It is named, with the link
+/// that quits it; the notice goes when it has let go. Nothing waits for it.
+pub(crate) fn used_notice(flow: &Flow, cx: &mut Context<Installer>) -> Option<Div> {
+    let (_, program) = flow.used_by.as_ref()?;
+    Some(
+        notice(NoticeTone::Warning, orchard_flow::for_device(&format!("{program} is using your iPad")).to_owned(), orchard_flow::for_device("Quit it before you go on. It can keep the installer from starting your iPad.").to_owned())
+            .child(div().pt(px(4.)).flex().flex_row().child(event_link("quit-user", "circle-x", format!("Quit {program}"), Tone::Danger, Event::QuitUser, cx))),
+    )
+}
+
+/// Found, with what comes next: through DFU mode (Continue), or the helper
+/// app opened again (a Status while the window waits for it); the Options
+/// change the way for this round.
+fn split_interrupted(device: &orchard_flow::Device, record: &orchard_flow::SplitRecord, app_helper: bool, seconds: f32, cx: &mut Context<Installer>) -> Div {
+    let (name, _) = crate::screens::kind(device);
+    let header = div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(crate::screens::model_line(device, "supported", BLUE));
+    let body = orchard_flow::resume::interrupted_text(record, app_helper, sys());
+    let next = div().w_full().flex().flex_col().gap(px(10.)).child(heading("Next, finish the split")).child(paragraph(orchard_flow::for_device(&body).to_owned()));
+    let first = if app_helper {
+        status(orchard_flow::for_device("Waiting for Orchard Installer on your iPad…"), seconds).into_any_element()
+    } else {
+        primary("continue", "Continue", 18., 9., Event::Continue, cx).into_any_element()
+    };
+    column()
+        .child(header)
+        .child(next)
+        .child(actions().child(first).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx))))
+}
+
+/// 8.19 / 8.19b: the installer stopped after restarts at the same step. With
+/// enough already free, the install there is offered; Save log is the muted
+/// link last in the row (the log holds the iPad's panic reports).
+fn split_stopped(record: &orchard_flow::SplitRecord, cx: &mut Context<Installer>) -> Div {
+    let offer = record.installs_in_free_space();
+    let text = orchard_flow::resume::stopped_text(record, offer, orchard_flow::resume::LogWord::Save, sys());
+    let mut row = actions();
+    if offer {
+        let label = format!("Install {} in {} GB", sys(), record.free_gb());
+        let button = div()
+            .id("install-in-free-space")
+            .px(px(17.))
+            .py(px(8.))
+            .border_1()
+            .border_color(c(BLUE))
+            .bg(c(BLUE))
+            .hover(|s| s.bg(c(0x93b4f9)).border_color(c(0x93b4f9)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(ON_BLUE))
+            .cursor_pointer()
+            .child(label)
+            .child(icon("arrow-up-right", 14., c(ON_BLUE)));
+        row = row.child(pressable(button, |s| s.border_color(c(TITLE)), cx, |this, _, _| this.send(Event::Continue)));
+    }
+    column()
+        .child(header("The storage couldn't be split", orchard_flow::for_device(&text).to_owned(), RED))
+        .children(record.step_text().map(|t| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(t)))
+        .child(row.child(div().when(offer, |d| d.ml(px(12.))).child(save_log_link(cx))))
+}
+
+/// "Save log" as the designs' muted Link: opens the logs folder.
+fn save_log_link(cx: &mut Context<Installer>) -> impl IntoElement {
+    let frame = pressable(crate::screens::link("save-log"), crate::screens::link_ring, cx, |_, _, cx| {
+        let Some(logs) = crate::LOGS.get() else { return };
+        let _ = std::fs::create_dir_all(logs);
+        cx.open_url(&format!("file://{}", logs.display()));
+    });
+    crate::screens::link_look(frame, "chevron-right", "Save log", Tone::Muted)
+}
+
 /// 2.1b / 3.2r: palera1n sits after checkm8 until the cable is replugged at
 /// the device. No buttons: it closes by itself once the device is back.
 pub fn replug_dialog() -> Div {
@@ -570,6 +900,8 @@ fn starting_ipad(installer: &mut Installer, slow: bool, details: bool, cx: &mut 
         Step { parts: &[Part::Text("Leave it connected")], duration: None },
         Step { parts: &[Part::Text("Unlock your iPad when the Lock Screen appears")], duration: None },
     ];
+    // An Apple TV has no Lock Screen: its step is left out.
+    let steps = if orchard_flow::device_locks() { STEPS } else { &STEPS[..1] };
     let attempt = installer.flow.start_attempt;
     let mut panel = div().w_full().flex().flex_col().gap(px(16.));
     if slow {
@@ -583,7 +915,7 @@ fn starting_ipad(installer: &mut Installer, slow: bool, details: bool, cx: &mut 
     }
     let mut column = column()
         .child(header(orchard_flow::for_device("Starting your iPad"), "This takes about a minute. This window moves on as soon as it's ready.", TITLE))
-        .child(panel.child(steps_natural(STEPS)));
+        .child(panel.child(steps_natural(steps)));
     if slow {
         column = column.child(actions().child(secondary("start-over", "Start over", 16., 9., Event::Retry, cx)));
     }
@@ -619,8 +951,9 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
         div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(&format!("Starting your iPad didn't work. {text}")))
     });
     // Locked, or not trusted yet: the installer keeps asking it meanwhile.
+    // An Apple TV has no Lock Screen to unlock: nothing to say.
     let reason = reason.or_else(|| {
-        installer.flow.enter_problem.as_ref().map(|_| {
+        installer.flow.enter_problem.as_ref().filter(|_| orchard_flow::device_locks()).map(|_| {
             div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Unlock your iPad and tap Trust, so the installer can restart it."))
         })
     });
@@ -628,9 +961,13 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
     let stuck = run.is_none() && seen.is_some_and(orchard_flow::rules::user_restarts);
     let reason = if stuck {
         let steps = crate::screens::restart_steps(device);
-        Some(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(&format!(
-            "Restart your iPad normally first: {steps}. The installer goes on by itself."
-        ))))
+        // A round that installs needs no iPadOS: DFU mode straight away is
+        // as good (it goes on from there by itself either way).
+        let text = match why.installs() {
+            true => format!("Put your iPad in DFU mode with its buttons, or restart it normally: {steps}. The installer goes on by itself."),
+            false => format!("Restart your iPad normally first: {steps}. The installer goes on by itself."),
+        };
+        Some(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device(&text)))
     } else {
         reason
     };
@@ -641,6 +978,16 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
             div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Your Mac may ask to update or restore your iPad. Click Cancel there."))
         })
     });
+    // tvOS couldn't be reached (an Apple TV 4K): the power cord out and
+    // back in, the cable connected (5.22), until DFU mode or a run from
+    // recovery mode.
+    if installer.flow.power_cord && run.is_none() && matches!(seen, None | Some(UsbMode::Normal)) {
+        // No note: the Finder's offer and the unlock words are about
+        // recovery mode and tvOS, which this way skips.
+        let header = crate::screens::dfu_header(device, None);
+        let links = div().w(px(440.)).mt(px(-20.)).flex().flex_row().child(crate::screens::trouble(cx));
+        return column().child(header).child(crate::recovery_screen::power_cord_steps()).child(links);
+    }
     let at = match (&run, seen) {
         (Some(_), _) | (_, Some(UsbMode::Recovery)) => "recovery mode",
         (_, Some(UsbMode::Dfu)) => "DFU mode",
@@ -653,11 +1000,14 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
     // On its way into recovery mode the steps can be read, not started.
     let waits = run.is_none() && seen != Some(UsbMode::Dfu);
     let shown = run.unwrap_or(Run { device: device.clone(), phase: Phase::ready() });
-    let header = crate::recovery_screen::dim_while_running(crate::screens::dfu_header(device, at), &shown);
+    // A note belongs to the header: 12 px under the device's line, not a
+    // block of its own with the column's 44 px around it.
+    let header = div().flex().flex_col().gap(px(12.)).w_full().child(crate::screens::dfu_header(device, Some(at))).children(reason);
+    let header = crate::recovery_screen::dim_while_running(header, &shown);
     // How the start goes is chosen before it: the helper's for the split,
     // the system's otherwise.
     let options = if why.installs() || installer.app == orchard_flow::App::Launcher { orchard_flow::rules::OptionsFor::Start } else { orchard_flow::rules::OptionsFor::Helper };
-    column().child(header).children(reason).children(crate::recovery_screen::body(installer, &shown, waits, Some(options), cx))
+    column().child(header).children(crate::recovery_screen::body(installer, &shown, waits, Some(options), cx))
 }
 
 /// 10.4, 10.5: the user brings the device into pwned DFU mode with a board.
@@ -680,7 +1030,66 @@ fn wait_pwned(device: &orchard_flow::Device, failed: u32, restarting: bool, cx: 
     if restarting {
         panel = panel.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Your iPad restarts normally first. Wait for it, then use your board.")));
     }
-    column().child(head).child(panel.child(steps_natural(STEPS))).child(trouble_link(cx))
+    // In a row, so the link is as wide as its text; 24 px below the steps.
+    let links = div().flex().flex_row().mt(px(-20.)).child(crate::screens::trouble(cx));
+    column().child(head).child(panel.child(steps_natural(STEPS))).child(links)
+}
+
+/// The installer takes the device from its own jailbroken iOS into kDFU
+/// mode (kloader over SSH), then waits for it there. `problem`: why the
+/// last try didn't get there; Try again needs it running iOS.
+fn entering_kdfu(installer: &mut Installer, device: &orchard_flow::Device, left: bool, problem: Option<&str>, connected: bool, cx: &mut Context<Installer>) -> Div {
+    if let Some(problem) = problem {
+        let mut again = actions().child(gated("kdfu-again", "Try again", connected, Event::Retry, cx));
+        if !connected {
+            again = again.child(div().ml(px(16.)).text_size(px(13.)).text_color(c(AMBER)).child(orchard_flow::for_device("Start your iPad normally and unlock it, then try again.")));
+        }
+        return column()
+            .child(header("It didn't get into kDFU mode", device.name.clone(), RED))
+            .child(div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(problem.to_owned()))
+            .child(again)
+            .child(crate::details::details(installer, cx));
+    }
+    const STARTING: &[Step] = &[
+        Step { parts: &[Part::Text("Leave it connected and unlocked")], duration: None },
+        Step { parts: &[Part::Text("The screen goes dark: that is kDFU mode starting")], duration: None },
+    ];
+    const WAITING: &[Step] = &[
+        Step { parts: &[Part::Text("Leave it connected. The screen stays dark.")], duration: None },
+        Step { parts: &[Part::Text("It shows up in kDFU mode within a few minutes. This window moves on by itself.")], duration: None },
+    ];
+    let (title, subtitle, steps) = if left {
+        ("Waiting for kDFU mode", orchard_flow::for_device("Your iPad left iPadOS."), WAITING)
+    } else {
+        ("Entering kDFU mode", orchard_flow::for_device("Your iPad runs a jailbroken iPadOS: the installer signs in over the cable and starts kloader, which restarts it into kDFU mode."), STARTING)
+    };
+    column().child(header(title, subtitle, TITLE)).child(steps_natural(steps)).child(crate::details::details(installer, cx))
+}
+
+/// iOS's root password, for the sign-in over the cable that starts
+/// kloader. It goes only to the device.
+fn kdfu_password(installer: &Installer, problem: Option<&str>, ready: bool, cx: &mut Context<Installer>) -> Div {
+    let mut head = header("Enter the root password", orchard_flow::for_device("The installer signs in to your iPad over the cable as root to start kDFU mode. A jailbroken iPadOS uses alpine unless you changed it. The password goes only to your iPad."), TITLE);
+    if let Some(problem) = problem {
+        head = head.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(problem.to_owned()));
+    }
+    let mut form = div().w_full().flex().flex_col().bg(c(PANEL)).border_1().border_color(c(PANEL_LINE));
+    if let Some(field) = installer.ios_password.clone() {
+        form = form.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(div().w(px(130.)).flex_none().text_size(px(14.)).text_color(c(TEXT)).child("Root password"))
+                .child(div().flex_1().child(field.into_any_element())),
+        );
+    }
+    let buttons = actions().child(gated("kdfu-sign-in", "Continue", ready, Event::Continue, cx));
+    column().gap(px(22.)).child(head).child(form).child(buttons)
 }
 
 /// 7.6: the helper app is signed and installed.
@@ -775,26 +1184,38 @@ fn helper_failed(reason: &str, connected: bool, cx: &mut Context<Installer>) -> 
 }
 
 /// 7.8: the helper app is on the device; the rest is the user's there.
-fn helper_steps(cx: &mut Context<Installer>) -> Div {
+/// `amethyst`: in Amethyst (iOS 12 and 13), which have no Developer Mode,
+/// and where the device restarts once on the first run (tools#115).
+fn helper_steps(amethyst: bool, cx: &mut Context<Installer>) -> Div {
     const STEPS: &[Step] = &[
         Step { parts: &[Part::Text("Turn on Developer Mode in Settings > Privacy & Security, if it isn't on yet. Your iPad restarts. Confirm Turn On.")], duration: None },
         Step { parts: &[Part::Text("Trust your Apple ID in Settings > General > VPN & Device Management")], duration: None },
+        Step { parts: &[Part::Text("Open Orchard Installer and tap Continue")], duration: None },
+    ];
+    const AMETHYST_STEPS: &[Step] = &[
+        Step { parts: &[Part::Text("Trust your Apple ID in Settings > General > Profiles & Device Management")], duration: None },
         Step { parts: &[Part::Text("Open Orchard Installer and tap Continue")], duration: None },
     ];
     // The app can get lost over the restarts on the way: once more, then.
     let again = pressable(crate::screens::link("install-again"), crate::screens::link_ring, cx, |this, _, _| this.send(Event::Retry))
         .py(px(4.))
         .child(div().text_size(px(14.)).text_color(c(MUTED)).child("Install the app again"));
-    let note = div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child("The screen restarts once after step 3. If Orchard Installer doesn't open again by itself, reopen it within 20 seconds.");
+    let (note, steps) = match amethyst {
+        true => (orchard_flow::for_device("Your iPad restarts once. Open Orchard Installer again when it's back."), AMETHYST_STEPS),
+        false => ("The screen restarts once after step 3. If Orchard Installer doesn't open again by itself, reopen it within 20 seconds.", STEPS),
+    };
+    let note = div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(note);
     column()
         .child(header("Set up the helper app", orchard_flow::for_device("Orchard Installer is now on your iPad. Do these steps there. This window moves on as soon as it's ready."), TITLE))
-        .child(div().w_full().flex().flex_col().gap(px(16.)).child(note).child(steps_natural(STEPS)))
+        .child(div().w_full().flex().flex_col().gap(px(16.)).child(note).child(steps_natural(steps)))
         .child(div().flex().flex_row().mt(px(-20.)).child(again))
 }
 
 /// 3.2: create the account while the install system starts.
 fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mut Context<Installer>) -> Div {
-    let inputs = installer.inputs.as_ref().expect("account inputs");
+    // The fields exist while the form shows and while it fades out; drawn
+    // without them (never expected: it aborted the app), nothing shows.
+    let Some(inputs) = installer.inputs.as_ref() else { return div() };
     let username = installer.username.clone();
     let row = |label: &'static str, value: gpui::AnyElement, first: bool| {
         let mut r = div()
@@ -842,7 +1263,7 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
         Some(orchard_flow::for_device("Your iPad is still getting ready."))
     } else if valid && downloading {
         // With how far it is, while the download says.
-        Some(orchard_flow::for_device(&match orchard_runtime::exec::root_image_percent() {
+        Some(orchard_flow::for_device(&match installer.download_percent {
             Some(percent) => format!("Still downloading {}: {percent}%", sys()),
             None => format!("Still downloading {}.", sys()),
         }))
@@ -1068,8 +1489,7 @@ fn starting(took: Option<std::time::Duration>, ready: bool, ssh: Option<String>,
                         .line_height(px(21.))
                         .text_color(c(SUBTITLE))
                         .child(gpui::StyledText::new(text_35).with_highlights(vec![(at..at + "Orchard".len(), blue)]))
-                })
-                .children(launcher_line()),
+                }),
         )
         // The started system's USB network is a new accessory to macOS: it
         // asks while this screen shows. Under the sign-in, which needs it.
@@ -1101,18 +1521,6 @@ pub(crate) fn gradient_text(text: &str) -> gpui::StyledText {
     gpui::StyledText::new(text.to_owned()).with_highlights(runs)
 }
 
-/// Orchard while the installer still sets it up, or why it couldn't (every
-/// error shows). Once it is in place the paragraph above says all: "the new
-/// Orchard app".
-fn launcher_line() -> Option<Div> {
-    let line = |text: String, color: u32| div().w_full().text_size(px(14.)).line_height(px(21.)).text_color(c(color)).child(text);
-    match crate::LAUNCHER_SETUP.lock().unwrap().clone() {
-        None if crate::STAMP.get().and_then(|s| s.as_ref()).and_then(|s| s.launcher_here()).is_some() => Some(line("Setting up Orchard…".into(), SUBTITLE)),
-        None | Some(Ok(_)) => None,
-        Some(Err(e)) => Some(line(format!("Orchard couldn't be set up: {e}"), RED)),
-    }
-}
-
 /// 3.7: storage not prepared.
 fn not_prepared(cx: &mut Context<Installer>) -> Div {
     column()
@@ -1137,7 +1545,7 @@ fn install_failed(reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
         .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)))
 }
 
-/// Opens the installer's logs folder (the design's "Save log").
+/// Opens the logs folder in orchard's cache (the design's "Save log").
 fn save_log(cx: &mut Context<Installer>) -> impl IntoElement {
     let button = div()
         .id("save-log")
@@ -1151,7 +1559,8 @@ fn save_log(cx: &mut Context<Installer>) -> impl IntoElement {
         .cursor_pointer()
         .child("Save log");
     pressable(button, |s| s.border_color(c(BLUE)), cx, |_, _, cx| {
-        let logs = std::env::temp_dir().join("orchard-installer-cache").join("logs");
+        let Some(logs) = crate::LOGS.get() else { return };
+        let _ = std::fs::create_dir_all(logs);
         cx.open_url(&format!("file://{}", logs.display()));
     })
 }
@@ -1261,31 +1670,51 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
             helper_failed(reason, connected, cx).into_any_element()
         }
-        State::HelperSteps { .. } => helper_steps(cx).into_any_element(),
+        State::HelperSteps { .. } => helper_steps(installer.flow.helper() == Some(orchard_flow::Helper::Amethyst), cx).into_any_element(),
         State::WaitPwned { device, failed, restarting, .. } => wait_pwned(device, *failed, *restarting, cx).into_any_element(),
+        State::EnteringKdfu { device, left, problem, .. } => {
+            let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
+            entering_kdfu(installer, device, *left, problem.as_deref(), connected, cx).into_any_element()
+        }
+        State::KdfuPassword { problem, password, .. } => {
+            let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
+            kdfu_password(installer, problem.as_deref(), !password.is_empty() && connected, cx).into_any_element()
+        }
         State::ChooseSplit { layout, omarchy_gb, approved, .. } => {
             installer.layout = Some(layout.clone());
-            if layout.max_omarchy_gb() < MIN_OMARCHY_GB {
-                no_room(layout, cx).into_any_element()
+            let seconds = installer.seconds();
+            let flow = installer.flow.clone();
+            // Below the release's minimum no room; between it and its
+            // recommendation the split goes on as above it.
+            // TODO(space-confirm): once Henrik approves its design, Split
+            // storage asks first where flow.space_check() says
+            // below_recommended ("less than the recommended …, install
+            // anyway?"). It never refuses there.
+            if layout.max_omarchy_gb() < flow.space.minimum_gb() {
+                no_room(layout, &flow, seconds, cx).into_any_element()
             } else {
                 // While dragging, the window's own position; else the flow's.
                 let shown = installer.drag.as_ref().map(|d| d.value).unwrap_or(*omarchy_gb as f32);
                 let (focus, ring) = (installer.slider_focus.clone(), installer.slider_ring);
-                let connected = installer.flow.companion;
-                let problem = installer.flow.split_problem.clone();
                 let stuck = installer.link_stuck();
-                choose_split(layout, shown, *approved, connected, stuck, problem.as_deref(), &focus, ring, cx).into_any_element()
+                choose_split(layout, shown, *approved, &flow, stuck, seconds, &focus, ring, cx).into_any_element()
             }
         }
-        State::Splitting { link, reopened, omarchy_gb, .. } => {
+        State::Splitting { link, reopened, omarchy_gb, progress, .. } => {
             let ipados = installer.layout.as_ref().map(|l| (l.total_gb - omarchy_gb, l.ipados_gb));
             let seconds = installer.started.elapsed().as_secs_f32();
-            splitting(*link, *reopened, ipados, installer.link_stuck(), installer.since, seconds).into_any_element()
+            let continuing = installer.flow.continuing;
+            splitting(*link, *reopened, continuing, ipados, progress.as_ref(), installer.link_stuck(), installer.since, seconds).into_any_element()
         }
         State::SplitDone { omarchy_gb, .. } => {
             let layout = installer.layout.clone();
             split_done(layout.as_ref(), *omarchy_gb, cx).into_any_element()
         }
+        State::SplitInterrupted { device, record } => {
+            let app_helper = installer.flow.helper().is_some_and(orchard_flow::Helper::is_app);
+            split_interrupted(device, record, app_helper, installer.seconds(), cx).into_any_element()
+        }
+        State::SplitStopped { record, .. } => split_stopped(record, cx).into_any_element(),
         State::DfuAgain { device, why, recovery, seen, .. } => dfu_again(installer, device, *why, recovery.clone(), *seen, cx).into_any_element(),
         State::CreateAccount { account, env, .. } => create_account(installer, account, env.is_some(), cx).into_any_element(),
         // The erase dialog (3.6) sits over the form: what was typed stays.

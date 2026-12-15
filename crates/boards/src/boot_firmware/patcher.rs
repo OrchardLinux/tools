@@ -19,6 +19,13 @@ pub enum Patcher {
     Arm32,
 }
 
+const KERNEL_LOAD_MARKER: &[u8] = b"__PAGEZERO";
+
+fn arm32_has_kernel_load(data: &[u8]) -> bool {
+    data.windows(KERNEL_LOAD_MARKER.len())
+        .any(|window| window == KERNEL_LOAD_MARKER)
+}
+
 impl Patcher {
     fn executable(&self) -> &'static [u8] {
         match self {
@@ -48,6 +55,9 @@ impl Patcher {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
         }
+        // Written by a quarantined Orchard app, it would carry the flag and
+        // Gatekeeper would refuse it: it is our own program.
+        orchard_cache::quarantine::clear(&tool)?;
         fs::write(&input, data)?;
         let log = fs::File::create(dir.path().join("log"))?;
         let mut command = Command::new(tool);
@@ -56,7 +66,14 @@ impl Patcher {
                 command.arg("-airs").arg(&input).arg(&output);
             }
             Self::Arm32 => {
-                command.arg(&input).arg(&output).arg("-b").arg(bootargs);
+                command.arg(&input).arg(&output);
+                // iBSS has no kernel-load path. iBEC does, and needs the
+                // generic APTicket bypass before it can boot an unsigned
+                // restore kernel such as m1n1.
+                if arm32_has_kernel_load(data) {
+                    command.arg("--ticket");
+                }
+                command.arg("-b").arg(bootargs);
             }
         }
         let mut child = command
@@ -104,5 +121,16 @@ impl Patcher {
             return Err(Error::new(Code::Format, "iBoot patcher changed image size"));
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_patch_is_only_selected_for_a_kernel_loading_stage() {
+        assert!(!arm32_has_kernel_load(b"iBSS without a kernel loader"));
+        assert!(arm32_has_kernel_load(b"prefix__PAGEZEROsuffix"));
     }
 }

@@ -3,8 +3,10 @@
 //! install system then shows up on USB by itself, and the watcher opens it.
 //!
 //! Continuity: a session follows the device from DFU mode on, at the port
-//! it is on, and refuses another device there; the install system's
-//! receiver checks the ECID again when it is opened.
+//! it is on, and refuses another device there; plugged into another port,
+//! the device is followed there only when its own port is empty and it is
+//! the one Apple device in that mode. The install system's receiver checks
+//! the ECID again when it is opened.
 use crate::exec::Executor;
 use orchard_boards::install_env;
 use orchard_cache::{Code, Error, Result};
@@ -13,7 +15,6 @@ use orchard_device::select::Selector;
 use orchard_device::session::Session;
 use orchard_device::usb;
 use orchard_usb::{Host, Mode};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PALERA1N_SECONDS: u64 = 120;
@@ -25,10 +26,6 @@ const SETTLE_SECONDS: u64 = 15;
 /// How long Pongo may take to show up on USB once palera1n has ended (seen
 /// 40–42 s on an iPad Air with a Raspberry Pi 4 host, orchard#239).
 const PONGO_SECONDS: u64 = 60;
-/// How long a device may take to come back after checkm8 before the person
-/// is asked to reconnect it (it came back by itself after 7 and 8 s on a
-/// j71b over a direct USB-C cable).
-const BACK_SECONDS: Duration = Duration::from_secs(12);
 /// A full boot uploads the patchfinder, ramdisk and overlay before iPadOS starts.
 const IPADOS_SECONDS: u64 = 240;
 
@@ -61,7 +58,16 @@ fn alone(session: &Session<Host>) -> Result<()> {
 
 /// Whether the session's device is in `mode` right now.
 fn now_in(session: &mut Session<Host>, mode: Mode) -> Result<bool> {
-    alone(session)?;
+    if let Err(another) = alone(session) {
+        // The device itself, plugged into another port (one without an
+        // ECID passes for another device there): the session follows it
+        // only when nothing else can be meant, and then nothing else may
+        // be on USB either.
+        return match session.wait_for(mode, Duration::from_millis(1)) {
+            Ok(_) => alone(session).map(|()| true),
+            Err(_) => Err(another),
+        };
+    }
     match session.wait_for(mode, Duration::from_millis(1)) {
         Ok(_) => Ok(true),
         Err(e) if e.code == Code::Timeout => Ok(false),
@@ -92,6 +98,14 @@ fn given_m1n1(executor: &Executor, ibss: bool) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// A 32-bit board's Mach-O from the distribution release. There is no
+/// generic fallback here: N42's early setup is board-specific.
+pub(crate) fn release_m1n1_armv7(executor: &Executor, board: &str) -> Result<Option<Vec<u8>>> {
+    let release = executor.release_for(board)?;
+    let Some(receipt) = release.m1n1_armv7_for(board) else { return Ok(None) };
+    Ok(Some(std::fs::read(executor.download(receipt)?)?))
+}
+
 /// The install payload behind `m1n1`: its plain build for Pongo, its Mach-O
 /// build for a patched iBoot.
 fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<Vec<u8>> {
@@ -104,7 +118,8 @@ fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<V
     let tree = executor.devicetree(&device.board)?;
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
-    let tools = std::fs::read(executor.download(&rel.install_tools)?)?;
+    executor.check_install_tools(&device.board)?;
+    let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
     let logo = rel.logo.as_ref().map(|l| executor.download(l).and_then(|p| Ok(std::fs::read(p)?))).transpose()?;
     install_env::payload(m1n1, logo.as_deref(), &boot, &add_on)
@@ -123,7 +138,8 @@ fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device)
     let tree = executor.devicetree(&device.board)?;
     let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
-    let tools = std::fs::read(executor.download(&rel.install_tools)?)?;
+    executor.check_install_tools(&device.board)?;
+    let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
     let mut initramfs = boot.initrd.clone();
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
@@ -323,14 +339,13 @@ fn shape(line: &str) -> String {
 /// window's Details. A line of a progress counter is told at most every
 /// two seconds. The tool is stopped when `watch.limit` is up, or when it
 /// asks a question nobody here can answer.
-pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path::PathBuf), watch: &Watch, say: &dyn Fn(&str)) -> Result<Followed> {
+pub(crate) fn run_followed(command: crate::terminal::Terminal, log: (std::fs::File, std::path::PathBuf), watch: &Watch, say: &dyn Fn(&str)) -> Result<Followed> {
     let (file, path) = log;
     let follow = Follow::start_with(path.clone(), watch.label.to_owned(), watch.clean);
     // Input only for the questions it is known to ask; without, the end
     // of its input answers any question at once.
-    let input = if watch.answers.is_empty() { Stdio::null() } else { Stdio::piped() };
-    let spawned = file.try_clone().and_then(|out| command.stdin(input).stdout(out).stderr(file).spawn());
-    let mut child = match spawned {
+    let input = if watch.answers.is_empty() { crate::terminal::Input::None } else { crate::terminal::Input::Answers };
+    let mut child = match command.spawn(file, input) {
         Ok(child) => child,
         Err(e) => {
             follow.finish();
@@ -348,7 +363,6 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
             last_told = Some((line.to_owned(), Instant::now()));
         }
     };
-    let mut input = child.stdin.take();
     // How much of the output stood when the last answer went in, and how
     // many answers went in: a question asked again and again is not
     // answered for ever.
@@ -374,15 +388,13 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
             Err(e) => break Err(e),
         }
         if Instant::now() > until {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.stop();
             break Ok(Ended::TimedOut);
         }
-        if let (Some(stdin), Some(answer)) = (input.as_mut(), (text.len() > answered_at && answered < 5).then(|| answer_for(watch.answers, &done, &rest)).flatten()) {
-            use std::io::Write;
+        if let Some(answer) = (!watch.answers.is_empty() && text.len() > answered_at && answered < 5).then(|| answer_for(watch.answers, &done, &rest)).flatten() {
             orchard_cache::runlog::line(watch.label, &format!("(orchard answers \"{}\" to: {rest})", answer.reply));
             tell(answer.note);
-            let _ = stdin.write_all(format!("{}\n", answer.reply).as_bytes()).and_then(|()| stdin.flush());
+            let _ = child.answer(answer.reply);
             (answered_at, answered) = (text.len(), answered + 1);
             std::thread::sleep(Duration::from_millis(100));
             continue;
@@ -392,14 +404,13 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
             if last != standing.0 {
                 standing = (last, Instant::now());
             } else if is_question(&last) && standing.1.elapsed() >= quiet {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.stop();
                 break Ok(Ended::Asked(last));
             }
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    drop(input);
+    drop(child);
     follow.finish();
     let ended = ended?;
     let (mut lines, rest) = split_lines(&read());
@@ -410,25 +421,6 @@ pub(crate) fn run_followed(command: &mut Command, log: (std::fs::File, std::path
         ended => ended,
     };
     Ok(Followed { ended, lines })
-}
-
-/// `program` with `args` in a pseudo-terminal (`script`), so it writes each
-/// line at once and can be followed while it runs.
-pub(crate) fn in_terminal(program: &std::path::Path, args: &[std::ffi::OsString]) -> Command {
-    if cfg!(target_os = "macos") {
-        let mut c = Command::new("/usr/bin/script");
-        c.arg("-q").arg("/dev/null").arg(program).args(args);
-        c
-    } else {
-        let line = std::iter::once(program.as_os_str().to_owned())
-            .chain(args.iter().cloned())
-            .map(|a| shell_quote(&a.to_string_lossy()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut c = Command::new("script");
-        c.args(["-q", "-e", "-c", &line, "/dev/null"]);
-        c
-    }
 }
 
 /// The Apple devices on USB right now, as the run log names them: each
@@ -498,6 +490,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     // Linux: the device has just shown up in this mode (a replug, Pongo
     // after the exploit); the tool opens it once, and only after udev gave
     // this account access.
+    crate::bench::say_usb_path(&location);
     crate::usb_node::wait_accessible(&location)?;
     if let Some(ecid) = &session.identity().ecid {
         orchard_cache::runlog::hide(ecid);
@@ -520,10 +513,14 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     }
     let follow = Follow::start(log_path.clone(), label.to_owned());
     let replug = control.filter(|_| !reset_off).map(|c| crate::replug::Watcher::start(log_path.clone(), c));
-    let progress = Progress::start(log_path.clone(), executor.events(), replug.as_ref().map(|w| w.done.clone()));
-    // In a pseudo-terminal (`script`), so palera1n writes each line at once
-    // and its progress can be followed while it runs.
-    let mut command = in_terminal(palera1n, args);
+    let progress = Progress::start(log_path.clone(), label.to_owned(), executor.events());
+    // An earlier run's tool still running takes the device away at once.
+    for line in crate::leftovers::stop(&executor.cache().join("tools")) {
+        step(&line);
+    }
+    // In a pseudo-terminal, so palera1n writes each line at once and its
+    // progress can be followed while it runs.
+    let mut command = crate::terminal::command(palera1n, args);
     // --busy-cpu: the exploit tool on a core of its own, the others busy
     // until it ends.
     let busy = (from == Mode::Dfu).then(crate::busy::plan).flatten().map(|(core, others)| {
@@ -531,13 +528,9 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
         crate::busy::pin(&mut command, core);
         crate::busy::Busy::start(&others)
     });
-    let child = command
-        // palera1n 3 runs as a command only when told to (on macOS it is an app).
-        .env("RA1N_CLI", "1")
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn();
+    // palera1n 3 runs as a command only when told to (on macOS it is an app).
+    command.env("RA1N_CLI", "1");
+    let child = command.spawn(log, crate::terminal::Input::None);
     let finish = |replug: Option<crate::replug::Watcher>| {
         if let Some(busy) = busy {
             busy.finish();
@@ -569,8 +562,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
             Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() > deadline => {
                 step(&format!("{label} did not end within {seconds} s: ended by orchard"));
-                let _ = child.kill();
-                let _ = child.wait();
+                child.stop();
                 break Err(crate::usb_node::explain(name, &log_path, fail(format!("{name} did not finish"))));
             }
             // From DFU mode, iOS on USB means the device restarted normally:
@@ -580,16 +572,14 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
                 match now_in(session, Mode::Normal) {
                     Ok(true) => {
                         step(&format!("The device runs iOS again (it restarted normally): ending {label}"));
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        child.stop();
                         break Err(restarted(&log_path));
                     }
                     // Another device: palera1n mustn't go on with two on USB
                     // (it would take one running iOS to recovery).
                     Err(e) if e.to_string().contains(ANOTHER) => {
                         step(&format!("Another Apple device is on USB: ending {label}"));
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        child.stop();
                         break Err(e);
                     }
                     _ => {}
@@ -616,7 +606,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
 /// palera1n's last error line, without colors and timestamp: "palera1n:
 /// Unable to perform checkm8 …".
 fn last_error(log: &std::path::Path) -> Option<String> {
-    let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
+    let text = joined(&String::from_utf8_lossy(&std::fs::read(log).ok()?));
     let line = text.lines().rev().find(|l| l.contains("<Error>"))?;
     let plain = strip_ansi(line);
     let message = plain.split("<Error>").nth(1)?.trim_start_matches(':').trim().to_owned();
@@ -649,13 +639,35 @@ pub(crate) fn strip_ansi(text: &str) -> String {
 
 const RESTARTED: &str = "it restarted normally instead";
 
+/// checkra1n 0.1337 writes each entry on two lines: the date, the level
+/// and its source line ("| - [12/14/26 18:18:49] <Info>
+/// src/stage1/checkrain.c:272:PerformCheckm8():"), then the message
+/// ("| ----> Setting up the exploit"). Each such pair as one line, as
+/// palera1n writes them: the date, the level and the message.
+fn joined(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = strip_ansi(raw);
+        if let Some(message) = line.trim().strip_prefix("| ---->") {
+            if let Some(last) = out.last_mut().filter(|l| l.contains("] <")) {
+                let end = last.find("] <").and_then(|at| last[at..].find('>').map(|e| at + e + 1)).unwrap_or(last.len());
+                last.truncate(end);
+                last.push(' ');
+                last.push_str(message.trim());
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 /// palera1n's log as readable lines: the time of day and the message, no
 /// colors, no banner; a line repeated in a row once with "(×N)". The last
 /// `keep` lines.
 fn readable(text: &str, keep: usize) -> Vec<String> {
     let mut out: Vec<(String, usize)> = Vec::new();
-    for raw in text.lines() {
-        let line = strip_ansi(raw);
+    for line in joined(text).lines() {
         let line = line.trim();
         let (time, rest) = match (line.find('['), line.find(']')) {
             (Some(a), Some(b)) if a < b => (line[a + 1..b].split_whitespace().last().unwrap_or("").to_owned(), line[b + 1..].trim()),
@@ -760,13 +772,12 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
     }
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// How long a start goes without the device, counted over the tool's
-/// attempts, before "Reconnect the cable" comes up.
-const STALLED: Duration = Duration::from_secs(30);
+/// How long a start goes without the device after checkm8, counted over the
+/// tool's attempts, before "Reconnect the cable" comes up, on every host and
+/// while Linux's port resets still run (a device that comes back by itself
+/// takes 7 to 8 s; a host that never brings it back needs the replug,
+/// orchard#686).
+const STALLED: Duration = Duration::from_secs(15);
 /// A stall this old belongs to an earlier start.
 const STALL_FORGOTTEN: Duration = Duration::from_secs(180);
 static STALLED_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -780,18 +791,21 @@ struct Progress {
 }
 
 impl Progress {
-    /// Follows palera1n's log: the replug dialog when the device doesn't come
-    /// back after checkm8 (the same reading and wait as the Linux port reset;
-    /// with a port reset running, only once it gave up), and "Booting".
-    fn start(log: std::path::PathBuf, events: std::sync::mpsc::Sender<orchard_flow::Event>, resetting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Progress {
-        use crate::replug::{dropped, returned};
+    /// Follows palera1n's log: the replug dialog each time the device doesn't
+    /// come back, after checkm8 and after Pongo was sent (the same reading as
+    /// the Linux port reset; the dialog does not wait for the resets to give
+    /// up), and "Booting".
+    fn start(log: std::path::PathBuf, tool: String, events: std::sync::mpsc::Sender<orchard_flow::Event>) -> Progress {
+        use crate::replug::{Away, Drops};
         use orchard_flow::Event;
         use std::sync::atomic::Ordering;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         crate::replug::clear_notes();
         let thread = std::thread::spawn(move || {
-            let (mut wait, mut stalled, mut booting) = (None::<(Instant, Duration)>, false, false);
+            let (mut stalled, mut booting) = (false, false);
+            // Each drop on its own: after checkm8, and once Pongo was sent.
+            let mut drops = Drops::default();
             let mut shown: Vec<String> = Vec::new();
             while !flag.load(Ordering::Relaxed) {
                 // The Details panel's lines, when they changed.
@@ -799,29 +813,23 @@ impl Progress {
                     let lines = readable(&String::from_utf8_lossy(&text), 60);
                     if lines != shown {
                         shown = lines.clone();
-                        let _ = events.send(Event::StartLog(lines));
+                        let _ = events.send(Event::StartLog(tool.clone(), lines));
                     }
                 }
-                if wait.is_none() {
-                    // Without a port reset to try first, the notice asks the
-                    // person to act: only once the device is clearly late.
-                    let late = |settle: Duration| if resetting.is_none() { settle.max(BACK_SECONDS) } else { settle };
-                    wait = dropped(&log, crate::replug::timing()).map(|settle| (Instant::now(), late(settle)));
-                }
-                let back = returned(&log);
-                let gave_up = resetting.as_ref().is_none_or(|done| done.load(Ordering::Relaxed));
+                let away = drops.read(&log, crate::replug::timing());
+                let back = away == Away::Back;
                 // How long the start has been without the device, over the
                 // tool's attempts: the notice comes only after STALLED.
                 let long = {
                     let mut since = STALLED_SINCE.lock().expect("stall clock");
                     if back || since.is_some_and(|at| at.elapsed() > STALL_FORGOTTEN) {
                         *since = None;
-                    } else if since.is_none() && wait.is_some() {
+                    } else if since.is_none() && away == Away::Yes {
                         *since = Some(Instant::now());
                     }
                     since.is_some_and(|at| at.elapsed() >= STALLED)
                 };
-                if !stalled && !back && gave_up && long && wait.is_some_and(|(at, settle)| at.elapsed() >= settle) {
+                if !stalled && !back && long {
                     stalled = true;
                     let _ = events.send(Event::BootStalled);
                 }
@@ -864,6 +872,8 @@ pub fn boot_ipados(executor: &Executor, device: &Device) -> Result<()> {
 pub fn boot_ipados_with(executor: &Executor, session: &mut Session<Host>, overlay: &std::path::Path) -> Result<()> {
     // Orchard's Pongo (or `--pongo`'s), as every other boot.
     let ours = executor.pongo_image()?;
+    // From the exploit until palera1n has handed iPadOS its boot.
+    let _handoff = crate::handoff::begin();
     // palera1n goes on from its own Pongo start.
     into_pongo(executor, session, &ours, Tool::Palera1n)?;
     let second = vec![std::ffi::OsString::from("-l"), "-o".into(), overlay.as_os_str().to_owned(), "-k".into(), ours.into_os_string()];
@@ -876,15 +886,30 @@ pub fn boot_ipados_with(executor: &Executor, session: &mut Session<Host>, overla
 /// the host (orchard's `orchard launch`).
 pub fn start_m1n1(executor: &Executor, device: &Device) -> Result<orchard_usb::Device> {
     let mut session = session(device)?;
-    let ibss = executor.boot_route(&device.board)?.name == "ibss";
+    // Left in Pongo by an earlier start: m1n1's plain build goes there,
+    // whatever the route, with no exploit and no DFU round (tools#164).
+    let pongo = in_pongo(&mut session);
+    let ibss = !pongo && executor.boot_route(&device.board)?.name == "ibss";
     let given = given_m1n1(executor, ibss)?;
-    if ibss {
+    if pongo {
+        let m1n1 = match given {
+            Some(m1n1) => m1n1,
+            None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
+        };
+        let _handoff = crate::handoff::begin();
+        start_in_pongo(&mut session, &m1n1)?;
+    } else if ibss {
+        // A 32-bit board: the m1n1 that starts its installed system.
+        let chosen = crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Launch)?.map(|(m1n1, _)| m1n1);
+        let given = chosen.or(given);
+        let _handoff = crate::handoff::begin();
         crate::ibss::start(executor, &mut session, &device.board, None, |m1n1| Ok(given.unwrap_or_else(|| m1n1.to_vec())))?;
     } else {
         let m1n1 = match given {
             Some(m1n1) => m1n1,
             None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
         };
+        let _handoff = crate::handoff::begin();
         start_image(executor, &mut session, &device.board, &m1n1)?;
     }
     match session.wait_for(Mode::M1n1, Duration::from_secs(30)) {
@@ -906,14 +931,25 @@ pub fn boot_install_env(executor: &Executor, device: &Device) -> Result<()> {
 pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, device: &Device) -> Result<()> {
     let route = executor.boot_route(&device.board)?;
     if route.name == "ibss" {
-        let given = given_m1n1(executor, true)?;
+        let given = match given_m1n1(executor, true)? {
+            Some(given) => Some(given),
+            // On a 32-bit board the release's build, kept for the device:
+            // the one that starts the system this installs.
+            None => match crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Install)? {
+                Some((m1n1, _)) => Some(m1n1),
+                None => release_m1n1_armv7(executor, &device.board)?,
+            },
+        };
+        let _handoff = crate::handoff::begin();
         return crate::ibss::start(executor, session, &device.board, None, |m1n1| payload_behind(executor, device, given.as_deref().unwrap_or(m1n1)));
     }
     if route.ends.as_deref() == Some("cascadia") {
         let bundle = install_bundle(executor, session, device)?;
+        let _handoff = crate::handoff::begin();
         return crate::autogo::start(executor, session, &device.board, None, &bundle);
     }
     let payload = payload(executor, device)?;
+    let _handoff = crate::handoff::begin();
     start_image(executor, session, &device.board, &payload)
 }
 
@@ -923,6 +959,10 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
 /// answer may not come (Pongo is gone once the image runs), so only what
 /// shows up next confirms it.
 pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str, image: &[u8]) -> Result<()> {
+    // In Pongo already (an earlier start ended there): it goes on from there.
+    if in_pongo(session) {
+        return start_in_pongo(session, image);
+    }
     let route = executor.boot_route(board)?;
     let with = match route.name.as_str() {
         "palera1n" => Tool::Palera1n,
@@ -931,6 +971,20 @@ pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str
     };
     let pongo_image = executor.pongo_image()?;
     into_pongo(executor, session, &pongo_image, with)?;
+    start_in_pongo(session, image)
+}
+
+/// Whether the session's device runs Pongo right now: an earlier start (a
+/// launch that failed half-way, a tool that ended there) left it there. The
+/// session follows the device by its ECID, which Pongo reports as the boot
+/// ROM does, so this is the device asked for and no other (tools#164).
+fn in_pongo<D: orchard_device::host::Connect>(session: &mut Session<D>) -> bool {
+    session.wait_for(Mode::Pongo, Duration::from_millis(1)).is_ok()
+}
+
+/// `image` into the Pongo the device runs, started with `bootm`. bootm's own
+/// answer may not come (Pongo is gone once the image runs).
+fn start_in_pongo<D: orchard_device::host::Connect>(session: &mut Session<D>, image: &[u8]) -> Result<()> {
     let mut pongo = session.pongo()?;
     pongo.send(image, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
     let _ = pongo.command("bootm", session.timeout(Duration::from_secs(10))?);
@@ -1169,6 +1223,19 @@ mod palera1n_errors {
         );
         assert_eq!(readable(v24, 1), vec!["05:07:45  Error: Unable to perform checkm8: ffffffff"]);
     }
+
+    #[test]
+    fn readable_lines_from_checkra1n_0_1337() {
+        // orchard#54 (2026-12-14): each entry on two lines, the message on the second.
+        let log = "#\n# Checkra1n 0.1337.3\n#\n | - [12/14/26 18:18:49] <Info> src/stage1/checkrain.c:272:PerformCheckm8(): \n | ----> Setting up the exploit\n -\n | - [12/14/26 18:18:49] <Verbose> src/stage1/darwin/usb_primitives.c:89:DFUUseAfterFreeRace(): \n | ----> Entered initial checkm8 state after 1 steps\n -\n | - [12/14/26 18:19:20] <Error> src/stage1/checkrain.c:300:PerformCheckm8(): \n | ----> Unable to perform checkm8\n -\n";
+        let lines = readable(log, 10);
+        assert_eq!(lines, vec!["18:18:49  Setting up the exploit", "18:18:49  Entered initial checkm8 state after 1 steps", "18:19:20  Error: Unable to perform checkm8"]);
+        assert_eq!(orchard_flow::start_stage(&lines[..2]), Some("Setting up the exploit"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkra1n.log");
+        std::fs::write(&path, log).unwrap();
+        assert_eq!(last_error(&path).as_deref(), Some("palera1n: Unable to perform checkm8"));
+    }
 }
 
 #[cfg(test)]
@@ -1176,10 +1243,8 @@ mod tests {
     use super::*;
 
     /// A tool played by the shell: `script` is what it does.
-    fn tool(script: &str) -> Command {
-        let mut command = Command::new("sh");
-        command.args(["-c", script]);
-        command
+    fn tool(script: &str) -> crate::terminal::Terminal {
+        crate::terminal::command(std::path::Path::new("/bin/sh"), &["-c", script])
     }
 
     fn log(dir: &tempfile::TempDir) -> (std::fs::File, std::path::PathBuf) {
@@ -1196,7 +1261,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let said = std::cell::RefCell::new(Vec::new());
         let ran = run_followed(
-            &mut tool("echo 'Logging in'; echo 'Error: no device' >&2; printf '\\033[32mdone\\033[0m'"),
+            tool("echo 'Logging in'; echo 'Error: no device' >&2; printf '\\033[32mdone\\033[0m'"),
             log(&dir),
             &watch(Duration::from_secs(20), Some(Duration::from_secs(5))),
             &|line| said.borrow_mut().push(line.to_owned()),
@@ -1211,7 +1276,7 @@ mod tests {
     fn a_progress_counter_is_told_once_not_every_step() {
         let dir = tempfile::tempdir().unwrap();
         let said = std::cell::RefCell::new(Vec::new());
-        run_followed(&mut tool("for i in 1 2 3 4 5; do printf 'Installing %s%%\\r' $i; done; echo; echo Installed"), log(&dir), &watch(Duration::from_secs(20), None), &|line| {
+        run_followed(tool("for i in 1 2 3 4 5; do printf 'Installing %s%%\\r' $i; done; echo; echo Installed"), log(&dir), &watch(Duration::from_secs(20), None), &|line| {
             said.borrow_mut().push(line.to_owned())
         })
         .unwrap();
@@ -1222,7 +1287,7 @@ mod tests {
     fn the_time_limit_stops_the_tool_and_keeps_its_last_lines() {
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
-        let ran = run_followed(&mut tool("echo 'Installing'; echo 'Waiting for the device'; exec sleep 60"), log(&dir), &watch(Duration::from_secs(1), None), &|_| {}).unwrap();
+        let ran = run_followed(tool("echo 'Installing'; echo 'Waiting for the device'; exec sleep 60"), log(&dir), &watch(Duration::from_secs(1), None), &|_| {}).unwrap();
         assert!(matches!(ran.ended, Ended::TimedOut), "{:?}", ran.ended);
         assert!(started.elapsed() < Duration::from_secs(10), "stopped at once, not after the sleep");
         assert_eq!(ran.last(1), "Waiting for the device");
@@ -1232,7 +1297,7 @@ mod tests {
     fn a_question_nobody_answers_ends_the_tool_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let ran = run_followed(
-            &mut tool("echo 'Installing'; printf 'Revoke the old certificate? '; exec sleep 60"),
+            tool("echo 'Installing'; printf 'Revoke the old certificate? '; exec sleep 60"),
             log(&dir),
             &watch(Duration::from_secs(30), Some(Duration::from_millis(300))),
             &|_| {},
@@ -1250,7 +1315,7 @@ mod tests {
     fn a_question_the_tool_cancels_by_itself_is_surfaced() {
         let dir = tempfile::tempdir().unwrap();
         let ran = run_followed(
-            &mut tool("echo 'Installing'; printf 'A certificate exists already. Revoke it? [y/n] '; read a; echo 'Cancelled.'; exit 1"),
+            tool("echo 'Installing'; printf 'A certificate exists already. Revoke it? [y/n] '; read a; echo 'Cancelled.'; exit 1"),
             log(&dir),
             &watch(Duration::from_secs(20), Some(Duration::from_secs(5))),
             &|_| {},
@@ -1273,5 +1338,111 @@ mod tests {
         assert!(!is_question("Installing 40%") && !is_question("Logging in..."));
         assert_eq!(plain("^D\u{8}\u{8}\u{1b}[1mInstalling\u{1b}[0m\u{7}\r\n"), "Installing\r\n");
         assert_eq!(split_lines("one\r\ntwo\rthree"), (vec!["one".to_owned(), "two".to_owned()], "three".to_owned()));
+    }
+}
+
+/// A device left in Pongo by an earlier start: m1n1 goes into that Pongo
+/// and starts, with no exploit and no DFU round (tools#164). USB is played
+/// by fakes that record what is sent.
+#[cfg(test)]
+mod from_pongo {
+    use super::*;
+    use orchard_device::host::{Connect, DfuMode, M1n1Proxy, PongoShell, RecoveryMode};
+    use orchard_usb::pongo::Output;
+    use orchard_usb::{Discovery, Sent};
+    use std::sync::{Arc, Mutex};
+
+    const J85: &str = "CPID:8960 BDID:0A ECID:000012345678ABCD SRTG:[PongoOS-2.6.3-e98323f8]";
+
+    /// What the fake Pongo was sent, in order.
+    type Sends = Arc<Mutex<Vec<String>>>;
+
+    struct Usb {
+        listed: Vec<orchard_usb::Device>,
+        sent: Sends,
+    }
+
+    struct Shell(Sends);
+
+    impl PongoShell for Shell {
+        fn output(&mut self, _: Duration) -> std::result::Result<Output, orchard_usb::Error> {
+            Ok(Output { busy: false, text: String::new() })
+        }
+        fn send(&mut self, image: &[u8], _: Duration) -> std::result::Result<(), orchard_usb::Error> {
+            self.0.lock().unwrap().push(format!("send {}", String::from_utf8_lossy(image)));
+            Ok(())
+        }
+        fn command(&mut self, command: &str, _: Duration) -> std::result::Result<Sent, orchard_usb::Error> {
+            self.0.lock().unwrap().push(command.to_owned());
+            // Pongo is gone once the image runs: its answer may not come.
+            Ok(Sent::Unconfirmed)
+        }
+    }
+
+    impl Discovery for Usb {
+        fn list(&mut self) -> std::result::Result<Vec<orchard_usb::Device>, orchard_usb::Error> {
+            Ok(self.listed.clone())
+        }
+    }
+
+    impl Connect for Usb {
+        fn dfu(&mut self, _: &orchard_usb::Device) -> std::result::Result<Box<dyn DfuMode>, orchard_usb::Error> {
+            panic!("nothing goes through DFU mode")
+        }
+        fn recovery(&mut self, _: &orchard_usb::Device) -> std::result::Result<Box<dyn RecoveryMode>, orchard_usb::Error> {
+            panic!("nothing goes through recovery mode")
+        }
+        fn pongo(&mut self, device: &orchard_usb::Device) -> std::result::Result<Box<dyn PongoShell>, orchard_usb::Error> {
+            assert_eq!(device.mode, Mode::Pongo);
+            Ok(Box::new(Shell(self.sent.clone())))
+        }
+        fn m1n1(&mut self, _: &orchard_usb::Device) -> std::result::Result<Box<dyn M1n1Proxy>, orchard_usb::Error> {
+            panic!("m1n1 is not opened here")
+        }
+    }
+
+    fn usb(mode: Mode, serial: &str, location: &str) -> orchard_usb::Device {
+        orchard_usb::Device {
+            approval_pending: false,
+            mode,
+            system: None,
+            location: location.into(),
+            address: 1,
+            product: None,
+            identity: orchard_usb::Identity::parse(serial),
+        }
+    }
+
+    /// A session on the device with this ECID, as the flow's start opens it.
+    fn session(listed: Vec<orchard_usb::Device>, ecid: &str) -> (Result<Session<Usb>>, Sends, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = Sends::default();
+        let selector = Selector { ecid: Some(ecid.into()), location: None, mode: None };
+        (Session::start_in(dir.path(), Usb { listed, sent: sent.clone() }, &selector, None), sent, dir)
+    }
+
+    #[test]
+    fn the_device_in_pongo_gets_m1n1_and_bootm() {
+        let (session, sent, _dir) = session(vec![usb(Mode::Pongo, J85, "port-1")], "12345678abcd");
+        let mut session = session.unwrap();
+        assert!(in_pongo(&mut session));
+        start_in_pongo(&mut session, b"m1n1").unwrap();
+        assert_eq!(*sent.lock().unwrap(), ["send m1n1", "bootm"]);
+    }
+
+    #[test]
+    fn a_device_in_dfu_mode_is_not_taken_for_one_in_pongo() {
+        let dfu = "CPID:8960 BDID:0A ECID:000012345678ABCD SRTG:[iBoot-1704.10]";
+        let (session, sent, _dir) = session(vec![usb(Mode::Dfu, dfu, "port-1")], "12345678abcd");
+        assert!(!in_pongo(&mut session.unwrap()));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn another_device_in_pongo_is_never_the_one_asked_for() {
+        let other = "CPID:8960 BDID:0A ECID:00000000000000B2 SRTG:[PongoOS-2.6.3-e98323f8]";
+        let (session, sent, _dir) = session(vec![usb(Mode::Pongo, other, "port-2")], "12345678abcd");
+        assert!(session.is_err(), "its ECID is not the one asked for");
+        assert!(sent.lock().unwrap().is_empty());
     }
 }

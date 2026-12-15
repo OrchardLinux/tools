@@ -9,6 +9,9 @@ pub enum Kind {
     Stall,
     /// The device is gone.
     Disconnected,
+    /// The transfer broke off on the bus (Linux: EPROTO), as when the
+    /// device leaves in the middle of a request.
+    Fault,
     /// The device answered, but not with what the protocol expects.
     Unexpected,
     /// The device is not in the mode this protocol talks to.
@@ -103,6 +106,10 @@ impl From<nusb::transfer::TransferError> for Fault {
             T::Cancelled => Fault::new(Kind::Timeout, "timed out"),
             T::Stall => Fault::new(Kind::Stall, "the device rejected the request"),
             T::Disconnected => Fault::new(Kind::Disconnected, "the device disconnected"),
+            T::Fault => Fault::new(
+                Kind::Fault,
+                "the transfer broke off (hardware fault or protocol violation)",
+            ),
             other => Fault::new(Kind::Other, other.to_string()),
         }
     }

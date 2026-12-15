@@ -63,7 +63,7 @@ They have their own statuses:
 | 2 | wrong use |
 | 3 | no device, or none in DFU mode, within `--wait` |
 | 4 | the device is not supported |
-| 5 | an answer is needed and there is no terminal, or the device did not come in pwned DFU mode in time (launch; at once with `--no-wait`) |
+| 5 | an answer is needed and there is no terminal, or the device did not come in pwned DFU mode in time (launch; at once with `--no-wait`), or more than one device is connected and none is named (launch) |
 | 6 | it failed, or files it got for the device can't be used |
 | 7 | a download failed: the network, or the release's own files |
 | 8 | interrupted |
@@ -73,11 +73,13 @@ and with `--json` these events, one object per line with an `event` field:
 | Event | Carries |
 | --- | --- |
 | `release` | `name`, `version` |
-| `state` | `state`: `connect`, `several`, `found`, `unsupported`, `usb-access-needed`, `restarting`, `helper-installing`, `helper-sign-in`, `helper-code`, `helper-steps`, `helper-install-failed`, `wait-pwned`, `waiting-for-ipados`, `choose-split`, `splitting`, `split-done`, `dfu-again`, `create-account`, `confirm-erase`, `not-prepared`, `installing`, `install-failed`, `starting`, `launching`, `choose-system`, `nothing-installed` |
-| `needs` | `action`: `connect`, `dfu` (`device`, `mode`, `steps`, `wait_s`), `restart` (`device`, `steps`: the device is to be restarted normally), `shut-down-linux` (`device`), `pwned-dfu`, `helper-steps` (`steps`), `unlock`, `input` (`flag`, or `what`: `apple-code`), `disconnect-others`, `connect-named` and `wait-for-device` (`devices`), `replug` |
+| `state` | `state`: `connect`, `several`, `found`, `unsupported`, `usb-access-needed`, `restarting`, `helper-installing`, `helper-sign-in`, `helper-code`, `helper-steps`, `helper-install-failed`, `wait-pwned`, `entering-kdfu`, `kdfu-password`, `waiting-for-ipados`, `choose-split`, `splitting`, `split-done`, `dfu-again`, `create-account`, `confirm-erase`, `not-prepared`, `installing`, `install-failed`, `starting`, `launching`, `choose-entry`, `nothing-installed`, `choose-system` |
+| `needs` | `action`: `connect`, `dfu` (`device`, `mode`, `steps`, `wait_s`), `restart` (`device`, `steps`: the device is to be restarted normally), `shut-down-linux` (`device`), `pwned-dfu`, `helper-steps` (`steps`), `unlock`, `input` (`flag`, or `what`: `apple-code`), `disconnect-others`, `connect-named` and `wait-for-device` (`devices`), `name-device` (`devices`, each with `name`, `mode`, `location`, `ecid`: launch found several and touched none), `replug` |
+| `device` | `location`: the one device a launch that names none is for |
 | `approved` | `by`: the option that answered |
 | `split` | the storage: total, iPadOS and what it uses, the suggested, smallest and largest size, the partitions after iPadOS |
 | `recovery` | the guided run from recovery mode into DFU mode, once per phase: `phase` (`ready`, `get-ready`, `hold`, `restarted`, `let-go`, `waiting`), `device`, `seconds` (how long the phase runs, or null), `again` and `problem` (in `ready`: the last attempt came back in recovery mode; why the device couldn't be reached) |
+| `kdfu` | kDFU from the device's own iOS: `step` (`start`, `ssh-wait`: iOS's SSH server doesn't answer yet and is waited for up to 90 s, `left`: it left iOS, `failed` with `reason`) |
 | `stage`, `retry` | where a start is, and that it is tried again |
 | `progress` | `percent`, or `step`, or `waiting_for` (the install can't write yet: the file still downloading, such as `root-image`) |
 | `systems` | `entries`: `id`, `title`, `kernel`, `default` (launch) |
@@ -86,10 +88,10 @@ and with `--json` these events, one object per line with an `event` field:
 
 ## The run log
 
-`install`, `launch`, `run` and the installer and launcher windows keep one
-log per run in the cache's `logs/`, named by when the run started and what
-ran (`2026-11-28-114812-run.log`; `-cli` for `install` and `launch`,
-`-installer` and `-launcher` for the windows): what orchard did and what the
+`install`, `launch`, `run` and Orchard's window keep one log per run in the
+cache's `logs/`, named by when the run started and what ran
+(`2026-11-28-114812-run.log`; `-cli` for `install` and `launch`, `-app` for the
+window): what orchard did and what the
 tools it ran printed, in the order it happened.
 
 ```text
@@ -132,23 +134,26 @@ to the run's log.
 | Variable | Does |
 | --- | --- |
 | `ORCHARD_BOOT=ROUTE` | the boot route, as `--boot ROUTE` ([install.md](install.md#how-the-device-is-entered)); `--boot` counts over it |
+| `ORCHARD_KLOADER=FILE` | the kloader for kDFU from the device's own iOS (a file or its folder), as `--kloader FILE` ([install.md](install.md#kdfu-from-the-devices-own-ios)) |
+| `ORCHARD_IOS_KEY=FILE` | a key that signs in to that iOS as root, as `--ios-key FILE` |
 | `ORCHARD_PALERA1N_BETA=0` | palera1n v2.4 instead of the 3.0 beta |
 | `ORCHARD_DISK_GB=N` | the size of a new disk file for `install --disk`, sparse (32) |
 | `ORCHARD_READY_SECONDS=N` | how long the installer listens after an install for the started system to say it is ready, which turns the end's "is starting" into "is ready" (180); 0: not at all |
 | `ORCHARD_UNRESPONSIVE_SECONDS=N` | how long a device running iPadOS may go unanswered after it is plugged in before the installer says it isn't responding (10) |
 | `ORCHARD_PORT_RESET_SECONDS=N` | seconds after the exploit before the USB port is reset (Linux, 10 by default); 0: no reset |
+| `ORCHARD_FASTCHARGE_OFF=1` | with `orchard setup usb` (Linux): the USB rule also takes the kernel's fast-charge driver (`apple-mfi-fastcharge`) off a device in DFU or recovery mode, for a computer where starts fail with it on the device (`dmesg` names it next to the failing device). It stays in the rule until `ORCHARD_FASTCHARGE_OFF=0 orchard setup usb` |
 | `ORCHARD_BUSY_CPU=1` | as `--busy-cpu` ([install.md](install.md#when-the-exploit-never-gets-in)) |
 | `ORCHARD_KEEP_AWAKE=1` | keeps the CPU out of deep sleep while the exploit runs (Linux) |
 | `ORCHARD_PWNED_DFU_SECONDS=N` | how long `launch` and `run` wait for a device whose boot ROM a board enters (`usbliter8`) to show up in pwned DFU mode before they end with status 5 (600); `--no-wait` does not wait. With `--json` the wait is announced as `{"event": "needs", "action": "pwned-dfu"}` |
 | `ORCHARD_GASTER_RECONNECT_SECONDS=N` | how long the ibss route waits for the device to connect again after gaster, and again for its new DFU session (30) |
-| `ORCHARD_GASTER_USB_TIMEOUT=MS`, `ORCHARD_GASTER_ABORT_MIN=MS`, `ORCHARD_GASTER_ABORT_MAX=MS` | gaster's timing on the ibss route, for a computer where it does not get in: a request's timeout (5), and the least and the most an attempt waits before its abort (0, and the request's timeout; on Linux the most is 0 unless set). The run log's `SETUP` lines show how the attempts went |
+| `ORCHARD_GASTER_USB_TIMEOUT=MS`, `ORCHARD_GASTER_ABORT_MIN=MS`, `ORCHARD_GASTER_ABORT_MAX=MS` | gaster's timing on the ibss route, for a computer where it does not get in: a request's timeout (5), and the least and the most an attempt waits before its abort (0, and the request's timeout). On Linux, with none of these set, the most is 0 and goes up by itself, a millisecond for every 500 attempts that got no byte out (`ORCHARD_GASTER_ABORT_RAISE=1`; set it yourself to have that with your own timing). The run log's `SETUP` lines show how the attempts went |
 
 ### build and inputs
 
 | Variable | Does |
 | --- | --- |
 | `ORCHARD_PYTHON` | the Python that runs the recipes (3.11 or newer) |
-| `ORCHARD_PUBLISHED=off` | builds every component here instead of taking the nightly's |
+| `ORCHARD_PUBLISHED=off` | builds every component here instead of taking the dev build's |
 | `ORCHARD_KERNEL=local` | builds the kernels here |
 | `ORCHARD_KERNEL_TREE` | `--kernel` |
 | `ORCHARD_CACHE_BUDGET_GB` | the build cache's limit (20; 0: none) |

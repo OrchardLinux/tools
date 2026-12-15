@@ -14,7 +14,7 @@ features.
 
 `install` and `launch` differ: without `--data` they use the board data of
 orchard's newest release, with its Pongo and m1n1. `build` takes its
-recipes from the newest nightly ([build.md](build.md#recipes)).
+recipes from the newest dev build ([build.md](build.md#recipes)).
 
 ```sh
 orchard data            # where the data comes from: main at which commit, or local
@@ -22,7 +22,7 @@ orchard data update     # fetch main now
 ```
 
 `data` also names the loaders that are current: the m1n1, Pongo and
-Cascadia loader of orchard's newest nightly, each by its key. `data update`
+Cascadia loader of orchard's newest dev build, each by its key. `data update`
 refreshes that record, and the build's recipes when there is a copy of
 them.
 
@@ -85,6 +85,25 @@ container's HBPP configuration word for dynamic calibration: CONFIG's
 validity mask bit 11 selects zero-based word 10, which holds 0x103 (full
 payload word count) or 0x104 (word count minus one). The D21 backend keeps
 its existing minus-one behavior when that bit is absent.
+
+The `z2fw-from-mtfw@1` and `z2fw-from-mtfw@2` steps keep the `Z2FW` header
+version at `1` and encode MTFW `Poll` items as command `7`
+(`LOAD_COMMAND_POLL`, five little-endian `u32` words: `address`, `mask`,
+`value`, `timeout_ms`, `read_on_error`). `LOAD_COMMAND_SEND_CALIBRATION_V2`
+(`6`) maps `ttw-touch-calibration` to provider `12` and
+`ttw-firefly-calibration` to provider `13`. Personalities without `Poll`
+or TTW calibration items produce unchanged bytes; older kernels reject
+command `7` and providers `12`/`13` with `-EINVAL`. A `Property` item
+that is no unit's data (no `SysConfigKey`) and that no provider sends,
+such as the A12Z's `boot-options`, writes Apple's default alone.
+
+The `typec-phy-sram-from-kernelcache@1` step takes `input` (a kernelcache)
+and `kext` (`com.apple.driver.AppleT8027TypeCPhy`) and makes the A12Z's
+USB3 PHY SRAM patch, `apple/t8027-usb3-sram.bin`, which Linux's ausb
+driver needs for SuperSpeed: the kext's tunable tables, found by their
+shape in its `__TEXT.__const`, as records of a little-endian `u16` byte
+offset, a `u16` count and that many `u16` values for the registers at
+offset, offset + 4, … (Paul Praschl's a12z-linux `firmware/usb3-sram.py`).
 
 ## Firmware keys
 

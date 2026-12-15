@@ -127,7 +127,11 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
         return Ok(Entries { file: path.display().to_string(), made_for: boot.record.clone(), entries }.into());
     }
 
-    // The device, in DFU mode, as `orchard run` takes it.
+    // The device, in DFU mode, as `orchard run` takes it: one running iOS
+    // is guided there first, and a jailbroken 32-bit one goes into kDFU from
+    // its own iOS, as install and launch take it.
+    args.kdfu.apply().map_err(|e| Error::new(Code::InvalidInput, e))?;
+    super::run::guide_first(global, args.wait, !args.kdfu.no_kloader)?;
     let wait = match args.wait {
         0 => Duration::from_secs(u64::MAX / 4),
         s => Duration::from_secs(s),
@@ -210,7 +214,11 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     if route.ends.as_deref() != Some("m1n1") {
         return Err(Error::new(Code::Unsupported, format!("starting from a disk file goes through m1n1; the {} route ends elsewhere", route.name)));
     }
-    let tools = std::fs::read(executor.download(&orchard_runtime::orchard_tools::published("install-tools.tar.gz")?)?)?;
+    if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
+        executor.set_orchard(&orchard);
+    }
+    let arm = catalog.board_chip(&board)?.architecture == "arm";
+    let tools = std::fs::read(executor.download(&executor.orchard_build(arm)?.install_tools)?)?;
     let add_on = install_env::disk_add_on(&tools, ecid)?;
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(&add_on);

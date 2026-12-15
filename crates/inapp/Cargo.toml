@@ -14,6 +14,7 @@ libc = "0.2"
 orchard-boards.workspace = true
 orchard-cache.workspace = true
 orchard-formats.workspace = true
+orchard-flow = { path = "../flow" }
 sha2.workspace = true
 flate2.workspace = true
 serde.workspace = true

@@ -21,6 +21,13 @@
 //!
 //! Signing happens on the person's computer, with their account, for their
 //! device.
+//!
+//! On iOS 12 and 13 the same is done with the pinned official Amethyst
+//! release ([`Host::Amethyst`], resize-apfs's `scripts/amethyst_route.py`).
+//! Its released executable is stripped, so the Resize APFS release brings
+//! the same executable built from Amethyst's source (`host/Amethyst`), which
+//! takes the official one's place; every other file is the release's.
+//! xtool always signs it: Xcode builds nothing for iOS 12 and 13.
 use crate::exec::Executor;
 use crate::resize_app::Access;
 use crate::usbmux;
@@ -36,7 +43,58 @@ use std::time::{Duration, Instant};
 const DOPAMINE: &str = "https://github.com/opa334/Dopamine/releases/download/3.0.13/Dopamine.ipa";
 const DOPAMINE_BYTES: u64 = 55_422_988;
 const DOPAMINE_SHA256: &str = "3664edd737cc672af5d9036d2d1513fb1d50784f0c0cfd49cc6e651b8c665e14";
+/// Amethyst 1.1, the official release (resize-apfs `scripts/tools.py`).
+const AMETHYST: &str = "https://github.com/staturnzz/amethyst/releases/download/v1.1/Amethyst.ipa";
+const AMETHYST_BYTES: u64 = 115_881_245;
+const AMETHYST_SHA256: &str = "65fad9542e3d73246d602b7ee259055928978650f4e93b8f93a513da8266f3b4";
+const AMETHYST_IDENTIFIER: &str = "com.staturnz.amethyst";
+/// What Resize APFS's Access/AmethystBridge.m looks up in Amethyst: the
+/// exported functions and globals (with their leading underscore), then the
+/// names of the objects' properties and methods. A stripped executable has
+/// none of the first.
+const AMETHYST_INTERFACE: &[&str] = &[
+    "_run_jailbreak",
+    "_jbserver_heartbeat",
+    "_jbserver_post_jailbreak",
+    "_run_jbutil",
+    "_amethyst",
+    "_mainController",
+    "exploit",
+    "generator",
+    "installAlert",
+    "installSileo",
+    "installZebra",
+    "setSwitchValue:",
+    "isOpen",
+    "closeAlert",
+    "fade",
+];
 const LIBRARY: &str = "@executable_path/Frameworks/ResizeAccess.dylib";
+
+/// The app Resize APFS is put into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Host {
+    /// iOS 15 and later.
+    Dopamine,
+    /// iOS 12.0 to 13.7.
+    Amethyst,
+}
+
+impl Host {
+    fn receipt(self) -> Receipt {
+        match self {
+            Host::Dopamine => Receipt { url: DOPAMINE.into(), bytes: DOPAMINE_BYTES, sha256: DOPAMINE_SHA256.into(), expanded_bytes: None },
+            Host::Amethyst => Receipt { url: AMETHYST.into(), bytes: AMETHYST_BYTES, sha256: AMETHYST_SHA256.into(), expanded_bytes: None },
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Host::Dopamine => "Dopamine",
+            Host::Amethyst => "Amethyst",
+        }
+    }
+}
 /// What the app's interface calls in Dopamine. A Dopamine release without
 /// one of these names is refused here instead of failing on the device.
 const INTERFACE: &[&str] = &[
@@ -83,7 +141,7 @@ fn format(message: impl Into<String>) -> Error {
 }
 
 fn le32(data: &[u8], at: usize) -> Result<u32> {
-    data.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))).ok_or_else(|| format("the Dopamine executable is cut short"))
+    data.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))).ok_or_else(|| format("the app's executable is cut short"))
 }
 
 fn is_macho(data: &[u8]) -> bool {
@@ -96,7 +154,7 @@ fn is_macho(data: &[u8]) -> bool {
 fn add_to_slice(data: &[u8], path: &str) -> Result<Vec<u8>> {
     const HEADER: usize = 32;
     if le32(data, 0)? != 0xfeed_facf {
-        return Err(format("the Dopamine executable is not a 64-bit program"));
+        return Err(format("the app's executable is not a 64-bit program"));
     }
     let (count, size) = (le32(data, 16)? as usize, le32(data, 20)? as usize);
     let end = HEADER + size;
@@ -105,7 +163,7 @@ fn add_to_slice(data: &[u8], path: &str) -> Result<Vec<u8>> {
     for _ in 0..count {
         let (command, length) = (le32(data, at)?, le32(data, at + 4)? as usize);
         if length < 8 || at + length > end {
-            return Err(format("the Dopamine executable has damaged load commands"));
+            return Err(format("the app's executable has damaged load commands"));
         }
         // LC_LOAD_DYLIB: the name starts at the offset its third word gives.
         if command == 0xc {
@@ -135,7 +193,7 @@ fn add_to_slice(data: &[u8], path: &str) -> Result<Vec<u8>> {
     }
     added.extend(name);
     if end + added.len() > first_section || data[end..end + added.len()].iter().any(|b| *b != 0) {
-        return Err(format("the Dopamine executable has no room for another library"));
+        return Err(format("the app's executable has no room for another library"));
     }
     let mut out = data.to_vec();
     out[16..20].copy_from_slice(&(count as u32 + 1).to_le_bytes());
@@ -150,11 +208,11 @@ fn add_library(data: &[u8]) -> Result<Vec<u8>> {
     if data.get(..4) != Some(&[0xca, 0xfe, 0xba, 0xbe]) {
         return add_to_slice(data, LIBRARY);
     }
-    let be32 = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().expect("4 bytes")) as usize).ok_or_else(|| format("the Dopamine executable is cut short"));
+    let be32 = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().expect("4 bytes")) as usize).ok_or_else(|| format("the app's executable is cut short"));
     let mut out = data.to_vec();
     for index in 0..be32(4)? {
         let (offset, size) = (be32(8 + index * 20 + 8)?, be32(8 + index * 20 + 12)?);
-        let slice = data.get(offset..offset + size).ok_or_else(|| format("the Dopamine executable is cut short"))?;
+        let slice = data.get(offset..offset + size).ok_or_else(|| format("the app's executable is cut short"))?;
         out[offset..offset + size].copy_from_slice(&add_to_slice(slice, LIBRARY)?);
     }
     Ok(out)
@@ -194,7 +252,7 @@ pub fn prepare(ipa: Vec<u8>, access: &Access, work: &Path) -> Result<Prepared> {
     let modes = archive.entries().filter(|e| e.mode != 0).map(|e| (e.name.clone(), e.mode & 0o7777)).collect();
     for name in &names {
         if name.starts_with('/') || name.split('/').any(|part| part == "..") {
-            return Err(format("an unsafe path in the Dopamine IPA"));
+            return Err(format("an unsafe path in the IPA"));
         }
         if !name.ends_with('/') {
             write(&work.join(name), &archive.read(name, MEMBER)?)?;
@@ -202,16 +260,23 @@ pub fn prepare(ipa: Vec<u8>, access: &Access, work: &Path) -> Result<Prepared> {
     }
     let mut apps = std::fs::read_dir(work.join("Payload"))?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "app"));
     let (Some(app), None) = (apps.next(), apps.next()) else {
-        return Err(format("the Dopamine IPA does not hold exactly one app"));
+        return Err(format("the IPA does not hold exactly one app"));
     };
-    let mut info = dictionary(&std::fs::read(app.join("Info.plist"))?, "Dopamine's Info.plist")?;
+    let mut info = dictionary(&std::fs::read(app.join("Info.plist"))?, "the host app's Info.plist")?;
     let ours = dictionary(&access.info, "the app's Info.plist")?;
-    let executable = app.join(info.get("CFBundleExecutable").and_then(Value::as_string).ok_or_else(|| format("Dopamine names no executable"))?);
-    let program = std::fs::read(&executable)?;
+    let executable = app.join(info.get("CFBundleExecutable").and_then(Value::as_string).ok_or_else(|| format("the host app names no executable"))?);
+    let amethyst = info.get("CFBundleIdentifier").and_then(Value::as_string) == Some(AMETHYST_IDENTIFIER);
+    let program = match (amethyst, &access.host) {
+        (true, Some(built)) => built.clone(),
+        (true, None) => return Err(format("this Resize APFS part has no Amethyst executable built from source: Amethyst takes the part for iOS 12 and 13")),
+        (false, Some(_)) => return Err(format("this Resize APFS part is for Amethyst (iOS 12 and 13), not Dopamine")),
+        (false, None) => std::fs::read(&executable)?,
+    };
     let has = |name: &str| program.windows(name.len() + 1).any(|w| &w[..name.len()] == name.as_bytes() && w[name.len()] == 0);
-    let missing: Vec<&str> = INTERFACE.iter().copied().filter(|name| !has(name)).collect();
+    let (interface, which) = if amethyst { (AMETHYST_INTERFACE, "Amethyst executable") } else { (INTERFACE, "Dopamine release") };
+    let missing: Vec<&str> = interface.iter().copied().filter(|name| !has(name)).collect();
     if !missing.is_empty() {
-        return Err(format(format!("this Dopamine release does not fit this Resize APFS: it has no {}", missing.join(", "))));
+        return Err(format(format!("this {which} does not fit this Resize APFS: it has no {}", missing.join(", "))));
     }
     write(&executable, &add_library(&program)?)?;
     write(&app.join("Frameworks/ResizeAccess.dylib"), &access.library)?;
@@ -582,47 +647,104 @@ fn xtool(executor: &Executor) -> Result<PathBuf> {
     let pin = xtool_pin().ok_or_else(|| Error::new(Code::Unsupported, "xtool publishes no build for this computer"))?;
     let receipt = Receipt { url: format!("{XTOOL}/{}", pin.asset), bytes: pin.bytes, sha256: pin.sha256.into(), expanded_bytes: None };
     let package = executor.download(&receipt)?;
-    let home = executor.cache().join("tools").join(format!("xtool-{}", &pin.sha256[..16]));
+    let tools = executor.cache().join("tools");
     let Some((member, checksum)) = pin.member else {
         // An AppImage: the file is the executable.
-        let path = home.with_extension("AppImage");
+        let path = tools.join(format!("xtool-{}.AppImage", &pin.sha256[..16]));
         if !path.is_file() {
-            std::fs::create_dir_all(executor.cache().join("tools"))?;
+            std::fs::create_dir_all(&tools)?;
             std::fs::copy(&package, &path)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
         }
         return Ok(path);
     };
+    // Earlier versions unpacked the app's links as plain files, which broke
+    // its signature: that copy is never used again.
+    let _ = std::fs::remove_dir_all(tools.join(format!("xtool-{}", &pin.sha256[..16])));
+    let home = tools.join(format!("xtool-app-{}", &pin.sha256[..16]));
     let executable = home.join(member);
     if !executable.is_file() {
-        // The whole app: its executable loads what is beside it.
         let partial = home.with_extension("partial");
         let _ = std::fs::remove_dir_all(&partial);
-        let mut archive = Archive::open(std::fs::read(&package)?)?;
-        let entries: Vec<(String, u32)> = archive.entries().map(|e| (e.name.clone(), e.mode)).collect();
-        for (name, mode) in entries {
-            if name.starts_with('/') || name.split('/').any(|part| part == "..") {
-                return Err(format("an unsafe path in xtool's package"));
-            }
-            if name.ends_with('/') {
-                continue;
-            }
-            let path = partial.join(&name);
-            write(&path, &archive.read(&name, MEMBER)?)?;
-            if mode & 0o111 != 0 {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-            }
-        }
+        unpack_app(&std::fs::read(&package)?, &partial)?;
         use sha2::Digest;
         let found: String = sha2::Sha256::digest(std::fs::read(partial.join(member))?).iter().map(|b| std::format!("{b:02x}")).collect();
-        if found != checksum {
+        let app = partial.join(member.split('/').next().unwrap_or_default());
+        let checked = match found == checksum {
+            true => verify_app(&app, &home.with_extension("verify")),
+            false => Err(format("xtool's executable is not the pinned one")),
+        };
+        if let Err(e) = checked {
             let _ = std::fs::remove_dir_all(&partial);
-            return Err(format("xtool's executable is not the pinned one"));
+            return Err(e);
         }
         let _ = std::fs::remove_dir_all(&home);
         std::fs::rename(&partial, &home)?;
     }
+    // Notarized, the app starts even with the quarantine flag, but the
+    // pinned checksum is the trust anchor, as for every tool Orchard unpacks.
+    orchard_cache::quarantine::clear(&home)?;
     Ok(executable)
+}
+
+/// Unpacks a ZIP of a macOS app into `into` as the app was made: files with
+/// their modes, and the frameworks' symbolic links as links (pointing inside
+/// the app), which the app's signature covers. Links are made after every
+/// file, so no file is written through one.
+fn unpack_app(zip: &[u8], into: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    const KIND: u32 = 0o170000;
+    const LINK: u32 = 0o120000;
+    let mut archive = Archive::open(zip.to_vec())?;
+    let entries: Vec<(String, u32)> = archive.entries().map(|e| (e.name.clone(), e.mode)).collect();
+    let mut links = Vec::new();
+    for (name, mode) in entries {
+        if name.starts_with('/') || name.split('/').any(|part| part == "..") {
+            return Err(format("an unsafe path in xtool's package"));
+        }
+        if name.ends_with('/') {
+            continue;
+        }
+        let data = archive.read(&name, MEMBER)?;
+        if mode & KIND == LINK {
+            links.push((name, data));
+            continue;
+        }
+        let path = into.join(&name);
+        write(&path, &data)?;
+        if mode & 0o111 != 0 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    for (name, target) in links {
+        let target = std::str::from_utf8(&target).map_err(|_| format("a link in xtool's package is not a path"))?;
+        // Up some folders, then down by name (as every framework link is),
+        // never above the app's own folder.
+        let ups = target.split('/').take_while(|part| *part == "..").count();
+        let down: Vec<&str> = target.split('/').skip(ups).collect();
+        if target.starts_with('/') || down.iter().any(|part| matches!(*part, "" | "." | "..")) || ups >= name.matches('/').count() {
+            return Err(format("a link in xtool's package points outside it"));
+        }
+        let path = into.join(&name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(target, &path)?;
+    }
+    Ok(())
+}
+
+/// Checks the unpacked app's signature with macOS's own codesign: a copy
+/// that does not match what its developer signed is refused by Gatekeeper
+/// as damaged, so it is never kept.
+fn verify_app(app: &Path, work: &Path) -> Result<()> {
+    std::fs::create_dir_all(work)?;
+    let ran = run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app), work, Duration::from_secs(120));
+    let _ = std::fs::remove_dir_all(work);
+    match ran?.code {
+        Some(0) => Ok(()),
+        _ => Err(format("xtool's app is not as its developer signed it")),
+    }
 }
 
 /// Gives the app `identifier` in its Info.plist, and returns its executable.
@@ -708,10 +830,10 @@ fn without_addresses(text: &str) -> String {
 /// the run log and, through `say`, in the window's Details; no input, so
 /// a question it asks ends it instead of waiting forever.
 fn xtool_run(executor: &Executor, xtool: &Path, args: &[std::ffi::OsString], limit: Duration, say: &dyn Fn(&str)) -> Result<crate::chain::Followed> {
-    let mut command = crate::chain::in_terminal(xtool, args);
+    let mut command = crate::terminal::command(xtool, args);
     xtool_env(&mut command);
     let watch = crate::chain::Watch { label: "xtool", limit, question: Some(XTOOL_QUESTION), clean: xtool_clean, answers: XTOOL_ANSWERS };
-    crate::chain::run_followed(&mut command, executor.log_file("xtool")?, &watch, say)
+    crate::chain::run_followed(command, executor.log_file("xtool")?, &watch, say)
 }
 
 /// What an xtool run that did not succeed comes to, with its last lines.
@@ -783,10 +905,17 @@ pub enum Signer {
 /// the pinned Dopamine, signs it and installs it on the device `udid`.
 /// `base` is the app's identifier, as [`RESIZE_APFS`]. `say` is told each step.
 pub fn install(executor: &Executor, access: &Access, signer: &Signer, udid: &str, base: &str, say: &dyn Fn(&str)) -> Result<()> {
+    install_into(executor, Host::Dopamine, access, signer, udid, base, say)
+}
+
+/// [`install`] into the given host app. Amethyst is signed by xtool only.
+pub fn install_into(executor: &Executor, host: Host, access: &Access, signer: &Signer, udid: &str, base: &str, say: &dyn Fn(&str)) -> Result<()> {
+    if host == Host::Amethyst && !matches!(signer, Signer::Xtool) {
+        return Err(fail("Xcode builds nothing for iOS 12 and 13: the Amethyst app is signed with xtool"));
+    }
     let udid = &apple_form(udid);
-    say("Fetching Dopamine");
-    let receipt = Receipt { url: DOPAMINE.into(), bytes: DOPAMINE_BYTES, sha256: DOPAMINE_SHA256.into(), expanded_bytes: None };
-    let ipa = std::fs::read(executor.download(&receipt)?)?;
+    say(&std::format!("Fetching {}", host.name()));
+    let ipa = std::fs::read(executor.download(&host.receipt())?)?;
     let work = executor.cache().join("work").join(format!("resize-sign-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
@@ -821,7 +950,7 @@ pub fn install(executor: &Executor, access: &Access, signer: &Signer, udid: &str
         // Followed like xtool: its lines in the run log and the Details.
         let args: Vec<std::ffi::OsString> = ["devicectl", "device", "install", "app", "--device", udid].iter().map(Into::into).chain([app.as_os_str().to_owned()]).collect();
         let watch = crate::chain::Watch { label: "devicectl", limit: Duration::from_secs(600), question: Some(XTOOL_QUESTION), clean: crate::chain::plain, answers: &[] };
-        let ran = crate::chain::run_followed(&mut crate::chain::in_terminal(Path::new("/usr/bin/xcrun"), &args), executor.log_file("devicectl")?, &watch, say)?;
+        let ran = crate::chain::run_followed(crate::terminal::command(Path::new("/usr/bin/xcrun"), &args), executor.log_file("devicectl")?, &watch, say)?;
         match &ran.ended {
             crate::chain::Ended::Exited(status) if status.success() => Ok(()),
             ended => {
@@ -840,10 +969,9 @@ pub fn install(executor: &Executor, access: &Access, signer: &Signer, udid: &str
     done
 }
 
-/// The pinned Dopamine, into the cache ahead of its use.
-pub fn fetch(executor: &Executor) -> Result<()> {
-    let receipt = Receipt { url: DOPAMINE.into(), bytes: DOPAMINE_BYTES, sha256: DOPAMINE_SHA256.into(), expanded_bytes: None };
-    executor.download(&receipt).map(drop)
+/// The pinned Dopamine or Amethyst, into the cache ahead of its use.
+pub fn fetch(executor: &Executor, host: Host) -> Result<()> {
+    executor.download(&host.receipt()).map(drop)
 }
 
 /// Whether xtool holds an Apple sign-in from an earlier run.
@@ -1050,6 +1178,72 @@ mod tests {
         assert_eq!(&after[..64], &fat[..64]);
     }
 
+    /// An IPA of one app named `name`, with `executable` and an Info.plist
+    /// naming `identifier`.
+    fn ipa(name: &str, identifier: &str, executable: &[u8]) -> Vec<u8> {
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleExecutable".into(), name.into());
+        info.insert("CFBundleIdentifier".into(), identifier.into());
+        info.insert("UIApplicationSceneManifest".into(), plist::Dictionary::new().into());
+        let mut bytes = Vec::new();
+        Value::Dictionary(info).to_writer_xml(&mut bytes).unwrap();
+        let app = format!("Payload/{name}.app/");
+        orchard_formats::zip::write(&[
+            (format!("{app}{name}"), executable.to_vec(), 0o755),
+            (format!("{app}Info.plist"), bytes, 0o644),
+            (format!("{app}basebins.tar"), b"theirs".to_vec(), 0o644),
+        ])
+        .unwrap()
+    }
+
+    /// `program` with each of `names` after it, as an executable holds them.
+    fn with_names(names: &[&str]) -> Vec<u8> {
+        let mut m = program(4096);
+        for name in names {
+            m.extend(name.as_bytes());
+            m.push(0);
+        }
+        m
+    }
+
+    fn part(host: Option<Vec<u8>>) -> Access {
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleDisplayName".into(), "Resize APFS".into());
+        let mut bytes = Vec::new();
+        Value::Dictionary(info).to_writer_xml(&mut bytes).unwrap();
+        Access { info: bytes, library: b"library".to_vec(), resources: vec![("resize-helper.payload".into(), b"helper".to_vec())], host }
+    }
+
+    #[test]
+    fn amethysts_executable_built_from_source_takes_the_official_ones_place() {
+        let dir = std::env::temp_dir().join(format!("orchard-amethyst-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let official = ipa("Amethyst", AMETHYST_IDENTIFIER, &with_names(&AMETHYST_INTERFACE[6..]));
+        let built = with_names(AMETHYST_INTERFACE);
+        let prepared = prepare(official.clone(), &part(Some(built)), &dir.join("a")).unwrap();
+        let executable = std::fs::read(prepared.app.join("Amethyst")).unwrap();
+        assert!(executable.windows(14).any(|w| w == b"_run_jailbreak"), "the built executable is in place");
+        assert!(executable.windows(LIBRARY.len()).any(|w| w == LIBRARY.as_bytes()), "and loads the library");
+        assert_eq!(std::fs::read(prepared.app.join("basebins.tar")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(prepared.app.join("Frameworks/ResizeAccess.dylib")).unwrap(), b"library");
+        // The official executable alone is stripped: refused, by name.
+        let stripped = prepare(official.clone(), &part(Some(with_names(&AMETHYST_INTERFACE[6..]))), &dir.join("b")).err().unwrap();
+        assert!(stripped.to_string().contains("_run_jailbreak"), "{stripped}");
+        // Amethyst needs the part with the built executable, and Dopamine refuses it.
+        assert!(prepare(official, &part(None), &dir.join("c")).is_err());
+        let dopamine = ipa("Dopamine", "com.opa334.Dopamine", &with_names(INTERFACE));
+        assert!(prepare(dopamine.clone(), &part(Some(with_names(AMETHYST_INTERFACE))), &dir.join("d")).is_err());
+        assert!(prepare(dopamine, &part(None), &dir.join("e")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_amethyst_interface_is_the_one_resize_apfs_checks() {
+        // resize-apfs scripts/embed.py: AMETHYST_SYMBOLS with an underscore, then AMETHYST_NAMES.
+        assert_eq!(AMETHYST_INTERFACE.iter().filter(|n| n.starts_with('_')).count(), 6);
+        assert!(AMETHYST_INTERFACE[6..].iter().all(|n| !n.starts_with('_')));
+    }
+
     /// xtool's sign-in played by the shell: it repeats what it is given,
     /// as a careless tool might.
     #[test]
@@ -1073,10 +1267,9 @@ mod tests {
     fn mock_xtool(script: &str, say: &dyn Fn(&str)) -> crate::chain::Followed {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("xtool.log");
-        let mut command = Command::new("sh");
-        command.args(["-c", script]);
+        let command = crate::terminal::command(Path::new("/bin/sh"), &["-c", script]);
         let watch = crate::chain::Watch { label: "xtool", limit: Duration::from_secs(30), question: Some(Duration::from_millis(500)), clean: xtool_clean, answers: XTOOL_ANSWERS };
-        crate::chain::run_followed(&mut command, (std::fs::File::create(&path).unwrap(), path), &watch, say).unwrap()
+        crate::chain::run_followed(command, (std::fs::File::create(&path).unwrap(), path), &watch, say).unwrap()
     }
 
     const REVOKE: &str = "echo 'Installing to device: iPhone (udid: 0000)'; printf '\\n[Logging in] ...'; \
@@ -1121,5 +1314,53 @@ mod tests {
     #[test]
     fn the_identifier_is_one_per_team() {
         assert_eq!(identifier("ABCDE12345"), "org.orchardlinux.resize-apfs.abcde12345");
+    }
+
+    fn app_zip(link: &str) -> Vec<u8> {
+        let m = |name: &str, data: &[u8], mode: u32| (name.to_owned(), data.to_vec(), mode);
+        orchard_formats::zip::write(&[
+            m("x.app/", b"", 0o40755),
+            m("x.app/Contents/MacOS/x", b"program", 0o100755),
+            m("x.app/Contents/Frameworks/p.framework/Versions/A/p", b"library", 0o100755),
+            m("x.app/Contents/Frameworks/p.framework/Versions/Current", b"A", 0o120755),
+            m("x.app/Contents/Frameworks/p.framework/p", link.as_bytes(), 0o120755),
+        ])
+        .unwrap()
+    }
+
+    /// xtool's frameworks hold links that its signature covers: they stay
+    /// links, as in the package ("damaged" in Gatekeeper's words otherwise).
+    #[test]
+    fn an_app_keeps_its_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        unpack_app(&app_zip("Versions/Current/p"), dir.path()).unwrap();
+        let framework = dir.path().join("x.app/Contents/Frameworks/p.framework");
+        assert_eq!(std::fs::read_link(framework.join("p")).unwrap(), Path::new("Versions/Current/p"));
+        assert_eq!(std::fs::read_link(framework.join("Versions/Current")).unwrap(), Path::new("A"));
+        assert_eq!(std::fs::read(framework.join("p")).unwrap(), b"library");
+        assert_eq!(std::fs::metadata(dir.path().join("x.app/Contents/MacOS/x")).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn an_app_link_never_points_outside_it() {
+        for link in ["/etc/passwd", "../../../../x", "../../../../../x", "Versions/../../../../../x", "./p", "Versions//p"] {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(unpack_app(&app_zip(link), dir.path()).is_err(), "{link}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        unpack_app(&app_zip("../../MacOS/x"), dir.path()).unwrap();
+    }
+
+    /// The pinned xtool app, unpacked as Orchard does, is the one its
+    /// developer signed and notarized. Needs the 47 MB package: run with
+    /// ORCHARD_XTOOL_ZIP=<path to xtool.app.zip>.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_pinned_xtool_keeps_its_signature() {
+        let Ok(zip) = std::env::var("ORCHARD_XTOOL_ZIP") else { return };
+        let dir = tempfile::tempdir().unwrap();
+        unpack_app(&std::fs::read(zip).unwrap(), dir.path()).unwrap();
+        verify_app(&dir.path().join("xtool.app"), &dir.path().join("verify")).unwrap();
     }
 }

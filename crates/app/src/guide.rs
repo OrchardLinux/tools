@@ -65,6 +65,9 @@ fn phases(sequence: Sequence) -> &'static [Phase] {
             Phase { row: 4, seconds: 10., glow: &[VolumeDown], countdown: true },
             SETTLE_ROW_4,
         ],
+        // The Apple TV's steps run only from recovery mode, guided by the
+        // installer itself (orchard_flow::recovery): nothing to play.
+        Sequence::MenuPlayPause | Sequence::Cable => &[],
     }
 }
 

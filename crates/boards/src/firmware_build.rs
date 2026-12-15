@@ -41,6 +41,8 @@ pub struct Built {
     pub pending: Vec<String>,
     /// Peripheral outputs needing a step this version lacks.
     pub unsupported: Vec<Unsupported>,
+    /// Bytes fetched from the network for this build.
+    pub downloaded: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +101,7 @@ pub fn build_with_device(
     }
     let catalog = Catalog::open(data)?;
     let board = catalog.board(name)?;
+    let downloaded = orchard_cache::http::downloaded();
     let mut report = Built {
         board: board.name.clone(),
         kind: match request {
@@ -110,6 +113,7 @@ pub fn build_with_device(
         written: Vec::new(),
         pending: Vec::new(),
         unsupported: Vec::new(),
+        downloaded: 0,
     };
     match request {
         Request::Boot(boot) => {
@@ -118,6 +122,7 @@ pub fn build_with_device(
             if device.is_none() {
                 report.written = plan.build(&board, &store, boot, out)?;
                 report.chain = Some(plan.chain().to_owned());
+                report.downloaded = orchard_cache::http::downloaded() - downloaded;
                 return Ok(report);
             }
             let mut prepared = plan.prepare(&board, &store, boot)?;
@@ -163,6 +168,7 @@ pub fn build_with_device(
                 .collect();
         }
     }
+    report.downloaded = orchard_cache::http::downloaded() - downloaded;
     Ok(report)
 }
 

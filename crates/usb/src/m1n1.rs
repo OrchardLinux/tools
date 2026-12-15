@@ -22,6 +22,9 @@ const MEMWRITE: u32 = 0x03aa_55ff;
 /// An event m1n1 sends unasked: type, 16-bit length and tag, data, checksum.
 const EVENT: u32 = 0x05aa_55ff;
 
+/// m1n1's proxy operation that restarts the device (proxy.h, proxy.py).
+const P_REBOOT: u64 = 0x010;
+
 /// Memory moves in pieces of this size, each with its own checksum.
 const PIECE: usize = 0x10000;
 /// How much console text is kept between two [`Proxy::take_console`] calls.
@@ -112,6 +115,13 @@ impl Proxy {
     pub fn send_call(&mut self, operation: u64, args: &[u64], timeout: Duration) -> Result<(), Error> {
         self.send_operation(operation, args, &Deadline::after(timeout))
             .during("m1n1 call")
+    }
+
+    /// Restarts the device through its watchdog (P_REBOOT, as proxyclient's
+    /// `p.reboot()`): it goes back to what it starts by itself, its own iOS
+    /// on a tethered start. m1n1 sends no answer; the device leaves USB.
+    pub fn reboot(&mut self) -> Result<(), Error> {
+        self.send_call(P_REBOOT, &[], Duration::from_secs(5))
     }
 
     /// The result of the operation [`Proxy::send_call`] sent.
@@ -355,6 +365,13 @@ mod tests {
         let (mut p, written) = proxy(reply(CALL, 0, &call_result(0x700, 0, 42)));
         assert_eq!(p.call(0x700, &[1, 2], LONG).unwrap(), 42);
         assert_eq!(*written.borrow(), request(CALL, &[0x700, 1, 2]));
+    }
+
+    #[test]
+    fn reboot_sends_p_reboot_and_waits_for_no_answer() {
+        let (mut p, written) = proxy(vec![]);
+        p.reboot().unwrap();
+        assert_eq!(*written.borrow(), request(CALL, &[0x010]));
     }
 
     #[test]

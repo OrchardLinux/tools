@@ -10,7 +10,7 @@
 //! with `ORCHARD_CHECKOUT` naming orchard's data and producers and
 //! `ORCHARD_PYTHON` the Python for a `.py` entry, and `--inputs FILE`: the
 //! orchard parts the release declares (`inputs` in its `orchard.toml`),
-//! got here first (from the cache, built, or a nightly's) and handed over
+//! got here first (from the cache, built, or a dev build's) and handed over
 //! as one inputs document. The entry never calls this tool. It writes a
 //! release directory with the `index.toml` that pins it. The index and every file it pins are then
 //! checked, and the build is recorded in `out/releases/latest.json`. The
@@ -74,6 +74,8 @@ pub struct Request {
     pub kernel_tree: Option<PathBuf>,
     /// A checkout of the Orchard package repository.
     pub packages: Option<PathBuf>,
+    /// A Mesa tree the image's Mesa is built from, with `packages`' recipe.
+    pub mesa_tree: Option<PathBuf>,
 }
 
 /// A built release.
@@ -184,6 +186,21 @@ pub fn build(build: &Build, root: &Path, distro: &Release, request: &Request) ->
             quote(&packages.to_string_lossy())
         ));
     }
+    if let Some(tree) = &request.mesa_tree {
+        if request.packages.is_none() {
+            return Err(invalid("a Mesa tree is built with the package repository's recipe: give --packages DIR"));
+        }
+        // The packages checkout's ci/build-package builds Mesa from the tree,
+        // keeping its build in the tree's .orchard-out/.
+        let source = format!("mesa={}", tree.display());
+        build.say(format!(
+            "Mesa from the tree {}, its build kept in {}",
+            tree.display(),
+            tree.join(crate::kernel::OUT).display()
+        ));
+        command.env("ORCHARD_PACKAGE_SOURCE", &source);
+        shown.push_str(&format!("ORCHARD_PACKAGE_SOURCE={} ", quote(&source)));
+    }
     // What ran, as the plain command: the distribution composes the rest itself.
     let commands = releases.join(format!("{version}.commands.sh"));
     let words: Vec<String> = argv.iter().map(|a| quote(a)).collect();
@@ -192,7 +209,7 @@ pub fn build(build: &Build, root: &Path, distro: &Release, request: &Request) ->
         &format!(
             "#!/bin/sh\n# What orchard build ran for this release (--explain prints it); the build script\n\
              # runs orchard's producers itself, from the data ORCHARD_CHECKOUT names, with the parts in the\n\
-             # inputs document (--inputs); how each was got (built, reused, or downloaded from a nightly) is\n\
+             # inputs document (--inputs); how each was got (built, reused, or downloaded from a dev build) is\n\
              # in it, under \"produced\".\n\
              set -eu\ncd {}\nunset ORCHARD_DATA\nPATH={}:$PATH\nexport PATH\n{shown}ORCHARD_CHECKOUT={} {}\n",
             quote(&root.to_string_lossy()),
@@ -243,6 +260,34 @@ pub fn build(build: &Build, root: &Path, distro: &Release, request: &Request) ->
         index,
         commands,
     })
+}
+
+/// Deletes every release of a checkout but its last build's (with the
+/// files beside each that name what it was given and ran).
+pub fn keep_latest(root: &Path) -> Result<()> {
+    let index = latest(root)?;
+    let releases = root.join("out/releases");
+    let version = index
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for item in std::fs::read_dir(&releases).context(releases.display())?.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let own = [String::new(), ".inputs.json".into(), ".commands.sh".into()]
+            .iter()
+            .any(|suffix| name == format!("{version}{suffix}"));
+        if own || name == "latest.json" {
+            continue;
+        }
+        let path = item.path();
+        match item.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        }
+        .context(path.display())?;
+    }
+    Ok(())
 }
 
 /// The index of a checkout's last build.
@@ -332,7 +377,7 @@ fn manifest_receipts(manifest: &toml::Table) -> Vec<&toml::Value> {
         found.extend(manifest.get(name));
     }
     found.extend(manifest.get("root").and_then(|root| root.get("map")));
-    for table in ["cascadia", "platforms"] {
+    for table in ["cascadia", "m1n1_armv7", "platforms"] {
         for row in manifest
             .get(table)
             .and_then(toml::Value::as_table)
@@ -340,7 +385,7 @@ fn manifest_receipts(manifest: &toml::Table) -> Vec<&toml::Value> {
             .flat_map(|t| t.values())
         {
             match table {
-                "cascadia" => found.push(row),
+                "cascadia" | "m1n1_armv7" => found.push(row),
                 _ => found.extend(["boot", "layer"].iter().filter_map(|name| row.get(name))),
             }
         }
@@ -521,6 +566,7 @@ given = [os.environ['ORCHARD_CHECKOUT'], handed, os.environ.get('ORCHARD_TOOL', 
             platforms: Some(Platforms::Named(vec!["wide".into()])),
             kernel_tree: Some(PathBuf::from("/trees/linux")),
             packages: None,
+            mesa_tree: None,
         };
         let built = super::build(&build, &root, &distro("demo", true), &request).unwrap();
         assert_eq!(built.index, root.join("out/releases/1.0/index.toml"));
@@ -581,5 +627,35 @@ given = [os.environ['ORCHARD_CHECKOUT'], handed, os.environ.get('ORCHARD_TOOL', 
             .message
             .contains("selects its platforms"));
         assert_eq!(latest(&root).unwrap(), built.index);
+
+        // A Mesa tree goes to the packages checkout's build as the source of mesa, and the script says so.
+        let mesa = Request {
+            version: Some("5.0".into()),
+            mesa_tree: Some(PathBuf::from("/trees/mesa")),
+            ..request.clone()
+        };
+        assert!(super::build(&build, &root, &distro("demo", true), &mesa)
+            .unwrap_err()
+            .message
+            .contains("--packages"));
+        let mesa = Request {
+            packages: Some(PathBuf::from("/checkouts/packages")),
+            ..mesa
+        };
+        let built = super::build(&build, &root, &distro("demo", true), &mesa).unwrap();
+        let commands = std::fs::read_to_string(&built.commands).unwrap();
+        assert!(
+            commands.contains("ORCHARD_PACKAGES=/checkouts/packages ORCHARD_PACKAGE_SOURCE=mesa=/trees/mesa "),
+            "{commands}"
+        );
+
+        // A checkout that keeps one release keeps the last build's.
+        keep_latest(&root).unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(root.join("out/releases"))
+            .unwrap()
+            .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["5.0", "5.0.commands.sh", "5.0.inputs.json", "latest.json"]);
     }
 }

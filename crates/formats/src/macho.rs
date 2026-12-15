@@ -1,4 +1,4 @@
-//! 64-bit Mach-O headers: segments and sections, and the ARM64 slice of a
+//! Mach-O headers: segments and sections, and the ARM64 slice of a
 //! universal binary.
 use crate::{Error, Result};
 
@@ -6,8 +6,10 @@ pub const MH_EXECUTE: u32 = 2;
 /// A Mach-O made of several Mach-Os, one per fileset entry: the kernelcache
 /// kind of iOS 16 and later.
 pub const MH_FILESET: u32 = 0xc;
+const MAGIC_32: u32 = 0xfeed_face;
 const MAGIC_64: u32 = 0xfeed_facf;
 const CPU_ARM64: u32 = 0x0100_000c;
+const LC_SEGMENT: u32 = 1;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_FILESET_ENTRY: u32 = 0x8000_0035;
 
@@ -63,16 +65,27 @@ pub fn parse(data: &[u8], start: usize) -> Result<Header> {
                 .unwrap(),
         ))
     };
-    if word(start)? != MAGIC_64 {
-        return Err(Error("not a 64-bit Mach-O"));
-    }
+    let magic = word(start)?;
+    let (header_size, segment_command, segment_size, section_size, field_size) = match magic {
+        MAGIC_32 => (28, LC_SEGMENT, 56, 68, 4),
+        MAGIC_64 => (32, LC_SEGMENT_64, 72, 80, 8),
+        _ => return Err(Error("not a Mach-O")),
+    };
+    let address = |at| {
+        if field_size == 4 {
+            word(at).map(u64::from)
+        } else {
+            quad(at)
+        }
+    };
     let (filetype, count, total) = (
         word(start + 12)?,
         word(start + 16)? as usize,
         word(start + 20)? as usize,
     );
-    let end = start + 32 + total;
-    if end > data.len() {
+    let mut at = start + header_size;
+    let end = at + total;
+    if end > data.len() || count > total / 8 {
         return Err(Error("Mach-O load commands extend past the file"));
     }
     let mut header = Header {
@@ -81,34 +94,39 @@ pub fn parse(data: &[u8], start: usize) -> Result<Header> {
         sections: Vec::new(),
         entries: Vec::new(),
     };
-    let mut at = start + 32;
     for _ in 0..count {
+        if end - at < 8 {
+            return Err(Error("truncated Mach-O load command"));
+        }
         let (cmd, len) = (word(at)?, word(at + 4)? as usize);
         if len < 8 || at + len > end {
             return Err(Error("bad Mach-O load command"));
         }
-        if cmd == LC_SEGMENT_64 {
-            let nsects = word(at + 64)? as usize;
-            if len < 72 + 80 * nsects {
+        if cmd == segment_command {
+            if len < segment_size {
+                return Err(Error("truncated Mach-O segment"));
+            }
+            let nsects = word(at + segment_size - 8)? as usize;
+            if nsects > (len - segment_size) / section_size {
                 return Err(Error("truncated Mach-O segment"));
             }
             header.segments.push(Segment {
                 name: name(&data[at + 8..at + 24]),
-                vmaddr: quad(at + 24)?,
-                vmsize: quad(at + 32)?,
-                fileoff: quad(at + 40)?,
-                filesize: quad(at + 48)?,
+                vmaddr: address(at + 24)?,
+                vmsize: address(at + 24 + field_size)?,
+                fileoff: address(at + 24 + 2 * field_size)?,
+                filesize: address(at + 24 + 3 * field_size)?,
             });
             for i in 0..nsects {
-                let s = at + 72 + 80 * i;
+                let s = at + segment_size + section_size * i;
                 header.sections.push(Section {
                     name: name(&data[s..s + 16]),
                     segment: name(&data[s + 16..s + 32]),
-                    addr: quad(s + 32)?,
-                    size: quad(s + 40)?,
+                    addr: address(s + 32)?,
+                    size: address(s + 32 + field_size)?,
                 });
             }
-        } else if cmd == LC_FILESET_ENTRY {
+        } else if cmd == LC_FILESET_ENTRY && segment_command == LC_SEGMENT_64 {
             if len < 32 {
                 return Err(Error("truncated Mach-O fileset entry"));
             }

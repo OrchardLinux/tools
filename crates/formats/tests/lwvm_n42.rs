@@ -158,3 +158,39 @@ fn the_made_up_header_is_the_phones_layout() {
     assert_eq!(real[0x800..], ours[0x800..], "the chunk map");
     assert_eq!(lwvm::free_space(real, &theirs), lwvm::free_space(&ours, &mine));
 }
+
+/// iOS's release of Data's tail after a 3 GiB shrink frees the two runs the
+/// N42 install windows are: 144..179 and 372..952.
+#[test]
+fn releasing_datas_tail_frees_the_install_windows() {
+    let h = n42();
+    lwvm::allow_n42_release(true);
+    let released = lwvm::n42_released(&h).expect("the restore's layout is released");
+    let s = lwvm::parse(&released, &released, Some(MEDIA)).unwrap();
+    let mut runs = lwvm::free_runs(&released, &s);
+    runs.sort();
+    assert_eq!(runs, vec![(144, 36), (372, 581)]);
+    let data = s.partitions.iter().find(|p| p.number == 2).unwrap();
+    assert_eq!(data.bytes, lwvm::N42_DATA_RELEASED_END - DATA.0);
+    // Already released, or any other table: nothing to release.
+    assert!(lwvm::n42_released(&released).is_none());
+    // Only Data's end, its freed chunks and the CRC change.
+    let changed: Vec<usize> = (0..h.len()).filter(|&i| h[i] != released[i]).collect();
+    assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x2a8..0x2b0).contains(&i) || i >= 0x800));
+}
+
+/// With `ORCHARD_N42_LWVM` (the phone's first 4 KiB) and
+/// `ORCHARD_N42_RELEASED_SHA256` (resize-hfs-n42 `release-plan`'s
+/// `expectedLwvmSHA256`): the release is byte for byte iOS's own.
+#[test]
+fn the_release_is_ioss_own_on_the_phones_table() {
+    let (Ok(file), Ok(expected)) = (std::env::var("ORCHARD_N42_LWVM"), std::env::var("ORCHARD_N42_RELEASED_SHA256")) else {
+        return;
+    };
+    let header = std::fs::read(file).unwrap();
+    lwvm::allow_n42_release(true);
+    let released = lwvm::n42_released(&header[..lwvm::HEADER_BYTES]).unwrap();
+    use sha2::Digest;
+    let got: String = sha2::Sha256::digest(&released).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(got, expected);
+}

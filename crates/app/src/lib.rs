@@ -3,12 +3,15 @@
 //! does the work on its own thread; this draws the flow's view and sends what
 //! the user does back as events.
 mod assets;
+pub mod boot_test;
 mod recovery_screen;
 mod details;
 mod guide;
 mod device;
 mod input;
 mod install_screens;
+mod one_app;
+mod select;
 mod screens;
 mod theme;
 
@@ -108,28 +111,29 @@ struct Bridge {
     last: String,
 }
 
-/// The executor, for putting the launcher on this computer after an install.
+/// The executor, for the screens that ask it (the SSH name a device comes up as).
 static EXECUTOR: std::sync::OnceLock<orchard_runtime::exec::Executor> = std::sync::OnceLock::new();
-/// The launcher's setup after an install: where it is now, or what went wrong.
-pub static LAUNCHER_SETUP: Mutex<Option<Result<String, String>>> = Mutex::new(None);
-static LAUNCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The flow quit: the window's loop ends the app on the main thread.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// --demo: the title bar's update states are shown too ([`update_state`]).
+static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Once the system is installed: download, check and put the launcher in
-/// place, from the asset the stamp pins.
-fn set_up_launcher() {
-    if LAUNCHER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
+/// What the title bar shows of the update: the background look's state; in
+/// the demo, "Updating…" for its first 4 s, then "Restart to update".
+fn update_state(started: Instant) -> orchard_cli::UpdateState {
+    if !DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+        return orchard_cli::update_state();
     }
-    let pin = STAMP.get().and_then(|s| s.as_ref()).and_then(|s| s.launcher_here().cloned());
-    let (Some(pin), Some(executor)) = (pin, EXECUTOR.get().cloned()) else {
-        eprintln!("launcher: no launcher pinned for {} (development build)", orchard_runtime::stamp::host());
-        return;
-    };
-    std::thread::spawn(move || {
-        let result = orchard_runtime::setup_launcher::install(&executor, &pin);
-        eprintln!("{} launcher: {result:?}", orchard_runtime::install::stamp());
-        *LAUNCHER_SETUP.lock().unwrap() = Some(result);
-    });
+    match started.elapsed() < Duration::from_secs(4) {
+        true => orchard_cli::UpdateState::Downloading,
+        false => orchard_cli::UpdateState::Ready,
+    }
+}
+
+/// The system image's download in percent, while the install waits for a
+/// download (the account step's "Still downloading …: N%").
+fn download_percent(flow: &Flow, percent: Option<u8>) -> Option<u8> {
+    flow.downloading().and(percent)
 }
 
 impl Observer for Bridge {
@@ -140,10 +144,6 @@ impl Observer for Bridge {
         }
     }
     fn changed(&mut self, flow: &Flow) {
-        // STAMP is set only in the installer.
-        if STAMP.get().is_some() && matches!(flow.state, orchard_flow::State::Starting { .. }) {
-            set_up_launcher();
-        }
         // One line per change of state (its name only: states can hold the account).
         let name: String = format!("{:?}", flow.state).chars().take_while(|c| c.is_alphanumeric()).collect();
         if name != self.last {
@@ -152,8 +152,25 @@ impl Observer for Bridge {
         }
         *self.latest.0.lock().unwrap() = Some(flow.clone());
     }
+    fn system(&mut self, system: &orchard_runtime::distributions::Distribution) {
+        assets::WORDMARK.set(system.wordmark.clone().map(String::into_bytes));
+        // The account form's defaults from its release, read off this thread.
+        std::thread::spawn(|| {
+            if let Some(rel) = EXECUTOR.get().and_then(|e| e.release().ok()) {
+                *SYSTEM_ACCOUNT.lock().unwrap() = Some((rel.account_user.unwrap_or_else(|| "user".into()), rel.account_pin));
+            }
+        });
+    }
     fn quit(&mut self) {
-        std::process::exit(0);
+        // This runs on the driver's thread. exit() here would run the GL
+        // driver's teardown while the main thread still draws (a crash on
+        // NVIDIA, orchard#413): the window's loop quits on the main thread
+        // instead. Only if it never does (no window left) does this exit.
+        QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(0);
+        });
     }
     fn effect(&mut self, effect: &orchard_flow::Effect) {
         eprint!("{} ", orchard_runtime::install::stamp());
@@ -225,6 +242,11 @@ pub enum DialogKind {
     Replug,
     /// The split erases partitions: confirm (2.3).
     SplitErase,
+    /// "Use the whole iPad?": erase iPadOS (8.21).
+    WholeIpad,
+    /// Remove the system snapshot, or restart and remove it: confirm
+    /// (8.1c, 8.3g).
+    Snapshot,
     /// ⌘Q / close: "Quit the installer?"
     Quit,
     /// ⌘Q / close while the split or the install runs: not now.
@@ -235,6 +257,26 @@ pub enum DialogKind {
     Details,
     /// A download failed for good (retries didn't help): why, and try again.
     Download,
+}
+
+/// Whether `leaving` (the screen fading out, if any) draws the account
+/// form, whose fields must still exist then.
+pub(crate) fn account_screen_leaving(leaving: Option<&orchard_flow::State>) -> bool {
+    matches!(leaving, Some(orchard_flow::State::CreateAccount { .. } | orchard_flow::State::ConfirmErase { .. }))
+}
+
+/// Whether quitting is refused: while a start is handed to the device
+/// (`handing_off`: from the first byte sent until the boot command is all
+/// out, either app), while the launcher's start runs until m1n1 took the
+/// entry, while the iPad is splitting or installing (the installer).
+/// Quitting in any of these leaves the device stuck halfway.
+pub fn quit_refused(app: orchard_flow::App, flow: &Flow, handing_off: bool) -> bool {
+    use orchard_flow::State;
+    handing_off
+        || match app {
+            orchard_flow::App::Launcher => matches!(flow.state, State::Launching { .. }) || (matches!(flow.state, State::Starting { .. }) && !flow.entry_started),
+            _ => matches!(flow.state, State::Splitting { .. } | State::Installing { .. }),
+        }
 }
 
 /// What a quit request (⌘Q, the close button) shows in the installer.
@@ -273,10 +315,47 @@ struct Shown {
 }
 
 const DEVICE_MILLIS: f32 = 420.;
+/// The part of a device's appearance in which it fades in; its shadow
+/// follows in the rest.
+const APPEAR: f32 = 0.6;
+
+/// The window's options as the window was started: the system a link
+/// names (`--system`), if any; unset in the launcher and with `--local`.
+static LINK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The chosen system's account user and whether it wants a PIN, once its
+/// release was read (the account form's defaults).
+static SYSTEM_ACCOUNT: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+impl Installer {
+    /// "Orchard", and the system once it is chosen or a link names it.
+    fn window_title(&self) -> SharedString {
+        if !self.flow.one_app {
+            return self.title.clone();
+        }
+        match self.flow.system.is_some() || self.flow.only_system.is_some() {
+            true => format!("Orchard — {}", orchard_flow::system_name()).into(),
+            false => "Orchard".into(),
+        }
+    }
+}
 const CONTENT_MILLIS: f32 = 260.;
+/// The part of a change of screen by which the old text has faded out.
+const OLD_OUT: f32 = 0.33;
 
 pub struct Installer {
+    /// Which program's flow runs now: the user's choice in the one app.
     app: orchard_flow::App,
+    /// The program this window is (the one app's is the installer's).
+    program: orchard_flow::App,
+    /// A selection shown before the driver's flow has it ([`Installer::select`]).
+    pending_select: Option<Event>,
+    /// The Select whose menu is open, and its highlighted row.
+    pub select_open: Option<select::Open>,
+    /// The open menu's scroll, when it scrolls.
+    pub select_scroll: gpui::ScrollHandle,
+    /// When a menu last closed (a click outside it that lands on its Select).
+    pub select_closed_at: Option<Instant>,
     flow: Flow,
     events: Sender<Event>,
     started: Instant,
@@ -302,6 +381,8 @@ pub struct Installer {
     pub details_open: bool,
     pub details: Tween,
     pub details_scroll: gpui::ScrollHandle,
+    /// "Choose a system"'s and "Start a system"'s list, when it scrolls.
+    pub systems_scroll: gpui::ScrollHandle,
     pub details_seen: std::cell::Cell<usize>,
     /// 3.2e: the Details dialog, opened by the (i) beside 3.2's subtitle.
     pub details_info: bool,
@@ -312,6 +393,8 @@ pub struct Installer {
     /// the code's (7.4). Each exists while its screen shows.
     pub sign_in: Option<[gpui::Entity<input::TextInput>; 2]>,
     pub sign_in_code: Option<gpui::Entity<input::TextInput>>,
+    /// iOS's root password, for kDFU from the device's own iOS (kloader).
+    pub ios_password: Option<gpui::Entity<input::TextInput>>,
     /// "Why is this necessary?" is open (7.2).
     pub why_sign_in: bool,
     /// The account user the release creates.
@@ -328,9 +411,15 @@ pub struct Installer {
     pub trouble: bool,
     /// The Options dialog is open, for the helper or for the start.
     pub options_open: Option<orchard_flow::rules::OptionsFor>,
+    /// The Options last open, drawn while the dialog fades out.
+    pub options_shown: Option<orchard_flow::rules::OptionsFor>,
+    /// The flow as the last frame drew it, and the program's flow it ran.
+    last_flow: Option<(Flow, orchard_flow::App)>,
+    /// The screen being left, while its text fades out under the new one:
+    /// its flow, the program's flow and its screen.
+    leaving: Option<(Flow, orchard_flow::App, ScreenKind)>,
     /// In the Options: the greyed choice the pointer is on, and the list that is open.
     pub options_tip: Option<usize>,
-    pub options_menu: Option<u8>,
     /// The SSH explanation (3.2i) is open.
     pub ssh_info: bool,
     /// SSH was allowed for this install: 3.5 shows how to sign in.
@@ -367,6 +456,10 @@ pub struct Installer {
     pub erase_shown: Option<(orchard_flow::Layout, bool)>,
     /// The split's erase dialog's content, likewise.
     pub split_erase_shown: Option<(orchard_flow::Layout, bool)>,
+    /// The snapshot dialog's content, kept while it fades out.
+    pub snapshot_shown: Option<(orchard_flow::Layout, orchard_flow::SnapshotOffer)>,
+    /// 8.21 as last shown (layout, approved), kept while it fades out.
+    pub whole_shown: Option<(orchard_flow::Layout, bool)>,
     /// The failed asset's dialog's content, likewise: "Try again" clears the
     /// failure while the dialog still fades out.
     pub download_shown: Option<(orchard_flow::assets::Asset, orchard_flow::Cause, String)>,
@@ -378,23 +471,35 @@ pub struct Installer {
     /// A quit request waiting for an answer (installer only).
     pub quitting: Option<QuitAsk>,
     /// Since when the companion is unreachable while the split screen or the
-    /// split watches it (after 20 s: tell the user to replug).
+    /// split watches it (after 15 s: tell the user to replug).
     pub companion_lost_at: Option<Instant>,
+    /// The newer release's download, as the title bar shows it.
+    update: orchard_cli::UpdateState,
+    /// How far the system image's download is, as the account step shows
+    /// it. Its chunks send no event: the loop below picks it up.
+    pub download_percent: Option<u8>,
 }
 
 impl Installer {
-    /// The companion stayed unreachable for 20 s: a stuck USB link, which a
+    /// The companion stayed unreachable for 15 s: a stuck USB link, which a
     /// replug at the iPad clears (seen once, 2026-11-22).
     pub fn link_stuck(&self) -> bool {
-        self.companion_lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(20))
+        self.companion_lost_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+    }
+
+    /// Whether quitting is refused now (see [`quit_refused`]). "Restart to
+    /// update" waits for the same.
+    pub fn quit_refused(&self) -> bool {
+        quit_refused(self.app, &self.flow, orchard_runtime::handoff::busy())
     }
 
     /// ⌘Q or the window's close button. The launcher quits; the installer
     /// asks first, and refuses while the iPad is splitting or installing.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        let refused = self.quit_refused();
         if self.app == orchard_flow::App::Launcher {
             // Not while m1n1 still loads the entry over USB: that cuts the start off.
-            if matches!(self.flow.state, orchard_flow::State::Starting { .. }) && !self.flow.entry_started {
+            if refused {
                 self.quitting = Some(QuitAsk::Blocked);
                 cx.notify();
             } else {
@@ -402,17 +507,103 @@ impl Installer {
             }
             return;
         }
-        let busy = matches!(self.flow.state, orchard_flow::State::Splitting { .. } | orchard_flow::State::Installing { .. });
-        self.quitting = Some(if busy { QuitAsk::Blocked } else { QuitAsk::Confirm });
+        // Asked only where quitting leaves the device in a state worth
+        // saying (the temporary iPadOS, DFU mode, the install system);
+        // anywhere else it just quits, as any app.
+        if !refused && screens::quit_copy(&self.flow.state).is_none() {
+            self.send(Event::Quit);
+            return;
+        }
+        self.quitting = Some(if refused { QuitAsk::Blocked } else { QuitAsk::Confirm });
         cx.notify();
+    }
+
+    /// "Restart to update": quits as the quit dialog's Quit does (the flow
+    /// restarts the iPad first where it should) and starts the newer
+    /// release once this program has exited. Not while quitting is refused.
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if self.quit_refused() {
+            return;
+        }
+        if DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("demo: Restart to update pressed");
+            return;
+        }
+        if let Err(e) = orchard_cli::restart_into_update() {
+            eprintln!("update: can't restart into the newer release: {e}");
+            return;
+        }
+        match self.app {
+            orchard_flow::App::Launcher => cx.quit(),
+            _ => self.send(Event::Quit),
+        }
+    }
+
+    /// The title bar's right end: "Updating…" while a newer release
+    /// downloads, then "Restart to update" (disabled while quitting is
+    /// refused); nothing otherwise.
+    fn update_corner(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let element = match self.update {
+            orchard_cli::UpdateState::Idle => return None,
+            orchard_cli::UpdateState::Downloading => screens::status_small("Updating…", self.seconds()).into_any_element(),
+            orchard_cli::UpdateState::Ready => {
+                let enabled = !self.quit_refused();
+                screens::secondary_small("restart-to-update", "Restart to update", enabled, cx, |this, _, cx| this.restart_to_update(cx))
+            }
+        };
+        // Placed over the title bar's right end, so nothing moves when it
+        // appears; a press on it doesn't move the window.
+        Some(
+            div()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .right(px(16.))
+                .flex()
+                .items_center()
+                .font_family(SANS)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(element)
+                .into_any_element(),
+        )
     }
 
     pub fn send(&self, event: Event) {
         let _ = self.events.send(event);
     }
 
+    /// A choice that only moves a selection (a list's row, the channel):
+    /// shown in this frame, by the same step the driver takes, then sent.
+    /// Waiting for the driver's flow (up to a frame of polling later) left
+    /// the old row lit while the list had already scrolled.
+    pub fn select(&mut self, event: Event) {
+        debug_assert!(matches!(event, Event::SelectSystem(_) | Event::SelectEntry(_) | Event::SetChannel(_) | Event::SetOptions(_)));
+        let (next, _) = orchard_flow::step(self.program, self.flow.clone(), event.clone());
+        self.flow = next;
+        self.pending_select = Some(event.clone());
+        self.send(event);
+    }
+
+    /// The driver's newest flow, with a selection made here kept on it
+    /// until the driver's has it too (an older flow on its way must not
+    /// light the previous row again).
+    fn take_flow(&mut self, flow: Flow) {
+        let flow = match self.pending_select.clone() {
+            Some(event) => {
+                let (applied, _) = orchard_flow::step(self.program, flow.clone(), event);
+                if applied == flow {
+                    self.pending_select = None;
+                }
+                applied
+            }
+            None => flow,
+        };
+        self.app = flow.app_for(self.program);
+        self.flow = flow;
+    }
+
     /// Seconds since the window opened, for the device's animations.
-    fn seconds(&self) -> f32 {
+    pub(crate) fn seconds(&self) -> f32 {
         self.started.elapsed().as_secs_f32()
     }
 
@@ -428,7 +619,8 @@ impl Installer {
     /// the flow when the whole-GB value changes.
     pub fn set_split(&mut self, omarchy_gb: f32) {
         let Some(drag) = self.drag.as_mut() else { return };
-        drag.value = omarchy_gb.clamp(orchard_flow::MIN_OMARCHY_GB as f32, drag.max_gb);
+        // Never below what the system's release needs.
+        drag.value = omarchy_gb.clamp((self.flow.space.minimum_gb() as f32).min(drag.max_gb), drag.max_gb);
         let gb = drag.value.round() as u32;
         if !matches!(self.flow.state, orchard_flow::State::ChooseSplit { omarchy_gb, .. } if omarchy_gb == gb) {
             self.send(Event::SetOmarchySize(gb));
@@ -444,7 +636,12 @@ impl Installer {
             // typed stays.
             orchard_flow::State::ConfirmErase { .. } => return,
             _ => {
-                self.inputs = None;
+                // The account screen still fades out as the old screen: its
+                // fields stay until it is gone (dropping them as the state
+                // left aborted the app, tools 0.4.3 and 0.4.4).
+                if !account_screen_leaving(self.leaving.as_ref().map(|(flow, _, _)| &flow.state)) {
+                    self.inputs = None;
+                }
                 return;
             }
         };
@@ -510,6 +707,20 @@ impl Installer {
                     self.send(Event::EditSignIn { apple_id: typed[0].clone(), password: typed[1].clone() });
                 }
             }
+            orchard_flow::State::KdfuPassword { password, .. } => {
+                self.sign_in = None;
+                self.sign_in_code = None;
+                if self.ios_password.is_none() {
+                    let input = cx.new(|cx| input::TextInput::new(cx, "alpine", true, None));
+                    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                    self.ios_password = Some(input);
+                    self.focus_sign_in = true;
+                }
+                let typed = self.ios_password.as_ref().unwrap().read(cx).text().to_string();
+                if typed != *password {
+                    self.send(Event::EditIosPassword(typed));
+                }
+            }
             orchard_flow::State::HelperCode { code, .. } => {
                 self.sign_in = None;
                 if self.sign_in_code.is_none() {
@@ -524,13 +735,17 @@ impl Installer {
             _ => {
                 self.sign_in = None;
                 self.sign_in_code = None;
+                self.ios_password = None;
                 self.why_sign_in = false;
                 self.focus_sign_in = false;
             }
         }
+        if !matches!(self.flow.state, orchard_flow::State::KdfuPassword { .. }) {
+            self.ios_password = None;
+        }
         // The first field takes focus as the form opens, as the account
         // form's does (asked again until it holds).
-        let first = self.sign_in.as_ref().map(|f| f[0].clone()).or_else(|| self.sign_in_code.clone());
+        let first = self.sign_in.as_ref().map(|f| f[0].clone()).or_else(|| self.sign_in_code.clone()).or_else(|| self.ios_password.clone());
         if let Some(first) = first.filter(|_| self.focus_sign_in && !screens::dialog_open(self)) {
             let focus = gpui::Focusable::focus_handle(first.read(cx), cx);
             if focus.is_focused(window) {
@@ -571,7 +786,11 @@ impl Installer {
             self.guide = None;
             self.focus_before_dialog = None;
             // Back when the screen goes back in the flow.
-            let back = (content as u8) < (shown.content as u8);
+            // Installing from the launcher's last screens goes on, not back.
+            let onward = content == ScreenKind::ChooseSystem && matches!(shown.content, ScreenKind::ChooseEntry | ScreenKind::NothingInstalled);
+            let back = !onward && (content as u8) < (shown.content as u8);
+            // The old screen's text fades out while the new one comes in.
+            self.leaving = self.last_flow.clone().map(|(flow, app)| (flow, app, shown.content));
             shown.content = content;
             shown.content_at = now;
             shown.content_direction = if back { -1. } else { 1. };
@@ -641,6 +860,21 @@ impl Installer {
                     let leaving = (1. - e / 0.5).max(0.);
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
+                } else if !old.visible && current.visible {
+                    // The device appears: first itself, without its shadow
+                    // (gpui fades every shape on its own, so a fading shadow
+                    // showed through the fading device), then its shadow.
+                    let shown = (e / APPEAR).clamp(0., 1.);
+                    let shade = ((e - APPEAR) / (1. - APPEAR)).clamp(0., 1.);
+                    let device = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(shown).child(device::drawing_shaded(&current, seconds, glow, shade));
+                    strip = strip.child(device);
+                } else if !old.pair && !current.pair && old.visible == current.visible {
+                    // The same device: its frame and shadow stay solid, and only
+                    // the old screen and glyph fade out over the new look (gpui
+                    // fades every shape on its own, so fading whole drawings
+                    // made the device dip and its layers show through).
+                    let screen = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(1. - e).child(device::screen_only(&old, seconds));
+                    strip = strip.child(place(&current, 0., 1.)).child(screen);
                 } else {
                     strip = strip.child(place(&old, 0., 1. - e)).child(place(&current, 0., e));
                 }
@@ -674,6 +908,8 @@ impl Installer {
             || (!self.flow.welcome && (self.flow.refusing() || self.waiting_line()))
             // Waiting to show the replug hint.
             || (self.companion_lost_at.is_some() && !self.link_stuck())
+            // The title bar's "Updating…" spinner.
+            || self.update == orchard_cli::UpdateState::Downloading
     }
 
     /// Whether the screen shows "Looking for a device…" or "Waiting for
@@ -705,6 +941,9 @@ fn model_order(model: orchard_flow::Model) -> u8 {
         orchard_flow::Model::IpadNoHome => 1,
         orchard_flow::Model::IphoneHome => 2,
         orchard_flow::Model::IphoneNoHome => 3,
+        orchard_flow::Model::Ipod => 4,
+        orchard_flow::Model::AppleTvRemote => 5,
+        orchard_flow::Model::AppleTvCable => 6,
     }
 }
 
@@ -725,6 +964,8 @@ impl Render for Installer {
             self.companion_lost_at = None;
         }
         let result = self.render_inner(window, cx);
+        // What this frame drew: the screen a change of screen fades out.
+        self.last_flow = Some((self.flow.clone(), self.app));
         // Draw every display frame while something moves. Asked last, after
         // this frame has updated everything (a dialog that just started to
         // fade, a tween that just got a new target), so no motion stalls.
@@ -808,7 +1049,9 @@ impl Installer {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             // Where the window manager draws its own title bar (Linux with
             // server-side decorations), the title isn't shown a second time.
-            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.title.clone()));
+            .when(cfg!(target_os = "macos") || !matches!(window.window_decorations(), gpui::Decorations::Server), |d| d.child(self.window_title()))
+            .relative()
+            .children(self.update_corner(cx));
         let visual = div()
             .w(px(360.))
             .h_full()
@@ -818,18 +1061,57 @@ impl Installer {
             .justify_center()
             .child(self.device_layer());
         let padding = if device_view.visible { 56. } else { 72. };
-        let mut body = div().flex_1().flex().flex_row().items_center().gap(px(48.)).px(px(padding));
+        let mut body = div().flex_1().relative().flex().flex_row().items_center().gap(px(48.)).px(px(padding));
+        let (dx, opacity) = self.content_motion();
+        // While the new screen fades and slides in, the old one's text fades
+        // out where it was, as wide as it was (it vanished in one frame
+        // before), behind the device, so nothing dims the device. It is gone
+        // within the first third, while the new one is still faint, so it
+        // never shows through the new one's boxes; where the device appears,
+        // it goes as the device fades in. It fades under a cover in the
+        // window's colour, as one piece.
+        let since = self.shown.as_ref().map(|s| s.content_at.elapsed().as_secs_f32() * 1000.).unwrap_or(f32::MAX);
+        if self.leaving.is_some() && since >= CONTENT_MILLIS.max(APPEAR * DEVICE_MILLIS) {
+            self.leaving = None;
+        }
+        if let Some((flow, app, was)) = self.leaving.clone() {
+            let had_device = orchard_flow::view_flow(app, &flow).0.visible;
+            // Where the device goes away, its column would stay empty: no fade.
+            let appears = !had_device && device_view.visible;
+            let gone = if appears { since / (APPEAR * DEVICE_MILLIS) } else { since / (OLD_OUT * CONTENT_MILLIS) }.clamp(0., 1.);
+            if gone < 1. && (had_device == device_view.visible || appears) {
+                let (now, now_app) = (std::mem::replace(&mut self.flow, flow), std::mem::replace(&mut self.app, app));
+                let old = screens::text_column(self, was, cx);
+                self.flow = now;
+                self.app = now_app;
+                let mut cover = c(WINDOW);
+                cover.a = 1. - (1. - gone).powi(2);
+                let (x, w) = if had_device { (56. + 360. + 48., 440.) } else { (72., 816.) };
+                body = body.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(0.))
+                        .w(px(w))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(old)
+                        .child(div().absolute().left(px(-40.)).right(px(-40.)).top(px(0.)).bottom(px(0.)).bg(cover).occlude()),
+                );
+            }
+        }
         if device_view.visible {
             body = body.child(visual);
         }
-        let (dx, opacity) = self.content_motion();
         // A dialog traps focus: the screen behind draws without keyboard stops.
         let dialog = screens::dialog_open(self);
         if dialog != self.dialog_was {
             self.dialog_was = dialog;
             // The text fields draw themselves: redraw them so they join (or
             // leave) the Tab order with the dialog.
-            let fields = self.inputs.iter().flatten().chain(self.sign_in.iter().flatten()).chain(self.sign_in_code.iter()).cloned().collect::<Vec<_>>();
+            let fields = self.inputs.iter().flatten().chain(self.sign_in.iter().flatten()).chain(self.sign_in_code.iter()).chain(self.ios_password.iter()).cloned().collect::<Vec<_>>();
             for input in fields {
                 input.update(cx, |_, cx| cx.notify());
             }
@@ -858,9 +1140,18 @@ impl Installer {
                 }
                 if let orchard_flow::State::ChooseSplit { layout, approved, .. } = &self.flow.state {
                     self.split_erase_shown = Some((layout.clone(), *approved));
+                    if self.flow.confirming_whole {
+                        self.whole_shown = Some((layout.clone(), self.flow.whole_approved));
+                    }
+                    if let Some((_, offer)) = layout.snapshot_offer() {
+                        self.snapshot_shown = Some((layout.clone(), offer));
+                    }
                 }
                 if let Some(failed) = screens::failed_download(self) {
                     self.download_shown = Some(failed);
+                }
+                if self.options_open.is_some() {
+                    self.options_shown = self.options_open;
                 }
             }
             None => self.dialog_fade.set(0.),
@@ -868,7 +1159,12 @@ impl Installer {
         let column = screens::text_column(self, kind, cx);
         // The design's text column: 440 px beside the device, 816 px without it.
         let width = if device_view.visible { 440. } else { 816. };
-        body = body.child(div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column));
+        // The slide in whole screen pixels: fractions make the text shimmer
+        // as it moves.
+        let scale = window.scale_factor();
+        let dx = (dx * scale).round() / scale;
+        let slot = div().w(px(width)).flex_none().relative().left(px(dx)).opacity(opacity).child(column);
+        body = body.child(slot);
         IN_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
         let overlay = screens::overlay(self, cx);
         IN_DIALOG.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -886,8 +1182,10 @@ impl Installer {
             // during dispatch), so it would do nothing.
             .on_action(cx.listener(|this, _: &Quit, _, cx| this.request_quit(cx)))
             .on_action(cx.listener(|this, _: &CloseDialog, _, cx| {
-                // Escape: the dialog's safe way out.
-                if this.quitting.is_some() {
+                // Escape: an open menu first, then the dialog's safe way out.
+                if this.close_select() {
+                    cx.notify();
+                } else if this.quitting.is_some() {
                     this.quitting = None;
                     cx.notify();
                 } else if this.trouble {
@@ -901,8 +1199,12 @@ impl Installer {
                     cx.notify();
                 } else if matches!(this.flow.state, orchard_flow::State::Found { confirm_skip: true, .. }) {
                     this.send(Event::CancelSkip);
-                } else if matches!(this.flow.state, orchard_flow::State::ConfirmErase { .. }) || this.flow.confirming_split {
+                } else if matches!(this.flow.state, orchard_flow::State::ConfirmErase { .. }) || this.flow.confirming_split || this.flow.confirming_whole {
                     this.send(Event::Cancel);
+                } else if this.flow.confirming_snapshot {
+                    this.send(Event::AskRemoveSnapshot(false));
+                } else if this.flow.confirming_restart {
+                    this.send(Event::AskRestartSnapshot(false));
                 }
             }))
             .on_action(|_: &FocusNext, window, _| {
@@ -951,31 +1253,15 @@ fn options(app: Kind) -> Options {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(Into::into);
     // --launcher: the Orchard launcher (start an installed system) instead.
     let mut options = Options::new(app);
-    // The installer's distro: its stamp (name, wordmark, release index). A debug
-    // build also takes --index URL, --name NAME and --wordmark SVG, for development.
-    if app == Kind::Installer {
-        let stamp = orchard_runtime::stamp::read();
-        if let Some(stamp) = &stamp {
-            orchard_flow::set_system_name(&stamp.name);
-            if let Some(wordmark) = &stamp.wordmark {
-                let _ = assets::WORDMARK.set(wordmark.clone().into_bytes());
-            }
-            options.index = Some(stamp.index.clone());
-        } else if cfg!(debug_assertions) {
-            options.index = args.iter().position(|a| a == "--index").and_then(|i| args.get(i + 1)).cloned();
-            if let Some(name) = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)) {
-                orchard_flow::set_system_name(name);
-            }
-            if let Some(file) = args.iter().position(|a| a == "--wordmark").and_then(|i| args.get(i + 1)) {
-                if let Ok(svg) = std::fs::read(file) {
-                    let _ = assets::WORDMARK.set(svg);
-                }
-            }
-        } else if !args.iter().any(|a| a == "--local") {
-            eprintln!("This installer isn't stamped with a system to install.");
-            std::process::exit(1);
-        }
-        let _ = STAMP.set(stamp);
+    // The one app: the system is chosen in the window from orchard's list;
+    // a link names one (`--system`), with its channel (`--channel`). A local
+    // release build (`--local`) installs that build, as before.
+    if app == Kind::Installer && !args.iter().any(|a| a == "--local") {
+        let text = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+        options.one_app = true;
+        options.system = text("--system");
+        options.channel = text("--channel").as_deref().and_then(orchard_flow::Channel::parse);
+        let _ = LINK.set(options.system.clone());
     }
     options.data = value("--data");
     options.local = value("--local");
@@ -983,14 +1269,28 @@ fn options(app: Kind) -> Options {
     options.pongo = value("--pongo");
     // A local m1n1 in place of the published one (the Mach-O build for iBSS).
     options.m1n1 = value("--m1n1");
+    // One device by its ECID or USB location, as the CLI's --ecid/--location:
+    // other Apple devices on USB then don't hold the install up.
+    let text = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let (ecid, location) = (text("--ecid"), text("--location"));
+    if ecid.is_some() || location.is_some() {
+        options.only = Some(orchard_runtime::Only { ecid: ecid.map(|e| orchard_runtime::ecid_key(&e)), location });
+    }
     // Device actions (palera1n, splitting, installing): always in a release
     // build; a debug build only with --live.
     options.live = args.iter().any(|a| a == "--live") || !cfg!(debug_assertions);
+    // The Orchard: dev, unless ORCHARD_VERSION says otherwise (development).
+    if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
+        options.flow_options.orchard = orchard;
+        options.orchard_pinned = true;
+    }
+    let _ = LOGS.set(options.cache.join("logs"));
     options
 }
 
-/// The installer's stamp, for installing the launcher afterwards.
-pub static STAMP: std::sync::OnceLock<Option<orchard_runtime::stamp::Stamp>> = std::sync::OnceLock::new();
+/// The logs folder in orchard's cache (Save log opens it): where this run's
+/// log, the tools' logs and the companion's log are written.
+pub static LOGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Runs the window for this program until it quits.
 pub fn run(app: Kind) {
@@ -1012,10 +1312,11 @@ pub fn run(app: Kind) {
     let latest = Latest::default();
     // --demo: a scripted device to click through every screen; no hardware.
     let demo = std::env::args().any(|a| a == "--demo");
-    // Our own messages also in logs/<date>-<time>-installer.log (…-launcher for
+    DEMO.store(demo, std::sync::atomic::Ordering::Relaxed);
+    // Our own messages also in logs/<date>-<time>-app.log (…-launcher for
     // Orchard): there's no terminal when started from the app menu.
     if !demo {
-        orchard_runtime::session_log::start(if app == Kind::Launcher { "launcher" } else { "installer" });
+        orchard_runtime::session_log::start(if app == Kind::Launcher { "launcher" } else { "app" });
     }
     let started = if demo {
         driver::start_demo(options(app), Bridge { latest: latest.clone(), last: String::new() })
@@ -1047,7 +1348,7 @@ pub fn run(app: Kind) {
     if let Some(rel) = &release {
         orchard_flow::set_system_name(&rel.name);
     }
-    let title: SharedString = if launcher { "Orchard".into() } else { format!("Orchard Installer — {}", orchard_flow::system_name()).into() };
+    let title: SharedString = if launcher || LINK.get().is_some() { "Orchard".into() } else { format!("Orchard — {}", orchard_flow::system_name()).into() };
     let pin = release.as_ref().is_none_or(|r| r.account_pin);
     let username: SharedString = release.and_then(|r| r.account_user).unwrap_or_else(|| "user".into()).into();
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
@@ -1099,18 +1400,30 @@ pub fn run(app: Kind) {
         let handle_window = cx.open_window(window, |window, cx| {
             let view = cx.new(|cx| {
                 // Pick up the driver's newest flow; redraw for the spinner.
-                let mut setup_shown = false;
                 cx.spawn(async move |this, cx| loop {
                     cx.background_executor().timer(Duration::from_millis(33)).await;
                     let next = latest.0.lock().unwrap().take();
-                    // The launcher's setup finished: show it on 3.5.
-                    let setup = !setup_shown && LAUNCHER_SETUP.lock().unwrap().is_some();
-                    setup_shown |= setup;
                     let alive = this.update(cx, |installer: &mut Installer, cx| {
-                        if let Some(flow) = next {
-                            installer.flow = flow;
+                        let update = update_state(installer.started);
+                        if update != installer.update {
+                            installer.update = update;
                             cx.notify();
-                        } else if setup {
+                        }
+                        // A downloaded chunk sends no event: redraw as its percent changes.
+                        let percent = download_percent(&installer.flow, orchard_runtime::exec::root_image_percent());
+                        if percent != installer.download_percent {
+                            installer.download_percent = percent;
+                            cx.notify();
+                        }
+                        if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
+                            cx.quit();
+                        } else if let Some(flow) = next {
+                            // The chosen system's account defaults, once its release was read.
+                            if let Some((user, pin)) = SYSTEM_ACCOUNT.lock().unwrap().take() {
+                                installer.username = user.into();
+                                installer.pin = pin;
+                            }
+                            installer.take_flow(flow);
                             cx.notify();
                         }
                     });
@@ -1119,14 +1432,21 @@ pub fn run(app: Kind) {
                     }
                 })
                 .detach();
-                // The installer's window opens with Welcome.
-                if !launcher {
+                // A link that names a system opens with its Welcome.
+                let welcome = !launcher && LINK.get().is_some_and(Option::is_some);
+                if welcome {
                     let _ = handle.events.send(Event::Welcome);
                 }
+                let program = if launcher { orchard_flow::App::Launcher } else { orchard_flow::App::Installer };
                 Installer {
-                    app: if launcher { orchard_flow::App::Launcher } else { orchard_flow::App::Installer },
+                    app: program,
+                    program,
+                    pending_select: None,
+                    select_open: None,
+                    select_scroll: gpui::ScrollHandle::new(),
+                    select_closed_at: None,
                     // Welcome from the first frame, before the driver's answer.
-                    flow: Flow { welcome: !launcher, ..Flow::new() },
+                    flow: Flow { welcome, one_app: !launcher && LINK.get().is_some(), ..Flow::new() },
                     events: handle.events.clone(),
                     started: Instant::now(),
                     title: title.clone(),
@@ -1140,12 +1460,14 @@ pub fn run(app: Kind) {
                     details_open: false,
                     details: Tween::new(0., 220.),
                     details_scroll: gpui::ScrollHandle::new(),
+                    systems_scroll: gpui::ScrollHandle::new(),
                     details_seen: std::cell::Cell::new(0),
                     details_info: false,
                     copied_at: None,
                     inputs: None,
                     sign_in: None,
                     sign_in_code: None,
+                    ios_password: None,
                     why_sign_in: false,
                     username: username.clone(),
                     pin,
@@ -1154,8 +1476,10 @@ pub fn run(app: Kind) {
                     drag: None,
                     trouble: false,
                     options_open: None,
+                    options_shown: None,
+                    last_flow: None,
+                    leaving: None,
                     options_tip: None,
-                    options_menu: None,
                     ssh_info: false,
                     ssh_chosen: false,
                     progress: Tween::new(0., 900.),
@@ -1176,9 +1500,13 @@ pub fn run(app: Kind) {
                     finish_hold: None,
                     erase_shown: None,
                     split_erase_shown: None,
+                    snapshot_shown: None,
+                    whole_shown: None,
                     download_shown: None,
                     quitting: None,
                     companion_lost_at: None,
+                    update: orchard_cli::UpdateState::Idle,
+                    download_percent: None,
                 }
             });
             let root = view.read(cx).root_focus.clone();
@@ -1204,6 +1532,73 @@ mod tests {
     use super::*;
     use orchard_flow::{Device, DeviceId, Link, Model, Sequence, State, Support};
 
+    fn ipad() -> Device {
+        Device {
+            id: DeviceId("1a2b".into()),
+            board: "j71b".into(),
+            name: "iPad (6th generation)".into(),
+            model: Model::IpadHome,
+            sequence: Sequence::HomePower,
+            support: Support::Supported,
+            os: orchard_flow::OsVersion::Unknown,
+            routes: orchard_flow::Routes::default(),
+            arm: false,
+        }
+    }
+
+    /// "Starting the installed system…" (the launcher's start, in the one
+    /// app too): quitting there left the iPad stuck halfway. Refused from
+    /// the start until m1n1 took the entry, and wherever a start is being
+    /// handed to the device, in either app.
+    #[test]
+    fn quitting_is_refused_while_a_start_is_handed_to_the_device() {
+        use orchard_flow::App;
+        let flow = |state| Flow { state, ..Flow::new() };
+        let launching = flow(State::Launching { device: ipad() });
+        assert!(quit_refused(App::Launcher, &launching, false));
+        let starting = flow(State::Starting { device: ipad(), title: "Omarchy A".into() });
+        assert!(quit_refused(App::Launcher, &starting, false));
+        assert!(!quit_refused(App::Launcher, &Flow { entry_started: true, ..starting }, false));
+        let found = flow(State::Found { device: ipad(), mode: orchard_flow::UsbMode::Dfu, confirm_skip: false, restart: false });
+        assert!(!quit_refused(App::Launcher, &found, false));
+        assert!(!quit_refused(App::Installer, &found, false));
+        // The install system's start, iPadOS with the helper: while handed off.
+        let booting = flow(State::CreateAccount { device: ipad(), account: Default::default(), env: None, erase_approved: false, slow: false });
+        assert!(!quit_refused(App::Installer, &booting, false));
+        assert!(quit_refused(App::Installer, &booting, true));
+        assert!(quit_refused(App::Launcher, &found, true));
+        assert!(quit_refused(App::Installer, &flow(State::Installing { device: ipad(), percent: 3, link: Link::Up, streamed: false, step: None }), false));
+    }
+
+    /// The account step's download percent (a user saw 69% stay put: the
+    /// chunks sent no event, so it changed only with other redraws): known
+    /// while the install waits for a download, gone once nothing does.
+    #[test]
+    fn the_download_percent_shows_while_the_install_waits_for_a_download() {
+        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let account = |env| Flow {
+            state: State::CreateAccount { device: ipad(), account: Default::default(), env, erase_approved: false, slow: false },
+            ..Flow::new()
+        };
+        let waiting = account(Some(layout));
+        assert!(waiting.downloading().is_some());
+        assert_eq!(download_percent(&waiting, Some(69)), Some(69));
+        assert_eq!(download_percent(&waiting, Some(70)), Some(70));
+        assert_eq!(download_percent(&waiting, None), None);
+        // The device isn't ready yet: the hint is its, not the download's.
+        assert_eq!(download_percent(&account(None), Some(69)), None);
+    }
+
+    /// The account form fading out as the old screen (tools 0.4.3 and
+    /// 0.4.4 aborted there: its fields were dropped as the state left).
+    #[test]
+    fn the_account_fields_stay_while_the_form_fades_out() {
+        let account = State::CreateAccount { device: ipad(), account: Default::default(), env: None, erase_approved: false, slow: false };
+        assert!(account_screen_leaving(Some(&account)));
+        assert!(!account_screen_leaving(Some(&State::InstallFailed { device: ipad() })));
+        assert!(!account_screen_leaving(None));
+    }
+
     #[test]
     fn the_stopwatch_runs_from_install_to_done() {
         let device = Device {
@@ -1215,6 +1610,7 @@ mod tests {
             support: Support::Supported,
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
+            arm: false,
         };
         let installing = |percent| State::Installing { device: device.clone(), percent, link: Link::Up, streamed: false, step: None };
         let starting = State::Starting { device: device.clone(), title: "System".into() };

@@ -8,13 +8,13 @@
 //! keys where they are not in the cache yet: those the device itself
 //! unwraps once gaster is in.
 use crate::exec::Executor;
-use orchard_boards::catalog::{Board, Catalog};
+use orchard_boards::catalog::{Board, Catalog, Chip};
 use orchard_boards::data::loaders;
 use orchard_boards::firmware_build::Boot;
 use orchard_boards::{boot_firmware, pack};
 use orchard_cache::store::Store;
 use orchard_cache::{Code, Error, Result};
-use orchard_device::host::Connect;
+use orchard_device::host::{Connect, DfuMode};
 use orchard_device::session::Session;
 use orchard_device::usb;
 use orchard_flow::Event;
@@ -84,12 +84,12 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     let mut say = |message: &str| {
         eprintln!("{} ibss: {message}", crate::install::stamp());
         lines.push(message.to_owned());
-        let _ = executor.events().send(Event::StartLog(lines.clone()));
+        let _ = executor.events().send(Event::StartLog("gaster and the patched iBSS".into(), lines.clone()));
     };
 
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(board)?;
-    let chip = catalog.chip(board.chip)?;
+    let chip = catalog.board_chip(&board)?;
     let store = Store::open(Some(executor.cache()))?;
     let (image, program, ramdisk_ipsw) = match kernel {
         Kernel::M1n1(image) => (Some(image), None, None),
@@ -99,16 +99,19 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         let Some(image) = image else {
             return Err(Error::new(Code::Unsupported, "Apple's ramdisk is started on the 64-bit chips only"));
         };
-        return start_arm(session, &catalog, &board, &store, keys, image, &mut say);
+        // The m1n1 of the release the run has (the system's own), else
+        // Orchard's published build for the board.
+        let release = if executor.has_index() { crate::chain::release_m1n1_armv7(executor, &board.name)? } else { None };
+        return start_arm(session, &catalog, &board, &chip, &store, keys, release, image, &mut say);
     }
     let two_stage = pack::two_stage(&chip);
 
     let (m1n1, stub) = match image {
         Some(image) => {
             say("Preparing m1n1");
-            let record = loaders::resolve(&store)?;
-            let m1n1 = image(&loaders::file(&store, &record, "m1n1", "m1n1-idevice.macho")?)?;
-            let stub = if two_stage { loaders::file(&store, &record, "m1n1", "monitor-stub.macho")? } else { Vec::new() };
+            // The chosen Orchard's m1n1, as every other route starts it.
+            let m1n1 = image(&std::fs::read(executor.orchard_file("m1n1-idevice.macho")?)?)?;
+            let stub = if two_stage { std::fs::read(executor.orchard_file("monitor-stub.macho")?)? } else { Vec::new() };
             (Some(m1n1), stub)
         }
         None => (None, Vec::new()),
@@ -185,6 +188,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     }
     // From here to m1n1 the run log has what USB shows whenever it changes:
     // gaster and the uploads say nothing about where the device went.
+    crate::bench::say_usb_path(&session.device().location);
     let _usb = crate::chain::UsbWatch::start();
     // Where gaster cannot enter the boot ROM, a board the device is plugged
     // into has: the route starts from its mark.
@@ -243,14 +247,30 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
 
     say("Sending the patched iBSS");
     let mut dfu = session.dfu()?;
-    dfu.send(pack::file(&images, "ibss.img4")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+    let sent = dfu.send(pack::file(&images, "ibss.img4")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error);
     drop(dfu);
+    // The boot ROM can have taken the iBSS while the answer to the upload's
+    // end got lost (a Mac's "not responding", 0xe00002ed): then the iBSS
+    // runs, and only what shows up on USB says so. The error stands when it
+    // does not show up.
+    let unconfirmed = match sent {
+        Ok(()) => false,
+        Err(e) => {
+            say(&format!("The upload's end was not confirmed ({}); looking whether the iBSS runs", e.message));
+            if !runs_after_unconfirmed(session, two_stage) {
+                return Err(e);
+            }
+            say("The iBSS runs: going on");
+            true
+        }
+    };
 
     if two_stage {
         // The iBSS shows up in DFU mode again, without the boot ROM's mark,
         // and takes the iBEC as an ordinary upload.
         say("Waiting for the iBSS");
-        if let Some(mark) = &session.wait_again(Duration::from_secs(30))?.identity.pwned {
+        let back = if unconfirmed { session.wait_for(Mode::Dfu, Duration::from_secs(30))? } else { session.wait_again(Duration::from_secs(30))? };
+        if let Some(mark) = &back.identity.pwned {
             return Err(fail(format!("the boot ROM is back (marked {mark}); the iBSS did not start")));
         }
         say("Sending the patched iBEC");
@@ -288,12 +308,31 @@ fn send_kernel(session: &mut Session<Host>, sent: &Payload, say: &mut dyn FnMut(
     }
 }
 
+/// After an iBSS upload whose end was not confirmed: whether the iBSS shows
+/// up anyway within half a minute, as it does when it runs: in DFU mode
+/// without the boot ROM's mark where an iBEC follows, else in recovery mode
+/// (the patched iBoot).
+fn runs_after_unconfirmed(session: &mut Session<Host>, two_stage: bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(30);
+    let wanted = if two_stage { Mode::Dfu } else { Mode::Recovery };
+    while Instant::now() < until {
+        if session.wait_for(wanted, Duration::from_secs(1)).is_ok_and(|d| !two_stage || d.identity.pwned.is_none()) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
+}
+
 /// gaster leaves the boot ROM mid-transfer; the iBSS needs a fresh DFU
 /// session. CLRSTATUS ends the old one: on macOS it is answered and a USB
 /// reset starts the new session; on Linux the boot ROM leaves USB before the
 /// answer, which shows as a disconnect, and comes back by itself in a new,
 /// idle session (gaster's mark stays). Sending CLRSTATUS to that new session
-/// would start it over again, so it is sent once. The boot ROM can also take
+/// would start it over again, so it is sent once. On a Mac the answer can
+/// also get lost while the boot ROM did take the request (an iPad mini 2 on
+/// an Intel Mac: IOKit's "not responding"); then the device is opened again
+/// and the hand-over goes on only if it reads idle. The boot ROM can also take
 /// several connections before the host addresses it, so opening it is
 /// retried for up to thirty seconds (ORCHARD_GASTER_RECONNECT_SECONDS).
 fn fresh_dfu_after_gaster(session: &mut Session<Host>, say: &mut dyn FnMut(&str)) -> Result<()> {
@@ -302,17 +341,42 @@ fn fresh_dfu_after_gaster(session: &mut Session<Host>, say: &mut dyn FnMut(&str)
     let mut waited = false;
     loop {
         let error = match session.dfu() {
-            Ok(mut dfu) => match dfu.clear_status(session.timeout(Duration::from_secs(10))?) {
-                Ok(()) => {
-                    dfu.reset().map_err(usb::error)?;
-                    break;
+            Ok(mut dfu) => {
+                let cleared = dfu.clear_status(session.timeout(Duration::from_secs(10))?);
+                match after_clear(&cleared) {
+                    AfterClear::Reset => {
+                        // The clear was taken: that is what ends the old
+                        // session. A reset the device no longer takes (it has
+                        // left for its new session already: errno 22 on Linux)
+                        // changes nothing; wait_marked below tells whether the
+                        // boot ROM is back.
+                        if let Err(e) = dfu.reset() {
+                            say(&format!("The USB reset after the DFU clear was not taken ({e}); going on"));
+                        }
+                        break;
+                    }
+                    // Leaving mid-transfer can also end it with a protocol error
+                    // (Linux EPROTO: Kind::Fault), as on an A7 (N51); wait_marked
+                    // below still requires the boot ROM back with gaster's mark.
+                    AfterClear::NewSession => {
+                        say("The boot ROM started a new DFU session");
+                        break;
+                    }
+                    AfterClear::CheckIdle => {
+                        let Err(e) = cleared else { unreachable!("only a failed clear is checked") };
+                        // Once: open the marked device again and read its status.
+                        drop(dfu);
+                        wait_marked(session, deadline, "after its DFU clear went unanswered")?;
+                        let timeout = session.timeout(Duration::from_secs(10))?;
+                        let idle = session.dfu().is_ok_and(|mut dfu| reads_idle(&mut *dfu, timeout));
+                        if !idle {
+                            return Err(usb::error(e));
+                        }
+                        say("The boot ROM is idle after its DFU clear went unanswered");
+                        break;
+                    }
                 }
-                Err(e) if e.kind == orchard_usb::Kind::Disconnected => {
-                    say("The boot ROM started a new DFU session");
-                    break;
-                }
-                Err(e) => return Err(usb::error(e)),
-            },
+            }
             Err(e) => e,
         };
         if Instant::now() >= deadline {
@@ -333,6 +397,34 @@ fn fresh_dfu_after_gaster(session: &mut Session<Host>, say: &mut dyn FnMut(&str)
         say(&format!("The boot ROM is back after {:.1} s", start.elapsed().as_secs_f64()));
     }
     Ok(())
+}
+
+/// What the hand-over after gaster does once CLRSTATUS has returned.
+#[derive(Debug, PartialEq)]
+enum AfterClear {
+    /// Answered: a USB reset starts the new session.
+    Reset,
+    /// The boot ROM left USB and comes back in a new session by itself.
+    NewSession,
+    /// Any other error: the answer may be lost although the request was
+    /// taken, so the device is opened again and must read idle.
+    CheckIdle,
+}
+
+fn after_clear(cleared: &std::result::Result<(), orchard_usb::Error>) -> AfterClear {
+    match cleared {
+        Ok(()) => AfterClear::Reset,
+        Err(e) if matches!(e.kind, orchard_usb::Kind::Disconnected | orchard_usb::Kind::Fault) => {
+            AfterClear::NewSession
+        }
+        Err(_) => AfterClear::CheckIdle,
+    }
+}
+
+/// One status read: OK and dfuIDLE (state 2). Anything else, an error
+/// included, is not idle.
+fn reads_idle(dfu: &mut dyn DfuMode, timeout: Duration) -> bool {
+    matches!(dfu.status(timeout), Ok(status) if status.status == 0 && status.state == 2)
 }
 
 /// Waits until `deadline` for the boot ROM in DFU mode, with gaster's mark.
@@ -449,18 +541,28 @@ fn start_arm(
     session: &mut Session<Host>,
     catalog: &Catalog,
     board: &Board,
+    chip: &Chip,
     store: &Store,
     keys: Option<&Path>,
+    release: Option<Vec<u8>>,
     image: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     say: &mut dyn FnMut(&str),
 ) -> Result<()> {
     say("Preparing m1n1");
-    // Orchard's published 32-bit m1n1, where the build that is current has
-    // one; else the caller brings it.
-    let published = loaders::resolve(store).and_then(|record| loaders::file(store, &record, "m1n1", "m1n1-armv7.macho")).unwrap_or_default();
-    let m1n1 = image(&published)?;
+    // The release's build for the board, else Orchard's published one; the
+    // caller's own (--m1n1) goes before both, inside `image`.
+    let (input, problem) = match release {
+        Some(release) => (release, None),
+        None => match published_arm_m1n1(store, board, chip) {
+            Ok(published) => (published, None),
+            Err(e) => (Vec::new(), Some(e)),
+        },
+    };
+    let m1n1 = image(&input)?;
     if !orchard_formats::m1n1::is_macho_arm(&m1n1) {
-        return Err(Error::new(Code::NotFound, "Orchard's current build publishes no 32-bit m1n1 for this board").hint("give one with --m1n1 FILE (m1n1-armv7.macho), or update: orchard data update"));
+        return Err(problem.unwrap_or_else(|| {
+            Error::new(Code::NotFound, "Orchard's current build publishes no 32-bit m1n1 for this board").hint("give one with --m1n1 FILE (m1n1-armv7.macho), or update: orchard data update")
+        }));
     }
     let kernel = orchard_formats::m1n1::kernel_image_arm(&m1n1).map_err(|e| Error::new(Code::Format, e.to_string()))?;
 
@@ -489,10 +591,164 @@ fn start_arm(
     Ok(())
 }
 
+/// The patched iBEC for an iBSS that an entered boot ROM started: encrypted
+/// where the firmware's own is. Firmware that is not encrypted (the iPad 4's
+/// iOS 10.3.4) has no encrypted one; there the plain image is the form the
+/// firmware's own has.
+fn checkm8_ibec(images: &boot_firmware::Images) -> Result<&[u8]> {
+    pack::file(images, "ibec.encrypted.img3").or_else(|_| pack::file(images, "ibec.plain.img3"))
+}
+
+/// What a 32-bit m1n1 is sent for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmUse {
+    /// Starting the installed system from its boot entries (`orchard launch`):
+    /// only a build that starts `architecture arm` entries will do.
+    Launch,
+    /// Carrying the install system behind it.
+    Install,
+}
+
+/// Which m1n1 this run chose last, and from where: said when a start fails.
+static CHOSEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Where the m1n1 this run chose for a 32-bit board came from ("the
+/// release's build", "the build kept from …"), once one was chosen.
+pub fn chosen_m1n1() -> Option<String> {
+    CHOSEN.lock().expect("chosen m1n1").clone()
+}
+
+/// The 32-bit m1n1 for `board` and where it came from; None on a chip that
+/// is not a 32-bit one. In order: the caller's (--m1n1); the release's, when
+/// the run reads one (kept for the device, `ecid`, as the one that starts its
+/// system); for a launch, the one kept for the device, else the newest
+/// downloaded release build for the board; Orchard's published build. A
+/// launch takes only a build that starts the system's 32-bit entries
+/// ([`crate::installed::starts_arm_entries`]); an m1n1 named explicitly
+/// (--m1n1, --index) that can't is refused rather than passed over.
+pub fn arm_m1n1(executor: &Executor, board: &str, ecid: Option<&str>, purpose: ArmUse) -> Result<Option<(Vec<u8>, String)>> {
+    use crate::installed;
+    let catalog = Catalog::open(&executor.data()?)?;
+    let board = catalog.board(board)?;
+    let chip = catalog.board_chip(&board)?;
+    if chip.image_format != "img3" {
+        return Ok(None);
+    }
+    let starts = |m1n1: &[u8]| purpose == ArmUse::Install || installed::starts_arm_entries(m1n1);
+    let predates = "its boot manager predates 32-bit entries (it lists them as \"architecture is not aa64\")";
+    let chosen = |m1n1: Vec<u8>, from: String| {
+        eprintln!("{} ibss: m1n1 for {}: {from}", crate::install::stamp(), board.name);
+        *CHOSEN.lock().expect("chosen m1n1") = Some(from.clone());
+        Ok(Some((m1n1, from)))
+    };
+    if let Some(given) = executor.given_m1n1()? {
+        if !starts(&given) {
+            return Err(Error::new(Code::InvalidInput, format!("the m1n1 given with --m1n1 can't start the installed system: {predates}"))
+                .hint("give a build with 32-bit boot entries (OrchardLinux/m1n1 \"bls: accept the 32-bit build's own architecture\"), or leave --m1n1 out"));
+        }
+        return chosen(given, "the one given with --m1n1".into());
+    }
+    if executor.has_index() {
+        if let Some(release) = crate::chain::release_m1n1_armv7(executor, &board.name)? {
+            if !starts(&release) {
+                return Err(Error::new(Code::InvalidInput, format!("the release's m1n1 can't start the installed system: {predates}")).hint("launch with a newer release (--index), or leave --index out"));
+            }
+            if let Some(ecid) = ecid {
+                if let Err(e) = installed::remember(executor.cache(), ecid, &board.name, &release, &executor.index()) {
+                    eprintln!("{} ibss: the release's m1n1 was not kept for this device: {e}", crate::install::stamp());
+                }
+            }
+            return chosen(release, "the release's build".into());
+        }
+    }
+    if purpose == ArmUse::Launch {
+        if let Some((kept, index)) = ecid.and_then(|ecid| installed::remembered(executor.cache(), ecid, &board.name)) {
+            return chosen(kept, format!("the build kept for this device from {}", if index.is_empty() { "its release" } else { &index }));
+        }
+        if let Some((downloaded, path)) = installed::downloaded(executor.cache(), &board.name) {
+            return chosen(downloaded, format!("the newest downloaded release build ({})", path.display()));
+        }
+    }
+    let store = Store::open(Some(executor.cache()))?;
+    let why = match published_arm_m1n1(&store, &board, &chip) {
+        Ok(published) if starts(&published) => return chosen(published, "Orchard's published build".into()),
+        Ok(_) => format!("Orchard's published m1n1 for the {} can't start it yet: {predates}", board.display_name),
+        Err(e) if purpose == ArmUse::Install => return Err(e),
+        Err(e) => e.to_string(),
+    };
+    Err(Error::new(Code::NotFound, format!("no m1n1 here starts the system installed on the {}. {why}", board.display_name))
+        .hint("launch once with the release the system came from: orchard launch --index SOURCE (its index.toml or URL); later launches keep its m1n1"))
+}
+
+/// Whether a run on the 32-bit `board` has an m1n1 that starts on it (and,
+/// for a launch, starts the installed system): checked, and kept in the
+/// cache, before the device leaves iOS for kDFU, so a run that can't go on
+/// stops with the phone still in iOS.
+pub fn arm_m1n1_ready(executor: &Executor, board: &str, ecid: Option<&str>, purpose: ArmUse) -> Result<()> {
+    arm_m1n1(executor, board, ecid, purpose).map(drop)
+}
+
+/// Orchard's published 32-bit m1n1 for `board`: the board's own build,
+/// from the newest build's record where the one kept here predates it; the
+/// generic build where none is published for the board, and on a chip that
+/// needs the board's own build (`board`, the A6), only a generic build that
+/// arms the chip's watchdog itself.
+fn published_arm_m1n1(store: &Store, board: &Board, chip: &Chip) -> Result<Vec<u8>> {
+    let names = arm_m1n1_files(&board.name);
+    let own = |record: &loaders::Record| loaders::file(store, record, "m1n1", &names[0]).ok();
+    let mut record = loaders::resolve(store).ok();
+    let mut found = record.as_ref().and_then(own);
+    if found.is_none() {
+        if let Ok(newer) = loaders::update(store) {
+            found = own(&newer);
+            record = Some(newer);
+        }
+    }
+    if let Some(m1n1) = found {
+        return Ok(m1n1);
+    }
+    if chip.m1n1 == "board" {
+        let generic = record.as_ref().and_then(|record| loaders::file(store, record, "m1n1", &names[1]).ok());
+        return generic_on_board_chip(generic, &board.display_name, &chip.name, &names[0]);
+    }
+    let record = record.ok_or_else(|| Error::new(Code::NotFound, "Orchard's published builds can't be read"))?;
+    loaders::file(store, &record, "m1n1", &names[1])
+}
+
+/// On a chip that needs the board's own build, where Orchard publishes none:
+/// the generic build if it arms the chip's watchdog itself, else the
+/// refusal that asks for the board's build.
+fn generic_on_board_chip(generic: Option<Vec<u8>>, board: &str, chip: &str, own: &str) -> Result<Vec<u8>> {
+    match generic {
+        Some(m1n1) if arms_chip_watchdog(&m1n1) => Ok(m1n1),
+        _ => Err(Error::new(Code::NotFound, format!("Orchard publishes no m1n1 for the {board} yet, and the generic 32-bit build doesn't start on the {chip}"))
+            .hint(format!("give the board's build with --m1n1 FILE ({own}), or launch with the release the system came from: --index SOURCE"))),
+    }
+}
+
+/// Whether a generic 32-bit m1n1 arms the watchdog by the chip-id it reads
+/// from the ADT (OrchardLinux/m1n1 "arm32: wdt: Arm the S5L8950X watchdog
+/// from its chip-id"). The A6's iBEC leaves the watchdog off for bootx, and
+/// at an address the ADT gives only later, so only a build that arms it
+/// itself starts there and hands it on to Linux. That code prints this line
+/// when it arms it and is compiled in exactly when the line is: a build
+/// before it, or one whose watchdog is fixed when it is built
+/// (`A32_EARLY_WDT_SECS`), doesn't carry it. Published builds name no m1n1
+/// commit, so the build's own line is the signal; a reworded line makes
+/// this refuse, never start a build without the watchdog.
+fn arms_chip_watchdog(m1n1: &[u8]) -> bool {
+    const LINE: &[u8] = b"WDT armed for chip 0x";
+    m1n1.windows(LINE.len()).any(|w| w == LINE)
+}
+
+fn arm_m1n1_files(board: &str) -> [String; 2] {
+    [format!("m1n1-armv7-{board}.macho"), "m1n1-armv7.macho".to_owned()]
+}
+
 /// On a 32-bit board: starts the patched iBSS and sends the patched iBEC of
 /// `images`, then returns the iBEC in recovery mode. From a boot ROM that
-/// checkm8 from a Pico entered, the iBSS is started and the iBEC goes
-/// encrypted as the firmware's own is; in kDFU the iBSS runs already and
+/// checkm8 from a Pico entered, the iBSS is started and the iBEC goes as the
+/// firmware's own is, encrypted or not; in kDFU the iBSS runs already and
 /// the device's key is off, so the iBEC goes unencrypted. The pauses are
 /// Project Cascadia's (`devices/a5/tools/flash.sh`).
 pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Images, say: &mut dyn FnMut(&str)) -> Result<Box<dyn orchard_device::host::RecoveryMode>> {
@@ -502,6 +758,8 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
     let kdfu = session.device().identity.pwned.is_none();
     match session.device().identity.pwned.clone().as_deref() {
         Some("checkm8") => {
+            // Found before the iBSS starts: nothing is sent without it.
+            let ibec = checkm8_ibec(images)?;
             say("Starting the patched iBSS on the entered boot ROM");
             let mut dfu = session.dfu()?;
             dfu.start_pwned(Pwned::Checkm8, pack::file(images, "ibss.raw")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
@@ -513,7 +771,7 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
             }
             say("Sending the patched iBEC");
             let mut dfu = session.dfu()?;
-            dfu.send(pack::file(images, "ibec.encrypted.img3")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+            dfu.send(ibec, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
         }
         // DFU mode without a mark: kDFU, where the iBSS runs already. An
         // untouched boot ROM looks the same and refuses the upload.
@@ -542,5 +800,120 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
             Err(e) if e.code == Code::Usb && Instant::now() < opening => std::thread::sleep(Duration::from_millis(200)),
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn images(names: &[&str]) -> boot_firmware::Images {
+        names.iter().map(|name| ((*name).to_owned(), name.as_bytes().to_vec())).collect()
+    }
+
+    #[test]
+    fn an_entered_boot_rom_takes_the_ibec_as_the_firmware_has_it() {
+        let encrypted = images(&["ibss.raw", "ibec.plain.img3", "ibec.encrypted.img3"]);
+        assert_eq!(checkm8_ibec(&encrypted).unwrap(), b"ibec.encrypted.img3");
+        let unencrypted = images(&["ibss.raw", "ibec.plain.img3"]);
+        assert_eq!(checkm8_ibec(&unencrypted).unwrap(), b"ibec.plain.img3");
+        assert!(checkm8_ibec(&images(&["ibss.raw"])).is_err());
+    }
+
+    fn usb_error(kind: orchard_usb::Kind) -> orchard_usb::Error {
+        orchard_usb::Error { action: "DFU clear status", kind, detail: "test".into() }
+    }
+
+    #[test]
+    fn only_an_unexplained_clear_error_is_checked_for_idle() {
+        use orchard_usb::Kind;
+        assert_eq!(after_clear(&Ok(())), AfterClear::Reset);
+        assert_eq!(after_clear(&Err(usb_error(Kind::Disconnected))), AfterClear::NewSession);
+        assert_eq!(after_clear(&Err(usb_error(Kind::Fault))), AfterClear::NewSession);
+        // IOKit's 0xe00002ed (not responding) on an Intel Mac arrives as Other.
+        assert_eq!(after_clear(&Err(usb_error(Kind::Other))), AfterClear::CheckIdle);
+    }
+
+    struct Reads(std::result::Result<orchard_usb::dfu::Status, orchard_usb::Error>);
+
+    impl DfuMode for Reads {
+        fn status(&mut self, _: Duration) -> std::result::Result<orchard_usb::dfu::Status, orchard_usb::Error> {
+            self.0.clone()
+        }
+        fn clear_status(&mut self, _: Duration) -> std::result::Result<(), orchard_usb::Error> {
+            unreachable!("the check only reads the status")
+        }
+        fn abort(&mut self, _: Duration) -> std::result::Result<(), orchard_usb::Error> {
+            unreachable!("the check only reads the status")
+        }
+        fn reset(&mut self) -> std::result::Result<(), orchard_usb::Error> {
+            unreachable!("the check only reads the status")
+        }
+        fn send(&mut self, _: &[u8], _: Duration) -> std::result::Result<(), orchard_usb::Error> {
+            unreachable!("the check only reads the status")
+        }
+        fn start_pwned(&mut self, _: Pwned, _: &[u8], _: Duration) -> std::result::Result<Sent, orchard_usb::Error> {
+            unreachable!("the check only reads the status")
+        }
+    }
+
+    fn status(status: u8, state: u8) -> Reads {
+        Reads(Ok(orchard_usb::dfu::Status { status, state, state_name: "test", poll_timeout_ms: 0 }))
+    }
+
+    #[test]
+    fn only_ok_and_dfu_idle_reads_idle() {
+        let t = Duration::from_secs(1);
+        assert!(reads_idle(&mut status(0, 2), t));
+        assert!(!reads_idle(&mut status(0, 5), t), "dfuDNLOAD-IDLE");
+        assert!(!reads_idle(&mut status(0, 10), t), "dfuERROR");
+        assert!(!reads_idle(&mut status(14, 2), t), "an error status");
+        assert!(!reads_idle(&mut Reads(Err(usb_error(orchard_usb::Kind::Other))), t));
+    }
+
+    #[test]
+    fn a_board_specific_armv7_loader_precedes_the_generic_fallback() {
+        assert_eq!(arm_m1n1_files("n42"), ["m1n1-armv7-n42.macho", "m1n1-armv7.macho"]);
+    }
+
+    /// A generic build with the chip-id watchdog: the line its
+    /// `wdt_early_init()` prints, amid the rest of the Mach-O.
+    fn with_chip_watchdog() -> Vec<u8> {
+        let mut m1n1 = b"\xce\xfa\xed\xfe....architecture is not arm\0".to_vec();
+        m1n1.extend_from_slice(b"WDT armed for chip 0x%x: %u s (found CTRL 0x%x, counter %s)\n\0");
+        m1n1.extend_from_slice(b"WDT left armed (%u s window, now 0x%x ticks)\n\0");
+        m1n1
+    }
+
+    #[test]
+    fn the_a6_takes_the_generic_build_that_arms_its_watchdog() {
+        let generic = with_chip_watchdog();
+        let taken = generic_on_board_chip(Some(generic.clone()), "iPhone 5 (Global)", "A6", "m1n1-armv7-n42.macho").unwrap();
+        assert_eq!(taken, generic);
+    }
+
+    #[test]
+    fn the_a6_refuses_a_generic_build_without_the_chip_watchdog() {
+        let refused = |generic: Option<Vec<u8>>| generic_on_board_chip(generic, "iPhone 5 (Global)", "A6", "m1n1-armv7-n42.macho").unwrap_err();
+        // Before the chip-id watchdog: the early watchdog only at build time.
+        let older = b"\xce\xfa\xed\xfe....WDT left armed (%d s from entry, now 0x%x ticks)\n\0".to_vec();
+        // The same code with the watchdog fixed at build time: its hand-over
+        // line, not the one that arms it by chip-id.
+        let fixed = b"\xce\xfa\xed\xfe....WDT left armed (%u s window, now 0x%x ticks)\n\0".to_vec();
+        for e in [refused(Some(older)), refused(Some(fixed)), refused(None)] {
+            assert_eq!(e.code, Code::NotFound);
+            assert_eq!(e.message, "Orchard publishes no m1n1 for the iPhone 5 (Global) yet, and the generic 32-bit build doesn't start on the A6");
+            assert_eq!(
+                e.hint.as_deref(),
+                Some("give the board's build with --m1n1 FILE (m1n1-armv7-n42.macho), or launch with the release the system came from: --index SOURCE")
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_chip_id_line_marks_the_watchdog() {
+        assert!(arms_chip_watchdog(&with_chip_watchdog()));
+        assert!(!arms_chip_watchdog(b"WDT armed for chip"));
+        assert!(!arms_chip_watchdog(b""));
     }
 }

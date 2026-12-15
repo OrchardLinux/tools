@@ -57,10 +57,18 @@ const SUFFIX: [u8; 12] = [
 
 /// The reply to a request that starts code, or that an exploit payload
 /// answers, can be lost: the device leaves or the payload does not answer.
+/// On Linux a device that leaves in the middle of the request can show as a
+/// broken transfer (EPROTO) rather than a disconnect, as usbliter8's boot
+/// request does on an iPhone XS Max while the iBSS starts.
 fn reply_may_be_lost<T>(reply: Result<T, Fault>) -> Result<Sent, Fault> {
     match reply {
         Ok(_) => Ok(Sent::Acknowledged),
-        Err(e) if matches!(e.kind, Kind::Timeout | Kind::Stall | Kind::Disconnected) => {
+        Err(e)
+            if matches!(
+                e.kind,
+                Kind::Timeout | Kind::Stall | Kind::Disconnected | Kind::Fault
+            ) =>
+        {
             Ok(Sent::Unconfirmed)
         }
         Err(e) => Err(e),
@@ -149,6 +157,21 @@ impl Dfu {
     pub fn send(&mut self, image: &[u8], timeout: Duration) -> Result<(), Error> {
         self.send_image(image, &Deadline::after(timeout))
             .during("DFU send")
+    }
+
+    /// The first part of [`Dfu::send`] alone: the image's blocks with the
+    /// DFU suffix, each taken by the device (a DNLOAD, then GETSTATUS until
+    /// it has the block). The device's state is not asked first, and nothing
+    /// follows. Returns the number the closing request takes.
+    pub fn send_blocks(&mut self, image: &[u8], timeout: Duration) -> Result<u16, Error> {
+        self.blocks(image, &Deadline::after(timeout)).during("DFU blocks")
+    }
+
+    /// The second part alone: the empty block numbered `closing` that ends
+    /// the upload, and the two status reads after it. No reset follows; the
+    /// boot ROM runs the image when it gets one.
+    pub fn finish_upload(&mut self, closing: u16, timeout: Duration) -> Result<Status, Error> {
+        self.close(closing, &Deadline::after(timeout)).during("DFU upload end")
     }
 
     /// Uploads a raw image and asks the exploit payload to start it. The
@@ -269,12 +292,6 @@ impl Dfu {
         if image.is_empty() {
             return Err(Fault::invalid("the image is empty"));
         }
-        let blocks = image.chunks(BLOCK).count();
-        // Block numbers are 16 bits, and the closing request takes one more.
-        let Ok(closing) = u16::try_from(blocks) else {
-            return Err(Fault::invalid("the image is too large for DFU"));
-        };
-
         let state = self
             .usb
             .control_in(class(GETSTATE, 0), 1, deadline.left()?)?;
@@ -288,6 +305,21 @@ impl Dfu {
             }
             _ => return Err(Fault::unexpected("GETSTATE returned no state")),
         }
+        let closing = self.blocks(image, deadline)?;
+        self.close(closing, deadline)?;
+        self.usb.reset()
+    }
+
+    /// The image's blocks with the DFU suffix; the closing request's number.
+    fn blocks(&mut self, image: &[u8], deadline: &Deadline) -> Result<u16, Fault> {
+        if image.is_empty() {
+            return Err(Fault::invalid("the image is empty"));
+        }
+        let blocks = image.chunks(BLOCK).count();
+        // Block numbers are 16 bits, and the closing request takes one more.
+        let Ok(closing) = u16::try_from(blocks) else {
+            return Err(Fault::invalid("the image is too large for DFU"));
+        };
 
         let mut crc = crc32fast::Hasher::new();
         crc.update(image);
@@ -310,12 +342,15 @@ impl Dfu {
             }
         }
 
+        Ok(closing)
+    }
+
+    /// The empty block that ends an upload, and two status reads.
+    fn close(&mut self, closing: u16, deadline: &Deadline) -> Result<Status, Fault> {
         self.usb
             .control_out(class(DNLOAD, closing), &[], deadline.left()?)?;
-        for _ in 0..2 {
-            self.good_status(deadline)?;
-        }
-        self.usb.reset()
+        self.good_status(deadline)?;
+        self.good_status(deadline)
     }
 
     /// One DNLOAD, then GETSTATUS until the device has taken the block.
@@ -546,7 +581,7 @@ mod tests {
 
     #[test]
     fn only_transfer_failures_can_be_unconfirmed() {
-        for kind in [Kind::Timeout, Kind::Stall, Kind::Disconnected] {
+        for kind in [Kind::Timeout, Kind::Stall, Kind::Disconnected, Kind::Fault] {
             assert_eq!(
                 reply_may_be_lost::<()>(Err(Fault::new(kind, "test"))).unwrap(),
                 Sent::Unconfirmed

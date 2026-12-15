@@ -11,15 +11,29 @@ curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/instal
 orchard update
 ```
 
-The script puts `orchard` into `~/.local/bin` (`ORCHARD_BIN` names another
-directory). It takes the file for this computer from the latest release
-(`sh -s -- --nightly`: the newest build of main that passed its tests), checks
-it against the published checksums, and replaces an older one in one step. On
+The script installs Orchard, the one app: its window is the installer and
+the launcher (`orchard app`), and it is the command line. On macOS
+`Orchard.app` goes into `~/Applications` and `~/.local/bin/orchard` is a link
+to its program; on Linux with a display, the program is `~/.local/bin/orchard`,
+with a desktop entry and icons in `~/.local/share`. `sh -s -- --cli`, and
+Linux without a display, install `orchard`, the command line on its own,
+into `~/.local/bin` instead (`ORCHARD_BIN` names another directory). It
+takes the files for this computer from the latest release (`sh -s --
+--dev`: the newest build of main that passed its tests), checks them
+against the published checksums, and replaces an older install in one step.
+What the earlier installers left (`Orchard Installer.app`, a stamped
+`Install <system>.app`, `orchard-launcher`) is removed. `--system NAME
+[--channel stable|edge]` then installs that system: in the window, or with
+`--cli` in the terminal (`orchard install NAME`); a distribution's own
+install.sh passes it. On
 Linux it then runs `orchard setup --ask usbmuxd`: what installing on a device
 needs from this computer, installed with the system's package manager (apt,
 dnf, pacman, zypper, apk or xbps) only after you say yes; without a terminal
 it says the command instead. `orchard update` follows releases the same way
-(`--nightly`: main).
+(`--dev`: main), and replaces what it runs in: the whole `Orchard.app`,
+the Linux app's program with its desktop entry and icons, or the command
+line on its own. Orchard's window looks for a newer release each time it
+opens and puts it in place for the next start.
 macOS (Apple Silicon and Intel) and Linux (x86_64 and aarch64).
 
 In WSL, Windows hands a device over only through
@@ -94,7 +108,7 @@ it runs it. Without a name it only shows what `doctor` shows.
 
 | Name | Does |
 | --- | --- |
-| `usb` | installs the udev rule (`/etc/udev/rules.d/70-orchard-installer.rules`) and has udev apply it; asks for your password (a window in a desktop session, else `sudo`). Reconnect a device that is plugged in |
+| `usb` | installs the udev rule (`/etc/udev/rules.d/60-orchard-installer.rules`, which replaces an older `70-orchard-installer.rules`) and has udev apply it; asks for your password (a window in a desktop session, else `sudo`). Reconnect a device that is plugged in |
 | `usbipd` (WSL) | installs usbipd-win with `winget.exe install usbipd` when it is missing, then shares every USB identity of the device with WSL (one Windows administrator prompt) and attaches a device that is plugged in |
 | `python`, `git`, `podman` | installs the package: with glu, else Homebrew, on macOS; with apt, dnf or pacman through `sudo` on Linux |
 | `podman`, on macOS | also creates its VM if there is none, and starts it |

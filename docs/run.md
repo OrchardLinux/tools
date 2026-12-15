@@ -10,10 +10,10 @@ RAM on the device in DFU mode. Nothing is installed.
 
 DIRECTORY can also be the name of one of orchard's examples:
 `orchard run hardware-check` builds and boots `examples/hardware-check` of the
-recipes in use (the newest nightly's, or `--data`'s), with no checkout. A name
+recipes in use (the newest dev build's, or `--data`'s), with no checkout. A name
 is a word without a `/`; a directory of that name here wins, and the first
 line says which one is used. The example's build stays in the cached copy of
-the nightly and goes when that copy is replaced. An unknown name lists the
+the dev build and goes when that copy is replaced. An unknown name lists the
 examples. `orchard build NAME` builds one the same way.
 
 The device is started by its boot route
@@ -27,6 +27,7 @@ m1n1's proxy once it runs; `--proxy` asks for that way whatever the size.
 | --- | --- |
 | boot the last build as it is | `--no-build` |
 | build the project with a kernel tree of your own | `--kernel DIR`, as for `build` |
+| build a distribution with a Mesa tree of your own | `--mesa DIR`, as for `build` |
 | boot files of your own | `--kernel FILE --dtb D… --initramfs I [--bootargs "…"]`: nothing is built |
 | start m1n1 alone and leave it waiting on USB | `--bare` |
 | use a local m1n1 | `--m1n1 FILE`: the plain build for palera1n and checkra1n, the Mach-O build for ibss |

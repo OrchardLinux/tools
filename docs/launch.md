@@ -9,16 +9,49 @@ launcher) does. The device is taken to m1n1, which reads the boot entries on
 the device's own boot partition and starts one.
 
 - **One system installed**: it starts.
-- **Several**: they are listed, the default under the mark. ↑ and ↓ (or j
-  and k) move the mark and Enter starts that system; a number starts that
-  row; Esc or q leaves without starting. Without a terminal the default
-  starts.
-- `--list` prints the systems (id, title, kernel, which is the default) and
-  starts nothing. The device stays in m1n1; to start a system, put it in DFU
-  mode again.
+- **Several**: the default (the one m1n1 starts by itself) starts, with no
+  menu. Only where none is the default they are listed: ↑ and ↓ (or j and
+  k) move the mark and Enter starts that system; a number starts that row;
+  Esc or q leaves without starting. Without a terminal the first starts.
+  Each row names the system once: its title, with the word of its kernel
+  release that tells it apart from an entry of the same title (a kernel
+  `orchard kernel add` put there: "Omarchy A dev-flip2"), then the release,
+  then "(default)". Rows fit the terminal's width (COLUMNS, else the
+  terminal's own, else 80): a long release is cut in the middle with "…".
+- `--list` prints the systems (id, name, kernel where the id doesn't carry
+  it, which is the default) and starts nothing. The device stays in m1n1.
+- `--from-proxy` uses an already connected m1n1. Run `orchard launch --from-proxy --list`, then
+  `orchard launch --from-proxy --entry ID` to start the chosen entry in the same session.
+  With `--m1n1 FILE` or `--index SOURCE` the device restarts into iOS and
+  starts again with that m1n1.
 - `--entry ID` starts exactly that entry. An unknown id ends the run with
   exit status 2.
 - **Nothing installed**: exit status 6.
+- **More than one Apple device on USB** and none named with `--ecid` or
+  `--location`: before it touches or holds any, the run lists them all, in
+  whatever state each is (iOS, DFU or kDFU, recovery, Pongo, m1n1, a
+  running system), and ends with exit status 5: it can't know which one is
+  meant. Name it with `--ecid` (`orchard devices` lists them) or unplug the
+  others. With one device the run is for that one alone, at its USB port, as
+  with `--location`: a device that shows up or changes state elsewhere while
+  it runs is neither taken nor waited for.
+- **None of the entries can start** (each has a problem, such as an m1n1
+  that predates 32-bit entries): the run says each entry's problem and which
+  m1n1 read them.
+- **Waiting in m1n1's proxy** (where an earlier start ended): a plain launch
+  goes on from it when the m1n1 that runs can start the entry; otherwise it
+  restarts the device into iOS and goes on from there.
+- **The installed system runs already**: a plain launch says so and ends
+  (status 0). With `--entry ID` or `--list` it restarts the system straight
+  into recovery mode, as `orchard dfu enter` does (iBoot's auto-boot off
+  over SSH with `sudo -n`, then a restart), and goes on from there. Where
+  that can't be done (no SSH, sudo wants a password, the kernel keeps
+  iBoot's settings read-only) it says why, shows the button steps and goes
+  on as soon as the device is in recovery or DFU mode.
+- Whenever m1n1 came up and the start can't go on, the device restarts into
+  its own system rather than waiting in the proxy. On a board entered by
+  kDFU a failed start ends the run with the reason (status 6), the phone
+  taken back to iOS where it waits in m1n1 or recovery mode.
 
 The run ends when the start command is out; the system continues on the
 device by itself.
@@ -28,7 +61,21 @@ how the device is entered are the same as for
 [install](install.md#finding-the-device), with `--palera1n-version` and
 `--port-reset`:
 `--boot ROUTE`, with `--ibss`, `--palera1n` and `--checkra1n` as its short
-forms here, where a route can only mean the boot route.
+forms here, where a route can only mean the boot route. A board entered by
+kDFU is taken there from its own iOS
+([install](install.md#kdfu-from-the-devices-own-ios)), with `--no-kloader`,
+`--kloader`, `--ios-key`, `--ios-password-file` and `--ios-password`
+(`--ios-resize` only matters to install).
+A 32-bit board starts the m1n1 of the release its system came from, and
+only a build that starts the system's 32-bit entries (`architecture arm`).
+The choice is made while the phone is still in iOS: where there is none,
+the run ends there with the reason. In order:
+`--m1n1 FILE`; the release's, with `--index SOURCE` (as install's SOURCE);
+the one kept for this device by its last install or `--index` launch
+(`<cache>/private/installed/<ecid>/`); the newest release build for the
+board this computer downloaded; Orchard's published build for the board.
+An m1n1 named with `--m1n1` or `--index` that can't start 32-bit entries
+is refused, not passed over.
 That includes the guided run from recovery mode in a terminal, and the
 usual DFU steps without one.
 `--wait SECONDS` and `--log FILE` too.
@@ -66,3 +113,31 @@ must be in DFU mode; `--wait SECONDS` waits for it.
   does; the disk file's hook has not run on one.
 
 Events and exit statuses: [reference.md](reference.md#install-and-launch).
+
+## Development kernels
+
+```sh
+orchard kernel add --kernel arch/arm/boot/zImage --modules out/lib/modules/RELEASE
+orchard launch --entry dev-TOKEN-RELEASE
+orchard kernel remove RELEASE
+```
+
+puts a kernel you built beside the installed system's own, over SSH as the
+user the install let this computer sign in as (`--user`, `--host` as for
+`orchard shell`); sudo asks for that user's password at a terminal.
+Without one (a script, `--json`), give it with `--password-file FILE`
+(`-` for stdin), never on the command line; if sudo refuses, its reason is
+in the error. Its entry, `dev-TOKEN-RELEASE`, titled the system's title and a
+short word from the kernel's own release part (`Omarchy A dev-flip2`), takes the system's own initrd
+and device tree unless `--initrd` or `--dtb` give others, and the system's
+kernel arguments with `--options ARGS` after them. The device tree keeps
+the board's file name (`t8010-j71b.dtb`), whichever file `--dtb` names, and
+the entry is checked against m1n1's rules before `kernel add` reports it,
+so `orchard launch --entry` finds it. The system's own entry stays the
+default: a plain `orchard launch`, or a restart, starts it as before. The
+entry stays out of the system's kernel updates (`boot-entries sync`), and
+its modules directory is marked as its own: a release the system installed
+itself, and the running one, are refused. `orchard kernel list` lists them.
+A system an older installer made, without `/etc/orchard/boot-entry`, is
+found by its entry on the boot partition, and the file is written from it
+once, as `boot-entries` does.

@@ -106,6 +106,8 @@ pub struct TextInput {
     /// Focused when last drawn: gaining focus starts the caret solid.
     was_focused: bool,
     digits: Option<usize>,
+    /// The colour of what is typed: the installer's, unless `ink` gave another.
+    ink: u32,
     content: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
@@ -125,6 +127,7 @@ impl TextInput {
             blink_from: std::time::Instant::now(),
             was_focused: false,
             digits,
+            ink: SUBTITLE,
             content: SharedString::default(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -138,6 +141,31 @@ impl TextInput {
 
     pub fn text(&self) -> SharedString {
         self.content.clone()
+    }
+
+    /// With what is typed in `color` (a field on another background than
+    /// the installer's).
+    pub fn ink(mut self, color: u32) -> TextInput {
+        self.ink = color;
+        self
+    }
+
+    /// Puts `text` into the field, the caret after it.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_owned().into();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    /// Empties the field.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.content = SharedString::default();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
     }
 
     /// Whether the text shows as bullets.
@@ -817,7 +845,7 @@ impl Render for TextInput {
             .line_height(px(20.))
             .text_size(px(13.))
             .font_family(MONO)
-            .text_color(c(SUBTITLE))
+            .text_color(c(self.ink))
             .child(div().h(px(20.)).w_full().child(TextElement { input: cx.entity() }))
     }
 }

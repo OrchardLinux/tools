@@ -18,6 +18,9 @@ final class RootViewController: UIViewController {
 
     private let scroll = UIScrollView()
     private let content = UIView()
+    /// The room above the footer, which the column is centred in. The footer is part of
+    /// the content: at the bottom where there is room, after the column where there isn't.
+    private let area = UIView()
     private let footer = text("Orchard Installer", Theme.mono(12), Theme.comment, lines: 1)
     private var footerHeight: NSLayoutConstraint!
     private var footerCenter: NSLayoutConstraint!
@@ -67,21 +70,30 @@ final class RootViewController: UIViewController {
         scroll.keyboardDismissMode = .interactive
         scroll.indicatorStyle = .white
         scroll.contentInsetAdjustmentBehavior = .never
-        for child in [scroll, footer] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
         content.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(content)
-        footerHeight = scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -72)
-        footerCenter = footer.centerYAnchor.constraint(equalTo: view.bottomAnchor, constant: -36)
+        for child in [area, footer] { child.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(child) }
+        // As high as the screen, unless the column needs more: then it scrolls.
+        let fit = content.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
+        fit.priority = .defaultLow
+        footerHeight = area.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -72)
+        footerCenter = footer.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -36)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            footerHeight, footerCenter, footer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            area.topAnchor.constraint(equalTo: content.topAnchor),
+            area.leadingAnchor.constraint(equalTo: content.leadingAnchor), area.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            footerHeight, footerCenter, footer.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
             content.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
             content.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
             content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
             content.heightAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.heightAnchor),
+            fit,
         ])
         let tap = UITapGestureRecognizer(target: self, action: #selector(backgroundTapped))
         tap.cancelsTouchesInView = false
@@ -254,10 +266,10 @@ final class RootViewController: UIViewController {
         // The group is centred between the status bar and the footer and never stretched; a taller one scrolls.
         NSLayoutConstraint.activate([
             column.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            column.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            column.centerYAnchor.constraint(equalTo: area.centerYAnchor),
             column.widthAnchor.constraint(equalToConstant: metrics.column),
-            column.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 24),
-            column.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -24),
+            column.topAnchor.constraint(greaterThanOrEqualTo: area.topAnchor, constant: 24),
+            column.bottomAnchor.constraint(lessThanOrEqualTo: area.bottomAnchor, constant: -24),
         ])
         self.column = column
         if current?.screen == "account" { refreshAccount() }
@@ -276,6 +288,7 @@ final class RootViewController: UIViewController {
         case "installing"?: return installing()
         case "installed"?: return installed()
         case "failed"?: return failed()
+        case "split_stopped"?: return splitStopped()
         // Until the helper answers, and while it can't be reached: the welcome, still checking.
         default: return welcome()
         }
@@ -470,13 +483,17 @@ final class RootViewController: UIViewController {
         guard let state = splitState(), let storage = current?.storage, !state.short else { return }
         if state.keeps { send("keep"); return }
         let split = { [weak self] in self?.send("split", ["ios_bytes": state.selected]); return }
+        // TODO(space-confirm): where state.selected is above the split view's
+        // recommended_max_ios_bytes, the system gets less than its release
+        // recommends: ask first ("less than the recommended …, install
+        // anyway?") once Henrik approves that screen's design. It never refuses.
         guard state.replaces else { split(); return }
         // I1.7
         openDialog(title: "Before splitting", body: "The partitions after \(os) are erased, and \(system) gets their space.",
                    partitions: storage.outside, action: "Split storage", confirm: split)
     }
 
-    /// I2.1 and I2.2
+    /// I2.1, I2.1b and I2.2
     private func splitting() -> [UIView] {
         let m = metrics
         guard let splitting = current?.splitting else { return [] }
@@ -499,13 +516,18 @@ final class RootViewController: UIViewController {
         var line = status(short: m.size == .pod)
         let width = (line as NSString).size(withAttributes: [.font: Theme.mono(m.monoSize)]).width
         if width + 14 > m.column { line = status(short: true) }
-        // The design's "This can take around 30 minutes." is left out: the app doesn't know how long.
+        let shrinking = "\(os) is shrinking to \(Capacity.text(splitting.targetIosBytes))."
         let subtitle = reconnecting ? "This app lost touch with the split for a moment. The split keeps going on its own."
-                                    : "\(os) is shrinking to \(Capacity.text(splitting.targetIosBytes))."
+                                    : splitting.continuing == true ? "Continuing after a restart: " + shrinking : shrinking
         let tint = reconnecting ? Theme.yellow : Theme.blue
+        // I2.1b: how far the shrink has got, once the engine measured it.
+        let bar = splitting.progress.map {
+            progress(m, fraction: CGFloat($0.releasedFraction), running: CGFloat($0.runningFraction), label: $0.released, percent: "\($0.percent)%")
+        }
         return [
             badge(m, tint: tint, fill: 0.08, Spinner()),
             header(m, title: "Splitting the storage", subtitle: subtitle, centered: true),
+        ] + (bar.map { [$0] } ?? []) + [
             stepList(m, splitting.steps, reconnecting: reconnecting),
             liveness(m, line, dot: reconnecting ? Theme.yellow : Theme.green),
             notice(m, icon: .plugZap, head: "Keep your \(kind) charging and leave it alone",
@@ -617,6 +639,22 @@ final class RootViewController: UIViewController {
         let share = button("Share log", style: .secondary) { [weak self] in self?.shareLog() }
         shareButton = share
         blocks.append(actions(m, [button("Try again") { [weak self] in self?.send("retry") }, share], centered: true))
+        if let error = error { blocks.append(text(error, Theme.sans(m.noteSize), Theme.red, line: 1.45, align: .center)) }
+        return blocks
+    }
+
+    /// I2.5: the device restarted twice at one step of the shrink; the installer stopped.
+    private func splitStopped() -> [UIView] {
+        let m = metrics
+        guard let stopped = current?.splitStopped else { return [] }
+        var blocks: [UIView] = [badge(m, tint: Theme.red, fill: 0.12, Icon.circleAlert.view(m.badgeIcon, Theme.red)),
+                                header(m, title: "The storage couldn’t be split", subtitle: stopped.message, centered: true, titleColor: Theme.red)]
+        if let detail = stopped.detail, !detail.isEmpty {
+            blocks.append(text(detail, Theme.mono(m.pick(13, 12, 12)), Theme.text, line: 1.5, align: .center))
+        }
+        let share = button("Share log") { [weak self] in self?.shareLog() }
+        shareButton = share
+        blocks.append(actions(m, [share], centered: true))
         if let error = error { blocks.append(text(error, Theme.sans(m.noteSize), Theme.red, line: 1.45, align: .center)) }
         return blocks
     }

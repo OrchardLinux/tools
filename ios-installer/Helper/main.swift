@@ -54,8 +54,20 @@ final class Resizer: @unchecked Sendable {
     /// The storage and the split, as the resize engine has them, to the
     /// installer's engine.
     func report() {
-        guard let snapshot = try? engine.snapshot(), let data = try? JSONEncoder().encode(snapshot),
-              let text = String(data: data, encoding: .utf8) else { return }
+        guard let snapshot = try? engine.snapshot(), let data = try? JSONEncoder().encode(snapshot) else { return }
+        // The copy any computer reads over USB (../companion/Helper/SplitCopy.swift),
+        // rewritten as the operation changes; the engine reads it too (the
+        // restarts at a step, whether a restart interrupted the split).
+        // Not while the engine keeps the disk quiet (an APFS call in flight or the wait
+        // before one, tools#283): the worker writes the copy itself before its call.
+        if !engine.keepsDiskQuiet { SplitCopy.update(snapshot.operation, boot: DeviceEngine.bootIdentity()) }
+        var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if let copy = SplitCopy.read(), let copyData = try? JSONEncoder().encode(copy),
+           let copyObject = try? JSONSerialization.jsonObject(with: copyData) {
+            object["split"] = copyObject
+        }
+        guard let merged = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: merged, encoding: .utf8) else { return }
         text.withCString { oi_storage($0) }
     }
 
@@ -64,8 +76,10 @@ final class Resizer: @unchecked Sendable {
     func run() {
         Thread.detachNewThread { [self] in
             while true {
-                engine.refresh()
-                report()
+                autoreleasepool {
+                    engine.refresh()
+                    report()
+                }
                 Thread.sleep(forTimeInterval: 1)
             }
         }
@@ -174,21 +188,25 @@ final class Server: @unchecked Sendable {
         guard raf_peer_uid(fd, &uid) == 0, uid == mobileUID || uid == 0,
               uid == 0 || appExecutable.map({ raf_peer_is_executable(fd, $0) == 1 }) == true else { return }
         while let frame = try? LocalFrames.read(from: fd) {
-            let refused = { (message: String) in
-                (try? JSONSerialization.data(withJSONObject: ["error": ["message": message]])) ?? Data()
+            let keepOpen: Bool = autoreleasepool {
+                let refused = { (message: String) in
+                    (try? JSONSerialization.data(withJSONObject: ["error": ["message": message]])) ?? Data()
+                }
+                guard let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
+                      let given = object["token"] as? String, constantTimeEqual(given, token) else {
+                    try? LocalFrames.write(refused("Invalid helper credentials."), to: fd)
+                    return false
+                }
+                served.lock(); wasServed = true; served.unlock()
+                let answer: Data = String(decoding: frame, as: UTF8.self).withCString { request in
+                    guard let raw = oi_request(request) else { return refused("The installer did not answer.") }
+                    defer { oi_free(raw) }
+                    return Data(String(cString: raw).utf8)
+                }
+                do { try LocalFrames.write(answer, to: fd) } catch { return false }
+                return true
             }
-            guard let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
-                  let given = object["token"] as? String, constantTimeEqual(given, token) else {
-                try? LocalFrames.write(refused("Invalid helper credentials."), to: fd)
-                return
-            }
-            served.lock(); wasServed = true; served.unlock()
-            let answer: Data = String(decoding: frame, as: UTF8.self).withCString { request in
-                guard let raw = oi_request(request) else { return refused("The installer did not answer.") }
-                defer { oi_free(raw) }
-                return Data(String(cString: raw).utf8)
-            }
-            do { try LocalFrames.write(answer, to: fd) } catch { return }
+            if !keepOpen { return }
         }
     }
 }
@@ -202,7 +220,17 @@ do {
             throw ResizeError("Worker was not released by its supervising helper; no mutation was attempted.")
         }
         close(gate)
-        try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        // The engine wrote its journal before releasing this worker; the copy
+        // follows it before the APFS call, which may freeze the device, and the
+        // disk settles. Its line is logged after the call: the log is on that disk.
+        let settled = SplitCopy.beforeCall(journal: stateDirectory)
+        do {
+            try DeviceWorker.runFile(URL(fileURLWithPath: job))
+        } catch {
+            log("worker: " + settled)
+            throw error
+        }
+        log("worker: " + settled)
         exit(0)
     }
     guard geteuid() == 0 else { throw ResizeError("The installer's helper must run as root.") }
@@ -241,6 +269,8 @@ do {
         defer { oi_free(problem) }
         throw ResizeError(String(cString: problem))
     }
+    // A copy left running in another boot: the device restarted during that step.
+    SplitCopy.helperStarted(route: "inapp")
     let resizer = try Resizer(executable: executable)
     Resizer.shared = resizer
     let server = try Server(appExecutable: appExecutable)

@@ -8,6 +8,8 @@
     <key>com.apple.security.iokit-user-client-class</key>
     <!-- AppleKeyStoreUserClient: MobileKeyBag's first-unlock query (FirstUnlock). -->
     <array><string>AppleAPFSUserClient</string><string>AppleKeyStoreUserClient</string></array>
+    <!-- Removing iPadOS 12-14's system snapshot (fs_snapshot_delete), as resize-apfs's helper does. -->
+    <key>com.apple.private.vfs.snapshot</key><true/>
     <!-- Opening the companion app (LaunchServices, SpringBoard). -->
     <key>com.apple.springboard.launchapplications</key><true/>
     <key>com.apple.frontboard.launchapplications</key><true/>

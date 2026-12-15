@@ -135,6 +135,12 @@ impl BootManager {
         parse(&String::from_utf8_lossy(&text))
     }
 
+    /// Restarts the device ([`Proxy::reboot`]): where a start can't go on,
+    /// it goes back to its own system instead of waiting in the proxy.
+    pub fn reboot(&mut self) -> Result<(), Error> {
+        self.proxy.reboot()
+    }
+
     /// Loads the entry from storage and boots it; m1n1 answers before the
     /// jump. On failure it stays in the proxy, the reason on its console.
     pub fn start(&mut self, id: &str) -> Result<(), Error> {

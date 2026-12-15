@@ -2,7 +2,16 @@
 //! computer: a udev rule for every stage orchard and the windows talk to
 //! (DFU, recovery, Pongo, m1n1, and Orchard's own systems with their serial
 //! consoles), plus write access to the port's `disable` control of a device
-//! in DFU, for the USB port reset after checkm8 (replug.rs).
+//! in DFU, for the USB port reset after checkm8 (replug.rs). ModemManager
+//! and libmtp's mtp-probe are told to leave all of them alone.
+//!
+//! checkra1n 0.12.4 opens the device again the moment it comes back after
+//! the DFU abort (a new device number), and doesn't try again when it is
+//! refused (EACCES). The new node is root's until udev has run every rule
+//! for it, and libmtp's rule (69-libmtp.rules, on Arch and Fedora) first
+//! runs mtp-probe, which opens the device and reads its descriptors: on a
+//! slow computer checkra1n is refused every time (orchard#450). The rule
+//! therefore comes before libmtp's and turns that probe off.
 //!
 //! Installed with pkexec (a graphical password prompt) when there is a
 //! desktop session, else sudo. macOS needs none of this.
@@ -13,7 +22,10 @@ use orchard_cache::{Code, Error, Result};
 use std::path::Path;
 use std::process::Command;
 
-pub const RULES: &str = "/etc/udev/rules.d/70-orchard-installer.rules";
+pub const RULES: &str = "/etc/udev/rules.d/60-orchard-installer.rules";
+/// Where the rule was before it had to come before libmtp's: removed when
+/// the rule is installed.
+const OLD_RULES: &str = "/etc/udev/rules.d/70-orchard-installer.rules";
 const APPLE: u16 = 0x05ac;
 /// DFU, recovery, Pongo, and Orchard's systems: recovery, RAM, installed,
 /// install.
@@ -29,13 +41,54 @@ const INSTALLED: u16 = 0x1014;
 /// m1n1's proxy, which is a serial port too.
 const M1N1: (u16, u16) = (0x1209, 0x316d);
 const DFU: u16 = 0x1227;
+const RECOVERY: u16 = 0x1281;
+/// The kernel's driver that sets an Apple device's charge current
+/// (drivers/usb/misc/apple-mfi-fastcharge.c), by its name in sysfs.
+const FASTCHARGE: &str = "apple-mfi-fastcharge";
+/// `ORCHARD_FASTCHARGE_OFF=1`: the rule also takes that driver off a device
+/// in DFU or recovery mode.
+const FASTCHARGE_OFF: &str = "ORCHARD_FASTCHARGE_OFF";
+/// What tells ModemManager to leave a device alone.
+const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
+/// What tells libmtp's rule not to probe a device (mtp-probe).
+const MTP_NO_PROBE: &str = "ENV{MTP_NO_PROBE}=\"1\"";
+
+/// The installed rule, where it is now or where an older orchard put it.
+fn installed() -> Option<String> {
+    std::fs::read_to_string(RULES).or_else(|_| std::fs::read_to_string(OLD_RULES)).ok()
+}
+
+/// Whether the installed rule keeps ModemManager away from the device.
+pub fn keeps_modemmanager_away() -> bool {
+    installed().is_some_and(|rule| rule.contains(MM_IGNORE))
+}
+
+/// Whether the rule takes the fast-charge driver off: asked for now, or in
+/// the installed rule already (it stays until the rule is installed with
+/// `ORCHARD_FASTCHARGE_OFF=0`).
+fn fastcharge_off() -> bool {
+    match std::env::var(FASTCHARGE_OFF).ok().as_deref() {
+        Some("1") => true,
+        Some(_) => false,
+        None => installed().is_some_and(|rule| rule.contains(FASTCHARGE)),
+    }
+}
 
 /// The rule file for this group.
 pub fn rules(group: &str) -> Result<String> {
+    rules_with(group, fastcharge_off())
+}
+
+/// The rule file for this group, with or without the fast-charge line.
+fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
     if group.is_empty() || !group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err(Error::new(Code::InvalidInput, format!("unsupported group name: {group}")));
     }
-    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\"");
+    // ModemManager probes every new serial port as a modem: on Orchard's
+    // consoles and m1n1's proxy that garbles logins and proxy commands.
+    // mtp-probe holds up the access to a new node (see above), and talks to
+    // a boot ROM in the middle of the exploit.
+    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\", {MM_IGNORE}, {MTP_NO_PROBE}");
     let mut lines = vec!["# Orchard: the device's USB stages and m1n1, with their serial consoles, for the logged-in user.".to_owned()];
     let devices = PRODUCTS.iter().map(|product| (APPLE, *product, WITH_CONSOLE.contains(product))).chain([(M1N1.0, M1N1.1, true)]);
     for (vendor, product, console) in devices {
@@ -55,6 +108,17 @@ pub fn rules(group: &str) -> Result<String> {
         "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
          ATTR{{idProduct}}==\"{DFU:04x}\", RUN+=\"/bin/sh -c 'chgrp {group} /sys%p/port/disable && chmod g+w /sys%p/port/disable'\""
     ));
+    // Not by default: taking the driver off makes the kernel unconfigure
+    // the device (SET_CONFIGURATION 0), and what that does to a boot ROM
+    // mid-exploit is not known. For a computer where starts fail with the
+    // driver on the device, to try.
+    if fastcharge_off {
+        lines.push("# Takes the kernel's fast-charge driver off a device in DFU or recovery mode (ORCHARD_FASTCHARGE_OFF=1).".to_owned());
+        lines.push(format!(
+            "ACTION==\"bind\", SUBSYSTEM==\"usb\", DRIVER==\"{FASTCHARGE}\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
+             ATTR{{idProduct}}==\"{DFU:04x}|{RECOVERY:04x}\", RUN+=\"/bin/sh -c 'echo %k > /sys/bus/usb/drivers/{FASTCHARGE}/unbind'\""
+        ));
+    }
     Ok(lines.join("\n") + "\n")
 }
 
@@ -67,34 +131,69 @@ fn group() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Whether the rule still has to be installed: only on Linux, and only
-/// when the file isn't there exactly as this installer writes it.
+#[cfg(target_os = "linux")]
+fn uses_usb_rule(euid: libc::uid_t) -> bool {
+    // An elevated run must leave the regular user's rule alone, regardless
+    // of how the process was started.
+    euid != 0
+}
+
+/// Whether per-user udev rules apply to this process.
+pub fn current_user_uses_usb_rule() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        uses_usb_rule(unsafe { libc::geteuid() })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether this user needs the rule installed: only for non-root users on
+/// Linux, and only when the file differs from what this installer writes.
 pub fn needed() -> bool {
-    if !cfg!(target_os = "linux") {
+    if !current_user_uses_usb_rule() {
         return false;
     }
     match (group().and_then(|g| rules(&g)), std::fs::read_to_string(RULES)) {
-        (Ok(want), Ok(have)) => want != have,
+        (Ok(want), Ok(have)) => want != have || Path::new(OLD_RULES).exists(),
         _ => true,
     }
 }
 
-/// The command that installs `file` as the rule and makes udev apply it to
-/// devices already plugged in.
-fn script(file: &Path) -> String {
+/// TEXT as one single-quoted shell word.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The command that writes `text` to `target`, readable by everyone. The
+/// text travels in the command itself: no file of the user's for root's
+/// helper to read, which pkexec could not see in the user's temporary
+/// directory (orchard#510).
+fn write_command(text: &str, target: &Path) -> String {
+    let (new, target) = (quoted(&format!("{}.new", target.display())), quoted(&target.display().to_string()));
+    format!("umask 022 && printf '%s' {} > {new} && chmod 0644 {new} && mv -f {new} {target}", quoted(text))
+}
+
+/// The command that installs `text` as the rule, removes an older orchard's
+/// in its old place, and makes udev apply it to devices already plugged in.
+fn script(text: &str) -> String {
     format!(
-        "install -m 0644 '{}' '{RULES}' && udevadm control --reload-rules && \
+        "{} && rm -f {} && udevadm control --reload-rules && \
          udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor={APPLE:04x}",
-        file.display()
+        write_command(text, Path::new(RULES)),
+        quoted(OLD_RULES)
     )
 }
 
 /// Installs the rule, asking for the administrator password: pkexec in a
 /// desktop session, else sudo in the terminal.
 pub fn request() -> Result<()> {
+    if cfg!(target_os = "linux") && !current_user_uses_usb_rule() {
+        return Ok(());
+    }
     let text = rules(&group()?)?;
-    let file = std::env::temp_dir().join(format!("orchard-installer-{}.rules", std::process::id()));
-    std::fs::write(&file, text)?;
     let desktop = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has = |tool: &str| Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().is_ok_and(|o| o.status.success());
     // WSL sets DISPLAY (WSLg), but polkit has no session to authorise there:
@@ -108,7 +207,6 @@ pub fn request() -> Result<()> {
         tools.push("sudo");
     }
     if tools.is_empty() {
-        let _ = std::fs::remove_file(&file);
         return Err(Error::new(Code::NotFound, "USB access needs pkexec or sudo"));
     }
     // pkexec first in a desktop session; when it fails (no polkit agent,
@@ -118,7 +216,7 @@ pub fn request() -> Result<()> {
     // desktop's own dialog.
     let mut status = None;
     for tool in tools {
-        let s = Command::new(tool).args(["/bin/sh", "-c", &script(&file)]).stdin(std::process::Stdio::inherit()).output();
+        let s = Command::new(tool).args(["/bin/sh", "-c", &script(&text)]).stdin(std::process::Stdio::inherit()).output();
         if let Ok(out) = &s {
             for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
                 eprintln!("usb access: {tool}: {line}");
@@ -131,7 +229,6 @@ pub fn request() -> Result<()> {
         }
     }
     let status = status.expect("one tool was tried");
-    let _ = std::fs::remove_file(&file);
     match status {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
@@ -152,6 +249,18 @@ fn is_wsl(version: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_leaves_the_usb_rule_alone() {
+        assert!(!uses_usb_rule(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unprivileged_user_uses_the_usb_rule() {
+        assert!(uses_usb_rule(1000));
+    }
+
     #[test]
     fn wsl_is_told_apart_from_linux() {
         assert!(is_wsl("Linux version 6.6.87.2-microsoft-standard-WSL2"));
@@ -168,6 +277,9 @@ mod tests {
         // m1n1's proxy and the systems' consoles are serial ports as well.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1209\", ATTR{idProduct}==\"316d\""));
         assert_eq!(r.matches("SUBSYSTEM==\"tty\"").count(), 6);
+        // ModemManager and mtp-probe leave every one of them alone.
+        assert_eq!(r.matches("ENV{ID_MM_DEVICE_IGNORE}=\"1\"").count(), r.matches("TAG+=\"uaccess\"").count());
+        assert_eq!(r.matches("ENV{MTP_NO_PROBE}=\"1\"").count(), r.matches("TAG+=\"uaccess\"").count());
         // An installed system's 0x1014 only with an Orchard serial: real Apple
         // hardware presents it too.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1014\", ATTR{serial}==\"*BOARD:*\", MODE=\"0660\""));
@@ -176,6 +288,55 @@ mod tests {
         assert!(!r.contains("SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"05ac\", ATTRS{idProduct}==\"1227\""));
         assert!(rules("evil\"; rm").is_err());
         assert!(!cfg!(target_os = "macos") || !needed(), "never needed on macOS");
-        assert!(script(Path::new("/tmp/x.rules")).starts_with("install -m 0644 '/tmp/x.rules' '/etc/udev/rules.d/70-orchard-installer.rules'"));
+        assert!(script(&r).contains("> '/etc/udev/rules.d/60-orchard-installer.rules.new' && chmod 0644 '/etc/udev/rules.d/60-orchard-installer.rules.new' && mv -f '/etc/udev/rules.d/60-orchard-installer.rules.new' '/etc/udev/rules.d/60-orchard-installer.rules' && rm -f '/etc/udev/rules.d/70-orchard-installer.rules' && udevadm control --reload-rules"));
+    }
+
+    /// checkra1n 0.12.4 opens the DFU device again the moment it is back
+    /// after the DFU abort (orchard#450). udev gives this account the new
+    /// node only after every rule ran, and libmtp's 69-libmtp.rules first
+    /// runs mtp-probe on it unless MTP_NO_PROBE is set by then: the rule
+    /// sorts before it, and before the seat rules that apply "uaccess".
+    #[test]
+    fn the_rule_comes_before_libmtp_and_turns_its_probe_off() {
+        let name = |path: &str| Path::new(path).file_name().unwrap().to_str().unwrap().to_owned();
+        let ours = name(RULES);
+        assert!(ours.as_str() < "69-libmtp.rules", "{ours}");
+        assert!(ours.as_str() < "73-seat-late.rules", "{ours}");
+        assert!(ours.as_str() > "50-udev-default.rules", "after udev's defaults, which set the node's mode");
+        assert_eq!(Path::new(RULES).parent(), Path::new(OLD_RULES).parent());
+        let r = rules("staff").unwrap();
+        // The DFU device itself, whatever device number it comes back with.
+        assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\", ENV{ID_MM_DEVICE_IGNORE}=\"1\", ENV{MTP_NO_PROBE}=\"1\""), "{r}");
+    }
+
+    /// The rule reaches its place through the command alone, quotes and
+    /// all, readable by everyone: nothing for root's helper to read from the
+    /// user's files (orchard#510).
+    #[cfg(unix)]
+    #[test]
+    fn the_rule_is_written_from_the_command_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orchard-usb-rule-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("70-orchard's.rules");
+        let text = rules("staff").unwrap();
+        assert!(text.contains('\''), "the rule has single quotes to carry");
+        let out = Command::new("/bin/sh").args(["-c", &write_command(&text, &target)]).env("TMPDIR", "/nonexistent").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(!dir.join("70-orchard's.rules.new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fast_charge_driver_comes_off_only_when_asked() {
+        let line = "ACTION==\"bind\", SUBSYSTEM==\"usb\", DRIVER==\"apple-mfi-fastcharge\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227|1281\", RUN+=\"/bin/sh -c 'echo %k > /sys/bus/usb/drivers/apple-mfi-fastcharge/unbind'\"";
+        assert!(!rules_with("staff", false).unwrap().contains("fastcharge"));
+        let with = rules_with("staff", true).unwrap();
+        assert!(with.contains(line), "{with}");
+        // The rest of the rule is the same.
+        assert!(with.starts_with(&rules_with("staff", false).unwrap()));
     }
 }

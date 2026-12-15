@@ -8,14 +8,18 @@
 //! it is in the file, a flush once it is on the disk (`F_FULLFSYNC` on
 //! macOS). The device keeps every request until it is answered, so a host
 //! that loses the link opens a new session with the same disk and the
-//! device sends again what is still owed.
+//! device sends again what is still owed. A device that finds its session
+//! stuck halts its IN endpoint: the host's read stalls, and it starts a new
+//! session the same way.
 use crate::error::{Fault, Kind};
-use crate::install::{Inbound, Outbound};
+use crate::install::{needs_zlp, Inbound, Outbound};
 use crate::{Device, Error};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const CLASS: u8 = 0xff;
@@ -25,6 +29,15 @@ pub const VERSION: u32 = 1;
 /// A disk is whole blocks of this size.
 pub const BLOCK: u64 = 4096;
 const HELLO: usize = 32;
+const ARM32_OUT_CHUNKS: u32 = 1;
+/// Full chunks end with a short packet below the 32-bit DWC2 receiver's 16 KiB read.
+const ARM32_OUT: usize = (8 << 10) - 16;
+const _: () = assert!(
+    ARM32_OUT < 16 * 1024
+        && !ARM32_OUT.is_multiple_of(64)
+        && !ARM32_OUT.is_multiple_of(512)
+        && !ARM32_OUT.is_multiple_of(1024)
+);
 const REQUEST: usize = 28;
 const REQUEST_MAGIC: u32 = 0x2560_9513;
 const REPLY_MAGIC: u32 = 0x6744_6698;
@@ -133,15 +146,20 @@ struct Request {
 }
 
 enum Incoming {
-    Hello(Status),
+    Hello(Status, u32),
     Request(Request),
 }
 
-/// Takes the byte stream apart: the Hello answer, then requests.
-fn reader(mut input: impl Inbound, to: mpsc::Sender<Result<Incoming, Fault>>) {
+/// Takes the byte stream apart: the Hello answer, then requests. It ends
+/// with its session (`ended`): a reader left over would keep the interface
+/// claimed and take the next session's first transfers.
+fn reader(mut input: impl Inbound, to: mpsc::Sender<Result<Incoming, Fault>>, ended: &AtomicBool) {
     let mut buffer: Vec<u8> = Vec::new();
     let mut greeted = false;
     loop {
+        if ended.load(Ordering::SeqCst) {
+            return;
+        }
         match input.read(Duration::from_millis(500)) {
             Ok(bytes) => buffer.extend_from_slice(&bytes),
             Err(f) if f.kind == Kind::Timeout => continue,
@@ -163,9 +181,10 @@ fn reader(mut input: impl Inbound, to: mpsc::Sender<Result<Incoming, Fault>>) {
                 } else {
                     Status::from(u32::from_le_bytes(buffer[8..12].try_into().unwrap()))
                 };
+                let flags = u32::from_le_bytes(buffer[12..16].try_into().unwrap());
                 buffer.drain(..HELLO);
                 greeted = true;
-                if to.send(Ok(Incoming::Hello(status))).is_err() {
+                if to.send(Ok(Incoming::Hello(status, flags))).is_err() {
                     return;
                 }
                 continue;
@@ -276,35 +295,64 @@ fn within(limit: Duration) -> impl Fn() -> bool {
     move || start.elapsed() < limit
 }
 
+fn write_answer(out: &mut impl Outbound, bytes: &[u8], flags: u32) -> Result<(), Fault> {
+    let alive = within(WRITE_TIMEOUT);
+    let packet = out.packet();
+    if flags & ARM32_OUT_CHUNKS == 0 || packet == 0 {
+        return out.write(bytes, &alive);
+    }
+    let mut chunks = bytes.chunks_exact(ARM32_OUT);
+    for chunk in &mut chunks {
+        out.write(chunk, &alive)?;
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        out.write(tail, &alive)?;
+        if needs_zlp(tail.len(), packet) {
+            out.write(&[], &alive)?;
+        }
+    }
+    Ok(())
+}
+
 /// One session over an opened link: Hello, then answers until the link goes
-/// or the device lets the disk go.
-pub(crate) fn serve_link(disk: &Disk, mut out: impl Outbound, input: impl Inbound) -> End {
-    let lost = |fault: Fault| End::Lost(Error { action: "serve the disk", kind: fault.kind, detail: fault.detail });
+/// or the device lets the disk go. Its reader has stopped when it returns.
+pub(crate) fn serve_link(disk: &Disk, out: impl Outbound, input: impl Inbound) -> End {
+    let ended = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || reader(input, tx));
+    let reading = {
+        let ended = ended.clone();
+        std::thread::spawn(move || reader(input, tx, &ended))
+    };
+    let end = session(disk, out, rx);
+    ended.store(true, Ordering::SeqCst);
+    let _ = reading.join();
+    end
+}
+
+fn session(disk: &Disk, mut out: impl Outbound, rx: mpsc::Receiver<Result<Incoming, Fault>>) -> End {
+    let lost = |fault: Fault| End::Lost(Error { action: "serve the disk", kind: fault.kind, detail: fault.detail });
     if let Err(f) = out.write(&hello(disk), &within(WRITE_TIMEOUT)) {
         return lost(f);
     }
-    match rx.recv_timeout(HELLO_TIMEOUT) {
-        Ok(Ok(Incoming::Hello(Status::Attached))) => {}
-        Ok(Ok(Incoming::Hello(status))) => return End::Refused(status),
+    let flags = match rx.recv_timeout(HELLO_TIMEOUT) {
+        Ok(Ok(Incoming::Hello(Status::Attached, flags))) => flags,
+        Ok(Ok(Incoming::Hello(status, _))) => return End::Refused(status),
         Ok(Ok(Incoming::Request(_))) => unreachable!("requests come after the Hello"),
         Ok(Err(f)) => return lost(f),
         Err(RecvTimeoutError::Timeout) => return lost(Fault::new(Kind::Timeout, "the device didn't answer the Hello")),
         Err(RecvTimeoutError::Disconnected) => return lost(Fault::new(Kind::Disconnected, "the link closed")),
-    }
+    };
     loop {
         let request = match rx.recv() {
             Ok(Ok(Incoming::Request(r))) => r,
-            Ok(Ok(Incoming::Hello(_))) => unreachable!("one Hello per session"),
+            Ok(Ok(Incoming::Hello(..))) => unreachable!("one Hello per session"),
             Ok(Err(f)) => return lost(f),
             Err(_) => return lost(Fault::new(Kind::Disconnected, "the link closed")),
         };
-        // Each answer is one transfer: 16 bytes, or 16 and whole blocks,
-        // which never fills its last packet, so the device's read ends with it.
         match answer(disk, &request) {
             Some(bytes) => {
-                if let Err(f) = out.write(&bytes, &within(WRITE_TIMEOUT)) {
+                if let Err(f) = write_answer(&mut out, &bytes, flags) {
                     return lost(f);
                 }
             }
@@ -360,6 +408,17 @@ impl Inbound for SocketIn {
     }
 }
 
+/// What a read on the device's IN endpoint got. A read its timeout ended
+/// keeps the bytes that came before: the device sends a request in pieces
+/// (`orchard-disk-usb`, a few KiB each), and a pause between two of them
+/// must not lose the first.
+fn received(status: Result<(), nusb::transfer::TransferError>, bytes: &[u8]) -> Result<Vec<u8>, Fault> {
+    match status {
+        Err(nusb::transfer::TransferError::Cancelled) if !bytes.is_empty() => Ok(bytes.to_vec()),
+        status => status.map(|()| bytes.to_vec()).map_err(Fault::from),
+    }
+}
+
 /// The real link: the disk program's vendor interface, found by class,
 /// subclass and protocol on the device at the discovered location.
 mod usb_link {
@@ -373,6 +432,10 @@ mod usb_link {
     pub struct UsbIn(nusb::Endpoint<Bulk, In>);
 
     impl Outbound for UsbOut {
+        fn packet(&self) -> usize {
+            self.0.max_packet_size()
+        }
+
         fn write(&mut self, data: &[u8], alive: &dyn Fn() -> bool) -> Result<(), Fault> {
             self.0.submit(data.to_vec().into());
             let done = loop {
@@ -399,8 +462,7 @@ mod usb_link {
             let packet = self.0.max_packet_size().max(1);
             let len = ((1 << 20) + 4096usize).div_ceil(packet) * packet;
             let done = self.0.transfer_blocking(Buffer::new(len), timeout);
-            done.status?;
-            Ok(done.buffer[..done.actual_len].to_vec())
+            received(done.status, &done.buffer[..done.actual_len])
         }
     }
 
@@ -448,8 +510,11 @@ mod usb_link {
         // A fresh session on the device: what was half-sent is dropped, and
         // the device sends again what it still owes.
         interface.set_alt_setting(0).wait()?;
-        let input = interface.endpoint::<Bulk, In>(ep_in)?;
+        let mut input = interface.endpoint::<Bulk, In>(ep_in)?;
         let output = interface.endpoint::<Bulk, Out>(ep_out)?;
+        // The device halts its IN endpoint to end a stuck session, and
+        // clears that itself on the Hello; this clears this computer's side.
+        let _ = input.clear_halt().wait();
         Ok((UsbOut(output, opened), UsbIn(input)))
     }
 }

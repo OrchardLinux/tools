@@ -24,6 +24,7 @@ use orchard_formats::{cpio, fdt, m1n1};
 use orchard_runtime::driver::Options;
 use orchard_usb::{Device, Host, Mode};
 use serde::Serialize;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -105,8 +106,9 @@ pub struct Args {
     /// Upload the kernel through m1n1's proxy even where one upload would do
     #[arg(long)]
     proxy: bool,
-    /// The boot route from DFU mode (palera1n, checkra1n, ibss, autogo); otherwise
-    /// ORCHARD_BOOT, else the first that fits the device
+    /// The boot route from DFU mode (ibss, palera1n, checkra1n, autogo);
+    /// otherwise ORCHARD_BOOT, else the first that fits the device: ibss,
+    /// the default wherever it works
     #[arg(long, value_name = "ROUTE")]
     boot: Option<String>,
     /// Linux: run the exploit on one CPU core and keep the others busy until
@@ -145,6 +147,8 @@ struct Shortcut {
     bootargs: Option<String>,
     #[serde(default)]
     firmware: bool,
+    /// An m1n1 built with this project.
+    m1n1: Option<PathBuf>,
     /// Cascadia's loader, for the autogo route.
     loader: Option<PathBuf>,
 }
@@ -232,6 +236,7 @@ impl Args {
 pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // The run log: what is said here and what the tools print, in one file.
     if orchard_cache::runlog::start("run", &super::run_title()).is_some() {
+        orchard_runtime::session_log::computer();
         orchard_cache::runlog::capture_stderr(true);
     }
     let started = Instant::now();
@@ -280,14 +285,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     // The one device in DFU mode, and the board its chip and board numbers name.
     // A session follows it from here on, at its port, with its lock.
-    // A device on USB that isn't in DFU mode yet: guided there first, as
-    // `orchard dfu enter` (on a terminal; JSON and scripts keep waiting).
-    if !global.json && std::io::IsTerminal::is_terminal(&std::io::stdout()) && find(global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
-        let other = orchard_usb::list().map_err(usb::error)?.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery));
-        if other && !super::install::guide_to_dfu(global, args.wait).0 {
-            return Err(Error::new(Code::NoDevice, "the device did not reach DFU mode"));
-        }
-    }
+    guide_first(global, args.wait, true)?;
     let found = find(global, Duration::from_secs(args.wait))?;
     // Where a board enters the boot ROM, the person brings the device into
     // pwned DFU mode; run waits for that, as install and launch do.
@@ -295,7 +293,9 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         true => {
             let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
             match global.json {
-                true => println!("{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"})),
+                true => {
+                    let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"}));
+                }
                 false => say("Waiting for the device in pwned DFU mode"),
             }
             wait_pwned(&found, most, || orchard_usb::list().map_err(usb::error))?
@@ -364,6 +364,25 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if !autogo && route.ends.as_deref() != Some("m1n1") {
         return Err(Error::new(Code::Unsupported, format!("run starts m1n1 or Cascadia's loader; the {} route ends elsewhere", route.name)));
     }
+    let file_at = match file_at {
+        None if !explicit && release.is_none() => Some(shortcut(directory, board.platform.as_deref())?),
+        at => at,
+    };
+    let file = match file_at {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).context(path.display())?;
+            let file: Shortcut = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+            Some((file, path))
+        }
+        None => None,
+    };
+    let built_m1n1 = file.as_ref().and_then(|(file, path)| {
+        Some(path.parent()?.join(file.m1n1.as_ref()?))
+    });
+    let local_m1n1 = match local_m1n1 {
+        Some(loader) => Some(loader),
+        None => built_m1n1.as_deref().map(read).transpose()?,
+    };
     if autogo && (local_m1n1.is_some() || args.proxy || args.bare) {
         return Err(invalid("this route starts Linux with Cascadia's loader: --m1n1, --proxy and --bare are for the routes that end in m1n1"));
     }
@@ -382,7 +401,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         }
     }
     // The 32-bit chips take a 32-bit m1n1 and a zImage.
-    let arm = catalog.chip(board.chip)?.architecture == "arm";
+    let arm = catalog.board_chip(&board)?.architecture == "arm";
     if let Some(m1n1) = &local_m1n1 {
         let fits = match (ibss, arm) {
             (true, true) => m1n1::is_macho_arm(m1n1),
@@ -399,19 +418,10 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     }
 
     // The Linux to boot: the options, and the build's file where one is named.
-    let file_at = match file_at {
-        None if !explicit && release.is_none() => Some(shortcut(directory, board.platform.as_deref())?),
-        at => at,
+    let wanted = match file {
+        Some((file, path)) => wanted(args, Some((file, &path)))?,
+        None => wanted(args, None)?,
     };
-    let file = match file_at {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path).context(path.display())?;
-            let file: Shortcut = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
-            Some((file, path))
-        }
-        None => None,
-    };
-    let wanted = wanted(args, file.as_ref().map(|(file, path)| (Shortcut { kernel: file.kernel.clone(), dtb: file.dtb.clone(), initramfs: file.initramfs.clone(), bootargs: file.bootargs.clone(), firmware: file.firmware, loader: file.loader.clone() }, path.as_path())))?;
     let kernel = wanted.as_ref().map(|w| read(&w.kernel)).transpose()?;
     let dtbs = wanted.as_ref().map_or(Ok(Vec::new()), |w| w.dtbs.iter().map(|path| read(path)).collect::<Result<Vec<_>>>())?;
     let mut initramfs = wanted.as_ref().map(|w| read(&w.initramfs)).transpose()?.unwrap_or_default();
@@ -855,6 +865,27 @@ fn call(proxy: &mut Box<dyn M1n1Proxy>, deadline: &Deadline, operation: u64, arg
 
 /// The one device in DFU mode that --ecid and --location leave, waited for
 /// up to `wait`.
+/// A device on USB that isn't in DFU mode yet is guided there first, as
+/// `orchard dfu enter` does it (on a terminal; JSON and scripts keep
+/// waiting): iOS into recovery mode, then the button steps; a jailbroken
+/// 32-bit board whose data enters by `kdfu` goes into kDFU from its own iOS
+/// (kloader), unless `kloader` is off.
+pub(crate) fn guide_first(global: &Global, wait: u64, kloader: bool) -> Result<()> {
+    if global.json || !std::io::IsTerminal::is_terminal(&std::io::stdout()) || !find(global, Duration::ZERO).is_err_and(|e| e.code == Code::NoDevice) {
+        return Ok(());
+    }
+    if elsewhere(&orchard_usb::list().map_err(usb::error)?) && !super::install::guide_to_dfu(global, wait, kloader).0 {
+        return Err(Error::new(Code::NoDevice, "the device did not reach DFU mode"));
+    }
+    Ok(())
+}
+
+/// Whether a device on USB runs something Orchard takes into DFU mode from:
+/// iOS, recovery mode, or a system of ours.
+fn elsewhere(devices: &[Device]) -> bool {
+    devices.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some()))
+}
+
 pub(crate) fn find(global: &Global, wait: Duration) -> Result<Device> {
     let until = Instant::now() + wait;
     loop {
@@ -882,7 +913,7 @@ pub(crate) fn find(global: &Global, wait: Duration) -> Result<Device> {
 fn board_enters(catalog: &Catalog, device: &Device) -> bool {
     let entry = orchard_runtime::identify(catalog, device)
         .and_then(|seen| catalog.board(&seen.device.board).ok())
-        .and_then(|board| catalog.chip(board.chip).ok())
+        .and_then(|board| catalog.board_chip(&board).ok())
         .map(|chip| chip.entry.clone())
         .unwrap_or_default();
     !entry.is_empty() && device.identity.pwned.is_none()

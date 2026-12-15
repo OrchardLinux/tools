@@ -1,5 +1,5 @@
 //! orchard's examples by name: `orchard run hardware-check` builds and boots
-//! `examples/hardware-check` of the recipes in use, the nightly's copy unless
+//! `examples/hardware-check` of the recipes in use, the dev build's copy unless
 //! `--data` names a checkout. Its build lands in that copy's
 //! `examples/NAME/out/`, so it goes when the copy goes.
 use orchard_cache::{Code, Error, Result};

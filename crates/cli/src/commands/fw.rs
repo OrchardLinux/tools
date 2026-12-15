@@ -349,6 +349,9 @@ impl Report for Built {
         for p in &self.pending {
             let _ = writeln!(text, "pending:  {p}");
         }
+        if self.downloaded > 0 {
+            let _ = writeln!(text, "downloaded {} bytes", self.downloaded);
+        }
         text.into_bytes()
     }
 }

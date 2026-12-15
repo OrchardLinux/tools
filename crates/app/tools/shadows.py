@@ -4,9 +4,9 @@ dithered PNGs at 2x. A 20 % black shadow on the window's near-black leaves
 only a few color steps across its fade, which a GPU draws as bands; small
 noise in the alpha dithers those steps away.
 
-Writes assets/device/shadow-<model>.png. Each image covers the body plus
+Writes assets/device/shadow-<model>.png (only the models named, if any). Each image covers the body plus
 MARGIN on every side (at 1x), shifted down by the shadow's offset."""
-import math, os, random, struct, zlib
+import math, os, random, struct, sys, zlib
 
 SCALE = 2
 MARGIN = 80          # px at 1x: 4 sigma
@@ -20,9 +20,14 @@ MODELS = {           # body width, height, corner radius (from the .pen file)
     'ipad-no-home': (265, 367, 27),
     'iphone-home': (178, 367, 26),
     'iphone-no-home': (181, 367, 30),
+    # The Apple TV: the box (16 px corners on top, 8 below) and the Siri Remote.
+    'appletv-box': (186, 159.5, (16, 8)),
+    'appletv-remote': (72, 236, 10),
 }
 
 def sdf(px, py, w, h, r):
+    if isinstance(r, tuple):   # (top, bottom) corner radii
+        r = r[0] if py < 0 else r[1]
     qx = abs(px) - (w / 2 - r)
     qy = abs(py) - (h / 2 - r)
     outside = math.hypot(max(qx, 0), max(qy, 0))
@@ -37,7 +42,7 @@ def png(path, width, height, rows):
 
 def bake(name, w, h, r, out):
     rng = random.Random(name)
-    cw, ch = (w + 2 * MARGIN) * SCALE, (h + 2 * MARGIN) * SCALE
+    cw, ch = round((w + 2 * MARGIN) * SCALE), round((h + 2 * MARGIN) * SCALE)
     rows = []
     for y in range(ch):
         row = bytearray()
@@ -54,6 +59,9 @@ def bake(name, w, h, r, out):
 
 if __name__ == '__main__':
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'assets', 'device')
+    only = sys.argv[1:]
     for name, (w, h, r) in MODELS.items():
+        if only and name not in only:
+            continue
         bake(name, w, h, r, out)
         print('baked', name)

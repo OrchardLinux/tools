@@ -106,23 +106,31 @@ fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 /// Unpacks the executable next to the cached package, marked executable,
 /// and returns its path. An executable already unpacked is reused. One that
 /// loads files from beside it gets a folder of its own, with those files.
+/// None of these tools is notarized: what this returns carries no quarantine
+/// flag (orchard_cache::quarantine), unpacked now or earlier.
 pub fn install(package: &Path, pin: &Pin, dir: &Path) -> Result<PathBuf> {
+    let (unpacked, path) = unpack(package, pin, dir)?;
+    orchard_cache::quarantine::clear(&unpacked)?;
+    Ok(path)
+}
+
+/// What [`install`] unpacked (the file or its folder), and the executable.
+fn unpack(package: &Path, pin: &Pin, dir: &Path) -> Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(dir)?;
     let tool = tool_name(pin);
     let key = format!("{tool}-{}", &pin.sha256[..16]);
     if pin.beside.is_empty() {
         let path = dir.join(&key);
-        if path.is_file() {
-            return Ok(path);
+        if !path.is_file() {
+            let partial = path.with_extension("partial");
+            write_file(&partial, &executable(package, pin)?, 0o755)?;
+            std::fs::rename(&partial, &path)?;
         }
-        let partial = path.with_extension("partial");
-        write_file(&partial, &executable(package, pin)?, 0o755)?;
-        std::fs::rename(&partial, &path)?;
-        return Ok(path);
+        return Ok((path.clone(), path));
     }
     let folder = dir.join(&key);
     if folder.join(tool).is_file() && pin.beside.iter().all(|f| folder.join(f).is_file()) {
-        return Ok(folder.join(tool));
+        return Ok((folder.clone(), folder.join(tool)));
     }
     let member = pin.member.ok_or_else(|| Error::new(Code::NotFound, "the pin names no executable"))?;
     let partial = dir.join(format!("{key}.partial"));
@@ -137,7 +145,8 @@ pub fn install(package: &Path, pin: &Pin, dir: &Path) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(&folder);
     let _ = std::fs::remove_file(&folder);
     std::fs::rename(&partial, &folder)?;
-    Ok(folder.join(tool))
+    let path = folder.join(tool);
+    Ok((folder, path))
 }
 
 #[cfg(test)]

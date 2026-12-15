@@ -5,7 +5,7 @@
 //! The stages follow the screens. Everything else the screens show is read
 //! from the last storage report, the release and the downloads, never kept
 //! twice.
-use orchard_boards::install_plan::{BOOT_BYTES, MIN_ROOT_BYTES};
+use orchard_boards::install_plan::{root_floor, BOOT_BYTES};
 use serde::Serialize;
 
 const GB: u64 = 1_000_000_000;
@@ -88,6 +88,8 @@ pub struct Operation {
     /// Seconds since it started and since the engine last confirmed it.
     pub elapsed_seconds: f64,
     pub confirmed_seconds_ago: Option<f64>,
+    /// How far a running shrink has got (I2.1b), once the engine measured.
+    pub progress: Option<orchard_flow::SplitProgress>,
 }
 
 /// What is installed, known once the release and the board data are read.
@@ -100,6 +102,10 @@ pub struct Target {
     pub user: String,
     /// The least space the system needs after iOS.
     pub needed_bytes: u64,
+    /// The space the release recommends for the system in all
+    /// (`recommended_bytes`), where it says; below it the split goes on, and
+    /// the screens ask first (`below_recommended` in the split's view).
+    pub recommended_bytes: Option<u64>,
     /// What the downloads still take on iOS's side.
     pub download_bytes: u64,
 }
@@ -133,10 +139,16 @@ pub enum Stage {
     Finishing,
     Installed { seconds: f64 },
     Failed { message: String, detail: String },
+    /// I2.5: the iPad restarted at the same step of the shrink again; the
+    /// installer stopped (installer-app.pen note g72vG).
+    SplitStopped { record: orchard_flow::SplitRecord },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// The helper's copy of the split's record (Media/Orchard/split.json),
+    /// sent before each storage report.
+    Record(Option<orchard_flow::SplitRecord>),
     Target(Target),
     Storage { storage: Storage, operation: Option<Operation> },
     /// The engine took the split and named it.
@@ -191,11 +203,15 @@ pub struct Flow {
     pub system: Option<String>,
     /// Why the downloads cannot finish, until the user tries again.
     pub broken: Option<String>,
+    /// The split's copy as the helper last reported it.
+    pub record: Option<orchard_flow::SplitRecord>,
+    /// The split under way continues one a restart interrupted (I2.4).
+    pub continuing: bool,
 }
 
 impl Flow {
     pub fn new(device: Device) -> Flow {
-        Flow { stage: Stage::Welcome, device, target: None, storage: None, operation: None, downloads: Downloads::Downloading, system: None, broken: None }
+        Flow { stage: Stage::Welcome, device, target: None, storage: None, operation: None, downloads: Downloads::Downloading, system: None, broken: None, record: None, continuing: false }
     }
 
     /// The limits of a split, from the storage and the release.
@@ -215,7 +231,8 @@ impl Flow {
             // Whole gigabytes, as the divider moves.
             (total.saturating_sub(system) / GB * GB).clamp(floor.min(max), max)
         };
-        Some(Limits { min, max, suggested, needed, fits })
+        let recommended = target.recommended_bytes.unwrap_or(0).max(needed);
+        Some(Limits { min, max, suggested, needed, recommended, fits })
     }
 
     pub fn handle(&mut self, event: Event) -> Result<Vec<Effect>, Refused> {
@@ -233,9 +250,34 @@ impl Flow {
                     }
                 }
             }
+            Event::Record(record) => self.record = record,
             Event::Storage { storage, operation } => {
                 self.storage = Some(storage);
                 self.operation = operation;
+                // The app opened again after the iPad restarted during the split
+                // (the helper counted the restart): on at the approved size
+                // without asking (I2.4), or stopped after the second restart at
+                // the same step (I2.5).
+                let interrupted = self.record.clone().filter(|r| r.interrupted);
+                if let (Stage::Welcome, Some(record)) = (&self.stage, interrupted) {
+                    let idle = self.operation.as_ref().is_none_or(|op| op.status != OperationStatus::Running);
+                    if idle && record.stops() {
+                        self.stage = Stage::SplitStopped { record };
+                    } else if idle {
+                        let storage = self.storage.as_ref().expect("just set");
+                        if storage.issue.is_none() && storage.total_bytes() == record.splittable_bytes {
+                            let ios_bytes = record.approved_apfs_bytes;
+                            effects.push(Effect::Downloads(false));
+                            effects.push(Effect::Split {
+                                ios_bytes,
+                                revision: storage.revision.clone(),
+                                replacing: storage.outside.iter().map(|p| p.id.clone()).collect(),
+                            });
+                            self.continuing = true;
+                            self.stage = Stage::Splitting { target_ios_bytes: ios_bytes, operation: None };
+                        }
+                    }
+                }
                 // A split that was running before this helper started is
                 // followed at once, whatever the app was showing.
                 if let (Stage::Welcome, Some(op)) = (&self.stage, &self.operation) {
@@ -292,6 +334,11 @@ impl Flow {
                 if ios_bytes > limits.max || limits.min.is_some_and(|min| ios_bytes < min) {
                     return refused("That size is outside what the storage allows.");
                 }
+                // Between the system's minimum and its recommendation the split
+                // goes on: never refused there.
+                // TODO(space-confirm): once Henrik approves its design, the app
+                // asks first ("less than the recommended …, install anyway?")
+                // where ios_bytes > recommended_max_ios_bytes of the split's view.
                 effects.push(Effect::Downloads(false));
                 effects.push(Effect::Split {
                     ios_bytes,
@@ -353,6 +400,9 @@ impl Flow {
                 effects.push(Effect::Downloads(true));
             }
         }
+        if !matches!(self.stage, Stage::Splitting { .. }) {
+            self.continuing = false;
+        }
         // Without its downloads the install cannot start: said where the
         // user would wait for them.
         if let (Stage::Account, Some(detail)) = (&self.stage, &self.broken) {
@@ -403,6 +453,7 @@ impl Flow {
             Stage::Writing { .. } | Stage::Finishing => "installing",
             Stage::Installed { .. } => "installed",
             Stage::Failed { .. } => "failed",
+            Stage::SplitStopped { .. } => "split_stopped",
         };
         let mut device = json!(self.device);
         // The model's name comes with the board data; until then there is none.
@@ -418,14 +469,22 @@ impl Flow {
             "device": device,
             "storage": storage,
             "welcome": Value::Null, "split": Value::Null, "splitting": Value::Null, "account": Value::Null,
-            "installing": Value::Null, "installed": Value::Null, "failed": Value::Null,
+            "installing": Value::Null, "installed": Value::Null, "failed": Value::Null, "split_stopped": Value::Null,
         });
         match &self.stage {
             Stage::Welcome => view["welcome"] = json!({"checked": self.checked()}),
             Stage::Split { refused } => {
-                if let Some(l) = self.limits() {
+                if let (Some(l), Some(storage)) = (self.limits(), self.storage.as_ref()) {
+                    // Above recommended_max_ios_bytes (and up to max_ios_bytes) the
+                    // system gets less than its release recommends: allowed, and
+                    // the screen is to ask first (below_recommended, at the
+                    // suggested size).
+                    let recommended_max = l.recommended_max(storage.total_bytes(), storage.sector);
                     view["split"] = json!({"min_ios_bytes": l.min, "max_ios_bytes": l.max, "suggested_ios_bytes": l.suggested,
-                                           "needed_bytes": l.needed, "fits": l.fits, "refused": refused});
+                                           "needed_bytes": l.needed, "recommended_bytes": l.recommended,
+                                           "recommended_max_ios_bytes": recommended_max,
+                                           "below_recommended": l.suggested > recommended_max,
+                                           "fits": l.fits, "refused": refused});
                 }
             }
             Stage::Splitting { target_ios_bytes, operation } => {
@@ -440,6 +499,11 @@ impl Flow {
                 let os = &self.device.os;
                 let resize = if grows { format!("Grow {os}") } else { format!("Shrink {os}") };
                 let quiet = op.and_then(|op| op.confirmed_seconds_ago);
+                // I2.1b: the bar's parts and what is released.
+                let progress = op.and_then(|op| op.progress).filter(|_| !grows).map(|p| {
+                    let (done, running) = p.fractions();
+                    json!({"released_fraction": done, "running_fraction": running, "percent": p.percent(), "released": p.released_text()})
+                });
                 view["splitting"] = json!({
                     "target_ios_bytes": target_ios_bytes,
                     "steps": [{"title": "Check storage", "state": state(SplitStep::Check)},
@@ -448,6 +512,8 @@ impl Flow {
                     "confirmed_seconds_ago": quiet.map(|s| s.round() as u64),
                     "elapsed_seconds": op.map_or(0, |op| op.elapsed_seconds.round() as u64),
                     "reconnecting": quiet.is_some_and(|s| s > QUIET_SECONDS),
+                    "progress": progress,
+                    "continuing": self.continuing,
                 });
             }
             Stage::Account => {
@@ -458,6 +524,12 @@ impl Flow {
             Stage::Finishing => view["installing"] = json!({"phase": "finishing", "percent": 100}),
             Stage::Installed { seconds } => view["installed"] = json!({"seconds": (seconds * 10.0).round() / 10.0}),
             Stage::Failed { message, detail } => view["failed"] = json!({"message": message, "detail": detail}),
+            Stage::SplitStopped { record } => {
+                let system = self.target.as_ref().map(|t| t.system.clone()).or_else(|| self.system.clone()).unwrap_or_else(|| "the system".into());
+                let text = orchard_flow::resume::stopped_text(record, false, orchard_flow::resume::LogWord::Share, &system);
+                let text = text.replace("iPadOS", &self.device.os).replace("iPad", &self.device.kind);
+                view["split_stopped"] = json!({"message": text, "detail": record.step_text().map(|t| t.replace("iPadOS", &self.device.os))});
+            }
             _ => {}
         }
         view
@@ -469,7 +541,16 @@ struct Limits {
     max: u64,
     suggested: u64,
     needed: u64,
+    /// The release's recommendation, never below `needed`.
+    recommended: u64,
     fits: bool,
+}
+
+impl Limits {
+    /// The largest iOS size that leaves the system its recommendation.
+    fn recommended_max(&self, total: u64, sector: u64) -> u64 {
+        align_down(total.saturating_sub(self.recommended), sector)
+    }
 }
 
 fn align_down(value: u64, step: u64) -> u64 {
@@ -482,9 +563,10 @@ fn align_up(value: u64, step: u64) -> u64 {
 
 /// The least space the system needs after iOS: the boot partition, a root
 /// partition that holds what the release unpacks with a quarter to spare and
-/// is never under orchard's minimum, and the megabytes alignment can cost.
-pub fn needed_bytes(image_expanded: u64, layer_expanded: u64) -> u64 {
-    let root = MIN_ROOT_BYTES.max((image_expanded + layer_expanded) / 4 * 5);
+/// is never under the release's minimum (`minimum_bytes`; 10 GB in all where
+/// it declares none), and the megabytes alignment can cost.
+pub fn needed_bytes(image_expanded: u64, layer_expanded: u64, minimum_bytes: Option<u64>) -> u64 {
+    let root = root_floor(minimum_bytes).max((image_expanded + layer_expanded) / 4 * 5);
     BOOT_BYTES + root + 2 * MIB
 }
 
@@ -497,7 +579,7 @@ mod tests {
     }
 
     fn target() -> Target {
-        Target { system: "Omarchy A".into(), device_name: "iPhone XR".into(), supported: true, user: "tablet".into(), needed_bytes: needed_bytes(3_339_198_464, 26_815_994), download_bytes: 0 }
+        Target { system: "Omarchy A".into(), device_name: "iPhone XR".into(), supported: true, user: "tablet".into(), needed_bytes: needed_bytes(3_339_198_464, 26_815_994, None), recommended_bytes: None, download_bytes: 0 }
     }
 
     fn storage(ios: u64, outside: u64) -> Storage {
@@ -505,7 +587,7 @@ mod tests {
     }
 
     fn operation(status: OperationStatus) -> Operation {
-        Operation { id: "op".into(), status, message: None, target_ios_bytes: 96 * GB, step: SplitStep::Resize, elapsed_seconds: 12.0, confirmed_seconds_ago: Some(4.0) }
+        Operation { id: "op".into(), status, message: None, target_ios_bytes: 96 * GB, step: SplitStep::Resize, elapsed_seconds: 12.0, confirmed_seconds_ago: Some(4.0), progress: None }
     }
 
     fn at_split(ios: u64, outside: u64) -> Flow {
@@ -520,6 +602,51 @@ mod tests {
 
     fn account() -> Account {
         Account { password: "correct horse".into(), pin: "123456".into() }
+    }
+
+    fn interrupted(restarts: u32, approved: u64, splittable: u64) -> orchard_flow::SplitRecord {
+        orchard_flow::SplitRecord {
+            running: false,
+            interrupted: true,
+            approved_apfs_bytes: approved,
+            splittable_bytes: splittable,
+            apfs_bytes: splittable - 10 * GB,
+            step: Some((34, 196, splittable - 10 * GB, splittable - 10 * GB - 100 * MIB)),
+            restarts,
+            route: None,
+        }
+    }
+
+    #[test]
+    fn reopened_after_a_restart_the_split_goes_on_at_the_approved_size() {
+        let mut flow = Flow::new(device());
+        let s = storage(128, 0);
+        let total = s.total_bytes();
+        flow.handle(Event::Record(Some(interrupted(1, 96 * GB, total)))).unwrap();
+        let effects = flow.handle(Event::Storage { storage: s, operation: Some(operation(OperationStatus::Stopped)) }).unwrap();
+        assert!(matches!(flow.stage, Stage::Splitting { target_ios_bytes, .. } if target_ios_bytes == 96 * GB), "{:?}", flow.stage);
+        assert!(flow.continuing);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Split { ios_bytes, .. } if *ios_bytes == 96 * GB)));
+        assert_eq!(flow.view()["splitting"]["continuing"], true);
+    }
+
+    #[test]
+    fn reopened_after_the_second_restart_at_one_step_it_stops() {
+        let mut flow = Flow::new(device());
+        let s = storage(128, 0);
+        let total = s.total_bytes();
+        flow.handle(Event::Record(Some(interrupted(2, 96 * GB, total)))).unwrap();
+        let effects = flow.handle(Event::Storage { storage: s, operation: Some(operation(OperationStatus::Stopped)) }).unwrap();
+        assert!(matches!(flow.stage, Stage::SplitStopped { .. }));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Split { .. })));
+        let view = flow.view();
+        assert_eq!(view["screen"], "split_stopped");
+        assert!(view["split_stopped"]["message"].as_str().unwrap().contains("restarted twice at the same point"), "{view}");
+        // Not interrupted (finished, or stopped for another reason): the welcome as always.
+        let mut flow = Flow::new(device());
+        flow.handle(Event::Record(Some(orchard_flow::SplitRecord { interrupted: false, ..interrupted(2, 96 * GB, total) }))).unwrap();
+        flow.handle(Event::Storage { storage: storage(128, 0), operation: None }).unwrap();
+        assert_eq!(flow.stage, Stage::Welcome);
     }
 
     #[test]
@@ -622,6 +749,32 @@ mod tests {
     }
 
     #[test]
+    fn a_measured_shrink_shows_its_progress() {
+        let mut flow = at_split(128, 0);
+        flow.handle(Event::Split { ios_bytes: 96 * GB }).unwrap();
+        flow.handle(Event::SplitStarted("op".into())).unwrap();
+        // Not measured yet: no bar, the steps as before.
+        flow.handle(Event::Storage { storage: storage(128, 0), operation: Some(operation(OperationStatus::Running)) }).unwrap();
+        assert!(flow.view()["splitting"]["progress"].is_null());
+        let progress = orchard_flow::SplitProgress {
+            before_bytes: 128 * GB,
+            target_bytes: 96 * GB,
+            measured_bytes: 128 * GB - 12_400_000_000,
+            step_target_bytes: Some(128 * GB - 14_500_000_000),
+            confirmed_at: None,
+            started_at: None,
+        };
+        let measured = Operation { progress: Some(progress), ..operation(OperationStatus::Running) };
+        flow.handle(Event::Storage { storage: storage(128, 0), operation: Some(measured) }).unwrap();
+        let view = flow.view();
+        let p = &view["splitting"]["progress"];
+        assert_eq!(p["released"], "12.4 of 32 GB released");
+        assert_eq!(p["percent"], 38);
+        assert!((p["released_fraction"].as_f64().unwrap() - 0.3875).abs() < 1e-6);
+        assert!((p["running_fraction"].as_f64().unwrap() - 2.1 / 32.).abs() < 1e-6);
+    }
+
+    #[test]
     fn keeping_needs_room_and_install_needs_the_downloads() {
         let mut flow = at_split(128, 0);
         assert!(flow.handle(Event::Keep).is_err());
@@ -676,8 +829,31 @@ mod tests {
     }
 
     #[test]
-    fn the_system_needs_boot_and_orchards_smallest_root() {
-        assert_eq!(needed_bytes(3_339_198_464, 26_815_994), (9 << 30) + 2 * MIB);
-        assert_eq!(needed_bytes(8 << 30, 0), (11 << 30) + 2 * MIB);
+    fn the_system_needs_boot_and_the_releases_smallest_root() {
+        // Nothing declared: 10 GB in all.
+        assert_eq!(needed_bytes(3_339_198_464, 26_815_994, None), 10_000_000_000 + 2 * MIB);
+        // Omarchy A's 6 GB root and a 512 MiB boot partition.
+        assert_eq!(needed_bytes(3_339_198_464, 26_815_994, Some(6_000_000_000)), 6_000_000_000 + (512 << 20) + 2 * MIB);
+        // What the release unpacks, with a quarter to spare, where that is more.
+        assert_eq!(needed_bytes(8 << 30, 0, Some(6_000_000_000)), (10 << 30) + (512 << 20) + 2 * MIB);
+    }
+
+    /// A 16 GB phone with 8 GB to spare, and Omarchy A's release: the split
+    /// fits, below the 16 GB it recommends, and goes on.
+    #[test]
+    fn below_the_recommendation_the_split_goes_on() {
+        let mut flow = Flow::new(device());
+        let target = Target { needed_bytes: needed_bytes(3_339_198_464, 26_815_994, Some(6_000_000_000)), recommended_bytes: Some(16 * GB), ..target() };
+        flow.handle(Event::Target(target)).unwrap();
+        let storage = Storage { ios_bytes: 16 * GB, ios_used_bytes: 6 * GB, ios_min_bytes: Some(7 * GB), outside_bytes: 0, ..storage(16, 0) };
+        flow.handle(Event::Storage { storage, operation: None }).unwrap();
+        flow.handle(Event::Continue).unwrap();
+        let split = flow.view()["split"].clone();
+        assert_eq!(split["recommended_bytes"], 16 * GB);
+        assert_eq!(split["below_recommended"], true);
+        let ios = 8 * GB;
+        assert!(ios > split["recommended_max_ios_bytes"].as_u64().unwrap() && ios <= split["max_ios_bytes"].as_u64().unwrap());
+        let effects = flow.handle(Event::Split { ios_bytes: ios }).unwrap();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Split { .. })));
     }
 }

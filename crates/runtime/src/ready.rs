@@ -29,7 +29,8 @@ fn system(board: &str, unit: Option<&str>) -> Option<orchard_usb::Device> {
     orchard_usb::list().ok()?.into_iter().find(|d| {
         d.mode == orchard_usb::Mode::Linux
             && d.system != Some(orchard_usb::System::Install)
-            && d.identity.board.as_deref() == Some(board)
+            // The device tree's name can carry "ap" (`n42ap`); the catalog's doesn't.
+            && d.identity.board.as_deref().is_some_and(|b| b == board || b.strip_suffix("ap") == Some(board))
             && unit.is_none_or(|u| d.identity.unit.as_deref() == Some(u))
     })
 }

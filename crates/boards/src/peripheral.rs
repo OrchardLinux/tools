@@ -2,18 +2,25 @@
 //! Bluetooth, touch, …), made from a board's firmware recipe. Install and
 //! RAM boot both use this.
 use crate::catalog::{self, Check, Output, Recipe};
+use crate::data::archive::Archive;
 use crate::data::firmware::Inputs;
 use crate::firmware_build::{write, Written};
+use orchard_cache::source::Source;
 use orchard_cache::store::sha256;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::kernelcache::{self, Kernelcache};
 use orchard_formats::z2fw::{self, Bootloader, Gen1, Profile, N1};
-use orchard_formats::{aop, bluetool, cs42l75, im4p, sgx, trx};
+use orchard_formats::{
+    aop, bluetool, brcm_nvram, cs42l75, dyld_cache, h4isp, im4p, isp_setfile, sgx, trx, typec_phy,
+};
 use std::collections::HashMap;
 use std::path::{Component, Path};
 
 /// Inputs and results larger than this are refused.
 const MAX_FILE: u64 = 256 << 20;
+/// The limit for a dyld shared cache file, which is larger: iOS 15's
+/// subcaches run to over 500 MB.
+const MAX_DYLD_CACHE: u64 = 1 << 30;
 /// The Wi-Fi address firmware carries in place of a unit's own. The platform
 /// layer replaces it at boot.
 const PLACEHOLDER_MAC: &str = "02:00:00:00:00:00";
@@ -35,15 +42,37 @@ enum Step {
     TrxAddNvram {
         nvram: String,
     },
+    /// A text NVRAM with the placeholder address added when it has none.
+    NvramAddMacaddr,
     Im4pPayload,
     /// A gzip file, inflated: the A10 camera ISP's firmware is one in the
     /// system volume.
     Gunzip,
+    /// One member of a ZIP archive, checked against its CRC-32: the A9
+    /// iPhones' modem images are in the IPSW's `.bbfw` archive.
+    ZipMember {
+        member: String,
+    },
+    /// An A9 camera set-file: the array H6ISP's selector pairs with this
+    /// module's name, from the dyld cache file with H6ISP's code (the input)
+    /// and the one with its data.
+    IspSetfile {
+        module: String,
+        data: String,
+    },
+    /// Firmware or one module set-file from the armv7s H4ISPServices image.
+    H4isp {
+        module: Option<String>,
+    },
     /// The CS42L75 codec's speaker protection firmware, from the IM4P
     /// payload of `<board>_CallanFirmware.im4p`.
     Cs42l75Clp,
     /// SmartIO firmware from the kext with this bundle id.
     Smartio {
+        kext: String,
+    },
+    /// The USB3 PHY SRAM patch from the Type-C PHY kext with this bundle id.
+    TypecPhySram {
         kext: String,
     },
     /// One whole section of a kext, found by bundle id in either kind of
@@ -54,6 +83,8 @@ enum Step {
         section: String,
     },
     Vxd,
+    /// The VXD390 decoder's MTX image, from a decoded ARMv7 kernelcache.
+    Vxd390,
     /// A10 video encoder firmware: the AVE2 image of AppleAVE2 whose hash is
     /// the output's.
     Ave2,
@@ -156,9 +187,11 @@ impl<'a> Plan<'a> {
                 // only be made from inputs that are pinned themselves.
                 let reads = output.steps.iter().flat_map(|step| {
                     let also = match step.name.as_str() {
-                        "trx-add-nvram@1" => step.params.get("nvram").and_then(|v| v.as_str()),
+                        "trx-add-nvram@1" => step.params.get("nvram"),
+                        "isp-setfiles-from-dyld-cache@1" => step.params.get("data"),
                         _ => None,
-                    };
+                    }
+                    .and_then(|v| v.as_str());
                     step.input.as_deref().into_iter().chain(also)
                 });
                 for name in reads {
@@ -194,10 +227,23 @@ impl<'a> Plan<'a> {
     /// hash, and returns what was written.
     pub fn build(&self, inputs: &mut Inputs, root: &Path) -> Result<Vec<Written>> {
         let mut written = Vec::new();
+        // An output already there with the hash the recipe pins is kept:
+        // nothing is fetched for it again (the dyld cache's set-files are
+        // read in parts from Apple's servers, for minutes, every time).
+        let mut build = Vec::new();
+        for entry in &self.build {
+            match kept(root, entry.0) {
+                Some(done) => written.push(done),
+                None => build.push(entry),
+            }
+        }
         let mut kernels = HashMap::new();
-        for (output, steps) in &self.build {
+        let mut setfiles = Setfiles::new(&build);
+        let mut cameras = HashMap::new();
+        for (output, steps) in build {
             let dest = &output.destination;
-            let bytes = run(output, steps, inputs, &mut kernels).context(dest)?;
+            let bytes = run(output, steps, inputs, &mut kernels, &mut setfiles, &mut cameras)
+                .context(dest)?;
             let actual = sha256(&bytes);
             if let Check::Sha256(expected) = &output.check {
                 if !actual.eq_ignore_ascii_case(expected) {
@@ -214,22 +260,162 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// The record of `output` when `root` already holds it with the hash the
+/// recipe pins.
+fn kept(root: &Path, output: &Output) -> Option<Written> {
+    let Check::Sha256(expected) = &output.check else {
+        return None;
+    };
+    let path = root.join(&output.destination);
+    let size = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.is_file())?
+        .len();
+    let actual = sha256(&std::fs::read(&path).ok()?);
+    actual.eq_ignore_ascii_case(expected).then(|| Written {
+        destination: output.destination.clone(),
+        size,
+        sha256: actual,
+    })
+}
+
 /// Decoded kernels by input name, so several outputs share one decode.
 type Kernels = HashMap<String, Vec<u8>>;
+
+/// Set-files carved from a pair of dyld cache files (the one with H6ISP's
+/// code, the one with its data; one and the same before iOS 15), by
+/// module. The files are hundreds of MB to over a GB, so they are read in
+/// parts, only where H6ISP is, once for every set-file the plan takes from
+/// them; files the cache has whole are read from there.
+#[derive(Default)]
+struct Setfiles {
+    wanted: HashMap<CachePair, Vec<String>>,
+    carved: HashMap<CachePair, HashMap<String, Result<Vec<u8>>>>,
+}
+
+/// The input names of the dyld cache file with the code, and of the one with
+/// the data.
+type CachePair = (String, String);
+
+/// A file read in parts, as the dyld cache reader takes one.
+struct Parts<S>(S);
+
+impl<S: Source> dyld_cache::Reader for Parts<S> {
+    type Error = Error;
+
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.0.read_at(offset, len)
+    }
+}
+
+impl Setfiles {
+    fn new(build: &[&(&Output, Vec<Step>)]) -> Setfiles {
+        let mut setfiles = Setfiles::default();
+        for (output, steps) in build.iter().copied() {
+            let code = output.steps[0].input.clone().unwrap_or_default();
+            for step in steps {
+                if let Step::IspSetfile { module, data } = step {
+                    let pair = (code.clone(), data.clone());
+                    setfiles
+                        .wanted
+                        .entry(pair)
+                        .or_default()
+                        .push(module.clone());
+                }
+            }
+        }
+        setfiles
+    }
+
+    fn get(
+        &mut self,
+        inputs: &mut Inputs,
+        code: &str,
+        data: &str,
+        module: &str,
+    ) -> Result<Vec<u8>> {
+        let pair = (code.to_owned(), data.to_owned());
+        if !self.carved.contains_key(&pair) {
+            let mut names = vec![code];
+            if data != code {
+                names.push(data);
+            }
+            let wanted = self.wanted.get(&pair).cloned().unwrap_or_default();
+            let whole = names
+                .iter()
+                .map(|name| inputs.cached(name, MAX_DYLD_CACHE))
+                .collect::<Result<Option<Vec<_>>>>()?;
+            let carved = match whole {
+                Some(files) => {
+                    let mut cache = dyld_cache::Cache::new(files.iter().map(|f| &f[..]).collect())?;
+                    carve(&mut cache, &wanted, |e| e.into())
+                }
+                None => {
+                    let files = inputs.open_system(&names)?;
+                    let mut cache = dyld_cache::Cache::new(files.into_iter().map(Parts).collect())?;
+                    carve(&mut cache, &wanted, |e| e)
+                }
+            };
+            self.carved.insert(pair.clone(), carved);
+        }
+        match self.carved[&pair].get(module) {
+            Some(setfile) => setfile.clone(),
+            None => unreachable!("the plan's set-files are all carved"),
+        }
+    }
+}
+
+/// Each module's set-file from `cache`, or why there is none.
+fn carve<R: dyld_cache::Reader>(
+    cache: &mut dyld_cache::Cache<R>,
+    modules: &[String],
+    error: impl Fn(R::Error) -> Error,
+) -> HashMap<String, Result<Vec<u8>>> {
+    modules
+        .iter()
+        .map(|module| {
+            let setfile = isp_setfile::from_dyld_cache(cache, module).map_err(&error);
+            (module.clone(), setfile)
+        })
+        .collect()
+}
 
 fn run(
     output: &Output,
     steps: &[Step],
     inputs: &mut Inputs,
     kernels: &mut Kernels,
+    setfiles: &mut Setfiles,
+    cameras: &mut HashMap<String, h4isp::Services>,
 ) -> Result<Vec<u8>> {
     let first = output.steps[0].input.as_deref().unwrap_or_default();
-    let mut data = inputs.get(first, MAX_FILE)?.bytes;
+    // The armv7s cache exceeds the normal file limit. Read it once per input,
+    // then retain only the two H4ISP sections for the other sensor modules.
+    let (mut data, steps) = match steps.split_first() {
+        Some((Step::H4isp { module }, rest)) => {
+            if !cameras.contains_key(first) {
+                let cache = inputs.get(first, MAX_DYLD_CACHE)?.bytes;
+                cameras.insert(first.to_owned(), h4isp::Services::from_cache(&cache)?);
+            }
+            (cameras[first].output(module.as_deref())?.to_vec(), rest)
+        }
+        // Read once for all outputs, through `setfiles`.
+        Some((Step::IspSetfile { .. }, _)) => (Vec::new(), steps),
+        _ => (inputs.get(first, MAX_FILE)?.bytes, steps),
+    };
     for step in steps {
         data = match step {
+            Step::IspSetfile { module, data } => setfiles.get(inputs, first, data, module)?,
             Step::Smartio { kext } => {
                 kernelcache::smartio(&Kernelcache::new(kernel(kernels, first, &data)?)?, kext)?
                     .to_vec()
+            }
+            Step::TypecPhySram { kext } => {
+                typec_phy::sram(&Kernelcache::new(kernel(kernels, first, &data)?)?, kext)?
             }
             Step::KextSection {
                 bundle,
@@ -245,6 +431,7 @@ fn run(
             Step::Vxd => {
                 kernelcache::vxd(&Kernelcache::new(kernel(kernels, first, &data)?)?)?.to_vec()
             }
+            Step::Vxd390 => kernelcache::vxd390(&Kernelcache::new(&data)?)?,
             Step::Ave2 => pinned(
                 output,
                 kernelcache::ave2_images(&Kernelcache::new(kernel(kernels, first, &data)?)?)?,
@@ -300,6 +487,7 @@ fn run(
             Step::TrxAddNvram { nvram } => {
                 trx::add_nvram(&data, &inputs.get(nvram, MAX_FILE)?.bytes, PLACEHOLDER_MAC)?
             }
+            Step::NvramAddMacaddr => brcm_nvram::add_macaddr(&data, PLACEHOLDER_MAC)?,
             Step::Cs42l75Clp => cs42l75::clp_firmware(&data)?,
             Step::Im4pPayload => {
                 let payload = im4p::payload(&data)?;
@@ -308,7 +496,11 @@ fn run(
                 }
                 payload.to_vec()
             }
+            Step::H4isp { module } => h4isp::Services::from_cache(&data)?
+                .output(module.as_deref())?
+                .to_vec(),
             Step::Gunzip => gunzip(&data, MAX_FILE)?,
+            Step::ZipMember { member } => Archive::open(data)?.read(member, MAX_FILE)?,
         };
     }
     Ok(data)
@@ -582,7 +774,31 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             &["build"],
         ),
         "im4p-payload@1" => (Step::Im4pPayload, &[]),
+        "h4isp-from-services@1" if raw.params.contains_key("module") => (
+            Step::H4isp {
+                module: Some(string("module")?),
+            },
+            &["module"],
+        ),
+        "h4isp-from-services@1" => (Step::H4isp { module: None }, &[]),
         "gunzip@1" => (Step::Gunzip, &[]),
+        "zip-member@1" => (
+            Step::ZipMember {
+                member: string("member")?,
+            },
+            &["member"],
+        ),
+        "isp-setfiles-from-dyld-cache@1" => {
+            let module = string("module")?;
+            isp_setfile::magic(&module)?;
+            (
+                Step::IspSetfile {
+                    module,
+                    data: string("data")?,
+                },
+                &["data", "module"],
+            )
+        }
         "cs42l75-clp@1" => (Step::Cs42l75Clp, &[]),
         "smartio-from-kernelcache@1" => (
             Step::Smartio {
@@ -600,6 +816,16 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             }
             (Step::Smartio { kext }, &["kext"])
         }
+        "typec-phy-sram-from-kernelcache@1" => {
+            let kext = string("kext")?;
+            if !typec_phy::kexts().any(|k| k == kext) {
+                return Err(Error::new(
+                    Code::Format,
+                    format!("unknown Type-C PHY kext {kext}"),
+                ));
+            }
+            (Step::TypecPhySram { kext }, &["kext"])
+        }
         "section-from-kernelcache@1" => (
             Step::KextSection {
                 bundle: string("bundle")?,
@@ -609,6 +835,7 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             &["bundle", "section", "segment"],
         ),
         "vxd-firmware-from-kernelcache@1" => (Step::Vxd, &[]),
+        "vxd390-firmware-from-kernelcache@1" => (Step::Vxd390, &[]),
         "ave2-firmware-from-kernelcache@1" => (Step::Ave2, &[]),
         "agx-g9p-firmware-from-kernelcache@1" => (Step::AgxG9p, &[]),
         "agx-g9g-firmware-from-kernelcache@1" => (Step::AgxG9g, &[]),
@@ -637,6 +864,15 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
                 &["nvram", "placeholder_mac"],
             )
         }
+        "nvram-add-macaddr@1" => {
+            if string("placeholder_mac")? != PLACEHOLDER_MAC {
+                return Err(Error::new(
+                    Code::Format,
+                    format!("Wi-Fi NVRAM must carry the address {PLACEHOLDER_MAC}"),
+                ));
+            }
+            (Step::NvramAddMacaddr, &["placeholder_mac"])
+        }
         _ => return Ok(None),
     };
     let mut names: Vec<_> = raw.params.keys().map(String::as_str).collect();
@@ -652,6 +888,7 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
     }
     let mut needed = raw.input.iter().chain(match &step {
         Step::TrxAddNvram { nvram } => Some(nvram),
+        Step::IspSetfile { data, .. } => Some(data),
         _ => None,
     });
     if let Some(missing) = needed.find(|n| !recipe.inputs.contains_key(*n)) {
@@ -717,6 +954,7 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>(),
             outputs,
+            keys: Default::default(),
         }
     }
 
@@ -790,6 +1028,36 @@ mod tests {
         assert!(kernelcache::SMARTIO_KEXTS.contains(&"com.apple.driver.AppleT8015SmartIO"));
         assert_eq!(
             plan_of("com.apple.driver.Other").unwrap_err().code,
+            Code::Format
+        );
+    }
+
+    #[test]
+    fn typec_phy_sram_step_takes_a_known_kext() {
+        let plan_of = |kext: &str| {
+            let recipe = recipe(
+                &[("kernelcache", b"kernel")],
+                vec![output(
+                    "lib/firmware/apple/t8027-usb3-sram.bin",
+                    b"fw",
+                    vec![step(
+                        "typec-phy-sram-from-kernelcache@1",
+                        Some("kernelcache"),
+                        &[("kext", kext)],
+                    )],
+                )],
+            );
+            Plan::new(&recipe).map(|plan| plan.build[0].1.clone())
+        };
+        let kext = "com.apple.driver.AppleT8027TypeCPhy";
+        assert_eq!(
+            plan_of(kext).unwrap(),
+            [Step::TypecPhySram { kext: kext.into() }]
+        );
+        assert_eq!(
+            plan_of("com.apple.driver.AppleT8020TypeCPhy")
+                .unwrap_err()
+                .code,
             Code::Format
         );
     }
@@ -1010,6 +1278,52 @@ mod tests {
     }
 
     #[test]
+    fn the_nvram_address_step_takes_the_placeholder() {
+        let recipe = recipe(&[("nvram", b"a=1\n")], vec![]);
+        let with = |params: &[(&str, &str)]| {
+            parse(&step("nvram-add-macaddr@1", Some("nvram"), params), &recipe)
+        };
+        assert_eq!(
+            with(&[("placeholder_mac", PLACEHOLDER_MAC)]).unwrap(),
+            Some(Step::NvramAddMacaddr)
+        );
+        assert!(with(&[]).is_err());
+        assert!(with(&[("placeholder_mac", "00:11:22:33:44:55")]).is_err());
+        assert!(with(&[("placeholder_mac", PLACEHOLDER_MAC), ("nvram", "nvram")]).is_err());
+    }
+
+    #[test]
+    fn builds_a_wifi_nvram_with_the_placeholder_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let nvram = b"boardtype=0x1\n";
+        store.put(&Key::Sha256(sha256(nvram)), nvram).unwrap();
+        let built = b"boardtype=0x1\nmacaddr=02:00:00:00:00:00\n";
+        let recipe = recipe(
+            &[("second.txt", nvram)],
+            vec![output(
+                "lib/firmware/brcm/brcmfmac4329-sdio.txt",
+                built,
+                vec![step(
+                    "nvram-add-macaddr@1",
+                    Some("second.txt"),
+                    &[("placeholder_mac", PLACEHOLDER_MAC)],
+                )],
+            )],
+        );
+        let board = board(dir.path());
+        let root = dir.path().join("out");
+        Plan::new(&recipe)
+            .unwrap()
+            .build(&mut Inputs::new(&store, &board, &recipe), &root)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("lib/firmware/brcm/brcmfmac4329-sdio.txt")).unwrap(),
+            built
+        );
+    }
+
+    #[test]
     fn the_codec_clp_step_takes_no_parameters() {
         let recipe = recipe(&[("callan", b"x")], vec![]);
         let plain = step("cs42l75-clp@1", Some("callan"), &[]);
@@ -1075,6 +1389,159 @@ mod tests {
             std::fs::read(root.join("lib/firmware/apple/isp.bin")).unwrap(),
             b"isp firmware"
         );
+    }
+
+    #[test]
+    fn keeps_an_output_already_built_with_the_pinned_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let packed = gzip(b"isp firmware");
+        let recipe = recipe(
+            &[("isp.bin.gz", &packed)],
+            vec![output(
+                "lib/firmware/apple/isp.bin",
+                b"isp firmware",
+                vec![step("gunzip@1", Some("isp.bin.gz"), &[])],
+            )],
+        );
+        let board = board(dir.path());
+        let root = dir.path().join("out");
+        // The input is nowhere: only the file already there can do.
+        let empty = Store::open(Some(&dir.path().join("empty"))).unwrap();
+        let build = || {
+            Plan::new(&recipe)
+                .unwrap()
+                .build(&mut Inputs::new(&empty, &board, &recipe), &root)
+        };
+        std::fs::create_dir_all(root.join("lib/firmware/apple")).unwrap();
+        std::fs::write(root.join("lib/firmware/apple/isp.bin"), b"isp firmware").unwrap();
+        let written = build().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].sha256, sha256(b"isp firmware"));
+        assert_eq!(written[0].size, 12);
+        // A file that differs is made again, which here needs the input.
+        std::fs::write(root.join("lib/firmware/apple/isp.bin"), b"old firmware").unwrap();
+        assert!(build().is_err());
+    }
+
+    #[test]
+    fn the_zip_member_step_names_its_member() {
+        let recipe = recipe(&[("modem.bbfw", b"x")], vec![]);
+        let named = step("zip-member@1", Some("modem.bbfw"), &[("member", "sbl1.mbn")]);
+        assert_eq!(
+            parse(&named, &recipe).unwrap(),
+            Some(Step::ZipMember {
+                member: "sbl1.mbn".into()
+            })
+        );
+        assert!(parse(&step("zip-member@1", Some("modem.bbfw"), &[]), &recipe).is_err());
+    }
+
+    #[test]
+    fn builds_from_a_zip_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        let bbfw = orchard_formats::zip::write(&[
+            ("tz.mbn".into(), b"trustzone".to_vec(), 0o644),
+            ("sbl1.mbn".into(), b"modem boot loader".to_vec(), 0o644),
+        ])
+        .unwrap();
+        store.put(&Key::Sha256(sha256(&bbfw)), &bbfw).unwrap();
+        let recipe = recipe(
+            &[("modem.bbfw", &bbfw)],
+            vec![output(
+                "lib/firmware/apple/mav13/sbl1.mbn",
+                b"modem boot loader",
+                vec![step(
+                    "zip-member@1",
+                    Some("modem.bbfw"),
+                    &[("member", "sbl1.mbn")],
+                )],
+            )],
+        );
+        let board = board(dir.path());
+        let root = dir.path().join("out");
+        Plan::new(&recipe)
+            .unwrap()
+            .build(&mut Inputs::new(&store, &board, &recipe), &root)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("lib/firmware/apple/mav13/sbl1.mbn")).unwrap(),
+            b"modem boot loader"
+        );
+    }
+
+    fn setfile_step(module: &str, data: &str) -> catalog::Step {
+        step(
+            "isp-setfiles-from-dyld-cache@1",
+            Some("dyld.2"),
+            &[("module", module), ("data", data)],
+        )
+    }
+
+    #[test]
+    fn the_set_file_step_takes_a_module_and_a_data_input() {
+        let recipe = recipe(&[("dyld.2", b"text"), ("dyld.4", b"data")], vec![]);
+        assert_eq!(
+            parse(&setfile_step("9611_01XX", "dyld.4"), &recipe).unwrap(),
+            Some(Step::IspSetfile {
+                module: "9611_01XX".into(),
+                data: "dyld.4".into(),
+            })
+        );
+        // A module named as in the C string, and a data input the recipe has.
+        assert!(parse(&setfile_step("9611_01", "dyld.4"), &recipe).is_err());
+        assert!(parse(&setfile_step("9611_01XX", "dyld.5"), &recipe).is_err());
+        let mut fewer = setfile_step("9611_01XX", "dyld.4");
+        fewer.params.remove("data");
+        assert!(parse(&fewer, &recipe).is_err());
+        let mut more = setfile_step("9611_01XX", "dyld.4");
+        more.params.insert("size".into(), 16.into());
+        assert!(parse(&more, &recipe).is_err());
+    }
+
+    #[test]
+    fn a_pending_set_file_needs_a_pinned_data_input() {
+        let mut recipe = recipe(&[("dyld.2", b"text"), ("dyld.4", b"data")], vec![]);
+        recipe.outputs.push(Output {
+            destination: "lib/firmware/apple/isp-s8000-set-9611_01.bin".into(),
+            check: Check::Pending("not measured".into()),
+            steps: vec![setfile_step("9611_01XX", "dyld.4")],
+        });
+        assert_eq!(Plan::new(&recipe).unwrap().pending.len(), 1);
+        recipe.inputs.get_mut("dyld.4").unwrap().sha256 = None;
+        let e = Plan::new(&recipe).unwrap_err();
+        assert!(e.message.contains("unpinned input dyld.4"), "{e}");
+    }
+
+    #[test]
+    fn set_files_read_both_cache_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
+        // Caches with no mappings and no images: both are read and parsed,
+        // and H6ISP is in neither.
+        let mut empty = b"dyld_v1   arm64\0".to_vec();
+        empty.resize(0x200, 0);
+        empty[0x10] = 0xc8;
+        empty[0x11] = 0x01;
+        let mut other = empty.clone();
+        other[0x1ff] = 1;
+        for file in [&empty, &other] {
+            store.put(&Key::Sha256(sha256(file)), file).unwrap();
+        }
+        let recipe = recipe(
+            &[("dyld.2", &empty), ("dyld.4", &other)],
+            vec![output(
+                "lib/firmware/apple/isp-s8000-set-9611_01.bin",
+                b"set-file",
+                vec![setfile_step("9611_01XX", "dyld.4")],
+            )],
+        );
+        let board = board(dir.path());
+        let e = Plan::new(&recipe)
+            .unwrap()
+            .build(&mut Inputs::new(&store, &board, &recipe), dir.path())
+            .unwrap_err();
+        assert!(e.message.contains("no such image"), "{e}");
     }
 
     #[test]

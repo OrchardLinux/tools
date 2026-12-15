@@ -88,7 +88,7 @@ pub enum Command {
     /// Resolve what a distribution build takes from orchard finished
     /// (kernels, m1n1, Pongo, tools) into one JSON document
     Inputs(crate::commands::build::InputsArgs),
-    /// Write the source keys of the components a nightly publishes
+    /// Write the source keys of the components a dev build publishes
     /// (component-keys.json), from the data's files alone
     #[command(hide = true)]
     ComponentKeys {
@@ -208,6 +208,19 @@ pub enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// A development kernel beside the installed system's own, over SSH
+    /// with sudo: `orchard launch --entry dev-…` starts it, and the system's
+    /// own entry stays the default
+    Kernel {
+        #[command(subcommand)]
+        command: KernelCommand,
+        #[command(flatten)]
+        reach: ReachArgs,
+        /// A file whose first line is the device user's password for sudo
+        /// (- for stdin), so no terminal is needed; never the password itself
+        #[arg(long, value_name = "FILE", global = true)]
+        password_file: Option<std::path::PathBuf>,
+    },
     /// Look inside firmware archives (IPSWs)
     Fw(FwArgs),
     /// List the boards in the orchard data
@@ -222,11 +235,18 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<DataCommand>,
     },
+    /// Open Orchard's window: the installer and the launcher (the app
+    /// only; this command line on its own has no window)
+    App {
+        /// What the window takes (--system ID, --channel stable|dev)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Replace this program with its latest release
     Update {
         /// The newest build of main instead of the latest release
         #[arg(long)]
-        nightly: bool,
+        dev: bool,
     },
     /// Show what this computer has of what orchard uses, and what each is
     /// needed for; changes nothing
@@ -335,7 +355,9 @@ fn number(text: &str) -> Result<u64, String> {
 #[derive(Subcommand)]
 pub enum DfuCommand {
     /// Bring the connected device into DFU mode, as palera1n -D: from iOS
-    /// through recovery mode, then the button steps; starts nothing there
+    /// through recovery mode, then the button steps; from Orchard Linux the
+    /// same, restarted into recovery mode with auto-boot off; starts nothing
+    /// there
     Enter {
         /// Seconds to wait for the device; 0 waits for ever
         #[arg(long, default_value = "0")]
@@ -478,6 +500,37 @@ pub enum CacheCommand {
 pub struct FwArgs {
     #[command(subcommand)]
     pub command: Fw,
+}
+
+#[derive(Subcommand)]
+pub enum KernelCommand {
+    /// Put a kernel and its modules on the system as an entry of its own
+    /// (dev-TOKEN-RELEASE). Its release must differ from the system's own
+    /// kernels'
+    Add {
+        /// The kernel image (arch/arm/boot/zImage, arch/arm64/boot/Image)
+        #[arg(long)]
+        kernel: std::path::PathBuf,
+        /// Its modules as make modules_install leaves them: lib/modules/RELEASE
+        #[arg(long)]
+        modules: std::path::PathBuf,
+        /// An initrd (default: the system's own entry's)
+        #[arg(long)]
+        initrd: Option<std::path::PathBuf>,
+        /// The device tree (default: the system's own entry's)
+        #[arg(long)]
+        dtb: Option<std::path::PathBuf>,
+        /// Kernel arguments after the system's own
+        #[arg(long, value_name = "ARGS")]
+        options: Option<String>,
+    },
+    /// Take a development kernel off again: its entry, files and modules
+    Remove {
+        /// Its release
+        release: String,
+    },
+    /// The development kernels on the system
+    List,
 }
 
 #[derive(Subcommand)]

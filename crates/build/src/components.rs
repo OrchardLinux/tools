@@ -4,6 +4,8 @@
 //! otherwise built by its recipe and kept in the cache.
 use crate::platform::descriptor;
 use crate::{invalid, json, kernel, published, recipes, Build, RELEASES};
+use orchard_boards::catalog::Catalog;
+use orchard_boards::routes::{self, Kind};
 use orchard_cache::component::Key;
 use orchard_cache::{Code, Context, Error, Result};
 use std::ffi::OsStr;
@@ -179,7 +181,7 @@ fn build_tools(build: &Build, architecture: &str) -> Result<PathBuf> {
 }
 
 /// The directory of static recovery tools for the platform of `device`:
-/// the nightly's when it is of this state, else built or reused.
+/// the dev build's when it is of this state, else built or reused.
 pub fn tools(build: &Build, device: &str) -> Result<PathBuf> {
     let architecture = descriptor(&build.root, device)?.arch;
     if architecture == "arm64" {
@@ -202,7 +204,7 @@ struct Released {
 /// Pongo needs macOS with Xcode and the iPhoneOS SDK to build and is the
 /// same for every device, so an unchanged recipe uses the released binary.
 /// A checkout says whether its recipe changed since its newest release tag;
-/// a copy of a nightly uses the Pongo that nightly was published with.
+/// a copy of a dev build uses the Pongo that dev build was published with.
 fn released_pongo(build: &Build) -> Option<Released> {
     let root = &build.root;
     let described = root.join(".git").exists().then(|| {
@@ -363,6 +365,26 @@ pub fn build_m1n1(build: &Build) -> Result<PathBuf> {
     Ok(entry.join("m1n1.bin"))
 }
 
+/// Whether a payload for `board` is Cascadia's: the boot route the board
+/// takes by default (orchard's `routes.toml`) ends in Cascadia's loader. On
+/// the 32-bit boards that route is the patched iBSS, which ends in m1n1's
+/// 32-bit build, as `run` starts them; Cascadia's `autogo` is taken only by
+/// name. Board data older than `routes.toml` keeps the older rule: a board
+/// with a Cascadia profile.
+pub fn takes_cascadia(root: &Path, described: &crate::platform::Descriptor, board: &str) -> Result<bool> {
+    if described.arch != "arm" {
+        return Ok(false);
+    }
+    let catalog = Catalog::open(root)?;
+    if !routes::present(&catalog) {
+        return Ok(cascadia_profile(root, board).is_ok());
+    }
+    let chip = catalog.board_chip(&catalog.board(board)?)?;
+    let routes = routes::read(&catalog)?;
+    let route = routes.pick(Kind::Boot, &chip, None, None)?;
+    Ok(route.ends.as_deref() == Some("cascadia"))
+}
+
 /// A board's profile for Cascadia's loader.
 pub fn cascadia_profile(root: &Path, board: &str) -> Result<PathBuf> {
     let path = root.join("devices").join(board).join("cascadia.toml");
@@ -401,6 +423,27 @@ pub fn cascadia_loader(build: &Build, board: &str) -> Result<PathBuf> {
     Ok(entry.join("loader.bin"))
 }
 
+/// m1n1's 32-bit build, which the m1n1 producer writes beside `m1n1.bin`.
+pub fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
+    let path = m1n1.with_file_name("m1n1-armv7.macho");
+    if !path.is_file() {
+        return Err(Error::new(Code::NotFound, format!("missing component {}", path.display())));
+    }
+    Ok(path)
+}
+
+/// A board-specific ARMv7 loader where the producer writes one beside the
+/// generic build. Keep the generic build for every other board: early
+/// watchdog and breadcrumb MMIO addresses are not portable between the
+/// A5-A6X chips.
+pub fn m1n1_armv7_for(m1n1: &Path, board: &str) -> Result<PathBuf> {
+    let specific = m1n1.with_file_name(format!("m1n1-armv7-{board}.macho"));
+    if specific.is_file() {
+        return Ok(specific);
+    }
+    m1n1_armv7(m1n1)
+}
+
 /// Components given on the command line; each bypasses its producer.
 #[derive(Debug, Clone, Default)]
 pub struct Given {
@@ -419,7 +462,7 @@ pub struct Components {
     pub kernel: PathBuf,
     pub busybox: PathBuf,
     pub loader: PathBuf,
-    /// None for boards Cascadia's loader starts.
+    /// None for the 32-bit boards, which Pongo does not start.
     pub pongo: Option<PathBuf>,
 }
 
@@ -431,10 +474,11 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
             "give a staged kernel (--kernel-dir) or a kernel tree (--kernel), not both",
         ));
     }
-    let cascadia = described.loader == "cascadia";
-    if given.pongo.is_some() && cascadia {
+    let cascadia = takes_cascadia(&build.root, &described, device)?;
+    let arm = described.arch == "arm";
+    if given.pongo.is_some() && arm {
         return Err(invalid(
-            "Cascadia payloads use recovery-autogo firmware stages",
+            "the 32-bit boards start from Apple's iBoot stages, not through Pongo",
         ));
     }
     let tree = match &given.kernel_tree {
@@ -442,7 +486,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
         None => None,
     };
     let absolute = |path: &PathBuf| path.canonicalize().context(path.display());
-    let pongo = match (&given.pongo, cascadia) {
+    let pongo = match (&given.pongo, arm) {
         (Some(pongo), _) => Some(absolute(pongo)?),
         (None, true) => None,
         (None, false) => Some(pongo(build)?),
@@ -455,7 +499,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
         None if build.contract.board_modules.is_none() && build.root.join("kernel/modules").join(device).is_dir() => {
             kernel::prepare(build, device, None)?
         }
-        // The nightly's when it was built from this state of the data.
+        // The dev build's when it was built from this state of the data.
         None => match published::kernel(build, &described.platform)? {
             Some(kernel) => kernel,
             None => kernel::prepare(build, device, None)?,
@@ -468,7 +512,11 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
     let loader = match (&given.loader, cascadia) {
         (Some(loader), _) => absolute(loader)?,
         (None, true) => cascadia_loader(build, device)?,
-        // The nightly's when it was built from these recipes.
+        // The dev build's when it was built from these recipes.
+        (None, false) if arm => match published::m1n1_armv7_for(build, device)? {
+            Some(loader) => loader,
+            None => m1n1_armv7_for(&build_m1n1(build)?, device)?,
+        },
         (None, false) => match published::m1n1(build)? {
             Some(loader) => loader,
             None => build_m1n1(build)?,
@@ -485,7 +533,7 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
 /// Pongo, orchard's m1n1 and the static tools, which every arm64 platform
 /// shares: `(pongo, m1n1, tools directory)`.
 pub fn shared(build: &Build) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    // The nightly's m1n1 and tools when built from the same recipes; built here otherwise.
+    // The dev build's m1n1 and tools when built from the same recipes; built here otherwise.
     let loader = match published::m1n1(build)? {
         Some(loader) => loader,
         None => build_m1n1(build)?,
@@ -500,6 +548,19 @@ pub fn shared(build: &Build) -> Result<(PathBuf, PathBuf, PathBuf)> {
 #[cfg(test)]
 mod ram_tools_tests {
     use super::*;
+
+    #[test]
+    fn an_armv7_board_gets_its_specific_loader_without_changing_the_generic_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let m1n1 = dir.path().join("m1n1.bin");
+        let generic = dir.path().join("m1n1-armv7.macho");
+        let n42 = dir.path().join("m1n1-armv7-n42.macho");
+        for path in [&m1n1, &generic, &n42] {
+            std::fs::write(path, path.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        assert_eq!(m1n1_armv7_for(&m1n1, "n42").unwrap(), n42);
+        assert_eq!(m1n1_armv7_for(&m1n1, "p105").unwrap(), generic);
+    }
 
     fn tools_directory(names: &[&str], list: Option<&str>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

@@ -101,6 +101,19 @@ pub(crate) struct Port {
     _interface: Option<nusb::Interface>,
 }
 
+/// A refused open with the programs that have the device open named in it,
+/// where the system says who they are (macOS): "Google Chrome (pid 812)"
+/// tells the user what to close.
+fn held(mut refused: Fault, location: &str) -> Fault {
+    if refused.kind == Kind::Busy {
+        let holders: Vec<String> = crate::holders(location).into_iter().map(|(pid, name)| format!("{name} (pid {pid})")).collect();
+        if !holders.is_empty() {
+            refused.detail = format!("{}; open in {}", refused.detail, holders.join(", "));
+        }
+    }
+    refused
+}
+
 impl Port {
     /// Opens the device at `device.location`, with the bulk OUT endpoint the
     /// protocol uses, if any.
@@ -118,7 +131,7 @@ impl Port {
                     format!("no {} device at {}", mode.as_str(), device.location),
                 )
             })?;
-        let opened = crate::error::open_device(&info)?;
+        let opened = crate::error::open_device(&info).map_err(|refused| held(refused, &device.location))?;
         opened.set_configuration(1).wait()?;
         let interface = match bulk_out.is_some() || cfg!(target_os = "linux") {
             true => Some(opened.detach_and_claim_interface(0).wait()?),
@@ -134,6 +147,27 @@ impl Port {
             _interface: interface,
         })
     }
+}
+
+/// A USB reset of the device at `device.location`, in whatever mode it is:
+/// only the reset, with no configuration set and no interface claimed first.
+/// The device enumerates again afterwards.
+pub fn reset_device(device: &Device) -> Result<(), crate::Error> {
+    use crate::error::During;
+    let reset = || -> Result<(), Fault> {
+        let info = nusb::list_devices()
+            .wait()?
+            .find(|info| location(info) == device.location)
+            .ok_or_else(|| Fault::new(Kind::Disconnected, format!("no device at {}", device.location)))?;
+        let opened = crate::error::open_device(&info)?;
+        match opened.reset().wait() {
+            Ok(()) => Ok(()),
+            // A device that already left has done what the reset asks for.
+            Err(e) if e.kind() == nusb::ErrorKind::Disconnected => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    };
+    reset().during("USB reset")
 }
 
 fn split(target: Target) -> (ControlType, Recipient) {

@@ -25,15 +25,13 @@ plist.workspace = true
 ureq.workspace = true
 rustls.workspace = true
 getrandom = "0.3"
+ruzstd = "0.8"
 
 # sha2 0.10 only builds its ARMv8 SHA-2 instruction backend with `asm` (x86
 # SHA-NI is detected at runtime without it). Features unify across the build,
 # so every crate's hashing on Apple silicon and ARM Linux gets the hardware path.
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
-
-[build-dependencies]
-orchard-formats.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

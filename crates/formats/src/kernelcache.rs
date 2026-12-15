@@ -1,4 +1,4 @@
-//! ARM64 kernelcaches, and firmware embedded in their kexts. Two kinds: the
+//! Kernelcaches, and firmware embedded in their kexts. Two kinds: the
 //! prelinked `MH_EXECUTE` kernel (iOS 15 and older on these devices), whose
 //! kexts are found by their prelink info, and the `MH_FILESET` (iOS 16 and
 //! later), whose kexts are fileset entries named by bundle id. Never by
@@ -10,11 +10,12 @@ use crate::{im4p, img4, lzfse, lzss, Error, Result};
 /// Decompressed kernels larger than this are refused.
 const MAX_KERNEL: usize = 256 << 20;
 
-/// The bundle ids `smartio` accepts: A10, A9, A8 and A8X, A7, A10X, A11.
+/// The bundle ids `smartio` accepts: A10, A9, A9X, A8 and A8X, A7, A10X, A11.
 /// The first is what `smartio-from-kernelcache@1` means.
 pub const SMARTIO_KEXTS: &[&str] = &[
     "com.apple.driver.AppleT8010SmartIO",
     "com.apple.driver.AppleS8000SmartIO",
+    "com.apple.driver.AppleS8001SmartIO",
     "com.apple.driver.AppleT7000SmartIO",
     "com.apple.driver.AppleS5L8960XSmartIO",
     "com.apple.driver.AppleT8011SmartIO",
@@ -32,6 +33,23 @@ pub fn decode(im4p_bytes: &[u8]) -> Result<Vec<u8>> {
         return Err(Error("kernelcache payload is neither LZFSE nor LZSS"));
     };
     Ok(macho::arm64(&kernel)?.to_vec())
+}
+
+/// Decodes a legacy IMG3 kernelcache to its ARM Mach-O. The recipe hashes
+/// the decompressed bytes, just as it does for an IM4P input.
+pub fn decode_img3(
+    image: &crate::img3::Image<'_>,
+    key: Option<&crate::crypto::Key>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let payload = image.decode(key)?;
+    let (kernel, _) = lzss::decompress(&payload, limit.min(MAX_KERNEL as u64) as usize)?;
+    if !kernel.starts_with(&[0xce, 0xfa, 0xed, 0xfe, 12, 0, 0, 0])
+        || macho::parse(&kernel, 0)?.filetype != macho::MH_EXECUTE
+    {
+        return Err(Error("IMG3 kernelcache is not an ARM executable"));
+    }
+    Ok(kernel)
 }
 
 /// Wraps `kernel` as the restore kernelcache iBoot's `bootx` starts: LZSS
@@ -416,18 +434,88 @@ pub fn vxd<'a>(kc: &Kernelcache<'a>) -> Result<&'a [u8]> {
     }
 }
 
+/// VXD390 firmware from a decoded 32-bit kernelcache. AppleVXD390 builds a
+/// 40 KiB MTX image from the text and data in __TEXT.__const. Its descriptor
+/// in __DATA.__const gives the two source pointers and the data's MTX offset.
+pub fn vxd390(kc: &Kernelcache<'_>) -> Result<Vec<u8>> {
+    const IMAGE_SIZE: usize = 0xa000;
+    const TRAILER: usize = IMAGE_SIZE - 4;
+    const DESCRIPTOR_SIZE: usize = 0x2c;
+
+    let sections = kc.kext("com.apple.driver.AppleVXD390")?;
+    let records = kc.section("__DATA", "__const", &sections)?;
+    let constants = kc.section("__TEXT", "__const", &sections)?;
+    let strings = kc.section("__TEXT", "__cstring", &sections)?;
+    let constants_bytes = kc.read(constants.addr, constants.size)?;
+    let strings_bytes = kc.read(strings.addr, strings.size)?;
+    let source = |addr, len| {
+        let offset = usize::try_from(u64::from(addr).checked_sub(constants.addr)?).ok()?;
+        constants_bytes.get(offset..offset.checked_add(len)?)
+    };
+    let version = |addr| {
+        let offset = usize::try_from(u64::from(addr).checked_sub(strings.addr)?).ok()?;
+        strings_bytes.get(offset..)?.get(..4)
+    };
+    let mut matches = kc
+        .read(records.addr, records.size)?
+        .windows(DESCRIPTOR_SIZE)
+        .step_by(4)
+        .filter_map(|record| {
+            let word = |at| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+            let (text_size, data_size, data_offset) =
+                (word(8) as usize, word(12) as usize, word(16) as usize);
+            let (text_addr, data_addr) = (word(20), word(24));
+            if text_size == 0
+                || data_size == 0
+                || text_size > data_offset
+                || data_offset.checked_add(data_size)? > TRAILER
+                || text_addr.checked_add(text_size as u32)? != data_addr
+                || version(word(0))? != b"REL_"
+            {
+                return None;
+            }
+            Some((
+                source(text_addr, text_size)?,
+                source(data_addr, data_size)?,
+                data_offset,
+            ))
+        });
+    let (Some((text, data, data_offset)), None) = (matches.next(), matches.next()) else {
+        return Err(Error(
+            "AppleVXD390 does not hold exactly one firmware descriptor",
+        ));
+    };
+    let mut image = vec![0xcd; IMAGE_SIZE];
+    image[..text.len()].copy_from_slice(text);
+    image[data_offset..data_offset + data.len()].copy_from_slice(data);
+    image[TRAILER..].fill(0x10);
+    Ok(image)
+}
+
 /// AVE2 video encoder firmware: the ARM images in AppleAVE2's
 /// `__TEXT.__const`, one per chip family (iOS 14.5 has "rhea" for the A10 and
-/// "cronus"). The recipe's hash picks one; see [`ave2_split`].
+/// "cronus" for the A11). The recipe's hash picks one; see [`ave2_split`].
+///
+/// A kext merged into the kernel (the A11's iOS 14 kernelcache) keeps them in
+/// the kernel's one `__TEXT.__const`, among everything else that is constant.
 pub fn ave2_images<'a>(kc: &Kernelcache<'a>) -> Result<Vec<&'a [u8]>> {
-    let sections = kc.kext("com.apple.driver.AppleAVE2")?;
-    let constant = kc.section("__TEXT", "__const", &sections)?;
+    let own = kc.kext_or_merged("com.apple.driver.AppleAVE2")?;
+    let sections = own.as_deref().unwrap_or(&kc.sections);
+    let constant = kc.section("__TEXT", "__const", sections)?;
     Ok(ave2_split(kc.read(constant.addr, constant.size)?))
 }
+
+/// The largest AVE2 image looked for behind the last vector table.
+const AVE2_MAX: usize = 4 << 20;
 
 /// The images in `constant`: each starts with an ARM vector table (a branch,
 /// then seven branches to themselves) and has "FFW Application" at 0x40, and
 /// it runs to the next image or the section's end.
+///
+/// Where the section goes on behind the last image (a merged kext), that
+/// image's end is not marked. The images known end with eight 0xff bytes,
+/// eight bytes into a page of their own, so every such end within
+/// [`AVE2_MAX`] is a candidate as well.
 fn ave2_split(constant: &[u8]) -> Vec<&[u8]> {
     const SPIN: [u8; 4] = [0xfe, 0xff, 0xff, 0xea];
     let starts: Vec<usize> = (0..constant.len().saturating_sub(0x50))
@@ -438,11 +526,20 @@ fn ave2_split(constant: &[u8]) -> Vec<&[u8]> {
         })
         .collect();
     let ends = starts.iter().skip(1).copied().chain([constant.len()]);
-    starts
+    let mut images: Vec<&[u8]> = starts
         .iter()
         .zip(ends)
         .map(|(&start, end)| &constant[start..end])
-        .collect()
+        .collect();
+    if let Some(&last) = starts.last() {
+        let rest = &constant[last..];
+        let closed = (0x1008..rest.len().min(AVE2_MAX))
+            .step_by(0x1000)
+            .filter(|&end| rest[end - 8..end] == [0xff; 8])
+            .map(|end| &rest[..end]);
+        images.extend(closed);
+    }
+    images
 }
 
 #[cfg(test)]
@@ -732,6 +829,24 @@ mod tests {
     }
 
     #[test]
+    fn the_last_ave2_image_may_end_before_its_section_does() {
+        // A merged kext: the kernel's constants go on behind the image, which
+        // ends with eight 0xff bytes, eight bytes into a page.
+        let mut image = ave2(0x3c, b"cronus");
+        image.resize(0x2000, 0);
+        image.extend([0xff; 8]);
+        let mut constant = vec![0x5a; 9];
+        constant.extend(&image);
+        constant.extend([0x5a; 0x3000]);
+        let found = ave2_split(&constant);
+        assert_eq!(found, vec![&constant[9..], &image[..]]);
+
+        // No such end, no further candidate.
+        let open = ave2(0x3c, &[0x5a; 0x3000]);
+        assert_eq!(ave2_split(&open), vec![&open[..]]);
+    }
+
+    #[test]
     fn the_a7_ldr_is_found_as_the_a8_ldr_is() {
         let one = ldr(b"g3 firmware");
         let mut kernel = vec![0xff; 5];
@@ -759,6 +874,22 @@ mod tests {
         shifted.extend(&table);
         assert!(agx_g4p_borders(&shifted).is_empty());
         assert!(agx_g4p_borders(&table[..G4P_BORDER_SIZE - 1]).is_empty());
+    }
+
+    #[test]
+    fn img3_requires_a_bounded_arm_executable() {
+        let mut kernel = [0; 28];
+        kernel[..4].copy_from_slice(&0xfeed_face_u32.to_le_bytes());
+        kernel[4..8].copy_from_slice(&12_u32.to_le_bytes());
+        kernel[12..16].copy_from_slice(&macho::MH_EXECUTE.to_le_bytes());
+        let wrap = |data: &[u8]| crate::img3::unsigned(b"krnl", &lzss::compress(data).unwrap());
+        let bytes = wrap(&kernel);
+        let image = crate::img3::Image::parse(&bytes).unwrap();
+        assert_eq!(decode_img3(&image, None, 28).unwrap(), kernel);
+        assert!(decode_img3(&image, None, 27).is_err());
+        kernel[4] = 7; // x86, also a valid 32-bit Mach-O
+        let bytes = wrap(&kernel);
+        assert!(decode_img3(&crate::img3::Image::parse(&bytes).unwrap(), None, 28).is_err());
     }
 
     #[test]

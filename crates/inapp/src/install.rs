@@ -38,6 +38,9 @@ pub struct Inputs<'a> {
     pub image_receipt: &'a Receipt,
     pub map: &'a Map,
     pub layer_expanded: u64,
+    /// The least root partition: the release's `minimum_bytes`, or 10 GB
+    /// in all where it declares none (`install_plan::root_floor`).
+    pub minimum_bytes: u64,
     pub kernel: Kernel<'a>,
     /// The board's device tree, without `.dtb`.
     pub devicetree: &'a str,
@@ -48,6 +51,9 @@ pub struct Inputs<'a> {
     pub tools: &'a Path,
     /// A directory of the helper's own for what is in flight.
     pub work: &'a Path,
+    /// iOS's APFS partition, its GPT partition GUID: the one the resize
+    /// engine found holding the running system.
+    pub ios_partition: &'a str,
     /// Seconds since 1970.
     pub now: u64,
 }
@@ -78,21 +84,28 @@ fn uuid4() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-/// iOS's partition and the numbers of the partitions after it, which must
-/// all be the installer's to erase.
-pub fn after_ios(table: &gpt::Table) -> Result<(gpt::Partition, Vec<u32>)> {
-    let apfs: Vec<&gpt::Partition> = table.partitions.iter().filter(|p| gpt::guid_text(&p.kind) == APFS).collect();
-    let [ios] = apfs[..] else {
-        return Err(Error::new(Code::Unsupported, "the disk does not have exactly one APFS partition"));
-    };
+/// iOS's partition (`ios_partition`, its GPT partition GUID), the numbers
+/// of the Linux partitions right after it, which must all be the
+/// installer's to erase, and the last sector the install may use: up to the
+/// first partition after iOS that isn't Linux (tvOS's recovery container,
+/// left as it is), else the end of the disk (`install_plan::split_run`).
+pub fn after_ios(table: &gpt::Table, ios_partition: &str) -> Result<(gpt::Partition, Vec<u32>, u64)> {
+    let ios = table
+        .partitions
+        .iter()
+        .find(|p| gpt::guid_text(&p.kind) == APFS && gpt::guid_text(&p.guid).eq_ignore_ascii_case(ios_partition))
+        .ok_or_else(|| Error::new(Code::Unsupported, "iOS's APFS partition is not on the disk"))?;
+    let kinds: Vec<(u64, String)> = table.partitions.iter().map(|p| (p.first, gpt::guid_text(&p.kind))).collect();
+    let kinds: Vec<(u64, &str)> = kinds.iter().map(|(first, kind)| (*first, kind.as_str())).collect();
+    let (run, last) = install_plan::split_run(ios.last, table.last_usable, &kinds);
     let mut remove = Vec::new();
-    for p in table.partitions.iter().filter(|p| p.first > ios.last) {
+    for p in run.into_iter().map(|i| &table.partitions[i]) {
         if !ours(&gpt::guid_text(&p.kind)) {
             return Err(Error::new(Code::Unsupported, format!("partition {} after iOS is not a Linux partition", p.number)));
         }
         remove.push(p.number);
     }
-    Ok((ios.clone(), remove))
+    Ok((ios.clone(), remove, last))
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a Value> {
@@ -109,7 +122,7 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 
 pub fn run(disk: &Disk, inputs: &Inputs, report: &dyn Fn(Step)) -> Result<Record> {
     let (primary, backup) = disk.tables()?;
-    let (ios, remove) = after_ios(&primary)?;
+    let (ios, remove, last) = after_ios(&primary, inputs.ios_partition)?;
 
     // The plan, on the table as it is once the old partitions are gone.
     let emptied = gpt::change(&primary, &backup, &remove, &[])?;
@@ -130,13 +143,15 @@ pub fn run(disk: &Disk, inputs: &Inputs, report: &dyn Fn(Step)) -> Result<Record
                 fs_uuid: None,
                 label: None,
                 attributes: 0,
+                scattered: false,
             })
             .collect(),
-        free: after.free().into_iter().filter(|&(start, _)| start > ios.last).map(|(start, blocks)| Free { start, blocks }).collect(),
+        free: after.free().into_iter().filter(|&(start, _)| start > ios.last && start <= last).map(|(start, blocks)| Free { start, blocks: blocks.min(last + 1 - start) }).collect(),
+        unusable: Vec::new(),
     };
-    let target = install_plan::choose(&layout)?;
+    let target = install_plan::choose(&layout, inputs.minimum_bytes)?;
     let entry = install_plan::entry(inputs.name, inputs.cmdline, &format!("{}.dtb", inputs.devicetree));
-    let sizes = Sizes { image_expanded: inputs.image_receipt.expanded_bytes.unwrap_or(0), layer_expanded: inputs.layer_expanded };
+    let sizes = Sizes { image_expanded: inputs.image_receipt.expanded_bytes.unwrap_or(0), layer_expanded: inputs.layer_expanded, minimum_bytes: inputs.minimum_bytes };
     let plan = install_plan::plan(&layout, &target, sizes, json!({}), json!({}), entry.clone(), None, None, &mut uuid4)?;
     let (boot, root) = (field(&plan, "boot")?, field(&plan, "root")?);
     let label = string(root, "label")?;
@@ -223,6 +238,8 @@ mod tests {
     use std::process::Command;
 
     const SECTOR: u64 = 4096;
+    /// The fixture's first partition (`fixture::tables` fills each GUID with its number).
+    const IOS: &str = "01010101-0101-0101-0101-010101010101";
     const GIB: u64 = 1 << 30;
 
     #[test]
@@ -234,10 +251,33 @@ mod tests {
     #[test]
     fn only_linux_partitions_after_ios_are_erased() {
         let (primary, _, entries) = tables(SECTOR, 1000, &[(APFS, 6, 500), (XBOOTLDR, 600, 50), (ROOT_ARM64, 700, 100)]);
-        let (ios, remove) = after_ios(&gpt::parse(&primary, &entries).unwrap()).unwrap();
-        assert_eq!((ios.number, remove), (1, vec![2, 3]));
+        let (ios, remove, last) = after_ios(&gpt::parse(&primary, &entries).unwrap(), IOS).unwrap();
+        assert_eq!((ios.number, remove, last), (1, vec![2, 3], 994));
+        // A partition after them that isn't Linux stays and ends the space.
         let (primary, _, entries) = tables(SECTOR, 1000, &[(APFS, 6, 500), ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", 600, 50)]);
-        assert!(after_ios(&gpt::parse(&primary, &entries).unwrap()).is_err());
+        assert_eq!(after_ios(&gpt::parse(&primary, &entries).unwrap(), IOS).unwrap().1, Vec::<u32>::new());
+        // A Linux partition that isn't the installer's is never erased.
+        let (primary, _, entries) = tables(SECTOR, 1000, &[(APFS, 6, 500), ("933ac7e1-2eb4-4f13-b844-0e14e2aef915", 600, 50)]);
+        assert!(after_ios(&gpt::parse(&primary, &entries).unwrap(), IOS).is_err());
+        assert!(after_ios(&gpt::parse(&primary, &entries).unwrap(), "02020202-0202-0202-0202-020202020202").is_err(), "not APFS");
+    }
+
+    /// Apple TV HD on tvOS 14 and later (orchard#820): Container, then
+    /// RecoveryOSContainer (70,645 sectors) to the last usable sector. iOS is
+    /// the partition the resize engine named, never the recovery container.
+    #[test]
+    fn the_apple_tv_recovery_container_stays() {
+        let total = 7_812_500;
+        let (primary, _, entries) = tables(SECTOR, total, &[(APFS, 6, 7_741_844), (APFS, 7_741_850, 70_645)]);
+        let table = gpt::parse(&primary, &entries).unwrap();
+        assert_eq!(table.last_usable, 7_812_494);
+        let (ios, remove, last) = after_ios(&table, IOS).unwrap();
+        assert_eq!((ios.number, remove, last), (1, vec![], 7_741_849));
+        // After the split: the Linux partitions between the two are erased.
+        let (primary, _, entries) =
+            tables(SECTOR, total, &[(APFS, 6, 4_999_994), (APFS, 7_741_850, 70_645), (XBOOTLDR, 5_000_000, 250_000), (ROOT_ARM64, 5_250_000, 2_491_850)]);
+        let (ios, remove, last) = after_ios(&gpt::parse(&primary, &entries).unwrap(), IOS).unwrap();
+        assert_eq!((ios.number, remove, last), (1, vec![3, 4], 7_741_849));
     }
 
     /// A whole install onto a disk kept in a sparse file: a disk of 16 GiB
@@ -302,12 +342,14 @@ mod tests {
             image_receipt: &receipt,
             map: &map,
             layer_expanded: 1 << 20,
+            minimum_bytes: install_plan::DEFAULT_MINIMUM_BYTES,
             kernel: Kernel::Layer(&layer),
             devicetree: "t8010-j71b",
             firmware: &firmware,
             timezone: None,
             tools: &tools,
             work: &dir.path().join("work"),
+            ios_partition: IOS,
             now: 1_795_700_000,
         };
         let steps = std::cell::RefCell::new(Vec::new());

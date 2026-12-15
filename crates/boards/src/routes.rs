@@ -3,8 +3,10 @@
 //! A boot route takes a device from DFU mode to a loader that starts Linux;
 //! an access route gets an app of ours running inside iOS. Which of them a
 //! device has follows from its chip, and for access routes from the iOS
-//! version it runs. The order of the file is the preference.
-use crate::catalog::{check_schema, Catalog, Chip};
+//! version it runs. The order of the file is the preference. A route with
+//! `named = true`, or one whose every fit for a chip says `named = true`,
+//! is taken (there) only when asked for by name.
+use crate::catalog::{check_schema, Board, Catalog, Chip};
 use orchard_cache::{Code, Context, Error, Result};
 use serde::Deserialize;
 
@@ -78,6 +80,9 @@ impl std::fmt::Display for Range {
 pub struct Fit {
     pub chips: Vec<String>,
     pub ios: Vec<Range>,
+    /// On these chips the route is taken only when asked for by name:
+    /// another one is the default there.
+    pub named: bool,
 }
 
 /// One route, as the data describes it.
@@ -129,6 +134,8 @@ struct FitData {
     chips: Vec<String>,
     #[serde(default)]
     ios: Vec<(String, String)>,
+    #[serde(default)]
+    named: bool,
 }
 
 /// Whether the catalog has a `routes.toml`. Board data older than the file
@@ -180,6 +187,7 @@ pub fn parse(text: &str) -> Result<Routes> {
                 fits.push(Fit {
                     chips: fit.chips,
                     ios,
+                    named: fit.named,
                 });
             }
             if kind == Kind::Boot && data.ends.is_none() {
@@ -201,6 +209,21 @@ pub fn parse(text: &str) -> Result<Routes> {
 }
 
 impl Route {
+    /// Whether the route is taken on `chip` only when asked for by name:
+    /// the route says so, or every fit of it that names the chip does.
+    pub fn asked_only(&self, chip: &Chip) -> bool {
+        let mut on_chip = self.fits.iter().filter(|f| f.chips.contains(&chip.soc)).peekable();
+        self.named || (on_chip.peek().is_some() && on_chip.all(|f| f.named))
+    }
+
+    /// None when the board's data has what the route needs, else what it
+    /// lacks: the ibss route makes its patched iBoot from the board's Apple
+    /// firmware (`boot.json`), which a board can be without (the j105a).
+    pub fn board_lacks(&self, board: &Board) -> Option<String> {
+        (self.kind == Kind::Boot && self.name == "ibss" && !board.has_boot_data())
+            .then(|| format!("needs the {}'s iBoot firmware, which the board data does not have", board.display_name))
+    }
+
     /// None when the route works on `chip` (running `ios`, where the route
     /// depends on it), else why it does not.
     fn why_not(&self, chip: &Chip, ios: Option<&Version>) -> Option<String> {
@@ -273,6 +296,18 @@ impl Routes {
             .collect()
     }
 
+    /// [`Routes::offers`] for one board: a route its data lacks what for
+    /// does not fit it either.
+    pub fn offers_on(&self, kind: Kind, chip: &Chip, board: &Board, ios: Option<&Version>) -> Vec<Offer<'_>> {
+        let mut offers = self.offers(kind, chip, ios);
+        for offer in &mut offers {
+            if offer.why_not.is_none() {
+                offer.why_not = offer.route.board_lacks(board);
+            }
+        }
+        offers
+    }
+
     /// The route to take: the one `asked` for, which must fit, else the
     /// first that fits and is not for asking only.
     pub fn pick(
@@ -282,7 +317,28 @@ impl Routes {
         ios: Option<&Version>,
         asked: Option<&str>,
     ) -> Result<&Route> {
-        let offers = self.offers(kind, chip, ios);
+        self.choose(self.offers(kind, chip, ios), kind, chip, asked)
+    }
+
+    /// [`Routes::pick`] for one board, by [`Routes::offers_on`].
+    pub fn pick_on(
+        &self,
+        kind: Kind,
+        chip: &Chip,
+        board: &Board,
+        ios: Option<&Version>,
+        asked: Option<&str>,
+    ) -> Result<&Route> {
+        self.choose(self.offers_on(kind, chip, board, ios), kind, chip, asked)
+    }
+
+    fn choose<'a>(
+        &'a self,
+        offers: Vec<Offer<'a>>,
+        kind: Kind,
+        chip: &Chip,
+        asked: Option<&str>,
+    ) -> Result<&'a Route> {
         let names = |_: bool| {
             offers
                 .iter()
@@ -310,7 +366,7 @@ impl Routes {
         }
         if let Some(offer) = offers
             .iter()
-            .find(|o| o.why_not.is_none() && !o.route.named)
+            .find(|o| o.why_not.is_none() && !o.route.asked_only(chip))
         {
             return Ok(offer.route);
         }
@@ -368,6 +424,7 @@ source = "s"
             page_size: 16384,
             patcher: String::new(),
             entry: String::new(),
+            m1n1: String::new(),
         }
     }
 
@@ -414,6 +471,87 @@ source = "s"
             Some("does not work on the C1 chip")
         );
         assert_eq!(offers[1].why_not, None);
+    }
+
+    #[test]
+    fn a_route_named_on_one_chip_gives_way_there_and_is_taken_when_asked() {
+        // As routes.toml has it for the A9 and A10: palera1n first in the
+        // file, asked-only on s8003 and t8010, where ibss is the default.
+        let routes = parse(
+            r#"
+schema = 1
+[boot.palera1n]
+ends = "m1n1"
+fits = [{ chips = ["s8000"] }, { chips = ["s8003", "t8010"], named = true }]
+source = "s"
+[boot.ibss]
+ends = "m1n1"
+fits = [{ chips = ["s8000", "s8003", "t8010"] }]
+source = "s"
+"#,
+        )
+        .unwrap();
+        let pick = |soc: &str, asked: Option<&str>| routes.pick(Kind::Boot, &chip(soc), None, asked).unwrap().name.clone();
+        assert_eq!(pick("s8003", None), "ibss");
+        assert_eq!(pick("t8010", None), "ibss");
+        assert_eq!(pick("s8000", None), "palera1n");
+        assert_eq!(pick("s8003", Some("palera1n")), "palera1n");
+        let palera1n = routes.named(Kind::Boot, "palera1n").unwrap();
+        assert!(palera1n.asked_only(&chip("t8010")) && !palera1n.asked_only(&chip("s8000")));
+        // A chip the route doesn't reach is not "asked only" there.
+        assert!(!palera1n.asked_only(&chip("t8015")));
+    }
+
+    #[test]
+    fn ibss_comes_first_where_the_board_has_its_firmware() {
+        // As routes.toml has it: ibss first, palera1n and checkra1n after it.
+        let routes = parse(
+            r#"
+schema = 1
+[boot.ibss]
+ends = "m1n1"
+fits = [{ chips = ["t8011"] }]
+source = "s"
+[boot.palera1n]
+ends = "m1n1"
+fits = [{ chips = ["t8011"] }]
+source = "s"
+[boot.checkra1n]
+ends = "m1n1"
+fits = [{ chips = ["t8011"] }]
+source = "s"
+"#,
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for (name, board, firmware) in [("ipad", 0x0a, true), ("tv", 0x0c, false)] {
+            let dir = root.path().join("devices").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("device.toml"),
+                format!(
+                    "schema = 1\n[device]\nprofile = \"{name}\"\nname = \"Test {name}\"\napple_products = [\"Test1,{board}\"]\n\
+                     [match.dfu]\nchip = 0x8011\nboard = {board:#x}\n[support]\nstatus = \"supported\"\n[features]\n"
+                ),
+            )
+            .unwrap();
+            if firmware {
+                std::fs::write(dir.join("boot.json"), "{}").unwrap();
+            }
+        }
+        let catalog = Catalog::open(root.path()).unwrap();
+        let chip = chip("t8011");
+        let pick = |name: &str, asked: Option<&str>| {
+            let board = catalog.board(name).unwrap();
+            routes.pick_on(Kind::Boot, &chip, &board, None, asked).map(|r| r.name.clone())
+        };
+        assert_eq!(pick("ipad", None).unwrap(), "ibss");
+        assert_eq!(pick("ipad", Some("checkra1n")).unwrap(), "checkra1n");
+        // Without its iBoot firmware the board starts by the next route.
+        assert_eq!(pick("tv", None).unwrap(), "palera1n");
+        let asked = pick("tv", Some("ibss")).unwrap_err();
+        assert_eq!(asked.code, Code::Unsupported);
+        assert!(asked.to_string().contains("iBoot firmware"), "{asked}");
     }
 
     #[test]
