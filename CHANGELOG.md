@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.19] - 2026-12-15
+
 ### Command line
 
 - `orchard install`, `launch` and `run` start iPads and iPhones that support
