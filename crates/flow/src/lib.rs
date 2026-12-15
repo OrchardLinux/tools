@@ -3267,9 +3267,13 @@ fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
     }
     // Another system: its root and its package repository's kernel package.
     // Only another channel of the same system: its root (both channels share
-    // the system's packages; the kernel follows orchard's channel).
+    // the system's packages; the kernel follows orchard's channel). A kernel
+    // package still on its way is fetched again too: the runtime stops every
+    // download of the system before, and the account step waited for it
+    // for good ("Still downloading", with nothing downloading).
     let again: &[Asset] = match &flow.system {
         Some(c) if c.id != chosen.id => &assets::FROM_SYSTEM,
+        Some(c) if c.channel != chosen.channel && *flow.assets.get(Asset::KernelPackage) == AssetState::Fetching => &assets::FROM_SYSTEM,
         Some(c) if c.channel != chosen.channel => &[Asset::RootImage],
         _ => &[],
     };
