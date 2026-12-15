@@ -22,6 +22,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   before a pause on the cable, so a device that sends its requests in small
   pieces (Orchard's disk program on devices with little memory, orchard#870)
   doesn't lose its session when one piece comes late.
+- Firmware files already prepared for a device are kept when they match the
+  recipe: an install no longer reads the camera's tuning files out of the
+  iPadOS download again every time (minutes on an iPad Air 2, tools#341),
+  and a connection that drops while reading them is tried again instead of
+  ending the install with "not a dyld shared cache".
 
 ### Installer and launcher
 
@@ -35,6 +40,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   kernel package was still downloading no longer leaves Create your
   account on "Still downloading Omarchy A." for good: the kernel package
   is downloaded again for the new channel.
+- When the storage split's helper can't tell how the device's storage is
+  laid out, the installer says why after a minute instead of waiting for
+  good; and the split now finds tvOS's system on an Apple TV HD with tvOS
+  26 (orchard#892).
 - With checkra1n 0.1337 (the start on A7 devices), Details shows
   checkra1n's messages and the step it is at ("Setting up the exploit")
   instead of its source file lines and "Waiting", and a failed start names
