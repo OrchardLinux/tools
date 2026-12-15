@@ -570,7 +570,7 @@ impl<O: Observer> Driver<O> {
                             eprintln!("{} kdfu: {step}", crate::install::stamp());
                             let mut lines = lines.lock().expect("lines lock");
                             lines.push(step.to_owned());
-                            let _ = events.send(Event::StartLog(lines.clone()));
+                            let _ = events.send(Event::StartLog("kloader".into(), lines.clone()));
                         };
                         let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, purpose, password, &say);
                         eprintln!("{} kdfu: {outcome:?}", crate::install::stamp());
@@ -616,7 +616,7 @@ impl<O: Observer> Driver<O> {
                         let say = |step: &str| {
                             let mut lines = lines.lock().expect("lines lock");
                             lines.push(step.to_owned());
-                            let _ = events.send(Event::StartLog(lines.clone()));
+                            let _ = events.send(Event::StartLog("the helper app's install".into(), lines.clone()));
                         };
                         let _ = events.send(match crate::helper_app::install(&executor, &udid, host, &say) {
                             crate::helper_app::Outcome::Installed { token } => {

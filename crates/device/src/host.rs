@@ -37,6 +37,13 @@ fn left_dfu(message: &str) -> bool {
     message.ends_with("tool exited with exit status: 3")
 }
 
+/// Whether the worker ended because the boot ROM did not run its patch
+/// (exit status 4, worker 0.1.6, A7): a new round would crash it, so the
+/// worker left the device in DFU mode, where only a new entry starts over.
+fn patch_not_run(message: &str) -> bool {
+    message.ends_with("tool exited with exit status: 4")
+}
+
 const ABORT_MAX: &str = "ORCHARD_GASTER_ABORT_MAX";
 
 /// The longest wait before the worker aborts a setup transfer, unless the
@@ -48,7 +55,7 @@ const ABORT_MAX: &str = "ORCHARD_GASTER_ABORT_MAX";
 /// On some Linux computers no byte goes out at all with no wait, and the
 /// setup can never win (orchard#236, #412): there the worker raises the
 /// wait by itself, a millisecond for every 500 such attempts
-/// (`ORCHARD_GASTER_ABORT_RAISE`, worker 0.1.5).
+/// (`ORCHARD_GASTER_ABORT_RAISE`, worker 0.1.5 and later).
 ///
 /// A timing set by hand is left as set: with any of the worker's four
 /// variables in the environment, none of this applies.
@@ -277,10 +284,16 @@ impl Connect for orchard_usb::Host {
             }
             inherit(command)
         };
-        let reply = tool::reply(&tool, timeout, data.len(), bags.is_none(), &inherit).map_err(|e| match left_dfu(&e.message) {
-            true => orchard_cache::Error::new(orchard_cache::Code::Io, "the device left DFU mode while gaster was entering the boot ROM")
-                .hint("it starts normally now; DFU mode again, entered from recovery mode, starts over"),
-            false => e,
+        let reply = tool::reply(&tool, timeout, data.len(), bags.is_none(), &inherit).map_err(|e| {
+            if left_dfu(&e.message) {
+                orchard_cache::Error::new(orchard_cache::Code::Io, "the device left DFU mode while gaster was entering the boot ROM")
+                    .hint("it starts normally now; DFU mode again, entered from recovery mode, starts over")
+            } else if patch_not_run(&e.message) {
+                orchard_cache::Error::new(orchard_cache::Code::Io, "the boot ROM did not run gaster's patch after the USB reset")
+                    .hint("the device is still in DFU mode, but the exploit can't start over on it: enter DFU mode again; if it happens again, plug the cable straight into the computer, without a hub")
+            } else {
+                e
+            }
         })?;
         Ok(reply.as_chunks::<48>().0.to_vec())
     }
@@ -311,5 +324,7 @@ mod tests {
             false => assert!(linux.is_empty()),
         }
         assert!(left_dfu("gaster: tool exited with exit status: 3"));
+        assert!(patch_not_run("gaster: tool exited with exit status: 4"));
+        assert!(!left_dfu("gaster: tool exited with exit status: 4") && !patch_not_run("gaster: tool exited with exit status: 3"));
     }
 }
