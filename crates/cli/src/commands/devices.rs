@@ -240,7 +240,7 @@ mod tests {
         phone.product = Some("iPhone".into());
         let udid = phone.identity.udid.clone().unwrap();
         let mut told = HashMap::new();
-        told.insert(udid, Answers { ecid: Some("1a2b3c4d5e6f70".into()), product: Some("iPhone9,3".into()), version: None });
+        told.insert(udid, Answers { ecid: Some("1a2b3c4d5e6f70".into()), product: Some("iPhone9,3".into()), version: None, build: None });
         let (known, model) = with_answers(phone.clone(), &told);
         assert_eq!(model.as_deref(), Some("iPhone9,3"));
         assert!(known.identity.ecid.is_some());

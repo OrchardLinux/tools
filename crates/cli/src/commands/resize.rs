@@ -312,31 +312,13 @@ pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
     std::process::exit(0)
 }
 
-/// The chips whose Secure Enclave refuses a start from DFU mode: their
-/// ramdisk boot goes through Pongo, which brings the Secure Enclave up first.
-const THROUGH_PONGO: [&str; 2] = ["t8010", "t8011"];
-
-/// `run`'s arguments, to start the ramdisk as `orchard run` does.
-#[derive(clap::Parser)]
-struct Boot {
-    #[command(flatten)]
-    run: super::run::Args,
-}
-
 /// `resize --ramdisk`: starts Apple's restore ramdisk with our program and
 /// runs the installer's split on it (the companion worker, as the installers
 /// drive it), then restarts the device into iOS.
 fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
     use orchard_flow::Event;
-    use orchard_runtime::companion::{self, Client, Job};
+    use orchard_runtime::companion::{self, Job};
     let files = args.ramdisk_files.as_deref().expect("clap requires it");
-    let file = |name: &str| -> Result<String> {
-        let path = files.join(name);
-        std::fs::metadata(&path).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", path.display())))?;
-        Ok(path.to_string_lossy().into_owned())
-    };
-    let (starter, full) = (file("orchard-ramdisk-starter")?, file("orchard-ramdisk")?);
-
     // The restore ramdisk has to be the installed iOS's own: the device says
     // which that is while iOS runs, not in DFU mode.
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
@@ -368,54 +350,27 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));
         }
     }
-    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
-    let session = Session::start(Host, &selector, None)?;
-    let seen = orchard_runtime::identify(catalog, session.device())
+    let seen = orchard_runtime::identify(catalog, &found)
         .filter(|seen| !seen.device.board.is_empty())
         .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
-    drop(session);
-    let board = catalog.board(&seen.device.board)?;
-    let chip = catalog.board_chip(&board)?;
-    say(&format!("{} ({}, {})", seen.device.name, board.name, chip.name));
-    let product = running.as_ref().and_then(|a| a.product.clone()).or_else(|| board.products.first().cloned()).ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
-    let build = args.ios_build.clone().or_else(|| running.as_ref().and_then(|a| a.build.clone()));
-    let restore = orchard_runtime::restore_firmware::find(&product, build.as_deref(), running.as_ref().and_then(|a| a.version.as_deref()))?;
-    say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build));
-
-    let mut line: Vec<String> = ["boot", "--apple-ramdisk", "--no-wait", "--device", &board.name, "--ramdisk-program", &starter, "--trust", &full]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    line.extend(["--ramdisk-ipsw".into(), restore.url.clone()]);
-    if THROUGH_PONGO.contains(&chip.name.as_str()) {
-        line.extend(["--boot".into(), "palera1n".into(), "--pongo".into(), file("pongo.bin")?, "--kpf".into(), file("kpf.bin")?]);
-    } else {
-        line.extend(["--boot".into(), "ibss".into()]);
+    say(&format!("{} ({})", seen.device.name, seen.device.board));
+    let mut installed = running.as_ref().map(orchard_runtime::ramdisk_access::Installed::from).unwrap_or_default();
+    if args.ios_build.is_some() {
+        installed.build = args.ios_build.clone();
     }
-    say("Starting Apple's restore ramdisk");
-    let boot = <Boot as clap::Parser>::try_parse_from(&line).map_err(|e| Error::new(Code::InvalidInput, e.to_string()))?;
-    super::run::run(global, &boot.run.locate(global)?)?;
-
+    let (quiet, _log) = std::sync::mpsc::channel();
+    let mut options = Options::new(orchard_flow::App::Installer);
+    options.data = Some(global.data_dir()?);
+    if let Some(cache) = &global.cache {
+        options.cache = cache.clone();
+    }
+    let executor = options.executor(quiet)?;
+    let ramdisk = orchard_runtime::ramdisk_access::start(&executor, &seen.device, &installed, files, Duration::from_secs(args.timeout), say)?;
     let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
-    let token = std::fs::read_to_string(super::ramdisk_shell::token_file(&store)).map_err(|e| Error::new(Code::NotFound, format!("the ramdisk boot left no token: {e}")))?;
-    let token = token.trim().to_owned();
-    // The ramdisk shows up on USB within a minute; our starter answers on
-    // its first connection and takes the full program.
-    say("Waiting for the ramdisk on USB");
-    let until = Instant::now() + Duration::from_secs(args.timeout);
-    let (udid, mut client) = loop {
-        let device = orchard_runtime::usbmux::devices(socket).ok().and_then(|all| all.into_iter().find(|d| d.usb));
-        let tried = device.map(|d| (Client::connect_port(socket, &d.udid, orchard_boards::ramdisk::PROBE_PORT, &token), d.udid));
-        match tried {
-            Some((Ok((client, _)), udid)) => break (udid, client),
-            _ if Instant::now() > until => return Err(Error::new(Code::Timeout, "the ramdisk did not answer on USB").hint("restart the device by holding its buttons; nothing was written")),
-            _ => std::thread::sleep(Duration::from_secs(2)),
-        }
-    };
-    say("Sending the split's program");
-    client.answer_within(Duration::from_secs(120))?;
-    super::ramdisk_shell::one(&mut client, &format!("put {full} /mnt10/bin/orchard-ramdisk"))?;
-    drop(client);
+    // orchard ramdisk-shell finds this boot's token there.
+    std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk.token)?;
+    let (udid, token) = (ramdisk.udid, ramdisk.token);
+    let board = catalog.board(&seen.device.board)?;
 
     let (events, heard) = std::sync::mpsc::channel();
     let logs = store.dir().join("logs");

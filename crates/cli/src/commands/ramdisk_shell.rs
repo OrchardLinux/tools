@@ -62,7 +62,7 @@ pub fn run(global: &Global, line: &[String]) -> Result<Output> {
 }
 
 /// Runs one command line; the program's exit status (0 for the built-ins).
-pub(crate) fn one(client: &mut Client, command: &str) -> Result<i32> {
+fn one(client: &mut Client, command: &str) -> Result<i32> {
     let words = split(command)?;
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["put", local, remote] => {

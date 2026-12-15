@@ -54,6 +54,11 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
             Some(Helper::Checkra1n) => add(Tool::Checkra1n),
             Some(Helper::Dopamine) => add(Tool::Host(crate::access_dopamine::Host::Dopamine)),
             Some(Helper::Amethyst) => add(Tool::Host(crate::access_dopamine::Host::Amethyst)),
+            // Its start goes by the chip: through Pongo, or by the patched iBSS.
+            Some(Helper::Ramdisk) => {
+                add(Tool::Palera1n { two });
+                add(Tool::Gaster);
+            }
             None => {}
         }
     }

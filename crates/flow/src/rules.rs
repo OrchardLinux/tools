@@ -194,6 +194,11 @@ pub fn starts_from_recovery_with_ibss(options: &Options, device: &Device, mode: 
 /// Whether `helper` works on `device`, by its chip and what is known of its
 /// version.
 pub fn helper_fit(device: &Device, helper: Helper) -> Fit {
+    // Not in the data's list, so never taken unless named: it goes where
+    // the patched iBSS starts a 64-bit device (the runtime knows the chips).
+    if helper == Helper::Ramdisk {
+        return if !device.arm && device.routes.boot.contains(&Start::Ibss) { Fit::Yes } else { Fit::No };
+    }
     device.routes.access.iter().find(|a| a.helper == helper).map_or(Fit::No, |a| a.fit(device.os))
 }
 

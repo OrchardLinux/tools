@@ -39,6 +39,7 @@ pub mod lockdown;
 pub mod overlay;
 pub mod ready;
 pub mod records;
+pub mod ramdisk_access;
 pub mod recovery_mode;
 pub mod usb_access;
 mod usb_node;
