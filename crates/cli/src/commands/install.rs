@@ -89,8 +89,9 @@ pub struct InstallArgs {
     /// The lock screen PIN (6 digits): a file, or - for stdin; asked when not given
     #[arg(long)]
     pub pin_file: Option<PathBuf>,
-    /// The boot route from DFU mode (palera1n, checkra1n, ...); otherwise
-    /// ORCHARD_BOOT, else the first that fits the device
+    /// The boot route from DFU mode (ibss, palera1n, checkra1n, ...);
+    /// otherwise ORCHARD_BOOT, else the first that fits the device: ibss,
+    /// the default wherever it works
     #[arg(long, value_name = "ROUTE")]
     pub boot: Option<String>,
     /// Linux: run the exploit on one CPU core and keep the others busy until
@@ -432,7 +433,7 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
 #[derive(clap::Args)]
 #[group(multiple = false)]
 pub struct BootFlags {
-    /// Short for --boot ibss
+    /// Short for --boot ibss, the default wherever it works
     #[arg(long, conflicts_with = "boot")]
     pub ibss: bool,
     /// Short for --boot palera1n
@@ -459,7 +460,7 @@ impl BootFlags {
 #[derive(clap::Args)]
 #[group(multiple = false)]
 pub struct BootOnlyFlags {
-    /// Short for --boot ibss
+    /// Short for --boot ibss, the default wherever it works
     #[arg(long, conflicts_with = "boot")]
     pub ibss: bool,
     /// Short for --boot autogo
@@ -486,8 +487,9 @@ pub struct LaunchArgs {
     /// Start exactly this boot entry
     #[arg(long)]
     pub entry: Option<String>,
-    /// The boot route from DFU mode (palera1n, checkra1n, ...); otherwise
-    /// ORCHARD_BOOT, else the first that fits the device
+    /// The boot route from DFU mode (ibss, palera1n, checkra1n, ...);
+    /// otherwise ORCHARD_BOOT, else the first that fits the device: ibss,
+    /// the default wherever it works
     #[arg(long, value_name = "ROUTE")]
     pub boot: Option<String>,
     /// Linux: run the exploit on one CPU core and keep the others busy until

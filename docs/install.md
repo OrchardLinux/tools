@@ -289,15 +289,17 @@ The same holds for `launch`.
 
 A **boot route** takes the device from DFU mode to the install system. Which
 routes a device has follows from its chip, by `routes.toml` in the board
-data; the first that fits is taken. A route the data marks `named = true`,
+data; the first that fits is taken: `ibss` wherever it works (A5 to A13,
+where the board data has the board's iBoot firmware), with palera1n and
+checkra1n as alternatives. A route the data marks `named = true`,
 for the whole route or for a chip's fit, is taken there only when asked
 for (`--boot ROUTE` or its short form, such as `--palera1n`).
 
 | Route | Is |
 | --- | --- |
+| `ibss` | gaster enters the boot ROM, and Apple's own iBSS (and iBEC, where the chip loads one), patched, takes the install system. The firmware is fetched from Apple, and its keys are read from the device the first time |
 | `palera1n` | palera1n runs the boot ROM exploit and starts Pongo, which takes the install system |
 | `checkra1n` | the same with checkra1n |
-| `ibss` | gaster enters the boot ROM, and Apple's own iBSS (and iBEC, where the chip loads one), patched, takes the install system. The firmware is fetched from Apple, and its keys are read from the device the first time |
 
 The data also names `autogo` (`--autogo`), the 32-bit boards' route into
 Cascadia's loader, taken only when asked for by name: `install` starts the

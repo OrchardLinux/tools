@@ -135,10 +135,12 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         // In preference order: the chip's default routes first, then those
         // it takes only when asked for (`--palera1n` on a board whose
         // default is ibss), which a start may still name.
+        // A route the board's data can't serve (ibss without its iBoot
+        // firmware) is not among them.
         let (asked, default): (Vec<_>, Vec<_>) = all
             .offers(Kind::Boot, &chip, None)
             .into_iter()
-            .filter(|offer| !offer.route.named && !on_chip(offer.route).is_empty())
+            .filter(|offer| !offer.route.named && !on_chip(offer.route).is_empty() && offer.route.board_lacks(board).is_none())
             .partition(|offer| offer.route.asked_only(&chip));
         let boot = default
             .into_iter()

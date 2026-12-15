@@ -493,8 +493,9 @@ impl Executor {
         self
     }
 
-    /// The boot route for `board`: the one asked for, which must work on its
-    /// chip, else the first in the data that does. Board data from before
+    /// The boot route for `board`: the one asked for, which must work on it,
+    /// else the first in the data that does (ibss, where the board has its
+    /// iBoot firmware). Board data from before
     /// routes.toml has palera1n, the one route there was then.
     pub fn boot_route(&self, board: &str) -> Result<orchard_boards::routes::Route> {
         use orchard_boards::routes::{self, Kind};
@@ -502,10 +503,11 @@ impl Executor {
         if !routes::present(&catalog) && self.boot.is_none() && crate::flags::chosen_boot().is_none() {
             return Ok(routes::Route { name: "palera1n".into(), kind: Kind::Boot, ends: Some("m1n1".into()), named: false, fits: Vec::new(), source: String::new() });
         }
-        let chip = catalog.board_chip(&catalog.board(board)?)?;
+        let board = catalog.board(board)?;
+        let chip = catalog.board_chip(&board)?;
         // The window's Options, else what the run was started with.
         let asked = crate::flags::chosen_boot().or_else(|| self.boot.clone());
-        routes::read(&catalog)?.pick(Kind::Boot, &chip, None, asked.as_deref()).cloned()
+        routes::read(&catalog)?.pick_on(Kind::Boot, &chip, &board, None, asked.as_deref()).cloned()
     }
 
     /// Fails when a boot route was asked for that the data does not have.

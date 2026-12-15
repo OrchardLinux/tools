@@ -286,7 +286,7 @@ pub enum Next {
 pub enum OptionsFor {
     /// "Start the resize helper with".
     Helper,
-    /// "Start Omarchy with".
+    /// "Start <system> with".
     Start,
 }
 
@@ -395,8 +395,14 @@ pub fn options(kind: OptionsFor, options: &Options, device: &Device, pwned: bool
             Choice { value: h, selected: taken_helper == Some(h), available: why.is_none(), why }
         })
         .collect();
-    let starts = [Start::Palera1n, Start::Checkra1n, Start::Ibss]
-        .into_iter()
+    // The device's own routes in the data's order, its default (highlighted
+    // until another is chosen) first; then those it doesn't take, greyed.
+    let starts = device
+        .routes
+        .boot
+        .iter()
+        .copied()
+        .chain([Start::Ibss, Start::Palera1n, Start::Checkra1n].into_iter().filter(|s| !device.routes.boot.contains(s)))
         .map(|s| {
             let why = start_unavailable(device, s, pwned);
             Choice { value: s, selected: taken_start == Some(s), available: why.is_none(), why }

@@ -1260,6 +1260,32 @@ mod tests {
         assert_eq!(e.code, Code::Unsupported);
     }
 
+    /// Every 64-bit board of an orchard checkout (`ORCHARD_TEST_DATA`) whose
+    /// default boot route is ibss (routes.toml) plans the patched iBoot it
+    /// starts.
+    #[test]
+    fn every_board_that_starts_by_ibss_by_default_plans_its_iboot() {
+        use crate::routes::{self, Kind};
+        let Ok(dir) = std::env::var("ORCHARD_TEST_DATA") else {
+            eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+            return;
+        };
+        let catalog = Catalog::open(std::path::Path::new(&dir)).unwrap();
+        let routes = routes::read(&catalog).unwrap();
+        for name in catalog.boards().unwrap() {
+            let board = catalog.board(&name).unwrap();
+            let Ok(chip) = catalog.board_chip(&board) else { continue };
+            // The 64-bit chips (IMG4); the 32-bit boards' route has its own checks.
+            if chip.image_format != "im4p" {
+                continue;
+            }
+            let Ok(route) = routes.pick_on(Kind::Boot, &chip, &board, None, None) else { continue };
+            if route.name == "ibss" {
+                Plan::new(&catalog, &board, Some("iboot")).unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+        }
+    }
+
     /// Every board of an orchard checkout (`ORCHARD_TEST_DATA`) that lists
     /// firmware for iBoot to load plans its `iboot` chain with that list.
     #[test]
