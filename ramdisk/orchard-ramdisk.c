@@ -66,7 +66,16 @@ static const char *self_path = SELF;
 static char log_path[64] = "/mnt10/orchard.log", ram_bin[64] = "/mnt10/bin", ram_dir[64] = "/mnt10", ram_toybox[64] = "/mnt10/bin/toybox";
 
 static const char APFS_TYPE[] = "7C3457EF-0000-11AA-AA11-00306543ECAC";
-static const char LINUX_TYPE[] = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+// The Linux partition types, as resize-apfs counts them (Partition.isLinux;
+// tools install_plan::is_linux): data, arm64 root, XBOOTLDR (the boot
+// partition), home and swap. The split may only erase these.
+static int is_linux(const char *type) {
+    static const char *const types[] = {"0FC63DAF-8483-4772-8E79-3D69D8477DE4", "B921B045-1DF0-41C3-AF44-4C6F280D3FAE",
+                                        "BC13C2FF-59E6-4262-A352-B275FD6F7172", "933AC7E1-2EB4-4F13-B844-0E14E2AEF915",
+                                        "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"};
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) if (!strcasecmp(type, types[i])) return 1;
+    return 0;
+}
 
 // ---- log --------------------------------------------------------------
 
@@ -706,7 +715,7 @@ static void layout_json(buf *b, const layout *l, const char *dev) {
          l->sector, (unsigned long long)l->blocks, (unsigned long long)l->first_usable, (unsigned long long)l->last_usable);
     for (int i = 0; i < l->count; i++) {
         const part *p = &l->parts[i];
-        int apfs = !strcmp(p->type, APFS_TYPE), linux_ = !strcmp(p->type, LINUX_TYPE);
+        int apfs = !strcmp(p->type, APFS_TYPE), linux_ = is_linux(p->type);
         putf(b, "%s{\"id\":\"%s\",\"name\":", i ? "," : "", p->id);
         putstr(b, p->name, strlen(p->name));
         putf(b, ",\"bsdName\":\"%ss%d\",\"kind\":\"%s\",\"firstLBA\":%lld,\"lastLBA\":%lld,\"typeGUID\":\"%s\",\"contents\":\"%s\"}",
@@ -1151,7 +1160,7 @@ static int split_start(const char *line, char *why, size_t max) {
         const part *next = NULL;
         for (int i = 0; i < l.count; i++)
             if (l.parts[i].first > after && (!next || l.parts[i].first < next->first)) next = &l.parts[i];
-        if (!next || strcmp(next->type, LINUX_TYPE) || ngone >= 32) break;
+        if (!next || !is_linux(next->type) || ngone >= 32) break;
         gone[ngone++] = next->index;
         after = next->last;
         int named = 0;
