@@ -25,6 +25,8 @@ pub struct Answers {
     pub product: Option<String>,
     /// The iOS or iPadOS version it runs, e.g. 17.7.1.
     pub version: Option<String>,
+    /// Its build, e.g. 21H216.
+    pub build: Option<String>,
 }
 
 fn request<S: Read + Write>(stream: &mut S, body: Dictionary) -> Result<Dictionary> {
@@ -88,7 +90,8 @@ pub fn ask(socket: &Path, udid: &str) -> Result<Answers> {
     let product = get(&mut stream, "ProductType")?.and_then(|v| v.as_string().map(str::to_owned));
     let ecid = get(&mut stream, "UniqueChipID")?.and_then(|v| v.as_unsigned_integer()).map(|n| format!("{n:x}"));
     let version = get(&mut stream, "ProductVersion")?.and_then(|v| v.as_string().map(str::to_owned));
-    Ok(Answers { ecid, product, version })
+    let build = get(&mut stream, "BuildVersion")?.and_then(|v| v.as_string().map(str::to_owned));
+    Ok(Answers { ecid, product, version, build })
 }
 
 /// The device's own certificate, as the pair record has it, is the one it

@@ -48,6 +48,7 @@ pub mod usbmux;
 pub mod using;
 pub mod replug;
 pub mod resize_app;
+pub mod restore_firmware;
 pub use orchard_boards::release;
 pub mod terminal;
 pub mod tools;

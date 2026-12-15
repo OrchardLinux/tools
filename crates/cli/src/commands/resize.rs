@@ -63,6 +63,10 @@ pub struct Args {
     /// that go through Pongo
     #[arg(long, hide = true, value_name = "DIR")]
     ramdisk_files: Option<std::path::PathBuf>,
+    /// --ramdisk: the installed iOS's build (such as 21H461), for a device
+    /// that is in DFU mode already and can't be asked
+    #[arg(long, hide = true, value_name = "BUILD", requires = "ramdisk")]
+    ios_build: Option<String>,
     /// Seconds to wait for the device in DFU mode
     #[arg(long, default_value = "0")]
     wait: u64,
@@ -333,7 +337,27 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
     };
     let (starter, full) = (file("orchard-ramdisk-starter")?, file("orchard-ramdisk")?);
 
-    let found = super::run::find(global, Duration::from_secs(args.wait))?;
+    // The restore ramdisk has to be the installed iOS's own: the device says
+    // which that is while iOS runs, not in DFU mode.
+    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
+    let running = orchard_runtime::usbmux::devices(socket)
+        .ok()
+        .and_then(|all| all.into_iter().find(|d| d.usb))
+        .and_then(|d| orchard_runtime::lockdown::ask(socket, &d.udid).ok())
+        .filter(|a| a.product.is_some() && (a.build.is_some() || a.version.is_some()));
+    if let Some(a) = &running {
+        say(&format!("{} runs iOS {} ({})", a.product.as_deref().unwrap_or_default(), a.version.as_deref().unwrap_or("?"), a.build.as_deref().unwrap_or("build not told")));
+        say("Put it into DFU mode now");
+    } else if args.ios_build.is_none() {
+        return Err(Error::new(Code::NeedsInput, "which iOS the device has is read while iOS runs").hint("connect it running iOS first, or name its build with --ios-build"));
+    }
+    let wait = if running.is_some() && args.wait == 0 { 600 } else { args.wait };
+    let found = super::run::find(global, Duration::from_secs(wait))?;
+    if let (Some(asked), Some(dfu)) = (running.as_ref().and_then(|a| a.ecid.as_deref()), found.identity.ecid.as_deref()) {
+        if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
+            return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));
+        }
+    }
     let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
     let session = Session::start(Host, &selector, None)?;
     let seen = orchard_runtime::identify(catalog, session.device())
@@ -343,11 +367,16 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
     let board = catalog.board(&seen.device.board)?;
     let chip = catalog.board_chip(&board)?;
     say(&format!("{} ({}, {})", seen.device.name, board.name, chip.name));
+    let product = running.as_ref().and_then(|a| a.product.clone()).or_else(|| board.products.first().cloned()).ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
+    let build = args.ios_build.clone().or_else(|| running.as_ref().and_then(|a| a.build.clone()));
+    let restore = orchard_runtime::restore_firmware::find(&product, build.as_deref(), running.as_ref().and_then(|a| a.version.as_deref()))?;
+    say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build));
 
     let mut line: Vec<String> = ["boot", "--apple-ramdisk", "--no-wait", "--device", &board.name, "--ramdisk-program", &starter, "--trust", &full]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+    line.extend(["--ramdisk-ipsw".into(), restore.url.clone()]);
     if THROUGH_PONGO.contains(&chip.name.as_str()) {
         line.extend(["--boot".into(), "palera1n".into(), "--pongo".into(), file("pongo.bin")?, "--kpf".into(), file("kpf.bin")?]);
     } else {
@@ -360,7 +389,6 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
     let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
     let token = std::fs::read_to_string(super::ramdisk_shell::token_file(&store)).map_err(|e| Error::new(Code::NotFound, format!("the ramdisk boot left no token: {e}")))?;
     let token = token.trim().to_owned();
-    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
     // The ramdisk shows up on USB within a minute; our starter answers on
     // its first connection and takes the full program.
     say("Waiting for the ramdisk on USB");
