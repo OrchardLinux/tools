@@ -100,7 +100,8 @@ pub struct InstallArgs {
     #[arg(long)]
     pub busy_cpu: bool,
     /// How iPadOS is entered to resize it (palera1n, checkra1n, dopamine,
-    /// amethyst); otherwise the first that fits the device
+    /// amethyst), or ramdisk: resized from Apple's restore system without
+    /// starting it (experimental); otherwise the first that fits the device
     #[arg(long, value_name = "ROUTE", value_parser = ACCESS_ROUTES)]
     pub access: Option<String>,
     /// Experimental, with --access ramdisk: the folder with the route's
@@ -2660,7 +2661,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 shared.starting(&mut out, &flow, first);
                 if *slow && !slow_said {
                     slow_said = true;
-                    out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. If it shows the Lock Screen, unlock it."));
+                    // Apple's restore system has no Lock Screen.
+                    if flow.helper() == Some(orchard_flow::Helper::Ramdisk) {
+                        out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. Apple's restore system can take a few minutes to start."));
+                    } else {
+                        out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. If it shows the Lock Screen, unlock it."));
+                    }
                 }
             }
             State::ChooseSplit { layout, omarchy_gb, .. } => {

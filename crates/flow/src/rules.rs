@@ -194,18 +194,14 @@ pub fn starts_from_recovery_with_ibss(options: &Options, device: &Device, mode: 
 /// Whether `helper` works on `device`, by its chip and what is known of its
 /// version.
 pub fn helper_fit(device: &Device, helper: Helper) -> Fit {
-    // Not in the data's list, so never taken unless named: it goes where
-    // the patched iBSS starts a 64-bit device (the runtime knows the chips).
-    if helper == Helper::Ramdisk {
-        return if !device.arm && device.routes.boot.contains(&Start::Ibss) { Fit::Yes } else { Fit::No };
-    }
     device.routes.access.iter().find(|a| a.helper == helper).map_or(Fit::No, |a| a.fit(device.os))
 }
 
 /// The helper taken when none is chosen: the first that fits, in the data's
 /// order; else the first that may.
 pub fn default_helper(device: &Device) -> Option<Helper> {
-    let fits = |want: Fit| device.routes.access.iter().find(|a| a.fit(device.os) == want).map(|a| a.helper);
+    // The ramdisk route is taken only when named (routes.toml: `named`).
+    let fits = |want: Fit| device.routes.access.iter().find(|a| a.helper != Helper::Ramdisk && a.fit(device.os) == want).map(|a| a.helper);
     fits(Fit::Yes).or_else(|| fits(Fit::Later))
 }
 
@@ -393,7 +389,7 @@ pub struct OptionsView {
 pub fn options(kind: OptionsFor, options: &Options, device: &Device, pwned: bool, linux: bool) -> OptionsView {
     let taken_helper = helper(options, device);
     let taken_start = start(options, device, pwned);
-    let helpers = [Helper::Dopamine, Helper::Amethyst, Helper::Palera1n, Helper::Checkra1n]
+    let helpers = [Helper::Dopamine, Helper::Amethyst, Helper::Palera1n, Helper::Checkra1n, Helper::Ramdisk]
         .into_iter()
         .map(|h| {
             let why = helper_unavailable(device, h);
@@ -414,7 +410,7 @@ pub fn options(kind: OptionsFor, options: &Options, device: &Device, pwned: bool
         })
         .collect();
     let (palera1n, through_dfu) = match kind {
-        OptionsFor::Helper => (taken_helper == Some(Helper::Palera1n), matches!(taken_helper, Some(Helper::Palera1n | Helper::Checkra1n))),
+        OptionsFor::Helper => (taken_helper == Some(Helper::Palera1n), matches!(taken_helper, Some(Helper::Palera1n | Helper::Checkra1n | Helper::Ramdisk))),
         OptionsFor::Start => (taken_start == Some(Start::Palera1n), taken_start.is_some()),
     };
     OptionsView {

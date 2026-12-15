@@ -71,7 +71,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
     let chip = catalog.board_chip(&board)?;
-    if !fits(&chip.name) {
+    if !fits(&chip.soc) {
         return Err(Error::new(Code::Unsupported, format!("the ramdisk route does not work on the {} chip", chip.name)));
     }
     let restore = firmware(&catalog, device, installed)?;
@@ -81,7 +81,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted };
     let mut session = chain::session(device)?;
     say("Starting Apple's restore ramdisk");
-    if THROUGH_PONGO.contains(&chip.name.as_str()) {
+    if THROUGH_PONGO.contains(&chip.soc.as_str()) {
         let kpf = read("kpf.bin")?;
         // Pongo is the run's own: the release's, or the one given (--pongo).
         chain::start_ramdisk(executor, &mut session, &board.name, &kpf, Ramdisk::Apple(Some(&program), Some(&restore.url)))?;
