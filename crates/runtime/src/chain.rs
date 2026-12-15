@@ -1070,7 +1070,10 @@ pub fn start_ramdisk(
     let with = match route.name.as_str() {
         "palera1n" => Tool::Palera1n,
         "checkra1n" => Tool::Checkra1n,
-        other => return Err(Error::new(Code::Unsupported, format!("the {other} route does not go through Pongo"))),
+        // The board's own start is another (the patched iBSS, the default
+        // where it fits): this boot needs Pongo all the same, and palera1n
+        // is what gets there.
+        _ => Tool::Palera1n,
     };
     // Everything is made before the device is touched.
     let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
