@@ -106,9 +106,13 @@ impl<R: Reader> Cache<R> {
                     images: (0, 0),
                     text: (0, 0),
                 };
-                let head = file
-                    .at(0, 0x20)
-                    .map_err(|_| Error("not a dyld shared cache"))?;
+                // Too short for a header is not a cache; a read that fails
+                // is the reader's error (a dropped connection is not a
+                // format problem, and is retried as one).
+                if file.reader.size() < 0x20 {
+                    return Err(Error("not a dyld shared cache").into());
+                }
+                let head = file.at(0, 0x20)?;
                 if !head.starts_with(MAGIC) {
                     return Err(Error("not a dyld shared cache").into());
                 }
@@ -382,6 +386,25 @@ mod tests {
         assert_eq!(cache.image("/a").unwrap(), 0x1000);
         assert_eq!(cache.bytes(0x1000 + 5000, 3).unwrap(), [7; 3]);
         assert!(read.get() < 200, "read {} bytes", read.get());
+    }
+
+    /// A remote file whose connection drops.
+    #[derive(Debug)]
+    struct Dropped;
+
+    impl Reader for Dropped {
+        type Error = Error;
+        fn size(&self) -> u64 {
+            1 << 20
+        }
+        fn read(&mut self, _: u64, _: usize) -> Result<Vec<u8>> {
+            Err(Error("connection reset"))
+        }
+    }
+
+    #[test]
+    fn a_failed_read_is_not_a_format_error() {
+        assert_eq!(Cache::new(vec![Dropped]).unwrap_err().0, "connection reset");
     }
 
     #[test]

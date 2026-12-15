@@ -473,6 +473,11 @@ const RETRY: Duration = Duration::from_secs(2);
 /// helper's first inspection.
 const UNKNOWN_GRACE: Duration = Duration::from_secs(12);
 
+/// How long the helper may answer that it cannot read the storage before
+/// the run stops with its words: a disk it can't make sense of stays so
+/// (orchard#892, where the installer otherwise waited for good).
+const REFUSING: Duration = Duration::from_secs(60);
+
 /// How often the helper's log is copied while connected.
 const LOG_EVERY: Duration = Duration::from_secs(30);
 
@@ -514,6 +519,8 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
     let mut layout_pending = false;
     let mut next_try = Instant::now();
     let mut last_error = String::new();
+    // Since when the helper has answered without a layout.
+    let mut refusing: Option<Instant> = None;
     let (mut last_ping, mut last_poll) = (Instant::now(), Instant::now());
     let mut last_log = Instant::now();
     // The helper that answered last (its boot and start), and when.
@@ -746,12 +753,27 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         last_poll = if split_pending { Instant::now() - POLL } else { Instant::now() };
                         last_ping = Instant::now();
                         last_error.clear();
+                        refusing = None;
                     }
                     // Not listening yet (still booting) or not reachable: try again.
                     Ok(Opened::NotYet(e)) => {
                         if e != last_error {
                             eprintln!("companion: waiting: {e}");
                             last_error = e;
+                        }
+                    }
+                    // The helper answers but has no layout: it may still be
+                    // starting; the same for a minute, and that is its answer.
+                    Ok(Opened::NoLayout(e)) => {
+                        if e != last_error {
+                            eprintln!("companion: waiting: {e}");
+                            last_error = e.clone();
+                        }
+                        if refusing.get_or_insert_with(Instant::now).elapsed() >= REFUSING {
+                            eprintln!("companion: the helper can't read the storage: {e}");
+                            let _ = events.send(Event::ChainFailed(e));
+                            target = None;
+                            refusing = None;
                         }
                     }
                     // Answers, but can't be used: the flow says so.
@@ -824,6 +846,8 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
 enum Opened {
     Ready(Client, Box<Snapshot>, Option<(String, u64)>),
     NotYet(String),
+    /// The helper answers, but with an error instead of the layout.
+    NoLayout(String),
     Refused(String),
 }
 
@@ -839,6 +863,7 @@ fn open(socket: &Path, t: &Target) -> Result<Opened> {
     }
     let snapshot = match client.snapshot() {
         Ok(s) => s,
+        Err(e) if e.code == Code::InvalidInput => return Ok(Opened::NoLayout(e.to_string())),
         Err(e) => return Ok(Opened::NotYet(e.to_string())),
     };
     eprintln!("companion: {}", snapshot.layout.describe());

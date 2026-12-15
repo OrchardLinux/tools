@@ -12,7 +12,7 @@
 # crates/inapp.
 set -euo pipefail
 cd "$(dirname "$0")"
-RESIZE_APFS_COMMIT=227667ffb2319da107211d9ff5236cfd9d672806
+RESIZE_APFS_COMMIT=014b987eeca5f43eca969b3059f3b814b55ee79d
 root=$PWD
 resize=${RESIZE_APFS:-$root/../../resize-apfs-engine}
 actual=$(git -C "$resize" rev-parse HEAD)
