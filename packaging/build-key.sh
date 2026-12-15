@@ -26,7 +26,9 @@
 #   pinned resize-apfs commit and Xcode in its build.sh, the fonts it
 #   carries and its packing). Its first 16 digits name the published file
 #   (orchard-companion-<key>.tar.zst), built once per key.
-# The programs key covers the companion's, so a build key names exactly one
+# - ramdisk: what the ramdisk route's programs are built from (ramdisk/),
+#   published the same way (orchard-ramdisk-<key>.tar.zst), built once per key.
+# The programs key covers the companion's and the ramdisk programs', so a build key names exactly one
 # companion.
 #   packaging/build-key.sh [--part all|programs|companion|ramdisk] [COMMIT]   default: all, HEAD
 set -euo pipefail
@@ -40,7 +42,7 @@ commit=${1:-HEAD}
 manifests=1
 case $part in
   all) paths=(crates vendor companion ramdisk packaging install.sh rust-toolchain.toml .github/workflows/release.yml) ;;
-  programs) paths=(crates vendor companion rust-toolchain.toml packaging/build-key.sh packaging/ci-build.sh
+  programs) paths=(crates vendor companion ramdisk rust-toolchain.toml packaging/build-key.sh packaging/ci-build.sh
                    packaging/build-macos.sh packaging/package-linux.sh packaging/set-companion.sh
                    packaging/companion.sh packaging/set-ramdisk.sh packaging/ramdisk.sh packaging/icons packaging/omarchy-a-wordmark.svg) ;;
   companion) paths=(companion crates/app/assets/fonts packaging/companion.sh); manifests= ;;
