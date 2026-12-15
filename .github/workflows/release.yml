@@ -617,6 +617,8 @@ jobs:
           echo "pin=$pin" >> "$GITHUB_OUTPUT"
 
       # ---- The macOS programs ----
+      # Built for an explicit target, so the result is the same on either kind
+      # of Mac; an Intel one because arm64 runners are short.
       - name: Build for both kinds of Mac
         if: env.PROGRAMS_BUILD == 'true'
         env:
