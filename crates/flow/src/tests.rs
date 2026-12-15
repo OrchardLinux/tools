@@ -2353,12 +2353,13 @@ fn install_chooses_a_system_then_makes_room_with_its_release() {
         assert!(fetches(&e).contains(&asset), "{asset:?} ahead of the choice");
     }
     // The switch only shows the choice; Continue takes it, and fetches
-    // what differs: the dev build's root.
+    // what differs: the dev build's root. The kernel package, still on its
+    // way, again: the runtime stopped the stable channel's downloads.
     let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     assert!(e.is_empty());
     let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
-    assert_eq!(fetches(&e), [Asset::RootImage]);
+    assert_eq!(fetches(&e), [Asset::RootImage, Asset::KernelPackage]);
     // Found as the installer's: making room comes next, the device lit
     // without the check (that confirmed Found only).
     let (device, kind) = view_flow(App::Installer, &flow);
@@ -2367,6 +2368,25 @@ fn install_chooses_a_system_then_makes_room_with_its_release() {
     assert_eq!(device.screen, Screen::Lit);
     assert_eq!(flow.app, Some(App::Installer));
     assert_eq!(rules::found(flow.app_for(App::Installer), &flow.options, flow.state.device().unwrap(), UsbMode::Normal, false).next, rules::Next::RoomAfterRestart);
+}
+
+/// Another channel while the kernel package downloads: the runtime stops
+/// that download with the channel's, so it is fetched again; the account
+/// step waited for it for good ("Still downloading Omarchy A.", Discord,
+/// 2026-12-15). One already in is kept: both channels share it.
+#[test]
+fn another_channel_fetches_a_kernel_package_still_on_its_way_again() {
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
+    assert_eq!(*flow.assets.get(Asset::KernelPackage), AssetState::Fetching);
+    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(fetches(&e), [Asset::RootImage, Asset::KernelPackage]);
+
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::AssetReady(Asset::KernelPackage)]);
+    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(fetches(&e), [Asset::RootImage]);
+    assert_eq!(*flow.assets.get(Asset::KernelPackage), AssetState::Ready);
 }
 
 #[test]
@@ -2418,7 +2438,7 @@ fn a_links_found_continues_into_its_system_then_making_room() {
     let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
-    assert_eq!(fetches(&e), [Asset::RootImage], "the dev build's root anew; the kernel package is the system's either way");
+    assert_eq!(fetches(&e), [Asset::RootImage, Asset::KernelPackage], "the dev build's root anew, and the kernel package still on its way, whose download the channel stopped");
     // Then making room.
     let (device, kind) = view_flow(App::Installer, &flow);
     assert_eq!(kind, ScreenKind::Found);
