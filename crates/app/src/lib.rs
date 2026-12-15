@@ -130,6 +130,12 @@ fn update_state(started: Instant) -> orchard_cli::UpdateState {
     }
 }
 
+/// The system image's download in percent, while the install waits for a
+/// download (the account step's "Still downloading …: N%").
+fn download_percent(flow: &Flow, percent: Option<u8>) -> Option<u8> {
+    flow.downloading().and(percent)
+}
+
 impl Observer for Bridge {
     fn stepped(&mut self, flow: &Flow) {
         let took = STOPWATCH.lock().unwrap().see(&flow.state, Instant::now());
@@ -469,6 +475,9 @@ pub struct Installer {
     pub companion_lost_at: Option<Instant>,
     /// The newer release's download, as the title bar shows it.
     update: orchard_cli::UpdateState,
+    /// How far the system image's download is, as the account step shows
+    /// it. Its chunks send no event: the loop below picks it up.
+    pub download_percent: Option<u8>,
 }
 
 impl Installer {
@@ -1400,6 +1409,12 @@ pub fn run(app: Kind) {
                             installer.update = update;
                             cx.notify();
                         }
+                        // A downloaded chunk sends no event: redraw as its percent changes.
+                        let percent = download_percent(&installer.flow, orchard_runtime::exec::root_image_percent());
+                        if percent != installer.download_percent {
+                            installer.download_percent = percent;
+                            cx.notify();
+                        }
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
                         } else if let Some(flow) = next {
@@ -1491,6 +1506,7 @@ pub fn run(app: Kind) {
                     quitting: None,
                     companion_lost_at: None,
                     update: orchard_cli::UpdateState::Idle,
+                    download_percent: None,
                 }
             });
             let root = view.read(cx).root_focus.clone();
@@ -1552,6 +1568,25 @@ mod tests {
         assert!(quit_refused(App::Installer, &booting, true));
         assert!(quit_refused(App::Launcher, &found, true));
         assert!(quit_refused(App::Installer, &flow(State::Installing { device: ipad(), percent: 3, link: Link::Up, streamed: false, step: None }), false));
+    }
+
+    /// The account step's download percent (a user saw 69% stay put: the
+    /// chunks sent no event, so it changed only with other redraws): known
+    /// while the install waits for a download, gone once nothing does.
+    #[test]
+    fn the_download_percent_shows_while_the_install_waits_for_a_download() {
+        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let account = |env| Flow {
+            state: State::CreateAccount { device: ipad(), account: Default::default(), env, erase_approved: false, slow: false },
+            ..Flow::new()
+        };
+        let waiting = account(Some(layout));
+        assert!(waiting.downloading().is_some());
+        assert_eq!(download_percent(&waiting, Some(69)), Some(69));
+        assert_eq!(download_percent(&waiting, Some(70)), Some(70));
+        assert_eq!(download_percent(&waiting, None), None);
+        // The device isn't ready yet: the hint is its, not the download's.
+        assert_eq!(download_percent(&account(None), Some(69)), None);
     }
 
     /// The account form fading out as the old screen (tools 0.4.3 and

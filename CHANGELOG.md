@@ -16,6 +16,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   asking to delete and recreate it in one piece: the root goes into its
   pieces, and the boot partition into a run of them that lies in one piece.
   This needs a device kernel that writes such partitions (OrchardLinux/linux#333).
+- The installer's download percentage now keeps moving instead of freezing
+  until the window redraws.
 
 ## [0.4.19] - 2026-12-15
 
