@@ -3220,3 +3220,26 @@ fn no_room_says_how_much_is_needed_and_there() {
     assert!(what.contains("keep the room as one Linux partition") && what.contains("before iOS restarts"), "{what}");
     assert!(!what.contains("unpartitioned"), "{what}");
 }
+
+/// The ramdisk route: taken only by name, started without the overlay, and
+/// after the split the device restarts into iOS for the round into DFU mode.
+#[test]
+fn the_ramdisk_route_goes_by_name_and_restarts_after_the_split() {
+    let ipad = ipad6();
+    assert_eq!(rules::helper(&Options::default(), &ipad), Some(Helper::Palera1n));
+    let named = Options { helper: Some(Helper::Ramdisk), ..Options::default() };
+    assert_eq!(rules::helper(&named, &ipad), Some(Helper::Ramdisk));
+    // A 32-bit board has no such start.
+    assert_eq!(rules::helper_fit(&Device { arm: true, ..ipad6() }, Helper::Ramdisk), rules::Fit::No);
+    // The boot goes out at once: nothing waits for an overlay.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, Event::SetOptions(named.clone()), dfu(ipad6())]);
+    let (flow, effects) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::WaitingForIpados { .. }), "{:?}", flow.state);
+    assert!(effects.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))), "{effects:?}");
+    // After the split: a restart, then the round into DFU mode; nothing is
+    // asked of an iOS that isn't running.
+    let ctx = Ctx { options: named, at: Some(UsbMode::Normal), ..Ctx::default() };
+    let (state, effects) = update_with(App::Installer, &ctx, State::SplitDone { device: ipad6(), omarchy_gb: 32 }, Event::Continue);
+    assert!(matches!(state, State::DfuAgain { why: Again::Install, .. }), "{state:?}");
+    assert_eq!(effects, vec![Effect::RestartIpad]);
+}
