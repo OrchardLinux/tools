@@ -227,10 +227,20 @@ impl<'a> Plan<'a> {
     /// hash, and returns what was written.
     pub fn build(&self, inputs: &mut Inputs, root: &Path) -> Result<Vec<Written>> {
         let mut written = Vec::new();
+        // An output already there with the hash the recipe pins is kept:
+        // nothing is fetched for it again (the dyld cache's set-files are
+        // read in parts from Apple's servers, for minutes, every time).
+        let mut build = Vec::new();
+        for entry in &self.build {
+            match kept(root, entry.0) {
+                Some(done) => written.push(done),
+                None => build.push(entry),
+            }
+        }
         let mut kernels = HashMap::new();
-        let mut setfiles = Setfiles::new(&self.build);
+        let mut setfiles = Setfiles::new(&build);
         let mut cameras = HashMap::new();
-        for (output, steps) in &self.build {
+        for (output, steps) in build {
             let dest = &output.destination;
             let bytes = run(output, steps, inputs, &mut kernels, &mut setfiles, &mut cameras)
                 .context(dest)?;
@@ -248,6 +258,25 @@ impl<'a> Plan<'a> {
         }
         Ok(written)
     }
+}
+
+/// The record of `output` when `root` already holds it with the hash the
+/// recipe pins.
+fn kept(root: &Path, output: &Output) -> Option<Written> {
+    let Check::Sha256(expected) = &output.check else {
+        return None;
+    };
+    let path = root.join(&output.destination);
+    let size = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.is_file())?
+        .len();
+    let actual = sha256(&std::fs::read(&path).ok()?);
+    actual.eq_ignore_ascii_case(expected).then(|| Written {
+        destination: output.destination.clone(),
+        size,
+        sha256: actual,
+    })
 }
 
 /// Decoded kernels by input name, so several outputs share one decode.
@@ -284,9 +313,9 @@ impl<S: Source> dyld_cache::Reader for Parts<S> {
 }
 
 impl Setfiles {
-    fn new(build: &[(&Output, Vec<Step>)]) -> Setfiles {
+    fn new(build: &[&(&Output, Vec<Step>)]) -> Setfiles {
         let mut setfiles = Setfiles::default();
-        for (output, steps) in build {
+        for (output, steps) in build.iter().copied() {
             let code = output.steps[0].input.clone().unwrap_or_default();
             for step in steps {
                 if let Step::IspSetfile { module, data } = step {
@@ -1360,6 +1389,38 @@ mod tests {
             std::fs::read(root.join("lib/firmware/apple/isp.bin")).unwrap(),
             b"isp firmware"
         );
+    }
+
+    #[test]
+    fn keeps_an_output_already_built_with_the_pinned_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let packed = gzip(b"isp firmware");
+        let recipe = recipe(
+            &[("isp.bin.gz", &packed)],
+            vec![output(
+                "lib/firmware/apple/isp.bin",
+                b"isp firmware",
+                vec![step("gunzip@1", Some("isp.bin.gz"), &[])],
+            )],
+        );
+        let board = board(dir.path());
+        let root = dir.path().join("out");
+        // The input is nowhere: only the file already there can do.
+        let empty = Store::open(Some(&dir.path().join("empty"))).unwrap();
+        let build = || {
+            Plan::new(&recipe)
+                .unwrap()
+                .build(&mut Inputs::new(&empty, &board, &recipe), &root)
+        };
+        std::fs::create_dir_all(root.join("lib/firmware/apple")).unwrap();
+        std::fs::write(root.join("lib/firmware/apple/isp.bin"), b"isp firmware").unwrap();
+        let written = build().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].sha256, sha256(b"isp firmware"));
+        assert_eq!(written[0].size, 12);
+        // A file that differs is made again, which here needs the input.
+        std::fs::write(root.join("lib/firmware/apple/isp.bin"), b"old firmware").unwrap();
+        assert!(build().is_err());
     }
 
     #[test]
