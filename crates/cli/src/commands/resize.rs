@@ -59,14 +59,17 @@ pub struct Args {
     #[arg(long, hide = true, requires = "ramdisk")]
     erase_linux: bool,
     /// --ramdisk: the folder with orchard-ramdisk-starter and orchard-ramdisk
-    /// (tools ramdisk/build.sh), and pongo.bin and kpf.bin for the chips
-    /// that go through Pongo
+    /// (tools ramdisk/build.sh), and kpf.bin for the chips that go through
+    /// Pongo
     #[arg(long, hide = true, value_name = "DIR")]
     ramdisk_files: Option<std::path::PathBuf>,
     /// --ramdisk: the installed iOS's build (such as 21H461), for a device
     /// that is in DFU mode already and can't be asked
     #[arg(long, hide = true, value_name = "BUILD", requires = "ramdisk")]
     ios_build: Option<String>,
+    /// --ramdisk: a Pongo to use instead of the release's, as `orchard run --pongo`
+    #[arg(long, hide = true, value_name = "FILE", requires = "ramdisk")]
+    pongo: Option<std::path::PathBuf>,
     /// Seconds to wait for the device in DFU mode
     #[arg(long, default_value = "0")]
     wait: u64,
@@ -363,6 +366,9 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
     options.data = Some(global.data_dir()?);
     if let Some(cache) = &global.cache {
         options.cache = cache.clone();
+    }
+    if args.pongo.is_some() {
+        options.pongo = args.pongo.clone();
     }
     let executor = options.executor(quiet)?;
     let ramdisk = orchard_runtime::ramdisk_access::start(&executor, &seen.device, &installed, files, Duration::from_secs(args.timeout), say)?;

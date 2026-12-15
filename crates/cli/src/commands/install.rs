@@ -107,6 +107,9 @@ pub struct InstallArgs {
     /// programs, while they are not published (also ORCHARD_RAMDISK_FILES)
     #[arg(long, hide = true, value_name = "DIR", env = "ORCHARD_RAMDISK_FILES")]
     pub ramdisk_files: Option<PathBuf>,
+    /// A Pongo to use instead of the release's, as `orchard run --pongo`
+    #[arg(long, hide = true, value_name = "FILE", env = "ORCHARD_PONGO")]
+    pub pongo: Option<PathBuf>,
     /// The iPadOS or iOS version on the device, where it can't say (DFU and
     /// recovery mode): 14, 15.8, ...; asked when not given
     #[arg(long, value_name = "VERSION")]
@@ -2085,6 +2088,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     if let Some(files) = &args.ramdisk_files {
         // Before any thread of the run starts.
         unsafe { std::env::set_var("ORCHARD_RAMDISK_FILES", files) };
+    }
+    if let Some(pongo) = &args.pongo {
+        unsafe { std::env::set_var("ORCHARD_PONGO", pongo) };
     }
     // The orchard given, from the start (Options sent later can't change it).
     let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());

@@ -87,7 +87,8 @@ impl Options {
             orchard_pinned: false,
             local: None,
             companion: None,
-            pongo: None,
+            // `install --pongo`, as `run --pongo`.
+            pongo: std::env::var_os("ORCHARD_PONGO").map(PathBuf::from),
             // Until the route's programs are published, their folder.
             ramdisk_files: std::env::var_os("ORCHARD_RAMDISK_FILES").map(PathBuf::from),
             boot: None,

@@ -4,8 +4,9 @@
 //!
 //! Experimental and taken only when named. Its programs are not published
 //! yet: they come from a folder (`--ramdisk-files`), built by tools'
-//! ramdisk/build.sh, with `pongo.bin` and `kpf.bin` (orchard's Pongo build
-//! with the ramdisk switch) for the chips that go through Pongo.
+//! ramdisk/build.sh, with `kpf.bin` (the kernel patcher of orchard's Pongo
+//! build with the ramdisk switch) for the chips that go through Pongo. That
+//! Pongo itself is given like any other, with `--pongo`.
 use crate::chain::{self, Ramdisk};
 use crate::companion::Client;
 use crate::exec::Executor;
@@ -82,8 +83,8 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     say("Starting Apple's restore ramdisk");
     if THROUGH_PONGO.contains(&chip.name.as_str()) {
         let kpf = read("kpf.bin")?;
-        let executor = executor.clone().with_pongo(&files.join("pongo.bin"));
-        chain::start_ramdisk(&executor, &mut session, &board.name, &kpf, Ramdisk::Apple(Some(&program), Some(&restore.url)))?;
+        // Pongo is the run's own: the release's, or the one given (--pongo).
+        chain::start_ramdisk(executor, &mut session, &board.name, &kpf, Ramdisk::Apple(Some(&program), Some(&restore.url)))?;
     } else {
         crate::ibss::start_ramdisk(executor, &mut session, &board.name, None, Some(&program), None, Some(&restore.url))?;
     }
