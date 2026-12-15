@@ -513,7 +513,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     }
     let follow = Follow::start(log_path.clone(), label.to_owned());
     let replug = control.filter(|_| !reset_off).map(|c| crate::replug::Watcher::start(log_path.clone(), c));
-    let progress = Progress::start(log_path.clone(), executor.events());
+    let progress = Progress::start(log_path.clone(), label.to_owned(), executor.events());
     // An earlier run's tool still running takes the device away at once.
     for line in crate::leftovers::stop(&executor.cache().join("tools")) {
         step(&line);
@@ -795,7 +795,7 @@ impl Progress {
     /// come back, after checkm8 and after Pongo was sent (the same reading as
     /// the Linux port reset; the dialog does not wait for the resets to give
     /// up), and "Booting".
-    fn start(log: std::path::PathBuf, events: std::sync::mpsc::Sender<orchard_flow::Event>) -> Progress {
+    fn start(log: std::path::PathBuf, tool: String, events: std::sync::mpsc::Sender<orchard_flow::Event>) -> Progress {
         use crate::replug::{Away, Drops};
         use orchard_flow::Event;
         use std::sync::atomic::Ordering;
@@ -813,7 +813,7 @@ impl Progress {
                     let lines = readable(&String::from_utf8_lossy(&text), 60);
                     if lines != shown {
                         shown = lines.clone();
-                        let _ = events.send(Event::StartLog(lines));
+                        let _ = events.send(Event::StartLog(tool.clone(), lines));
                     }
                 }
                 let away = drops.read(&log, crate::replug::timing());

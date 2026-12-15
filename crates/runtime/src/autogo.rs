@@ -29,7 +29,7 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
     let mut say = |message: &str| {
         eprintln!("{} autogo: {message}", crate::install::stamp());
         lines.push(message.to_owned());
-        let _ = executor.events().send(Event::StartLog(lines.clone()));
+        let _ = executor.events().send(Event::StartLog("autogo (patched iBSS and iBEC)".into(), lines.clone()));
     };
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(board)?;

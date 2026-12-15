@@ -752,9 +752,10 @@ pub enum Event {
     /// The exploit didn't take and the device is still in DFU mode: palera1n
     /// runs again, this attempt (2, 3, …).
     StartAttempt(u32),
-    /// palera1n's log of the start under way, as readable lines (time and
-    /// message), for the Details panel.
-    StartLog(Vec<String>),
+    /// The log of the start under way, as readable lines (time and
+    /// message), for the Details panel, and the tool it is from
+    /// ("checkra1n 0.1337.3", "gaster and the patched iBSS").
+    StartLog(String, Vec<String>),
     /// palera1n boots iPadOS (its "Booting..."): from here iPadOS starts.
     BootBooting,
     /// The companion's connection dropped while the device still runs
@@ -997,8 +998,9 @@ pub struct Flow {
     pub start_attempt: u32,
     /// Why the last start didn't work (palera1n's words), for DFU mode again.
     pub start_problem: Option<String>,
-    /// palera1n's log of the start under way (Details).
+    /// The log of the start under way (Details), and the tool it is from.
     pub start_log: Vec<String>,
+    pub start_tool: String,
     /// Every Apple device on USB while more than the one being installed on
     /// is (the installer refuses to go on); empty otherwise.
     pub others: Vec<Other>,
@@ -1428,7 +1430,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
+        Flow { used_by: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1497,7 +1499,8 @@ pub fn timer(state: &State) -> Option<(&'static str, std::time::Duration)> {
 /// The system this installer installs, from its release ("Omarchy A"): set
 /// at start from the stamped release, and again whenever the user chooses
 /// another system. Nothing about it is compiled in.
-static SYSTEM: SystemName = SystemName::new("the system");
+const SYSTEM_STAND_IN: &str = "the system";
+static SYSTEM: SystemName = SystemName::new(SYSTEM_STAND_IN);
 
 /// A name that can change but is read as `&'static str`. Each distinct name
 /// is leaked once and reused when chosen again, so what leaks is bounded by
@@ -1528,6 +1531,13 @@ impl SystemName {
     fn get(&self) -> &'static str {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).0
     }
+}
+
+/// The system's name, where one was set: none while the stand-in ("the
+/// system") is all there is, as in the launcher.
+pub fn system_named() -> Option<&'static str> {
+    let name = SYSTEM.get();
+    (name != SYSTEM_STAND_IN).then_some(name)
 }
 
 /// Names the system every screen speaks of; replaces the name set before.
@@ -2207,7 +2217,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.boot_stalled = false;
             return (flow, out);
         }
-        Event::StartLog(lines) => {
+        Event::StartLog(tool, lines) => {
+            flow.start_tool = tool;
             flow.start_log = lines;
             return (flow, out);
         }
@@ -2380,6 +2391,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     if !booting_screen && !matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. } | State::HelperInstalling { .. }) {
         flow.start_attempt = 0;
         flow.start_log.clear();
+        flow.start_tool.clear();
     }
     // Back in iPadOS, at the split, or elsewhere from the start: iPadOS
     // stayed, and the whole disk is no longer what the user chose.

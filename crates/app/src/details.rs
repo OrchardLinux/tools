@@ -144,10 +144,16 @@ fn diagnostics(installer: &Installer) -> String {
     let flow = &installer.flow;
     let device = flow.state.device().map(|d| format!("{} ({}, {:?})", d.name, d.board, d.model)).unwrap_or_else(|| "none".into());
     let flags: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("ORCHARD_")).map(|(k, v)| format!("{k}={v}")).collect();
+    // The program this is, and the system only where one was chosen: the
+    // launcher starts whatever is installed.
+    let program = match installer.app {
+        orchard_flow::App::Launcher => "Launcher",
+        orchard_flow::App::Installer => "Installer",
+    };
+    let system = orchard_flow::system_named().map(|name| format!(" · {name}")).unwrap_or_default();
     let mut out = format!(
-        "Orchard Installer {} · {} · {} {}\nDevice: {device}\nFlags: {}\nAttempt: {}\nStage: {}\n",
+        "Orchard {program} {}{system} · {} {}\nDevice: {device}\nFlags: {}\nAttempt: {}\nStage: {}\n",
         orchard_version::get(),
-        orchard_flow::system_name(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         if flags.is_empty() { "none".into() } else { flags.join(" ") },
@@ -157,7 +163,8 @@ fn diagnostics(installer: &Installer) -> String {
     if let Some(problem) = &flow.start_problem {
         out.push_str(&format!("Last start: {problem}\n"));
     }
-    out.push_str("\npalera1n:\n");
+    // The start's lines under the tool they are from.
+    out.push_str(&format!("\n{}:\n", if flow.start_tool.is_empty() { "start" } else { &flow.start_tool }));
     for line in &flow.start_log {
         out.push_str(line);
         out.push('\n');

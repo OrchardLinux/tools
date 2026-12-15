@@ -22,6 +22,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   checkra1n's messages and the step it is at ("Setting up the exploit")
   instead of its source file lines and "Waiting", and a failed start names
   checkra1n's error (orchard#54).
+- On A7 devices (iPhone 5s, iPad Air, iPad mini 2 and 3), a gaster start
+  whose patch the boot ROM doesn't run no longer drops the device into
+  recovery mode: gaster resets it again, and if that doesn't help it stops
+  with the device still in DFU mode, and the error says to enter DFU mode
+  again, with the cable straight into the computer (orchard#895).
+- Details' Copy names the launcher in the launcher, leaves out "the system"
+  where no system was chosen, and lists the start's lines under the tool
+  that ran (gaster and the patched iBSS, checkra1n, palera1n) instead of
+  always "palera1n".
 
 ## [0.4.18] - 2026-12-15
 
