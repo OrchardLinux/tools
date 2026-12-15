@@ -9,6 +9,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- `orchard launch --disk` keeps the bytes of a disk request that arrived
+  before a pause on the cable, so a device that sends its requests in small
+  pieces (Orchard's disk program on devices with little memory, orchard#870)
+  doesn't lose its session when one piece comes late.
+
 ### Installer and launcher
 
 - With checkra1n 0.1337 (the start on A7 devices), Details shows

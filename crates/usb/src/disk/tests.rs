@@ -271,3 +271,12 @@ fn a_halted_in_endpoint_ends_the_session_as_a_stall() {
     assert!(matches!(&end, End::Lost(e) if e.kind == Kind::Stall), "{end:?}");
     assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[test]
+fn a_read_ended_by_its_timeout_keeps_what_came() {
+    use nusb::transfer::TransferError;
+    assert_eq!(received(Err(TransferError::Cancelled), b"half").unwrap(), b"half");
+    assert_eq!(received(Ok(()), b"whole").unwrap(), b"whole");
+    assert_eq!(received(Err(TransferError::Cancelled), b"").unwrap_err().kind, Kind::Timeout);
+    assert_eq!(received(Err(TransferError::Stall), b"x").unwrap_err().kind, Kind::Stall);
+}
