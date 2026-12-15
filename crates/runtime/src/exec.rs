@@ -54,6 +54,11 @@ pub fn tools_of(app: orchard_flow::App, flow: &orchard_flow::Flow) -> Vec<Tool> 
             Some(Helper::Checkra1n) => add(Tool::Checkra1n),
             Some(Helper::Dopamine) => add(Tool::Host(crate::access_dopamine::Host::Dopamine)),
             Some(Helper::Amethyst) => add(Tool::Host(crate::access_dopamine::Host::Amethyst)),
+            // Its start goes by the chip: through Pongo, or by the patched iBSS.
+            Some(Helper::Ramdisk) => {
+                add(Tool::Palera1n { two });
+                add(Tool::Gaster);
+            }
             None => {}
         }
     }
@@ -523,6 +528,14 @@ impl Executor {
         &self.cache
     }
 
+    /// The kernel patcher of orchard's Pongo build, a Pongo module: the
+    /// ramdisk route sends it itself, where palera1n sends its own.
+    pub fn pongo_kernel_patcher(&self) -> Result<Vec<u8>> {
+        // Published beside Pongo (orchard boot/quiet/README.md), by the chosen Orchard.
+        let path = self.orchard_file("pongo-kpf.bin").map_err(|e| e.hint("an Orchard build from before the ramdisk route has no kernel patcher; a folder with kpf.bin does too (--ramdisk-files)"))?;
+        std::fs::read(&path).map_err(|e| Error::new(Code::Io, format!("{}: {e}", path.display())))
+    }
+
     /// The Pongo every boot sends: `--pongo`'s, else the release's.
     pub fn pongo_image(&self) -> Result<PathBuf> {
         match &self.pongo {
@@ -622,6 +635,19 @@ impl Executor {
         let pin = crate::companion_asset::pinned().ok_or_else(crate::companion_asset::missing)?;
         let file = self.download(&pin.receipt())?;
         crate::companion_asset::unpack(&std::fs::read(&file)?)
+    }
+
+    /// The ramdisk route's starter and full program ([`crate::ramdisk_asset`]):
+    /// from the folder given, else the pinned ones, downloaded into the cache
+    /// once and checked against their checksum, else the checkout's.
+    pub fn ramdisk_programs(&self, dir: Option<&Path>) -> Result<(Vec<u8>, Vec<u8>)> {
+        use crate::ramdisk_asset as asset;
+        if let Some(dir) = dir.map(Path::to_owned).or_else(asset::checkout) {
+            return asset::from_dir(&dir);
+        }
+        let pin = asset::pinned().ok_or_else(asset::missing)?;
+        let file = self.download(&pin.receipt())?;
+        asset::from_archive(&crate::companion_asset::unpack(&std::fs::read(&file)?)?)
     }
 
     /// The iPad companion, as [`Executor::companion_archive`] finds it.

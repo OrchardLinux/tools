@@ -70,6 +70,9 @@ pub struct Options {
     /// The flow's options from its first step, before a `SetOptions` event.
     pub flow_options: orchard_flow::Options,
     pub cache: PathBuf,
+    /// The ramdisk access route's programs from a folder, in place of the
+    /// companion's (`--ramdisk-files`, crate::ramdisk_access).
+    pub ramdisk_files: Option<PathBuf>,
 }
 
 impl Options {
@@ -84,7 +87,10 @@ impl Options {
             orchard_pinned: false,
             local: None,
             companion: None,
-            pongo: None,
+            // `install --pongo`, as `run --pongo`.
+            pongo: std::env::var_os("ORCHARD_PONGO").map(PathBuf::from),
+            // `install --ramdisk-files`.
+            ramdisk_files: std::env::var_os("ORCHARD_RAMDISK_FILES").map(PathBuf::from),
             boot: None,
             m1n1: None,
             platform: None,
@@ -250,6 +256,8 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         launcher_jobs,
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
+        told: Default::default(),
+        ramdisk_files: options.ramdisk_files.clone(),
         linux_at: Default::default(),
         cache: options.cache.clone(),
         app_options: flow_options,
@@ -348,6 +356,10 @@ struct Driver<O: Observer> {
     companion_jobs: Sender<CompanionJob>,
     /// The UDID each device had while it ran iOS, for what is asked of it there.
     udids: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
+    /// What each device running iOS said of itself (lockdown), by UDID: the
+    /// ramdisk route takes the restore firmware of that iOS.
+    told: std::collections::BTreeMap<String, crate::lockdown::Answers>,
+    ramdisk_files: Option<PathBuf>,
     /// The USB location of each device seen running Orchard Linux, to reach
     /// it there.
     linux_at: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
@@ -366,6 +378,12 @@ struct Driver<O: Observer> {
 }
 
 impl<O: Observer> Driver<O> {
+    /// Whether the device with this UDID is in Apple's restore ramdisk, where
+    /// the ramdisk route put it: it lists like a device running iOS.
+    fn in_ramdisk(&self, flow: &Flow, udid: &str) -> bool {
+        flow.helper() == Some(orchard_flow::Helper::Ramdisk) && crate::ramdisk_access::is_ramdisk(std::path::Path::new(crate::usbmux::SOCKET), udid)
+    }
+
     /// Hands a start what the Options chose. `system`: it starts the
     /// install system or an installed one (the helper has its own tool).
     fn choose(&self, next: &Flow, system: bool) {
@@ -533,11 +551,33 @@ impl<O: Observer> Driver<O> {
                                 .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, ecid.as_deref(), &companion.helper, &token, orchard_flow::system_name()));
                             match (started, device) {
                                 (Ok(session), Some(device)) => {
-                                    let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token });
+                                    let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token, port: companion::PORT });
                                     *slot.lock().expect("checkra1n") = Some(session);
                                 }
                                 (Ok(_), None) => {}
                                 (Err(e), _) => drop(events.send(Event::ChainFailed(e.to_string()))),
+                            }
+                        });
+                        continue;
+                    }
+                    // The ramdisk route: Apple's restore ramdisk of the
+                    // installed iOS, with our program answering in it.
+                    if matches!(effect, Effect::BootIpadosWithOverlay(_)) && next.helper() == Some(orchard_flow::Helper::Ramdisk) {
+                        let (executor, events, jobs, files) = (self.executor.clone(), self.events.clone(), self.companion_jobs.clone(), self.ramdisk_files.clone());
+                        let device = next.state.device().cloned();
+                        let installed = device
+                            .as_ref()
+                            .and_then(|d| self.udids.get(&d.id))
+                            .and_then(|udid| self.told.get(&udid.to_ascii_lowercase()))
+                            .map(crate::ramdisk_access::Installed::from)
+                            .unwrap_or_default();
+                        std::thread::spawn(move || {
+                            let Some(device) = device else { return };
+                            let say = |message: &str| eprintln!("{} ramdisk: {message}", crate::install::stamp());
+                            let started = crate::ramdisk_access::start(&executor, &device, &installed, files.as_deref(), Duration::from_secs(300), &say);
+                            match started {
+                                Ok(ramdisk) => drop(jobs.send(CompanionJob::Attach { udid: ramdisk.udid, device, token: ramdisk.token, port: orchard_boards::ramdisk::PROBE_PORT })),
+                                Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),
                             }
                         });
                         continue;
@@ -620,7 +660,7 @@ impl<O: Observer> Driver<O> {
                         };
                         let _ = events.send(match crate::helper_app::install(&executor, &udid, host, &say) {
                             crate::helper_app::Outcome::Installed { token } => {
-                                let _ = jobs.send(CompanionJob::Attach { udid, device, token });
+                                let _ = jobs.send(CompanionJob::Attach { udid, device, token, port: companion::PORT });
                                 Event::HelperInstalled
                             }
                             crate::helper_app::Outcome::NeedsSignIn => Event::HelperNeedsSignIn,
@@ -761,7 +801,10 @@ impl<O: Observer> Driver<O> {
                         while let Ok((udid, answers)) = asked_rx.try_recv() {
                             asking.remove(&udid);
                             match answers {
-                                Ok(answers) => watcher.learn(&udid, answers),
+                                Ok(answers) => {
+                                    self.told.insert(udid.to_ascii_lowercase(), answers.clone());
+                                    watcher.learn(&udid, answers)
+                                }
                                 // usbmuxd may not have it yet: ask again in a while.
                                 Err(e) => {
                                     failed.insert(udid.clone());
@@ -910,7 +953,8 @@ impl<O: Observer> Driver<O> {
                         let seen_events = watcher.see(&catalog, &named);
                         for seen in &seen_events {
                             if let Event::Attached { device, mode: UsbMode::Normal } = seen {
-                                if let Some(udid) = watcher.udid(&device.id) {
+                                // Apple's restore ramdisk (the ramdisk route) is not iOS.
+                                if let Some(udid) = watcher.udid(&device.id).filter(|u| !self.in_ramdisk(&flow, u)) {
                                     self.udids.insert(device.id.clone(), udid);
                                 }
                             }
@@ -981,7 +1025,9 @@ impl<O: Observer> Driver<O> {
                             // The companion and the install system are the installer's; the
                             // launcher leaves them alone (an installer may be running too).
                             let installer = flow.app_for(self.app) == App::Installer;
-                            if let (true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, &event) {
+                            let in_ramdisk = matches!(&event, Event::Attached { device, mode: UsbMode::Normal }
+                                if watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone()).is_some_and(|u| self.in_ramdisk(&flow, &u)));
+                            if let (true, false, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk, &event) {
                                 let udid = watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone());
                                 // The token of the helper that runs there: the
                                 // helper app's on the route without DFU, else
@@ -1007,7 +1053,7 @@ impl<O: Observer> Driver<O> {
                                     let _ = self.events.send(Event::SplitChecked(orchard_flow::SplitCheck::Unknown { helper: false }));
                                 }
                                 if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
-                                    let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token });
+                                    let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: companion::PORT });
                                 }
                             }
                             if let (true, Event::Attached { device, mode: UsbMode::Install }) = (installer, &event) {

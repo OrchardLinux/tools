@@ -96,6 +96,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>, program: Program) -> ExitC
         args::Command::Run(args) => args.locate(&cli.global).and_then(|args| commands::run::run(&cli.global, &args)),
         args::Command::Resize(args) => commands::resize::run(&cli.global, &args),
         args::Command::UsbmuxProxy { port, udid } => commands::resize::usbmux_proxy(port, &udid),
+        args::Command::RamdiskShell { line } => commands::ramdisk_shell::run(&cli.global, &line),
         args::Command::NetProxy { interface, unit, host, port } => commands::remote::net_proxy(&cli.global, interface, unit, &host, port),
         args::Command::Session { .. } | args::Command::Shell { .. } | args::Command::Exec { .. } => {
             unreachable!("handled above")

@@ -39,6 +39,8 @@ pub mod lockdown;
 pub mod overlay;
 pub mod ready;
 pub mod records;
+pub mod ramdisk_access;
+pub mod ramdisk_asset;
 pub mod recovery_mode;
 pub mod usb_access;
 mod usb_node;
@@ -48,6 +50,7 @@ pub mod usbmux;
 pub mod using;
 pub mod replug;
 pub mod resize_app;
+pub mod restore_firmware;
 pub use orchard_boards::release;
 pub mod terminal;
 pub mod tools;
@@ -110,6 +113,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                     "checkra1n" => Helper::Checkra1n,
                     "dopamine" => Helper::Dopamine,
                     "amethyst" => Helper::Amethyst,
+                    "ramdisk" => Helper::Ramdisk,
                     _ => return None,
                 };
                 let fits = on_chip(offer.route);

@@ -129,6 +129,9 @@ pub enum Helper {
     Dopamine,
     /// As Dopamine, with the Amethyst app (where it fits: the data's routes).
     Amethyst,
+    /// Apple's restore ramdisk with our program, started from DFU mode:
+    /// iOS itself never starts. Experimental, taken only when named.
+    Ramdisk,
 }
 
 impl Helper {
@@ -2597,6 +2600,8 @@ fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
                 }
                 flow.held.push(effect);
             }
+            // The ramdisk route has no overlay: its start fetches what it sends.
+            Effect::BootIpadosWithOverlay(_) if flow.helper() == Some(Helper::Ramdisk) => out.push(effect),
             Effect::BootIpadosWithOverlay(_) => {
                 out.extend(fetch(flow.assets.start(&[Asset::Overlay])));
                 // Not before the overlay is built (and palera1n is here).
@@ -2987,6 +2992,12 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::Splitting { device, .. }, E::SplitFinished { ok: false }) => to_dfu(ctx, device, Again::CheckSplit, ctx.at),
         // A device only a board gets into: the board doesn't take it from
         // the helper's (jailbroken) iOS, so it is restarted normally first.
+        // After the ramdisk route no iOS runs that could be asked into
+        // recovery mode: the device restarts into iOS, and the round into
+        // DFU mode goes from there.
+        (S::SplitDone { device, .. }, E::Continue) if rules::helper(&ctx.options, &device) == Some(Helper::Ramdisk) => {
+            (dfu_round(device, Again::Install, None), vec![Effect::RestartIpad])
+        }
         (S::SplitDone { device, .. }, E::Continue) => to_install(ctx, device),
         // ---- A split a restart interrupted (8.16 to 8.19b) ----
         // 8.17: the helper app is there (or put there again); the user opens it.

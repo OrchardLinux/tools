@@ -46,7 +46,7 @@ echo '# changed' >> "$repo/install.sh"
 [[ "$(commit install)" != "$base" ]] || { echo 'an install script change kept the build key' >&2; exit 1; }
 [[ "$(part programs)" == "$programs" && "$(part companion)" == "$companion" ]] || { echo "an install script change changed the programs' key" >&2; exit 1; }
 workflow=$repo/.github/workflows/release.yml
-sed -i.bak -e 's/^\(    timeout-minutes: \)5$/\16/' -e 's/^\(    # Built for an explicit target\)/\1 (changed)/' "$workflow"
+sed -i.bak -e 's/^\(    timeout-minutes: \)5$/\16/' -e 's/^\(      # Built for an explicit target\)/\1 (changed)/' "$workflow"
 rm "$workflow.bak" && [[ "$(git -C "$repo" diff --numstat | cut -f1)" == 2 ]]
 commit workflow >/dev/null
 [[ "$(part programs)" == "$programs" ]] || { echo "a workflow change outside the build steps changed the programs' key" >&2; exit 1; }

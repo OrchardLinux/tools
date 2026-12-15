@@ -100,9 +100,17 @@ pub struct InstallArgs {
     #[arg(long)]
     pub busy_cpu: bool,
     /// How iPadOS is entered to resize it (palera1n, checkra1n, dopamine,
-    /// amethyst); otherwise the first that fits the device
+    /// amethyst), or ramdisk: resized from Apple's restore system without
+    /// starting it (experimental); otherwise the first that fits the device
     #[arg(long, value_name = "ROUTE", value_parser = ACCESS_ROUTES)]
     pub access: Option<String>,
+    /// With --access ramdisk: a folder with the route's programs in place
+    /// of the companion's (also ORCHARD_RAMDISK_FILES)
+    #[arg(long, hide = true, value_name = "DIR", env = "ORCHARD_RAMDISK_FILES")]
+    pub ramdisk_files: Option<PathBuf>,
+    /// A Pongo to use instead of the release's, as `orchard run --pongo`
+    #[arg(long, hide = true, value_name = "FILE", env = "ORCHARD_PONGO")]
+    pub pongo: Option<PathBuf>,
     /// The iPadOS or iOS version on the device, where it can't say (DFU and
     /// recovery mode): 14, 15.8, ...; asked when not given
     #[arg(long, value_name = "VERSION")]
@@ -266,7 +274,7 @@ fn parse_orchard(text: &str) -> Result<orchard_flow::Orchard, String> {
 /// The access routes `install --access` runs: each has its helper in
 /// [`access_helper`]. A route the board data names but this list lacks is
 /// refused when the command line is read, never run as another one.
-const ACCESS_ROUTES: [&str; 4] = ["palera1n", "checkra1n", "dopamine", "amethyst"];
+const ACCESS_ROUTES: [&str; 5] = ["palera1n", "checkra1n", "dopamine", "amethyst", "ramdisk"];
 
 /// The helper of an access route, by its name; None for one this version
 /// does not run.
@@ -277,6 +285,7 @@ fn access_helper(route: &str) -> Option<orchard_flow::Helper> {
         "checkra1n" => Some(Helper::Checkra1n),
         "dopamine" => Some(Helper::Dopamine),
         "amethyst" => Some(Helper::Amethyst),
+        "ramdisk" => Some(Helper::Ramdisk),
         _ => None,
     }
 }
@@ -2075,6 +2084,15 @@ fn local_install_tools(tools: &orchard_build::install_tools::InstallTools) -> (b
 }
 
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
+    // The ramdisk route's programs from a folder: the run's driver reads
+    // it from the environment (driver::Options::new).
+    if let Some(files) = &args.ramdisk_files {
+        // Before any thread of the run starts.
+        unsafe { std::env::set_var("ORCHARD_RAMDISK_FILES", files) };
+    }
+    if let Some(pongo) = &args.pongo {
+        unsafe { std::env::set_var("ORCHARD_PONGO", pongo) };
+    }
     // The orchard given, from the start (Options sent later can't change it).
     let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
     let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
@@ -2616,6 +2634,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         }
                         // --access names a helper this device doesn't take.
                         if let Some(wanted) = flow.options.helper.filter(|h| orchard_flow::rules::helper_fit(device, *h) == orchard_flow::rules::Fit::No) {
+                            // The ramdisk route is only ever taken by name: never replaced by another.
+                            if wanted == orchard_flow::Helper::Ramdisk {
+                                out.fail(format!("The ramdisk route isn't available for this {}.", kind_of(device)));
+                                return ExitCode::FAILURE;
+                            }
                             out.warn(format!("{wanted:?} isn't available for this {}. The installer takes one that is.", kind_of(device)));
                         }
                     }
@@ -2638,7 +2661,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 shared.starting(&mut out, &flow, first);
                 if *slow && !slow_said {
                     slow_said = true;
-                    out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. If it shows the Lock Screen, unlock it."));
+                    // Apple's restore system has no Lock Screen.
+                    if flow.helper() == Some(orchard_flow::Helper::Ramdisk) {
+                        out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. Apple's restore system can take a few minutes to start."));
+                    } else {
+                        out.warn(orchard_flow::for_device("Your iPad hasn't answered yet. If it shows the Lock Screen, unlock it."));
+                    }
                 }
             }
             State::ChooseSplit { layout, omarchy_gb, .. } => {

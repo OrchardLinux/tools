@@ -1,0 +1,1719 @@
+// orchard-ramdisk: the installer's companion protocol (companion/PROTOCOL.md)
+// from inside Apple's restore ramdisk, booted by `orchard run --apple-ramdisk`.
+//
+// It takes the place of the ramdisk's PurpleReverseProxy: launchd starts it
+// when the computer connects to the ramdisk's port 1082 over usbmux and hands
+// it that listening socket. The token the installer proves is written after
+// the program in the same file (ORCHARD-TOKEN=<64 hex>), outside its
+// signature.
+//
+// `snapshot` reports the disk layout as resize-apfs's engine does (GPT and
+// the APFS container's newest checkpoint, read from the storage) with APFS's
+// minimum container size. `prepare` mounts every volume read-only, starts
+// the Secure Enclave with the device's own firmware from Preboot and mounts
+// again what needed it, logging each step. `exec`, `put` and `get` run
+// programs and move files (into /mnt10, a folder in RAM), for
+// `orchard ramdisk-shell`. Nothing is written to the disk by the program
+// itself; `split` is refused in this build.
+#include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+extern int launch_activate_socket(const char *name, int **fds, size_t *count);
+
+// A test build on the Mac (ORCHARD_TEST) reads its token and disk from
+// files and skips everything that would touch the Mac's own volumes.
+#ifndef SELF
+#define SELF "/usr/libexec/PurpleReverseProxy"
+#endif
+#ifndef DISK
+#define DISK "/dev/rdisk0"
+#endif
+#define GET_BLOCK_SIZE _IOR('d', 24, uint32_t)
+#define GET_BLOCK_COUNT _IOR('d', 25, uint64_t)
+#define MAX_LINE (4 << 20)
+#define LOG_MAX (64 << 10)
+
+// As the first process (see first_process below) the root is the installed
+// iOS system volume, read-only, and everything of ours is under /cores.
+static const char *base = "";
+static const char *self_path = SELF;
+static char log_path[64] = "/mnt10/orchard.log", ram_bin[64] = "/mnt10/bin", ram_dir[64] = "/mnt10", ram_toybox[64] = "/mnt10/bin/toybox";
+
+static const char APFS_TYPE[] = "7C3457EF-0000-11AA-AA11-00306543ECAC";
+// The Linux partition types, as resize-apfs counts them (Partition.isLinux;
+// tools install_plan::is_linux): data, arm64 root, XBOOTLDR (the boot
+// partition), home and swap. The split may only erase these.
+static int is_linux(const char *type) {
+    static const char *const types[] = {"0FC63DAF-8483-4772-8E79-3D69D8477DE4", "B921B045-1DF0-41C3-AF44-4C6F280D3FAE",
+                                        "BC13C2FF-59E6-4262-A352-B275FD6F7172", "933AC7E1-2EB4-4F13-B844-0E14E2AEF915",
+                                        "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"};
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) if (!strcasecmp(type, types[i])) return 1;
+    return 0;
+}
+
+// The folder in RAM is /mnt10 to the computer, whatever folder it is here:
+// Apple's older ramdisks have no /mnt10, so another empty one is taken.
+static int ram_path(char *path, size_t max) {
+    if (strncmp(path, "/mnt10/", 7) || !strcmp(ram_dir, "/mnt10")) return 0;
+    char real[512];
+    if (snprintf(real, sizeof real, "%s/%s", ram_dir, path + 7) >= (int)max) return -1;
+    strlcpy(path, real, max);
+    return 0;
+}
+
+static void ram_choose(void) {
+    const char *given = getenv("ORCHARD_RAM"), *const candidates[] = {"/mnt10", "/mnt9", "/mnt8", "/mnt5", "/mnt4", "/mnt1", NULL};
+    struct stat st;
+    for (int i = 0; !given && candidates[i]; i++)
+        if (!stat(candidates[i], &st) && S_ISDIR(st.st_mode)) given = candidates[i];
+    if (!given || strlen(given) > 40) return;
+    snprintf(ram_dir, sizeof ram_dir, "%s", given);
+    snprintf(ram_bin, sizeof ram_bin, "%s/bin", given);
+    snprintf(ram_toybox, sizeof ram_toybox, "%s/bin/toybox", given);
+    snprintf(log_path, sizeof log_path, "%s/orchard.log", given);
+}
+
+// ---- log --------------------------------------------------------------
+
+static char logbuf[LOG_MAX];
+static size_t loglen;
+static struct timespec started;
+
+static void say(const char *fmt, ...) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    char line[1024];
+    int n = snprintf(line, sizeof line, "[%7.3f] ", (now.tv_sec - started.tv_sec) + (now.tv_nsec - started.tv_nsec) / 1e9);
+    va_list ap;
+    va_start(ap, fmt);
+    n += vsnprintf(line + n, sizeof line - n, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof line - 2) n = sizeof line - 2;
+    line[n++] = '\n';
+    if (loglen + n > LOG_MAX) {  // keep the newest half
+        memmove(logbuf, logbuf + LOG_MAX / 2, loglen - LOG_MAX / 2);
+        loglen -= LOG_MAX / 2;
+    }
+    memcpy(logbuf + loglen, line, n);
+    loglen += n;
+    write(2, line, n);
+    // Every connection is its own process: the shared log is a file in RAM.
+    int f = open(log_path, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (f >= 0) { write(f, line, n); close(f); }
+}
+
+// ---- JSON out ---------------------------------------------------------
+
+typedef struct { char *p; size_t n, cap; } buf;
+
+static void put(buf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        b->cap = (b->n + n + 1) * 2;
+        b->p = realloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+static void puts_(buf *b, const char *s) { put(b, s, strlen(s)); }
+static void putf(buf *b, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    put(b, tmp, n < (int)sizeof tmp ? n : sizeof tmp - 1);
+}
+static void putstr(buf *b, const char *s, size_t n) {
+    puts_(b, "\"");
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = s[i];
+        if (c == '"' || c == '\\') { char e[2] = {'\\', c}; put(b, e, 2); }
+        else if (c == '\n') puts_(b, "\\n");
+        else if (c < 0x20) putf(b, "\\u%04x", c);
+        else put(b, (char *)&c, 1);
+    }
+    puts_(b, "\"");
+}
+
+// ---- JSON in (the few fields the requests carry) -------------------------
+
+static const char *field(const char *line, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(line, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':') p++;
+    return p;
+}
+static int text(const char *line, const char *key, char *out, size_t max) {
+    const char *p = field(line, key);
+    if (!p || *p != '"') return -1;
+    size_t n = 0;
+    for (p++; *p && *p != '"' && n + 1 < max; p++) out[n++] = *p;
+    out[n] = 0;
+    return *p == '"' ? 0 : -1;
+}
+static long long number(const char *line, const char *key, long long otherwise) {
+    const char *p = field(line, key);
+    return p && (*p == '-' || (*p >= '0' && *p <= '9')) ? strtoll(p, NULL, 10) : otherwise;
+}
+static int boolean(const char *line, const char *key) {
+    const char *p = field(line, key);
+    return p && !strncmp(p, "true", 4);
+}
+// A JSON array of strings, unescaped into `store`; the count, or -1.
+static int strings(const char *line, const char *key, char **out, int max, char *store, size_t room) {
+    const char *p = field(line, key);
+    if (!p || *p != '[') return -1;
+    int n = 0;
+    size_t used = 0;
+    for (p++;;) {
+        while (*p == ' ' || *p == ',') p++;
+        if (*p == ']') return n;
+        if (*p != '"' || n == max) return -1;
+        out[n++] = store + used;
+        for (p++; *p && *p != '"'; p++) {
+            char c = *p;
+            if (c == '\\') {
+                p++;
+                c = *p == 'n' ? '\n' : *p == 't' ? '\t' : *p;
+                if (*p == 'u') { c = (char)strtol((char[5]){p[1], p[2], p[3], p[4], 0}, NULL, 16); p += 4; }
+            }
+            if (used + 2 > room) return -1;
+            store[used++] = c;
+        }
+        if (*p != '"') return -1;
+        store[used++] = 0;
+        p++;
+    }
+}
+
+// The request's name: the first key of the object.
+static int request(const char *line, char *out, size_t max) {
+    const char *p = strchr(line, '"');
+    if (!p) return -1;
+    size_t n = 0;
+    for (p++; *p && *p != '"' && n + 1 < max; p++) out[n++] = *p;
+    out[n] = 0;
+    return 0;
+}
+
+// ---- helpers ----------------------------------------------------------
+
+static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
+
+static uint32_t crc32(const uint8_t *p, size_t n) {
+    uint32_t c = 0xffffffff;
+    while (n--) {
+        c ^= *p++;
+        for (int k = 0; k < 8; k++) c = c >> 1 ^ (0xedb88320 & -(c & 1));
+    }
+    return ~c;
+}
+
+// APFS object checksum: Fletcher-64 over everything after the first 8 bytes.
+static int apfs_valid(const uint8_t *o, size_t size) {
+    uint64_t a = 0, b = 0;
+    for (size_t i = 8; i < size; i += 4) {
+        a = (a + le32(o + i)) % 0xffffffff;
+        b = (b + a) % 0xffffffff;
+    }
+    uint64_t ck = 0xffffffff - ((a + b) % 0xffffffff);
+    uint64_t cb = 0xffffffff - ((a + ck) % 0xffffffff);
+    return le64(o) == (cb << 32 | ck);
+}
+
+// GPT GUIDs are mixed-endian; APFS UUIDs are stored in order.
+static void guid(const uint8_t *g, int mixed, char out[37]) {
+    static const int order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+    char *o = out;
+    for (int i = 0; i < 16; i++) {
+        o += sprintf(o, "%02X", g[mixed ? order[i] : i]);
+        if (i == 3 || i == 5 || i == 7 || i == 9) *o++ = '-';
+    }
+    *o = 0;
+}
+
+static int readat(int fd, void *dst, size_t n, uint64_t at) {
+    return pread(fd, dst, n, (off_t)at) == (ssize_t)n ? 0 : -1;
+}
+
+// Runs a program; its output goes into `capture` where given, else into the
+// log. The exit status, 128 + a signal, or -1 when it could not start.
+static int run_into(const char *const argv[], int seconds, buf *capture) {
+    int pipefd[2];
+    if (pipe(pipefd)) return -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 2);
+    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+    pid_t pid;
+    int err = posix_spawn(&pid, argv[0], &fa, NULL, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pipefd[1]);
+    if (err) {
+        close(pipefd[0]);
+        if (capture) putf(capture, "%s: cannot start: %s\n", argv[0], strerror(err));
+        else say("  %s: cannot start: %s", argv[0], strerror(err));
+        return -1;
+    }
+    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+    buf out = {0};
+    char chunk[4096];
+    int status = -1, killed = 0;
+    for (int ticks = 0;; ticks++) {
+        ssize_t r;
+        while ((r = read(pipefd[0], chunk, sizeof chunk)) > 0) if (out.n < (1 << 20)) put(&out, chunk, r);
+        pid_t ended = waitpid(pid, &status, WNOHANG);
+        if (ended == pid) break;
+        // Reaped already (SIGCHLD is ignored where the kernel does it): ended, status unknown.
+        if (ended < 0 && errno == ECHILD) { status = 0; break; }
+        if (ticks > seconds * 10) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            killed = 1;
+            break;
+        }
+        usleep(100000);
+    }
+    ssize_t r;
+    while ((r = read(pipefd[0], chunk, sizeof chunk)) > 0) if (out.n < (1 << 20)) put(&out, chunk, r);
+    close(pipefd[0]);
+    status = killed ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    if (capture) {
+        if (out.n) put(capture, out.p, out.n);
+        if (killed) putf(capture, "%s: killed after %d s\n", argv[0], seconds);
+    } else {
+        for (char *line = out.n ? strtok(out.p, "\n") : NULL; line; line = strtok(NULL, "\n")) say("  | %s", line);
+        if (killed) say("  %s: killed after %d s", argv[0], seconds);
+    }
+    free(out.p);
+    return status;
+}
+
+static int run(const char *const argv[], int seconds) { return run_into(argv, seconds, NULL); }
+
+// A program named without a path, looked up where the ramdisk and the
+// files the computer puts keep them.
+static int resolve(const char *name, char *out, size_t max) {
+    if (strchr(name, '/')) { strlcpy(out, name, max); return 0; }
+    const char *dirs[] = {ram_bin, ram_dir, "/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/libexec", "/usr/local/bin", NULL};
+    for (int i = 0; dirs[i]; i++) {
+        snprintf(out, max, "%s/%s", dirs[i], name);
+        if (!access(out, X_OK)) return 0;
+    }
+    return -1;
+}
+
+// ---- base64 -------------------------------------------------------------
+
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void b64_put(buf *b, const uint8_t *p, size_t n) {
+    char q[4];
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        q[0] = B64[v >> 18 & 63];
+        q[1] = B64[v >> 12 & 63];
+        q[2] = i + 1 < n ? B64[v >> 6 & 63] : '=';
+        q[3] = i + 2 < n ? B64[v & 63] : '=';
+        put(b, q, 4);
+    }
+}
+
+// Decodes base64 from `in` (up to a quote or the end) into `out`; its length.
+static size_t b64_get(const char *in, uint8_t *out) {
+    size_t n = 0;
+    uint32_t v = 0;
+    int bits = 0;
+    for (; *in && *in != '"'; in++) {
+        const char *c = strchr(B64, *in);
+        if (!c || *in == '=') continue;
+        v = v << 6 | (uint32_t)(c - B64);
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out[n++] = (uint8_t)(v >> bits); }
+    }
+    return n;
+}
+
+// ---- device identity ----------------------------------------------------
+
+static void ecid(char *out, size_t max) {
+    out[0] = 0;
+    io_registry_entry_t chosen = IORegistryEntryFromPath(MACH_PORT_NULL, "IODeviceTree:/chosen");
+    if (!chosen) return;
+    CFTypeRef v = IORegistryEntryCreateCFProperty(chosen, CFSTR("unique-chip-id"), kCFAllocatorDefault, 0);
+    if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength(v) >= 8) {
+        uint64_t id = le64(CFDataGetBytePtr(v));
+        snprintf(out, max, "%llx", (unsigned long long)id);
+    }
+    if (v) CFRelease(v);
+    IOObjectRelease(chosen);
+}
+
+static void machine(char *out, size_t max) {
+    size_t n = max;
+    if (sysctlbyname("hw.machine", out, &n, NULL, 0)) snprintf(out, max, "unknown");
+}
+
+// ---- layout -------------------------------------------------------------
+
+typedef struct {
+    char id[37], type[37], name[80];
+    int64_t first, last;
+    int index;  // GPT slot + 1: <disk>s<index>
+} part;
+
+typedef struct {
+    uint32_t sector;
+    uint64_t blocks, first_usable, last_usable;
+    char disk_id[37], container_id[37], revision[37];
+    part parts[128];
+    int count, apfs;  // apfs: index into parts, or -1
+    int64_t capacity, allocated, minimum;
+    char issue[256];
+} layout;
+
+// The storage inspect() last read, and its newest checkpoint's space
+// manager, kept for `spacemap`.
+static char storage_path[256];
+static uint8_t space_manager[65536];
+static uint32_t space_block;
+static uint64_t container_base;
+
+// The newest complete checkpoint's capacity and allocated bytes, as
+// resize-apfs's APFSMetadata reads them. 0 on success.
+static int apfs_metadata(int fd, uint64_t base, uint64_t part_bytes, layout *l) {
+    static uint8_t first[65536];
+    if (readat(fd, first, 4096, base) || memcmp(first + 32, "NXSB", 4)) return -1;
+    uint32_t block = le32(first + 36);
+    if (block < 4096 || block > 65536 || (block & (block - 1))) return -1;
+    if (block > 4096 && readat(fd, first, block, base)) return -1;
+    if (!apfs_valid(first, block)) return -1;
+    guid(first + 72, 0, l->container_id);
+    uint32_t descriptors = le32(first + 104);
+    uint64_t ring_base = le64(first + 112);
+    if ((descriptors & 0x80000000) || !descriptors || descriptors > 8192 || !ring_base ||
+        ring_base > part_bytes / block - descriptors) return -1;
+    uint8_t *ring = malloc((size_t)descriptors * block);
+    if (!ring || readat(fd, ring, (size_t)descriptors * block, base + ring_base * block)) { free(ring); return -1; }
+    int found = -1;
+    uint64_t best = 0;
+    // Candidates: the first superblock and every valid one in the ring, newest first.
+    static const uint8_t *candidates[8193];
+    int nc = 0;
+    candidates[nc++] = first;
+    for (uint32_t i = 0; i < descriptors; i++) {
+        const uint8_t *o = ring + (size_t)i * block;
+        if (apfs_valid(o, block) && !memcmp(o + 32, "NXSB", 4) && !memcmp(o + 72, first + 72, 16)) candidates[nc++] = o;
+    }
+    for (;;) {
+        const uint8_t *c = NULL;
+        uint64_t cx = 0;
+        for (int i = 0; i < nc; i++)
+            if (candidates[i] && le64(candidates[i] + 16) > cx && (best == 0 || le64(candidates[i] + 16) < best)) { c = candidates[i]; cx = le64(c + 16); }
+        if (!c) break;
+        best = cx;
+        uint64_t count = le64(c + 40), spaceman = le64(c + 152);
+        if (le32(c + 36) != block || !count || count > part_bytes / block || !spaceman) continue;
+        uint64_t address = 0;
+        int addresses = 0, last_map = 0;
+        for (uint32_t i = 0; i < descriptors; i++) {
+            const uint8_t *m = ring + (size_t)i * block;
+            if (!apfs_valid(m, block) || (le32(m + 24) & 0xffff) != 12 || le64(m + 16) != cx) continue;
+            if (le32(m + 32) & 1) last_map = 1;
+            uint32_t entries = le32(m + 36);
+            if (entries > (block - 40) / 40) continue;
+            for (uint32_t e = 0; e < entries; e++) {
+                const uint8_t *at = m + 40 + e * 40;
+                if (le64(at + 24) == spaceman && (le32(at) & 0xffff) == 5 && le32(at + 8) == block) {
+                    if (!addresses || le64(at + 32) != address) addresses++;
+                    address = le64(at + 32);
+                }
+            }
+        }
+        if (!last_map || addresses != 1 || address >= count) continue;
+        static uint8_t sm[65536];
+        if (readat(fd, sm, block, base + address * block) || !apfs_valid(sm, block) || le64(sm + 8) != spaceman ||
+            le64(sm + 16) != cx || (le32(sm + 24) & 0xffff) != 5 || le32(sm + 32) != block ||
+            le64(sm + 48) != count || le64(sm + 72) > count) continue;
+        l->capacity = (int64_t)(block * count);
+        l->allocated = (int64_t)((count - le64(sm + 72)) * block);
+        memcpy(space_manager, sm, block);
+        space_block = block;
+        container_base = base;
+        found = 0;
+        break;
+    }
+    free(ring);
+    return found;
+}
+
+static int minimum_size(const char *bsd, int64_t *bytes) {
+    void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+    if (!apfs) { say("APFS.framework: %s", dlerror()); return ENOTSUP; }
+    int (*fn)(const char *, intptr_t *) = (int (*)(const char *, intptr_t *))dlsym(apfs, "APFSContainerGetMinimalSize");
+    intptr_t result = 0;
+    int status = fn ? fn(bsd, &result) : ENOSYS;
+    if (!status && result > 0) *bytes = result;
+    else if (!status) status = EINVAL;
+    dlclose(apfs);
+    return status;
+}
+
+// The whole disk with a GPT: the device's storage. In the restore ramdisk
+// that need not be disk0 (the ramdisk itself is a disk too), so the first
+// time every /dev/rdiskN is looked at and logged.
+static char disk[16] = "disk0";
+
+#ifndef ORCHARD_TEST
+// Every disk the kernel publishes (IOMedia), as the I/O registry has it.
+static void list_media(void) {
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOMedia"), &it)) { say("IOMedia: cannot list"); return; }
+    io_object_t m;
+    int n = 0;
+    while ((m = IOIteratorNext(it))) {
+        char bsd[32] = "?", content[96] = "";
+        long long size = -1;
+        int whole = -1;
+        CFTypeRef v = IORegistryEntryCreateCFProperty(m, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, bsd, sizeof bsd, kCFStringEncodingUTF8);
+        if (v) CFRelease(v);
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Content"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, content, sizeof content, kCFStringEncodingUTF8);
+        if (v) CFRelease(v);
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Size"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberLongLongType, &size);
+        if (v) CFRelease(v);
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Whole"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) whole = CFBooleanGetValue(v);
+        if (v) CFRelease(v);
+        io_name_t cls = "", parent_cls = "";
+        IOObjectGetClass(m, cls);
+        io_registry_entry_t parent = 0;
+        if (!IORegistryEntryGetParentEntry(m, kIOServicePlane, &parent)) { IOObjectGetClass(parent, parent_cls); IOObjectRelease(parent); }
+        say("IOMedia %s: %s, %lld bytes, whole %d, content \"%s\", under %s", bsd, cls, size, whole, content, parent_cls);
+        IOObjectRelease(m);
+        n++;
+    }
+    IOObjectRelease(it);
+    if (!n) say("IOMedia: none");
+}
+
+static void find_disk(void) {
+    static int looked;
+    if (looked) return;
+    looked = 1;
+    int chosen = -1;
+    // The storage may come up after the program starts: look for up to 30 s.
+    for (int attempt = 0; attempt < 16 && chosen < 0; attempt++) {
+        if (attempt) sleep(2);
+        if (attempt == 0 || attempt == 15) list_media();
+        for (int n = 0; n < 10; n++) {
+            char path[24];
+            snprintf(path, sizeof path, "/dev/rdisk%d", n);
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) { if (errno != ENOENT) say("%s: %s", path, strerror(errno)); continue; }
+            uint32_t sector = 0;
+            uint64_t blocks = 0;
+            int e1 = ioctl(fd, GET_BLOCK_SIZE, &sector) ? errno : 0;
+            int e2 = ioctl(fd, GET_BLOCK_COUNT, &blocks) ? errno : 0;
+            static uint8_t head[2 * 65536] __attribute__((aligned(16384)));
+            int gpt = 0, e3 = 0;
+            char first[40] = "";
+            if (sector >= 512 && sector <= 65536) {
+                if (readat(fd, head, 2 * sector, 0)) e3 = errno ? errno : EIO;
+                else {
+                    gpt = !memcmp(head + sector, "EFI PART", 8);
+                    for (int i = 0; i < 16; i++) snprintf(first + 2 * i, 3, "%02x", head[32 + i]);
+                }
+            }
+            close(fd);
+            if (attempt == 0 || attempt == 15 || gpt)
+                say("%s: %u-byte sectors (%s), %llu blocks (%s), read %s, %s, bytes 32..48 %s", path, sector,
+                    e1 ? strerror(e1) : "ok", (unsigned long long)blocks, e2 ? strerror(e2) : "ok", e3 ? strerror(e3) : "ok",
+                    gpt ? "GPT" : "no GPT", first);
+            if (gpt && chosen < 0) chosen = n;
+        }
+    }
+    if (chosen >= 0) snprintf(disk, sizeof disk, "disk%d", chosen);
+    say("the storage: /dev/%s%s", disk, chosen < 0 ? " (no disk has a GPT after 30 s)" : "");
+}
+#endif
+
+static int inspect(layout *l, int query_minimum) {
+    memset(l, 0, sizeof *l);
+    l->apfs = -1;
+    l->minimum = -1;
+#ifdef ORCHARD_TEST
+    const char *path = DISK;
+#else
+    find_disk();
+    char path[24];
+    snprintf(path, sizeof path, "/dev/r%s", disk);
+#endif
+    strlcpy(storage_path, path, sizeof storage_path);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { snprintf(l->issue, sizeof l->issue, "%s: %s", path, strerror(errno)); return -1; }
+#ifdef ORCHARD_TEST
+    struct stat st;
+    fstat(fd, &st);
+    l->sector = 512;
+    l->blocks = st.st_size / 512;
+    if (0) {
+#else
+    if (ioctl(fd, GET_BLOCK_SIZE, &l->sector) || ioctl(fd, GET_BLOCK_COUNT, &l->blocks) || l->sector < 512 || l->sector > 65536) {
+#endif
+        snprintf(l->issue, sizeof l->issue, "cannot read the disk's geometry");
+        close(fd);
+        return -1;
+    }
+    static uint8_t header[65536];
+    if (readat(fd, header, l->sector, l->sector) || memcmp(header, "EFI PART", 8)) {
+        snprintf(l->issue, sizeof l->issue, "no GPT header at LBA 1 of %s", path);
+        close(fd);
+        return -1;
+    }
+    uint32_t hsize = le32(header + 12), hcrc = le32(header + 16);
+    uint8_t h[512];
+    if (hsize < 92 || hsize > sizeof h) { snprintf(l->issue, sizeof l->issue, "unsupported GPT header size"); close(fd); return -1; }
+    memcpy(h, header, hsize);
+    memset(h + 16, 0, 4);
+    if (crc32(h, hsize) != hcrc) { snprintf(l->issue, sizeof l->issue, "GPT header checksum does not match"); close(fd); return -1; }
+    l->first_usable = le64(header + 40);
+    l->last_usable = le64(header + 48);
+    guid(header + 56, 1, l->disk_id);
+    uint64_t table_lba = le64(header + 72);
+    uint32_t entries = le32(header + 80), esize = le32(header + 84);
+    if (esize != 128 || entries > 128) { snprintf(l->issue, sizeof l->issue, "unsupported GPT table"); close(fd); return -1; }
+    static uint8_t table[128 * 128];
+    if (readat(fd, table, (size_t)entries * esize, table_lba * l->sector) || crc32(table, (size_t)entries * esize) != le32(header + 88)) {
+        snprintf(l->issue, sizeof l->issue, "GPT table checksum does not match");
+        close(fd);
+        return -1;
+    }
+    for (uint32_t i = 0; i < entries; i++) {
+        const uint8_t *e = table + i * 128;
+        int empty = 1;
+        for (int k = 0; k < 16; k++) if (e[k]) empty = 0;
+        if (empty) continue;
+        part *p = &l->parts[l->count++];
+        guid(e, 1, p->type);
+        guid(e + 16, 1, p->id);
+        p->first = (int64_t)le64(e + 32);
+        p->last = (int64_t)le64(e + 40);
+        p->index = (int)i + 1;
+        size_t n = 0;
+        for (int k = 56; k < 128 && n + 1 < sizeof p->name; k += 2) {  // UTF-16LE, ASCII kept
+            uint16_t w = e[k] | e[k + 1] << 8;
+            if (!w) break;
+            p->name[n++] = w < 0x80 ? (char)w : '?';
+        }
+        p->name[n] = 0;
+        if (!strcmp(p->type, APFS_TYPE)) {
+            if (l->apfs >= 0) { snprintf(l->issue, sizeof l->issue, "more than one APFS container on disk0"); close(fd); return -1; }
+            l->apfs = l->count - 1;
+        }
+    }
+    if (l->apfs < 0) { snprintf(l->issue, sizeof l->issue, "no APFS container on disk0"); close(fd); return -1; }
+    part *a = &l->parts[l->apfs];
+    if (apfs_metadata(fd, (uint64_t)a->first * l->sector, (uint64_t)(a->last - a->first + 1) * l->sector, l)) {
+        snprintf(l->issue, sizeof l->issue, "Could not establish a complete, checksummed APFS checkpoint.");
+        close(fd);
+        return -1;
+    }
+    // The revision names exactly this GPT and container.
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, header, hsize);
+    CC_SHA256_Update(&ctx, table, entries * esize);
+    char tail[96];
+    int tn = snprintf(tail, sizeof tail, "%s:%lld", l->container_id, (long long)l->capacity);
+    CC_SHA256_Update(&ctx, tail, tn);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    guid(digest, 1, l->revision);
+    close(fd);
+#ifdef ORCHARD_TEST
+    query_minimum = 0;
+#endif
+    if (query_minimum) {
+        char bsd[16];
+        snprintf(bsd, sizeof bsd, "%ss%d", disk, a->index);
+        int64_t bytes = 0;
+        int status = minimum_size(bsd, &bytes);
+        if (status) say("APFS minimum size of %s: error %d (%s)", bsd, status, strerror(status));
+        else {
+            say("APFS minimum size of %s: %lld bytes", bsd, (long long)bytes);
+            if (bytes >= l->allocated && bytes <= l->capacity && bytes % 4096 == 0) l->minimum = bytes;
+        }
+    }
+    return 0;
+}
+
+// Where the container's used blocks are, from its allocation bitmap
+// (container metadata, not encrypted): the highest used block and the used
+// blocks in each GB of the container. Needs a fresh inspect().
+static int spacemap(buf *b) {
+    const uint8_t *sm = space_manager;
+    uint32_t block = space_block;
+    if (!block) { say("spacemap: no space manager read"); return -1; }
+    uint64_t blocks_per_chunk = le32(sm + 36), chunk_count = le64(sm + 56), count = le64(sm + 48);
+    uint32_t cib_count = le32(sm + 64), cab_count = le32(sm + 68), addr_offset = le32(sm + 80);
+    if (cab_count || !cib_count || addr_offset + 8ull * cib_count > block) {
+        say("spacemap: %u CABs, %u CIBs: not read here", cab_count, cib_count);
+        return -1;
+    }
+    int fd = open(storage_path, O_RDONLY);
+    if (fd < 0) { say("spacemap: %s: %s", storage_path, strerror(errno)); return -1; }
+    uint64_t gb = (1ull << 30) / block, bands = count / gb + 1, highest = 0;
+    uint64_t *used = calloc(bands, sizeof *used);
+    static uint8_t cib[65536], bitmap[65536];
+    uint64_t chunks = 0;
+    for (uint32_t c = 0; c < cib_count; c++) {
+        uint64_t at = le64(sm + addr_offset + 8ull * c);
+        if (readat(fd, cib, block, container_base + at * block) || !apfs_valid(cib, block)) { say("spacemap: CIB %u unreadable", c); close(fd); free(used); return -1; }
+        uint32_t infos = le32(cib + 36);
+        for (uint32_t i = 0; i < infos && 40 + 32ull * (i + 1) <= block; i++, chunks++) {
+            const uint8_t *ci = cib + 40 + 32 * i;
+            uint64_t start = le64(ci + 8), bitmap_at = le64(ci + 24);
+            uint32_t n = le32(ci + 16), free_ = le32(ci + 20);
+            if (free_ >= n) continue;
+            if (!bitmap_at) { for (uint64_t k = 0; k < n; k++) used[(start + k) / gb]++; if (start + n - 1 > highest) highest = start + n - 1; continue; }
+            if (readat(fd, bitmap, block, container_base + bitmap_at * block)) { say("spacemap: bitmap at %llu unreadable", (unsigned long long)bitmap_at); close(fd); free(used); return -1; }
+            for (uint64_t k = 0; k < n; k++) {
+                if (bitmap[k / 8] >> (k % 8) & 1) {
+                    used[(start + k) / gb]++;
+                    if (start + k > highest) highest = start + k;
+                }
+            }
+        }
+    }
+    close(fd);
+    putf(b, "{\"blockSize\":%u,\"blocks\":%llu,\"chunksRead\":%llu,\"chunks\":%llu,\"blocksPerChunk\":%llu,\"highestUsedBlock\":%llu,\"highestUsedBytes\":%llu,\"usedBlocksPerGB\":[",
+         block, (unsigned long long)count, (unsigned long long)chunks, (unsigned long long)chunk_count, (unsigned long long)blocks_per_chunk,
+         (unsigned long long)highest, (unsigned long long)((highest + 1) * block));
+    for (uint64_t i = 0; i < bands; i++) putf(b, "%s%llu", i ? "," : "", (unsigned long long)used[i]);
+    puts_(b, "]}");
+    free(used);
+    return 0;
+}
+
+static void layout_json(buf *b, const layout *l, const char *dev) {
+    putf(b, "{\"revision\":\"%s\",\"diskID\":\"%s\",\"diskName\":\"%s\",\"deviceName\":", l->revision, l->disk_id, disk);
+    putstr(b, dev, strlen(dev));
+    putf(b, ",\"sectorSize\":%u,\"totalBlocks\":%llu,\"firstUsableLBA\":%llu,\"lastUsableLBA\":%llu,\"partitions\":[",
+         l->sector, (unsigned long long)l->blocks, (unsigned long long)l->first_usable, (unsigned long long)l->last_usable);
+    for (int i = 0; i < l->count; i++) {
+        const part *p = &l->parts[i];
+        int apfs = !strcmp(p->type, APFS_TYPE), linux_ = is_linux(p->type);
+        putf(b, "%s{\"id\":\"%s\",\"name\":", i ? "," : "", p->id);
+        putstr(b, p->name, strlen(p->name));
+        putf(b, ",\"bsdName\":\"%ss%d\",\"kind\":\"%s\",\"firstLBA\":%lld,\"lastLBA\":%lld,\"typeGUID\":\"%s\",\"contents\":\"%s\"}",
+             disk, p->index, apfs ? "apfs" : linux_ ? "linux" : "other", (long long)p->first, (long long)p->last, p->type,
+             apfs ? "APFS" : "Not inspected");
+    }
+    putf(b, "],\"containerID\":\"%s\",\"backingPartitionID\":\"%s\",\"containerBytes\":%lld,\"allocatedBytes\":%lld,"
+            "\"minimumContainerBytes\":",
+         l->container_id, l->parts[l->apfs].id, (long long)l->capacity, (long long)l->allocated);
+    if (l->minimum > 0) putf(b, "%lld", (long long)l->minimum);
+    else puts_(b, "null");
+    puts_(b, ",\"growthSupported\":false,\"issue\":null}");
+}
+
+// ---- preparing the environment -------------------------------------------
+
+typedef struct {
+    char dev[32], mnt[16];
+    int mounted;
+} volume;
+
+static volume volumes[12];
+static int nvolumes, prepared;
+static char sep_firmware[512], sep_result[128] = "not tried", data_result[128] = "not tried";
+
+static int mount_ro(volume *v) {
+    const char *argv[] = {"/sbin/mount_apfs", "-o", "ro", v->dev, v->mnt, NULL};
+    int status = run(argv, 60);
+    v->mounted = status == 0;
+    say("mount %s on %s read-only: %s", v->dev, v->mnt, v->mounted ? "mounted" : "failed");
+    if (v->mounted) {
+        DIR *d = opendir(v->mnt);
+        char names[256] = "";
+        struct dirent *e;
+        int n = 0;
+        while (d && (e = readdir(d)) && n < 10) {
+            if (e->d_name[0] == '.') continue;
+            strlcat(names, n++ ? ", " : "", sizeof names);
+            strlcat(names, e->d_name, sizeof names);
+        }
+        if (d) closedir(d);
+        say("  contains: %s", names);
+    }
+    return v->mounted;
+}
+
+// The device's own Secure Enclave firmware, as iOS keeps it on Preboot:
+// <boot uuid>/usr/standalone/firmware/sep-firmware.img4.
+static void find_sep(const volume *v) {
+    DIR *d = opendir(v->mnt);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s/usr/standalone/firmware/sep-firmware.img4", v->mnt, e->d_name);
+        struct stat st;
+        if (!stat(path, &st)) {
+            say("Secure Enclave firmware: %s (%lld bytes)", path, (long long)st.st_size);
+            if (!sep_firmware[0]) strlcpy(sep_firmware, path, sizeof sep_firmware);
+        }
+    }
+    if (d) closedir(d);
+}
+
+static void prepare(int part_index) {
+#ifdef ORCHARD_TEST
+    (void)part_index;
+    return;
+#endif
+    if (prepared) return;
+    prepared = 1;
+    say("Preparing: volumes read-only, the Secure Enclave, the data volume");
+    // The kernel publishes the container as a disk of its own (disk1 on
+    // the J71b), its volumes as that disk's slices.
+    char container[32];
+    snprintf(container, sizeof container, "%ss%d", disk, part_index);
+    io_iterator_t it = 0;
+    if (!IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("AppleAPFSContainerScheme"), &it)) {
+        io_object_t scheme;
+        while ((scheme = IOIteratorNext(it))) {
+            CFTypeRef v = IORegistryEntrySearchCFProperty(scheme, kIOServicePlane, CFSTR("BSD Name"), kCFAllocatorDefault,
+                                                          kIORegistryIterateRecursively | kIORegistryIterateParents);
+            char physical[32] = "";
+            if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, physical, sizeof physical, kCFStringEncodingUTF8);
+            if (v) CFRelease(v);
+            io_iterator_t kids = 0;
+            if (!strcmp(physical, container) && !IORegistryEntryGetChildIterator(scheme, kIOServicePlane, &kids)) {
+                io_object_t media;
+                while ((media = IOIteratorNext(kids))) {
+                    CFTypeRef n = IORegistryEntryCreateCFProperty(media, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
+                    if (n && CFGetTypeID(n) == CFStringGetTypeID()) CFStringGetCString(n, container, sizeof container, kCFStringEncodingUTF8);
+                    if (n) CFRelease(n);
+                    IOObjectRelease(media);
+                }
+                IOObjectRelease(kids);
+            }
+            IOObjectRelease(scheme);
+        }
+        IOObjectRelease(it);
+    }
+    say("the APFS container's volumes: /dev/%ssN", container);
+    for (int s = 1; s <= 11 && nvolumes < 11; s++) {
+        volume *v = &volumes[nvolumes];
+        snprintf(v->dev, sizeof v->dev, "/dev/%ss%d", container, s);
+        struct stat st;
+        if (stat(v->dev, &st)) continue;
+        snprintf(v->mnt, sizeof v->mnt, "%s/mnt%d", base, nvolumes + 1);
+        nvolumes++;
+        if (mount_ro(v)) find_sep(v);
+    }
+    // Started through Pongo, the Secure Enclave runs already: Pongo brought
+    // it up before the kernel, and says so in the boot arguments.
+    char bootargs[1024] = "";
+    size_t bootargs_size = sizeof bootargs - 1;
+    sysctlbyname("kern.bootargs", bootargs, &bootargs_size, NULL, 0);
+    if (strstr(bootargs, "orchard-sep=up")) {
+        snprintf(sep_result, sizeof sep_result, "the Secure Enclave was started before the kernel (Pongo); nothing loaded");
+        say("%s", sep_result);
+    } else if (!sep_firmware[0]) {
+        snprintf(sep_result, sizeof sep_result, "no Secure Enclave firmware found on any volume");
+        say("%s", sep_result);
+    } else {
+        const char *argv[] = {"/usr/libexec/seputil", "--load", sep_firmware, NULL};
+        int status = run(argv, 60);
+        snprintf(sep_result, sizeof sep_result, "seputil --load exited with %d", status);
+        say("%s", sep_result);
+    }
+    int retried = 0, mounted = 0;
+    for (int i = 0; i < nvolumes; i++) {
+        if (volumes[i].mounted) continue;
+        retried++;
+        if (mount_ro(&volumes[i])) mounted++;
+    }
+    snprintf(data_result, sizeof data_result, "%d of %d volumes that needed the Secure Enclave mounted after it", mounted, retried);
+    say("%s", data_result);
+}
+
+// ---- the split ------------------------------------------------------------
+//
+// `split` as the companion's engine answers it (companion/PROTOCOL.md): the
+// volumes the shrink needs are brought up, Apple's APFSContainerResize
+// shrinks the container in one call, and the GPT is written to match. A
+// process of its own does it, so the connection keeps answering; what it
+// reports is kept in the RAM folder, for every connection to read.
+
+static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+
+static void operation_path(char *out, size_t max, const char *ext) {
+#ifdef ORCHARD_TEST
+    snprintf(out, max, "%s.operation.%s", DISK, ext);
+#else
+    snprintf(out, max, "%s/operation.%s", ram_dir, ext);
+#endif
+}
+
+// The engine's `Operation`, the parts the installer reads (dates as seconds
+// since 2001).
+static void operation_write(const char *status, const char *message, long long target, long long before, long long observed) {
+    static double began;
+    double now = (double)time(NULL) - 978307200.0;
+    if (!began) began = now;
+    buf b = {0};
+    putf(&b, "{\"id\":\"ramdisk\",\"status\":\"%s\",\"message\":", status);
+    if (message) putstr(&b, message, strlen(message));
+    else puts_(&b, "null");
+    putf(&b, ",\"plan\":{\"targetBytes\":%lld,\"before\":{\"containerBytes\":%lld}},\"observedCapacityBytes\":%lld,"
+             "\"startedAt\":%.1f,\"lastConfirmedAt\":%.1f,\"apfsStep\":{\"targetBytes\":%lld}}",
+         target, before, observed, began, now, target);
+    char path[96], tmp[96];
+    operation_path(path, sizeof path, "json");
+    operation_path(tmp, sizeof tmp, "tmp");
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        write(fd, b.p, b.n);
+        close(fd);
+        rename(tmp, path);
+    }
+    free(b.p);
+    say("split: %s%s%s", status, message ? ": " : "", message ? message : "");
+}
+
+// The operation as last written, or null; one a process that is gone left
+// running reads as stopped.
+static void operation_json(buf *b) {
+    char path[96], text[2048] = "";
+    operation_path(path, sizeof path, "json");
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, text, sizeof text - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n <= 0) { puts_(b, "null"); return; }
+    text[n] = 0;
+    char *running = strstr(text, "\"status\":\"running\"");
+    if (running) {
+        operation_path(path, sizeof path, "pid");
+        char digits[24] = "";
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) { read(fd, digits, sizeof digits - 1); close(fd); }
+        pid_t pid = (pid_t)atoi(digits);
+        if (pid <= 0 || (kill(pid, 0) && errno == ESRCH)) memcpy(running, "\"status\":\"stopped\"", 18);
+    }
+    puts_(b, text);
+}
+
+#if !defined(ORCHARD_TEST) && !defined(ORCHARD_SLOT)
+// The container's volumes as the kernel publishes them, with their roles.
+typedef struct { char dev[32], role[32], name[64]; } apfs_volume;
+
+static void cf_text(io_object_t o, CFStringRef key, char *out, size_t max) {
+    CFTypeRef v = IORegistryEntryCreateCFProperty(o, key, kCFAllocatorDefault, 0);
+    if (v && CFGetTypeID(v) == CFArrayGetTypeID() && CFArrayGetCount(v) > 0) {
+        CFTypeRef first = CFArrayGetValueAtIndex(v, 0);
+        if (CFGetTypeID(first) == CFStringGetTypeID()) CFStringGetCString(first, out, (CFIndex)max, kCFStringEncodingUTF8);
+    } else if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, out, (CFIndex)max, kCFStringEncodingUTF8);
+    if (v) CFRelease(v);
+}
+
+// The disk the kernel makes of the container on <disk>s<part_index>.
+static void container_disk(int part_index, char *container, size_t max) {
+    snprintf(container, max, "%ss%d", disk, part_index);
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("AppleAPFSContainerScheme"), &it)) return;
+    io_object_t scheme;
+    while ((scheme = IOIteratorNext(it))) {
+        CFTypeRef v = IORegistryEntrySearchCFProperty(scheme, kIOServicePlane, CFSTR("BSD Name"), kCFAllocatorDefault,
+                                                      kIORegistryIterateRecursively | kIORegistryIterateParents);
+        char physical[32] = "";
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, physical, sizeof physical, kCFStringEncodingUTF8);
+        if (v) CFRelease(v);
+        io_iterator_t kids = 0;
+        if (!strcmp(physical, container) && !IORegistryEntryGetChildIterator(scheme, kIOServicePlane, &kids)) {
+            io_object_t media;
+            while ((media = IOIteratorNext(kids))) {
+                cf_text(media, CFSTR("BSD Name"), container, max);
+                IOObjectRelease(media);
+            }
+            IOObjectRelease(kids);
+            IOObjectRelease(scheme);
+            break;
+        }
+        IOObjectRelease(scheme);
+    }
+    IOObjectRelease(it);
+}
+
+static int list_volumes(const char *container, apfs_volume *out, int max) {
+    io_iterator_t it = 0;
+    int n = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("AppleAPFSVolume"), &it)) return 0;
+    io_object_t m;
+    size_t prefix = strlen(container);
+    while ((m = IOIteratorNext(it))) {
+        apfs_volume v = {"", "", ""};
+        char bsd[24] = "";
+        cf_text(m, CFSTR("BSD Name"), bsd, sizeof bsd);
+        cf_text(m, CFSTR("Role"), v.role, sizeof v.role);
+        cf_text(m, CFSTR("FullName"), v.name, sizeof v.name);
+        IOObjectRelease(m);
+        if (strncmp(bsd, container, prefix) || bsd[prefix] != 's' || n >= max) continue;
+        snprintf(v.dev, sizeof v.dev, "/dev/%s", bsd);
+        say("volume %s: role \"%s\", name \"%s\"", v.dev, v.role, v.name);
+        out[n++] = v;
+    }
+    IOObjectRelease(it);
+    return n;
+}
+
+static const apfs_volume *volume_of(const apfs_volume *v, int n, const char *what) {
+    for (int i = 0; i < n; i++) if (!strcasecmp(v[i].role, what)) return &v[i];
+    for (int i = 0; i < n; i++) if (!strcasecmp(v[i].name, what)) return &v[i];
+    return NULL;
+}
+
+static int mount_at(const char *dev, const char *at, int read_only) {
+    const char *ro[] = {"/sbin/mount_apfs", "-o", "ro", dev, at, NULL};
+    const char *rw[] = {"/sbin/mount_apfs", dev, at, NULL};
+    int status = run(read_only ? ro : rw, 90);
+    say("mount %s on %s%s: %s", dev, at, read_only ? " read-only" : "", status ? "failed" : "mounted");
+    return status;
+}
+
+// What Apple's restore does before it resizes: the Secure Enclave's storage
+// (xART) in place, the Secure Enclave running, and the encrypted volumes
+// mounted, which loads their keys. 0, or why not in `why`.
+static int ready(int part_index, char *why, size_t max) {
+    char container[32];
+    container_disk(part_index, container, sizeof container);
+    static apfs_volume v[16];
+    int n = list_volumes(container, v, 16);
+    const apfs_volume *xart = volume_of(v, n, "xART"), *data = volume_of(v, n, "Data"), *user = volume_of(v, n, "User"),
+                      *preboot = volume_of(v, n, "Preboot");
+    if (!data) { snprintf(why, max, "No data volume was found in the container (%d volumes).", n); return -1; }
+    char bootargs[1024] = "", at[64];
+    size_t size = sizeof bootargs - 1;
+    sysctlbyname("kern.bootargs", bootargs, &size, NULL, 0);
+    int up = strstr(bootargs, "orchard-sep=up") != NULL;
+    if (xart) {
+        snprintf(at, sizeof at, "%s/mnt7", base);
+        if (mount_at(xart->dev, at, 0)) { snprintf(why, max, "The Secure Enclave's storage volume did not mount."); return -1; }
+        const char *init[] = {"/usr/libexec/seputil", "--gigalocker-init", NULL};
+        int status = run(init, 60);
+        say("seputil --gigalocker-init: %d", status);
+        // An older iOS's seputil has no such step (none on iOS 12): the data
+        // volume's mount below says whether the Secure Enclave has what it needs.
+        if (status) say("the Secure Enclave's storage was not started by seputil; going on");
+    }
+    if (up) say("the Secure Enclave was started before the kernel; nothing loaded");
+    else {
+        snprintf(at, sizeof at, "%s/mnt6", base);
+        if (!preboot || mount_at(preboot->dev, at, 1)) { snprintf(why, max, "The Preboot volume, which has the Secure Enclave's firmware, did not mount."); return -1; }
+        volume p = {"", "", 1};
+        strlcpy(p.mnt, at, sizeof p.mnt);
+        find_sep(&p);
+        if (!sep_firmware[0]) { snprintf(why, max, "No Secure Enclave firmware was found on Preboot."); return -1; }
+        const char *load[] = {"/usr/libexec/seputil", "--load", sep_firmware, NULL};
+        int status = run(load, 60);
+        say("seputil --load: %d", status);
+        if (status) { snprintf(why, max, "The Secure Enclave did not start (seputil %d).", status); return -1; }
+    }
+    snprintf(at, sizeof at, "%s/mnt2", base);
+    if (mount_at(data->dev, at, 1)) { snprintf(why, max, "The Secure Enclave did not unlock the data volume, so it cannot be resized from here."); return -1; }
+    snprintf(at, sizeof at, "%s/mnt3", base);
+    if (user && mount_at(user->dev, at, 1)) say("the user volume did not mount; going on");
+    return 0;
+}
+
+#endif
+#ifndef ORCHARD_SLOT
+// The GPT with the container's partition ending where the container now
+// ends, and without the entries of `gone`: the backup first, then the
+// primary, then read again. 0, or why not in `why`.
+static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int ngone, char *why, size_t max) {
+    uint32_t sector = l->sector;
+    int fd = open(storage_path, O_RDWR);
+    if (fd < 0) { snprintf(why, max, "%s: %s", storage_path, strerror(errno)); return -1; }
+    static uint8_t header[65536], backup[65536], table[128 * 128 + 65536], check[128 * 128 + 65536];
+    int bad = readat(fd, header, sector, sector) || memcmp(header, "EFI PART", 8);
+    uint32_t hsize = le32(header + 12), entries = le32(header + 80), esize = le32(header + 84);
+    uint64_t alternate = le64(header + 32), table_lba = le64(header + 72);
+    size_t table_bytes = (size_t)entries * esize, padded = (table_bytes + sector - 1) / sector * sector;
+    if (bad || hsize < 92 || hsize > 512 || esize != 128 || entries > 128 || readat(fd, table, padded, table_lba * sector)) {
+        snprintf(why, max, "The partition table could not be read again.");
+        close(fd);
+        return -1;
+    }
+    uint8_t *e = table + (size_t)(l->parts[l->apfs].index - 1) * 128;
+    put64(e + 40, le64(e + 32) + (uint64_t)apfs_bytes / sector - 1);
+    for (int i = 0; i < ngone; i++) memset(table + (size_t)(gone[i] - 1) * 128, 0, 128);
+    put32(header + 88, crc32(table, table_bytes));
+    put32(header + 16, 0);
+    put32(header + 16, crc32(header, hsize));
+    // The backup header names itself and its own table.
+    int has_backup = alternate > table_lba && alternate < l->blocks && !readat(fd, backup, sector, alternate * sector) && !memcmp(backup, "EFI PART", 8);
+    if (has_backup) {
+        uint64_t backup_table = le64(backup + 72);
+        memcpy(backup, header, sector);
+        put64(backup + 24, alternate);
+        put64(backup + 32, 1);
+        put64(backup + 72, backup_table);
+        put32(backup + 16, 0);
+        put32(backup + 16, crc32(backup, hsize));
+        if (pwrite(fd, table, padded, (off_t)(backup_table * sector)) != (ssize_t)padded || pwrite(fd, backup, sector, (off_t)(alternate * sector)) != (ssize_t)sector) {
+            snprintf(why, max, "Writing the backup partition table failed: %s", strerror(errno));
+            close(fd);
+            return -1;
+        }
+    } else say("no backup GPT at block %llu; the primary alone is written", (unsigned long long)alternate);
+    if (pwrite(fd, table, padded, (off_t)(table_lba * sector)) != (ssize_t)padded || pwrite(fd, header, sector, (off_t)sector) != (ssize_t)sector) {
+        snprintf(why, max, "Writing the partition table failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    fsync(fd);
+    fcntl(fd, F_FULLFSYNC);
+    int same = !readat(fd, check, padded, table_lba * sector) && !memcmp(check, table, padded) && !readat(fd, check, sector, sector) && !memcmp(check, header, sector);
+    close(fd);
+    if (!same) { snprintf(why, max, "The partition table does not read back as written."); return -1; }
+    say("GPT written: the container's partition is %lld bytes, %d entries removed%s", (long long)apfs_bytes, ngone, has_backup ? ", backup too" : "");
+    return 0;
+}
+
+// The split itself, in its own process.
+static void split_work(const layout *l, int64_t bytes, const int *gone, int ngone) {
+    char why[256] = "", pid[24], path[96];
+    operation_path(path, sizeof path, "pid");
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) { write(fd, pid, (size_t)snprintf(pid, sizeof pid, "%d", getpid())); close(fd); }
+    long long before = l->capacity;
+    operation_write("running", NULL, bytes, before, before);
+    const part *a = &l->parts[l->apfs];
+    static layout now;
+#ifndef ORCHARD_TEST
+    if (ready(a->index, why, sizeof why)) { operation_write("stopped", why, bytes, before, before); return; }
+    if (bytes < l->capacity) {
+        char bsd[32];
+        snprintf(bsd, sizeof bsd, "%ss%d", disk, a->index);
+        void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+        int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
+        say("APFSContainerResize(%s, %lld) from %lld", bsd, (long long)bytes, before);
+        int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
+        say("APFSContainerResize: %d", status);
+        if (inspect(&now, 0) || now.capacity != bytes) {
+            // Nothing is half done: APFS either shrank the container or left it.
+            snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
+            operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : before);
+            return;
+        }
+    }
+#else
+    (void)a;
+#endif
+    if (gpt_write(l, bytes, gone, ngone, why, sizeof why) || inspect(&now, 0)) {
+        operation_write("stopped", why[0] ? why : now.issue, bytes, before, bytes);
+        return;
+    }
+    operation_write("completed", NULL, bytes, before, now.capacity);
+}
+
+// {"split": {"apfs_bytes": N, "revision": "…", "replacing": ["…"]}}: checks
+// as the engine does, then starts the work. 0, or why not in `why`.
+static int split_start(const char *line, char *why, size_t max) {
+    static layout l;
+    static char store[4096];
+    char revision[64] = "", *ids[32], path[96], current[256] = "";
+    long long bytes = number(line, "apfs_bytes", -1);
+    why[0] = 0;
+    if (inspect(&l, 1)) { snprintf(why, max, "%s", l.issue); return -1; }
+    operation_path(path, sizeof path, "json");
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) { read(fd, current, sizeof current - 1); close(fd); }
+    if (strstr(current, "\"status\":\"running\"")) { snprintf(why, max, "A split is running."); return -1; }
+    if (text(line, "revision", revision, sizeof revision) || strcmp(revision, l.revision)) { snprintf(why, max, "Storage changed."); return -1; }
+    const part *a = &l.parts[l.apfs];
+    int64_t floor = l.minimum > l.allocated ? l.minimum : l.allocated, room = (a->last - a->first + 1) * (int64_t)l.sector;
+    if (bytes <= 0 || bytes % 4096 || bytes % l.sector || bytes > l.capacity || bytes > room || bytes < floor) {
+        snprintf(why, max, "iOS cannot be resized to %lld bytes (between %lld and %lld).", bytes, (long long)floor, (long long)l.capacity);
+        return -1;
+    }
+    // The Linux partitions right after the container, up to the first of
+    // any other kind: exactly those must be named.
+    int gone[32], ngone = 0, n = strings(line, "replacing", ids, 32, store, sizeof store);
+    int64_t after = a->last;
+    for (;;) {
+        const part *next = NULL;
+        for (int i = 0; i < l.count; i++)
+            if (l.parts[i].first > after && (!next || l.parts[i].first < next->first)) next = &l.parts[i];
+        if (!next || !is_linux(next->type) || ngone >= 32) break;
+        gone[ngone++] = next->index;
+        after = next->last;
+        int named = 0;
+        for (int i = 0; i < n; i++) if (!strcasecmp(ids[i], next->id)) named = 1;
+        if (!named) { snprintf(why, max, "The partitions to replace are not the ones after iOS."); return -1; }
+    }
+    if ((n < 0 ? 0 : n) != ngone) { snprintf(why, max, "The partitions to replace are not the ones after iOS."); return -1; }
+    pid_t child = fork();
+    if (child < 0) { snprintf(why, max, "fork: %s", strerror(errno)); return -1; }
+    if (child == 0) {
+        setsid();
+        split_work(&l, bytes, gone, ngone);
+        _exit(0);
+    }
+    // The answer carries the operation: wait for its first report.
+    for (int i = 0; i < 50; i++) {
+        struct stat st;
+        if (!stat(path, &st) && st.st_size > 0) break;
+        usleep(100000);
+    }
+    return 0;
+}
+
+#endif
+
+// ---- the protocol -------------------------------------------------------
+
+static char token[65];
+
+static void read_token(void) {
+    // The full program, started by the one in the ramdisk, is told it.
+    const char *given = getenv("ORCHARD_TOKEN");
+    if (given && strlen(given) == 64) { strlcpy(token, given, sizeof token); return; }
+    int fd = open(self_path, O_RDONLY);
+    if (fd < 0) return;
+    static char file[256 << 10];
+    ssize_t n = read(fd, file, sizeof file);
+    close(fd);
+    const char mark[] = "ORCHARD-TOKEN=";
+    for (ssize_t i = 0; n > 0 && i + (ssize_t)sizeof mark - 1 + 64 <= n; i++) {
+        if (!memcmp(file + i, mark, sizeof mark - 1)) {
+            memcpy(token, file + i + sizeof mark - 1, 64);
+            token[64] = 0;
+        }
+    }
+}
+
+static void answer(int fd, buf *b) {
+    puts_(b, "\n");
+    for (size_t off = 0; off < b->n;) {
+        ssize_t w = write(fd, b->p + off, b->n - off);
+        if (w <= 0) return;
+        off += w;
+    }
+}
+
+static void fail(int fd, const char *message) {
+    buf b = {0};
+    puts_(&b, "{\"error\":{\"message\":");
+    putstr(&b, message, strlen(message));
+    puts_(&b, "}}");
+    answer(fd, &b);
+    free(b.p);
+}
+
+#ifndef ORCHARD_TEST
+static void usb_up(const char *type, const char *serial, int force, int cycle);
+#endif
+
+static void serve(int fd) {
+    static char line[MAX_LINE];
+    size_t len = 0;
+    int hello = 0;
+    for (;;) {
+        char *nl = memchr(line, '\n', len);
+        if (!nl) {
+            if (len == sizeof line) return;
+            ssize_t r = read(fd, line + len, sizeof line - len);
+            if (r <= 0) return;
+            len += r;
+            continue;
+        }
+        *nl = 0;
+        char name[32] = "";
+        request(line, name, sizeof name);
+        buf b = {0};
+        if (!hello) {
+            char given[80] = "";
+            if (strcmp(name, "hello") || text(line, "token", given, sizeof given) || !token[0] || strcmp(given, token)) {
+                say("refused a connection without the right hello");
+                return;
+            }
+            hello = 1;
+            char id[32], dev[32];
+            ecid(id, sizeof id);
+            machine(dev, sizeof dev);
+            putf(&b, "{\"ok\":{\"protocol\":1,\"ecid\":\"%s\",\"machine\":\"%s\"}}", id, dev);
+            say("hello from the computer (%s, ecid %s)", dev, id);
+            answer(fd, &b);
+        } else if (!strcmp(name, "ping")) {
+            puts_(&b, "{\"ok\":{}}");
+            answer(fd, &b);
+        } else if (!strcmp(name, "log")) {
+            puts_(&b, "{\"ok\":{\"text\":");
+            int f = open(log_path, O_RDONLY);
+            static char shared[LOG_MAX];
+            off_t end = f < 0 ? -1 : lseek(f, 0, SEEK_END);
+            ssize_t got = f < 0 ? -1 : pread(f, shared, LOG_MAX, end > LOG_MAX ? end - LOG_MAX : 0);
+            if (f >= 0) close(f);
+            if (got > 0) putstr(&b, shared, (size_t)got);
+            else putstr(&b, logbuf, loglen);
+            puts_(&b, "}}");
+            answer(fd, &b);
+        } else if (!strcmp(name, "snapshot")) {
+            static layout l;
+            inspect(&l, 1);
+            if (l.issue[0]) {
+                say("layout: %s", l.issue);
+                fail(fd, l.issue);
+            } else {
+                char dev[32];
+                machine(dev, sizeof dev);
+                puts_(&b, "{\"ok\":{\"layout\":");
+                layout_json(&b, &l, dev);
+                puts_(&b, ",\"operation\":");
+                operation_json(&b);
+                puts_(&b, ",\"ramdisk\":{\"sep\":");
+                putstr(&b, sep_result, strlen(sep_result));
+                puts_(&b, ",\"volumes\":");
+                putstr(&b, data_result, strlen(data_result));
+                puts_(&b, "}}}");
+                answer(fd, &b);
+            }
+#ifndef ORCHARD_SLOT
+        } else if (!strcmp(name, "prepare")) {
+            // Mounts every volume read-only, starts the Secure Enclave with
+            // the device's own firmware, mounts again what needed it.
+            static layout l;
+            if (inspect(&l, 0)) fail(fd, l.issue);
+            else {
+                prepare(l.parts[l.apfs].index);
+                puts_(&b, "{\"ok\":{\"sep\":");
+                putstr(&b, sep_result, strlen(sep_result));
+                puts_(&b, ",\"volumes\":");
+                putstr(&b, data_result, strlen(data_result));
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+#endif
+        } else if (!strcmp(name, "exec")) {
+            // {"exec": {"argv": [...], "timeout": seconds}}: output and status.
+            static char store[64 << 10];
+            char *argv[256];
+            int argc = strings(line, "argv", argv, 255, store, sizeof store);
+            char path[1024];
+            // A name found nowhere goes to toybox, once the computer put it.
+            if (argc >= 1 && argc < 255 && resolve(argv[0], path, sizeof path) && !access(ram_toybox, X_OK)) {
+                memmove(argv + 1, argv, argc * sizeof *argv);
+                argv[0] = ram_toybox;
+                argc++;
+            }
+            if (argc < 1) fail(fd, "exec takes argv, a non-empty array of strings");
+            else if (resolve(argv[0], path, sizeof path)) fail(fd, "no such program here");
+            else {
+                argv[0] = path;
+                argv[argc] = NULL;
+                buf out = {0};
+                int status = run_into((const char *const *)argv, (int)number(line, "timeout", 120), &out);
+                say("exec %s: %d", path, status);
+                putf(&b, "{\"ok\":{\"status\":%d,\"output\":", status);
+                putstr(&b, out.p ? out.p : "", out.n);
+                puts_(&b, "}}");
+                answer(fd, &b);
+                free(out.p);
+            }
+        } else if (!strcmp(name, "put")) {
+            // {"put": {"path": ..., "data": base64, "append": bool, "mode": octal-as-number}}
+            char path[1024];
+            const char *data = field(line, "data");
+            if (text(line, "path", path, sizeof path) || !data || *data != '"' || ram_path(path, sizeof path)) fail(fd, "put takes path and data");
+            else {
+                uint8_t *bytes = malloc(strlen(data));
+                size_t n = b64_get(data + 1, bytes);
+                int f = open(path, O_WRONLY | O_CREAT | (boolean(line, "append") ? O_APPEND : O_TRUNC), (mode_t)number(line, "mode", 0644));
+                if (f < 0 || write(f, bytes, n) != (ssize_t)n) fail(fd, strerror(errno));
+                else {
+                    fchmod(f, (mode_t)number(line, "mode", 0644));
+                    puts_(&b, "{\"ok\":{}}");
+                    answer(fd, &b);
+                }
+                if (f >= 0) close(f);
+                free(bytes);
+            }
+        } else if (!strcmp(name, "get")) {
+            // {"get": {"path": ..., "offset": n, "length": n}}: base64, at most 1 MiB.
+            char path[1024];
+            if (text(line, "path", path, sizeof path) || ram_path(path, sizeof path)) fail(fd, "get takes path");
+            else {
+                int f = open(path, O_RDONLY);
+                long long want = number(line, "length", 1 << 20);
+                if (want > (1 << 20) || want < 0) want = 1 << 20;
+                uint8_t *bytes = malloc((size_t)want + 1);
+                ssize_t n = f < 0 ? -1 : pread(f, bytes, (size_t)want, (off_t)number(line, "offset", 0));
+                if (n < 0) fail(fd, strerror(errno));
+                else {
+                    struct stat st;
+                    fstat(f, &st);
+                    putf(&b, "{\"ok\":{\"size\":%lld,\"data\":\"", (long long)st.st_size);
+                    b64_put(&b, bytes, (size_t)n);
+                    puts_(&b, "\"}}");
+                    answer(fd, &b);
+                }
+                if (f >= 0) close(f);
+                free(bytes);
+            }
+#ifndef ORCHARD_SLOT
+        } else if (!strcmp(name, "spacemap")) {
+            static layout l;
+            buf map = {0};
+            if (inspect(&l, 0)) fail(fd, l.issue);
+            else if (spacemap(&map)) fail(fd, "the allocation bitmap could not be read");
+            else {
+                puts_(&b, "{\"ok\":");
+                put(&b, map.p, map.n);
+                puts_(&b, "}");
+                answer(fd, &b);
+            }
+            free(map.p);
+        } else if (!strcmp(name, "resize")) {
+            // {"resize": {"bytes": N}}: Apple's APFSContainerResize on the
+            // container's partition, then the container read again. The
+            // GPT is left as it is.
+            static layout l;
+            long long bytes = number(line, "bytes", -1);
+            if (inspect(&l, 1)) fail(fd, l.issue);
+            else if (bytes <= 0 || bytes % 4096 || bytes > l.capacity) fail(fd, "resize takes bytes: a multiple of 4096, at most the container's size");
+            else if (l.minimum > 0 && bytes < l.minimum) fail(fd, "below APFS's minimum size");
+            else {
+                char bsd[32];
+                snprintf(bsd, sizeof bsd, "%ss%d", disk, l.parts[l.apfs].index);
+                void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+                int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
+                say("APFSContainerResize(%s, %lld) from %lld", bsd, bytes, (long long)l.capacity);
+                int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
+                say("APFSContainerResize: %d (%s)", status, status ? strerror(status) : "ok");
+                if (apfs) dlclose(apfs);
+                static layout after;
+                inspect(&after, 0);
+                putf(&b, "{\"ok\":{\"status\":%d,\"before\":%lld,\"after\":%lld,\"allocated\":%lld}}", status, (long long)l.capacity,
+                     (long long)after.capacity, (long long)after.allocated);
+                answer(fd, &b);
+            }
+#endif
+#ifndef ORCHARD_TEST
+        } else if (!strcmp(name, "usb")) {
+            // {"usb": {"type": "", "serial": "", "force": 0, "cycle": 0}}: the USB
+            // configuration again, as the first process sets it at its start.
+            char type[64] = "", serial[64] = "";
+            text(line, "type", type, sizeof type);
+            text(line, "serial", serial, sizeof serial);
+            usb_up(type, serial, (int)number(line, "force", -1), (int)number(line, "cycle", 0));
+            puts_(&b, "{\"ok\":{}}");
+            answer(fd, &b);
+#endif
+        } else if (!strcmp(name, "split")) {
+#ifdef ORCHARD_SLOT
+            fail(fd, "The split's program is not on the device yet.");
+#else
+            char why[256];
+            if (split_start(line, why, sizeof why)) fail(fd, why);
+            else {
+                puts_(&b, "{\"ok\":");
+                operation_json(&b);
+                puts_(&b, "}");
+                answer(fd, &b);
+            }
+#endif
+        } else if (!strcmp(name, "restart")) {
+            puts_(&b, "{\"ok\":{}}");
+            answer(fd, &b);
+            say("restarting");
+#ifndef ORCHARD_TEST
+            for (int i = 2; i <= 7; i++) {
+                char at[64];
+                snprintf(at, sizeof at, "%s/mnt%d", base, i);
+                unmount(at, MNT_FORCE);
+            }
+#endif
+            sync();
+            reboot(0);
+        } else {
+            fail(fd, "unknown request");
+        }
+        free(b.p);
+        len -= (size_t)(nl + 1 - line);
+        memmove(line, nl + 1, len);
+    }
+}
+
+#ifndef ORCHARD_TEST
+// ---- as the first process -------------------------------------------------
+//
+// Started by the kernel in place of launchd (palera1n's kernel patcher starts
+// /cores/ploosh, with its small ramdisk mounted at /cores and the installed
+// iOS system volume as the root): no launchd and no restore daemon runs, so
+// what they would have done for us is done here. Apple's restore daemon
+// brings USB up with the same IOKit calls.
+
+typedef struct __IOUSBDeviceController *IOUSBDeviceControllerRef;
+typedef struct __IOUSBDeviceDescription *IOUSBDeviceDescriptionRef;
+extern IOUSBDeviceDescriptionRef IOUSBDeviceDescriptionCreateFromDefaults(CFAllocatorRef);
+extern kern_return_t IOUSBDeviceControllerCreate(CFAllocatorRef, IOUSBDeviceControllerRef *);
+extern kern_return_t IOUSBDeviceControllerSetDescription(IOUSBDeviceControllerRef, IOUSBDeviceDescriptionRef);
+extern IOUSBDeviceDescriptionRef IOUSBDeviceDescriptionCreateFromControllerWithType(CFAllocatorRef, IOUSBDeviceControllerRef, CFStringRef);
+extern void IOUSBDeviceDescriptionSetSerialString(IOUSBDeviceDescriptionRef, CFStringRef);
+extern kern_return_t IOUSBDeviceControllerForceOffBus(IOUSBDeviceControllerRef, int);
+extern kern_return_t IOUSBDeviceControllerGoOffAndOnBus(IOUSBDeviceControllerRef, uint32_t);
+
+// 127.0.0.1 on lo0: the kernel's USB multiplexer hands a connection from the
+// computer to a port on this address.
+static void loopback_up(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    strlcpy(r.ifr_name, "lo0", sizeof r.ifr_name);
+    int got = ioctl(s, SIOCGIFFLAGS, &r);
+    r.ifr_flags |= IFF_UP | IFF_RUNNING;
+    int up = ioctl(s, SIOCSIFFLAGS, &r);
+    struct ifaliasreq a;
+    memset(&a, 0, sizeof a);
+    strlcpy(a.ifra_name, "lo0", sizeof a.ifra_name);
+    struct sockaddr_in *addr = (struct sockaddr_in *)&a.ifra_addr, *mask = (struct sockaddr_in *)&a.ifra_mask;
+    addr->sin_len = mask->sin_len = sizeof *addr;
+    addr->sin_family = mask->sin_family = AF_INET;
+    addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    mask->sin_addr.s_addr = htonl(0xff000000);
+    int set = ioctl(s, SIOCAIFADDR, &a);
+    say("lo0: flags read %d, up %d, 127.0.0.1 %d%s%s", got, up, set, set ? ": " : "", set ? strerror(errno) : "");
+    close(s);
+}
+
+// The USB configuration, with the calls Apple's restore daemon makes
+// (restored_update: a description by type from the controller, the serial
+// string, the description set, the bus). `type` names a configuration type of
+// the system's USBDeviceConfiguration.plist, or is empty for its defaults;
+// `force` is given to IOUSBDeviceControllerForceOffBus (0: on the bus), -1
+// leaves it; `cycle` > 0 takes the device off the bus and on again after that
+// many milliseconds.
+static IOUSBDeviceControllerRef usb_controller;
+
+static void usb_up(const char *type, const char *serial, int force, int cycle) {
+    kern_return_t r = KERN_SUCCESS;
+    for (int i = 0; !usb_controller && i < 20 && (r = IOUSBDeviceControllerCreate(kCFAllocatorDefault, &usb_controller)); i++) sleep(1);
+    say("USB device controller: 0x%x", r);
+    if (!usb_controller) return;
+    IOUSBDeviceDescriptionRef description = NULL;
+    if (type && type[0]) {
+        CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, type, kCFStringEncodingUTF8);
+        description = IOUSBDeviceDescriptionCreateFromControllerWithType(kCFAllocatorDefault, usb_controller, name);
+        CFRelease(name);
+        say("USB description of type %s: %s", type, description ? "made" : "none");
+    } else {
+        description = IOUSBDeviceDescriptionCreateFromDefaults(kCFAllocatorDefault);
+        say("USB description from the system's defaults: %s", description ? "made" : "none");
+    }
+    if (description) {
+        if (serial && serial[0]) {
+            CFStringRef text = CFStringCreateWithCString(kCFAllocatorDefault, serial, kCFStringEncodingUTF8);
+            IOUSBDeviceDescriptionSetSerialString(description, text);
+            CFRelease(text);
+        }
+        CFStringRef shown = CFCopyDescription((CFTypeRef)description);
+        char line[900] = "";
+        if (shown) { CFStringGetCString(shown, line, sizeof line, kCFStringEncodingUTF8); CFRelease(shown); }
+        say("  %s", line);
+        r = IOUSBDeviceControllerSetDescription(usb_controller, description);
+        say("USB description set: 0x%x", r);
+    }
+    if (force >= 0) say("USB force off bus %d: 0x%x", force, IOUSBDeviceControllerForceOffBus(usb_controller, force));
+    if (cycle > 0) say("USB off and on the bus after %d ms: 0x%x", cycle, IOUSBDeviceControllerGoOffAndOnBus(usb_controller, (uint32_t)cycle));
+}
+
+static void first_process(void) {
+    int console = open("/dev/console", O_RDWR);
+    if (console >= 0) { dup2(console, 0); dup2(console, 1); dup2(console, 2); if (console > 2) close(console); }
+    // A restart ends every process with SIGTERM first; the kernel panics when
+    // the first one ends ("initproc failed to start", J71b, 2026-12-05).
+    signal(SIGTERM, SIG_IGN);
+    base = "/cores";
+    self_path = "/cores/ploosh";
+    strlcpy(ram_dir, "/cores/mnt10", sizeof ram_dir);
+    strlcpy(ram_bin, "/cores/mnt10/bin", sizeof ram_bin);
+    strlcpy(ram_toybox, "/cores/mnt10/bin/toybox", sizeof ram_toybox);
+    strlcpy(log_path, "/cores/mnt10/orchard.log", sizeof log_path);
+    setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec", 1);
+    say("orchard-ramdisk is the first process; the root is the installed system volume");
+    static const char *wanted[] = {"/sbin/mount_apfs", "/sbin/mount_tmpfs", "/usr/libexec/seputil", "/System/Library/AppleUSBDevice/USBDeviceConfiguration.plist",
+                                   "/System/Library/Filesystems/apfs.fs/apfs.util", "/cores/mnt10", NULL};
+    for (int i = 0; wanted[i]; i++) say("  %s: %s", wanted[i], access(wanted[i], F_OK) ? strerror(errno) : "there");
+    void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+    say("  Apple's APFS library: %s", apfs ? "loads" : dlerror());
+    loopback_up();
+    // The multiplexer's interface alone: all the computer's connection needs.
+    // (The system's default description came out empty on the J71b.)
+    usb_up("standardMuxOnly", "", 0, 0);
+}
+
+static void serve(int fd);
+
+// The same protocol on the serial console, for when USB is not up: one
+// process that answers there for as long as the system runs.
+static void serve_console(void) {
+    if (fork() != 0) return;
+    // The parent's connection to the controller does not come along (the
+    // usb request failed with 0x10000003 on the J71b): made again when asked.
+    usb_controller = NULL;
+    struct termios t;
+    if (!tcgetattr(0, &t)) { cfmakeraw(&t); t.c_oflag |= OPOST | ONLCR; tcsetattr(0, TCSANOW, &t); }
+    for (;;) { serve(0); sleep(1); }
+}
+#endif
+
+// The full program, where the computer has put it: the one inside Apple's
+// ramdisk has to fit the file it replaces there, so it hands each
+// connection to this one, which has the split too.
+int main(int argc, char **argv) {
+    clock_gettime(CLOCK_MONOTONIC, &started);
+#ifndef ORCHARD_TEST
+    if (getpid() != 1) ram_choose();
+#endif
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);  // children are reaped by the kernel
+    if (argc > 1 && !strcmp(argv[1], "--serve")) {
+        read_token();
+        serve(3);
+        return 0;
+    }
+    int first = getpid() == 1;
+#ifndef ORCHARD_TEST
+    if (first) first_process();
+#endif
+    read_token();
+#ifndef ORCHARD_TEST
+    if (first) serve_console();
+#endif
+    say("orchard-ramdisk started%s", token[0] ? "" : " without a token: every connection is refused");
+#ifndef ORCHARD_TEST
+    // Apple's restore daemon gives up after a few minutes without a
+    // computer driving a restore, and then writes logs to the Update
+    // volume, sets NVRAM and reboots: stop it.
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t size = 0;
+    if (!sysctl(mib, 3, NULL, &size, NULL, 0)) {
+        struct kinfo_proc *procs = malloc(size);
+        if (procs && !sysctl(mib, 3, procs, &size, NULL, 0)) {
+            for (size_t i = 0; i < size / sizeof *procs; i++) {
+                if (!strncmp(procs[i].kp_proc.p_comm, "restored_", 9)) {
+                    int r = kill(procs[i].kp_proc.p_pid, SIGKILL);
+                    say("stopped %s (pid %d): %s", procs[i].kp_proc.p_comm, procs[i].kp_proc.p_pid, r ? strerror(errno) : "ok");
+                }
+            }
+        }
+        free(procs);
+    }
+    // A folder in RAM for what the computer puts (the ramdisk is read-only).
+    const char *tmpfs[] = {"/sbin/mount_tmpfs", "-s", "268435456", ram_dir, NULL};
+    int ram = run(tmpfs, 30);
+    say("RAM folder %s: %s", ram_dir, ram == 0 ? "mounted" : "failed");
+    if (ram) {
+        // No tmpfs (iOS 12's ramdisk): the ramdisk itself is in RAM, so its
+        // own folder does, once the root takes writes.
+        const char *writable[] = {"/sbin/mount", "-u", "-w", "/", NULL};
+        say("the ramdisk's root writable instead: %s", run(writable, 30) == 0 ? "yes" : "no");
+    }
+    mkdir(ram_bin, 0755);
+#endif
+    int *fds = NULL;
+    size_t count = 0;
+    // The first process has no launchd to ask.
+    int err = first ? -1 : launch_activate_socket("ctrl", &fds, &count);
+    if (err || !count) {
+        // Started by hand: listen on the same port.
+        say("no socket from launchd (%d); listening on 127.0.0.1:1082", err);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(1082)};
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        while (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1)) {
+            // The first process never ends: the kernel panics when it does.
+            if (!first) return 1;
+            say("listening on 127.0.0.1:1082: %s", strerror(errno));
+            sleep(5);
+        }
+        fds = malloc(sizeof *fds);
+        fds[0] = s;
+        count = 1;
+    }
+    for (;;) {
+        fd_set set;
+        FD_ZERO(&set);
+        int top = 0;
+        for (size_t i = 0; i < count; i++) {
+            FD_SET(fds[i], &set);
+            if (fds[i] > top) top = fds[i];
+        }
+        if (select(top + 1, &set, NULL, NULL, NULL) < 0) continue;
+        for (size_t i = 0; i < count; i++) {
+            if (!FD_ISSET(fds[i], &set)) continue;
+            int c = accept(fds[i], NULL, NULL);
+            if (c < 0) continue;
+            // Each connection in its own process: a command stuck in the
+            // kernel (a mount of a volume without its keys) blocks only it.
+            pid_t child = fork();
+            if (child == 0) {
+#ifdef ORCHARD_SLOT
+                char full[96];
+                snprintf(full, sizeof full, "%s/orchard-ramdisk", ram_bin);
+                if (!access(full, X_OK) && dup2(c, 3) == 3) {
+                    setenv("ORCHARD_TOKEN", token, 1);
+                    setenv("ORCHARD_RAM", ram_dir, 1);
+                    execl(full, full, "--serve", NULL);
+                    say("%s did not start: %s", full, strerror(errno));
+                }
+#endif
+                serve(c);
+                _exit(0);
+            }
+            close(c);
+        }
+    }
+}

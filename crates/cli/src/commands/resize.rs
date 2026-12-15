@@ -48,6 +48,27 @@ pub struct Args {
     /// where Xcode has an account (Linux always signs this way)
     #[arg(long, conflicts_with = "team")]
     xtool: bool,
+    /// Experimental: resize from Apple's restore system, without starting
+    /// iOS and without an app on the device (A7 to A10, iOS 12 or later)
+    #[arg(long, conflicts_with_all = ["access", "palera1n", "checkra1n", "dopamine", "amethyst"], )]
+    ramdisk: bool,
+    /// --ramdisk: the GB for Linux after iOS; asked for where not given
+    #[arg(long, value_name = "GB", requires = "ramdisk")]
+    size: Option<u32>,
+    /// --ramdisk: the partitions after iOS (an installed Linux) may be erased
+    #[arg(long, requires = "ramdisk")]
+    erase_linux: bool,
+    /// --ramdisk: a folder with the route's programs in place of the
+    /// published ones (ramdisk/build.sh), and optionally kpf.bin
+    #[arg(long, hide = true, value_name = "DIR", requires = "ramdisk")]
+    ramdisk_files: Option<std::path::PathBuf>,
+    /// --ramdisk: the installed iOS's build (such as 21H461), for a device
+    /// that is in DFU mode already and can't be asked
+    #[arg(long, hide = true, value_name = "BUILD", requires = "ramdisk")]
+    ios_build: Option<String>,
+    /// --ramdisk: a Pongo to use instead of the release's, as `orchard run --pongo`
+    #[arg(long, hide = true, value_name = "FILE", requires = "ramdisk")]
+    pongo: Option<std::path::PathBuf>,
     /// Seconds to wait for the device in DFU mode
     #[arg(long, default_value = "0")]
     wait: u64,
@@ -64,6 +85,9 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
+    if args.ramdisk {
+        return ramdisk(global, args, &catalog, &say, started);
+    }
     let routes = routes::read(&catalog)?;
     routes.named(Kind::Access, route)?;
     if !matches!(route, "palera1n" | "checkra1n" | "dopamine" | "amethyst") {
@@ -288,4 +312,149 @@ impl Report for Installed {
 pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
     orchard_runtime::usbmux::proxy(port, udid)?;
     std::process::exit(0)
+}
+
+/// `resize --ramdisk`: starts Apple's restore ramdisk with our program and
+/// runs the installer's split on it (the companion worker, as the installers
+/// drive it), then restarts the device into iOS.
+fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
+    use orchard_flow::Event;
+    use orchard_runtime::companion::{self, Job};
+    let files = args.ramdisk_files.as_deref();
+    // The restore ramdisk has to be the installed iOS's own: the device says
+    // which that is while iOS runs, not in DFU mode.
+    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
+    let running = orchard_runtime::usbmux::devices(socket)
+        .ok()
+        .and_then(|all| all.into_iter().find(|d| d.usb))
+        .and_then(|d| orchard_runtime::lockdown::ask(socket, &d.udid).ok())
+        .filter(|a| a.product.is_some() && (a.build.is_some() || a.version.is_some()));
+    if let Some(a) = &running {
+        say(&format!("{} runs iOS {} ({})", a.product.as_deref().unwrap_or_default(), a.version.as_deref().unwrap_or("?"), a.build.as_deref().unwrap_or("build not told")));
+        // Its download runs while iOS is still up, before the device is asked for.
+        let early = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| {
+            let found = orchard_runtime::restore_firmware::find(a.product.as_deref()?, a.build.as_deref(), a.version.as_deref()).ok()?;
+            say(&format!("Fetching Apple's restore ramdisk and kernel of iOS {} ({})", found.version, found.build));
+            let store = orchard_cache::store::Store::open(global.cache.as_deref()).ok()?;
+            Some(orchard_boards::ramdisk::fetch_url(&store, &board, &found.url).map(drop))
+        });
+        if let Some(Err(e)) = early {
+            return Err(e);
+        }
+        say("Put it into DFU mode now");
+    } else if args.ios_build.is_none() {
+        return Err(Error::new(Code::NeedsInput, "which iOS the device has is read while iOS runs").hint("connect it running iOS first, or name its build with --ios-build"));
+    }
+    let wait = if running.is_some() && args.wait == 0 { 600 } else { args.wait };
+    let found = super::run::find(global, Duration::from_secs(wait))?;
+    if let (Some(asked), Some(dfu)) = (running.as_ref().and_then(|a| a.ecid.as_deref()), found.identity.ecid.as_deref()) {
+        if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
+            return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));
+        }
+    }
+    let seen = orchard_runtime::identify(catalog, &found)
+        .filter(|seen| !seen.device.board.is_empty())
+        .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
+    say(&format!("{} ({})", seen.device.name, seen.device.board));
+    let mut installed = running.as_ref().map(orchard_runtime::ramdisk_access::Installed::from).unwrap_or_default();
+    if args.ios_build.is_some() {
+        installed.build = args.ios_build.clone();
+    }
+    let (quiet, _log) = std::sync::mpsc::channel();
+    let mut options = Options::new(orchard_flow::App::Installer);
+    options.data = Some(global.data_dir()?);
+    if let Some(cache) = &global.cache {
+        options.cache = cache.clone();
+    }
+    if args.pongo.is_some() {
+        options.pongo = args.pongo.clone();
+    }
+    let executor = options.executor(quiet)?;
+    let ramdisk = orchard_runtime::ramdisk_access::start(&executor, &seen.device, &installed, files, Duration::from_secs(args.timeout), say)?;
+    let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+    // orchard ramdisk-shell finds this boot's token there.
+    std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk.token)?;
+    let (udid, token) = (ramdisk.udid, ramdisk.token);
+    let board = catalog.board(&seen.device.board)?;
+
+    let (events, heard) = std::sync::mpsc::channel();
+    let logs = store.dir().join("logs");
+    let jobs = companion::spawn(events, logs.clone());
+    let send = |job: Job| jobs.send(job).map_err(|_| Error::new(Code::Io, "the split's worker stopped"));
+    send(Job::Attach { udid: udid.clone(), device: seen.device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT })?;
+    let short: String = udid.chars().take(12).collect();
+    let log = logs.join(format!("companion-{short}.log"));
+    let restart = |why: Error| -> Error {
+        let (done, answered) = std::sync::mpsc::channel();
+        // Time for the worker to save the program's log first.
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = jobs.send(Job::Restart(done));
+        let _ = answered.recv_timeout(Duration::from_secs(20));
+        why.hint(format!("the device restarts into iOS; the ramdisk's log is {}", log.display()))
+    };
+    let mut asked = false;
+    let mut last = 0u64;
+    let until = Instant::now() + Duration::from_secs(3600);
+    let gb = loop {
+        let event = match heard.recv_timeout(Duration::from_secs(1)) {
+            Ok(event) => event,
+            Err(_) if Instant::now() > until => return Err(restart(Error::new(Code::Timeout, "the split did not end within an hour"))),
+            Err(_) => continue,
+        };
+        match event {
+            Event::IpadosReady { layout } if !asked => {
+                asked = true;
+                let most = layout.total_gb.saturating_sub(layout.ipados_kept_gb());
+                say(&format!("Storage {} GB. iOS has {} GB and needs at least {} GB: up to {} GB can go to Linux.", layout.total_gb, layout.ipados_gb, layout.ipados_kept_gb(), most));
+                let gb = match args.size {
+                    Some(gb) => gb,
+                    None if std::io::stdin().is_terminal() => {
+                        eprint!("GB for Linux (Enter to leave everything as it is): ");
+                        let mut typed = String::new();
+                        std::io::stdin().read_line(&mut typed)?;
+                        match typed.trim().parse::<u32>() {
+                            Ok(gb) => gb,
+                            Err(_) => return Err(restart(Error::new(Code::InvalidInput, "no size given: nothing was changed"))),
+                        }
+                    }
+                    None => return Err(restart(Error::new(Code::InvalidInput, "give the GB for Linux with --size: nothing was changed"))),
+                };
+                // What the split removes is approved first, as on the
+                // installers' split screen.
+                if !layout.outside.is_empty() && !args.erase_linux {
+                    let what = format!("{} partition(s) after iOS, an installed Linux, would be erased", layout.outside.len());
+                    let agreed = std::io::stdin().is_terminal() && {
+                        eprint!("{what}. Type yes to go on: ");
+                        let mut typed = String::new();
+                        std::io::stdin().read_line(&mut typed)?;
+                        typed.trim() == "yes"
+                    };
+                    if !agreed {
+                        return Err(restart(Error::new(Code::Refused, format!("{what}: nothing was changed")).hint("--erase-linux allows it")));
+                    }
+                }
+                if gb == 0 || gb > most {
+                    return Err(restart(Error::new(Code::InvalidInput, format!("{gb} GB is not between 1 and {most}: nothing was changed"))));
+                }
+                say(&format!("Shrinking iOS to leave {gb} GB for Linux"));
+                send(Job::Split { omarchy_gb: gb })?;
+                last = 0;
+                let _ = last;
+            }
+            Event::SplitProgress(p) if p.measured_bytes != last => {
+                last = p.measured_bytes;
+                say(&format!("iOS is {:.2} GB, going to {:.2} GB", p.measured_bytes as f64 / 1e9, p.target_bytes as f64 / 1e9));
+            }
+            Event::SplitRefused(why) => return Err(restart(Error::new(Code::Refused, why))),
+            Event::SplitFinished { ok: false } => return Err(restart(Error::new(Code::Refused, "the split stopped"))),
+            Event::SplitFinished { ok: true } => break args.size,
+            _ => {}
+        }
+    };
+    say("Done. Restarting into iOS");
+    let (done, answered) = std::sync::mpsc::channel();
+    send(Job::Restart(done))?;
+    let _ = answered.recv_timeout(Duration::from_secs(20));
+    let _ = gb;
+    Ok(Started { board: board.name, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false }.into())
 }

@@ -21,6 +21,9 @@ pub struct Identity {
     pub behavior: String,
     /// Component name (`iBSS`, `DeviceTree`, `OS`, …) to its path in the archive.
     pub components: BTreeMap<String, String>,
+    /// The components iBoot loads for the kernel after its first stage
+    /// (`IsLoadedByiBoot` without `IsLoadedByiBootStage1`), by name.
+    pub loaded_by_iboot: Vec<String>,
 }
 
 impl Manifest {
@@ -75,6 +78,17 @@ impl Manifest {
             .unwrap_or(first))
     }
 
+    /// The update identity for a board by its chip and board numbers: the
+    /// one whose restore keeps the user's data, with its own ramdisk.
+    pub fn update_identity_for(&self, chip: u32, board: u32) -> Result<&Identity> {
+        self.identities
+            .iter()
+            .find(|i| (i.chip, i.board) == (chip, board) && i.behavior == "Update")
+            .ok_or(Error(
+                "firmware has no update identity for this chip and board",
+            ))
+    }
+
     /// The board names this firmware covers.
     pub fn device_classes(&self) -> Vec<&str> {
         let mut classes: Vec<_> = self
@@ -109,7 +123,19 @@ fn identity(value: &Value) -> Result<Identity> {
             Some((name.clone(), path.to_owned()))
         })
         .collect();
+    let loaded_by_iboot = d
+        .get("Manifest")
+        .and_then(Value::as_dictionary)
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(_, c)| {
+            let flag = |key: &str| c.as_dictionary().and_then(|c| c.get("Info")?.as_dictionary()?.get(key)?.as_boolean()).unwrap_or(false);
+            flag("IsLoadedByiBoot") && !flag("IsLoadedByiBootStage1")
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
     Ok(Identity {
+        loaded_by_iboot,
         chip: hex(d, "ApChipID")?,
         board: hex(d, "ApBoardID")?,
         device_class: string(info, "DeviceClass")?,
@@ -178,5 +204,13 @@ mod tests {
         assert!(m.identity("x3ap").is_err());
         assert_eq!(m.identity_for(0x8010, 4).unwrap().device_class, "x2ap");
         assert_eq!(m.identity_for(0x8010, 2).unwrap().behavior, "Erase");
+    }
+
+    #[test]
+    fn picks_the_update_when_asked() {
+        let m = Manifest::parse(&sample()).unwrap();
+        let x1 = m.update_identity_for(0x8010, 2).unwrap();
+        assert_eq!(x1.components["OS"], "update.dmg");
+        assert!(m.update_identity_for(0x8010, 4).is_err());
     }
 }

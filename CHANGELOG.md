@@ -18,6 +18,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   This needs a device kernel that writes such partitions (OrchardLinux/linux#333).
 - The installer's download percentage now keeps moving instead of freezing
   until the window redraws.
+- iOS and iPadOS can be resized without starting them and without a
+  jailbreak, on A7 to A10 devices with iOS 12 or later: the new `ramdisk`
+  route starts Apple's own restore system from DFU mode and shrinks iOS from
+  there. It is experimental and taken only when chosen, in the installer's
+  options or with `orchard install --access ramdisk`; `orchard resize
+  --ramdisk` does the resize alone, with the size asked for or given with
+  `--size`.
 
 ## [0.4.19] - 2026-12-15
 

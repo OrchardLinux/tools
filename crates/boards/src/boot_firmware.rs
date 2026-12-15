@@ -284,7 +284,9 @@ impl Plan {
             (Some("iboot"), Some(build), Some(patcher)) if !data.chains.contains_key("iboot") => {
                 let mut params = serde_json::Map::new();
                 if patcher == "cascadia-anchor" {
-                    params.insert("boot_args".into(), ANCHOR_BOOTARGS.into());
+                    // Experimental (ORCHARD_ANCHOR_BOOTARGS): other arguments, such
+                    // as a ramdisk boot's, which this patch replaces as a whole.
+                    params.insert("boot_args".into(), std::env::var("ORCHARD_ANCHOR_BOOTARGS").unwrap_or_else(|_| ANCHOR_BOOTARGS.into()).into());
                     params.insert("any_manifest".into(), true.into());
                 }
                 let step = crate::catalog::BootStep { name: patcher.into(), params };

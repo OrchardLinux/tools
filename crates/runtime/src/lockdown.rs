@@ -25,6 +25,8 @@ pub struct Answers {
     pub product: Option<String>,
     /// The iOS or iPadOS version it runs, e.g. 17.7.1.
     pub version: Option<String>,
+    /// Its build, e.g. 21H216.
+    pub build: Option<String>,
 }
 
 fn request<S: Read + Write>(stream: &mut S, body: Dictionary) -> Result<Dictionary> {
@@ -56,6 +58,23 @@ fn get<S: Read + Write>(stream: &mut S, key: &str) -> Result<Option<Value>> {
     Ok(if reply.contains_key("Error") { None } else { reply.get("Value").cloned() })
 }
 
+/// Which service answers on the lockdown port of the device with this
+/// UDID: `com.apple.mobile.lockdown` under iOS, `com.apple.mobile.restored`
+/// in Apple's restore ramdisk.
+pub fn query_type(socket: &Path, udid: &str) -> Result<String> {
+    let mut stream = usbmux::connect(socket, udid, PORT)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut query = Dictionary::new();
+    query.insert("Label".into(), "orchard-installer".into());
+    query.insert("Request".into(), "QueryType".into());
+    let kind = request(&mut stream, query)?;
+    kind.get("Type")
+        .and_then(Value::as_string)
+        .map(str::to_owned)
+        .ok_or_else(|| Error::new(Code::Network, "the lockdown port gave no type"))
+}
+
 /// Asks the device with this UDID, through usbmuxd at `socket`.
 pub fn ask(socket: &Path, udid: &str) -> Result<Answers> {
     let mut stream = usbmux::connect(socket, udid, PORT)?;
@@ -71,7 +90,8 @@ pub fn ask(socket: &Path, udid: &str) -> Result<Answers> {
     let product = get(&mut stream, "ProductType")?.and_then(|v| v.as_string().map(str::to_owned));
     let ecid = get(&mut stream, "UniqueChipID")?.and_then(|v| v.as_unsigned_integer()).map(|n| format!("{n:x}"));
     let version = get(&mut stream, "ProductVersion")?.and_then(|v| v.as_string().map(str::to_owned));
-    Ok(Answers { ecid, product, version })
+    let build = get(&mut stream, "BuildVersion")?.and_then(|v| v.as_string().map(str::to_owned));
+    Ok(Answers { ecid, product, version, build })
 }
 
 /// The device's own certificate, as the pair record has it, is the one it

@@ -238,6 +238,16 @@ impl<S: Source> Container<S> {
     }
 }
 
+/// See [`Volume::fork_runs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkRuns {
+    pub header: decmpfs::Header,
+    /// The resource fork's size in bytes.
+    pub size: u64,
+    /// (byte offset in the container, length), in the fork's order.
+    pub runs: Vec<(u64, u64)>,
+}
+
 pub struct Volume<'a, S> {
     container: &'a mut Container<S>,
     view: View,
@@ -342,6 +352,66 @@ impl<'a, S: Source> Volume<'a, S> {
             .attribute(id, decmpfs::RESOURCE_FORK)?
             .ok_or_else(|| Error::new(Code::Format, "compressed, but has no resource fork"))?;
         Ok(decmpfs::resource(&header, &fork)?)
+    }
+
+    /// Where a file compressed into a resource fork keeps its data: the
+    /// compression header, the fork's size and its byte runs in the
+    /// container, in order. What overwrites a file in place, without
+    /// touching the metadata, writes over these runs.
+    pub fn fork_runs(&mut self, path: &str) -> Result<ForkRuns> {
+        self.fork_runs_at(path).context(path)
+    }
+
+    fn fork_runs_at(&mut self, path: &str) -> Result<ForkRuns> {
+        let id = self.find(path)?;
+        let inode = self.inode(id)?;
+        if !inode.is_file() || !inode.compressed {
+            return Err(Error::new(Code::InvalidInput, "not a compressed regular file"));
+        }
+        let attribute = self
+            .attribute(id, decmpfs::ATTRIBUTE)?
+            .ok_or_else(|| Error::new(Code::Format, "compressed, but has no compression header"))?;
+        let header = decmpfs::Header::parse(&attribute)?;
+        if !header.in_fork {
+            return Err(Error::new(Code::InvalidInput, "its data is in the header, not a resource fork"));
+        }
+        let (stream, size) = self
+            .container
+            .records(self.view, (id, apfs::XATTR))?
+            .iter()
+            .find_map(|(key, value)| match apfs::xattr(key, value) {
+                Ok((name, Xattr::Stream { id, size })) if name == decmpfs::RESOURCE_FORK => Some((id, size)),
+                _ => None,
+            })
+            .ok_or_else(|| Error::new(Code::Format, "compressed, but has no resource fork stream"))?;
+        let mut extents = self
+            .container
+            .records(self.view, (stream, apfs::FILE_EXTENT))?
+            .iter()
+            .map(|(k, v)| apfs::extent(k, v))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        extents.sort_by_key(|e| e.logical);
+        let block_size = self.container.block_size as u64;
+        let mut runs = Vec::new();
+        let mut covered = 0;
+        for e in extents {
+            if covered >= size {
+                break;
+            }
+            if e.logical != covered || e.len == 0 || e.block == 0 {
+                return Err(Error::new(Code::Format, "the resource fork's extents leave a gap"));
+            }
+            let len = e.len.min(size - covered);
+            if (e.block + len.div_ceil(block_size)) > self.container.blocks {
+                return Err(Error::new(Code::Format, "APFS file extent lies outside the container"));
+            }
+            runs.push((e.block * block_size, len));
+            covered += len;
+        }
+        if covered != size {
+            return Err(Error::new(Code::Format, "the resource fork is missing data"));
+        }
+        Ok(ForkRuns { header, size, runs })
     }
 
     /// The inode number at `path`. Paths are exact and case-sensitive; symlinks

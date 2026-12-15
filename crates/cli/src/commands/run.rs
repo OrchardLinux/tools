@@ -48,6 +48,39 @@ pub struct Args {
     /// Start m1n1 alone and leave it waiting on USB
     #[arg(long, conflicts_with_all = ["kernel_tree", "dtb", "initramfs", "bootargs", "firmware", "proxy"])]
     bare: bool,
+    /// Experimental: start Apple's update ramdisk and restore kernel from
+    /// the board's firmware by the ibss route, in place of m1n1. Nothing is
+    /// restored: the ramdisk's restore daemon waits
+    #[arg(long, hide = true, conflicts_with_all = ["bare", "no_build", "m1n1", "kernel_tree", "dtb", "initramfs", "bootargs", "firmware", "proxy"])]
+    apple_ramdisk: bool,
+    /// Experimental, with --apple-ramdisk: the program the ramdisk carries
+    /// (ramdisk/out/orchard-ramdisk), asked for the storage layout and its
+    /// checks once the ramdisk is up
+    #[arg(long, hide = true, requires = "apple_ramdisk")]
+    ramdisk_program: Option<PathBuf>,
+    /// Experimental, with --ramdisk-program: a further signed program the
+    /// ramdisk's trust cache lists, to put in later with orchard
+    /// ramdisk-shell (repeat for several)
+    #[arg(long, hide = true, requires = "ramdisk_program")]
+    trust: Vec<PathBuf>,
+    /// Experimental, with --apple-ramdisk: sign the boot with this IM4M,
+    /// such as the device's own boot ticket from its Preboot volume
+    #[arg(long, hide = true, requires = "apple_ramdisk")]
+    im4m: Option<PathBuf>,
+    /// Experimental, with --apple-ramdisk: take the ramdisk and kernel from
+    /// this IPSW (URL) instead of the board's firmware
+    #[arg(long, hide = true, requires = "apple_ramdisk")]
+    ramdisk_ipsw: Option<String>,
+    /// Experimental, with --apple-ramdisk by the palera1n or checkra1n
+    /// route: the kernel patcher of Orchard's Pongo build (a Pongo module),
+    /// which Pongo loads before it boots iOS's kernel with the ramdisk
+    #[arg(long, hide = true, requires = "apple_ramdisk")]
+    kpf: Option<PathBuf>,
+    /// Experimental, with --kpf and --ramdisk-program: no Apple ramdisk.
+    /// The program alone in a small image, as the first process on the
+    /// installed iOS system volume; nothing is fetched
+    #[arg(long, hide = true, requires_all = ["kpf", "ramdisk_program"], conflicts_with = "ramdisk_ipsw")]
+    program_only: bool,
     /// A Linux device tree; repeat for a kernel of several boards (m1n1
     /// takes the board's)
     #[arg(long)]
@@ -213,7 +246,14 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // the project, built first. The board's platform names the file of a
     // build that is taken as it is.
     let directory = args.build.directory();
-    let explicit = args.bare || args.build.kernel_image().is_some();
+    if args.apple_ramdisk && args.build.kernel_image().is_some() {
+        return Err(invalid("--apple-ramdisk starts Apple's restore kernel: it takes no kernel of your own"));
+    }
+    let explicit = args.bare || args.apple_ramdisk || args.build.kernel_image().is_some();
+    // Read before the device is touched, with this run's token.
+    let ramdisk_program = args.ramdisk_program.as_deref().map(read).transpose()?;
+    let ramdisk_trusted = args.trust.iter().map(|path| read(path)).collect::<Result<Vec<_>>>()?;
+    let ramdisk_token = orchard_runtime::overlay::Identity::random().token_hex();
     nothing_to_run(directory, explicit)?;
     if explicit {
         wanted(args, None)?;
@@ -347,6 +387,19 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         return Err(invalid("this route starts Linux with Cascadia's loader: --m1n1, --proxy and --bare are for the routes that end in m1n1"));
     }
     let ibss = route.name == "ibss";
+    // Read before the device is touched.
+    let kpf = args.kpf.as_deref().map(read).transpose()?;
+    if args.apple_ramdisk {
+        match (ibss, through_pongo(&route.name), &kpf) {
+            (true, _, None) | (false, true, Some(_)) => {}
+            (true, _, Some(_)) => return Err(invalid("--kpf is for the routes through Pongo: the ibss route starts Apple's restore kernel")),
+            (false, true, None) => return Err(invalid(&format!("by the {} route Pongo boots iOS's kernel with Apple's ramdisk: give its kernel patcher with --kpf FILE", route.name))),
+            (false, false, _) => return Err(invalid(&format!("Apple's ramdisk is started by the ibss, palera1n and checkra1n routes, not the {} route", route.name))),
+        }
+        if !ibss && args.im4m.is_some() {
+            return Err(invalid("--im4m signs the ibss route's boot: Pongo boots without a manifest"));
+        }
+    }
     // The 32-bit chips take a 32-bit m1n1 and a zImage.
     let arm = catalog.board_chip(&board)?.architecture == "arm";
     if let Some(m1n1) = &local_m1n1 {
@@ -491,8 +544,72 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         }
     };
 
-    say(&format!("Starting {} by the {} route", if autogo { "Linux" } else { "m1n1" }, route.name));
     let deadline = Deadline::after(Duration::from_secs(args.timeout));
+    if args.apple_ramdisk {
+        say(&format!("Starting Apple's update ramdisk by the {} route; nothing is restored", route.name));
+        let device_started = Instant::now();
+        let program = ramdisk_program.as_deref().map(|binary| orchard_boards::ramdisk::Program { binary, token: &ramdisk_token, trusted: &ramdisk_trusted });
+        // orchard ramdisk-shell finds this boot's token there.
+        if ramdisk_program.is_some() {
+            std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk_token)?;
+        }
+        match &kpf {
+            Some(kpf) => {
+                let ramdisk = match (args.program_only, program.as_ref()) {
+                    (true, Some(program)) => orchard_runtime::chain::Ramdisk::Program(program),
+                    _ => orchard_runtime::chain::Ramdisk::Apple(program.as_ref(), args.ramdisk_ipsw.as_deref()),
+                };
+                orchard_runtime::chain::start_ramdisk(&executor, &mut session, &device.board, kpf, ramdisk)?
+            }
+            None => orchard_runtime::ibss::start_ramdisk(&executor, &mut session, &device.board, args.keys.as_deref(), program.as_ref(), args.im4m.as_deref(), args.ramdisk_ipsw.as_deref())?,
+        }
+        drop(executor);
+        drop(log);
+        // Apple's restore mode shows up on USB as iOS does; which service
+        // answers on the lockdown port tells the ramdisk from iOS booted
+        // from storage.
+        let reached = match args.no_wait {
+            true => "The start has gone out; not waited for",
+            false => {
+                say("Waiting for Apple's restore kernel on USB");
+                session.wait_for(Mode::Normal, deadline.left()?)?;
+                say("Asking which system answers");
+                let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
+                let mut answer = Err(Error::new(Code::NoDevice, "usbmuxd doesn't see the device"));
+                while deadline.left().is_ok() {
+                    answer = orchard_runtime::usbmux::devices(socket).and_then(|devices| match devices.iter().filter(|d| d.usb).collect::<Vec<_>>().as_slice() {
+                        [device] => orchard_runtime::lockdown::query_type(socket, &device.udid),
+                        _ => Err(Error::new(Code::Ambiguous, "usbmuxd sees no or several devices on USB")),
+                    });
+                    if answer.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                let kind = answer?;
+                if kind == "com.apple.mobile.restored" && ramdisk_program.is_some() {
+                    ask_ramdisk_program(socket, &ramdisk_token, &deadline, &say)?;
+                }
+                match kind.as_str() {
+                    "com.apple.mobile.restored" => "Apple's restore ramdisk is up (restore mode)",
+                    "com.apple.mobile.lockdown" => "iOS from the device's storage came up, not the ramdisk",
+                    _ => "Something other than iOS or its restore ramdisk answers",
+                }
+            }
+        };
+        drop(session);
+        return Ok(Booted {
+            reached,
+            board: board.name,
+            location: original.location,
+            route: route.name,
+            through_proxy: false,
+            total_seconds: started.elapsed().as_secs_f64(),
+            device_seconds: device_started.elapsed().as_secs_f64(),
+        }
+        .into());
+    }
+    say(&format!("Starting {} by the {} route", if autogo { "Linux" } else { "m1n1" }, route.name));
     let device_started = Instant::now();
     if let Some(bundle) = &bundle {
         orchard_runtime::autogo::start(&executor, &mut session, &device.board, args.keys.as_deref(), bundle)?;
@@ -544,6 +661,42 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         device_seconds: device_started.elapsed().as_secs_f64(),
     }
     .into())
+}
+
+/// Asks the program in Apple's restore ramdisk, through usbmux, for the
+/// storage layout and its checks (the companion protocol's snapshot, which
+/// the first time starts the Secure Enclave and mounts every volume
+/// read-only), and prints that and its log.
+fn ask_ramdisk_program(socket: &Path, token: &str, deadline: &Deadline, say: &dyn Fn(&str)) -> Result<()> {
+    say("Connecting to the program in the ramdisk");
+    let udid = orchard_runtime::usbmux::devices(socket)?
+        .into_iter()
+        .find(|d| d.usb)
+        .ok_or_else(|| Error::new(Code::NoDevice, "usbmuxd doesn't see the device on USB"))?
+        .udid;
+    let port = orchard_boards::ramdisk::PROBE_PORT;
+    let (mut client, hello) = loop {
+        match orchard_runtime::companion::Client::connect_port(socket, &udid, port, token) {
+            Ok(connected) => break connected,
+            Err(e) if deadline.left().is_ok() => {
+                say(&format!("Not yet: {}", e.message));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    say(&format!("The program answers: {} (ECID {})", hello.machine, hello.ecid.as_deref().unwrap_or("unknown")));
+    client.answer_within(Duration::from_secs(300))?;
+    say("Asking for the storage layout (starts the Secure Enclave and mounts the volumes read-only)");
+    let snapshot = client.snapshot_raw();
+    let log = client.log();
+    match &log {
+        Ok(text) => eprintln!("--- the program's log ---\n{text}--- end of log ---"),
+        Err(e) => say(&format!("No log: {}", e.message)),
+    }
+    let snapshot = snapshot?;
+    eprintln!("{}", serde_json::to_string_pretty(&snapshot).unwrap_or_default());
+    Ok(())
 }
 
 /// The kernel, device tree and initramfs through m1n1's proxy, and the
