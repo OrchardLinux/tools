@@ -25,6 +25,7 @@ pub mod fdt;
 pub mod gpt;
 pub mod h4isp;
 pub mod hfs;
+pub mod hfs_edit;
 pub mod hfs_write;
 pub mod iboot;
 pub mod im4p;

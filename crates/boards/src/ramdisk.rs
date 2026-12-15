@@ -16,14 +16,14 @@ use crate::data::apfs::Container;
 use crate::data::firmware::Firmware;
 use orchard_cache::store::{Key, Store};
 use orchard_cache::{Code, Context, Error, Result};
-use orchard_formats::{codesign, decmpfs, img4, trustcache};
+use orchard_formats::{codesign, decmpfs, hfs_edit, img4, trustcache};
 use sha2::{Digest, Sha256};
 
 /// The Apple program in the update ramdisk whose place a probe takes:
 /// PurpleReverseProxy, which launchd starts only when the computer connects
-/// to the ramdisk's port 1082 over USB. Taking its place changes no file
-/// system metadata: the probe is written over its compressed data, which
-/// keeps its size, and launchd hands the probe the connection instead.
+/// to the ramdisk's port 1082 over USB. Taking its place leaves the file
+/// system's structure as it is: the probe is written over its compressed
+/// data ([`with_probe`]), and launchd hands the probe the connection instead.
 pub const PROBE_IN_PLACE_OF: &str = "usr/libexec/PurpleReverseProxy";
 /// The port launchd listens on for it (its `ctrl` socket).
 pub const PROBE_PORT: u16 = 1082;
@@ -211,7 +211,7 @@ pub fn wrap(fetched: &[Vec<u8>], im4m: &[u8], probe: Option<&Program>) -> Result
     })
 }
 
-/// The ramdisk alone, raw (its APFS container), with the `probe` in it: what
+/// The ramdisk alone, raw (its file system), with the `probe` in it: what
 /// a loader that hands the kernel its ramdisk itself takes, such as Pongo.
 /// No manifest goes with it, and no trust cache: that boot's kernel patcher
 /// has the kernel trust every program.
@@ -248,11 +248,44 @@ pub fn cdhash(macho: &[u8]) -> Result<[u8; 20]> {
     Ok(Sha256::digest(directory)[..20].try_into().unwrap())
 }
 
-/// The raw ramdisk (its APFS container) with `probe` written over the
-/// compressed data of [`PROBE_IN_PLACE_OF`]: the same zlib resource fork
-/// layout, the program padded with zeros to the size its header records,
-/// in the fork's own blocks. Read back before it is returned.
+/// The raw ramdisk with `probe` as the contents of [`PROBE_IN_PLACE_OF`],
+/// read back before it is returned. The ramdisk is an APFS container from
+/// iOS 16 on and an HFS+ volume before; in both the program stays a file
+/// zlib-compressed into its resource fork, and nothing of the file system's
+/// structure changes.
 pub fn with_probe(raw: &[u8], probe: &[u8]) -> Result<Vec<u8>> {
+    match hfs_edit::is_volume(raw) {
+        true => with_probe_hfs(raw, probe),
+        false => with_probe_apfs(raw, probe),
+    }
+}
+
+/// In an HFS+ volume (iOS 12 to 15): the program compressed into the
+/// file's resource fork, at its own length. Where that takes more blocks
+/// than the fork has (an older ramdisk's PurpleReverseProxy is smaller than
+/// the program), the fork is given free blocks of the volume, which has
+/// many; the image keeps its size.
+fn with_probe_hfs(raw: &[u8], probe: &[u8]) -> Result<Vec<u8>> {
+    let mut disk = raw.to_vec();
+    hfs_edit::replace(&mut disk, PROBE_IN_PLACE_OF, probe).map_err(|refusal| match refusal {
+        hfs_edit::Refusal::Format(e) => Error::from(e).context(PROBE_IN_PLACE_OF).context("the ramdisk"),
+        hfs_edit::Refusal::TooLarge { needs, has, free } => Error::new(
+            Code::TooLarge,
+            format!("the probe takes {needs} bytes in the ramdisk; the fork it goes into has {has}, and the volume's {free} free bytes have no run of blocks for the rest"),
+        ),
+    })?;
+    let back = orchard_formats::hfs::Volume::open(&disk[..], 0).and_then(|mut volume| volume.read(PROBE_IN_PLACE_OF)).map_err(Error::from).context(PROBE_IN_PLACE_OF)?;
+    if back != probe {
+        return Err(Error::new(Code::Format, "does not read back as the probe").context(PROBE_IN_PLACE_OF));
+    }
+    Ok(disk)
+}
+
+/// In an APFS container (iOS 16 on): `probe` written over the compressed
+/// data of [`PROBE_IN_PLACE_OF`], in the same zlib resource fork layout,
+/// the program padded with zeros to the size its header records, in the
+/// fork's own blocks.
+fn with_probe_apfs(raw: &[u8], probe: &[u8]) -> Result<Vec<u8>> {
     let mut disk = raw.to_vec();
     let fork = {
         let mut container = Container::open(&mut disk).context("the ramdisk")?;
@@ -343,6 +376,25 @@ mod tests {
         let im4m = der::write(SEQUENCE, &der::write(IA5_STRING, b"IM4M"));
         // As incompressible as a real token.
         let token = "3f9a1c7e5b2d8046e1a9c3f7052b6d84a7e0c19f3b5d2684f0a1c3e5972b4d68".to_owned();
+        // With ORCHARD_RAMDISK_CHECK_WRITE (a folder): the raw ramdisk as
+        // Apple's and with the program, and the plain trust cache, to look
+        // at with other tools.
+        if let Some(dir) = std::env::var_os("ORCHARD_RAMDISK_CHECK_WRITE") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::write(dir.join("ramdisk.raw"), raw(&fetched, None).unwrap()).unwrap();
+            std::fs::write(dir.join("trustcache.raw"), img4::decode(&fetched[2], None, MAX_COMPONENT as usize).unwrap()).unwrap();
+            match raw(&fetched, Some(&Program { binary: &binary, token: &token, trusted: &[] })) {
+                Ok(disk) => std::fs::write(dir.join("ramdisk-with-program.raw"), disk).unwrap(),
+                Err(e) => eprintln!("the program does not go in: {e:?}"),
+            }
+        }
+        // An HFS+ ramdisk (before iOS 16): what the program takes there.
+        let plain = raw(&fetched, None).unwrap();
+        if hfs_edit::is_volume(&plain) {
+            let file = [&binary[..], b"ORCHARD-TOKEN=", token.as_bytes()].concat();
+            let was = orchard_formats::hfs::Volume::open(&plain[..], 0).unwrap().file_size(PROBE_IN_PLACE_OF).unwrap();
+            eprintln!("HFS+ ramdisk: {PROBE_IN_PLACE_OF} was {was} bytes, the program with its token is {}: {:?}", file.len(), hfs_edit::replace(&mut plain.clone(), PROBE_IN_PLACE_OF, &file));
+        }
         let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[] })).unwrap();
         eprintln!("device tree {} bytes, ramdisk {}, trust cache {}, kernel {}", boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len());
         for (name, image) in &boot.firmware {
@@ -352,6 +404,35 @@ mod tests {
 
     fn fetched_kind(fetched: &[Vec<u8>], name: &str) -> Vec<u8> {
         unpack(&fetched[4]).unwrap().into_iter().find(|(n, _)| n == name).unwrap().1
+    }
+
+    #[test]
+    fn an_hfs_ramdisk_takes_the_probe_too() {
+        use orchard_formats::hfs::{Entry, Kind, Meta};
+        let meta = Meta { mode: 0o755, ..Meta::default() };
+        let entry = |path: &str, kind| Entry { path: path.into(), meta, kind };
+        let entries = [
+            entry("/", Kind::Folder),
+            entry("/usr", Kind::Folder),
+            entry("/usr/libexec", Kind::Folder),
+            entry("/usr/libexec/PurpleReverseProxy", Kind::File(vec![1; 5000])),
+        ];
+        let options = orchard_formats::hfs_write::Options { name: "Ramdisk".into(), block_size: 4096, created: 1, modified: 2, finder: [0; 32], min_size: 0, slack: 64 << 10 };
+        let disk = orchard_formats::hfs_write::write(&entries, &options).unwrap();
+        // Longer than the program it replaces: free blocks of the volume hold the rest.
+        let probe: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let with = with_probe(&disk, &probe).unwrap();
+        assert_eq!(with.len(), disk.len());
+        assert_eq!(orchard_formats::hfs::Volume::open(&with[..], 0).unwrap().read(PROBE_IN_PLACE_OF).unwrap(), probe);
+        // The same through the ramdisk as it is fetched.
+        let fetched = vec![im4p(b"dtre", b"tree"), im4p(b"rdsk", &disk), im4p(b"rtsc", b"trust"), im4p(b"krnl", b"kernel")];
+        let program = Program { binary: &probe, token: "ab", trusted: &[] };
+        let file = orchard_formats::hfs::Volume::open(&raw(&fetched, Some(&program)).unwrap()[..], 0).unwrap().read(PROBE_IN_PLACE_OF).unwrap();
+        assert_eq!(file, [&probe[..], b"ORCHARD-TOKEN=ab"].concat());
+        // More than the volume has free.
+        assert_eq!(with_probe(&disk, &vec![7; 1 << 20]).unwrap_err().code, Code::TooLarge);
+        // Neither file system.
+        assert!(with_probe(&[0; 8192], &probe).is_err());
     }
 
     #[test]

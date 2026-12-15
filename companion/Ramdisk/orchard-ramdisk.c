@@ -77,6 +77,28 @@ static int is_linux(const char *type) {
     return 0;
 }
 
+// The folder in RAM is /mnt10 to the computer, whatever folder it is here:
+// Apple's older ramdisks have no /mnt10, so another empty one is taken.
+static int ram_path(char *path, size_t max) {
+    if (strncmp(path, "/mnt10/", 7) || !strcmp(ram_dir, "/mnt10")) return 0;
+    char real[512];
+    if (snprintf(real, sizeof real, "%s/%s", ram_dir, path + 7) >= (int)max) return -1;
+    strlcpy(path, real, max);
+    return 0;
+}
+
+static void ram_choose(void) {
+    const char *given = getenv("ORCHARD_RAM"), *const candidates[] = {"/mnt10", "/mnt9", "/mnt8", "/mnt5", "/mnt4", "/mnt1", NULL};
+    struct stat st;
+    for (int i = 0; !given && candidates[i]; i++)
+        if (!stat(candidates[i], &st) && S_ISDIR(st.st_mode)) given = candidates[i];
+    if (!given || strlen(given) > 40) return;
+    snprintf(ram_dir, sizeof ram_dir, "%s", given);
+    snprintf(ram_bin, sizeof ram_bin, "%s/bin", given);
+    snprintf(ram_toybox, sizeof ram_toybox, "%s/bin/toybox", given);
+    snprintf(log_path, sizeof log_path, "%s/orchard.log", given);
+}
+
 // ---- log --------------------------------------------------------------
 
 static char logbuf[LOG_MAX];
@@ -1018,7 +1040,9 @@ static int ready(int part_index, char *why, size_t max) {
         const char *init[] = {"/usr/libexec/seputil", "--gigalocker-init", NULL};
         int status = run(init, 60);
         say("seputil --gigalocker-init: %d", status);
-        if (status) { snprintf(why, max, "The Secure Enclave's storage did not start (seputil %d).", status); return -1; }
+        // An older iOS's seputil has no such step (none on iOS 12): the data
+        // volume's mount below says whether the Secure Enclave has what it needs.
+        if (status) say("the Secure Enclave's storage was not started by seputil; going on");
     }
     if (up) say("the Secure Enclave was started before the kernel; nothing loaded");
     else {
@@ -1340,7 +1364,7 @@ static void serve(int fd) {
             // {"put": {"path": ..., "data": base64, "append": bool, "mode": octal-as-number}}
             char path[1024];
             const char *data = field(line, "data");
-            if (text(line, "path", path, sizeof path) || !data || *data != '"') fail(fd, "put takes path and data");
+            if (text(line, "path", path, sizeof path) || !data || *data != '"' || ram_path(path, sizeof path)) fail(fd, "put takes path and data");
             else {
                 uint8_t *bytes = malloc(strlen(data));
                 size_t n = b64_get(data + 1, bytes);
@@ -1357,7 +1381,7 @@ static void serve(int fd) {
         } else if (!strcmp(name, "get")) {
             // {"get": {"path": ..., "offset": n, "length": n}}: base64, at most 1 MiB.
             char path[1024];
-            if (text(line, "path", path, sizeof path)) fail(fd, "get takes path");
+            if (text(line, "path", path, sizeof path) || ram_path(path, sizeof path)) fail(fd, "get takes path");
             else {
                 int f = open(path, O_RDONLY);
                 long long want = number(line, "length", 1 << 20);
@@ -1586,10 +1610,11 @@ static void serve_console(void) {
 // The full program, where the computer has put it: the one inside Apple's
 // ramdisk has to fit the file it replaces there, so it hands each
 // connection to this one, which has the split too.
-#define FULL "/mnt10/bin/orchard-ramdisk"
-
 int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &started);
+#ifndef ORCHARD_TEST
+    if (getpid() != 1) ram_choose();
+#endif
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);  // children are reaped by the kernel
     if (argc > 1 && !strcmp(argv[1], "--serve")) {
@@ -1626,7 +1651,14 @@ int main(int argc, char **argv) {
     }
     // A folder in RAM for what the computer puts (the ramdisk is read-only).
     const char *tmpfs[] = {"/sbin/mount_tmpfs", "-s", "268435456", ram_dir, NULL};
-    say("RAM folder %s: %s", ram_dir, run(tmpfs, 30) == 0 ? "mounted" : "failed");
+    int ram = run(tmpfs, 30);
+    say("RAM folder %s: %s", ram_dir, ram == 0 ? "mounted" : "failed");
+    if (ram) {
+        // No tmpfs (iOS 12's ramdisk): the ramdisk itself is in RAM, so its
+        // own folder does, once the root takes writes.
+        const char *writable[] = {"/sbin/mount", "-u", "-w", "/", NULL};
+        say("the ramdisk's root writable instead: %s", run(writable, 30) == 0 ? "yes" : "no");
+    }
     mkdir(ram_bin, 0755);
 #endif
     int *fds = NULL;
@@ -1669,10 +1701,13 @@ int main(int argc, char **argv) {
             pid_t child = fork();
             if (child == 0) {
 #ifdef ORCHARD_SLOT
-                if (!access(FULL, X_OK) && dup2(c, 3) == 3) {
+                char full[96];
+                snprintf(full, sizeof full, "%s/orchard-ramdisk", ram_bin);
+                if (!access(full, X_OK) && dup2(c, 3) == 3) {
                     setenv("ORCHARD_TOKEN", token, 1);
-                    execl(FULL, FULL, "--serve", NULL);
-                    say("%s did not start: %s", FULL, strerror(errno));
+                    setenv("ORCHARD_RAM", ram_dir, 1);
+                    execl(full, full, "--serve", NULL);
+                    say("%s did not start: %s", full, strerror(errno));
                 }
 #endif
                 serve(c);
