@@ -18,6 +18,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Installs accept Orchard's keyboard and pairing commands and ALSA speaker
+  settings in the platform layer.
 - With checkra1n 0.1337 (the start on A7 devices), Details shows
   checkra1n's messages and the step it is at ("Setting up the exploit")
   instead of its source file lines and "Waiting", and a failed start names
