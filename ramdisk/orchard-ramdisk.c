@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -843,11 +844,335 @@ static void prepare(int part_index) {
     say("%s", data_result);
 }
 
+// ---- the split ------------------------------------------------------------
+//
+// `split` as the companion's engine answers it (companion/PROTOCOL.md): the
+// volumes the shrink needs are brought up, Apple's APFSContainerResize
+// shrinks the container in one call, and the GPT is written to match. A
+// process of its own does it, so the connection keeps answering; what it
+// reports is kept in the RAM folder, for every connection to read.
+
+static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+
+static void operation_path(char *out, size_t max, const char *ext) { snprintf(out, max, "%s/operation.%s", ram_dir, ext); }
+
+// The engine's `Operation`, the parts the installer reads (dates as seconds
+// since 2001).
+static void operation_write(const char *status, const char *message, long long target, long long before, long long observed) {
+    static double began;
+    double now = (double)time(NULL) - 978307200.0;
+    if (!began) began = now;
+    buf b = {0};
+    putf(&b, "{\"id\":\"ramdisk\",\"status\":\"%s\",\"message\":", status);
+    if (message) putstr(&b, message, strlen(message));
+    else puts_(&b, "null");
+    putf(&b, ",\"plan\":{\"targetBytes\":%lld,\"before\":{\"containerBytes\":%lld}},\"observedCapacityBytes\":%lld,"
+             "\"startedAt\":%.1f,\"lastConfirmedAt\":%.1f,\"apfsStep\":{\"targetBytes\":%lld}}",
+         target, before, observed, began, now, target);
+    char path[96], tmp[96];
+    operation_path(path, sizeof path, "json");
+    operation_path(tmp, sizeof tmp, "tmp");
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        write(fd, b.p, b.n);
+        close(fd);
+        rename(tmp, path);
+    }
+    free(b.p);
+    say("split: %s%s%s", status, message ? ": " : "", message ? message : "");
+}
+
+// The operation as last written, or null; one a process that is gone left
+// running reads as stopped.
+static void operation_json(buf *b) {
+    char path[96], text[2048] = "";
+    operation_path(path, sizeof path, "json");
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, text, sizeof text - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n <= 0) { puts_(b, "null"); return; }
+    text[n] = 0;
+    char *running = strstr(text, "\"status\":\"running\"");
+    if (running) {
+        operation_path(path, sizeof path, "pid");
+        char digits[24] = "";
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) { read(fd, digits, sizeof digits - 1); close(fd); }
+        pid_t pid = (pid_t)atoi(digits);
+        if (pid <= 0 || (kill(pid, 0) && errno == ESRCH)) memcpy(running, "\"status\":\"stopped\"", 18);
+    }
+    puts_(b, text);
+}
+
+#if !defined(ORCHARD_TEST) && !defined(ORCHARD_SLOT)
+// The container's volumes as the kernel publishes them, with their roles.
+typedef struct { char dev[32], role[32], name[64]; } apfs_volume;
+
+static void cf_text(io_object_t o, CFStringRef key, char *out, size_t max) {
+    CFTypeRef v = IORegistryEntryCreateCFProperty(o, key, kCFAllocatorDefault, 0);
+    if (v && CFGetTypeID(v) == CFArrayGetTypeID() && CFArrayGetCount(v) > 0) {
+        CFTypeRef first = CFArrayGetValueAtIndex(v, 0);
+        if (CFGetTypeID(first) == CFStringGetTypeID()) CFStringGetCString(first, out, (CFIndex)max, kCFStringEncodingUTF8);
+    } else if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, out, (CFIndex)max, kCFStringEncodingUTF8);
+    if (v) CFRelease(v);
+}
+
+// The disk the kernel makes of the container on <disk>s<part_index>.
+static void container_disk(int part_index, char *container, size_t max) {
+    snprintf(container, max, "%ss%d", disk, part_index);
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("AppleAPFSContainerScheme"), &it)) return;
+    io_object_t scheme;
+    while ((scheme = IOIteratorNext(it))) {
+        CFTypeRef v = IORegistryEntrySearchCFProperty(scheme, kIOServicePlane, CFSTR("BSD Name"), kCFAllocatorDefault,
+                                                      kIORegistryIterateRecursively | kIORegistryIterateParents);
+        char physical[32] = "";
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, physical, sizeof physical, kCFStringEncodingUTF8);
+        if (v) CFRelease(v);
+        io_iterator_t kids = 0;
+        if (!strcmp(physical, container) && !IORegistryEntryGetChildIterator(scheme, kIOServicePlane, &kids)) {
+            io_object_t media;
+            while ((media = IOIteratorNext(kids))) {
+                cf_text(media, CFSTR("BSD Name"), container, max);
+                IOObjectRelease(media);
+            }
+            IOObjectRelease(kids);
+            IOObjectRelease(scheme);
+            break;
+        }
+        IOObjectRelease(scheme);
+    }
+    IOObjectRelease(it);
+}
+
+static int list_volumes(const char *container, apfs_volume *out, int max) {
+    io_iterator_t it = 0;
+    int n = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("AppleAPFSVolume"), &it)) return 0;
+    io_object_t m;
+    size_t prefix = strlen(container);
+    while ((m = IOIteratorNext(it))) {
+        apfs_volume v = {"", "", ""};
+        char bsd[24] = "";
+        cf_text(m, CFSTR("BSD Name"), bsd, sizeof bsd);
+        cf_text(m, CFSTR("Role"), v.role, sizeof v.role);
+        cf_text(m, CFSTR("FullName"), v.name, sizeof v.name);
+        IOObjectRelease(m);
+        if (strncmp(bsd, container, prefix) || bsd[prefix] != 's' || n >= max) continue;
+        snprintf(v.dev, sizeof v.dev, "/dev/%s", bsd);
+        say("volume %s: role \"%s\", name \"%s\"", v.dev, v.role, v.name);
+        out[n++] = v;
+    }
+    IOObjectRelease(it);
+    return n;
+}
+
+static const apfs_volume *volume_of(const apfs_volume *v, int n, const char *what) {
+    for (int i = 0; i < n; i++) if (!strcasecmp(v[i].role, what)) return &v[i];
+    for (int i = 0; i < n; i++) if (!strcasecmp(v[i].name, what)) return &v[i];
+    return NULL;
+}
+
+static int mount_at(const char *dev, const char *at, int read_only) {
+    const char *ro[] = {"/sbin/mount_apfs", "-o", "ro", dev, at, NULL};
+    const char *rw[] = {"/sbin/mount_apfs", dev, at, NULL};
+    int status = run(read_only ? ro : rw, 90);
+    say("mount %s on %s%s: %s", dev, at, read_only ? " read-only" : "", status ? "failed" : "mounted");
+    return status;
+}
+
+// What Apple's restore does before it resizes: the Secure Enclave's storage
+// (xART) in place, the Secure Enclave running, and the encrypted volumes
+// mounted, which loads their keys. 0, or why not in `why`.
+static int ready(int part_index, char *why, size_t max) {
+    char container[32];
+    container_disk(part_index, container, sizeof container);
+    static apfs_volume v[16];
+    int n = list_volumes(container, v, 16);
+    const apfs_volume *xart = volume_of(v, n, "xART"), *data = volume_of(v, n, "Data"), *user = volume_of(v, n, "User"),
+                      *preboot = volume_of(v, n, "Preboot");
+    if (!data) { snprintf(why, max, "No data volume was found in the container (%d volumes).", n); return -1; }
+    char bootargs[1024] = "", at[64];
+    size_t size = sizeof bootargs - 1;
+    sysctlbyname("kern.bootargs", bootargs, &size, NULL, 0);
+    int up = strstr(bootargs, "orchard-sep=up") != NULL;
+    if (xart) {
+        snprintf(at, sizeof at, "%s/mnt7", base);
+        if (mount_at(xart->dev, at, 0)) { snprintf(why, max, "The Secure Enclave's storage volume did not mount."); return -1; }
+        const char *init[] = {"/usr/libexec/seputil", "--gigalocker-init", NULL};
+        int status = run(init, 60);
+        say("seputil --gigalocker-init: %d", status);
+        if (status) { snprintf(why, max, "The Secure Enclave's storage did not start (seputil %d).", status); return -1; }
+    }
+    if (up) say("the Secure Enclave was started before the kernel; nothing loaded");
+    else {
+        snprintf(at, sizeof at, "%s/mnt6", base);
+        if (!preboot || mount_at(preboot->dev, at, 1)) { snprintf(why, max, "The Preboot volume, which has the Secure Enclave's firmware, did not mount."); return -1; }
+        volume p = {"", "", 1};
+        strlcpy(p.mnt, at, sizeof p.mnt);
+        find_sep(&p);
+        if (!sep_firmware[0]) { snprintf(why, max, "No Secure Enclave firmware was found on Preboot."); return -1; }
+        const char *load[] = {"/usr/libexec/seputil", "--load", sep_firmware, NULL};
+        int status = run(load, 60);
+        say("seputil --load: %d", status);
+        if (status) { snprintf(why, max, "The Secure Enclave did not start (seputil %d).", status); return -1; }
+    }
+    snprintf(at, sizeof at, "%s/mnt2", base);
+    if (mount_at(data->dev, at, 1)) { snprintf(why, max, "The Secure Enclave did not unlock the data volume, so it cannot be resized from here."); return -1; }
+    snprintf(at, sizeof at, "%s/mnt3", base);
+    if (user && mount_at(user->dev, at, 1)) say("the user volume did not mount; going on");
+    return 0;
+}
+
+// The GPT with the container's partition ending where the container now
+// ends, and without the entries of `gone`: the backup first, then the
+// primary, then read again. 0, or why not in `why`.
+static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int ngone, char *why, size_t max) {
+    uint32_t sector = l->sector;
+    int fd = open(storage_path, O_RDWR);
+    if (fd < 0) { snprintf(why, max, "%s: %s", storage_path, strerror(errno)); return -1; }
+    static uint8_t header[65536], backup[65536], table[128 * 128 + 65536], check[128 * 128 + 65536];
+    int bad = readat(fd, header, sector, sector) || memcmp(header, "EFI PART", 8);
+    uint32_t hsize = le32(header + 12), entries = le32(header + 80), esize = le32(header + 84);
+    uint64_t alternate = le64(header + 32), table_lba = le64(header + 72);
+    size_t table_bytes = (size_t)entries * esize, padded = (table_bytes + sector - 1) / sector * sector;
+    if (bad || hsize < 92 || hsize > 512 || esize != 128 || entries > 128 || readat(fd, table, padded, table_lba * sector)) {
+        snprintf(why, max, "The partition table could not be read again.");
+        close(fd);
+        return -1;
+    }
+    uint8_t *e = table + (size_t)(l->parts[l->apfs].index - 1) * 128;
+    put64(e + 40, le64(e + 32) + (uint64_t)apfs_bytes / sector - 1);
+    for (int i = 0; i < ngone; i++) memset(table + (size_t)(gone[i] - 1) * 128, 0, 128);
+    put32(header + 88, crc32(table, table_bytes));
+    put32(header + 16, 0);
+    put32(header + 16, crc32(header, hsize));
+    // The backup header names itself and its own table.
+    int has_backup = alternate > table_lba && alternate < l->blocks && !readat(fd, backup, sector, alternate * sector) && !memcmp(backup, "EFI PART", 8);
+    if (has_backup) {
+        uint64_t backup_table = le64(backup + 72);
+        memcpy(backup, header, sector);
+        put64(backup + 24, alternate);
+        put64(backup + 32, 1);
+        put64(backup + 72, backup_table);
+        put32(backup + 16, 0);
+        put32(backup + 16, crc32(backup, hsize));
+        if (pwrite(fd, table, padded, (off_t)(backup_table * sector)) != (ssize_t)padded || pwrite(fd, backup, sector, (off_t)(alternate * sector)) != (ssize_t)sector) {
+            snprintf(why, max, "Writing the backup partition table failed: %s", strerror(errno));
+            close(fd);
+            return -1;
+        }
+    } else say("no backup GPT at block %llu; the primary alone is written", (unsigned long long)alternate);
+    if (pwrite(fd, table, padded, (off_t)(table_lba * sector)) != (ssize_t)padded || pwrite(fd, header, sector, (off_t)sector) != (ssize_t)sector) {
+        snprintf(why, max, "Writing the partition table failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    fsync(fd);
+    fcntl(fd, F_FULLFSYNC);
+    int same = !readat(fd, check, padded, table_lba * sector) && !memcmp(check, table, padded) && !readat(fd, check, sector, sector) && !memcmp(check, header, sector);
+    close(fd);
+    if (!same) { snprintf(why, max, "The partition table does not read back as written."); return -1; }
+    say("GPT written: the container's partition is %lld bytes, %d entries removed%s", (long long)apfs_bytes, ngone, has_backup ? ", backup too" : "");
+    return 0;
+}
+
+// The split itself, in its own process.
+static void split_work(const layout *l, int64_t bytes, const int *gone, int ngone) {
+    char why[256] = "", pid[24], path[96];
+    operation_path(path, sizeof path, "pid");
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) { write(fd, pid, (size_t)snprintf(pid, sizeof pid, "%d", getpid())); close(fd); }
+    long long before = l->capacity;
+    operation_write("running", NULL, bytes, before, before);
+    const part *a = &l->parts[l->apfs];
+    if (ready(a->index, why, sizeof why)) { operation_write("stopped", why, bytes, before, before); return; }
+    static layout now;
+    if (bytes < l->capacity) {
+        char bsd[32];
+        snprintf(bsd, sizeof bsd, "%ss%d", disk, a->index);
+        void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+        int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
+        say("APFSContainerResize(%s, %lld) from %lld", bsd, (long long)bytes, before);
+        int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
+        say("APFSContainerResize: %d", status);
+        if (inspect(&now, 0) || now.capacity != bytes) {
+            // Nothing is half done: APFS either shrank the container or left it.
+            snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
+            operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : before);
+            return;
+        }
+    }
+    if (gpt_write(l, bytes, gone, ngone, why, sizeof why) || inspect(&now, 0)) {
+        operation_write("stopped", why[0] ? why : now.issue, bytes, before, bytes);
+        return;
+    }
+    operation_write("completed", NULL, bytes, before, now.capacity);
+}
+
+// {"split": {"apfs_bytes": N, "revision": "…", "replacing": ["…"]}}: checks
+// as the engine does, then starts the work. 0, or why not in `why`.
+static int split_start(const char *line, char *why, size_t max) {
+    static layout l;
+    static char store[4096];
+    char revision[64] = "", *ids[32], path[96], current[256] = "";
+    long long bytes = number(line, "apfs_bytes", -1);
+    why[0] = 0;
+    if (inspect(&l, 1)) { snprintf(why, max, "%s", l.issue); return -1; }
+    operation_path(path, sizeof path, "json");
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) { read(fd, current, sizeof current - 1); close(fd); }
+    if (strstr(current, "\"status\":\"running\"")) { snprintf(why, max, "A split is running."); return -1; }
+    if (text(line, "revision", revision, sizeof revision) || strcmp(revision, l.revision)) { snprintf(why, max, "Storage changed."); return -1; }
+    const part *a = &l.parts[l.apfs];
+    int64_t floor = l.minimum > l.allocated ? l.minimum : l.allocated, room = (a->last - a->first + 1) * (int64_t)l.sector;
+    if (bytes <= 0 || bytes % 4096 || bytes % l.sector || bytes > l.capacity || bytes > room || bytes < floor) {
+        snprintf(why, max, "iOS cannot be resized to %lld bytes (between %lld and %lld).", bytes, (long long)floor, (long long)l.capacity);
+        return -1;
+    }
+    // The Linux partitions right after the container, up to the first of
+    // any other kind: exactly those must be named.
+    int gone[32], ngone = 0, n = strings(line, "replacing", ids, 32, store, sizeof store);
+    int64_t after = a->last;
+    for (;;) {
+        const part *next = NULL;
+        for (int i = 0; i < l.count; i++)
+            if (l.parts[i].first > after && (!next || l.parts[i].first < next->first)) next = &l.parts[i];
+        if (!next || strcmp(next->type, LINUX_TYPE) || ngone >= 32) break;
+        gone[ngone++] = next->index;
+        after = next->last;
+        int named = 0;
+        for (int i = 0; i < n; i++) if (!strcasecmp(ids[i], next->id)) named = 1;
+        if (!named) { snprintf(why, max, "The partitions to replace are not the ones after iOS."); return -1; }
+    }
+    if ((n < 0 ? 0 : n) != ngone) { snprintf(why, max, "The partitions to replace are not the ones after iOS."); return -1; }
+    pid_t child = fork();
+    if (child < 0) { snprintf(why, max, "fork: %s", strerror(errno)); return -1; }
+    if (child == 0) {
+        setsid();
+        split_work(&l, bytes, gone, ngone);
+        _exit(0);
+    }
+    // The answer carries the operation: wait for its first report.
+    for (int i = 0; i < 50; i++) {
+        struct stat st;
+        if (!stat(path, &st) && st.st_size > 0) break;
+        usleep(100000);
+    }
+    return 0;
+}
+
+#endif
+
 // ---- the protocol -------------------------------------------------------
 
 static char token[65];
 
 static void read_token(void) {
+    // The full program, started by the one in the ramdisk, is told it.
+    const char *given = getenv("ORCHARD_TOKEN");
+    if (given && strlen(given) == 64) { strlcpy(token, given, sizeof token); return; }
     int fd = open(self_path, O_RDONLY);
     if (fd < 0) return;
     static char file[256 << 10];
@@ -939,13 +1264,16 @@ static void serve(int fd) {
                 machine(dev, sizeof dev);
                 puts_(&b, "{\"ok\":{\"layout\":");
                 layout_json(&b, &l, dev);
-                puts_(&b, ",\"operation\":null,\"ramdisk\":{\"sep\":");
+                puts_(&b, ",\"operation\":");
+                operation_json(&b);
+                puts_(&b, ",\"ramdisk\":{\"sep\":");
                 putstr(&b, sep_result, strlen(sep_result));
                 puts_(&b, ",\"volumes\":");
                 putstr(&b, data_result, strlen(data_result));
                 puts_(&b, "}}}");
                 answer(fd, &b);
             }
+#ifndef ORCHARD_SLOT
         } else if (!strcmp(name, "prepare")) {
             // Mounts every volume read-only, starts the Secure Enclave with
             // the device's own firmware, mounts again what needed it.
@@ -960,6 +1288,7 @@ static void serve(int fd) {
                 puts_(&b, "}}");
                 answer(fd, &b);
             }
+#endif
         } else if (!strcmp(name, "exec")) {
             // {"exec": {"argv": [...], "timeout": seconds}}: output and status.
             static char store[64 << 10];
@@ -1026,6 +1355,7 @@ static void serve(int fd) {
                 if (f >= 0) close(f);
                 free(bytes);
             }
+#ifndef ORCHARD_SLOT
         } else if (!strcmp(name, "spacemap")) {
             static layout l;
             buf map = {0};
@@ -1062,6 +1392,7 @@ static void serve(int fd) {
                      (long long)after.capacity, (long long)after.allocated);
                 answer(fd, &b);
             }
+#endif
 #ifndef ORCHARD_TEST
         } else if (!strcmp(name, "usb")) {
             // {"usb": {"type": "", "serial": "", "force": 0, "cycle": 0}}: the USB
@@ -1074,11 +1405,29 @@ static void serve(int fd) {
             answer(fd, &b);
 #endif
         } else if (!strcmp(name, "split")) {
-            fail(fd, "Resizing from the restore ramdisk is not in this build yet; the layout and checks are.");
+#if defined(ORCHARD_TEST) || defined(ORCHARD_SLOT)
+            fail(fd, "The split's program is not on the device yet.");
+#else
+            char why[256];
+            if (split_start(line, why, sizeof why)) fail(fd, why);
+            else {
+                puts_(&b, "{\"ok\":");
+                operation_json(&b);
+                puts_(&b, "}");
+                answer(fd, &b);
+            }
+#endif
         } else if (!strcmp(name, "restart")) {
             puts_(&b, "{\"ok\":{}}");
             answer(fd, &b);
             say("restarting");
+#ifndef ORCHARD_TEST
+            for (int i = 2; i <= 7; i++) {
+                char at[64];
+                snprintf(at, sizeof at, "%s/mnt%d", base, i);
+                unmount(at, MNT_FORCE);
+            }
+#endif
             sync();
             reboot(0);
         } else {
@@ -1213,10 +1562,20 @@ static void serve_console(void) {
 }
 #endif
 
-int main(void) {
+// The full program, where the computer has put it: the one inside Apple's
+// ramdisk has to fit the file it replaces there, so it hands each
+// connection to this one, which has the split too.
+#define FULL "/mnt10/bin/orchard-ramdisk"
+
+int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &started);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);  // children are reaped by the kernel
+    if (argc > 1 && !strcmp(argv[1], "--serve")) {
+        read_token();
+        serve(3);
+        return 0;
+    }
     int first = getpid() == 1;
 #ifndef ORCHARD_TEST
     if (first) first_process();
@@ -1288,6 +1647,13 @@ int main(void) {
             // kernel (a mount of a volume without its keys) blocks only it.
             pid_t child = fork();
             if (child == 0) {
+#ifdef ORCHARD_SLOT
+                if (!access(FULL, X_OK) && dup2(c, 3) == 3) {
+                    setenv("ORCHARD_TOKEN", token, 1);
+                    execl(FULL, FULL, "--serve", NULL);
+                    say("%s did not start: %s", FULL, strerror(errno));
+                }
+#endif
                 serve(c);
                 _exit(0);
             }
