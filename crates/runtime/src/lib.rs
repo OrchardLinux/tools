@@ -200,55 +200,28 @@ pub fn layout(product: &str) -> (Model, Sequence) {
     }
 }
 
-/// The one device a run is for. An automatically selected port is only
-/// binding until that device tells us its ECID.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Only {
-    Named { ecid: Option<String>, location: Option<String> },
-    InitialPort(String),
-    LearnedEcid(String),
+/// The one device a run is for, named by the person: its ECID, the USB port
+/// it is at, or both. Other connected devices are outside this run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Only {
+    pub ecid: Option<String>,
+    pub location: Option<String>,
 }
 
 impl Only {
     pub(crate) fn at_requested_port(&self, usb: &orchard_usb::Device) -> bool {
-        match self {
-            Self::Named { location, .. } => location.as_deref().is_none_or(|at| usb.location == at),
-            Self::InitialPort(at) => usb.location == *at,
-            Self::LearnedEcid(_) => true,
-        }
+        self.location.as_deref().is_none_or(|location| usb.location == location)
     }
 
-    pub(crate) fn needs_ecid(&self) -> bool {
-        matches!(self, Self::Named { ecid: Some(_), .. } | Self::LearnedEcid(_))
-    }
-
+    /// Whether a listed device is the named one; `ecid` is what is known of
+    /// its ECID. A device that has not told its ECID yet is not it yet.
     pub fn is(&self, usb: &orchard_usb::Device, ecid: Option<&str>) -> bool {
-        self.at_requested_port(usb) && match self {
-            Self::Named { ecid: Some(wanted), .. } => ecid.is_some_and(|known| orchard_usb::ecid_named(known, wanted)),
-            Self::LearnedEcid(wanted) => ecid.is_some_and(|known| orchard_usb::ecid_key(known) == *wanted),
-            Self::Named { ecid: None, .. } | Self::InitialPort(_) => true,
-        }
-    }
-
-    pub(crate) fn observe(&mut self, devices: &[orchard_usb::Device], watcher: &Watcher, last_port: &mut Option<String>) {
-        if let Some((device, ecid)) = devices.iter().find_map(|device| {
-            let ecid = watcher.ecid(device)?;
-            self.is(device, Some(&ecid)).then_some((device, ecid))
-        }) {
-            if matches!(self, Self::InitialPort(_)) {
-                *self = Self::LearnedEcid(orchard_usb::ecid_key(&ecid));
-            }
-            if last_port.as_deref() != Some(&device.location) {
-                *last_port = Some(device.location.clone());
-            }
-        }
-    }
-
-    pub(crate) fn includes(&self, usb: &orchard_usb::Device, ecid: Option<&str>, last_port: Option<&str>) -> bool {
-        self.is(usb, ecid) || (ecid.is_none()
-            && last_port == Some(usb.location.as_str())
-            && (!matches!(self, Self::LearnedEcid(_))
-                || matches!(usb.mode, orchard_usb::Mode::Linux | orchard_usb::Mode::M1n1 | orchard_usb::Mode::Pongo)))
+        let named = match self.ecid.as_deref() {
+            // Typed in hex, or in decimal as ideviceinfo prints it.
+            Some(wanted) => ecid.is_some_and(|known| orchard_usb::ecid_named(known, wanted)),
+            None => true,
+        };
+        self.at_requested_port(usb) && named
     }
 }
 
@@ -555,7 +528,7 @@ mod tests {
     fn a_named_device_is_told_by_its_ecid_or_its_port() {
         let device = usb_at(orchard_usb::Mode::Dfu, "CPID:8010 BDID:0C ECID:00000000000000AB", "0x1100000");
         let ecid = device.identity.ecid.clone();
-        let only = |ecid: Option<&str>, location: Option<&str>| Only::Named { ecid: ecid.map(str::to_owned), location: location.map(str::to_owned) };
+        let only = |ecid: Option<&str>, location: Option<&str>| Only { ecid: ecid.map(str::to_owned), location: location.map(str::to_owned) };
         assert!(only(Some("0xab"), None).is(&device, ecid.as_deref()));
         assert!(!only(Some("ac"), None).is(&device, ecid.as_deref()));
         // Running iOS before it said who it is: not it yet.
@@ -565,48 +538,7 @@ mod tests {
         assert!(!only(Some("ab"), Some("0x1200000")).is(&device, ecid.as_deref()));
         let other_port = usb_at(orchard_usb::Mode::Normal, "", "0x2100000");
         assert!(!only(None, Some("0x100000")).at_requested_port(&other_port));
-    }
-
-    #[test]
-    fn automatic_selection_follows_the_same_device_to_a_new_usb_port() {
-        let udid = "0123456789abcdef0123456789abcdef01234567";
-        let normal = usb_at(orchard_usb::Mode::Normal, udid, "2-1");
-        let returning = usb_at(orchard_usb::Mode::Dfu, "ECID:0000000000001234", "2-2");
-        let other = usb_at(orchard_usb::Mode::Dfu, "ECID:00000000000004d2", "2-1");
-        let proxy = usb_at(orchard_usb::Mode::M1n1, "", "2-2");
-        let mut watcher = Watcher::default();
-        let mut only = Only::InitialPort(normal.location.clone());
-        let mut last_port = None;
-        let included = |only: &Only, device: &orchard_usb::Device, watcher: &Watcher, last_port: Option<&str>| {
-            only.includes(device, watcher.ecid(device).as_deref(), last_port)
-        };
-
-        only.observe(&[normal.clone(), returning.clone()], &watcher, &mut last_port);
-        assert!(included(&only, &normal, &watcher, last_port.as_deref()));
-        assert!(!included(&only, &returning, &watcher, last_port.as_deref()));
-
-        watcher.learn(udid, lockdown::Answers { ecid: Some("1234".into()), ..Default::default() });
-        only.observe(&[normal], &watcher, &mut last_port);
-        only.observe(&[], &watcher, &mut last_port);
-        let unknown = usb_at(orchard_usb::Mode::Normal, "1111111111111111111111111111111111111111", "2-1");
-        assert!(!included(&only, &unknown, &watcher, last_port.as_deref()));
-        let listing = [other, returning];
-        only.observe(&listing, &watcher, &mut last_port);
-        assert!(!included(&only, &listing[0], &watcher, last_port.as_deref()));
-        assert!(included(&only, &listing[1], &watcher, last_port.as_deref()));
-        assert!(included(&only, &proxy, &watcher, last_port.as_deref()));
-    }
-
-    #[test]
-    fn an_explicit_port_stays_fixed_after_learning_an_ecid() {
-        let here = usb_at(orchard_usb::Mode::Dfu, "ECID:ab", "2-1");
-        let moved = usb_at(orchard_usb::Mode::Dfu, "ECID:ab", "2-2");
-        let mut only = Only::Named { ecid: None, location: Some(here.location.clone()) };
-        let mut last_port = None;
-        let watcher = Watcher::default();
-        only.observe(&[here], &watcher, &mut last_port);
-        only.observe(std::slice::from_ref(&moved), &watcher, &mut last_port);
-        assert!(!only.includes(&moved, watcher.ecid(&moved).as_deref(), last_port.as_deref()));
+        assert!(Only::default().is(&device, None));
     }
 
     #[test]
@@ -762,7 +694,7 @@ mod tests {
     #[test]
     fn a_named_ecid_may_be_typed_in_decimal() {
         // Made up: 0x5f6e7d8c9b, as ideviceinfo prints it.
-        let only = Only::Named { ecid: Some("409875614875".into()), location: None };
+        let only = Only { ecid: Some("409875614875".into()), location: None };
         let phone = usb(orchard_usb::Mode::Normal, "2222222222222222222222222222222222222222");
         assert!(only.is(&phone, Some("0000005f6e7d8c9b")));
         assert!(!only.is(&phone, Some("0000005f6e7d8c9c")));
@@ -826,6 +758,26 @@ mod tests {
         assert_eq!(others(&w, std::slice::from_ref(&modern)), 1);
         // Plugged in mid-run, while the iPad runs Pongo.
         assert_eq!(others(&w, &[pongo, phone]), 1);
+    }
+
+    /// A launch that names no device runs its flow as an install does: the
+    /// device is its target by its ECID, so it is still the one when it comes
+    /// back at another USB port (kDFU from iOS, a restart), and another device
+    /// at its first port is not.
+    #[test]
+    fn a_launch_follows_its_device_to_another_port() {
+        let id = DeviceId(ecid_key("1234"));
+        let mut w = Watcher::default();
+        let udid = "0123456789abcdef0123456789abcdef01234567";
+        w.learn(udid, lockdown::Answers { ecid: Some("1234".into()), ..Default::default() });
+        let ios = usb_at(orchard_usb::Mode::Normal, udid, "2-1");
+        let kdfu = usb_at(orchard_usb::Mode::Dfu, "CPID:8942 ECID:0000000000001234", "2-2");
+        let stranger = usb_at(orchard_usb::Mode::Dfu, "CPID:8942 ECID:00000000000004D2", "2-1");
+        assert!(w.is_target(&ios, &id));
+        assert!(w.is_target(&kdfu, &id));
+        assert!(w.others(std::slice::from_ref(&kdfu), Some(&id)).is_empty());
+        assert!(!w.is_target(&stranger, &id));
+        assert_eq!(w.others(&[kdfu, stranger], Some(&id)).len(), 1);
     }
 
     #[test]

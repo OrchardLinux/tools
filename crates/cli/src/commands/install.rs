@@ -12,7 +12,6 @@ use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMo
 use orchard_runtime::disk_file::{Clash, DiskFile};
 use orchard_runtime::driver::{self, Observer, Options};
 use orchard_runtime::release::{Platform, Receipt};
-use orchard_runtime::Only;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -1185,7 +1184,7 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options, automatic: Option<Only>) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -1210,11 +1209,11 @@ fn start(app: App, global: &Global, index: Option<String>, system: Option<(Strin
     if let Some(cache) = &global.cache {
         options.cache = cache.clone();
     }
+    // --ecid, --location: the one device this run is for.
     let device = &global.device;
-    options.only = automatic.or_else(|| {
-        (device.ecid.is_some() || device.location.is_some())
-            .then(|| Only::Named { ecid: device.ecid.clone(), location: device.location.clone() })
-    });
+    if device.ecid.is_some() || device.location.is_some() {
+        options.only = Some(orchard_runtime::Only { ecid: device.ecid.clone(), location: device.location.clone() });
+    }
     options.live = true;
     let started = if demo { driver::start_demo(options, Relay(tx)) } else { driver::start(options, Relay(tx)) };
     started.map(|h| (h, rx)).map_err(|e| e.to_string())
@@ -2187,7 +2186,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first, None) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -3676,8 +3675,12 @@ fn usb_line(d: &orchard_usb::Device) -> String {
 }
 
 /// Before any device is touched or held: the one Apple device a launch
-/// that names none is for. The port identifies it until it tells us its
-/// ECID. With several on USB the run ends at once, touching none: it can't
+/// that names none is for. Its port names it only for what runs before the
+/// flow (a system of ours already running there); the flow then follows it
+/// as an install does, by its ECID once it has told it, so a device that
+/// comes back at another USB port (kDFU, a restart) is still the one, and
+/// another Apple device that shows up stops the run until it is gone. With
+/// several on USB the run ends at once, touching none and holding none: it can't
 /// know which is meant, and one that left USB for a moment (restarting, or
 /// worked on by other work) must not make another the only one.
 /// Ok(None): USB can't be listed here; the flow says why.
@@ -3747,8 +3750,10 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         return finish(&mut out, Exit::Usage, "usage", &e);
     }
     out.term.line(vec![s("Orchard", TITLE)]);
+    // No device named: the one on USB, found before any is touched. Its
+    // port names it for the checks before the flow.
+    let named = global;
     let pinned;
-    let mut automatic = None;
     let global = if args.demo || global.device.ecid.is_some() || global.device.location.is_some() {
         global
     } else {
@@ -3766,7 +3771,6 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                 out.term.live(None);
                 out.muted(format!("One device is connected (at {location}): this run works on it alone."));
                 out.event(json!({"event": "device", "location": location}));
-                automatic = Some(Only::InitialPort(location.clone()));
                 pinned = Global {
                     json: global.json,
                     data: global.data.clone(),
@@ -3795,7 +3799,12 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     }
     catch_interrupts();
     let restart_linux = restarts_linux(args);
-    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, ..Default::default() }, automatic) {
+    // The flow: only what the person named (--ecid, --location), never the
+    // port the lone device was found at. With none named the driver follows
+    // the device as an install's does (its target, by its ECID across USB
+    // ports), so a device that comes back elsewhere is not left behind.
+    let global = named;
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -3984,7 +3993,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, ..Default::default() }, None) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));

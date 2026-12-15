@@ -11,9 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
-- `orchard launch` follows an automatically selected device by its ECID
-  when it reappears at a different USB location, instead of waiting at the
-  old location until the kDFU timeout. `--location` still pins a USB location.
+- `orchard launch` without `--ecid` or `--location` follows its device as
+  `orchard install` does: when the device comes back at another USB port
+  (kDFU from iOS, a restart), the launch goes on there instead of waiting at
+  the old port until the kDFU timeout. `--location` still pins a USB port.
 
 ### Installer and launcher
 
