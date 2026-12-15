@@ -855,7 +855,13 @@ static void prepare(int part_index) {
 static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 
-static void operation_path(char *out, size_t max, const char *ext) { snprintf(out, max, "%s/operation.%s", ram_dir, ext); }
+static void operation_path(char *out, size_t max, const char *ext) {
+#ifdef ORCHARD_TEST
+    snprintf(out, max, "%s.operation.%s", DISK, ext);
+#else
+    snprintf(out, max, "%s/operation.%s", ram_dir, ext);
+#endif
+}
 
 // The engine's `Operation`, the parts the installer reads (dates as seconds
 // since 2001).
@@ -1025,6 +1031,8 @@ static int ready(int part_index, char *why, size_t max) {
     return 0;
 }
 
+#endif
+#ifndef ORCHARD_SLOT
 // The GPT with the container's partition ending where the container now
 // ends, and without the entries of `gone`: the backup first, then the
 // primary, then read again. 0, or why not in `why`.
@@ -1087,8 +1095,9 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
     long long before = l->capacity;
     operation_write("running", NULL, bytes, before, before);
     const part *a = &l->parts[l->apfs];
-    if (ready(a->index, why, sizeof why)) { operation_write("stopped", why, bytes, before, before); return; }
     static layout now;
+#ifndef ORCHARD_TEST
+    if (ready(a->index, why, sizeof why)) { operation_write("stopped", why, bytes, before, before); return; }
     if (bytes < l->capacity) {
         char bsd[32];
         snprintf(bsd, sizeof bsd, "%ss%d", disk, a->index);
@@ -1104,6 +1113,9 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
             return;
         }
     }
+#else
+    (void)a;
+#endif
     if (gpt_write(l, bytes, gone, ngone, why, sizeof why) || inspect(&now, 0)) {
         operation_write("stopped", why[0] ? why : now.issue, bytes, before, bytes);
         return;
@@ -1405,7 +1417,7 @@ static void serve(int fd) {
             answer(fd, &b);
 #endif
         } else if (!strcmp(name, "split")) {
-#if defined(ORCHARD_TEST) || defined(ORCHARD_SLOT)
+#ifdef ORCHARD_SLOT
             fail(fd, "The split's program is not on the device yet.");
 #else
             char why[256];

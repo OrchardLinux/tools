@@ -533,7 +533,7 @@ impl<O: Observer> Driver<O> {
                                 .and_then(|companion| crate::access_checkra1n::companion(&executor, &soc, ecid.as_deref(), &companion.helper, &token, orchard_flow::system_name()));
                             match (started, device) {
                                 (Ok(session), Some(device)) => {
-                                    let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token });
+                                    let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token, port: companion::PORT });
                                     *slot.lock().expect("checkra1n") = Some(session);
                                 }
                                 (Ok(_), None) => {}
@@ -620,7 +620,7 @@ impl<O: Observer> Driver<O> {
                         };
                         let _ = events.send(match crate::helper_app::install(&executor, &udid, host, &say) {
                             crate::helper_app::Outcome::Installed { token } => {
-                                let _ = jobs.send(CompanionJob::Attach { udid, device, token });
+                                let _ = jobs.send(CompanionJob::Attach { udid, device, token, port: companion::PORT });
                                 Event::HelperInstalled
                             }
                             crate::helper_app::Outcome::NeedsSignIn => Event::HelperNeedsSignIn,
@@ -1007,7 +1007,7 @@ impl<O: Observer> Driver<O> {
                                     let _ = self.events.send(Event::SplitChecked(orchard_flow::SplitCheck::Unknown { helper: false }));
                                 }
                                 if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
-                                    let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token });
+                                    let _ = self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: companion::PORT });
                                 }
                             }
                             if let (true, Event::Attached { device, mode: UsbMode::Install }) = (installer, &event) {

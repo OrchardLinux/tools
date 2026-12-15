@@ -446,7 +446,9 @@ impl Client {
 
 pub enum Job {
     /// The device runs iPadOS: connect to its companion.
-    Attach { udid: String, device: Device, token: String },
+    /// `port` is the companion's own ([`PORT`]), or the one our program in
+    /// Apple's restore ramdisk answers on.
+    Attach { udid: String, device: Device, token: String, port: u16 },
     /// Split, leaving `omarchy_gb` for Omarchy A.
     Split { omarchy_gb: u32 },
     /// Continue a split a restart interrupted, at exactly this container
@@ -475,6 +477,7 @@ struct Target {
     udid: String,
     device: Device,
     token: String,
+    port: u16,
 }
 
 /// A live connection and what it knows.
@@ -551,14 +554,14 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         match job {
-            Some(Job::Attach { udid, device, token }) => {
+            Some(Job::Attach { udid, device, token, port }) => {
                 // The same iPad again (USB noticed it twice): keep the connection.
                 let same = target.as_ref().is_some_and(|t| t.udid == udid && t.token == token);
                 if !(same && session.is_some()) {
                     if !same {
                         announced = false;
                     }
-                    target = Some(Target { udid, device, token });
+                    target = Some(Target { udid, device, token, port });
                     session = None;
                     next_try = Instant::now();
                 }
@@ -872,7 +875,7 @@ enum Opened {
 /// One connection attempt: checks it is the user's device and reads the
 /// layout.
 fn open(socket: &Path, t: &Target) -> Result<Opened> {
-    let (mut client, hello) = match Client::connect(socket, &t.udid, &t.token) {
+    let (mut client, hello) = match Client::connect_port(socket, &t.udid, t.port, &t.token) {
         Ok(c) => c,
         Err(e) => return Ok(Opened::NotYet(e.to_string())),
     };
