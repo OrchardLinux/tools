@@ -128,9 +128,14 @@ user the install let this computer sign in as (`--user`, `--host` as for
 Without one (a script, `--json`), give it with `--password-file FILE`
 (`-` for stdin), never on the command line; if sudo refuses, its reason is
 in the error. Its entry, `dev-TOKEN-RELEASE`, titled the system's title and a
-short word from the kernel's own release part (`Omarchy A dev-flip2`), takes the system's own initrd
-and device tree unless `--initrd` or `--dtb` give others, and the system's
-kernel arguments with `--options ARGS` after them. The device tree keeps
+short word from the kernel's own release part (`Omarchy A dev-flip2`), takes the system's own device
+tree unless `--dtb` gives another, and the system's kernel arguments with
+`--options ARGS` after them. Its initrd is the one `--initrd` gives, or else
+made from the system's own: the same BusyBox and init, with the storage and
+USB modules it loads taken from `--modules` (they must match the kernel). A
+kernel that has the root's storage driver neither as a module nor built in
+gets no entry, and the error says which driver; the system's own initrd is
+never reused, since it holds only its own kernel's modules. The device tree keeps
 the board's file name (`t8010-j71b.dtb`), whichever file `--dtb` names, and
 the entry is checked against m1n1's rules before `kernel add` reports it,
 so `orchard launch --entry` finds it. The system's own entry stays the

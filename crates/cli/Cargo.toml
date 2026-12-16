@@ -31,3 +31,4 @@ toml.workspace = true
 sha2.workspace = true
 unicode-width.workspace = true
 tempfile.workspace = true
+flate2.workspace = true
