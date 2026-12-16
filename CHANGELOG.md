@@ -11,6 +11,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard run` boots the iPad 4 (A6X) from DFU: its iBEC cannot take the
+  generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
+  sends the iBEC with the signature patch and without the APTicket bypass when
+  the ticket-check cannot be patched, instead of failing the stage.
+
 - `orchard install` and `orchard launch` stop at once when another orchard
   already has the device, and say so on screen with who has it (its process
   number and command) and to wait for it to finish or stop it. Before, this
