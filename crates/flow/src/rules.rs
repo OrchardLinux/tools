@@ -99,11 +99,21 @@ pub struct Options {
     /// A device that enters kDFU from its own jailbroken iOS is taken there
     /// by the installer (kloader over SSH); off, the user does it.
     pub kloader: bool,
+    /// "Skip recovery", in the Options of a screen whose button restarts
+    /// the device into recovery mode: that button leads to the buttons'
+    /// steps into DFU mode straight from iOS instead. It belongs to that
+    /// one screen and goes when the screen does (`step`).
+    pub skip_recovery: bool,
+    /// Every restart into recovery mode waits on the round's screen for
+    /// Start, also after a button elsewhere: the command line, where
+    /// running the command is no press for it (it asks for Enter). Not a
+    /// choice in the Options; SetOptions keeps it.
+    pub wait_for_start: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false }
     }
 }
 

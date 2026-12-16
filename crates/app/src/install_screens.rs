@@ -593,9 +593,12 @@ pub fn whole_ipad_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHan
                 .w_full()
                 .flex()
                 .flex_row()
-                .justify_end()
+                .items_center()
                 .gap(px(10.))
                 .pt(px(4.))
+                // Skip recovery for Erase iPadOS (the start's Options).
+                .child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))
+                .child(div().flex_1())
                 .child(cancel)
                 .child(gated("erase-ipados", orchard_flow::for_device("Erase iPadOS"), approved, Event::UseWholeIpad, cx)),
         )
@@ -800,7 +803,7 @@ fn split_done(layout: Option<&Layout>, omarchy_gb: u32, cx: &mut Context<Install
             .child(heading(format!("Next, install {}", sys())))
             .child(paragraph(orchard_flow::for_device(&format!("Your iPad restarts and the installer walks you through the next steps to install {}.", sys())))),
     )
-    .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)))
+    .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))))
 }
 
 /// 8.16 / 8.17: the iPad restarted while the storage was being split. As
@@ -865,7 +868,7 @@ fn split_stopped(record: &orchard_flow::SplitRecord, cx: &mut Context<Installer>
     column()
         .child(header("The storage couldn't be split", orchard_flow::for_device(&text).to_owned(), RED))
         .children(record.step_text().map(|t| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(t)))
-        .child(row.child(div().when(offer, |d| d.ml(px(12.))).child(save_log_link(cx))))
+        .child(row.child(div().when(offer, |d| d.ml(px(12.))).child(save_log_link(cx))).when(offer, |r| r.child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx)))))
 }
 
 /// "Save log" as the designs' muted Link: opens the logs folder.
@@ -938,7 +941,9 @@ pub(crate) fn attempt_line(attempt: u32) -> Option<Div> {
 
 /// Rows 5 and 10: a round into DFU mode. The steps are up from the start;
 /// they wait for Start once the device is in recovery mode.
-fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orchard_flow::Again, run: Option<orchard_flow::recovery::Run>, seen: Option<orchard_flow::UsbMode>, cx: &mut Context<Installer>) -> Div {
+/// `awaits_start`: the device runs iOS (or Orchard Linux) and Start is
+/// what restarts it into recovery mode; nothing does before.
+fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orchard_flow::Again, run: Option<orchard_flow::recovery::Run>, seen: Option<orchard_flow::UsbMode>, awaits_start: bool, cx: &mut Context<Installer>) -> Div {
     use orchard_flow::recovery::{Phase, Run};
     use orchard_flow::{Again, UsbMode};
     // Why the start didn't work, in the tool's words (every real error shows).
@@ -958,7 +963,7 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
         })
     });
     // Where the installer can't restart the device, the user does.
-    let stuck = run.is_none() && seen.is_some_and(orchard_flow::rules::user_restarts);
+    let stuck = run.is_none() && !awaits_start && seen.is_some_and(orchard_flow::rules::user_restarts);
     let reason = if stuck {
         let steps = crate::screens::restart_steps(device);
         // A round that installs needs no iPadOS: DFU mode straight away is
@@ -997,8 +1002,9 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
         (_, Some(UsbMode::Install | UsbMode::Installed)) => "Linux",
         _ => "restarting",
     };
-    // On its way into recovery mode the steps can be read, not started.
-    let waits = run.is_none() && seen != Some(UsbMode::Dfu);
+    // Start sends a device running iOS into recovery mode; on its way there
+    // the steps can be read, not started.
+    let waits = run.is_none() && seen != Some(UsbMode::Dfu) && !awaits_start;
     let shown = run.unwrap_or(Run { device: device.clone(), phase: Phase::ready() });
     // A note belongs to the header: 12 px under the device's line, not a
     // block of its own with the column's 44 px around it.
@@ -1542,7 +1548,7 @@ fn install_failed(reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
         ))
         // What went wrong, in the device's or the installer's own words.
         .children(reason.map(|r| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(r.to_owned())))
-        .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)))
+        .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))))
 }
 
 /// Opens the logs folder in orchard's cache (the design's "Save log").
@@ -1715,7 +1721,14 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             split_interrupted(device, record, app_helper, installer.seconds(), cx).into_any_element()
         }
         State::SplitStopped { record, .. } => split_stopped(record, cx).into_any_element(),
-        State::DfuAgain { device, why, recovery, seen, .. } => dfu_again(installer, device, *why, recovery.clone(), *seen, cx).into_any_element(),
+        // Skip recovery: the buttons' steps straight from iOS (1.2), until
+        // DFU mode; recovery mode reached anyway gets its guided run.
+        State::DfuAgain { device, recovery: None, seen, by_hand: true, .. } if *seen != Some(orchard_flow::UsbMode::Dfu) => {
+            let at = seen.and_then(crate::screens::mode_word);
+            let links = div().w(px(440.)).mt(px(-20.)).flex().flex_row().child(crate::screens::trouble(cx));
+            column().child(crate::screens::dfu_header(device, at)).child(crate::recovery_screen::by_hand_steps(device.sequence)).child(links).into_any_element()
+        }
+        State::DfuAgain { device, why, recovery, seen, awaits_start, .. } => dfu_again(installer, device, *why, recovery.clone(), *seen, *awaits_start, cx).into_any_element(),
         State::CreateAccount { account, env, .. } => create_account(installer, account, env.is_some(), cx).into_any_element(),
         // The erase dialog (3.6) sits over the form: what was typed stays.
         State::ConfirmErase { account, .. } => create_account(installer, account, true, cx).into_any_element(),

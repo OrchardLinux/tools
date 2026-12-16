@@ -58,9 +58,9 @@ the release. Each file is checked before it is used.
    snapshot is renamed, the device restarts without it, the round into DFU
    mode and the start follow, and the run removes it without asking again.
    `--remove-snapshot` or `--yes` answer the question for scripts.
-3. **DFU mode.** To start the install system, orchard restarts the device
-   into recovery mode and guides it from there into DFU mode
-   ([DFU mode](#dfu-mode)).
+3. **DFU mode.** To start the install system, the device goes into DFU
+   mode: put it there with its buttons, or press Enter and orchard restarts
+   it into recovery mode and guides it from there ([DFU mode](#dfu-mode)).
 4. **Erasing.** Partitions after iPadOS are erased. They are listed, and the
    run goes on after a typed `yes`, or with `--yes`.
 5. **The account.** The user's password (8 characters or more) and the lock
@@ -209,8 +209,14 @@ instead: install Resize APFS from its package manager, make room there
 
 ## DFU mode
 
-- **In a terminal**: orchard restarts the device into recovery mode, and a
-  guided run takes it into DFU mode. Enter starts it; the lit step counts
+- **Nothing restarts the device into recovery mode by itself**: not the
+  command, not `--split`, not a start that failed, not the device showing
+  up in iOS again. Its DFU steps show, and the run waits for DFU mode
+  reached by hand, or for Enter, which restarts it into recovery mode.
+  `--yes` presses Enter once per round (not again after the restart didn't
+  go through).
+- **In a terminal**: after Enter, a guided run takes it from recovery mode
+  into DFU mode. Enter starts it; the lit step counts
   down while you hold the buttons, and orchard restarts the device at the
   right moment. Esc (or q) stops it until that restart has gone out. When
   the device comes back in recovery mode instead, the steps stand again.
@@ -220,9 +226,11 @@ instead: install Resize APFS from its package manager, make room there
   ([low-level.md](low-level.md#recovery)).
 - **Without a terminal** (stdin or stderr is piped or redirected): nobody
   can press Enter, so the DFU steps show, and the run waits for DFU mode
-  reached by hand. With `--json` the `recovery` events are written either
+  reached by hand (with `--yes`, the restart into recovery mode goes out
+  and it waits there for DFU mode by hand). With `--json` the `recovery` events are written either
   way ([reference.md](reference.md#install-and-launch)).
-- **A start that fails** asks for DFU mode again and tries again.
+- **A start that fails** asks for DFU mode again (by hand, or Enter) and
+  tries again.
 - `--wait SECONDS` also limits this wait.
 
 ## Which devices
