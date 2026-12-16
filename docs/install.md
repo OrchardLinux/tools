@@ -155,7 +155,9 @@ newer release is out.
 ## The helper that resizes
 
 `--access ROUTE` names how iPadOS is entered for the resize; without it the
-first route that fits the device and its version is taken.
+first route that fits the device and its version is taken. `--dopamine`,
+`--amethyst` and `--ramdisk` are short forms, as `orchard resize` has them;
+`--palera1n` and `--checkra1n` name the boot route here ([How the device is entered](#how-the-device-is-entered)).
 
 | Route | Is |
 | --- | --- |

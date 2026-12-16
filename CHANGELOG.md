@@ -43,7 +43,7 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   jailbreak, on A7 to A10 devices with iOS 12 or later: the new `ramdisk`
   route starts Apple's own restore system from DFU mode and shrinks iOS from
   there. It is experimental and taken only when chosen, in the installer's
-  options or with `orchard install --access ramdisk`; `orchard resize
+  options or with `orchard install --ramdisk`; `orchard resize
   --ramdisk` does the resize alone, with the size asked for or given with
   `--size`.
 
