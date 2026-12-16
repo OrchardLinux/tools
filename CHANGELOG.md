@@ -46,6 +46,20 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   options or with `orchard install --ramdisk`; `orchard resize
   --ramdisk` does the resize alone, with the size asked for or given with
   `--size`.
+  The resize runs on the device by itself and reports as it goes. A run
+  that ends meanwhile, or a pulled cable, doesn't stop it: started again,
+  the installer and `orchard resize --ramdisk` find the device still in
+  Apple's restore system and go on there. Ctrl-C during the resize asks once
+  more before it quits.
+- In the terminal, the split's size is chosen on a bar: the storage is shown
+  as one bar with a line for each part of it (what iPadOS uses and has free,
+  and each partition after it with its file system), and the new split on a
+  second bar whose handle the arrow keys move; a size can still be typed.
+- The terminal installer lays itself out for the terminal's width: text
+  wraps at words and keeps its indent, bars and lists shrink or stack, and a
+  line that is redrawn never wraps. Before, long lines were left to the
+  terminal, which broke them in the middle of words. A notice such as
+  "… is using your iPad" is said once, not at every step.
 
 ## [0.4.19] - 2026-12-15
 
