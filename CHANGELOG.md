@@ -25,9 +25,28 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   number and command) and to wait for it to finish or stop it. Before, this
   went only to the run log, and the run went on to restart the device into
   recovery mode and show the DFU steps, which could only fail.
+- `orchard install`, `orchard launch`, `orchard run` and `orchard dfu enter`
+  never restart a device into recovery mode by themselves any more: the DFU
+  steps show, and the restart goes out only after Enter (or once with
+  `orchard install --yes`). A device put into DFU mode by hand meanwhile is
+  taken. Without a terminal the run waits for DFU mode by hand. Before, the
+  restart went out a moment after the steps appeared, before anyone could
+  put the device into DFU mode themselves.
 
 ### Installer and launcher
 
+- The installer and launcher restart a device into recovery mode only when
+  a button for it is pressed (Continue, Skip, Start, Try again). A start
+  that didn't work, or the device showing up in iPadOS again during a round,
+  no longer restarts it by itself: "Put your iPad in DFU mode" waits for
+  Start, and a device put into DFU mode by hand meanwhile is taken. That one
+  Start also begins the guided steps once the device is in recovery mode.
+- "Skip recovery" in the Options of every screen whose button restarts the
+  device into recovery mode ("Next, make room", "Found your iPad", "Your
+  iPad is ready", "Erase iPadOS", Try again, and the launcher's): that button then shows
+  how to put the device into DFU mode with its buttons straight from iPadOS
+  instead (a device on the usbliter8 path waits for pwned DFU mode as
+  before). The choice holds for that screen only.
 - A device that another orchard already has is listed as in use, as one in
   DFU mode already was, and nothing is done to it until that orchard lets go;
   before, the installer and launcher took it up and restarted it into

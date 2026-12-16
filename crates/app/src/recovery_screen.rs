@@ -157,6 +157,15 @@ pub fn power_cord_steps() -> Div {
     table(recovery::power_cord_rows(), false, None, |row, _, _| row)
 }
 
+/// "Skip recovery": into DFU mode with the buttons straight from the
+/// device's own system (1.2's steps), nothing to start.
+pub fn by_hand_steps(sequence: orchard_flow::Sequence) -> Div {
+    table(recovery::by_hand_rows(sequence), false, None, |row, _, duration| match duration {
+        Some(d) => row.child(div().font_family(MONO).text_size(px(12.)).text_color(c(MUTED)).child(d)),
+        None => row,
+    })
+}
+
 /// Under the steps: the help link on the left, as on the other DFU screens,
 /// and on the right Stop until the restart, or the Options before Start.
 pub fn actions(run: &Run, options: Option<orchard_flow::rules::OptionsFor>, cx: &mut Context<Installer>) -> Div {

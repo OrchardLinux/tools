@@ -10,7 +10,7 @@ The boot ROM's DFU protocol.
 
 | Command | Does |
 | --- | --- |
-| `dfu enter` | brings the connected device into DFU mode, as `palera1n -D`: a device running iOS goes into recovery mode by itself, then the button steps follow for its model; it starts nothing there (`--wait SECONDS`). `orchard run` does the same first when the device isn't in DFU mode yet |
+| `dfu enter` | brings the connected device into DFU mode, as `palera1n -D`: a device running iOS shows its DFU steps and goes into recovery mode after Enter (DFU mode by hand counts too), then the button steps follow for its model; it starts nothing there (`--wait SECONDS`). `orchard run` does the same first when the device isn't in DFU mode yet |
 | `dfu status` | prints the DFU state and status |
 | `dfu clear-status` | clears an error status; the device returns to idle |
 | `dfu abort` | abandons a transfer in progress; the device returns to idle |
@@ -18,8 +18,8 @@ The boot ROM's DFU protocol.
 | `dfu reset` | resets the device's USB port |
 
 On a device running Orchard Linux (a RAM payload or an installed system),
-`dfu enter` restarts it into recovery mode and guides it on from there, as
-from iOS. The boot ROM only enters DFU mode from the buttons, but iBoot stops
+`dfu enter` restarts it into recovery mode after Enter and guides it on from
+there, as from iOS. The boot ROM only enters DFU mode from the buttons, but iBoot stops
 in recovery mode when its `auto-boot` setting is off: Orchard sets it off in
 the NVRAM on the device's storage (as root: the payload's serial console, or
 `sudo -n` over the system's SSH) and restarts it. It writes only an 8 KiB

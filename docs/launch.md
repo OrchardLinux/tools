@@ -42,8 +42,9 @@ the device's own boot partition and starts one.
   goes on from it when the m1n1 that runs can start the entry; otherwise it
   restarts the device into iOS and goes on from there.
 - **The installed system runs already**: a plain launch says so and ends
-  (status 0). With `--entry ID` or `--list` it restarts the system straight
-  into recovery mode, as `orchard dfu enter` does (iBoot's auto-boot off
+  (status 0). With `--entry ID` or `--list`, after Enter (the DFU steps
+  show meanwhile, and DFU mode by hand counts too), it restarts the system
+  straight into recovery mode, as `orchard dfu enter` does (iBoot's auto-boot off
   over SSH with `sudo -n`, then a restart), and goes on from there. Where
   that can't be done (no SSH, sudo wants a password, the kernel keeps
   iBoot's settings read-only) it says why, shows the button steps and goes

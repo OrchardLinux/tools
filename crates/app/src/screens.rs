@@ -1175,6 +1175,19 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
             dropdown("port-reset", view.port_reset_enabled, resets, cx),
         ));
     }
+    // Where this screen's button restarts the device into recovery mode:
+    // the buttons' steps into DFU mode straight from iOS instead. For this
+    // screen only (the flow drops it with the screen).
+    if installer.flow.offers_skip_recovery(installer.app) {
+        let on = options.skip_recovery;
+        let knob = div().w(px(14.)).h(px(14.)).rounded_full().bg(c(TEXT));
+        let mut toggle = div().id("skip-recovery").w(px(34.)).h(px(20.)).flex_none().rounded_full().px(px(3.)).flex().flex_row().items_center().bg(c(if on { BLUE } else { 0x3b4261 }));
+        toggle = if on { toggle.justify_end() } else { toggle.justify_start() };
+        let toggle = toggle.child(knob);
+        let next = Options { skip_recovery: !on, ..options.clone() };
+        let value = pressable(toggle.cursor_pointer(), link_ring, cx, move |this, _, _| this.send(Event::SetOptions(next.clone()))).into_any_element();
+        body = body.child(row("Skip recovery", None, true, value));
+    }
     if view.busy_cpu_shown {
         let on = options.busy_cpu;
         let knob = div().w(px(14.)).h(px(14.)).rounded_full().bg(c(TEXT));
