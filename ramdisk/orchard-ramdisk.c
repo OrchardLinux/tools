@@ -1167,13 +1167,46 @@ static int ready(int part_index, char *why, size_t max) {
 
 #endif
 #ifndef ORCHARD_SLOT
+#ifndef ORCHARD_TEST
+// The kernel refuses to open the whole disk for writing while a volume on
+// it is mounted ("Resource busy", J71b 2026-12-16): what ready() mounted is
+// unmounted again before the partition table is written. The Secure
+// Enclave keeps its storage volume open until it is told to let go.
+static void release_volumes(void) {
+    char at[64];
+    for (int i = 2; i <= 3; i++) {
+        snprintf(at, sizeof at, "%s/mnt%d", base, i);
+        if (unmount(at, 0) && errno != EINVAL && errno != ENOENT) say("unmount %s: %s", at, strerror(errno));
+    }
+    const char *shutdown[] = {"/usr/libexec/seputil", "--gigalocker-shutdown", NULL};
+    say("seputil --gigalocker-shutdown: %d", run(shutdown, 60));
+    for (int i = 6; i <= 7; i++) {
+        snprintf(at, sizeof at, "%s/mnt%d", base, i);
+        if (unmount(at, 0) && errno != EINVAL && errno != ENOENT) {
+            say("unmount %s: %s; forcing", at, strerror(errno));
+            if (unmount(at, MNT_FORCE)) say("unmount %s, forced: %s", at, strerror(errno));
+        }
+    }
+    sync();
+}
+#endif
+
 // The GPT with the container's partition ending where the container now
 // ends, and without the entries of `gone`: the backup first, then the
 // primary, then read again. 0, or why not in `why`.
 static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int ngone, char *why, size_t max) {
     uint32_t sector = l->sector;
     int fd = open(storage_path, O_RDWR);
-    if (fd < 0) { snprintf(why, max, "%s: %s", storage_path, strerror(errno)); return -1; }
+    if (fd < 0) {
+        // The raw device was refused: the block device of the same disk
+        // (/dev/rdiskN -> /dev/diskN) is another way to it.
+        char block_device[280] = "";
+        const char *raw = strstr(storage_path, "/rdisk");
+        if (raw) snprintf(block_device, sizeof block_device, "%.*s/%s", (int)(raw - storage_path), storage_path, raw + 2);
+        say("%s for writing: %s%s%s", storage_path, strerror(errno), block_device[0] ? "; trying " : "", block_device);
+        if (block_device[0]) fd = open(block_device, O_RDWR);
+    }
+    if (fd < 0) { snprintf(why, max, "The disk could not be opened to write the partition table: %s", strerror(errno)); return -1; }
     static uint8_t header[65536], backup[65536], table[128 * 128 + 65536], check[128 * 128 + 65536];
     int bad = readat(fd, header, sector, sector) || memcmp(header, "EFI PART", 8);
     uint32_t hsize = le32(header + 12), entries = le32(header + 80), esize = le32(header + 84);
@@ -1249,6 +1282,9 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
     }
 #else
     (void)a;
+#endif
+#ifndef ORCHARD_TEST
+    release_volumes();
 #endif
     if (gpt_write(l, bytes, gone, ngone, why, sizeof why) || inspect(&now, 0)) {
         operation_write("stopped", why[0] ? why : now.issue, bytes, before, bytes);
