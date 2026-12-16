@@ -54,7 +54,7 @@ pub struct InstallArgs {
     #[arg(long, num_args = 0..=1, value_name = "GB")]
     pub split: Option<Option<u32>>,
     /// Don't resize and don't ask: the system goes into the existing split
-    #[arg(long, conflicts_with = "split")]
+    #[arg(long, conflicts_with_all = ["split", "access", "dopamine", "amethyst", "ramdisk"])]
     pub no_split: bool,
     /// iPadOS 12 to 14: remove its system snapshot without asking (restarting
     /// first where iPadOS runs from it); asked when not given
@@ -2647,6 +2647,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         None if kdfu => false,
                         None if args.split.is_some() => true,
                         None if args.no_split || !out.term.tty => false,
+                        // A route named for the resize answers the question:
+                        // it is only there to split. The split screen still
+                        // asks for the size and what it erases; a run without
+                        // a terminal takes --split as its consent, as before.
+                        None if args.access_route().is_some() => true,
                         None => {
                             out.term.blank();
                             out.heading("Next, make room", None);

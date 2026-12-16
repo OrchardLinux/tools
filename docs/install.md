@@ -155,7 +155,9 @@ newer release is out.
 ## The helper that resizes
 
 `--access ROUTE` names how iPadOS is entered for the resize; without it the
-first route that fits the device and its version is taken. `--dopamine`,
+first route that fits the device and its version is taken. Naming a route also
+answers "Next, make room": the run goes to the split screen without asking
+whether to split. `--dopamine`,
 `--amethyst` and `--ramdisk` are short forms, as `orchard resize` has them;
 `--palera1n` and `--checkra1n` name the boot route here ([How the device is entered](#how-the-device-is-entered)).
 
