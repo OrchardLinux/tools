@@ -27,6 +27,8 @@ pub struct Answers {
     pub version: Option<String>,
     /// Its build, e.g. 21H216.
     pub build: Option<String>,
+    /// Whether a passcode is set (`PasswordProtected`).
+    pub password_protected: Option<bool>,
 }
 
 fn request<S: Read + Write>(stream: &mut S, body: Dictionary) -> Result<Dictionary> {
@@ -91,7 +93,8 @@ pub fn ask(socket: &Path, udid: &str) -> Result<Answers> {
     let ecid = get(&mut stream, "UniqueChipID")?.and_then(|v| v.as_unsigned_integer()).map(|n| format!("{n:x}"));
     let version = get(&mut stream, "ProductVersion")?.and_then(|v| v.as_string().map(str::to_owned));
     let build = get(&mut stream, "BuildVersion")?.and_then(|v| v.as_string().map(str::to_owned));
-    Ok(Answers { ecid, product, version, build })
+    let password_protected = get(&mut stream, "PasswordProtected")?.and_then(|v| v.as_boolean());
+    Ok(Answers { ecid, product, version, build, password_protected })
 }
 
 /// The device's own certificate, as the pair record has it, is the one it
@@ -308,6 +311,7 @@ mod tests {
                 match (m.get("Request").and_then(Value::as_string), m.get("Key").and_then(Value::as_string)) {
                     (Some("QueryType"), _) => drop(reply.insert("Type".into(), "com.apple.mobile.lockdown".into())),
                     (Some("GetValue"), Some("ProductType")) => drop(reply.insert("Value".into(), "iPad7,5".into())),
+                    (Some("GetValue"), Some("PasswordProtected")) => drop(reply.insert("Value".into(), true.into())),
                     _ => drop(reply.insert("Error".into(), "GetProhibited".into())),
                 }
                 write(&mut device, reply);
@@ -323,6 +327,7 @@ mod tests {
         query.insert("Request".into(), "QueryType".into());
         assert_eq!(request(&mut host, query).unwrap().get("Type").and_then(Value::as_string), Some("com.apple.mobile.lockdown"));
         assert_eq!(get(&mut host, "ProductType").unwrap().and_then(|v| v.as_string().map(str::to_owned)).as_deref(), Some("iPad7,5"));
+        assert_eq!(get(&mut host, "PasswordProtected").unwrap().and_then(|v| v.as_boolean()), Some(true));
         assert!(get(&mut host, "UniqueChipID").unwrap().is_none());
     }
 }

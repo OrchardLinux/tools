@@ -81,6 +81,8 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
         os: OsVersion::Unknown,
         routes: routes_of(catalog, board),
         arm: catalog.chip(board.chip).is_ok_and(|chip| chip.architecture == "arm"),
+        a11: catalog.chip(board.chip).is_ok_and(|chip| chip.soc == "t8015"),
+        passcode: None,
     }
 }
 
@@ -273,6 +275,8 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
             os: OsVersion::Unknown,
             routes: Routes::default(),
             arm: false,
+            a11: false,
+            passcode: None,
         },
     };
     Some(Seen { device, mode })
@@ -495,12 +499,18 @@ impl Watcher {
         }
         for usb in normal {
             if let Some(mut device) = self.normal_owner(catalog, usb, listing, &now) {
-                // Only a device running iOS says which version it runs.
-                let told = usb.identity.udid.as_deref().and_then(|u| self.told.get(u)).and_then(|t| t.version.as_deref()).and_then(Version::parse);
-                if let Some(version) = told {
+                // Only a device running iOS says which version it runs and whether a passcode is set.
+                let told = usb.identity.udid.as_deref().and_then(|u| self.told.get(u));
+                if let Some(version) = told.and_then(|t| t.version.as_deref()).and_then(Version::parse) {
                     device.os = OsVersion::Exact(version);
                     if let Some(known) = self.known.get_mut(&device.id) {
                         known.os = device.os;
+                    }
+                }
+                if let Some(passcode) = told.and_then(|t| t.password_protected) {
+                    device.passcode = Some(passcode);
+                    if let Some(known) = self.known.get_mut(&device.id) {
+                        known.passcode = device.passcode;
                     }
                 }
                 self.locations.insert(device.id.clone(), usb.location.clone());
@@ -522,7 +532,11 @@ impl Watcher {
             }
         }
         for (id, seen) in &now {
-            if self.present.get(id).map(|s| s.mode) != Some(seen.mode) {
+            let changed = match self.present.get(id) {
+                None => true,
+                Some(prev) => prev.mode != seen.mode || (seen.mode == UsbMode::Normal && prev.device.passcode != seen.device.passcode),
+            };
+            if changed {
                 events.push(Event::Attached { device: seen.device.clone(), mode: seen.mode });
             }
         }
@@ -648,6 +662,8 @@ mod tests {
                 os: OsVersion::Unknown,
                 routes: Routes::default(),
                 arm: false,
+                a11: false,
+                passcode: None,
             },
             mode,
         }

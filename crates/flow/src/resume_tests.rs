@@ -15,6 +15,8 @@ fn ipad(version: &str) -> Device {
         support: Support::Supported,
         os: OsVersion::Exact(v(version)),
         arm: false,
+        a11: false,
+        passcode: None,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },

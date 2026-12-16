@@ -12,6 +12,8 @@ fn ipad6() -> Device {
         os: OsVersion::Unknown,
         routes: a10(),
         arm: false,
+        a11: false,
+        passcode: None,
     }
 }
 
@@ -44,6 +46,8 @@ fn xr() -> Device {
         sequence: Sequence::VolumeSequence,
         support: Support::Supported,
         arm: false,
+        a11: false,
+        passcode: None,
         os: OsVersion::Unknown,
         routes: Routes {
             access: vec![Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }],
@@ -1573,7 +1577,7 @@ fn a_release_states_the_space_it_needs() {
 
 #[test]
 fn between_the_minimum_and_the_recommendation_the_split_goes_on() {
-    let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+    let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
     let omarchy = crate::Space::of(Some(6_000_000_000), Some(16_000_000_000));
     let flow = Flow { state: State::WaitingForIpados { device: device.clone(), slow: false }, ..Flow::new() };
     // Before the release is read, 8 GB is no room.
@@ -2810,6 +2814,8 @@ fn n42() -> Device {
         os: OsVersion::Exact(Version(8, 4, 1)),
         routes: Routes { access: vec![], boot: vec![Start::Ibss], kdfu: true },
         arm: true,
+        a11: false,
+        passcode: None,
     }
 }
 
@@ -3478,4 +3484,61 @@ fn erase_ipados_offers_skip_recovery_in_its_options() {
     // Cancel closes the dialog, and the choice with it.
     let (s, _) = step(app, flow, Event::Cancel);
     assert!(!s.confirming_whole && !s.options.skip_recovery);
+}
+
+#[test]
+fn a11_with_passcode_prefers_dopamine_and_blocks_palera1n_before_dfu() {
+    use rules::{default_helper, found, helper, passcode_blocks_palera1n, passcode_message, Next, Options, OptionsFor};
+    let a11 = Device {
+        id: DeviceId("0xA11".into()),
+        board: "d221".into(),
+        name: "iPhone X".into(),
+        model: Model::IphoneNoHome,
+        sequence: Sequence::VolumeSequence,
+        a11: true,
+        passcode: Some(true),
+        ..on(ipad6(), "16.7.10")
+    };
+    let plain = Options::default();
+    // Dopamine fits on 16.7.10 and keeps the passcode, so it becomes the default on A11.
+    assert_eq!(default_helper(&a11), Some(Helper::Dopamine));
+    assert_eq!(helper(&plain, &a11), Some(Helper::Dopamine));
+    assert!(!passcode_blocks_palera1n(&plain, &a11));
+    assert_eq!(found(App::Installer, &plain, &a11, UsbMode::Normal, false).next, Next::RoomWithHelperApp);
+
+    // Explicitly choosing palera1n on A11 with a passcode blocks Continue before DFU.
+    let palera1n = Options { helper: Some(Helper::Palera1n), ..plain.clone() };
+    assert!(passcode_blocks_palera1n(&palera1n, &a11));
+    let view = found(App::Installer, &palera1n, &a11, UsbMode::Normal, false);
+    assert_eq!((view.next, view.can_continue, view.can_skip, view.options), (Next::PasscodeBlocksPalera1n, false, true, Some(OptionsFor::Helper)));
+    assert!(passcode_message(&a11).contains("since the last restore"));
+
+    // iOS 15 omits the iOS 16+ restore sentence.
+    let a11_ios15 = on(a11.clone(), "15.8.3");
+    assert!(passcode_message(&a11_ios15).contains("Face ID / Touch ID & Passcode"));
+    assert!(!passcode_message(&a11_ios15).contains("since the last restore"));
+
+    // Turning off the passcode restores palera1n as default and unblocks Continue.
+    let no_passcode = Device { passcode: Some(false), ..a11.clone() };
+    assert_eq!(default_helper(&no_passcode), Some(Helper::Palera1n));
+    assert!(!passcode_blocks_palera1n(&palera1n, &no_passcode));
+    assert!(found(App::Installer, &palera1n, &no_passcode, UsbMode::Normal, false).can_continue);
+
+    // Non-A11 chips are completely unchanged even with a passcode set.
+    let a10_passcode = Device { passcode: Some(true), ..on(ipad6(), "16.7.10") };
+    assert_eq!(default_helper(&a10_passcode), Some(Helper::Palera1n));
+    assert!(!passcode_blocks_palera1n(&palera1n, &a10_passcode));
+    assert!(found(App::Installer, &palera1n, &a10_passcode, UsbMode::Normal, false).can_continue);
+
+    // Reducer refuses Event::Continue when palera1n is blocked by an A11 passcode.
+    let (flow, _) = steps(App::Installer, vec![Event::Started, Event::SetOptions(palera1n), seen(a11.clone(), UsbMode::Normal)]);
+    let (after, effects) = step(App::Installer, flow.clone(), Event::Continue);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(matches!(after.state, State::Found { .. }));
+
+    // Entering DFU carries the passcode state seen in iOS; turning it off in iOS clears it.
+    let (in_dfu, _) = step(App::Installer, after, seen(Device { passcode: None, ..a11.clone() }, UsbMode::Dfu));
+    assert_eq!(in_dfu.state.device().and_then(|d| d.passcode), Some(true));
+    let (cleared, _) = step(App::Installer, in_dfu, seen(no_passcode, UsbMode::Normal));
+    assert_eq!(cleared.state.device().and_then(|d| d.passcode), Some(false));
 }
