@@ -232,7 +232,10 @@ pub fn install_or_start(device: &Device, mode: UsbMode, link: bool, cx: &mut Con
             .child(secondary("install-new", "Install a new system", 16., 9., Event::Install, cx))
             .child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))
     } else {
-        actions().child(primary("install", "Install", 18., 9., Event::Install, cx)).child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx))
+        actions()
+            .child(primary("install", "Install", 18., 9., Event::Install, cx))
+            .child(secondary("start-system", "Start a system", 16., 9., Event::StartSystem, cx))
+            .child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))
     };
     column()
         .child(div().flex().flex_col().gap(px(12.)).w_full().child(title(format!("Found your {name}"))).child(line))

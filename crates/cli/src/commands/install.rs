@@ -352,6 +352,10 @@ fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orch
         restart_linux: false,
         orchard: orchard.unwrap_or_default(),
         kloader,
+        skip_recovery: false,
+        // Running a command is no press for a restart into recovery mode:
+        // each waits for Enter on the round's steps.
+        wait_for_start: true,
     }))
 }
 
@@ -1750,6 +1754,8 @@ impl Shared {
         // restarts it into recovery mode before, also not the command that
         // was run. DFU mode by hand is taken meanwhile.
         let awaits = matches!(&flow.state, State::DfuAgain { awaits_start: true, .. });
+        // Nothing restarts it in this round: the buttons' steps.
+        let by_hand = matches!(&flow.state, State::DfuAgain { by_hand: true, .. });
         let pressed = !awaits && self.start_said;
         if !awaits {
             self.start_said = false;
@@ -1871,7 +1877,7 @@ impl Shared {
             }
             // In a terminal the installer restarts it into recovery mode,
             // where the guided run takes over: nothing to do by hand yet.
-            None if out.term.tty && seen != Some(UsbMode::Dfu) && !self.guide_ended => {
+            None if out.term.tty && seen != Some(UsbMode::Dfu) && !self.guide_ended && !by_hand => {
                 out.term.blank();
                 out.heading(title, None);
                 if !sub.is_empty() {
@@ -2170,7 +2176,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
     // The orchard given, from the start (Options sent later can't change it).
     let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
-    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), ..Default::default() };
+    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), wait_for_start: true, ..Default::default() };
     // No system given: one of orchard's list, chosen once the terminal is
     // ours (below). Where it can't be asked (no terminal, --json, --yes,
     // which never chooses a system, or no list) the run ends at once,
@@ -3910,7 +3916,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     // the device as an install's does (its target, by its ECID across USB
     // ports), so a device that comes back elsewhere is not left behind.
     let global = named;
-    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, wait_for_start: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -4101,7 +4107,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -4484,7 +4490,7 @@ mod tests {
         let mut shared = Shared::new(App::Launcher, 0, &cli.global);
         let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
         let round = Flow {
-            state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false },
+            state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false },
             ..Flow::new()
         };
         shared.dfu_again(&mut out, &round, &device, Again::Install, "", 0, true);
@@ -4507,7 +4513,7 @@ mod tests {
     fn a_round_in_ios_waits_for_enter_and_takes_dfu_mode_by_hand_meanwhile() {
         use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
         let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
-        let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true }, ..Flow::new() };
+        let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false }, ..Flow::new() };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         // At a terminal: the DFU steps, and Enter restarts it; nothing before.
         let screen = Screen::default();
@@ -4523,7 +4529,7 @@ mod tests {
         assert_eq!(shared.start_typed(&['\n']), Some(Event::Continue));
         assert_eq!(shared.start_typed(&['\n']), None, "once");
         // Pressed: on its way into recovery mode.
-        let sent = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: false }, ..Flow::new() };
+        let sent = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: false, by_hand: false }, ..Flow::new() };
         shared.dfu_again(&mut out, &sent, &device, Again::Install, "", 0, false);
         assert!(screen.take().contains("Restarting your"));
         // Back in iOS: the steps and Enter again.

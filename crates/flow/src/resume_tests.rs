@@ -87,8 +87,8 @@ fn s0_continue_on_found_waits_for_the_ipads_answer() {
     let (flow, effects) = feed_all(flow, vec![Event::SplitChecked(SplitCheck::Locked)]);
     assert!(matches!(flow.state, State::Found { .. }) && effects.is_empty());
     let (flow, effects) = feed_all(flow, vec![Event::Continue, Event::SplitChecked(SplitCheck::Clear { helper: false })]);
-    assert!(matches!(flow.state, State::DfuAgain { why: Again::Prepare, awaits_start: true, .. }), "{:?}", flow.state);
-    assert!(!effects.iter().any(|e| matches!(e, Effect::EnterRecovery(_))), "Start on the round's screen restarts it: {effects:?}");
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Prepare, .. }), "{:?}", flow.state);
+    assert!(effects.contains(&Effect::EnterRecovery(ipad("16.5").id)));
     // Once read, Continue goes on at once; an unreadable copy decides nothing.
     let (flow, _) = feed_all(found(ipad("16.5")), vec![Event::SplitChecked(SplitCheck::Unknown { helper: false }), Event::Continue]);
     assert!(matches!(flow.state, State::DfuAgain { .. }));
@@ -102,12 +102,9 @@ fn s1_through_dfu_mode_continues_at_the_approved_size_without_asking() {
     assert!(effects.is_empty(), "nothing restarts before Continue: {effects:?}");
     assert_eq!(flow.options.helper, Some(Helper::Palera1n));
     assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::SplitInterrupted);
-    // 8.16 Continue: the round's screen; its Start sends it into recovery
-    // mode, then DFU mode, then the helper.
+    // 8.16 Continue: recovery, then DFU mode, then the helper.
     let (flow, effects) = feed_all(flow, vec![Event::Continue]);
-    assert!(matches!(flow.state, State::DfuAgain { why: Again::CheckSplit, awaits_start: true, .. }));
-    assert!(effects.is_empty(), "{effects:?}");
-    let (flow, effects) = feed_all(flow, vec![Event::Continue]);
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::CheckSplit, .. }));
     assert_eq!(effects, vec![Effect::EnterRecovery(device.id.clone())]);
     let (flow, effects) = feed_all(flow, vec![Event::Detached { id: device.id.clone() }, Event::Attached { device: device.clone(), mode: UsbMode::Dfu }]);
     assert!(matches!(flow.state, State::WaitingForIpados { .. }));
@@ -200,9 +197,7 @@ fn s2_with_room_installs_in_the_space_already_free() {
     let State::SplitStopped { record, .. } = &flow.state else { panic!("{:?}", flow.state) };
     assert_eq!(record.free_gb(), 12);
     let (flow, effects) = feed_all(flow, vec![Event::Continue]);
-    assert!(matches!(flow.state, State::DfuAgain { why: Again::CheckSplit, awaits_start: true, .. }));
-    assert!(effects.is_empty(), "{effects:?}");
-    let (flow, effects) = feed_all(flow, vec![Event::Continue]);
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::CheckSplit, .. }));
     assert_eq!(effects, vec![Effect::EnterRecovery(device.id.clone())]);
     let (flow, effects) = feed_all(
         flow,

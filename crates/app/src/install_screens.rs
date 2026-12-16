@@ -800,7 +800,7 @@ fn split_done(layout: Option<&Layout>, omarchy_gb: u32, cx: &mut Context<Install
             .child(heading(format!("Next, install {}", sys())))
             .child(paragraph(orchard_flow::for_device(&format!("Your iPad restarts and the installer walks you through the next steps to install {}.", sys())))),
     )
-    .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)))
+    .child(actions().child(primary("continue", "Continue", 18., 9., Event::Continue, cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))))
 }
 
 /// 8.16 / 8.17: the iPad restarted while the storage was being split. As
@@ -865,7 +865,7 @@ fn split_stopped(record: &orchard_flow::SplitRecord, cx: &mut Context<Installer>
     column()
         .child(header("The storage couldn't be split", orchard_flow::for_device(&text).to_owned(), RED))
         .children(record.step_text().map(|t| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(t)))
-        .child(row.child(div().when(offer, |d| d.ml(px(12.))).child(save_log_link(cx))))
+        .child(row.child(div().when(offer, |d| d.ml(px(12.))).child(save_log_link(cx))).when(offer, |r| r.child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Helper, cx)))))
 }
 
 /// "Save log" as the designs' muted Link: opens the logs folder.
@@ -1545,7 +1545,7 @@ fn install_failed(reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
         ))
         // What went wrong, in the device's or the installer's own words.
         .children(reason.map(|r| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(r.to_owned())))
-        .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)))
+        .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))))
 }
 
 /// Opens the logs folder in orchard's cache (the design's "Save log").
@@ -1718,6 +1718,13 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             split_interrupted(device, record, app_helper, installer.seconds(), cx).into_any_element()
         }
         State::SplitStopped { record, .. } => split_stopped(record, cx).into_any_element(),
+        // Skip recovery: the buttons' steps straight from iOS (1.2), until
+        // DFU mode; recovery mode reached anyway gets its guided run.
+        State::DfuAgain { device, recovery: None, seen, by_hand: true, .. } if *seen != Some(orchard_flow::UsbMode::Dfu) => {
+            let at = seen.and_then(crate::screens::mode_word);
+            let links = div().w(px(440.)).mt(px(-20.)).flex().flex_row().child(crate::screens::trouble(cx));
+            column().child(crate::screens::dfu_header(device, at)).child(crate::recovery_screen::by_hand_steps(device.sequence)).child(links).into_any_element()
+        }
         State::DfuAgain { device, why, recovery, seen, awaits_start, .. } => dfu_again(installer, device, *why, recovery.clone(), *seen, *awaits_start, cx).into_any_element(),
         State::CreateAccount { account, env, .. } => create_account(installer, account, env.is_some(), cx).into_any_element(),
         // The erase dialog (3.6) sits over the form: what was typed stays.

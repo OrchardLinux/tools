@@ -248,7 +248,8 @@ fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView,
         // Still in DFU mode after a start that didn't work: Start tries again.
         S::DfuAgain { device, seen: Some(UsbMode::Dfu), .. } => (waiting(m, device.sequence), ScreenKind::DfuAgain),
         // Running iOS, waiting for Start or DFU mode by hand: as in DFU mode.
-        S::DfuAgain { device, awaits_start: true, .. } => (waiting(m, device.sequence), ScreenKind::DfuAgain),
+        // or with Skip recovery for the buttons straight from iOS.
+        S::DfuAgain { device, awaits_start: true, .. } | S::DfuAgain { device, by_hand: true, .. } => (waiting(m, device.sequence), ScreenKind::DfuAgain),
         // On its way into recovery mode: the steps are up already, the
         // device is busy.
         S::DfuAgain { .. } => (lit(m, G::Spinner), ScreenKind::DfuAgain),

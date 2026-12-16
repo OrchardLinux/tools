@@ -205,8 +205,8 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
     let handle = Handle { events: tx.clone(), executor, launcher: None };
-    let (app, one_app, system) = (options.app, options.one_app, options.system.clone());
-    std::thread::spawn(move || crate::demo::run(app, one_app, system, observer, rx, tx));
+    let (app, one_app, system, wait_for_start) = (options.app, options.one_app, options.system.clone(), options.flow_options.wait_for_start);
+    std::thread::spawn(move || crate::demo::run(app, one_app, system, wait_for_start, observer, rx, tx));
     Ok(handle)
 }
 

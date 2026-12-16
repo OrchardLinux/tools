@@ -26,14 +26,17 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
-- The installer and launcher never restart a device into recovery mode by
-  themselves any more: only Start on "Put your iPad in DFU mode" does. A
-  choice such as Continue on "Next, make room" leads to that screen, as do
-  a start that didn't work and the device showing up in iPadOS again
-  mid-round; a device put into DFU mode by hand there is taken. On "Next,
-  make room", which offers several ways on, DFU mode by hand no longer
-  counts as Continue: the screen asks again with the device in DFU mode.
-
+- The installer and launcher restart a device into recovery mode only when
+  a button for it is pressed (Continue, Skip, Start, Try again). A start
+  that didn't work, or the device showing up in iPadOS again during a round,
+  no longer restarts it by itself: "Put your iPad in DFU mode" waits for
+  Start, and a device put into DFU mode by hand meanwhile is taken.
+- "Skip recovery" in the Options of every screen whose button restarts the
+  device into recovery mode ("Next, make room", "Found your iPad", "Your
+  iPad is ready", Try again, and the launcher's): that button then shows
+  how to put the device into DFU mode with its buttons straight from iPadOS
+  instead (a device on the usbliter8 path waits for pwned DFU mode as
+  before). The choice holds for that screen only.
 - A device that another orchard already has is listed as in use, as one in
   DFU mode already was, and nothing is done to it until that orchard lets go;
   before, the installer and launcher took it up and restarted it into
