@@ -6,7 +6,7 @@
 //! (exit 5) naming the flag. With --json each step is one JSON object per line
 //! on stdout; the words for people go to the terminal.
 use crate::args::Global;
-use super::term::{bar, gradient, s, KeyReader, Span, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, YELLOW};
+use super::term::{bar, gradient, s, spans_width, text_width, KeyReader, Span, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, YELLOW};
 use orchard_flow::recovery::{self, Phase, Run};
 use orchard_flow::{Again, App, Event, Flow, Layout, Link, Sequence, State, UsbMode};
 use orchard_runtime::disk_file::{Clash, DiskFile};
@@ -797,9 +797,11 @@ impl Out {
     fn muted(&mut self, text: impl Into<String>) {
         self.term.line(vec![s(format!("  {}", text.into()), MUTED)]);
     }
-    /// A paragraph under a heading, wrapped at 76 columns.
+    /// A paragraph under a heading, wrapped at 76 columns, or at the
+    /// terminal's width where that is less.
     fn para(&mut self, text: &str) {
-        for line in crate::table::wrapped(text, 76) {
+        let columns = self.term.room().map_or(76, |room| room.saturating_sub(2).clamp(1, 76));
+        for line in crate::table::wrapped(text, columns) {
             self.sub(line);
         }
     }
@@ -866,6 +868,56 @@ fn plain(spans: &[Span]) -> String {
     spans.iter().map(|(t, _)| t.as_str()).collect()
 }
 
+/// The column the steps' durations and countdowns start in, after the
+/// step's number.
+const STEP_COLUMN: usize = 48;
+
+/// A numbered step: NUMBER, its words, and TAIL (how long it takes, its
+/// countdown) in a column after them. In ROOM columns the column moves in
+/// for the whole list, as far as its widest tail (WIDEST columns) needs;
+/// where a step's words don't leave room for its tail there, the tail goes
+/// on a row of its own under the words, whole (a countdown's bar is never
+/// broken off its seconds).
+fn step_rows(number: Span, words: Vec<Span>, tail: Vec<Span>, widest: usize, room: Option<usize>) -> Vec<Vec<Span>> {
+    let (lead, wide) = (spans_width(std::slice::from_ref(&number)), spans_width(&words));
+    let mut row = vec![number];
+    row.extend(words);
+    let Some(color) = tail.first().map(|(_, color)| *color) else { return vec![row] };
+    let pad = match room {
+        None => STEP_COLUMN.saturating_sub(wide),
+        Some(room) => {
+            let column = STEP_COLUMN.min(room.saturating_sub(lead + widest.max(spans_width(&tail))));
+            if wide + 2 > column {
+                let mut under = vec![s(" ".repeat(lead), color)];
+                under.extend(tail);
+                return vec![row, under];
+            }
+            column - wide
+        }
+    };
+    row.push(s(" ".repeat(pad), color));
+    row.extend(tail);
+    vec![row]
+}
+
+/// The tabs' row, the shown one in brackets; one under the other where
+/// the row is wider than ROOM.
+fn tab_rows(sequence: Sequence, room: Option<usize>) -> Vec<Vec<Span>> {
+    let tab = |(tab, label): &(Sequence, &str)| match *tab == sequence {
+        true => s(format!("[ {label} ]"), BLUE),
+        false => s(format!("  {label}  "), MUTED),
+    };
+    let mut row = vec![s("  ", MUTED)];
+    for of in &TABS {
+        row.push(tab(of));
+        row.push(s(" ", MUTED));
+    }
+    match room {
+        Some(room) if spans_width(&row) > room => TABS.iter().map(|of| vec![s("  ", MUTED), tab(of)]).collect(),
+        _ => vec![row],
+    }
+}
+
 /// The DFU block (T.1, T.5): heading, the numbered steps, the live wait.
 fn dfu_block(out: &mut Out, title: &str, sub: Option<&str>, sequence: Sequence, device: Option<&str>, wait: u64) {
     let list = steps(sequence);
@@ -876,14 +928,13 @@ fn dfu_block(out: &mut Out, title: &str, sub: Option<&str>, sequence: Sequence, 
     if let Some(sub) = sub {
         out.sub(sub);
     }
+    let room = out.term.room();
+    let widest = list.iter().map(|(_, duration)| text_width(duration)).max().unwrap_or(0);
     for (i, (parts, duration)) in list.iter().enumerate() {
-        let width: usize = parts.iter().map(|(t, _)| t.chars().count()).sum();
-        let mut l = vec![s(format!("  {}  ", i + 1), MUTED)];
-        l.extend(parts.iter().cloned());
-        if !duration.is_empty() {
-            l.push(s(format!("{}{duration}", " ".repeat(48usize.saturating_sub(width))), MUTED));
+        let tail = if duration.is_empty() { vec![] } else { vec![s(*duration, MUTED)] };
+        for row in step_rows(s(format!("  {}  ", i + 1), MUTED), parts.clone(), tail, widest, room) {
+            out.term.line(row);
         }
-        out.term.line(l);
     }
     out.term.blank();
     if out.term.tty && device.is_none() {
@@ -893,28 +944,93 @@ fn dfu_block(out: &mut Out, title: &str, sub: Option<&str>, sequence: Sequence, 
     out.term.keys(true);
 }
 
-/// The layout as a row: iPadOS's used and free part, then what follows it.
-/// The cells of the splitting line's bar.
+/// The cells of the splitting line's bar, and the fewest it gets.
 const SHRINK_BAR: usize = 20;
+const SHRINK_BAR_MIN: usize = 10;
 
 /// T.4b in the live line: the step, the bar with the released part in the
 /// gradient and the running step lighter after it, the percent and what is
 /// released ("Shrink iPadOS  ████▒░░░  38%  12.4 of 32 GB released").
-fn shrink_line(step: &str, p: &orchard_flow::SplitProgress) -> Vec<Span> {
-    let (done, running) = p.fractions();
-    let filled = ((done * SHRINK_BAR as f32) as usize).min(SHRINK_BAR);
-    let lighter = ((running * SHRINK_BAR as f32).round() as usize).min(SHRINK_BAR - filled);
+///
+/// The line is drawn again in place, so in ROOM columns it never wraps:
+/// the bar gets shorter (down to SHRINK_BAR_MIN cells), then what is
+/// released goes, then the bar; the step and its percent stay.
+fn shrink_line(step: &str, p: &orchard_flow::SplitProgress, room: Option<usize>) -> Vec<Span> {
+    let percent = format!("{}%", p.percent());
+    let released = p.released_text();
+    let (bar, says_released) = match room {
+        None => (SHRINK_BAR, true),
+        Some(room) => {
+            // What the bar and "  12.4 of 32 GB released" have between them.
+            let left = room.saturating_sub(text_width(step) + 2 + 2 + text_width(&percent));
+            let text = 2 + text_width(&released);
+            match left {
+                left if left >= SHRINK_BAR_MIN + text => ((left - text).min(SHRINK_BAR), true),
+                left if left >= SHRINK_BAR_MIN => (left.min(SHRINK_BAR), false),
+                _ => (0, false),
+            }
+        }
+    };
     let mut l = vec![s(format!("{step}  "), FG)];
-    let mut cells = gradient(&"█".repeat(filled.max(1)));
-    cells.truncate(filled);
-    l.extend(cells);
-    l.push(s("▒".repeat(lighter), BLUE));
-    l.push(s("░".repeat(SHRINK_BAR - filled - lighter), TRACK));
-    l.push(s(format!("  {}%", p.percent()), FG));
-    l.push(s(format!("  {}", p.released_text()), SUB));
+    if bar > 0 {
+        let (done, running) = p.fractions();
+        let filled = ((done * bar as f32) as usize).min(bar);
+        let lighter = ((running * bar as f32).round() as usize).min(bar - filled);
+        let mut cells = gradient(&"█".repeat(filled.max(1)));
+        cells.truncate(filled);
+        l.extend(cells);
+        l.push(s("▒".repeat(lighter), BLUE));
+        l.push(s("░".repeat(bar - filled - lighter), TRACK));
+        l.push(s(format!("  {percent}"), FG));
+    } else {
+        l.push(s(percent, FG));
+    }
+    if says_released {
+        l.push(s(format!("  {released}"), SUB));
+    }
     l
 }
 
+/// The cells of the bar while the system is written, and the fewest it gets.
+const WRITE_BAR: usize = 32;
+const WRITE_BAR_MIN: usize = 10;
+
+/// The write's row: the bar, the percent, what is being done, and a note
+/// after it (the speed, the step). In ROOM columns it never wraps (the live
+/// line is drawn again in place): the bar gets shorter (down to
+/// WRITE_BAR_MIN cells), then the note goes (CUT: is cut with "…" while
+/// some of it fits), then the bar; the percent and LABEL stay.
+fn write_line(percent: usize, label: &str, note: Option<&str>, cut: bool, room: Option<usize>) -> Vec<Span> {
+    let said = format!("{percent:>3}%");
+    let noted = note.map_or(0, |note| 2 + text_width(note));
+    let (cells, note) = match room {
+        None => (WRITE_BAR, note.map(str::to_owned)),
+        Some(room) => {
+            // What the bar and the note have between them.
+            let left = room.saturating_sub(2 + text_width(&said) + 2 + text_width(label));
+            match left {
+                left if left >= WRITE_BAR_MIN + noted => ((left - noted).min(WRITE_BAR), note.map(str::to_owned)),
+                left if cut && left >= WRITE_BAR_MIN + 2 + 6 => (WRITE_BAR_MIN, note.map(|note| cut_end(note, left - WRITE_BAR_MIN - 2))),
+                left if left >= WRITE_BAR_MIN => (left.min(WRITE_BAR), None),
+                _ => (0, None),
+            }
+        }
+    };
+    let mut l = Vec::new();
+    if cells > 0 {
+        l.extend(bar((percent * cells / 100).min(cells), cells));
+        l.push(s(format!("  {said}"), FG));
+    } else {
+        l.push(s(said.trim_start().to_owned(), FG));
+    }
+    l.push(s(format!("  {label}"), SUB));
+    if let Some(note) = note {
+        l.push(s(format!("  {note}"), MUTED));
+    }
+    l
+}
+
+/// The layout as a row: iPadOS's used and free part, then what follows it.
 fn layout_bar(layout: &Layout, ipados_gb: u32, system_gb: Option<u32>, width: usize) -> Vec<Span> {
     let cells = |gb: u32| ((gb as f32 / layout.total_gb.max(1) as f32) * width as f32).round() as usize;
     let used = cells(layout.ipados_used_gb).clamp(1, width);
@@ -952,24 +1068,115 @@ fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
     out.heading("Split the storage", Some(format!("{} GB", layout.total_gb)));
     out.sub("Your apps and data stay where they are.");
     out.term.blank();
-    let mut note = orchard_flow::for_device(&format!("iPadOS {} GB, {} GB used", layout.ipados_gb, layout.ipados_used_gb)).to_owned();
-    for p in &layout.outside {
-        note.push_str(&format!(" · {} {} GB", p.name, p.gb));
+    for row in now_rows(layout, name, out.term.room()) {
+        out.term.line(row);
     }
-    let mut now = vec![s("  Now    ", SUB)];
-    now.extend(layout_bar(layout, layout.ipados_gb, None, 40));
-    now.push(s(format!("  {note}"), MUTED));
-    out.term.line(now);
     after_row(out, layout, gb, name);
     out.term.blank();
 }
 
 fn after_row(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
+    for row in after_rows(layout, gb, name, out.term.room()) {
+        out.term.line(row);
+    }
+}
+
+/// The cells of the storage's bars: as designed, the fewest beside their
+/// legend, and the fewest at all (the legend under them).
+const LAYOUT_BAR: usize = 40;
+const LAYOUT_BAR_MIN: usize = 16;
+const LAYOUT_BAR_LEAST: usize = 8;
+/// The columns before the bars ("  Now    ", "  After  ").
+const LAYOUT_LABEL: usize = 9;
+
+/// What is on the storage now: "iPadOS 64 GB, 54 GB used · boot 1 GB".
+fn now_legend(layout: &Layout) -> String {
+    let mut note = orchard_flow::for_device(&format!("iPadOS {} GB, {} GB used", layout.ipados_gb, layout.ipados_used_gb)).to_owned();
+    for p in &layout.outside {
+        note.push_str(&format!(" · {} {} GB", p.name, p.gb));
+    }
+    note
+}
+
+/// What is on it after the split: "iPadOS 32 GB · Omarchy A 32 GB".
+fn after_legend(ipados: u32, gb: u32, name: &str) -> String {
+    orchard_flow::for_device(&format!("iPadOS {ipados} GB · {name} {gb} GB")).to_owned()
+}
+
+/// How the Now and After rows fit ROOM columns, the same for both so their
+/// bars stay aligned: the cells of the bars, and whether the legends go
+/// under them. The bars get shorter first (down to LAYOUT_BAR_MIN cells);
+/// where the longer legend still doesn't fit beside them, both legends go
+/// on the row below, under the bars. The After row counts with its longest
+/// legend, so a row printed later for another size fits the same way.
+fn storage_fit(layout: &Layout, name: &str, room: Option<usize>) -> (usize, bool) {
+    let Some(room) = room else { return (LAYOUT_BAR, false) };
+    let legend = text_width(&now_legend(layout)).max(text_width(&after_legend(layout.total_gb, layout.total_gb, name)));
+    match room.saturating_sub(LAYOUT_LABEL + 2 + legend) {
+        beside if beside >= LAYOUT_BAR_MIN => (beside.min(LAYOUT_BAR), false),
+        _ => (room.saturating_sub(LAYOUT_LABEL).clamp(LAYOUT_BAR_LEAST, LAYOUT_BAR), true),
+    }
+}
+
+/// A bar's row under its label, the legend beside it or on the row BELOW,
+/// under the bar.
+fn storage_row(label: &str, bar: Vec<Span>, legend: String, below: bool) -> Vec<Vec<Span>> {
+    let mut row = vec![s(format!("{label:<LAYOUT_LABEL$}"), SUB)];
+    row.extend(bar);
+    match below {
+        false => {
+            row.push(s(format!("  {legend}"), MUTED));
+            vec![row]
+        }
+        true => vec![row, vec![s(format!("{}{legend}", " ".repeat(LAYOUT_LABEL)), MUTED)]],
+    }
+}
+
+fn now_rows(layout: &Layout, name: &str, room: Option<usize>) -> Vec<Vec<Span>> {
+    let (cells, below) = storage_fit(layout, name, room);
+    storage_row("  Now", layout_bar(layout, layout.ipados_gb, None, cells), now_legend(layout), below)
+}
+
+fn after_rows(layout: &Layout, gb: u32, name: &str, room: Option<usize>) -> Vec<Vec<Span>> {
+    let (cells, below) = storage_fit(layout, name, room);
     let ipados = layout.total_gb.saturating_sub(gb);
-    let mut after = vec![s("  After  ", SUB)];
-    after.extend(layout_bar(layout, ipados, Some(gb), 40));
-    after.push(s(orchard_flow::for_device(&format!("  iPadOS {ipados} GB · {name} {gb} GB")).to_owned(), MUTED));
-    out.term.line(after);
+    storage_row("  After", layout_bar(layout, ipados, Some(gb), cells), after_legend(ipados, gb, name), below)
+}
+
+/// A partition's file system as the lists show it: nothing for one the
+/// resize engine didn't look into, which it reports as "Not inspected" (a
+/// placeholder, not a file system).
+fn shown_filesystem(filesystem: &str) -> &str {
+    let filesystem = filesystem.trim();
+    match filesystem.eq_ignore_ascii_case("not inspected") {
+        true => "",
+        false => filesystem,
+    }
+}
+
+/// The red list of what gets erased, each partition (name, file system,
+/// GB) a row: the columns as wide as their longest value needs, two
+/// spaces between them, and no file system column where none is known.
+fn partition_rows(parts: &[(&str, &str, u32)]) -> Vec<Vec<Span>> {
+    let column = |least: usize, values: &mut dyn Iterator<Item = usize>| values.max().map_or(0, |longest| (longest + 2).max(least));
+    let names = column(16, &mut parts.iter().map(|(name, _, _)| text_width(name)));
+    let systems = match column(12, &mut parts.iter().map(|(_, filesystem, _)| text_width(shown_filesystem(filesystem)))) {
+        // Nothing but the column's own spaces.
+        12 if parts.iter().all(|(_, filesystem, _)| shown_filesystem(filesystem).is_empty()) => 0,
+        systems => systems,
+    };
+    let cell = |text: &str, column: usize| format!("{text}{}", " ".repeat(column.saturating_sub(text_width(text))));
+    parts
+        .iter()
+        .map(|(name, filesystem, gb)| {
+            let mut row = vec![s("  ✕ ", RED), s(cell(name, names), FG)];
+            if systems > 0 {
+                row.push(s(cell(shown_filesystem(filesystem), systems), SUB));
+            }
+            row.push(s(format!("{gb} GB"), SUB));
+            row
+        })
+        .collect()
 }
 
 /// The offer on a split there is room for: "Press y to use the whole iPad
@@ -986,10 +1193,10 @@ fn whole_ipad_consent(out: &mut Out, layout: &Layout) -> bool {
     out.heading(orchard_flow::for_device("Use the whole iPad"), None);
     out.para(&orchard_flow::whole_ipad_body(layout, "orchard launch"));
     out.term.blank();
-    let row = |name: &str, filesystem: &str, gb: u32| vec![s("  ✕ ", RED), s(format!("{name:<16}"), FG), s(format!("{filesystem:<16}"), SUB), s(format!("{gb} GB"), SUB)];
-    out.term.line(row(orchard_flow::for_device("iPadOS"), "apfs", layout.ipados_gb));
-    for p in &layout.outside {
-        out.term.line(row(&p.name, &p.filesystem, p.gb));
+    let mut parts = vec![(orchard_flow::for_device("iPadOS"), "apfs", layout.ipados_gb)];
+    parts.extend(layout.outside.iter().map(|p| (p.name.as_str(), p.filesystem.as_str(), p.gb)));
+    for row in partition_rows(&parts) {
+        out.term.line(row);
     }
     out.term.blank();
     let prompt = vec![s(orchard_flow::for_device("  I have a backup and want to erase iPadOS. Type "), FG), s("yes", BLUE), s(" to continue: ", FG)];
@@ -1018,8 +1225,9 @@ fn erase_consent(out: &mut Out, layout: &Layout, yes: bool, title: &str, intro: 
     out.term.blank();
     out.heading(title, None);
     out.sub(intro);
-    for p in &layout.outside {
-        out.term.line(vec![s("  ✕ ", RED), s(format!("{:<16}", p.name), FG), s(format!("{:<12}", p.filesystem), SUB), s(format!("{} GB", p.gb), SUB)]);
+    let parts: Vec<(&str, &str, u32)> = layout.outside.iter().map(|p| (p.name.as_str(), p.filesystem.as_str(), p.gb)).collect();
+    for row in partition_rows(&parts) {
+        out.term.line(row);
     }
     if yes {
         out.event(json!({"event": "approved", "by": "--yes"}));
@@ -1112,7 +1320,7 @@ const COUNT_BAR: usize = 10;
 /// The guided run from recovery mode into DFU mode (the window's R.1i–R.5i),
 /// SECONDS into its phase: the note, the five steps with the lit one's
 /// countdown, and the keys.
-fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
+fn recovery_block(run: &Run, seconds: f32, room: Option<usize>) -> Vec<Vec<Span>> {
     let running = run.phase.running();
     let lit = run.row();
     let rows: Vec<(Vec<Span>, &str)> = recovery::rows(run.device.sequence)
@@ -1125,20 +1333,19 @@ fn recovery_block(run: &Run, seconds: f32) -> Vec<Vec<Span>> {
     }
     for (i, (parts, duration)) in rows.into_iter().enumerate() {
         let is_lit = lit == Some(i);
-        let width: usize = parts.iter().map(|(t, _)| t.chars().count()).sum();
-        let pad = " ".repeat(48usize.saturating_sub(width));
-        let mut l = vec![s(format!("  {}  ", i + 1), if is_lit { BLUE } else { MUTED })];
         // While it runs only the lit step stands out.
-        l.extend(parts.into_iter().map(|(text, color)| (text, if running && !is_lit { MUTED } else { color })));
-        match countdown(run, seconds).filter(|_| is_lit) {
+        let words = parts.into_iter().map(|(text, color)| (text, if running && !is_lit { MUTED } else { color })).collect();
+        let tail = match countdown(run, seconds).filter(|_| is_lit) {
             Some((left, progress)) => {
-                l.push(s(format!("{pad}{left:>2} s  "), SUB));
-                l.extend(bar((progress * COUNT_BAR as f32).round() as usize, COUNT_BAR));
+                let mut tail = vec![s(format!("{left:>2} s  "), SUB)];
+                tail.extend(bar((progress * COUNT_BAR as f32).round() as usize, COUNT_BAR));
+                tail
             }
-            None if !duration.is_empty() => l.push(s(format!("{pad}{duration:>4}"), MUTED)),
-            None => {}
-        }
-        out.push(l);
+            None if !duration.is_empty() => vec![s(format!("{duration:>4}"), MUTED)],
+            None => vec![],
+        };
+        // The countdown is the widest tail, whichever step it is on.
+        out.extend(step_rows(s(format!("  {}  ", i + 1), if is_lit { BLUE } else { MUTED }), words, tail, "10 s  ".len() + COUNT_BAR, room));
     }
     out.push(vec![]);
     match run.phase {
@@ -1183,6 +1390,65 @@ struct Guided {
     run: Run,
     since: Instant,
     drawn: Option<Option<(u32, usize)>>,
+}
+
+/// The live line while the device is started, and how long that takes: on
+/// the ramdisk route no iPadOS starts, but Apple's restore system, which
+/// takes longer.
+fn starting_said(helper: Option<orchard_flow::Helper>) -> (&'static str, &'static str) {
+    match helper {
+        Some(orchard_flow::Helper::Ramdisk) => (orchard_flow::for_device("Starting Apple's restore system on your iPad"), "a few minutes"),
+        _ => (orchard_flow::for_device("Starting your iPad"), "about a minute"),
+    }
+}
+
+/// What runs on the device once the split can be chosen: iPadOS with the
+/// installer's app, or on the ramdisk route (where no iPadOS runs) Apple's
+/// restore system with the installer's program.
+fn running_said(helper: Option<orchard_flow::Helper>) -> &'static str {
+    match helper {
+        Some(orchard_flow::Helper::Ramdisk) => orchard_flow::for_device("Your iPad runs Apple's restore system with the installer's program"),
+        _ => orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"),
+    }
+}
+
+/// The build of Orchard the install tools were published with, as the run
+/// says it on a terminal: the build's name for a release of
+/// OrchardLinux/orchard (its URL is longer than a terminal row and says no
+/// more), else FROM as it is. Off a terminal the URL is said, as --json does.
+fn published_said(from: &str) -> String {
+    match from.strip_prefix("https://github.com/OrchardLinux/orchard/releases/download/") {
+        Some(build) if !build.is_empty() && !build.contains('/') => format!("Orchard {build}"),
+        _ => from.to_owned(),
+    }
+}
+
+/// How long after a first Ctrl-C a second one quits while the ramdisk
+/// route resizes the storage; after it the next press is a first one again.
+const RESIZE_QUIT: Duration = Duration::from_secs(5);
+
+/// What Ctrl-C means while the ramdisk route resizes the storage.
+#[derive(Debug, PartialEq, Eq)]
+enum ResizeInterrupt {
+    /// Nothing pressed, or the second press is still waited for.
+    Wait,
+    /// The first press: say what is going on, quit nothing.
+    Warn,
+    /// No second press came in time: the first one is forgotten.
+    Forget,
+    /// The second press in time.
+    Quit,
+}
+
+/// PRESSES of Ctrl-C so far, the first one said at WARNED.
+fn resize_interrupt(presses: usize, warned: Option<Instant>, now: Instant) -> ResizeInterrupt {
+    match (presses, warned) {
+        (0, _) => ResizeInterrupt::Wait,
+        (1, None) => ResizeInterrupt::Warn,
+        (1, Some(at)) if now.duration_since(at) >= RESIZE_QUIT => ResizeInterrupt::Forget,
+        (1, Some(_)) => ResizeInterrupt::Wait,
+        _ => ResizeInterrupt::Quit,
+    }
 }
 
 /// The download the install waits for with the device ready, in words and
@@ -1367,24 +1633,17 @@ fn tabbed_steps(out: &mut Out, waiting: &mut Waiting, sequence: Sequence, wait: 
     }
     out.term.begin_block();
     out.heading("Put your device in DFU mode", None);
-    let mut tabs = vec![s("  ", MUTED)];
-    for (tab, label) in TABS {
-        tabs.push(match tab == sequence {
-            true => s(format!("[ {label} ]"), BLUE),
-            false => s(format!("  {label}  "), MUTED),
-        });
-        tabs.push(s(" ", MUTED));
+    for tabs in tab_rows(sequence, out.term.room()) {
+        out.term.line(tabs);
     }
-    out.term.line(tabs);
     out.term.blank();
+    let room = out.term.room();
+    let widest = list.iter().map(|(_, duration)| text_width(duration)).max().unwrap_or(0);
     for (i, (parts, duration)) in list.iter().enumerate() {
-        let width: usize = parts.iter().map(|(t, _)| t.chars().count()).sum();
-        let mut l = vec![s(format!("  {}  ", i + 1), MUTED)];
-        l.extend(parts.iter().cloned());
-        if !duration.is_empty() {
-            l.push(s(format!("{}{duration}", " ".repeat(48usize.saturating_sub(width))), MUTED));
+        let tail = if duration.is_empty() { vec![] } else { vec![s(*duration, MUTED)] };
+        for row in step_rows(s(format!("  {}  ", i + 1), MUTED), parts.clone(), tail, widest, room) {
+            out.term.line(row);
         }
-        out.term.line(l);
     }
     if sequence == Sequence::HomePower {
         out.muted("iPhone 8 and later use the No Home button steps.");
@@ -1499,6 +1758,8 @@ struct Shared {
     stalled: bool,
     /// The program last said to be using the device.
     used: Option<String>,
+    /// Its notice, as it stands on the terminal.
+    used_notice: UsedNotice,
     /// The devices last listed for "More than one device connected".
     others_said: Vec<orchard_flow::Other>,
     /// The exploit's attempt and palera1n's stage last shown.
@@ -1528,6 +1789,43 @@ struct Shared {
     kdfu: KdfuSaid,
 }
 
+/// How long a program must have let go of the connected device before its
+/// notice is said again when it has it again.
+const USED_AGAIN: Duration = Duration::from_secs(10);
+
+/// "X is using your iPad", once on the terminal per program: the flow
+/// forgets the program whenever the device leaves USB for a moment (every
+/// change of mode on the way into DFU mode) and finds it again a moment
+/// after the device is back, which said the same notice over and over. It
+/// is said again for another program, and for the same one only after the
+/// device was there without it for USED_AGAIN: it went away and came back.
+#[derive(Default)]
+struct UsedNotice {
+    said: Option<String>,
+    /// Since when the device is connected with no program using it.
+    free_since: Option<Instant>,
+}
+
+impl UsedNotice {
+    /// Whether to say now that PROGRAM is using the device; CONNECTED:
+    /// the device is on USB (off it nobody can tell who would use it).
+    fn say(&mut self, program: Option<&str>, connected: bool, now: Instant) -> bool {
+        let Some(name) = program else {
+            match connected {
+                true => self.free_since = self.free_since.or(Some(now)),
+                false => self.free_since = None,
+            }
+            return false;
+        };
+        let let_go = self.free_since.take().is_some_and(|since| now.duration_since(since) >= USED_AGAIN);
+        if self.said.as_deref() == Some(name) && !let_go {
+            return false;
+        }
+        self.said = Some(name.to_owned());
+        true
+    }
+}
+
 /// The way into kDFU from the device's own iOS, as shown so far.
 #[derive(Default)]
 struct KdfuSaid {
@@ -1554,7 +1852,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1608,7 +1906,7 @@ impl Shared {
             return;
         }
         g.drawn = Some(now);
-        let lines = recovery_block(&g.run, seconds);
+        let lines = recovery_block(&g.run, seconds, out.term.room());
         if !out.term.take_block() {
             out.term.blank();
         }
@@ -1635,8 +1933,9 @@ impl Shared {
     /// "Starting your iPad", with the exploit's attempt and palera1n's stage,
     /// while the device is being started (both apps).
     fn starting(&mut self, out: &mut Out, flow: &Flow, first: bool) {
+        let (starting, takes) = starting_said(flow.helper());
         if first {
-            out.term.live_restart(vec![s(orchard_flow::for_device("Starting your iPad"), FG), s("  about a minute", MUTED)]);
+            out.term.live_restart(vec![s(starting, FG), s(format!("  {takes}"), MUTED)]);
         }
         if flow.start_attempt > self.attempt_said {
             self.attempt_said = flow.start_attempt;
@@ -1651,11 +1950,11 @@ impl Shared {
                 }
             }
             self.stage_said = stage;
-            let mut l = vec![s(orchard_flow::for_device("Starting your iPad"), FG)];
+            let mut l = vec![s(starting, FG)];
             if flow.start_attempt > 1 {
                 l.push(s(format!("  attempt {}", flow.start_attempt), MUTED));
             }
-            l.push(s(stage.map(|st| format!("  {}", orchard_flow::for_device(st))).unwrap_or_else(|| "  about a minute".into()), MUTED));
+            l.push(s(stage.map(|st| format!("  {}", orchard_flow::for_device(st))).unwrap_or_else(|| format!("  {takes}")), MUTED));
             out.term.live(Some(l));
         }
     }
@@ -1964,16 +2263,19 @@ impl Shared {
         }
         // Another program has the device open: named once, with what to do.
         let used = flow.used_by.as_ref().map(|(_, name)| name.clone());
+        // The flow drops it whenever the device is off USB for a moment (it
+        // changes mode), and has it again right after: the event says each
+        // change, the notice stands on the terminal once (UsedNotice).
+        let say = self.used_notice.say(used.as_deref(), flow.at.is_some(), Instant::now());
         if used != self.used {
-            match &used {
-                Some(name) => {
-                    out.event(json!({"event": "needs", "action": "quit-program", "program": name}));
-                    out.warn(orchard_flow::for_device(&format!("{name} is using your iPad")));
-                    out.sub(orchard_flow::for_device("Quit it if starting your iPad doesn't work: it can keep the installer from starting it."));
-                }
-                None => {}
+            if let Some(name) = &used {
+                out.event(json!({"event": "needs", "action": "quit-program", "program": name}));
             }
-            self.used = used;
+            self.used = used.clone();
+        }
+        if let Some(name) = used.filter(|_| say) {
+            out.warn(orchard_flow::for_device(&format!("{name} is using your iPad")));
+            out.sub(orchard_flow::for_device("Quit it if starting your iPad doesn't work: it can keep the installer from starting it."));
         }
         // The guided run's phases, one event per change.
         match flow.state.recovery() {
@@ -2287,7 +2589,13 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         None => {
             let published = release.install_tools.as_ref().map(|r| r.url.rsplit_once('/').map_or(r.url.as_str(), |(base, _)| base).to_owned());
             out.event(json!({"event": "install_tools", "source": "published", "from": published}));
-            out.muted(format!("Install tools published with {}", published.as_deref().unwrap_or("the chosen Orchard")));
+            // On a terminal the build's name: its URL is longer than a row.
+            let said = match (&published, out.term.room()) {
+                (Some(from), Some(_)) => published_said(from),
+                (Some(from), None) => from.clone(),
+                (None, _) => "the chosen Orchard".to_owned(),
+            };
+            out.muted(format!("Install tools published with {said}"));
         }
     }
     let send = |e: Event| {
@@ -2337,6 +2645,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut slow_said = false;
     let mut lost_said = false;
     let mut ctrl_c_said = false;
+    // The ramdisk route's split: whether the run is on that route, and when
+    // its first Ctrl-C was said.
+    let mut ramdisk_route = false;
+    let mut resize_warned: Option<Instant> = None;
     let mut disk_asked = false;
     let mut disk_said = false;
     // After the end block, while the started system may still say it is ready.
@@ -2359,7 +2671,24 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         };
         let interrupts = INTERRUPTS.load(Ordering::SeqCst);
         let busy = shared.last == "splitting" || shared.last == "installing" || snapshot_busy.is_some();
-        if interrupts > 0 {
+        // The ramdisk route's resize: the first Ctrl-C never quits; a second
+        // one within RESIZE_QUIT does, as before.
+        let resizing = shared.last == "splitting" && ramdisk_route;
+        let pressed = if resizing { resize_interrupt(interrupts, resize_warned, Instant::now()) } else { ResizeInterrupt::Quit };
+        if !resizing {
+            resize_warned = None;
+        }
+        if resizing && pressed != ResizeInterrupt::Quit {
+            match pressed {
+                ResizeInterrupt::Warn => {
+                    resize_warned = Some(Instant::now());
+                    out.warn(orchard_flow::for_device(&format!("The storage is being resized. Ctrl-C again within {} seconds quits; the resize goes on on your iPad either way.", RESIZE_QUIT.as_secs())));
+                }
+                // A press that came just now stays: it is the second one.
+                ResizeInterrupt::Forget if INTERRUPTS.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => resize_warned = None,
+                _ => {}
+            }
+        } else if interrupts > 0 {
             if busy && interrupts == 1 {
                 if !ctrl_c_said {
                     ctrl_c_said = true;
@@ -2433,6 +2762,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             Next::Exit(code) => return code,
             Next::Go { first } => first,
         };
+        ramdisk_route = flow.helper() == Some(orchard_flow::Helper::Ramdisk);
         // Renamed: the iPad restarts without the snapshot (T.3j); the round
         // into DFU mode and the start follow as usual.
         if snapshot_busy == Some(false) && !matches!(flow.state, State::ChooseSplit { .. }) && !renamed_said {
@@ -2768,7 +3098,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.term.live(None);
                     if !ipados_said {
                         ipados_said = true;
-                        out.ok(orchard_flow::for_device("Your iPad is running iPadOS with the installer's app"));
+                        out.ok(running_said(flow.helper()));
                     }
                     let max = layout.max_omarchy_gb();
                     // The space the system needs, as its release states it.
@@ -2915,7 +3245,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
                 // How far the shrink has got, once the companion said (T.4b).
                 if let Some(p) = progress {
-                    out.term.live(Some(shrink_line(orchard_flow::for_device("Shrink iPadOS"), p)));
+                    let room = out.term.live_room();
+                    out.term.live(Some(shrink_line(orchard_flow::for_device("Shrink iPadOS"), p, room)));
                     let percent = p.percent();
                     if split_reported.is_none_or(|r| percent >= r + 10) {
                         split_reported = Some(percent / 10 * 10);
@@ -3085,13 +3416,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     download_shown = None;
                     let secs = writing_at.get_or_insert_with(Instant::now).elapsed().as_secs_f64().max(0.1);
                     let mb = release.root.bytes as f64 * *percent as f64 / 100.0 / 1e6;
-                    let mut l = bar(*percent as usize * 32 / 100, 32);
-                    l.push(s(format!("  {percent:>3}%"), FG));
-                    l.push(s("  Writing the system", SUB));
-                    if *percent > 0 {
-                        l.push(s(format!("  {:.1} MB/s", mb / secs), MUTED));
-                    }
-                    out.term.live(Some(l));
+                    let speed = (*percent > 0).then(|| format!("{:.1} MB/s", mb / secs));
+                    let room = out.term.live_room();
+                    out.term.live(Some(write_line(*percent as usize, "Writing the system", speed.as_deref(), false, room)));
                     if *percent >= reported.saturating_add(10) {
                         reported = *percent;
                         out.event(json!({"event": "progress", "percent": percent}));
@@ -3103,11 +3430,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     step_said = step.clone();
                     if let Some(st) = step {
                         out.event(json!({"event": "progress", "step": st}));
-                        let mut l = bar(32, 32);
-                        l.push(s("  100%", FG));
-                        l.push(s("  Finishing up", SUB));
-                        l.push(s(format!("  {st}"), MUTED));
-                        out.term.live(Some(l));
+                        let room = out.term.live_room();
+                        out.term.live(Some(write_line(100, "Finishing up", Some(st), true, room)));
                     }
                 }
             }
@@ -3140,10 +3464,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 done["ssh"] = json!(ssh_chosen.then(|| flow.ssh_name.clone().unwrap_or_else(|| format!("{user}@{}", orchard_flow::USB_ADDRESS))));
                 out.event(done);
                 if installed_at.is_some() {
-                    let mut l = bar(32, 32);
-                    l.push(s("  100%", FG));
-                    l.push(s("  Written and checked", SUB));
-                    out.term.line(l);
+                    let room = out.term.room();
+                    out.term.line(write_line(100, "Written and checked", None, false, room));
                 }
                 out.term.blank();
                 if let Some(path) = &flow.disk_file {
@@ -3392,14 +3714,14 @@ fn cut_middle(text: &str, max: usize) -> String {
     chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
 }
 
-/// The terminal's width for what a launch prints: COLUMNS or the
-/// terminal's own, 80 where neither says; no limit off a terminal or with
-/// --json.
+/// The columns what a launch prints may take: the terminal's
+/// ([`Term::room`]: COLUMNS or the terminal's own width); no limit off a
+/// terminal, with --json, or where neither says.
 fn width(out: &Out) -> Option<usize> {
-    if out.json || !out.term.tty {
+    if out.json {
         return None;
     }
-    Some(std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).filter(|&c| c > 0).unwrap_or_else(|| out.term.columns()))
+    out.term.room()
 }
 
 /// The columns of the entry list, each padded to its longest value with
@@ -4831,7 +5153,7 @@ channels = [{ name = "stable" }]
     }
 
     fn rows(run: &Run, seconds: f32) -> Vec<String> {
-        recovery_block(run, seconds).iter().map(|l| plain(l)).collect()
+        recovery_block(run, seconds, None).iter().map(|l| plain(l)).collect()
     }
 
     #[test]
@@ -4856,7 +5178,7 @@ channels = [{ name = "stable" }]
     fn the_lit_step_counts_down() {
         let lit = |phase: Phase, seconds: f32| {
             let run = run(Sequence::HomePower, phase);
-            let block = recovery_block(&run, seconds);
+            let block = recovery_block(&run, seconds, None);
             let at = block.iter().position(|l| l.first().is_some_and(|(_, color)| *color == BLUE)).unwrap();
             (at, plain(&block[at]))
         };
@@ -4908,7 +5230,7 @@ channels = [{ name = "stable" }]
         // The words are an iPad's once the device is known to be one.
         orchard_flow::set_device_model(orchard_flow::Model::IpadHome);
         let first = |phase: Phase| {
-            let block = recovery_block(&run(Sequence::HomePower, phase), 0.);
+            let block = recovery_block(&run(Sequence::HomePower, phase), 0., None);
             (plain(&block[0]), block[0][1].1)
         };
         assert_eq!(first(Phase::Waiting), ("  That didn't work. Let go of all buttons. Your iPad is restarting, which can take up to a minute.".into(), YELLOW));
@@ -4948,6 +5270,469 @@ channels = [{ name = "stable" }]
     fn the_guided_run_has_a_name_for_each_phase() {
         let names: Vec<_> = [Phase::ready(), Phase::GetReady, Phase::Hold, Phase::Restarted, Phase::LetGo, Phase::Waiting].iter().map(phase_name).collect();
         assert_eq!(names, ["ready", "get-ready", "hold", "restarted", "let-go", "waiting"]);
+    }
+
+
+    /// The widths the terminal's output is checked at: 80, 60 and 40
+    /// columns (a row may take one less: the last column stays free), and
+    /// no known width.
+    const ROOMS: [Option<usize>; 4] = [Some(79), Some(59), Some(39), None];
+
+    /// LINES as the terminal gets them in ROOM columns, each checked: no
+    /// row wider than ROOM.
+    fn shown(lines: &[Vec<Span>], room: Option<usize>) -> Vec<String> {
+        let rows: Vec<String> = lines.iter().flat_map(|line| super::super::term::fit_line(line, room)).map(|row| plain(&row)).collect();
+        if let Some(room) = room {
+            for row in &rows {
+                assert!(text_width(row) <= room, "{room}: {row:?} is {} wide", text_width(row));
+            }
+        }
+        rows
+    }
+
+    /// The storage of the run of 2026-12-16: 64 GB of iPadOS and an
+    /// earlier Debian after it.
+    fn split_layout() -> Layout {
+        let part = |name: &str, filesystem: &str, gb| orchard_flow::Partition { name: name.into(), filesystem: filesystem.into(), gb };
+        Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], outside_bytes: 0 }
+    }
+
+    /// The long lines of that run, which the terminal broke mid-word
+    /// ("…from sta/rting it.", "…iPadOS and Debi/an."): wrapped at a space
+    /// under their indent at every width, and as they were without one.
+    #[test]
+    fn long_lines_wrap_at_words_under_their_indent() {
+        let said = [
+            "  Quit it if starting your iPad doesn't work: it can keep the installer from starting it.",
+            "  The installer then starts your iPad to split the storage between iPadOS and Debian.",
+            "  Plug your iPad or iPhone into this computer with a USB cable. Then unlock it and tap Trust.",
+            "  It may freeze or look idle for a long time. That doesn't mean it's finished or failed.",
+        ];
+        for text in said {
+            for room in ROOMS {
+                let rows = shown(&[vec![s(text, SUB)]], room);
+                // Nothing lost, no word broken: the words are the same.
+                assert_eq!(rows.join(" ").split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>(), "{room:?}");
+                match room {
+                    None => assert_eq!(rows, [text]),
+                    Some(_) => {
+                        assert!(rows.len() > 1, "{room:?}: {rows:?}");
+                        for row in &rows {
+                            assert!(row.starts_with("  ") && !row.starts_with("   ") && !row.ends_with(' '), "{room:?}: {row:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            shown(&[vec![s(said[0], SUB)]], Some(79)),
+            ["  Quit it if starting your iPad doesn't work: it can keep the installer from", "  starting it."]
+        );
+        // A notice: its next rows start under its words, after the mark.
+        let notice = vec![s("! ", YELLOW), s("The storage is being resized. Ctrl-C again within 5 seconds quits; the resize goes on on your iPad either way.", YELLOW)];
+        let rows = shown(&[notice], Some(59));
+        assert!(rows[0].starts_with("! The storage") && rows[1..].iter().all(|row| row.starts_with("  ") && !row.starts_with("   ")), "{rows:?}");
+        // A numbered step: under its words, after the number.
+        let step = vec![s("  2  ", MUTED), s("Tap Trust on your iPad, then open Settings and allow the developer there", FG)];
+        let rows = shown(&[step], Some(39));
+        assert!(rows[1..].iter().all(|row| row.starts_with("     ") && !row.starts_with("      ")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_install_tools_line_names_the_build_not_its_url() {
+        let url = "https://github.com/OrchardLinux/orchard/releases/download/dev-20261216.0416";
+        assert_eq!(published_said(url), "Orchard dev-20261216.0416");
+        assert_eq!(published_said("https://github.com/OrchardLinux/orchard/releases/download/v0.9.0"), "Orchard v0.9.0");
+        // Somewhere else: as it is, broken after a `/` where it must be.
+        let other = "https://example.org/a/place/of/its/own/with/a/long/path/to/the/install/tools/of/a/build";
+        assert_eq!(published_said(other), other);
+        for room in ROOMS {
+            let line = |from: &str| vec![s(format!("  Install tools published with {}", published_said(from)), MUTED)];
+            match room {
+                Some(39) => assert_eq!(shown(&[line(url)], room), ["  Install tools published with Orchard", "  dev-20261216.0416"]),
+                _ => assert_eq!(shown(&[line(url)], room), ["  Install tools published with Orchard dev-20261216.0416"]),
+            }
+            let rows = shown(&[line(other)], room);
+            assert_eq!(rows.concat().replace(' ', ""), format!("Installtoolspublishedwith{other}"), "{room:?}");
+            assert!(rows.iter().all(|row| row.starts_with("  ")), "{rows:?}");
+            assert!(room.is_none() || rows[..rows.len() - 1].iter().all(|row| row.ends_with('/') || row.ends_with("with")), "{rows:?}");
+        }
+    }
+
+    /// "  Now    [bar]  iPadOS 64 GB, 54 GB used · boot" / " 1 GB · debian
+    /// 63 GB": the bars get shorter, then the legends go under them; the
+    /// Now and After bars start and end in the same columns either way.
+    #[test]
+    fn the_storage_bars_fit_the_terminal_and_stay_aligned() {
+        let layout = split_layout();
+        let cells = |row: &str| row.chars().filter(|c| matches!(c, '▓' | '░' | '▒' | '█')).count();
+        let bar_at = |row: &str| row.chars().position(|c| matches!(c, '▓' | '░' | '▒' | '█'));
+        for room in ROOMS {
+            let now = shown(&now_rows(&layout, "Debian", room), room);
+            // The After row as the overview prints it, and again for a size typed.
+            for gb in [63, 9] {
+                let after = shown(&after_rows(&layout, gb, "Debian", room), room);
+                assert!(now[0].starts_with("  Now    ") && after[0].starts_with("  After  "), "{room:?}");
+                assert_eq!((bar_at(&now[0]), bar_at(&after[0])), (Some(LAYOUT_LABEL), Some(LAYOUT_LABEL)), "{room:?}");
+                assert_eq!(cells(&now[0]), cells(&after[0]), "{room:?}: {now:?} {after:?}");
+                assert!(cells(&now[0]) >= LAYOUT_BAR_MIN && cells(&now[0]) <= LAYOUT_BAR, "{room:?}: {now:?}");
+                // Beside the bars or under them, the same for both.
+                assert_eq!(now.len() > 1, after.len() > 1, "{room:?}: {now:?} {after:?}");
+                for below in now[1..].iter().chain(&after[1..]) {
+                    assert!(below.starts_with(&" ".repeat(LAYOUT_LABEL)) && cells(below) == 0, "{room:?}: {below:?}");
+                }
+                assert!(after.concat().contains(&format!("iPadOS {} GB · Debian {gb} GB", 128 - gb)), "{after:?}");
+            }
+            // The legend whole, in its words.
+            let legend: Vec<&str> = "iPadOS 64 GB, 54 GB used · boot 1 GB · debian 63 GB".split(' ').collect();
+            let words: Vec<String> = now.iter().flat_map(|row| row.split_whitespace()).map(str::to_owned).collect();
+            assert!(words.ends_with(&legend.iter().map(|w| w.to_string()).collect::<Vec<_>>()), "{room:?}: {now:?}");
+        }
+        // No width: as designed, 40 cells and the legend beside them.
+        assert_eq!(shown(&now_rows(&layout, "Debian", None), None), [format!("  Now    {}{}{}  iPadOS 64 GB, 54 GB used · boot 1 GB · debian 63 GB", "▓".repeat(17), "░".repeat(3), "▒".repeat(20))]);
+        assert_eq!(shown(&after_rows(&layout, 63, "Debian", None), None).len(), 1);
+        // 80 columns: shorter bars, the legends still beside them.
+        let (wide, below) = storage_fit(&layout, "Debian", Some(79));
+        assert_eq!((wide, below), (17, false));
+        // 60 and 40: the legends under the bars, which have the row.
+        assert_eq!(storage_fit(&layout, "Debian", Some(59)), (40, true));
+        assert_eq!(storage_fit(&layout, "Debian", Some(39)), (30, true));
+        assert_eq!(
+            shown(&after_rows(&layout, 63, "Debian", Some(39)), Some(39)),
+            [format!("  After  {}{}{}", "▓".repeat(13), "░".repeat(2), "█".repeat(15)), "         iPadOS 65 GB · Debian 63 GB".to_owned()]
+        );
+    }
+
+    /// "  × boot            Not inspected1 GB": the columns come from what
+    /// is in them, and the engine's placeholder is never shown.
+    #[test]
+    fn the_erase_list_sizes_its_columns_and_never_says_not_inspected() {
+        let rows = |parts: &[(&str, &str, u32)]| -> Vec<String> { partition_rows(parts).iter().map(|row| plain(row)).collect() };
+        // That run's list: nothing known of either partition.
+        assert_eq!(rows(&[("boot", "Not inspected", 1), ("debian", "Not inspected", 63)]), ["  ✕ boot            1 GB", "  ✕ debian          63 GB"]);
+        for placeholder in ["Not inspected", "not inspected", "NOT INSPECTED", " Not Inspected "] {
+            assert_eq!(shown_filesystem(placeholder), "");
+            assert!(!rows(&[("boot", placeholder, 1), ("root", "ext4", 63)]).concat().to_lowercase().contains("inspected"));
+        }
+        // Known and unknown side by side: the sizes in one column.
+        assert_eq!(rows(&[("boot", "Not inspected", 1), ("root", "ext4", 63)]), ["  ✕ boot                        1 GB", "  ✕ root            ext4        63 GB"]);
+        // A value as long as its column, or longer: the column grows, and
+        // two spaces stay before the next.
+        let long = rows(&[("a-partition-with-a-long-name", "thirteen-char", 1), ("boot", "vfat", 2)]);
+        assert_eq!(long, ["  ✕ a-partition-with-a-long-name  thirteen-char  1 GB", "  ✕ boot                          vfat           2 GB"]);
+        // The whole iPad's list: iPadOS first.
+        assert_eq!(rows(&[("iPadOS", "apfs", 64), ("boot", "Not inspected", 1)]), ["  ✕ iPadOS          apfs        64 GB", "  ✕ boot                        1 GB"]);
+        // On the terminal, both lists of that run.
+        let layout = split_layout();
+        for columns in [None, Some(80), Some(40)] {
+            let screen = Screen::default();
+            let mut out = Out { term: Term::wide(Box::new(screen.clone()), columns), json: false };
+            assert!(erase_consent(&mut out, &layout, true, "Before splitting", "The partitions after iPadOS are erased, and Debian gets their space."));
+            let said = screen.take();
+            assert!(said.contains("  ✕ boot            1 GB\n  ✕ debian          63 GB\n"), "{said:?}");
+            assert!(!said.to_lowercase().contains("inspected"), "{said:?}");
+        }
+    }
+
+    /// "! Brave Browser is using your iPad", four times in one step: the
+    /// flow forgets the program each time the device leaves USB on its way
+    /// into DFU mode. Once per program; again only when the device was
+    /// there without it for a while.
+    #[test]
+    fn a_program_using_the_device_is_said_once() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut notice = UsedNotice::default();
+        assert!(notice.say(Some("Brave Browser"), true, at(0)));
+        assert!(!notice.say(Some("Brave Browser"), true, at(1)));
+        // Into recovery mode, DFU mode and back: off USB, there again, and
+        // the program found again a moment later, each time.
+        for round in 0..4 {
+            let t = 10 + round * 40;
+            assert!(!notice.say(None, true, at(t)));
+            assert!(!notice.say(None, false, at(t + 1)));
+            assert!(!notice.say(None, false, at(t + 30)));
+            assert!(!notice.say(None, true, at(t + 31)));
+            assert!(!notice.say(Some("Brave Browser"), true, at(t + 33)), "round {round}");
+        }
+        // Another program is another notice.
+        assert!(notice.say(Some("Google Chrome"), true, at(200)));
+        assert!(notice.say(Some("Brave Browser"), true, at(201)));
+        assert!(!notice.say(Some("Brave Browser"), true, at(202)));
+        // It let go while the device stayed, and has it again later.
+        assert!(!notice.say(None, true, at(210)));
+        assert!(!notice.say(None, true, at(215)));
+        assert!(notice.say(Some("Brave Browser"), true, at(210 + USED_AGAIN.as_secs())));
+    }
+
+    /// The same through the run's loop: flows as the driver sends them.
+    #[test]
+    fn the_using_notice_stands_once_on_the_terminal() {
+        let screen = Screen::default();
+        let mut out = Out { term: Term::wide(Box::new(screen.clone()), Some(80)), json: false };
+        let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "install", "omarchy-a"]).unwrap();
+        let mut shared = Shared::new(App::Installer, 0, &cli.global);
+        let mut flow = Flow::new();
+        for _ in 0..4 {
+            flow.used_by = Some((4683, "Brave Browser".into()));
+            assert!(matches!(shared.see(&mut out, &flow), Next::Go { .. }));
+            flow.used_by = None;
+            assert!(matches!(shared.see(&mut out, &flow), Next::Go { .. }));
+        }
+        let said = screen.take();
+        assert_eq!(said.matches("Brave Browser is using your").count(), 1, "{said:?}");
+        assert_eq!(said.matches("Quit it if starting your").count(), 1, "{said:?}");
+        // Its explanation is wrapped under its indent, not by the terminal.
+        assert!(said.contains(" from\n  starting it.\n"), "{said:?}");
+        flow.used_by = Some((99, "Google Chrome".into()));
+        shared.see(&mut out, &flow);
+        assert!(screen.take().contains("Google Chrome is using your"));
+    }
+
+    fn split_progress(released: u64) -> orchard_flow::SplitProgress {
+        let mb = 1_000_000u64;
+        orchard_flow::SplitProgress { before_bytes: 64_000 * mb, target_bytes: 62_200 * mb, measured_bytes: 64_000 * mb - released * mb, step_target_bytes: Some(63_000 * mb), confirmed_at: None, started_at: None }
+    }
+
+    /// "Shrink iPadOS  [bar]  0%  0 of 1.8 GB released  2:00": drawn again
+    /// in place, so it never takes more than its row, at any width.
+    #[test]
+    fn the_progress_rows_never_wrap() {
+        use super::super::term::fit_live;
+        let time = || Some(s("  2:00", MUTED));
+        let bar_cells = |text: &str| text.chars().filter(|c| matches!(c, '█' | '▒' | '░')).count();
+        for released in [0, 900, 1800] {
+            let p = split_progress(released);
+            // The bar gets shorter, then what is released goes, then the bar.
+            let mut last = (SHRINK_BAR, true);
+            for columns in [200, 80, 70, 62, 60, 50, 44, 40, 34, 30] {
+                // As the live line is drawn: the spinner before it, the time after it.
+                let room = columns - 1;
+                let line = shrink_line("Shrink iPadOS", &p, Some(room - 2 - 8));
+                let text = format!("⠹ {}", plain(&fit_live(line.clone(), time(), Some(room - 2))));
+                assert!(text_width(&text) <= room, "{columns}: {text:?}");
+                let now = (bar_cells(&text), text.contains("released"));
+                assert!(now.0 == 0 || (SHRINK_BAR_MIN..=SHRINK_BAR).contains(&now.0), "{columns}: {text:?}");
+                assert!(now.1 <= last.1 && (now.1 != last.1 || now.0 <= last.0), "{columns}: {text:?} after {last:?}");
+                last = now;
+                if released == 0 {
+                    let wanted = match columns {
+                        72.. => (SHRINK_BAR, true),
+                        70 => (18, true),
+                        62 => (SHRINK_BAR_MIN, true),
+                        50..=61 => (SHRINK_BAR, false),
+                        44 => (14, false),
+                        40 => (10, false),
+                        _ => (0, false),
+                    };
+                    assert_eq!(now, wanted, "{columns}: {text:?}");
+                }
+                // The step, its percent and the time stay to the last.
+                assert!(text.starts_with("⠹ Shrink iPadOS  ") && text.contains('%') && text.ends_with("  2:00"), "{columns}: {text:?}");
+            }
+            assert!(plain(&shrink_line("Shrink iPadOS", &p, None)).ends_with("of 1.8 GB released"));
+        }
+        assert_eq!(plain(&shrink_line("Shrink iPadOS", &split_progress(0), Some(28))), "Shrink iPadOS  0%");
+        assert_eq!(plain(&shrink_line("Shrink iPadOS", &split_progress(0), Some(29))), format!("Shrink iPadOS  {}{}  0%", "▒".repeat(6), "░".repeat(4)));
+        // The write: the speed goes after the bar is at its shortest.
+        for (columns, said) in [
+            (None, format!("{}{}   42%  Writing the system  12.3 MB/s", "█".repeat(13), "░".repeat(19))),
+            (Some(80), format!("{}{}   42%  Writing the system  12.3 MB/s", "█".repeat(13), "░".repeat(19))),
+            (Some(60), format!("{}{}   42%  Writing the system  12.3 MB/s", "█".repeat(5), "░".repeat(7))),
+            (Some(50), format!("{}{}   42%  Writing the system", "█".repeat(5), "░".repeat(8))),
+            (Some(40), "42%  Writing the system".to_owned()),
+            (Some(30), "42%  Writing the system".to_owned()),
+        ] {
+            let room = columns.map(|columns: usize| columns - 1 - 2 - 8);
+            let line = write_line(42, "Writing the system", Some("12.3 MB/s"), false, room);
+            assert_eq!(plain(&line), said, "{columns:?}");
+            // Below its words alone the live line cuts them (30 columns).
+            let drawn = fit_live(line, time(), columns.map(|columns| columns - 1 - 2));
+            assert!(columns.is_none_or(|columns| spans_width(&drawn) <= columns - 1 - 2), "{columns:?}: {drawn:?}");
+            assert!(columns == Some(30) || plain(&drawn) == format!("{said}  2:00"), "{columns:?}: {drawn:?}");
+        }
+        // The step of "Finishing up" is cut, not dropped, while some fits.
+        let line = write_line(100, "Finishing up", Some("Setting up the boot partition"), true, Some(49));
+        assert_eq!(plain(&line), format!("{}  100%  Finishing up  Setting up the b…", "█".repeat(10)));
+        assert!(spans_width(&line) <= 49);
+        // Any live line: its note goes first, then its words are cut; the
+        // time goes only when nothing else is left to give.
+        let live = |room| plain(&fit_live(vec![s("Starting Apple's restore system on your iPad", FG), s("  a few minutes", MUTED)], time(), room));
+        assert_eq!(live(None), "Starting Apple's restore system on your iPad  a few minutes  2:00");
+        assert_eq!(live(Some(77)), "Starting Apple's restore system on your iPad  a few minutes  2:00");
+        assert_eq!(live(Some(57)), "Starting Apple's restore system on your iPad  2:00");
+        assert_eq!(live(Some(37)), "Starting Apple's restore syste…  2:00");
+        assert_eq!(live(Some(14)), "Starting Appl…");
+    }
+
+    /// The DFU steps, the guided run with its countdown and the tabs, at
+    /// every width: no row wider than the terminal, and as designed without one.
+    #[test]
+    fn the_dfu_steps_fit_the_terminal() {
+        for room in ROOMS {
+            for sequence in [Sequence::HomePower, Sequence::VolumeSequence, Sequence::VolumeDownSide, Sequence::MenuPlayPause, Sequence::Cable] {
+                let rows: Vec<Vec<Span>> = steps(sequence).into_iter().enumerate().flat_map(|(i, (parts, duration))| step_rows(s(format!("  {}  ", i + 1), MUTED), parts, if duration.is_empty() { vec![] } else { vec![s(duration, MUTED)] }, 5, room)).collect();
+                let said = shown(&rows, room);
+                assert!(said.iter().all(|row| row.starts_with("  ")), "{room:?}: {said:?}");
+            }
+            for (sequence, _) in TABS {
+                let tabs = shown(&tab_rows(sequence, room), room);
+                assert_eq!(tabs.len(), if room.is_some_and(|room| room < 61) { 3 } else { 1 }, "{room:?}: {tabs:?}");
+                assert_eq!(tabs.concat().matches('[').count(), 1);
+            }
+            for seconds in [0., 4., 9.] {
+                for phase in [Phase::ready(), Phase::GetReady, Phase::Hold, Phase::Restarted, Phase::LetGo, Phase::Waiting] {
+                    let block = recovery_block(&run(Sequence::HomePower, phase.clone()), seconds, room);
+                    let said = shown(&block, room);
+                    // The durations and the countdown start in one column.
+                    let tail_at = |row: &Vec<Span>| row.iter().position(|(text, _)| text.ends_with(" s") || text.ends_with(" s  "));
+                    // (A tail under its words is on a row of its own.)
+                    let tails: Vec<usize> = block.iter().filter_map(|row| tail_at(row).filter(|at| *at >= 3).map(|at| spans_width(&row[..at]))).collect();
+                    assert!(tails.windows(2).all(|pair| pair[0] == pair[1]), "{room:?}: {tails:?} {said:?}");
+                    // The countdown's bar stays whole, on the row of its seconds.
+                    for row in said.iter().filter(|row| row.contains('█') || row.contains('░')) {
+                        assert_eq!(row.chars().filter(|c| matches!(c, '█' | '░')).count(), COUNT_BAR, "{room:?}: {row:?}");
+                        assert!(row.contains(" s  "), "{room:?}: {row:?}");
+                    }
+                }
+            }
+        }
+        // 80 columns and none: the column where it was designed.
+        let row = |room| -> Vec<String> { step_rows(s("  2  ", MUTED), vec![s("Hold Home and Power together", FG)], vec![s("~10 s", MUTED)], 5, room).iter().map(|row| plain(row)).collect() };
+        assert_eq!(row(None), [format!("  2  Hold Home and Power together{}~10 s", " ".repeat(20))]);
+        assert_eq!(row(Some(79)), row(None));
+        // Narrower: the column moves in, on the same row while it fits.
+        assert_eq!(row(Some(44)), ["  2  Hold Home and Power together      ~10 s"]);
+        assert_eq!(row(Some(40)), ["  2  Hold Home and Power together  ~10 s"]);
+        // Then it goes under the words.
+        assert_eq!(row(Some(39)), ["  2  Hold Home and Power together", "     ~10 s"]);
+    }
+
+    /// "❯ Split the storage      iPadOS gives up space for Debian": the
+    /// second column under the first where the row doesn't fit; the mark
+    /// stays on the row's first line.
+    #[test]
+    fn a_choice_of_two_columns_fits_the_terminal() {
+        use super::super::term::pick_rows;
+        let rows = [
+            vec![s(format!("{:<24}", "Split the storage"), FG), s("iPadOS gives up space for Debian", MUTED)],
+            vec![s(format!("{:<24}", "Skip this step"), FG), s("only if this iPad has been set up before", MUTED)],
+        ];
+        for room in ROOMS {
+            for (i, row) in rows.iter().enumerate() {
+                let marked: Vec<String> = pick_rows(row, true, room).iter().map(|row| plain(row)).collect();
+                let plain_rows: Vec<String> = pick_rows(row, false, room).iter().map(|row| plain(row)).collect();
+                assert!(marked[0].starts_with("  ❯ ") && plain_rows[0].starts_with("    "), "{room:?}: {marked:?}");
+                // The mark only moves: both draw the same rows otherwise.
+                assert_eq!(marked.len(), plain_rows.len());
+                assert_eq!(marked[0].replacen('❯', " ", 1), plain_rows[0]);
+                assert_eq!(marked[1..], plain_rows[1..]);
+                assert!(marked[1..].iter().all(|row| row.starts_with("      ") && !row.contains('❯')), "{room:?}: {marked:?}");
+                if let Some(room) = room {
+                    assert!(marked.iter().all(|row| text_width(row) <= room), "{room}: {marked:?}");
+                }
+                let one = room.is_none_or(|room| room >= if i == 0 { 60 } else { 68 });
+                assert_eq!(marked.len() == 1, one, "{room:?}: {marked:?}");
+            }
+        }
+        let narrow: Vec<String> = pick_rows(&rows[1], true, Some(39)).iter().map(|row| plain(row)).collect();
+        assert_eq!(narrow, ["  ❯ Skip this step", "      only if this iPad has been set up", "      before"]);
+    }
+
+    /// "  Press y to use the whole iPad instead (iPadOS is erased), or Enter
+    /// to split the" / "storage:": its first rows stand above, and what is
+    /// typed follows the last, which is indented as the question is.
+    #[test]
+    fn a_long_question_is_asked_on_rows_of_its_own() {
+        let question = "  Press y to use the whole iPad instead (iPadOS is erased), or Enter to split the storage: ";
+        for (columns, asked) in [
+            (None, question.to_owned()),
+            (Some(120), question.to_owned()),
+            (Some(82), "  Press y to use the whole iPad instead (iPadOS is erased), or Enter to\n  split the storage: ".to_owned()),
+            (Some(60), "  Press y to use the whole iPad instead (iPadOS is\n  erased), or Enter to split the storage: ".to_owned()),
+            (Some(40), "  Press y to use the whole iPad\n  instead (iPadOS is erased), or\n  Enter to split the storage: ".to_owned()),
+        ] {
+            let screen = Screen::default();
+            let mut out = Out { term: Term::wide(Box::new(screen.clone()), columns), json: false };
+            out.term.open_prompt(vec![s(question, FG)], false);
+            assert_eq!(screen.take(), asked, "{columns:?}");
+            // A line said meanwhile goes above the row typed into, which is drawn again.
+            out.term.prompt_key(b'y');
+            screen.take();
+            out.warn("Reconnect the cable");
+            let last = asked.rsplit('\n').next().unwrap();
+            assert_eq!(screen.take(), format!("\r\x1b[2K! Reconnect the cable\n{last}y"), "{columns:?}");
+            assert_eq!(out.term.close_prompt(true), "y");
+        }
+    }
+
+    /// On the ramdisk route no iPadOS runs and nothing is unlocked: its own
+    /// lines say Apple's restore system.
+    #[test]
+    fn the_ramdisk_route_says_what_runs_on_the_device() {
+        use orchard_flow::Helper;
+        assert_eq!(running_said(Some(Helper::Ramdisk)), "Your iPad runs Apple's restore system with the installer's program");
+        assert_eq!(starting_said(Some(Helper::Ramdisk)), ("Starting Apple's restore system on your iPad", "a few minutes"));
+        for helper in [None, Some(Helper::Palera1n), Some(Helper::Dopamine)] {
+            assert_eq!(running_said(helper), "Your iPad is running iPadOS with the installer's app");
+            assert_eq!(starting_said(helper), ("Starting your iPad", "about a minute"));
+        }
+        for said in [running_said(Some(Helper::Ramdisk)), starting_said(Some(Helper::Ramdisk)).0] {
+            assert!(!said.contains("iPadOS") && !said.contains("iOS") && !said.to_lowercase().contains("unlock"), "{said}");
+        }
+    }
+
+    /// While the ramdisk route resizes, the first Ctrl-C only says so; a
+    /// second one within RESIZE_QUIT quits, and after it the first is forgotten.
+    #[test]
+    fn the_first_ctrl_c_never_quits_a_ramdisk_resize() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        assert_eq!(resize_interrupt(0, None, at(0)), ResizeInterrupt::Wait);
+        assert_eq!(resize_interrupt(1, None, at(0)), ResizeInterrupt::Warn);
+        assert_eq!(resize_interrupt(1, Some(at(0)), at(100)), ResizeInterrupt::Wait);
+        assert_eq!(resize_interrupt(1, Some(at(0)), at(4900)), ResizeInterrupt::Wait);
+        assert_eq!(resize_interrupt(2, Some(at(0)), at(4900)), ResizeInterrupt::Quit);
+        assert_eq!(resize_interrupt(1, Some(at(0)), at(5000)), ResizeInterrupt::Forget);
+        // Forgotten: the next press is a first one again.
+        assert_eq!(resize_interrupt(1, None, at(9000)), ResizeInterrupt::Warn);
+    }
+
+    /// What the run prints through its own helpers, at each width: nothing
+    /// wider than the terminal, and without a width as it always was.
+    #[test]
+    fn what_the_run_says_fits_the_terminal() {
+        let say = |out: &mut Out| {
+            split_overview(out, &split_layout(), 63, "Debian");
+            out.warn("Brave Browser is using your iPad");
+            out.sub("Quit it if starting your iPad doesn't work: it can keep the installer from starting it.");
+            out.para("Nothing was lost. Once the installer's app runs again, the split continues at 63 GB for Debian, as you approved.");
+            out.muted(format!("Install tools published with {}", published_said("https://github.com/OrchardLinux/orchard/releases/download/dev-20261216.0416")));
+            out.ok_note("The storage is split", "iPadOS 65 GB · Debian 63 GB");
+            out.fail("Debian needs at least 8 GB, and iPadOS can spare 3 GB right now");
+            out.term.live_restart(vec![s("Starting Apple's restore system on your iPad", FG), s("  a few minutes", MUTED)]);
+            out.term.live(None);
+        };
+        let said = |columns: Option<usize>| {
+            let screen = Screen::default();
+            let mut out = Out { term: Term::wide(Box::new(screen.clone()), columns), json: false };
+            say(&mut out);
+            screen.take().replace("\r\x1b[2K", "\n")
+        };
+        for columns in [80, 60, 40] {
+            let text = said(Some(columns));
+            for line in text.lines() {
+                assert!(text_width(line) < columns, "{columns}: {line:?}");
+            }
+            assert!(text.contains("\n! Brave Browser is using your iPad\n"), "{columns}: {text:?}");
+        }
+        // Without a width nothing is wrapped: each thing said is one line,
+        // the paragraph at its 76 columns.
+        let plain = said(None);
+        assert!(plain.contains("  Quit it if starting your iPad doesn't work: it can keep the installer from starting it.\n"), "{plain:?}");
+        assert!(plain.contains(&format!("  Now    {}{}{}  iPadOS 64 GB, 54 GB used · boot 1 GB · debian 63 GB\n", "▓".repeat(17), "░".repeat(3), "▒".repeat(20))), "{plain:?}");
+        assert!(plain.contains("  Nothing was lost. Once the installer's app runs again, the split continues\n  at 63 GB for Debian, as you approved.\n"), "{plain:?}");
+        assert!(plain.contains("⠋ Starting Apple's restore system on your iPad  a few minutes"), "{plain:?}");
     }
 
     #[test]
@@ -5016,7 +5801,7 @@ channels = [{ name = "stable" }]
             confirmed_at: None,
             started_at: None,
         };
-        let line = shrink_line("Shrink iPadOS", &p);
+        let line = shrink_line("Shrink iPadOS", &p, None);
         let text: String = line.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(text, "Shrink iPadOS  ███████▒░░░░░░░░░░░░  37%  25.8 of 68 GB released");
         let cells = text.chars().filter(|c| matches!(c, '█' | '▒' | '░')).count();
@@ -5025,10 +5810,10 @@ channels = [{ name = "stable" }]
         assert!(text.chars().count() + "⠹ ".len() + "  74:03".len() <= 80);
         // Nothing released yet; all of it released.
         let start = orchard_flow::SplitProgress { measured_bytes: 128 * gb, ..p };
-        let text: String = shrink_line("Shrink iPadOS", &start).iter().map(|(t, _)| t.as_str()).collect();
+        let text: String = shrink_line("Shrink iPadOS", &start, None).iter().map(|(t, _)| t.as_str()).collect();
         assert!(text.starts_with("Shrink iPadOS  ▒▒▒▒▒▒▒▒▒░") && text.contains("  0%  0 of 68 GB released"), "{text}");
         let done = orchard_flow::SplitProgress { measured_bytes: 60 * gb, step_target_bytes: None, ..p };
-        let text: String = shrink_line("Shrink iPadOS", &done).iter().map(|(t, _)| t.as_str()).collect();
+        let text: String = shrink_line("Shrink iPadOS", &done, None).iter().map(|(t, _)| t.as_str()).collect();
         assert!(text.contains(&"█".repeat(SHRINK_BAR)) && text.contains("100%  68 of 68 GB released"), "{text}");
     }
 }

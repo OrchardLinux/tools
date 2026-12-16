@@ -17,7 +17,8 @@ the device's own boot partition and starts one.
   release that tells it apart from an entry of the same title (a kernel
   `orchard kernel add` put there: "Omarchy A dev-flip2"), then the release,
   then "(default)". Rows fit the terminal's width (COLUMNS, else the
-  terminal's own, else 80): a long release is cut in the middle with "…".
+  terminal's own; where neither says, nothing is cut): a long release is
+  cut in the middle with "…".
 - `--list` prints the systems (id, name, kernel where the id doesn't carry
   it, which is the default) and starts nothing. The device stays in m1n1.
 - `--from-proxy` uses an already connected m1n1. Run `orchard launch --from-proxy --list`, then

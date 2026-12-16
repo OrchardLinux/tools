@@ -8,6 +8,13 @@ installs a distribution on the connected iPad or iPhone. It is the flow of
 Orchard's window (`orchard app`) on a terminal: it shows the same steps, asks the same
 questions, and takes an option where a script cannot answer.
 
+What it prints fits the terminal's width, as it is at that moment (`COLUMNS`
+where it is set, else the terminal's own): long lines are wrapped between
+words under their indent, the storage's bars get shorter or put their
+legend on the row below, and the progress line drops what doesn't fit
+instead of wrapping. Without a terminal, or where the width isn't known,
+nothing is wrapped or cut.
+
 ## The source
 
 `orchard install [SOURCE]`, or `--index SOURCE`:
@@ -451,8 +458,9 @@ here from the orchard checkout that `--data` or `ORCHARD_DATA` names:
   that fails, ends the run; the published tools are never taken instead.
 - **Said either way**: the run names the install tools it uses, the
   checkout with its commit (and whether it has uncommitted changes) and the
-  archive's SHA-256, or the build they are published with. With `--json`
-  this is the event `install_tools`.
+  archive's SHA-256, or the build they are published with (on a terminal
+  its name, such as `Orchard dev-20261216.0416`; otherwise its URL). With
+  `--json` this is the event `install_tools`, with the URL.
 
 `orchard launch --disk` still takes the published install tools.
 
@@ -478,5 +486,9 @@ The run's log is `--log FILE`, else `logs/DATE-TIME-cli.log` in the cache
 At a question it ends the run at once. While the storage is split or the
 system is written the first press only warns. Otherwise it ends the run; a
 device still running the resize helper is restarted first. Exit status 8.
+
+On the ramdisk route, while the storage is resized, the first press says so
+and a second one within 5 seconds ends the run; after that a press is a
+first one again. The resize goes on on the device either way.
 
 Events and exit statuses: [reference.md](reference.md#install-and-launch).
