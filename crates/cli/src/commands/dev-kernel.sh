@@ -20,11 +20,13 @@
 #     marked .orchard-dev, so sync and prune leave it, and a release that a
 #     package installed (no mark) is never written over.
 #
-#   dev-kernel.sh add RELEASE STAGE   STAGE: modules/RELEASE/, linux, and
-#                                     optionally initrd, devicetree, options;
+#   dev-kernel.sh add RELEASE STAGE   STAGE: modules/RELEASE/, linux, initrd,
+#                                     and optionally devicetree, options;
 #                                     it leaves the entry's id in STAGE/entry
 #   dev-kernel.sh remove RELEASE
 #   dev-kernel.sh list
+#   dev-kernel.sh template            the initrd orchard kernel add makes
+#                                     STAGE/initrd from (any user)
 set -eu
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
 r=${ROOT:-}
@@ -133,7 +135,7 @@ running() {
 }
 
 # The system's own entry (its files under /TOKEN/): what a development entry
-# starts with unless it brings its own (initrd, device tree, splash), and
+# starts with unless it brings its own (device tree, splash), and
 # what m1n1 boots on this board (its kernel's architecture, its device tree).
 system_entry() {
     for entry in "$boot"/loader/entries/"$token"-*.conf; do
@@ -141,7 +143,6 @@ system_entry() {
         read_entry "$entry"
         case $e_linux in "/$token/"*) ;; *) continue ;; esac
         s_linux=$boot$e_linux
-        s_initrd=$boot$e_initrd
         s_dtb=$boot$e_dtb
         s_splash=$boot${e_linux%/linux}/splash
         s_version=${e_linux%/linux}
@@ -306,9 +307,11 @@ add() {
     s_arch=$(architecture "$s_linux")
     root_want=$(root_of "$options")
     initrd=$stage/initrd dtb=$stage/devicetree
-    [ -f "$initrd" ] || initrd=$s_initrd
+    # Never the system's own initrd: it holds only its own kernel's modules,
+    # so a kernel of another release whose root driver is a module would
+    # wait for its root for ever (OrchardLinux/orchard#914).
+    [ -f "$initrd" ] || die "no initrd for $release in $stage: the system's own holds only its own kernel's modules"
     [ -f "$dtb" ] || dtb=$s_dtb
-    [ -f "$initrd" ] || die "no initrd: $initrd"
     [ -f "$dtb" ] || die "no device tree: $dtb"
     # The device tree keeps the board's file name, as the system's own entry
     # has it: m1n1 lists an entry only if its devicetree is *-BOARD.dtb.
@@ -388,6 +391,24 @@ remove() {
     say "removed $id"
 }
 
+# The initrd of one of the system's own kernels, readable by anyone
+# (/usr/lib/modules/RELEASE/initrd, as orchard's platform layer installs it):
+# orchard kernel add makes a development kernel's initrd from it. The running
+# kernel's if it is the system's own, else the last one's.
+template() {
+    found=
+    for dir in "$modules"/*; do
+        own "${dir##*/}" && found=$dir/initrd
+    done
+    if [ -z "$r" ] && own "$(uname -r)"; then found=$modules/$(uname -r)/initrd; fi
+    [ -n "$found" ] || die "no kernel of this system has its initrd in $modules"
+    printf '%s\n' "$found"
+}
+
+own() {
+    [ -f "$modules/$1/vmlinuz" ] && [ -f "$modules/$1/initrd" ] && [ ! -e "$modules/$1/$MARK" ]
+}
+
 list() {
     find_boot
     load
@@ -403,5 +424,6 @@ case ${1:-} in
     add) [ $# -eq 3 ] || die 'usage: dev-kernel.sh add RELEASE STAGE'; add "$2" "$3" ;;
     remove) [ $# -eq 2 ] || die 'usage: dev-kernel.sh remove RELEASE'; remove "$2" ;;
     list) list ;;
-    *) die 'usage: dev-kernel.sh add RELEASE STAGE | remove RELEASE | list' ;;
+    template) template ;;
+    *) die 'usage: dev-kernel.sh add RELEASE STAGE | remove RELEASE | list | template' ;;
 esac

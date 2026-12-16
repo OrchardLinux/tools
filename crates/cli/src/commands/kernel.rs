@@ -21,7 +21,8 @@ pub struct Add<'a> {
     /// Its modules, as `make modules_install` leaves them:
     /// `…/lib/modules/RELEASE`, whose name is the kernel's release.
     pub modules: &'a Path,
-    /// An initrd instead of the system's own entry's.
+    /// An initrd made for this kernel; without one, `add` makes it from the
+    /// system's own ([`matching_initrd`]).
     pub initrd: Option<&'a Path>,
     /// A device tree instead of the system's own entry's.
     pub dtb: Option<&'a Path>,
@@ -87,6 +88,114 @@ fn release_of(modules: &Path) -> Result<String> {
         return Err(Error::new(Code::InvalidInput, format!("{}: no modules.order or modules.dep; give the directory make modules_install made", modules.display())));
     }
     Ok(release)
+}
+
+/// Why `add` can't make the kernel's initrd itself, and what to do instead.
+fn no_initrd(release: &str, why: impl std::fmt::Display) -> Error {
+    Error::new(Code::Unsupported, format!("can't make an initrd for {release}: {why}"))
+        .hint(format!("give one made for {release} with --initrd FILE"))
+}
+
+/// The name a module goes by in modules.dep and the initrd's lists:
+/// `kernel/drivers/nvme/host/nvme-apple.ko.zst` and `nvme_apple` are both
+/// nvme-apple.
+fn module_name(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.split(".ko").next().unwrap_or(file).replace('_', "-")
+}
+
+/// orchard's initrd for the development kernel `release`, made from
+/// `template`, the initrd of one of the system's own kernels: its BusyBox,
+/// init and settings as they are, with the modules it loads (its storage
+/// modules for the root, and the USB gadget's) taken from `modules` instead,
+/// with their dependencies, as orchard's platform layer makes it
+/// (producers/platform_layer.py, initrd). The system's own initrd holds only
+/// its own kernel's modules: a kernel of another release could not load its
+/// root's driver from it and would wait for the root for ever
+/// (OrchardLinux/orchard#914).
+pub fn matching_initrd(template: &[u8], modules: &Path, release: &str) -> Result<Vec<u8>> {
+    use orchard_formats::cpio;
+    let entries = cpio::read(template).map_err(|e| no_initrd(release, format!("the system's initrd: {e}")))?;
+    let text = |path: &str| entries.iter().find(|e| e.path == path).map(|e| String::from_utf8_lossy(&e.data).into_owned());
+    let Some(storage) = text("etc/orchard/modules") else {
+        return Err(no_initrd(release, "the system's initrd is not orchard's (it has no etc/orchard/modules)"));
+    };
+    let usb = text("etc/orchard/usb-modules").unwrap_or_default();
+    let dep = std::fs::read_to_string(modules.join("modules.dep"))
+        .map_err(|_| no_initrd(release, format!("{} has no modules.dep (run depmod, or make modules_install)", modules.display())))?;
+    let mut depends = std::collections::BTreeMap::new();
+    for line in dep.lines() {
+        if let Some((name, needs)) = line.split_once(':') {
+            depends.insert(name.trim().to_owned(), needs.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        }
+    }
+    let by_name: std::collections::BTreeMap<String, &String> = depends.keys().map(|path| (module_name(path), path)).collect();
+    let builtin: std::collections::BTreeSet<String> =
+        std::fs::read_to_string(modules.join("modules.builtin")).unwrap_or_default().lines().map(module_name).collect();
+
+    // Its storage modules: each a module of this kernel, or built in (then
+    // there is nothing to load); without it the root never comes up.
+    let mut loaded = Vec::new();
+    for name in storage.split_whitespace() {
+        if by_name.contains_key(&module_name(name)) {
+            loaded.push(name);
+        } else if !builtin.contains(&module_name(name)) {
+            return Err(no_initrd(release, format!("the system's root needs {name}, which this kernel has neither as a module nor built in")));
+        }
+    }
+    // The USB gadget's, where this kernel has them as modules, as the
+    // platform layer takes them.
+    let usb: Vec<&str> = usb.split_whitespace().filter(|name| by_name.contains_key(&module_name(name))).collect();
+    let mut wanted = std::collections::BTreeSet::new();
+    let mut pending: Vec<&String> = loaded.iter().chain(&usb).map(|name| by_name[&module_name(name)]).collect();
+    while let Some(path) = pending.pop() {
+        if wanted.insert(path.clone()) {
+            for need in depends.get(path).into_iter().flatten() {
+                match depends.get_key_value(need) {
+                    Some((key, _)) => pending.push(key),
+                    None => return Err(no_initrd(release, format!("{path} needs {need}, which modules.dep does not list"))),
+                }
+            }
+        }
+    }
+
+    // The system's initrd without its modules and module lists, then this
+    // kernel's.
+    let mut nodes = Vec::new();
+    for entry in &entries {
+        let path = entry.path.as_str();
+        if path.starts_with("lib/modules/") || path == "etc/orchard/modules" || path == "etc/orchard/usb-modules" {
+            continue;
+        }
+        match entry.mode & 0o170000 {
+            0o040000 => nodes.push(cpio::Node::Directory { path, mode: entry.mode }),
+            0o100000 => nodes.push(cpio::Node::File { path, mode: entry.mode, data: &entry.data }),
+            _ => return Err(no_initrd(release, format!("the system's initrd has {path}, which is neither a file nor a directory"))),
+        }
+    }
+    let base = format!("lib/modules/{release}");
+    let mut files = Vec::new();
+    let mut dependency_lines = String::new();
+    for path in &wanted {
+        if path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+            return Err(no_initrd(release, format!("modules.dep names {path}")));
+        }
+        let data = std::fs::read(modules.join(path)).map_err(|e| no_initrd(release, format!("{}: {e}", modules.join(path).display())))?;
+        files.push((format!("{base}/{path}"), data));
+        dependency_lines.push_str(format!("{path}: {}", depends[path].join(" ")).trim_end());
+        dependency_lines.push('\n');
+    }
+    files.push((format!("{base}/modules.dep"), dependency_lines.into_bytes()));
+    files.push(("etc/orchard/modules".to_owned(), loaded.iter().map(|n| format!("{n}\n")).collect::<String>().into_bytes()));
+    if !usb.is_empty() {
+        files.push(("etc/orchard/usb-modules".to_owned(), usb.iter().map(|n| format!("{n}\n")).collect::<String>().into_bytes()));
+    }
+    nodes.push(cpio::Node::Directory { path: &base, mode: 0o755 });
+    nodes.extend(files.iter().map(|(path, data)| cpio::Node::File { path, mode: 0o644, data }));
+    let archive = cpio::write_nodes(&nodes).map_err(|e| no_initrd(release, e))?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&archive).context("gzip")?;
+    Ok(encoder.finish().context("gzip")?)
 }
 
 /// The device user's password for sudo, from `--password-file FILE` (`-`:
@@ -160,6 +269,15 @@ impl System {
             return Err(Error::new(Code::Refused, format!("{line}: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// The file at `path` on the system, as it is.
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let out = self.ssh(false, &format!("cat '{path}'")).stdin(Stdio::null()).output().context("ssh")?;
+        if !out.status.success() {
+            return Err(Error::new(Code::Refused, format!("reading {path} on the system failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        Ok(out.stdout)
     }
 
     /// Writes `data` to `path` on the system.
@@ -253,9 +371,20 @@ pub fn add(global: &Global, reach: &ReachArgs, add: &Add, password: Option<Strin
         system.copy_dir(add.modules, &format!("{stage}/modules"))?;
         crate::output::progress(global, "Copying the kernel");
         system.write(&format!("{stage}/linux"), &kernel)?;
-        if let Some(initrd) = &initrd {
-            system.write(&format!("{stage}/initrd"), initrd)?;
-        }
+        // The system's own initrd holds only its own kernel's modules: one
+        // for this kernel is made from it unless --initrd gives one.
+        let initrd = match &initrd {
+            Some(initrd) => initrd.clone(),
+            None => {
+                crate::output::progress(global, &format!("Making an initrd for {release} from the system's own"));
+                let template = system.output(&format!("sh '{stage}/dev-kernel.sh' template"))?;
+                if !template.starts_with("/usr/lib/modules/") || !template.ends_with("/initrd") || template.contains('\'') || template.contains('\n') {
+                    return Err(Error::new(Code::Format, format!("the system named its initrd {template:?}")));
+                }
+                matching_initrd(&system.read(&template)?, add.modules, &release)?
+            }
+        };
+        system.write(&format!("{stage}/initrd"), &initrd)?;
         if let Some(dtb) = &dtb {
             system.write(&format!("{stage}/devicetree"), dtb)?;
         }
@@ -292,10 +421,19 @@ pub fn list(global: &Global, reach: &ReachArgs, password: Option<String>) -> Res
     let stage = system.stage()?;
     // The entries are readable by anyone (the boot partition may need
     // mounting, or the system's configuration writing once: then as root).
-    let script = format!("{stage}/dev-kernel.sh");
-    let listed = system.output(&format!("sh '{script}' list 2>/dev/null")).or_else(|_| system.as_root(global, &script, "list", false));
+    let listed = listed(global, &system, &stage);
     system.clean(&stage);
     Ok(Listed { entries: entries(&listed?) }.into())
+}
+
+/// `dev-kernel.sh list` in `stage`, as the user, else as root: then its lines
+/// go to a file in the stage (the user's, written by the user's shell), so
+/// sudo may ask at a terminal, as for add and remove.
+fn listed(global: &Global, system: &System, stage: &str) -> Result<String> {
+    let script = format!("{stage}/dev-kernel.sh");
+    system
+        .output(&format!("sh '{script}' list 2>/dev/null"))
+        .or_else(|_| system.as_root(global, &script, &format!("list > '{stage}/listed'"), true).and_then(|_| system.output(&format!("cat '{stage}/listed'"))))
 }
 
 /// The `ID RELEASE` lines of `dev-kernel.sh list`, without its remarks.
@@ -322,6 +460,7 @@ mod tests {
         };
         w("etc/orchard/boot-entry", b"token=omarchy-a-1a2b\ntitle=Omarchy A\nsort_key=omarchy-a\ndevicetree=s5l8950x-n42.dtb\noptions=root=PARTUUID=1a2b rw\nboot_partuuid=\n");
         w("usr/lib/modules/6.12.0/vmlinuz", b"OWN");
+        w("usr/lib/modules/6.12.0/initrd", b"INITRD");
         w("boot/omarchy-a-1a2b/6.12.0/linux", &zimage());
         w("boot/omarchy-a-1a2b/6.12.0/initrd", b"INITRD");
         w("boot/omarchy-a-1a2b/6.12.0/s5l8950x-n42.dtb", DTB);
@@ -351,6 +490,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("modules").join(release).join("kernel")).unwrap();
         std::fs::write(dir.join("modules").join(release).join("modules.order"), b"").unwrap();
         std::fs::write(dir.join("linux"), zimage()).unwrap();
+        std::fs::write(dir.join("initrd"), b"DEVINITRD").unwrap();
         std::fs::write(dir.join("options"), b"loglevel=7").unwrap();
     }
 
@@ -377,7 +517,7 @@ mod tests {
              options root=PARTUUID=1a2b rw loglevel=7\narchitecture arm\n"
         );
         let dev = root.join("boot/omarchy-a-1a2b-dev/6.12.0-dev1");
-        assert_eq!(std::fs::read(dev.join("initrd")).unwrap(), b"INITRD", "the system's own initrd");
+        assert_eq!(std::fs::read(dev.join("initrd")).unwrap(), b"DEVINITRD", "the initrd made for it");
         assert_eq!(std::fs::read(dev.join("splash")).unwrap(), b"SPLASH");
         assert!(root.join("usr/lib/modules/6.12.0-dev1/.orchard-dev").is_file());
         assert!(!root.join("usr/lib/modules/6.12.0-dev1/vmlinuz").exists(), "boot-entries sync must not see a kernel there");
@@ -617,5 +757,140 @@ mod tests {
         assert_eq!(password(&file).unwrap(), "secret");
         let _ = std::fs::remove_file(&file);
         assert!(password(Path::new("/nonexistent/orchard-password")).is_err());
+    }
+    #[test]
+    fn without_an_initrd_of_its_own_the_entry_is_refused() {
+        // The system's own initrd holds only its own kernel's modules
+        // (orchard#914): the script never falls back to it.
+        let root = fresh("no-initrd");
+        let staged = root.join("stage");
+        stage(&staged, "6.12.0-dev1");
+        std::fs::remove_file(staged.join("initrd")).unwrap();
+        let out = run(&root, &["add", "6.12.0-dev1", staged.to_str().unwrap()]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("the system's own holds only its own kernel's modules"), "{}", stderr(&out));
+        assert!(!root.join("boot/loader/entries/dev-omarchy-a-1a2b-6.12.0-dev1.conf").exists());
+        assert!(!root.join("usr/lib/modules/6.12.0-dev1").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_template_is_a_system_kernels_initrd_never_a_development_ones() {
+        let root = fresh("template");
+        let out = run(&root, &["template"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{}/usr/lib/modules/6.12.0/initrd\n", root.display()));
+        // A development kernel's modules (marked) are not the system's.
+        let dev = root.join("usr/lib/modules/7.0.0-dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        for file in ["vmlinuz", "initrd", ".orchard-dev"] {
+            std::fs::write(dev.join(file), b"").unwrap();
+        }
+        assert_eq!(String::from_utf8_lossy(&run(&root, &["template"]).stdout), format!("{}/usr/lib/modules/6.12.0/initrd\n", root.display()));
+        std::fs::remove_file(root.join("usr/lib/modules/6.12.0/initrd")).unwrap();
+        let out = run(&root, &["template"]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("no kernel of this system has its initrd"), "{}", stderr(&out));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// orchard's initrd for the system's kernel 6.12.0, as the platform layer
+    /// makes it: init, BusyBox, its storage and USB modules and their lists.
+    fn system_initrd() -> Vec<u8> {
+        use orchard_formats::cpio::Node;
+        let archive = orchard_formats::cpio::write_nodes(&[
+            Node::Directory { path: "newroot", mode: 0o755 },
+            Node::File { path: "init", mode: 0o755, data: b"#!/bin/busybox sh\n" },
+            Node::File { path: "bin/busybox", mode: 0o755, data: b"BUSYBOX" },
+            Node::File { path: "etc/orchard/usb-identity", mode: 0o644, data: b"ID" },
+            Node::File { path: "etc/orchard/modules", mode: 0o644, data: b"nvme\nnvme-apple\n" },
+            Node::File { path: "etc/orchard/usb-modules", mode: 0o644, data: b"libcomposite\nusb_f_ncm\n" },
+            Node::File { path: "lib/modules/6.12.0/kernel/nvme-apple.ko", mode: 0o644, data: b"OLD" },
+            Node::File { path: "lib/modules/6.12.0/modules.dep", mode: 0o644, data: b"kernel/nvme-apple.ko:\n" },
+        ])
+        .unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&archive).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// A development kernel's modules, as make modules_install leaves them.
+    fn dev_modules(name: &str, dep: &str, builtin: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("orchard-dev-kernel-initrd-{name}-{}", std::process::id())).join("7.3.0-dev");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kernel/drivers/nvme/host")).unwrap();
+        std::fs::create_dir_all(dir.join("kernel/drivers/usb/gadget")).unwrap();
+        std::fs::write(dir.join("modules.dep"), dep).unwrap();
+        std::fs::write(dir.join("modules.builtin"), builtin).unwrap();
+        for line in dep.lines() {
+            let path = line.split(':').next().unwrap();
+            std::fs::write(dir.join(path), format!("NEW {path}")).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_initrd_made_for_a_kernel_carries_its_own_modules() {
+        let modules = dev_modules(
+            "ok",
+            "kernel/drivers/nvme/host/nvme-apple.ko.zst: kernel/drivers/nvme/host/nvme-core.ko.zst\n\
+             kernel/drivers/nvme/host/nvme-core.ko.zst:\n\
+             kernel/drivers/usb/gadget/libcomposite.ko.zst:\n\
+             kernel/drivers/usb/gadget/unrelated.ko.zst:\n",
+            // nvme is built in: nothing to load. usb_f_ncm is absent: left out.
+            "kernel/drivers/nvme/host/nvme.ko\n",
+        );
+        let made = matching_initrd(&system_initrd(), &modules, "7.3.0-dev").unwrap();
+        assert_eq!(&made[..2], &[0x1f, 0x8b], "gzip-compressed, as orchard's own");
+        let entries = orchard_formats::cpio::read(&made).unwrap();
+        let file = |path: &str| entries.iter().find(|e| e.path == path).map(|e| (e.mode, String::from_utf8_lossy(&e.data).into_owned()));
+        assert_eq!(file("init"), Some((0o100755, "#!/bin/busybox sh\n".into())));
+        assert_eq!(file("bin/busybox"), Some((0o100755, "BUSYBOX".into())));
+        assert_eq!(file("etc/orchard/usb-identity").unwrap().1, "ID");
+        assert_eq!(file("newroot").unwrap().0, 0o040755);
+        assert_eq!(file("etc/orchard/modules").unwrap().1, "nvme-apple\n");
+        assert_eq!(file("etc/orchard/usb-modules").unwrap().1, "libcomposite\n");
+        assert_eq!(
+            file("lib/modules/7.3.0-dev/modules.dep").unwrap().1,
+            "kernel/drivers/nvme/host/nvme-apple.ko.zst: kernel/drivers/nvme/host/nvme-core.ko.zst\n\
+             kernel/drivers/nvme/host/nvme-core.ko.zst:\n\
+             kernel/drivers/usb/gadget/libcomposite.ko.zst:\n"
+        );
+        assert_eq!(file("lib/modules/7.3.0-dev/kernel/drivers/nvme/host/nvme-core.ko.zst").unwrap().1, "NEW kernel/drivers/nvme/host/nvme-core.ko.zst");
+        assert!(file("lib/modules/7.3.0-dev/kernel/drivers/usb/gadget/unrelated.ko.zst").is_none());
+        assert!(!entries.iter().any(|e| e.path.starts_with("lib/modules/6.12.0")), "none of the system kernel's modules");
+        let _ = std::fs::remove_dir_all(modules.parent().unwrap());
+    }
+
+    #[test]
+    fn a_kernel_without_the_roots_storage_driver_gets_no_initrd() {
+        let modules = dev_modules("missing", "kernel/drivers/usb/gadget/libcomposite.ko:\n", "kernel/drivers/nvme/host/nvme.ko\n");
+        let err = matching_initrd(&system_initrd(), &modules, "7.3.0-dev").unwrap_err();
+        assert!(err.to_string().contains("the system's root needs nvme-apple, which this kernel has neither as a module nor built in"), "{err}");
+        assert!(format!("{err:?}").contains("--initrd"), "{err:?}");
+        // Nor without modules.dep, nor from an initrd that isn't orchard's.
+        std::fs::remove_file(modules.join("modules.dep")).unwrap();
+        assert!(matching_initrd(&system_initrd(), &modules, "7.3.0-dev").unwrap_err().to_string().contains("has no modules.dep"));
+        let other = orchard_formats::cpio::write(&[orchard_formats::cpio::File { path: "init", data: b"" }]).unwrap();
+        assert!(matching_initrd(&other, &modules, "7.3.0-dev").unwrap_err().to_string().contains("is not orchard's"));
+        let _ = std::fs::remove_dir_all(modules.parent().unwrap());
+    }
+
+    #[test]
+    fn the_list_as_root_asks_sudo_and_comes_back_through_a_file() {
+        // Unreadable as the user (the boot partition), so as root, whose
+        // lines go to the stage's file.
+        let dir = std::env::temp_dir().join(format!("orchard-dev-kernel-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sudo = dir.join("sudo");
+        std::fs::write(&sudo, "#!/bin/sh\n[ \"$1\" = -S ] || exit 1\nshift 3\nIFS= read -r p\n[ \"$p\" = secret ] || exit 1\nAS_ROOT=1 exec \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&sudo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("dev-kernel.sh"), "[ -n \"${AS_ROOT:-}\" ] || { echo 'not root' >&2; exit 1; }\necho 'dev-a-1-6.1-x 6.1-x'\n").unwrap();
+        let system = System { argv: vec!["sh".into(), "-c".into()], password: Some("secret".into()), sudo: sudo.to_str().unwrap().to_owned() };
+        let got = listed(&quiet(), &system, dir.to_str().unwrap()).unwrap();
+        assert_eq!(entries(&got).len(), 1, "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
