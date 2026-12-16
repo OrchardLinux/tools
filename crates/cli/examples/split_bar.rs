@@ -7,8 +7,18 @@
 //!   /tmp/split-bar TOTAL IOS_NOW IOS_USED IOS_MINIMUM [NAME] [PARTITION:GB:FILESYSTEM ...]
 //!
 //! First what is there: the storage as one bar across the terminal and a
-//! line for each part of it. Then the new split, on a second bar with a
-//! handle. Nothing is indented.
+//! line for each part of it. Then the new split, on a second bar whose
+//! boundary moves with the keys.
+//!
+//! Two rules it keeps:
+//! - Every key press moves the boundary visibly. It is drawn to an eighth of
+//!   a cell (the block characters ▏▎▍▌▋▊▉), and where even that is coarser
+//!   than a GB (a large disk in a narrow window) a press moves by as many GB
+//!   as one eighth is.
+//! - Nothing else moves when it does: every number has its own column of a
+//!   fixed width, the message has a line of its own that is there whether it
+//!   says something or not, and the parts of the bar that don't change are
+//!   placed once, not rounded again against the part that does.
 //!
 //! Keys: ← → one GB, ↑ ↓ (or shift ← →) ten, Home/End the limits, digits
 //! type a size, Enter takes it, Esc or q leaves.
@@ -30,6 +40,9 @@ const EMPTY: Rgb = (32, 35, 52);
 /// The new system's share.
 const FROM: Rgb = (122, 162, 247);
 const TO: Rgb = (187, 154, 247);
+
+/// Every line starts here.
+const INDENT: &str = "  ";
 
 /// The least the system gets, whatever the storage.
 const LEAST: u32 = 3;
@@ -102,22 +115,56 @@ fn cells(parts: &[(u32, Rgb)], total: u32, width: usize) -> Vec<Rgb> {
     out
 }
 
-fn paint(cells: &[Rgb], handle: Option<usize>) -> String {
+fn paint(cells: &[Rgb]) -> String {
     let mut out = String::new();
-    for (i, c) in cells.iter().enumerate() {
-        if handle == Some(i) {
-            out += &format!("{}{}▐", bg(*c), fg((255, 255, 255)));
+    for c in cells {
+        out += &format!("{} ", bg(*c));
+    }
+    out + RESET
+}
+
+/// How many GB one key press moves: one, or as many as an eighth of a cell
+/// stands for where that is more, so that every press shows.
+fn step_of(total: u32, width: usize) -> u32 {
+    (f64::from(total) / (width * 8) as f64).ceil().max(1.0) as u32
+}
+
+/// The new split's bar: iPadOS up to `ios` GB, then the system. What iPadOS
+/// uses and its floor are placed once, by the cell; the boundary between
+/// the two systems to an eighth of a cell.
+fn split_bar(s: &Storage, ios: u32, width: usize) -> String {
+    const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let cell = |gb: u32| ((f64::from(gb) / f64::from(s.total)) * width as f64).round() as usize;
+    let used_end = cell(s.ios_used).max(1);
+    let boundary = ((f64::from(ios) / f64::from(s.total)) * (width * 8) as f64).round() as usize;
+    let (whole, part) = (boundary / 8, boundary % 8);
+    let first = cell(s.ios_minimum).min(width);
+    let mut out = String::new();
+    for i in 0..width {
+        let ios_colour = if i < used_end { USED } else { SPARE };
+        // The system's gradient starts where iPadOS can end at the earliest,
+        // so its colours stay where they are while the boundary moves.
+        let system = mix(FROM, TO, i.saturating_sub(first) as f64 / (width - first).max(1) as f64);
+        if i < whole {
+            out += &format!("{} ", bg(ios_colour));
+        } else if i == whole && part > 0 {
+            out += &format!("{}{}{}", bg(system), fg(ios_colour), EIGHTHS[part]);
         } else {
-            out += &format!("{} ", bg(*c));
+            out += &format!("{} ", bg(system));
         }
     }
     out + RESET
 }
 
-/// A line of the breakdown: a swatch in the bar's colour, the name, its size
-/// right-aligned, and what there is to say about it.
-fn part(colour: Rgb, name: &str, name_width: usize, gb: u32, note: &str, strong: bool) -> String {
-    format!("{}■{} {}{:<name_width$}{}  {}{:>3} GB{}  {}{}{}", fg(colour), RESET, fg(if strong { FG } else { SUB }), name, RESET, fg(if strong { FG } else { SUB }), gb, RESET, fg(MUTED), note, RESET)
+/// A line of the breakdown: a swatch in the bar's colour, the name, its
+/// size, and what there is to say about it. Each in a column of its own.
+fn part(colour: Rgb, name: &str, name_width: usize, size: &str, note: &str, strong: bool) -> String {
+    let tone = if strong { FG } else { SUB };
+    // What the note has room for: the line never reaches the terminal's edge,
+    // which would wrap it and move everything under it.
+    let room = (columns() - 1).saturating_sub(INDENT.len() + 2 + name_width + 2 + 6 + 2);
+    let note: String = if note.chars().count() > room { note.chars().take(room.saturating_sub(1)).collect::<String>().trim_end().to_owned() + "…" } else { note.to_owned() };
+    format!("{INDENT}{}■{} {}{:<name_width$}{}  {}{:>3} GB{}  {}{}{}", fg(colour), RESET, fg(tone), name, RESET, fg(tone), size, RESET, fg(MUTED), note, RESET)
 }
 
 fn there(s: &Storage, width: usize) -> Vec<String> {
@@ -125,14 +172,14 @@ fn there(s: &Storage, width: usize) -> Vec<String> {
     let mut parts = vec![(s.ios_used, USED), (s.ios_now.saturating_sub(s.ios_used), SPARE)];
     parts.extend(s.after.iter().enumerate().map(|(i, p)| (p.gb, THERE[i % THERE.len()])));
     parts.push((s.unallocated(), EMPTY));
-    let mut lines = vec![format!("{BOLD}{}Storage{RESET}  {}{} GB{}", fg(FG), fg(MUTED), s.total, RESET), paint(&cells(&parts, s.total, width), None)];
+    let mut lines = vec![format!("{INDENT}{BOLD}{}Storage{RESET}  {}{} GB{}", fg(FG), fg(MUTED), s.total, RESET), format!("{INDENT}{}", paint(&cells(&parts, s.total, width)))];
     let spare = s.ios_now.saturating_sub(s.ios_used);
-    lines.push(part(USED, "iPadOS", name_width, s.ios_now, &format!("{} GB used · {} GB free", s.ios_used, spare), false));
+    lines.push(part(USED, "iPadOS", name_width, &s.ios_now.to_string(), &format!("{} GB used · {} GB free", s.ios_used, spare), false));
     for (i, p) in s.after.iter().enumerate() {
-        lines.push(part(THERE[i % THERE.len()], &p.name, name_width, p.gb, &p.filesystem, false));
+        lines.push(part(THERE[i % THERE.len()], &p.name, name_width, &p.gb.to_string(), &p.filesystem, false));
     }
     if s.unallocated() > 0 {
-        lines.push(part(EMPTY, "free", name_width, s.unallocated(), "not in use", false));
+        lines.push(part(EMPTY, "free", name_width, &s.unallocated().to_string(), "not in use", false));
     }
     lines
 }
@@ -140,45 +187,38 @@ fn there(s: &Storage, width: usize) -> Vec<String> {
 fn split(s: &Storage, linux: u32, typed: &str, note: Option<&str>, width: usize) -> Vec<String> {
     let name_width = s.after.iter().map(|p| p.name.chars().count()).chain([6, s.name.chars().count()]).max().unwrap_or(6);
     let ios = s.total - linux;
-    let kept = ios.min(s.ios_minimum).saturating_sub(s.ios_used);
-    let parts = [(s.ios_used, USED), (kept, SPARE), (ios.saturating_sub(s.ios_used + kept), SPARE), (linux, FROM)];
-    let mut bar = cells(&parts, s.total, width);
-    // The system's share as a gradient, and the handle on iPadOS's last cell.
-    let start = bar.iter().position(|c| *c == FROM).unwrap_or(width);
-    for (i, c) in bar.iter_mut().enumerate().skip(start) {
-        *c = mix(FROM, TO, (i - start) as f64 / (width - start).max(1) as f64);
-    }
-    let mut lines = vec![format!("{BOLD}{}New split{RESET}", fg(FG)), paint(&bar, Some(start.saturating_sub(1)))];
+    let mut lines = vec![format!("{INDENT}{BOLD}{}New split{RESET}", fg(FG)), format!("{INDENT}{}", split_bar(s, ios, width))];
+    // The change against now, in a column as wide as its widest value.
     let change = |now: u32, then: u32| match then.cmp(&now) {
-        std::cmp::Ordering::Greater => format!("+{} GB", then - now),
-        std::cmp::Ordering::Less => format!("−{} GB", now - then),
-        std::cmp::Ordering::Equal => "as now".to_owned(),
+        std::cmp::Ordering::Greater => format!("{:>7}", format!("+{} GB", then - now)),
+        std::cmp::Ordering::Less => format!("{:>7}", format!("−{} GB", now - then)),
+        std::cmp::Ordering::Equal => format!("{:>7}", "as now"),
     };
-    lines.push(part(USED, "iPadOS", name_width, ios, &format!("{} · {} GB free", change(s.ios_now, ios), ios.saturating_sub(s.ios_used)), true));
+    lines.push(part(USED, "iPadOS", name_width, &ios.to_string(), &format!("{}  {:>3} GB free", change(s.ios_now, ios), ios.saturating_sub(s.ios_used)), true));
     let before: u32 = s.after.iter().map(|p| p.gb).sum();
     let replaces = match s.after.as_slice() {
         [] => String::new(),
-        [one] => format!(" · replaces {}", one.name),
-        many => format!(" · replaces {} and {}", many[..many.len() - 1].iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "), many[many.len() - 1].name),
+        [one] => format!("  replaces {}", one.name),
+        many => format!("  replaces {} and {}", many[..many.len() - 1].iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "), many[many.len() - 1].name),
     };
-    let shown = if typed.is_empty() { String::new() } else { format!("  {}{typed}▏{}", fg(FROM), RESET) };
-    lines.push(part(mix(FROM, TO, 0.5), &s.name, name_width, linux, &format!("{}{replaces}", if before > 0 { change(before, linux) } else { "new".to_owned() }), true) + &shown);
-    lines.push(match note {
-        Some(note) => format!("{}{}{}", fg(YELLOW), note, RESET),
-        None => {
-            // The keys, as many as fit.
-            let keys = ["← → 1 GB", "↑ ↓ 10 GB", "type a size", "Enter takes it", "Esc leaves"];
-            let mut line = String::new();
-            for k in keys {
-                if line.chars().count() + k.chars().count() + 3 > width {
-                    break;
-                }
-                line += if line.is_empty() { "" } else { " · " };
-                line += k;
-            }
-            format!("{}{}{}", fg(MUTED), line, RESET)
+    // What is being typed stands where the size is, in its column.
+    let size = if typed.is_empty() { linux.to_string() } else { format!("{}{typed}{}{}", fg(FROM), RESET, fg(FG)) };
+    let size = if typed.is_empty() { size } else { format!("{}{size}", " ".repeat(3usize.saturating_sub(typed.chars().count()))) };
+    lines.push(part(mix(FROM, TO, 0.5), &s.name, name_width, &size, &format!("{}{replaces}", if before > 0 { change(before, linux) } else { format!("{:>7}", "new") }), true));
+    // The message's own line: there whether it says something or not.
+    lines.push(format!("{INDENT}{}{}{}", fg(YELLOW), note.unwrap_or_default(), RESET));
+    // The keys, as many as fit.
+    let step = step_of(s.total, width);
+    let keys = [format!("← → {step} GB"), format!("↑ ↓ {} GB", step * 10), "type a size".to_owned(), "Enter takes it".to_owned(), "Esc leaves".to_owned()];
+    let mut line = String::new();
+    for k in &keys {
+        if line.chars().count() + k.chars().count() + 3 > width {
+            break;
         }
-    });
+        line += if line.is_empty() { "" } else { " · " };
+        line += k;
+    }
+    lines.push(format!("{INDENT}{}{}{}", fg(MUTED), line, RESET));
     lines
 }
 
@@ -186,9 +226,14 @@ thread_local! {
     static LAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The bars' width: the terminal's, less the indent on both sides.
+fn bar_width() -> usize {
+    (columns() - 1).saturating_sub(2 * INDENT.len()).max(16)
+}
+
 /// Draws both parts; again in place from the second time on.
 fn draw(s: &Storage, linux: u32, typed: &str, note: Option<&str>) {
-    let width = columns() - 1;
+    let width = bar_width();
     let mut lines = there(s, width);
     lines.push(String::new());
     lines.extend(split(s, linux, typed, note, width));
@@ -314,6 +359,7 @@ fn main() {
         };
         let pressed = key(&mut std::io::Cursor::new([pressed]).chain(&mut input));
         note = None;
+        let by = i64::from(step_of(s.total, bar_width()));
         let mut step = |by: i64, typed: &mut String| {
             typed.clear();
             let wanted = i64::from(linux) + by;
@@ -327,10 +373,10 @@ fn main() {
         };
         match pressed {
             // The handle moves the way the arrow points: left gives the system more.
-            Key::Left => step(1, &mut typed),
-            Key::Right => step(-1, &mut typed),
-            Key::Up => step(10, &mut typed),
-            Key::Down => step(-10, &mut typed),
+            Key::Left => step(by, &mut typed),
+            Key::Right => step(-by, &mut typed),
+            Key::Up => step(10 * by, &mut typed),
+            Key::Down => step(-10 * by, &mut typed),
             Key::Home => step(i64::from(s.total), &mut typed),
             Key::End => step(-i64::from(s.total), &mut typed),
             Key::Digit(c) if typed.len() < 4 => {
@@ -356,7 +402,7 @@ fn main() {
     std::io::stdout().flush().ok();
     stty(&[&saved]);
     match taken {
-        Some(gb) => println!("{}✓{} iPadOS {} GB · {} {} GB", fg(GREEN), RESET, s.total - gb, s.name, gb),
-        None => println!("{}Nothing chosen.{}", fg(MUTED), RESET),
+        Some(gb) => println!("{INDENT}{}✓{} iPadOS {} GB · {} {} GB", fg(GREEN), RESET, s.total - gb, s.name, gb),
+        None => println!("{INDENT}{}Nothing chosen.{}", fg(MUTED), RESET),
     }
 }
