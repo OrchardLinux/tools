@@ -9,6 +9,14 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- On the checkra1n route (iOS 12 to 14), wait for the device to be unlocked
+  once after checkra1n starts iOS before copying the helper onto `/private/var`.
+  Before, a device with a passcode failed immediately with
+  `Copying orchard-companion failed on the device: cat: stdout: Operation not permitted`
+  before there was time to unlock it at the Lock Screen (#277).
+
 ## [0.4.20] - 2026-12-16
 
 ### Command line
