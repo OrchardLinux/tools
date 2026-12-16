@@ -34,8 +34,9 @@ and the iOS version it runs, by `routes.toml` in the board data.
 | `dopamine` | the app is installed and gets access by itself, without DFU mode | A8 to A13 and later, by iOS version |
 | `amethyst` | the same without DFU mode, for iOS 12 and 13 | every device, iOS 12.0 to 13.7 |
 
-`--access ROUTE` names one; `--palera1n`, `--checkra1n`, `--dopamine` and
-`--amethyst` are its short forms. palera1n is taken when none is named.
+`--access ROUTE` names one; `--palera1n`, `--checkra1n`, `--dopamine`,
+`--amethyst` and `--ramdisk` are its short forms. palera1n is taken when
+none is named.
 
 A device that is **jailbroken already** needs none of them, and no computer:
 its package manager installs Resize APFS ([Already jailbroken](#already-jailbroken)).
@@ -132,9 +133,9 @@ come with each Resize APFS release from 0.6.0 on. To install afterwards,
 `orchard install` without resizing (`--no-split`), or Skip at "make room" in
 the installer app ([install.md](install.md)).
 
-## Without starting iOS: `--ramdisk`
+## Without starting iOS: ramdisk
 
-Experimental. `orchard resize --ramdisk` puts no app on the device: it starts
+Experimental. `orchard resize --ramdisk` (or `--access ramdisk`) puts no app on the device: it starts
 Apple's own restore system from DFU mode with a program of ours in it, and
 the computer does the resize, as `install --split` does. Nothing is restored
 or updated, and no jailbreak is used. For A7 to A10 devices with iOS 12 or

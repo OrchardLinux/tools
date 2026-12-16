@@ -30,12 +30,17 @@ pub struct AccessFlags {
     /// Short for --access amethyst
     #[arg(long, conflicts_with = "access")]
     amethyst: bool,
+    /// Short for --access ramdisk
+    #[arg(long, conflicts_with = "access")]
+    ramdisk: bool,
 }
 
 #[derive(clap::Args)]
 pub struct Args {
     /// The access route, the way the app gets into iPadOS (palera1n, ...);
-    /// palera1n when none is named
+    /// palera1n when none is named. ramdisk (experimental) puts no app on
+    /// the device: iOS is resized from Apple's restore system, without
+    /// starting it (A7 to A10, iOS 12 or later)
     #[arg(long, value_name = "ROUTE")]
     access: Option<String>,
     #[command(flatten)]
@@ -48,26 +53,22 @@ pub struct Args {
     /// where Xcode has an account (Linux always signs this way)
     #[arg(long, conflicts_with = "team")]
     xtool: bool,
-    /// Experimental: resize from Apple's restore system, without starting
-    /// iOS and without an app on the device (A7 to A10, iOS 12 or later)
-    #[arg(long, conflicts_with_all = ["access", "palera1n", "checkra1n", "dopamine", "amethyst"], )]
-    ramdisk: bool,
-    /// --ramdisk: the GB for Linux after iOS; asked for where not given
-    #[arg(long, value_name = "GB", requires = "ramdisk")]
+    /// ramdisk: the GB for Linux after iOS; asked for where not given
+    #[arg(long, value_name = "GB")]
     size: Option<u32>,
-    /// --ramdisk: the partitions after iOS (an installed Linux) may be erased
-    #[arg(long, requires = "ramdisk")]
+    /// ramdisk: the partitions after iOS (an installed Linux) may be erased
+    #[arg(long)]
     erase_linux: bool,
     /// --ramdisk: a folder with the route's programs in place of the
     /// published ones (ramdisk/build.sh), and optionally kpf.bin
-    #[arg(long, hide = true, value_name = "DIR", requires = "ramdisk")]
+    #[arg(long, hide = true, value_name = "DIR")]
     ramdisk_files: Option<std::path::PathBuf>,
     /// --ramdisk: the installed iOS's build (such as 21H461), for a device
     /// that is in DFU mode already and can't be asked
-    #[arg(long, hide = true, value_name = "BUILD", requires = "ramdisk")]
+    #[arg(long, hide = true, value_name = "BUILD")]
     ios_build: Option<String>,
     /// --ramdisk: a Pongo to use instead of the release's, as `orchard run --pongo`
-    #[arg(long, hide = true, value_name = "FILE", requires = "ramdisk")]
+    #[arg(long, hide = true, value_name = "FILE")]
     pongo: Option<std::path::PathBuf>,
     /// Seconds to wait for the device in DFU mode
     #[arg(long, default_value = "0")]
@@ -80,13 +81,17 @@ pub struct Args {
 pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let started = Instant::now();
     let say = |message: &str| output::progress(global, &format!("[{:.3}s] {message}", started.elapsed().as_secs_f64()));
-    let short = [(args.short.palera1n, "palera1n"), (args.short.checkra1n, "checkra1n"), (args.short.dopamine, "dopamine"), (args.short.amethyst, "amethyst")];
+    let short = [(args.short.palera1n, "palera1n"), (args.short.checkra1n, "checkra1n"), (args.short.dopamine, "dopamine"), (args.short.amethyst, "amethyst"), (args.short.ramdisk, "ramdisk")];
     let route = args.access.as_deref().or(short.into_iter().find_map(|(set, name)| set.then_some(name))).unwrap_or("palera1n");
 
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
-    if args.ramdisk {
+    if route == "ramdisk" {
         return ramdisk(global, args, &catalog, &say, started);
+    }
+    // What only the ramdisk route takes.
+    if args.size.is_some() || args.erase_linux || args.ramdisk_files.is_some() || args.ios_build.is_some() || args.pongo.is_some() {
+        return Err(Error::new(Code::InvalidInput, format!("--size, --erase-linux and the ramdisk's own options go with --ramdisk: by the {route} route the resize is done in the app")));
     }
     let routes = routes::read(&catalog)?;
     routes.named(Kind::Access, route)?;
