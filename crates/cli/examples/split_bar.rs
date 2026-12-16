@@ -148,14 +148,37 @@ fn handle_span(s: &Storage, ios: u32, width: usize) -> (usize, usize) {
     (from, from + band)
 }
 
-/// The row above and the row below the bar: nothing but the handle, which
-/// so stands out of the bar. Its edges fall inside cells as on the bar: the
-/// first cell is empty then handle (the block character drawn in reverse),
-/// the last handle then empty.
-fn handle_row(s: &Storage, ios: u32, width: usize) -> String {
+/// The row above and the row below the bar: nothing but the handle's ends,
+/// half a row tall, so that it stands out of the bar by half a cell each
+/// way. CAPS=full in the environment makes them a whole row.
+///
+/// A cell can be half as tall or cut at an eighth of its width, not both:
+/// the characters for half a row come whole or as quarters (▄ ▗ ▖ above,
+/// ▀ ▝ ▘ below). So the ends go to the nearest half cell, while the handle
+/// on the bar itself goes to the eighth: they can sit a quarter cell apart.
+fn handle_row(s: &Storage, ios: u32, width: usize, above: bool) -> String {
     const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let (from, to) = handle_span(s, ios, width);
+    let full = std::env::var("CAPS").is_ok_and(|v| v == "full");
     let mut out = String::new();
+    if !full && to > from {
+        // To the nearest half cell, a cell wide.
+        let halves = ((from + 2) / 4).min(width * 2 - 2);
+        let (cell, shifted) = (halves / 2, halves % 2 == 1);
+        for i in 0..width {
+            let piece = match (i == cell, i == cell + 1, shifted) {
+                (true, _, false) => Some(if above { '▄' } else { '▀' }),
+                (true, _, true) => Some(if above { '▗' } else { '▝' }),
+                (_, true, true) => Some(if above { '▖' } else { '▘' }),
+                _ => None,
+            };
+            match piece {
+                Some(c) => out += &format!("{}{c}{RESET}", fg(HANDLE)),
+                None => out.push(' '),
+            }
+        }
+        return out;
+    }
     for i in 0..width {
         let (start, end) = (i * 8, i * 8 + 8);
         if to <= start || from >= end {
@@ -249,8 +272,12 @@ fn there(s: &Storage, width: usize) -> Vec<String> {
 fn split(s: &Storage, linux: u32, typed: &str, note: Option<&str>, width: usize) -> Vec<String> {
     let name_width = s.after.iter().map(|p| p.name.chars().count()).chain([6, s.name.chars().count()]).max().unwrap_or(6);
     let ios = s.total - linux;
-    let grip = format!("{INDENT}{}", handle_row(s, ios, width));
-    let mut lines = vec![format!("{INDENT}{BOLD}{}New split{RESET}", fg(FG)), grip.clone(), format!("{INDENT}{}", split_bar(s, ios, width)), grip];
+    let mut lines = vec![
+        format!("{INDENT}{BOLD}{}New split{RESET}", fg(FG)),
+        format!("{INDENT}{}", handle_row(s, ios, width, true)),
+        format!("{INDENT}{}", split_bar(s, ios, width)),
+        format!("{INDENT}{}", handle_row(s, ios, width, false)),
+    ];
     // The change against now, in a column as wide as its widest value.
     let change = |now: u32, then: u32| match then.cmp(&now) {
         std::cmp::Ordering::Greater => format!("{:>7}", format!("+{} GB", then - now)),
