@@ -11,17 +11,13 @@
 //! boundary moves with the keys.
 //!
 //! Two rules it keeps:
-//! - Every key press moves the boundary visibly. It is drawn to an eighth of
-//!   a cell (the block characters ▏▎▍▌▋▊▉), and where even that is coarser
-//!   than a GB (a large disk in a narrow window) a press moves by as many GB
-//!   as one eighth is.
+//! - Every key press moves the handle. It sits at whole and half cells, and
+//!   where half a cell is more than a GB (a large disk, a narrow window) a
+//!   press moves by as many GB as half a cell is.
 //! - Nothing else moves when it does: every number has its own column of a
 //!   fixed width, the message has a line of its own that is there whether it
 //!   says something or not, and the parts of the bar that don't change are
 //!   placed once, not rounded again against the part that does.
-//!
-//! Keys: ← → one GB, ↓ ↑ (or shift ← →) ten the same way, Home/End the limits, digits
-//! type a size, Enter takes it, Esc or q leaves.
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
@@ -123,125 +119,76 @@ fn paint(cells: &[Rgb]) -> String {
     out + RESET
 }
 
-/// How many GB one key press moves: one, or as many as an eighth of a cell
-/// stands for where that is more, so that every press shows.
-fn step_of(total: u32, width: usize) -> u32 {
-    (f64::from(total) / (width * 8) as f64).ceil().max(1.0) as u32
-}
-
-/// The handle: one cell wide (the least a band can be and still start at
-/// any eighth) and three rows tall, so that it sticks out above and below
-/// the bar. HANDLE=N in the environment tries another width in cells; 0 is
-/// none, the boundary alone.
-const HANDLE: Rgb = (255, 255, 255);
-fn handle_cells() -> usize {
-    std::env::var("HANDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
-}
-
-/// Where the handle is, in eighths of a cell: centred on the boundary and
-/// kept inside the bar.
-fn handle_span(s: &Storage, ios: u32, width: usize) -> (usize, usize) {
-    let units = width * 8;
-    let boundary = ((f64::from(ios) / f64::from(s.total)) * units as f64).round() as usize;
-    let band = handle_cells() * 8;
-    let from = boundary.saturating_sub(band / 2).min(units.saturating_sub(band));
-    (from, from + band)
-}
-
-/// The row above and the row below the bar: nothing but the handle's ends,
-/// half a row tall, so that it stands out of the bar by half a cell each
-/// way. CAPS=full in the environment makes them a whole row.
+/// The handle: one cell wide, on the boundary between the two systems, and
+/// standing out of the bar by half a row above and below.
 ///
-/// A cell can be half as tall or cut at an eighth of its width, not both:
-/// the characters for half a row come whole or as quarters (▄ ▗ ▖ above,
-/// ▀ ▝ ▘ below). So the ends go to the nearest half cell, while the handle
-/// on the bar itself goes to the eighth: they can sit a quarter cell apart.
+/// It sits at whole and half cells, all three rows alike. Half a row only
+/// comes whole or in quarters (▄ ▗ ▖ above, ▀ ▝ ▘ below), so the ends can't
+/// be placed finer than that, and a handle whose middle went by eighths sat
+/// a quarter cell beside its own ends. On the bar it is drawn with white as
+/// the character (▐ then ▌, or a whole cell), never as the background of a
+/// darker character: not every terminal draws that edge cleanly.
+const HANDLE: Rgb = (255, 255, 255);
+
+/// Where the handle starts, in half cells: centred on the boundary and kept
+/// inside the bar.
+fn handle_at(s: &Storage, ios: u32, width: usize) -> usize {
+    let boundary = ((f64::from(ios) / f64::from(s.total)) * (width * 2) as f64).round() as usize;
+    boundary.saturating_sub(1).min(width * 2 - 2)
+}
+
+/// How many GB one key press moves: one, or as many as half a cell stands
+/// for where that is more, so that every press moves the handle.
+fn step_of(total: u32, width: usize) -> u32 {
+    (f64::from(total) / (width * 2) as f64).ceil().max(1.0) as u32
+}
+
+/// The row above (or below) the bar: the handle's end, half a row tall.
 fn handle_row(s: &Storage, ios: u32, width: usize, above: bool) -> String {
-    const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-    let (from, to) = handle_span(s, ios, width);
-    let full = std::env::var("CAPS").is_ok_and(|v| v == "full");
+    let at = handle_at(s, ios, width);
+    let (cell, shifted) = (at / 2, at % 2 == 1);
     let mut out = String::new();
-    if !full && to > from {
-        // To the nearest half cell, a cell wide.
-        let halves = ((from + 2) / 4).min(width * 2 - 2);
-        let (cell, shifted) = (halves / 2, halves % 2 == 1);
-        for i in 0..width {
-            let piece = match (i == cell, i == cell + 1, shifted) {
-                (true, _, false) => Some(if above { '▄' } else { '▀' }),
-                (true, _, true) => Some(if above { '▗' } else { '▝' }),
-                (_, true, true) => Some(if above { '▖' } else { '▘' }),
-                _ => None,
-            };
-            match piece {
-                Some(c) => out += &format!("{}{c}{RESET}", fg(HANDLE)),
-                None => out.push(' '),
-            }
-        }
-        return out;
-    }
     for i in 0..width {
-        let (start, end) = (i * 8, i * 8 + 8);
-        if to <= start || from >= end {
-            out.push(' ');
-        } else if from <= start && to >= end {
-            out += &format!("{} {RESET}", bg(HANDLE));
-        } else if from > start {
-            // Empty up to the handle's left edge: the character's part is
-            // the empty one, so it is drawn reversed.
-            out += &format!("\x1b[7m{}{}{RESET}", fg(HANDLE), EIGHTHS[from - start]);
-        } else {
-            out += &format!("{}{}{RESET}", fg(HANDLE), EIGHTHS[to - start]);
+        let piece = match (i == cell, i == cell + 1, shifted) {
+            (true, _, false) => Some(if above { '▄' } else { '▀' }),
+            (true, _, true) => Some(if above { '▗' } else { '▝' }),
+            (_, true, true) => Some(if above { '▖' } else { '▘' }),
+            _ => None,
+        };
+        match piece {
+            Some(c) => out += &format!("{}{c}{RESET}", fg(HANDLE)),
+            None => out.push(' '),
         }
     }
     out
 }
 
-/// The new split's bar: iPadOS up to `ios` GB, then the system, and a
-/// handle on the boundary between them. What iPadOS uses and where the
-/// system's colours start are placed once, by the cell; the boundary and
-/// the handle to an eighth of a cell.
-///
-/// A cell shows two colours at most, split at an eighth: the part on the
-/// left in the character's colour (▏▎▍▌▋▊▉), the rest in the background's.
-/// The handle is a band of whole cells' width that starts anywhere: its
-/// first cell is "iPadOS, then handle", its last "handle, then the system".
+/// The new split's bar: iPadOS, the handle, the system. What iPadOS uses
+/// and where the system's colours start are placed once, by the cell.
 fn split_bar(s: &Storage, ios: u32, width: usize) -> String {
-    const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let cell = |gb: u32| ((f64::from(gb) / f64::from(s.total)) * width as f64).round() as usize;
     let used_end = cell(s.ios_used).max(1);
-    let units = width * 8;
-    let boundary = ((f64::from(ios) / f64::from(s.total)) * units as f64).round() as usize;
     let first = cell(s.ios_minimum).min(width);
-    let (from, to) = handle_span(s, ios, width);
-    let band = to - from;
-    // What is at an eighth: iPadOS, the handle or the system.
-    let colour_at = |unit: usize| -> Rgb {
-        let i = unit / 8;
-        if band > 0 && (from..to).contains(&unit) {
-            HANDLE
-        } else if unit < boundary {
-            if i < used_end { USED } else { SPARE }
-        } else {
-            // The gradient starts where iPadOS can end at the earliest, so
-            // its colours stay where they are while the boundary moves.
-            mix(FROM, TO, i.saturating_sub(first) as f64 / (width - first).max(1) as f64)
-        }
-    };
+    let at = handle_at(s, ios, width);
+    let (start, shifted) = (at / 2, at % 2 == 1);
     let mut out = String::new();
     for i in 0..width {
-        let (left, right) = (colour_at(i * 8), colour_at(i * 8 + 7));
-        // Where the cell changes colour, if it does (once at most: the
-        // handle is a cell wide or more, or there is none).
-        let change = (1..8).find(|k| colour_at(i * 8 + k) != left);
-        // EDGE=reverse in the environment draws a cell whose right part is
-        // the handle the other way round (the same picture, asked for
-        // differently): a terminal that leaves a dark fringe where a dark
-        // character meets a white background may not do so then.
-        let reverse = right == HANDLE && std::env::var("EDGE").is_ok_and(|v| v == "reverse");
-        match change {
-            Some(k) if reverse => out += &format!("\x1b[7m{}{}{}\x1b[27m", fg(right), bg(left), EIGHTHS[k]),
-            Some(k) => out += &format!("{}{}{}", bg(right), fg(left), EIGHTHS[k]),
-            None => out += &format!("{} ", bg(left)),
+        let ios_colour = if i < used_end { USED } else { SPARE };
+        // The gradient starts where iPadOS can end at the earliest, so its
+        // colours stay where they are while the handle moves.
+        let system = mix(FROM, TO, i.saturating_sub(first) as f64 / (width - first).max(1) as f64);
+        if i < start {
+            out += &format!("{} ", bg(ios_colour));
+        } else if i == start && !shifted {
+            out += &format!("{} ", bg(HANDLE));
+        } else if i == start {
+            // The handle's left half: iPadOS, then white.
+            out += &format!("{}{}▐", bg(ios_colour), fg(HANDLE));
+        } else if i == start + 1 && shifted {
+            // Its right half: white, then the system.
+            out += &format!("{}{}▌", bg(system), fg(HANDLE));
+        } else {
+            out += &format!("{} ", bg(system));
         }
     }
     out + RESET
