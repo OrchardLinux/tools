@@ -11,6 +11,15 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Command line
 
+- `orchard kernel add` without `--initrd` makes the development kernel an
+  initrd of its own: the system's, with the root's storage modules and the
+  USB modules taken from the kernel's `--modules`. Before, it reused the
+  system's initrd, whose modules fit only the system's own kernel, so a
+  kernel whose root driver is a module (nvme-apple, as on the iPad Pro
+  10.5-inch) never found its root and stayed on the boot splash. A kernel
+  without that driver is refused, naming it. `orchard kernel list` now asks
+  for the sudo password at a terminal instead of failing.
+
 - `orchard install` and `orchard launch` stop at once when another orchard
   already has the device, and say so on screen with who has it (its process
   number and command) and to wait for it to finish or stop it. Before, this
@@ -53,7 +62,7 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   jailbreak, on A7 to A10 devices with iOS 12 or later: the new `ramdisk`
   route starts Apple's own restore system from DFU mode and shrinks iOS from
   there. It is experimental and taken only when chosen, in the installer's
-  options or with `orchard install --access ramdisk`; `orchard resize
+  options or with `orchard install --ramdisk`; `orchard resize
   --ramdisk` does the resize alone, with the size asked for or given with
   `--size`.
 

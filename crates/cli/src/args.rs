@@ -514,7 +514,8 @@ pub enum KernelCommand {
         /// Its modules as make modules_install leaves them: lib/modules/RELEASE
         #[arg(long)]
         modules: std::path::PathBuf,
-        /// An initrd (default: the system's own entry's)
+        /// An initrd made for this kernel (default: one made from the
+        /// system's own, with this kernel's modules)
         #[arg(long)]
         initrd: Option<std::path::PathBuf>,
         /// The device tree (default: the system's own entry's)

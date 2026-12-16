@@ -54,7 +54,7 @@ pub struct InstallArgs {
     #[arg(long, num_args = 0..=1, value_name = "GB")]
     pub split: Option<Option<u32>>,
     /// Don't resize and don't ask: the system goes into the existing split
-    #[arg(long, conflicts_with = "split")]
+    #[arg(long, conflicts_with_all = ["split", "access", "dopamine", "amethyst", "ramdisk"])]
     pub no_split: bool,
     /// iPadOS 12 to 14: remove its system snapshot without asking (restarting
     /// first where iPadOS runs from it); asked when not given
@@ -104,6 +104,8 @@ pub struct InstallArgs {
     /// starting it (experimental); otherwise the first that fits the device
     #[arg(long, value_name = "ROUTE", value_parser = ACCESS_ROUTES)]
     pub access: Option<String>,
+    #[command(flatten)]
+    pub access_short: AccessOnlyFlags,
     /// With --access ramdisk: a folder with the route's programs in place
     /// of the companion's (also ORCHARD_RAMDISK_FILES)
     #[arg(long, hide = true, value_name = "DIR", env = "ORCHARD_RAMDISK_FILES")]
@@ -440,6 +442,37 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
     }
     out.term.live_restart(vec![s(orchard_flow::for_device("Waiting for it to start iPadOS"), SUB)]);
     None
+}
+
+/// Short forms of `--access ROUTE`, as `orchard resize` has them, for the
+/// routes whose names are no boot route's: palera1n and checkra1n are both,
+/// so they have no short form on this command (as [`BootOnlyFlags`] has
+/// none for them): `--access` or `--boot` says which is meant.
+#[derive(clap::Args)]
+#[group(multiple = false)]
+pub struct AccessOnlyFlags {
+    /// Short for --access dopamine
+    #[arg(long, conflicts_with = "access")]
+    pub dopamine: bool,
+    /// Short for --access amethyst
+    #[arg(long, conflicts_with = "access")]
+    pub amethyst: bool,
+    /// Short for --access ramdisk
+    #[arg(long, conflicts_with = "access")]
+    pub ramdisk: bool,
+}
+
+impl AccessOnlyFlags {
+    pub fn route(&self) -> Option<&'static str> {
+        [(self.dopamine, "dopamine"), (self.amethyst, "amethyst"), (self.ramdisk, "ramdisk")].into_iter().find_map(|(set, name)| set.then_some(name))
+    }
+}
+
+impl InstallArgs {
+    /// The access route named: `--access`, or its short form.
+    pub fn access_route(&self) -> Option<&str> {
+        self.access.as_deref().or(self.access_short.route())
+    }
 }
 
 /// Short forms of `--boot ROUTE` where the command takes boot routes only.
@@ -2175,7 +2208,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         unsafe { std::env::set_var("ORCHARD_PONGO", pongo) };
     }
     // The orchard given, from the start (Options sent later can't change it).
-    let given = flow_options(args.access.as_deref(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
+    let given = flow_options(args.access_route(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
     let first = orchard_flow::Options { orchard: given.unwrap_or_default(), wait_for_start: true, ..Default::default() };
     // No system given: one of orchard's list, chosen once the terminal is
     // ours (below). Where it can't be asked (no terminal, --json, --yes,
@@ -2330,7 +2363,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    match flow_options(args.access.as_deref(), args.boot.as_deref().or(args.short.route()), &args.tool, args.orchard.as_ref(), args.busy_cpu, !args.kdfu.no_kloader) {
+    match flow_options(args.access_route(), args.boot.as_deref().or(args.short.route()), &args.tool, args.orchard.as_ref(), args.busy_cpu, !args.kdfu.no_kloader) {
         Ok(Some(options)) => send(Event::SetOptions(options)),
         Ok(None) => {}
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
@@ -2686,6 +2719,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         None if kdfu => false,
                         None if args.split.is_some() => true,
                         None if args.no_split || !out.term.tty => false,
+                        // A route named for the resize answers the question:
+                        // it is only there to split. The split screen still
+                        // asks for the size and what it erases; a run without
+                        // a terminal takes --split as its consent, as before.
+                        None if args.access_route().is_some() => true,
                         None => {
                             out.term.blank();
                             out.heading("Next, make room", None);
