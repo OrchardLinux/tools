@@ -20,7 +20,7 @@
 //!   says something or not, and the parts of the bar that don't change are
 //!   placed once, not rounded again against the part that does.
 //!
-//! Keys: ← → one GB, ↑ ↓ (or shift ← →) ten, Home/End the limits, digits
+//! Keys: ← → one GB, ↓ ↑ (or shift ← →) ten the same way, Home/End the limits, digits
 //! type a size, Enter takes it, Esc or q leaves.
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -129,11 +129,48 @@ fn step_of(total: u32, width: usize) -> u32 {
     (f64::from(total) / (width * 8) as f64).ceil().max(1.0) as u32
 }
 
-/// The handle's colour, and its width in cells (HANDLE=N in the
-/// environment tries another; 0 is none, the boundary alone).
+/// The handle: one cell wide (the least a band can be and still start at
+/// any eighth) and three rows tall, so that it sticks out above and below
+/// the bar. HANDLE=N in the environment tries another width in cells; 0 is
+/// none, the boundary alone.
 const HANDLE: Rgb = (255, 255, 255);
 fn handle_cells() -> usize {
-    std::env::var("HANDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+    std::env::var("HANDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+}
+
+/// Where the handle is, in eighths of a cell: centred on the boundary and
+/// kept inside the bar.
+fn handle_span(s: &Storage, ios: u32, width: usize) -> (usize, usize) {
+    let units = width * 8;
+    let boundary = ((f64::from(ios) / f64::from(s.total)) * units as f64).round() as usize;
+    let band = handle_cells() * 8;
+    let from = boundary.saturating_sub(band / 2).min(units.saturating_sub(band));
+    (from, from + band)
+}
+
+/// The row above and the row below the bar: nothing but the handle, which
+/// so stands out of the bar. Its edges fall inside cells as on the bar: the
+/// first cell is empty then handle (the block character drawn in reverse),
+/// the last handle then empty.
+fn handle_row(s: &Storage, ios: u32, width: usize) -> String {
+    const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let (from, to) = handle_span(s, ios, width);
+    let mut out = String::new();
+    for i in 0..width {
+        let (start, end) = (i * 8, i * 8 + 8);
+        if to <= start || from >= end {
+            out.push(' ');
+        } else if from <= start && to >= end {
+            out += &format!("{} {RESET}", bg(HANDLE));
+        } else if from > start {
+            // Empty up to the handle's left edge: the character's part is
+            // the empty one, so it is drawn reversed.
+            out += &format!("\x1b[7m{}{}{RESET}", fg(HANDLE), EIGHTHS[from - start]);
+        } else {
+            out += &format!("{}{}{RESET}", fg(HANDLE), EIGHTHS[to - start]);
+        }
+    }
+    out
 }
 
 /// The new split's bar: iPadOS up to `ios` GB, then the system, and a
@@ -152,10 +189,8 @@ fn split_bar(s: &Storage, ios: u32, width: usize) -> String {
     let units = width * 8;
     let boundary = ((f64::from(ios) / f64::from(s.total)) * units as f64).round() as usize;
     let first = cell(s.ios_minimum).min(width);
-    // The handle, centred on the boundary and kept inside the bar.
-    let band = handle_cells() * 8;
-    let from = boundary.saturating_sub(band / 2).min(units.saturating_sub(band));
-    let to = from + band;
+    let (from, to) = handle_span(s, ios, width);
+    let band = to - from;
     // What is at an eighth: iPadOS, the handle or the system.
     let colour_at = |unit: usize| -> Rgb {
         let i = unit / 8;
@@ -214,14 +249,15 @@ fn there(s: &Storage, width: usize) -> Vec<String> {
 fn split(s: &Storage, linux: u32, typed: &str, note: Option<&str>, width: usize) -> Vec<String> {
     let name_width = s.after.iter().map(|p| p.name.chars().count()).chain([6, s.name.chars().count()]).max().unwrap_or(6);
     let ios = s.total - linux;
-    let mut lines = vec![format!("{INDENT}{BOLD}{}New split{RESET}", fg(FG)), format!("{INDENT}{}", split_bar(s, ios, width))];
+    let grip = format!("{INDENT}{}", handle_row(s, ios, width));
+    let mut lines = vec![format!("{INDENT}{BOLD}{}New split{RESET}", fg(FG)), grip.clone(), format!("{INDENT}{}", split_bar(s, ios, width)), grip];
     // The change against now, in a column as wide as its widest value.
     let change = |now: u32, then: u32| match then.cmp(&now) {
         std::cmp::Ordering::Greater => format!("{:>7}", format!("+{} GB", then - now)),
         std::cmp::Ordering::Less => format!("{:>7}", format!("−{} GB", now - then)),
         std::cmp::Ordering::Equal => format!("{:>7}", "as now"),
     };
-    lines.push(part(USED, "iPadOS", name_width, &ios.to_string(), &format!("{}  {:>3} GB free", change(s.ios_now, ios), ios.saturating_sub(s.ios_used)), true));
+    lines.push(part(USED, "iPadOS", name_width, &ios.to_string(), &format!("{}  {} GB free", change(s.ios_now, ios), ios.saturating_sub(s.ios_used)), true));
     let before: u32 = s.after.iter().map(|p| p.gb).sum();
     let replaces = match s.after.as_slice() {
         [] => String::new(),
@@ -285,8 +321,9 @@ fn draw(s: &Storage, linux: u32, typed: &str, note: Option<&str>) {
 enum Key {
     Left,
     Right,
-    Up,
-    Down,
+    /// Ten times as far, towards more for the system (left) or less.
+    FarLeft,
+    FarRight,
     Home,
     End,
     Digit(char),
@@ -307,8 +344,8 @@ fn key(input: &mut impl Read) -> Key {
         0x7f | 8 => Key::Backspace,
         b'h' => Key::Left,
         b'l' => Key::Right,
-        b'k' => Key::Up,
-        b'j' => Key::Down,
+        b'k' => Key::FarRight,
+        b'j' => Key::FarLeft,
         c @ b'0'..=b'9' => Key::Digit(c as char),
         0x1b => {
             // An escape sequence, or Esc alone (nothing follows within min 0 time 1).
@@ -323,11 +360,12 @@ fn key(input: &mut impl Read) -> Key {
                 [] => Key::Quit,
                 [b'[', b'D'] | [b'O', b'D'] => Key::Left,
                 [b'[', b'C'] | [b'O', b'C'] => Key::Right,
-                [b'[', b'A'] | [b'O', b'A'] => Key::Up,
-                [b'[', b'B'] | [b'O', b'B'] => Key::Down,
-                // Shift with left and right: ten at a time, as up and down.
-                [b'[', b'1', b';', b'2', b'D'] => Key::Up,
-                [b'[', b'1', b';', b'2', b'C'] => Key::Down,
+                // Up is more for iPadOS, as right is; down more for the system.
+                [b'[', b'A'] | [b'O', b'A'] => Key::FarRight,
+                [b'[', b'B'] | [b'O', b'B'] => Key::FarLeft,
+                // Shift with left and right: ten at a time, the same way.
+                [b'[', b'1', b';', b'2', b'D'] => Key::FarLeft,
+                [b'[', b'1', b';', b'2', b'C'] => Key::FarRight,
                 [b'[', b'H'] | [b'O', b'H'] | [b'[', b'1', b'~'] => Key::Home,
                 [b'[', b'F'] | [b'O', b'F'] | [b'[', b'4', b'~'] => Key::End,
                 _ => Key::Other,
@@ -402,8 +440,8 @@ fn main() {
             // The handle moves the way the arrow points: left gives the system more.
             Key::Left => step(by, &mut typed),
             Key::Right => step(-by, &mut typed),
-            Key::Up => step(10 * by, &mut typed),
-            Key::Down => step(-10 * by, &mut typed),
+            Key::FarLeft => step(10 * by, &mut typed),
+            Key::FarRight => step(-10 * by, &mut typed),
             Key::Home => step(i64::from(s.total), &mut typed),
             Key::End => step(-i64::from(s.total), &mut typed),
             Key::Digit(c) if typed.len() < 4 => {
