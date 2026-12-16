@@ -16,8 +16,23 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   number and command) and to wait for it to finish or stop it. Before, this
   went only to the run log, and the run went on to restart the device into
   recovery mode and show the DFU steps, which could only fail.
+- `orchard install`, `orchard launch`, `orchard run` and `orchard dfu enter`
+  never restart a device into recovery mode by themselves any more: the DFU
+  steps show, and the restart goes out only after Enter (or once with
+  `orchard install --yes`). A device put into DFU mode by hand meanwhile is
+  taken. Without a terminal the run waits for DFU mode by hand. Before, the
+  restart went out a moment after the steps appeared, before anyone could
+  put the device into DFU mode themselves.
 
 ### Installer and launcher
+
+- The installer and launcher never restart a device into recovery mode by
+  themselves any more: only Start on "Put your iPad in DFU mode" does. A
+  choice such as Continue on "Next, make room" leads to that screen, as do
+  a start that didn't work and the device showing up in iPadOS again
+  mid-round; a device put into DFU mode by hand there is taken. On "Next,
+  make room", which offers several ways on, DFU mode by hand no longer
+  counts as Continue: the screen asks again with the device in DFU mode.
 
 - A device that another orchard already has is listed as in use, as one in
   DFU mode already was, and nothing is done to it until that orchard lets go;

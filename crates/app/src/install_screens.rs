@@ -938,7 +938,9 @@ pub(crate) fn attempt_line(attempt: u32) -> Option<Div> {
 
 /// Rows 5 and 10: a round into DFU mode. The steps are up from the start;
 /// they wait for Start once the device is in recovery mode.
-fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orchard_flow::Again, run: Option<orchard_flow::recovery::Run>, seen: Option<orchard_flow::UsbMode>, cx: &mut Context<Installer>) -> Div {
+/// `awaits_start`: the device runs iOS (or Orchard Linux) and Start is
+/// what restarts it into recovery mode; nothing does before.
+fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orchard_flow::Again, run: Option<orchard_flow::recovery::Run>, seen: Option<orchard_flow::UsbMode>, awaits_start: bool, cx: &mut Context<Installer>) -> Div {
     use orchard_flow::recovery::{Phase, Run};
     use orchard_flow::{Again, UsbMode};
     // Why the start didn't work, in the tool's words (every real error shows).
@@ -958,7 +960,7 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
         })
     });
     // Where the installer can't restart the device, the user does.
-    let stuck = run.is_none() && seen.is_some_and(orchard_flow::rules::user_restarts);
+    let stuck = run.is_none() && !awaits_start && seen.is_some_and(orchard_flow::rules::user_restarts);
     let reason = if stuck {
         let steps = crate::screens::restart_steps(device);
         // A round that installs needs no iPadOS: DFU mode straight away is
@@ -997,8 +999,9 @@ fn dfu_again(installer: &mut Installer, device: &orchard_flow::Device, why: orch
         (_, Some(UsbMode::Install | UsbMode::Installed)) => "Linux",
         _ => "restarting",
     };
-    // On its way into recovery mode the steps can be read, not started.
-    let waits = run.is_none() && seen != Some(UsbMode::Dfu);
+    // Start sends a device running iOS into recovery mode; on its way there
+    // the steps can be read, not started.
+    let waits = run.is_none() && seen != Some(UsbMode::Dfu) && !awaits_start;
     let shown = run.unwrap_or(Run { device: device.clone(), phase: Phase::ready() });
     // A note belongs to the header: 12 px under the device's line, not a
     // block of its own with the column's 44 px around it.
@@ -1715,7 +1718,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             split_interrupted(device, record, app_helper, installer.seconds(), cx).into_any_element()
         }
         State::SplitStopped { record, .. } => split_stopped(record, cx).into_any_element(),
-        State::DfuAgain { device, why, recovery, seen, .. } => dfu_again(installer, device, *why, recovery.clone(), *seen, cx).into_any_element(),
+        State::DfuAgain { device, why, recovery, seen, awaits_start, .. } => dfu_again(installer, device, *why, recovery.clone(), *seen, *awaits_start, cx).into_any_element(),
         State::CreateAccount { account, env, .. } => create_account(installer, account, env.is_some(), cx).into_any_element(),
         // The erase dialog (3.6) sits over the form: what was typed stays.
         State::ConfirmErase { account, .. } => create_account(installer, account, true, cx).into_any_element(),

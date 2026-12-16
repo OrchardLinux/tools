@@ -1493,6 +1493,15 @@ struct Shared {
     stuck_said: bool,
     /// What was said of the way into kDFU from the device's own iOS.
     kdfu: KdfuSaid,
+    /// The round waits for Start (the device runs iOS or Orchard Linux),
+    /// and it was offered: Enter, or --yes once.
+    start_said: bool,
+    /// Enter sends Start: the restart into recovery mode.
+    start_key: bool,
+    /// --yes: Start is pressed once per round, without asking.
+    yes: bool,
+    /// Events to send with the next keys (Start pressed by --yes).
+    pending: Vec<Event>,
 }
 
 /// The way into kDFU from the device's own iOS, as shown so far.
@@ -1521,7 +1530,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1532,7 +1541,9 @@ impl Shared {
             typed.push(k);
         }
         waiting_keys(out, &mut self.waiting, self.wait, &typed, self.guided.is_some());
-        let mut events = self.guided.as_ref().map(|g| recovery_events(&g.run.phase, &typed)).unwrap_or_default();
+        let mut events = std::mem::take(&mut self.pending);
+        events.extend(self.guided.as_ref().map(|g| recovery_events(&g.run.phase, &typed)).unwrap_or_default());
+        events.extend(self.start_typed(&typed));
         // The key stays until the step changes: a try the flow doesn't
         // take (the device is off the cable) can be made again.
         if self.retry_key && typed.iter().any(|k| matches!(k, 'r' | 'R')) {
@@ -1733,6 +1744,16 @@ impl Shared {
         if first {
             self.trust_said = false;
             self.stuck_said = false;
+            self.start_said = false;
+        }
+        // Running iOS (or Orchard Linux), the round waits for Start: nothing
+        // restarts it into recovery mode before, also not the command that
+        // was run. DFU mode by hand is taken meanwhile.
+        let awaits = matches!(&flow.state, State::DfuAgain { awaits_start: true, .. });
+        let pressed = !awaits && self.start_said;
+        if !awaits {
+            self.start_said = false;
+            self.start_key = false;
         }
         // Orchard Linux (`orchard dfu enter`): Orchard restarts it into
         // recovery mode. Where that didn't work nothing changed on it, and
@@ -1752,6 +1773,10 @@ impl Shared {
                 wait,
             );
             self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: true };
+            // Enter tries again; --yes doesn't, the buttons do.
+            if awaits {
+                self.offer_start(out, device, false);
+            }
             return;
         }
         // tvOS couldn't be reached (an Apple TV 4K): the power cord out and
@@ -1783,10 +1808,14 @@ impl Shared {
         if first && cfg!(target_os = "macos") && seen != Some(UsbMode::Dfu) {
             out.warn(orchard_flow::for_device("Your Mac may ask to update or restore your iPad. Click Cancel there."));
         }
-        // Its heading shows once, and again when the guided run is over.
-        if !first && !self.guide_ended {
+        // Its heading shows once, and again when the guided run is over or
+        // the round waits for Start again.
+        let offer = awaits && !self.start_said;
+        if !first && !self.guide_ended && !offer {
             if let Some(run) = &run {
                 self.guide(out, run, |_| {});
+            } else if pressed && matches!(seen, Some(UsbMode::Normal | UsbMode::Installed)) {
+                out.term.live_restart(vec![s(orchard_flow::for_device("Restarting your iPad into recovery mode"), SUB)]);
             }
             return;
         }
@@ -1834,6 +1863,12 @@ impl Shared {
                     }
                 });
             }
+            // Running iOS (or Orchard Linux): the steps, and Enter restarts
+            // it into recovery mode, where the guided run takes over.
+            None if awaits => {
+                dfu_block(out, &title, Some(sub.as_str()).filter(|s| !s.is_empty()), device.sequence, Some(&device.name), wait);
+                self.offer_start(out, device, flow.enter_problem.is_none());
+            }
             // In a terminal the installer restarts it into recovery mode,
             // where the guided run takes over: nothing to do by hand yet.
             None if out.term.tty && seen != Some(UsbMode::Dfu) && !self.guide_ended => {
@@ -1847,6 +1882,35 @@ impl Shared {
             None => dfu_block(out, &title, Some(sub.as_str()).filter(|s| !s.is_empty()), device.sequence, Some(&device.name), wait),
         }
         self.waiting = Waiting { since: Instant::now(), shown: true, sequence: Some(device.sequence), seen: None, dfu: false };
+    }
+
+    /// Enter typed while the round waits for Start: Start, once, until the
+    /// round waits for it again.
+    fn start_typed(&mut self, typed: &[char]) -> Option<Event> {
+        let enter = typed.iter().any(|k| matches!(k, '\n' | '\r'));
+        (enter && std::mem::take(&mut self.start_key)).then_some(Event::Continue)
+    }
+
+    /// Start on the round's screen, the device running iOS or Orchard
+    /// Linux: Enter at a terminal; --yes once per round where `auto`;
+    /// otherwise nothing is restarted and the steps wait for DFU mode by hand.
+    fn offer_start(&mut self, out: &mut Out, device: &orchard_flow::Device, auto: bool) {
+        self.start_said = true;
+        out.event(json!({"event": "needs", "action": "start", "device": device.name, "restart": "recovery", "yes": self.yes}));
+        if self.yes && auto {
+            out.term.live(None);
+            out.muted("Restarting it into recovery mode (--yes)");
+            self.pending.push(Event::Continue);
+            return;
+        }
+        if !out.term.tty {
+            return;
+        }
+        out.term.live(None);
+        out.term.line(vec![s("  Press ", MUTED), s("Enter", BLUE), s(" to restart it into recovery mode, or put it in DFU mode with the steps above", MUTED)]);
+        self.start_key = true;
+        out.term.live_restart(vec![s("Waiting for Enter or a device in DFU mode", SUB)]);
+        out.term.keys(true);
     }
 
     fn see(&mut self, out: &mut Out, flow: &Flow) -> Next {
@@ -2266,6 +2330,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
     }
     let mut shared = Shared::new(App::Installer, args.wait, global);
+    shared.yes = args.yes;
     let mut found: Option<UsbMode> = None;
     let mut resize_chosen: Option<bool> = None;
     let mut sign_in = Asked::default();
@@ -3909,7 +3974,9 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                 if first {
                     out.term.live(None);
                     out.ok(format!("{} {}", device.name, found_in(*mode)));
-                    // Running the command is the go-ahead; the window asks.
+                    // On to the round's DFU steps: the restart into
+                    // recovery mode waits there for Enter (running the
+                    // command is no go-ahead for it).
                     send(Event::Continue);
                 }
             }
@@ -4417,7 +4484,7 @@ mod tests {
         let mut shared = Shared::new(App::Launcher, 0, &cli.global);
         let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
         let round = Flow {
-            state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false },
+            state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false },
             ..Flow::new()
         };
         shared.dfu_again(&mut out, &round, &device, Again::Install, "", 0, true);
@@ -4434,6 +4501,57 @@ mod tests {
         // Said once.
         shared.dfu_again(&mut out, &failed, &device, Again::Install, "", 0, false);
         assert!(!screen.take().contains("couldn't restart"));
+    }
+
+    #[test]
+    fn a_round_in_ios_waits_for_enter_and_takes_dfu_mode_by_hand_meanwhile() {
+        use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true }, ..Flow::new() };
+        let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
+        // At a terminal: the DFU steps, and Enter restarts it; nothing before.
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let mut shared = Shared::new(App::Launcher, 0, &cli.global);
+        shared.dfu_again(&mut out, &held, &device, Again::Install, "", 0, true);
+        let shown = screen.take();
+        assert!(shown.contains("in DFU mode\n") && shown.contains("Hold Home and Power together"), "{shown:?}");
+        assert!(shown.contains("Press Enter to restart it into recovery mode"), "{shown:?}");
+        assert!(!shown.contains("into recovery mode\n"), "{shown:?}");
+        assert!(shared.pending.is_empty() && shared.start_key);
+        assert_eq!(shared.start_typed(&['x']), None);
+        assert_eq!(shared.start_typed(&['\n']), Some(Event::Continue));
+        assert_eq!(shared.start_typed(&['\n']), None, "once");
+        // Pressed: on its way into recovery mode.
+        let sent = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: false }, ..Flow::new() };
+        shared.dfu_again(&mut out, &sent, &device, Again::Install, "", 0, false);
+        assert!(screen.take().contains("Restarting your"));
+        // Back in iOS: the steps and Enter again.
+        shared.dfu_again(&mut out, &held, &device, Again::Install, "", 0, false);
+        assert!(screen.take().contains("Press Enter to restart it into recovery mode"));
+        assert!(shared.start_key);
+        // Without a terminal: the steps, nothing restarted, DFU mode by hand.
+        let screen = Screen::default();
+        let mut term = Term::to(Box::new(screen.clone()));
+        term.tty = false;
+        let mut out = Out { term, json: false };
+        let mut shared = Shared::new(App::Launcher, 0, &cli.global);
+        shared.dfu_again(&mut out, &held, &device, Again::Install, "", 0, true);
+        let shown = screen.take();
+        assert!(shown.contains("Hold Home and Power together") && !shown.contains("Press Enter"), "{shown:?}");
+        assert!(shared.pending.is_empty() && !shared.start_key);
+        // --yes: Start once, without asking; not again after it didn't go.
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let mut shared = Shared::new(App::Installer, 0, &cli.global);
+        shared.yes = true;
+        shared.dfu_again(&mut out, &held, &device, Again::Install, "", 0, true);
+        assert_eq!(shared.pending, vec![Event::Continue]);
+        let refused = Flow { enter_problem: Some("the device is locked".into()), ..held.clone() };
+        shared.pending.clear();
+        shared.dfu_again(&mut out, &sent, &device, Again::Install, "", 0, false);
+        shared.dfu_again(&mut out, &refused, &device, Again::Install, "", 0, false);
+        assert!(shared.pending.is_empty() && shared.start_key, "Enter, not --yes, after it didn't go");
     }
 
     #[test]
