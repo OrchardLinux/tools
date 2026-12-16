@@ -389,6 +389,11 @@ impl Watcher {
         self.locations.get(id).map(String::as_str)
     }
 
+    /// Where each device was last seen on USB.
+    pub fn locations(&self) -> &BTreeMap<DeviceId, String> {
+        &self.locations
+    }
+
     /// A listed device's ECID: from the boot ROM or iBoot, or what it said
     /// while running iOS.
     pub fn ecid(&self, usb: &orchard_usb::Device) -> Option<String> {

@@ -745,6 +745,9 @@ pub enum Event {
     /// Another program has the device open (its process number and name),
     /// or no longer: a start can't have the device until it lets go.
     UsedBy(Option<(u32, String)>),
+    /// Another orchard holds the device the flow works on (its lock): the
+    /// lock's refusal, or None once this run holds the device it works on.
+    LockRefused(Option<String>),
     /// The person asked to quit that program (the notice's link).
     QuitUser,
     /// palera1n sits after checkm8: the device needs its cable plugged in
@@ -965,6 +968,11 @@ pub struct Flow {
     pub resuming: bool,
     /// Another program that has the device open, by process number and name.
     pub used_by: Option<(u32, String)>,
+    /// Another orchard holds the device this run took up: the lock's
+    /// refusal as it reads (its message, its hint on a line of its own).
+    /// Nothing is done to the device meanwhile; the runtime leaves it to
+    /// the other orchard and lists it as in use.
+    pub lock_refused: Option<String>,
     /// palera1n waits for the device to be replugged (the dialog shows).
     pub boot_stalled: bool,
     /// palera1n has started booting iPadOS (2.1 instead of 2.1a).
@@ -1433,7 +1441,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
+        Flow { used_by: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2203,6 +2211,10 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::UsedBy(program) => {
             flow.used_by = program;
+            return (flow, out);
+        }
+        Event::LockRefused(refusal) => {
+            flow.lock_refused = refusal;
             return (flow, out);
         }
         // The runtime quits it; the notice goes when it has let go.

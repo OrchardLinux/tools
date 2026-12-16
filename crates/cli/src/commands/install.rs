@@ -1856,6 +1856,17 @@ impl Shared {
             out.muted(&why);
             return Next::Exit(finish(out, exit, code, &why));
         }
+        // Another orchard holds the device this run took up: nothing is done
+        // to it, and the run ends with the lock's refusal and its hint.
+        if let Some(refusal) = &flow.lock_refused {
+            out.term.live(None);
+            let (said, hint) = refusal.split_once('\n').map_or((refusal.as_str(), None), |(said, hint)| (said, Some(hint)));
+            out.fail(said);
+            if let Some(hint) = hint {
+                out.sub(hint);
+            }
+            return Next::Exit(finish(out, Exit::Failed, "device-lock", said));
+        }
         // Other Apple devices on USB: nothing goes on until they're gone, then
         // the current step is shown again.
         if flow.refusing() && returning_iphone(&flow.state).is_none() {
@@ -4376,6 +4387,25 @@ mod tests {
         assert!(matches!(follow_flow(&mut out, &mut shared, &failed), Follow::Left));
         assert_eq!(out.term.close_prompt(false), "");
         assert!(screen.take().ends_with("\r\x1b[2K"));
+    }
+
+    #[test]
+    fn a_device_another_orchard_holds_ends_the_run_with_the_refusal_on_screen() {
+        use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
+        let mut shared = Shared::new(App::Launcher, 900, &cli.global);
+        let device = Device { id: DeviceId("e".into()), board: "n71".into(), name: "iPhone 6s".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let found = Flow { state: State::Found { device, mode: UsbMode::Normal, confirm_skip: false, restart: false }, ..Flow::new() };
+        let refusal = "the device at 3-3 is in use by another orchard (pid 3810109: orchard launch)\nwait for it to finish, or stop it";
+        let refused = orchard_flow::step(App::Launcher, found, Event::LockRefused(Some(refusal.into()))).0;
+        assert!(matches!(shared.see(&mut out, &refused), Next::Exit(_)));
+        let shown = screen.take();
+        assert!(shown.contains("✕ the device at 3-3 is in use by another orchard (pid 3810109: orchard launch)"), "{shown:?}");
+        assert!(shown.contains("  wait for it to finish, or stop it"), "{shown:?}");
+        // Nothing of the way into DFU mode.
+        assert!(!shown.contains("DFU") && !shown.contains("recovery"), "{shown:?}");
     }
 
     #[test]

@@ -9,8 +9,20 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- `orchard install` and `orchard launch` stop at once when another orchard
+  already has the device, and say so on screen with who has it (its process
+  number and command) and to wait for it to finish or stop it. Before, this
+  went only to the run log, and the run went on to restart the device into
+  recovery mode and show the DFU steps, which could only fail.
+
 ### Installer and launcher
 
+- A device that another orchard already has is listed as in use, as one in
+  DFU mode already was, and nothing is done to it until that orchard lets go;
+  before, the installer and launcher took it up and restarted it into
+  recovery mode anyway.
 - On 32-bit iPads and iPhones a Linux partition that iOS stored in several
   pieces on the flash is now a place to install into, instead of an error
   asking to delete and recreate it in one piece: the root goes into its

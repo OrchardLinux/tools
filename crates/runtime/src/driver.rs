@@ -265,6 +265,8 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         orchard_pinned: options.orchard_pinned,
         login: Default::default(),
         checkra1n: Default::default(),
+        held: Default::default(),
+        ports: Default::default(),
         executor,
         events: tx,
         observer,
@@ -374,6 +376,11 @@ struct Driver<O: Observer> {
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
     checkra1n: std::sync::Arc<std::sync::Mutex<Option<crate::access_checkra1n::Companion>>>,
+    /// The devices this run holds, so that no other work touches them.
+    held: crate::held::Held,
+    /// Where each device was last seen on USB, for the lock of the one the
+    /// flow takes up.
+    ports: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
     observer: O,
 }
 
@@ -409,6 +416,32 @@ impl<O: Observer> Driver<O> {
         }
     }
 
+    /// Takes the device `flow` works on, where it is known on USB, and
+    /// gives what the flow is to say of the lock: the refusal while another
+    /// orchard holds that device, None once this run holds it, and what it
+    /// said before while it works on none.
+    fn hold(&mut self, flow: &Flow) -> Option<String> {
+        let Some(device) = flow.state.working() else {
+            return flow.lock_refused.clone();
+        };
+        // Not seen on USB: nothing to hold it by.
+        let port = self.ports.get(&device.id).cloned()?;
+        match self.held.adopt(&port) {
+            crate::held::Adopted::Held(problem) => {
+                if let Some(problem) = problem {
+                    self.observer.problem(&problem);
+                }
+                None
+            }
+            crate::held::Adopted::InUse(refusal) => {
+                if flow.lock_refused.as_ref() != Some(&refusal) {
+                    self.observer.problem(&format!("device lock: {refusal}"));
+                }
+                Some(refusal)
+            }
+        }
+    }
+
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         // Failures carry their reason only in the event: keep it.
         if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
@@ -422,7 +455,7 @@ impl<O: Observer> Driver<O> {
                 self.observer.system(d);
             }
         }
-        let (next, effects) = step(self.app, flow, event);
+        let (mut next, effects) = step(self.app, flow, event);
         // Erasing iPadOS reaches the install worker before its install
         // system shows up, so its first look at the disk is the whole of it.
         if next.whole_ipad != self.whole_disk {
@@ -431,9 +464,17 @@ impl<O: Observer> Driver<O> {
         }
         // The Options' "Orchard version": what is fetched from here on is that Orchard's.
         self.executor.set_orchard(&next.options.orchard);
+        // One piece of work on a device at a time: the device the flow
+        // works on is held before anything is done to it. One that another
+        // orchard holds is left to it: nothing is sent to it, and the
+        // refusal goes to the screen.
+        let said = self.hold(&next);
+        let refused = said.is_some() && next.state.working().is_some();
+        if said != next.lock_refused {
+            next = step(self.app, next, Event::LockRefused(said)).0;
+        }
         self.observer.stepped(&next);
         for effect in effects {
-            self.observer.effect(&effect);
             let acts_on_device = matches!(
                 effect,
                 Effect::BootInstallEnv(_)
@@ -453,6 +494,11 @@ impl<O: Observer> Driver<O> {
                     | Effect::RemoveHelper(_)
                     | Effect::EnterKdfu { .. }
             );
+            if acts_on_device && refused {
+                self.observer.problem(&format!("device lock: skipped {effect:?}"));
+                continue;
+            }
+            self.observer.effect(&effect);
             if acts_on_device && !self.live {
                 self.observer.problem(&format!("not live: skipped {effect:?} (run with --live to act on the device)"));
                 continue;
@@ -774,8 +820,6 @@ impl<O: Observer> Driver<O> {
         let mut next_poll = Instant::now();
         // Where the device named for this run (Options::only) was last seen.
         let mut named_at: Option<String> = None;
-        // The devices this run holds, so that no other work touches them.
-        let mut held = crate::held::Held::default();
         // Another program that has the run's device open, looked up once a
         // second off this loop (it asks the system's registry).
         let (using_tx, using_rx) = mpsc::channel::<Option<(u32, String)>>();
@@ -918,22 +962,30 @@ impl<O: Observer> Driver<O> {
                             .collect();
                         // One piece of work on a device at a time: a device in
                         // DFU mode is taken before the flow hears of it, and one
-                        // that other work holds is left to it.
+                        // that other work holds is left to it (crate::held).
                         // The guided run from recovery mode sends the device
                         // commands there: it is taken from then on too.
                         let run_at = flow.state.recovery().filter(|r| r.phase.running()).and_then(|r| watcher.location(&r.device.id)).map(str::to_owned);
                         let working_at = flow.state.working().and_then(|d| watcher.location(&d.id)).map(str::to_owned).or(run_at.clone());
                         let mut in_dfu: Vec<&str> = named.iter().filter(|d| d.mode == orchard_usb::Mode::Dfu).map(|d| d.location.as_str()).collect();
                         in_dfu.extend(run_at.as_deref().filter(|port| named.iter().any(|d| d.location == *port)));
-                        let look = held.look(&in_dfu, working_at.as_deref());
-                        // A device the flow took up as it found it running.
-                        let adopted = working_at.as_deref().and_then(|port| held.adopt(port));
-                        for problem in look.problems.iter().chain(adopted.iter()) {
+                        // A device the flow took up that another orchard
+                        // holds is left to it in any mode, until it is free.
+                        let elsewhere: Vec<String> = self.held.elsewhere().filter(|port| !in_dfu.contains(port) && named.iter().any(|d| d.location == *port)).map(str::to_owned).collect();
+                        in_dfu.extend(elsewhere.iter().map(String::as_str));
+                        let look = self.held.look(&in_dfu, working_at.as_deref());
+                        for problem in &look.problems {
                             self.observer.problem(problem);
+                        }
+                        // A device the flow took up as it found it running.
+                        self.ports = watcher.locations().clone();
+                        let said = self.hold(&flow);
+                        if said != flow.lock_refused {
+                            flow = self.feed(flow, Event::LockRefused(said));
                         }
                         let (named, taken): (Vec<_>, Vec<_>) = named
                             .into_iter()
-                            .partition(|d| !(d.mode == orchard_usb::Mode::Dfu && look.in_use.iter().any(|(port, _)| *port == d.location)));
+                            .partition(|d| !look.in_use.iter().any(|(port, _)| *port == d.location));
                         let in_use: Vec<(orchard_usb::Device, String)> = taken
                             .into_iter()
                             .map(|d| {
@@ -951,6 +1003,7 @@ impl<O: Observer> Driver<O> {
                             }
                         }
                         let seen_events = watcher.see(&catalog, &named);
+                        self.ports = watcher.locations().clone();
                         for seen in &seen_events {
                             if let Event::Attached { device, mode: UsbMode::Normal } = seen {
                                 // Apple's restore ramdisk (the ramdisk route) is not iOS.
