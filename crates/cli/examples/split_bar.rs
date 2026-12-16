@@ -233,7 +233,13 @@ fn split_bar(s: &Storage, ios: u32, width: usize) -> String {
         // Where the cell changes colour, if it does (once at most: the
         // handle is a cell wide or more, or there is none).
         let change = (1..8).find(|k| colour_at(i * 8 + k) != left);
+        // EDGE=reverse in the environment draws a cell whose right part is
+        // the handle the other way round (the same picture, asked for
+        // differently): a terminal that leaves a dark fringe where a dark
+        // character meets a white background may not do so then.
+        let reverse = right == HANDLE && std::env::var("EDGE").is_ok_and(|v| v == "reverse");
         match change {
+            Some(k) if reverse => out += &format!("\x1b[7m{}{}{}\x1b[27m", fg(right), bg(left), EIGHTHS[k]),
             Some(k) => out += &format!("{}{}{}", bg(right), fg(left), EIGHTHS[k]),
             None => out += &format!("{} ", bg(left)),
         }
