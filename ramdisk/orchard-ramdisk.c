@@ -1253,6 +1253,57 @@ static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int n
     return 0;
 }
 
+// Where the next shrink step ends: the container is cut back from `at`
+// towards `target` by as much as holds about `quantum` bytes in use, which
+// is what a step has to move and so what its time goes by. An empty stretch
+// costs nothing and is cut in one step however long; a full one takes a
+// step per 128 MiB chunk at most. From the space manager inspect() read
+// last (its chunk counts; no bitmap is read). Without them: `quantum` of
+// the container at a time.
+static long long shrink_step(long long at, long long target, long long quantum) {
+    const uint8_t *sm = space_manager;
+    uint32_t block = space_block;
+    long long plain = at - quantum > target ? at - quantum : target;
+    if (!block) return plain;
+    uint64_t per_chunk = le32(sm + 36);
+    uint32_t cib_count = le32(sm + 64), cab_count = le32(sm + 68), addr_offset = le32(sm + 80);
+    if (cab_count || !cib_count || !per_chunk || addr_offset + 8ull * cib_count > block) return plain;
+    uint64_t chunks = ((uint64_t)at / block + per_chunk - 1) / per_chunk;
+    if (!chunks || chunks > (1u << 22)) return plain;
+    uint32_t *used = calloc(chunks, sizeof *used);
+    int fd = open(storage_path, O_RDONLY), ok = used && fd >= 0;
+    static uint8_t cib[65536];
+    for (uint32_t c = 0; ok && c < cib_count; c++) {
+        uint64_t where = le64(sm + addr_offset + 8ull * c);
+        if (readat(fd, cib, block, container_base + where * block) || !apfs_valid(cib, block)) { ok = 0; break; }
+        uint32_t infos = le32(cib + 36);
+        for (uint32_t i = 0; i < infos && 40 + 32ull * (i + 1) <= block; i++) {
+            const uint8_t *ci = cib + 40 + 32 * i;
+            uint64_t index = le64(ci + 8) / per_chunk;
+            uint32_t n = le32(ci + 16), free_ = le32(ci + 20);
+            if (index < chunks && free_ <= n) used[index] = n - free_;
+        }
+    }
+    if (fd >= 0) close(fd);
+    long long next = plain;
+    if (ok) {
+        long long moved = 0;
+        uint64_t first = (uint64_t)target / block / per_chunk, i = chunks;
+        // Down from the end, chunk by chunk, while the step stays within the quantum.
+        while (i > first) {
+            long long here = (long long)used[i - 1] * block;
+            if (moved && moved + here > quantum) break;
+            moved += here;
+            i--;
+        }
+        next = (long long)(i * per_chunk * block);
+        if (next < target) next = target;
+        if (next >= at) next = plain;
+    }
+    free(used);
+    return next;
+}
+
 // The split itself, in its own process.
 static void split_work(const layout *l, int64_t bytes, const int *gone, int ngone) {
     char why[256] = "", pid[24], path[96];
@@ -1271,23 +1322,22 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
         void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
         int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
         // In steps, only so that there is progress to report: APFS says
-        // nothing while a call runs, and a bar that stands still for what
-        // can be hours is worse than a somewhat slower resize. (The
-        // companion's engine keeps its steps small for iOS's watchdog; no
-        // such thing runs here.) Every call costs some time whatever it
-        // moves, so their number is fixed, not their size: 25 steps, 4% of
-        // the way each, and fewer for a small shrink (none under 256 MiB).
-        // What the steps cost in all is then the same for 2 GB and for
-        // 100 GB. Each call is a complete resize of its own: the container
-        // is whole after every one, and an interruption costs one step.
-        long long step = (before - bytes) / 25;
-        if (step < (256ll << 20)) step = 256ll << 20;
-        step -= step % 4096;
+        // nothing while a call runs, and a resize takes half a minute or
+        // five hours, by how much lies in the part that is cut off. A bar
+        // that stands still for hours is worse than a somewhat slower
+        // resize. (The companion's engine keeps its steps small for iOS's
+        // watchdog; no such thing runs here.) A step is as much of the
+        // container as holds 1 GiB in use (shrink_step): steps then take
+        // about the same time each, an empty stretch goes in one call, and
+        // what the calls themselves cost stays small against what they
+        // move. Each call is a complete resize of its own: the container is
+        // whole after every one, and an interruption costs one step.
+        const long long quantum = 1ll << 30;
         long long at = before;
         while (at > bytes) {
-            long long next = at - step > bytes ? at - step : bytes;
+            long long next = shrink_step(at, bytes, quantum);
             next -= next % 4096;
-            if (next < bytes) next = bytes;
+            if (next < bytes || next >= at) next = bytes;
             struct timespec t0, t1;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             int status = fn ? fn(bsd, (uint64_t)next) : ENOSYS;
@@ -1562,6 +1612,17 @@ static void serve(int fd) {
                 free(bytes);
             }
 #ifndef ORCHARD_SLOT
+        } else if (!strcmp(name, "step")) {
+            // {"step": {"target": N}}: where the first step of a shrink to N
+            // would end; changes nothing.
+            static layout l;
+            long long target = number(line, "target", -1);
+            if (inspect(&l, 0)) fail(fd, l.issue);
+            else if (target <= 0 || target >= l.capacity) fail(fd, "step takes a target below the container's size");
+            else {
+                putf(&b, "{\"ok\":{\"from\":%lld,\"next\":%lld}}", (long long)l.capacity, shrink_step(l.capacity, target, 1ll << 30));
+                answer(fd, &b);
+            }
         } else if (!strcmp(name, "volumes")) {
             // {"volumes": {}}: every APFS volume the kernel has and what the
             // disk says of the container's; changes nothing.
