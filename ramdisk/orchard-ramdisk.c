@@ -1270,14 +1270,44 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
         snprintf(bsd, sizeof bsd, "%ss%d", disk, a->index);
         void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
         int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
-        say("APFSContainerResize(%s, %lld) from %lld", bsd, (long long)bytes, before);
-        int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
-        say("APFSContainerResize: %d", status);
-        if (inspect(&now, 0) || now.capacity != bytes) {
-            // Nothing is half done: APFS either shrank the container or left it.
-            snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
-            operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : before);
-            return;
+        // In steps, only so that there is progress to report: APFS says
+        // nothing while a call runs, and a bar that stands still for what
+        // can be hours is worse than a somewhat slower resize. (The
+        // companion's engine keeps its steps small for iOS's watchdog; no
+        // such thing runs here.) Every call costs some time whatever it
+        // moves, so the step follows the clock: it starts small and is
+        // sized, from what the last one took, to report about every half
+        // minute. Each call is a complete resize of its own: the container
+        // is whole after every one, and an interruption costs one step.
+        const long long smallest = 64ll << 20, largest = 4096ll << 20;
+        long long step = 128ll << 20;
+        long long at = before;
+        while (at > bytes) {
+            long long next = at - step > bytes ? at - step : bytes;
+            next -= next % 4096;
+            if (next < bytes) next = bytes;
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int status = fn ? fn(bsd, (uint64_t)next) : ENOSYS;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+            say("APFSContainerResize(%s, %lld) from %lld: %d, %.1f s for %lld MiB", bsd, next, at, status, took, (at - next) >> 20);
+            // Towards 30 s a step, never more than doubled or halved at once.
+            double scale = took > 0.5 ? 30.0 / took : 2.0;
+            if (scale > 2.0) scale = 2.0;
+            if (scale < 0.5) scale = 0.5;
+            step = (long long)((double)step * scale);
+            if (step < smallest) step = smallest;
+            if (step > largest) step = largest;
+            step -= step % 4096;
+            if (inspect(&now, 0) || now.capacity != next) {
+                // Nothing is half done: APFS either shrank the container or left it.
+                snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
+                operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : at);
+                return;
+            }
+            at = next;
+            if (at > bytes) operation_write("running", NULL, bytes, before, at);
         }
     }
 #else
