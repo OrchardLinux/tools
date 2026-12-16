@@ -387,7 +387,6 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
             let Some(helper) = helper(options, device) else { return waiting(Next::VersionUnsupported) };
             if passcode_blocks_palera1n(options, device) {
                 return FoundView {
-                    can_skip: true,
                     options: Some(OptionsFor::Helper),
                     ..waiting(Next::PasscodeBlocksPalera1n)
                 };

@@ -3510,7 +3510,7 @@ fn a11_with_passcode_prefers_dopamine_and_blocks_palera1n_before_dfu() {
     let palera1n = Options { helper: Some(Helper::Palera1n), ..plain.clone() };
     assert!(passcode_blocks_palera1n(&palera1n, &a11));
     let view = found(App::Installer, &palera1n, &a11, UsbMode::Normal, false);
-    assert_eq!((view.next, view.can_continue, view.can_skip, view.options), (Next::PasscodeBlocksPalera1n, false, true, Some(OptionsFor::Helper)));
+    assert_eq!((view.next, view.can_continue, view.can_skip, view.options), (Next::PasscodeBlocksPalera1n, false, false, Some(OptionsFor::Helper)));
     assert!(passcode_message(&a11).contains("since the last restore"));
 
     // iOS 15 omits the iOS 16+ restore sentence.
