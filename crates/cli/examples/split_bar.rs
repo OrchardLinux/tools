@@ -129,28 +129,55 @@ fn step_of(total: u32, width: usize) -> u32 {
     (f64::from(total) / (width * 8) as f64).ceil().max(1.0) as u32
 }
 
-/// The new split's bar: iPadOS up to `ios` GB, then the system. What iPadOS
-/// uses and its floor are placed once, by the cell; the boundary between
-/// the two systems to an eighth of a cell.
+/// The handle's colour, and its width in cells (HANDLE=N in the
+/// environment tries another; 0 is none, the boundary alone).
+const HANDLE: Rgb = (255, 255, 255);
+fn handle_cells() -> usize {
+    std::env::var("HANDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+}
+
+/// The new split's bar: iPadOS up to `ios` GB, then the system, and a
+/// handle on the boundary between them. What iPadOS uses and where the
+/// system's colours start are placed once, by the cell; the boundary and
+/// the handle to an eighth of a cell.
+///
+/// A cell shows two colours at most, split at an eighth: the part on the
+/// left in the character's colour (▏▎▍▌▋▊▉), the rest in the background's.
+/// The handle is a band of whole cells' width that starts anywhere: its
+/// first cell is "iPadOS, then handle", its last "handle, then the system".
 fn split_bar(s: &Storage, ios: u32, width: usize) -> String {
     const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let cell = |gb: u32| ((f64::from(gb) / f64::from(s.total)) * width as f64).round() as usize;
     let used_end = cell(s.ios_used).max(1);
-    let boundary = ((f64::from(ios) / f64::from(s.total)) * (width * 8) as f64).round() as usize;
-    let (whole, part) = (boundary / 8, boundary % 8);
+    let units = width * 8;
+    let boundary = ((f64::from(ios) / f64::from(s.total)) * units as f64).round() as usize;
     let first = cell(s.ios_minimum).min(width);
+    // The handle, centred on the boundary and kept inside the bar.
+    let band = handle_cells() * 8;
+    let from = boundary.saturating_sub(band / 2).min(units.saturating_sub(band));
+    let to = from + band;
+    // What is at an eighth: iPadOS, the handle or the system.
+    let colour_at = |unit: usize| -> Rgb {
+        let i = unit / 8;
+        if band > 0 && (from..to).contains(&unit) {
+            HANDLE
+        } else if unit < boundary {
+            if i < used_end { USED } else { SPARE }
+        } else {
+            // The gradient starts where iPadOS can end at the earliest, so
+            // its colours stay where they are while the boundary moves.
+            mix(FROM, TO, i.saturating_sub(first) as f64 / (width - first).max(1) as f64)
+        }
+    };
     let mut out = String::new();
     for i in 0..width {
-        let ios_colour = if i < used_end { USED } else { SPARE };
-        // The system's gradient starts where iPadOS can end at the earliest,
-        // so its colours stay where they are while the boundary moves.
-        let system = mix(FROM, TO, i.saturating_sub(first) as f64 / (width - first).max(1) as f64);
-        if i < whole {
-            out += &format!("{} ", bg(ios_colour));
-        } else if i == whole && part > 0 {
-            out += &format!("{}{}{}", bg(system), fg(ios_colour), EIGHTHS[part]);
-        } else {
-            out += &format!("{} ", bg(system));
+        let (left, right) = (colour_at(i * 8), colour_at(i * 8 + 7));
+        // Where the cell changes colour, if it does (once at most: the
+        // handle is a cell wide or more, or there is none).
+        let change = (1..8).find(|k| colour_at(i * 8 + k) != left);
+        match change {
+            Some(k) => out += &format!("{}{}{}", bg(right), fg(left), EIGHTHS[k]),
+            None => out += &format!("{} ", bg(left)),
         }
     }
     out + RESET
