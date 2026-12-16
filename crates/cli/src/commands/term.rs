@@ -315,6 +315,14 @@ impl Term {
         Term { out: Box::new(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, prompt: None }
     }
 
+    /// The terminal as it is, for a command that prints its own lines and
+    /// only needs a chooser drawn: stderr stays where it is, nothing is logged.
+    pub fn beside() -> Term {
+        let tty = interactive();
+        let color = tty && std::env::var_os("NO_COLOR").is_none();
+        Term { out: Box::new(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None }
+    }
+
     /// A terminal that writes to OUT, plain, as a terminal (tests). Its
     /// width is unknown: nothing is wrapped or cut.
     #[cfg(test)]
@@ -672,6 +680,87 @@ impl Term {
         }
         self.live = live;
         chosen
+    }
+
+    /// Whether [`Term::choose_split`] can draw here: a terminal with colours.
+    pub fn can_choose(&self) -> bool {
+        self.tty && self.color
+    }
+
+    /// The split's size on a bar, moved with the arrow keys
+    /// ([`super::split_bar`]): draws the chooser under what is printed,
+    /// again in place after every key, and leaves it as it was taken. The
+    /// GB for the system, or None when the person left (or this is no
+    /// terminal with colours to draw it on: the caller asks in words then).
+    pub fn choose_split(&mut self, view: &super::split_bar::View, start: u32) -> Option<u32> {
+        use super::split_bar::{apply, bar_width, chooser, press, Chosen, Ends};
+        if !self.tty || !self.color {
+            return None;
+        }
+        self.keys(false);
+        self.clear_live();
+        self.block = None;
+        let live = self.live.take();
+        let saved = cbreak()?;
+        let mut at = Chosen { gb: start.clamp(view.least, view.most), ..Default::default() };
+        let mut drawn = 0;
+        ASKING.store(true, Ordering::SeqCst);
+        let _ = write!(self.out, "\x1b[?25l");
+        let ended = loop {
+            let room = self.room().unwrap_or(79);
+            let lines = chooser(view, at.gb, &at.typed, at.note.as_deref(), room);
+            if drawn > 0 {
+                let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
+            }
+            drawn = lines.len();
+            for line in &lines {
+                let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
+            }
+            let _ = self.out.flush();
+            let Some(first) = terminal_byte() else { break Ends::Left };
+            let key = press(first, &mut || if waiting_byte() { terminal_byte() } else { None });
+            let (next, ends) = apply(view, &at, key, bar_width(room));
+            at = next;
+            if let Some(ends) = ends {
+                break ends;
+            }
+        };
+        // What was chosen stays; the message's line and the keys go.
+        let room = self.room().unwrap_or(79);
+        let last = chooser(view, at.gb, "", None, room);
+        let keep = last.len() - 2;
+        let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
+        for line in &last[..keep] {
+            let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
+        }
+        let _ = write!(self.out, "\x1b[?25h");
+        let _ = self.out.flush();
+        ASKING.store(false, Ordering::SeqCst);
+        restore(saved);
+        if self.log {
+            for line in &last[..keep] {
+                orchard_cache::runlog::line("shown", &line.plain);
+            }
+        }
+        self.live = live;
+        match ended {
+            Ends::Taken(gb) => Some(gb),
+            Ends::Left => None,
+        }
+    }
+
+    /// Lines drawn elsewhere (the storage's bar and its parts), printed as
+    /// they are: on a terminal without colours, and in the log, their plain text.
+    pub fn drawn(&mut self, lines: &[super::split_bar::Line]) {
+        self.clear_live();
+        self.block = None;
+        for line in lines {
+            let _ = writeln!(self.out, "{}", if self.color { &line.painted } else { &line.plain });
+            if self.log {
+                orchard_cache::runlog::line("shown", &line.plain);
+            }
+        }
+        self.draw_live();
     }
 
     /// Single keys without Enter (while waiting for DFU mode), or back to lines.

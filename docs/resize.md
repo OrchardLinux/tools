@@ -144,8 +144,9 @@ later; the route is taken only when named.
 1. Connect the device running iOS, unlocked: the command reads which iOS it
    has, and fetches that version's restore ramdisk and kernel from Apple.
 2. Put it into DFU mode when asked.
-3. The command shows the storage and asks for the GB for Linux after iOS;
-   `--size GB` answers it. It then shrinks iOS and restarts into it.
+3. The command shows the storage and asks for the GB for Linux after iOS,
+   on a bar moved with the arrow keys (as the installer does); `--size GB`
+   answers it. It then shrinks iOS and restarts into it.
 
 The resize removes the Linux partitions after iOS, as the installer's split
 does. Where there are some, the command asks first; `--erase-linux` answers

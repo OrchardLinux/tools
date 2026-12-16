@@ -1063,11 +1063,34 @@ fn snapshot_note(out: &mut Out, layout: &Layout, offer: orchard_flow::SnapshotOf
 }
 
 /// T.3: the storage now and after.
-fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str) {
+/// What the split's bar shows of `layout`, with what `name` may get.
+fn split_view(layout: &Layout, name: &str, least: u32, most: u32) -> super::split_bar::View {
+    super::split_bar::View {
+        total: layout.total_gb,
+        os: orchard_flow::for_device("iPadOS").to_owned(),
+        os_now: layout.ipados_gb,
+        os_used: layout.ipados_used_gb,
+        name: name.to_owned(),
+        least,
+        most,
+        after: layout.outside.iter().map(|p| (p.name.clone(), p.gb, shown_filesystem(&p.filesystem).to_owned())).collect(),
+    }
+}
+
+/// `bar`: the size is chosen on the bar (a terminal with colours, no size
+/// given): what is there is shown as a bar with a line for each part, and
+/// the new split comes with the chooser. Else the two rows, now and after.
+fn split_overview(out: &mut Out, layout: &Layout, gb: u32, name: &str, bar: Option<&super::split_bar::View>) {
     out.term.blank();
     out.heading("Split the storage", Some(format!("{} GB", layout.total_gb)));
     out.sub("Your apps and data stay where they are.");
     out.term.blank();
+    if let Some(view) = bar {
+        let lines = super::split_bar::there(view, out.term.room().unwrap_or(79));
+        out.term.drawn(&lines);
+        out.term.blank();
+        return;
+    }
     for row in now_rows(layout, name, out.term.room()) {
         out.term.line(row);
     }
@@ -3107,7 +3130,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     let snapshot = layout.snapshot.as_ref().map(|s| json!({"name": s.name, "frees_gb": s.frees_gb, "removable": s.removable, "runs_from": s.runs_from, "reason": s.reason}));
                     out.event(json!({"event": "split", "total_gb": layout.total_gb, "ipados_gb": layout.ipados_gb, "ipados_used_gb": layout.ipados_used_gb, "ipados_floor_gb": layout.ipados_kept_gb(), "snapshot": snapshot, "suggested_gb": omarchy_gb, "min_gb": min, "recommended_gb": recommended, "below_recommended": space.below_recommended(*omarchy_gb), "max_gb": max, "after_ipados": layout.outside.iter().map(|p| json!({"name": p.name, "filesystem": p.filesystem, "gb": p.gb})).collect::<Vec<_>>()}));
                     let shown = args.split.flatten().map(|g| g.min(max)).unwrap_or(*omarchy_gb);
-                    split_overview(&mut out, layout, shown, &name);
+                    // On a terminal with colours, and no size given: on the bar.
+                    let bar = (out.term.can_choose() && args.split.flatten().is_none() && max >= min).then(|| split_view(layout, &name, min, max));
+                    split_overview(&mut out, layout, shown, &name, bar.as_ref());
                     // The system snapshot, whatever the room (T.3c, T.3g, T.3i):
                     // asked once; --remove-snapshot or --yes answer it for
                     // scripts; without a terminal and either, it stays.
@@ -3167,6 +3192,20 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     let gb = loop {
                         let gb = match args.split.flatten() {
                             Some(_) => shown,
+                            None if bar.is_some() => match out.term.choose_split(bar.as_ref().expect("checked"), *omarchy_gb) {
+                                Some(gb) => {
+                                    out.term.blank();
+                                    gb
+                                }
+                                // Left with Esc: nothing was asked of the device.
+                                None => {
+                                    out.term.blank();
+                                    out.muted("Nothing was changed.");
+                                    send(Event::Quit);
+                                    std::thread::sleep(Duration::from_secs(1));
+                                    return finish(&mut out, Exit::Interrupted, "left", "left at the split");
+                                }
+                            },
                             None => match out.term.ask(vec![s(format!("  Space for {name} in GB "), FG), s(format!("[{omarchy_gb}]"), BLUE), s(format!(" {min}–{max}: "), MUTED)], false) {
                                 Some(t) if t.trim().is_empty() => *omarchy_gb,
                                 Some(t) => match t.trim().parse::<u32>() {
@@ -5703,7 +5742,7 @@ channels = [{ name = "stable" }]
     #[test]
     fn what_the_run_says_fits_the_terminal() {
         let say = |out: &mut Out| {
-            split_overview(out, &split_layout(), 63, "Debian");
+            split_overview(out, &split_layout(), 63, "Debian", None);
             out.warn("Brave Browser is using your iPad");
             out.sub("Quit it if starting your iPad doesn't work: it can keep the installer from starting it.");
             out.para("Nothing was lost. Once the installer's app runs again, the split continues at 63 GB for Debian, as you approved.");

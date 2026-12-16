@@ -457,8 +457,32 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
                 asked = true;
                 let most = layout.total_gb.saturating_sub(layout.ipados_kept_gb());
                 say(&format!("Storage {} GB. iOS has {} GB and needs at least {} GB: up to {} GB can go to Linux.", layout.total_gb, layout.ipados_gb, layout.ipados_kept_gb(), most));
+                let mut term = super::term::Term::beside();
                 let gb = match args.size {
                     Some(gb) => gb,
+                    // On a terminal with colours: on the bar, as in the installer.
+                    None if term.can_choose() && most >= 1 => {
+                        let view = super::split_bar::View {
+                            total: layout.total_gb,
+                            os: orchard_flow::for_device("iPadOS").to_owned(),
+                            os_now: layout.ipados_gb,
+                            os_used: layout.ipados_used_gb,
+                            name: "Linux".to_owned(),
+                            least: 1,
+                            most,
+                            after: layout.outside.iter().map(|p| (p.name.clone(), p.gb, if p.filesystem.eq_ignore_ascii_case("not inspected") { String::new() } else { p.filesystem.clone() })).collect(),
+                        };
+                        eprintln!();
+                        term.drawn(&super::split_bar::there(&view, term.room().unwrap_or(79)));
+                        eprintln!();
+                        match term.choose_split(&view, layout.total_gb.saturating_sub(layout.ipados_gb)) {
+                            Some(gb) => {
+                                eprintln!();
+                                gb
+                            }
+                            None => return Err(restart(Error::new(Code::InvalidInput, "no size chosen: nothing was changed"))),
+                        }
+                    }
                     None if std::io::stdin().is_terminal() => {
                         eprint!("GB for Linux (Enter to leave everything as it is): ");
                         let mut typed = String::new();

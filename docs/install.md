@@ -37,7 +37,11 @@ the release. Each file is checked before it is used.
    ([Finding the device](#finding-the-device)).
 2. **The storage.** The system goes into the space after iPadOS.
    `--split [GB]` resizes iPadOS first to make that space: with a number it
-   is the system's size, without one it is asked. `--no-split` installs into
+   is the system's size, without one it is asked: the storage is shown as a
+   bar with a line for each part of it, and the new size is chosen on a
+   second bar whose handle the arrow keys move (left gives the system more;
+   up and down go ten times as far; a number can be typed; without colours
+   the size is typed). `--no-split` installs into
    the existing split. With a terminal and neither, the run offers both to
    choose from. How much the system needs is its release's: at least its
    `minimum_bytes` plus a 512 MiB boot partition (10 GB in all for a release
