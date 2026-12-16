@@ -629,8 +629,10 @@ pub enum State {
     /// taken. `by_hand`: "Skip recovery" was chosen in the Options of the
     /// screen that led here: the device is never sent into recovery mode in
     /// this round, and the screen shows how to enter DFU mode with the
-    /// buttons straight from iOS.
-    DfuAgain { device: Device, why: Again, seen: Option<UsbMode>, recovery: Option<recovery::Run>, again: bool, awaits_start: bool, by_hand: bool },
+    /// buttons straight from iOS. `started`: Start was pressed with the
+    /// device in iOS: in recovery mode the guided run begins at once, as
+    /// if Start were pressed there (one press for both).
+    DfuAgain { device: Device, why: Again, seen: Option<UsbMode>, recovery: Option<recovery::Run>, again: bool, awaits_start: bool, by_hand: bool, started: bool },
     /// The user brings the device into pwned DFU mode with a board of their
     /// own. `failed`: how often it came back in iOS instead. `left`: it has
     /// left iOS since.
@@ -1405,12 +1407,13 @@ impl Flow {
 
     /// The screen the window shows, for what belongs to one screen (Skip
     /// recovery): the skip confirmation is Found's.
-    fn screen(&self, program: App) -> (view::ScreenKind, Option<UsbMode>) {
+    fn screen(&self, program: App) -> (view::ScreenKind, Option<UsbMode>, bool) {
         let kind = match view::view_flow(program, self).1 {
             view::ScreenKind::SkipConfirmation => view::ScreenKind::Found,
             kind => kind,
         };
-        (kind, self.ctx().at)
+        // "Erase iPadOS" (8.21) is a screen of its own over the split.
+        (kind, self.ctx().at, self.confirming_whole)
     }
 
     /// Whether this screen's Options offer "Skip recovery": one of its
@@ -1442,6 +1445,8 @@ impl Flow {
             State::Found { restart: false, .. } => &[&[Event::Continue], &[Event::Skip, Event::ConfirmSkip], &[Event::StartSystem]],
             State::DfuAgain { recovery: None, awaits_start: true, .. } | State::SplitDone { .. } | State::SplitInterrupted { .. } | State::SplitStopped { .. } | State::NotPrepared { .. } => &[&[Event::Continue]],
             State::InstallFailed { .. } => &[&[Event::Retry]],
+            // "Erase iPadOS", once approved.
+            State::ChooseSplit { .. } if self.confirming_whole => &[&[Event::ApproveWholeIpad(true), Event::UseWholeIpad]],
             _ => &[],
         };
         presses.iter().any(|events| restarts(probe.clone(), events))
@@ -2716,7 +2721,7 @@ impl State {
 
     fn with_recovery(self, run: recovery::Run) -> State {
         match self {
-            State::DfuAgain { device, why, seen, again, awaits_start, by_hand, .. } => State::DfuAgain { device, why, seen, recovery: Some(run), again, awaits_start, by_hand },
+            State::DfuAgain { device, why, seen, again, awaits_start, by_hand, started, .. } => State::DfuAgain { device, why, seen, recovery: Some(run), again, awaits_start, by_hand, started },
             other => other,
         }
     }
@@ -2724,7 +2729,7 @@ impl State {
     /// The state without its run, and the run.
     fn take_recovery(self) -> (State, Option<recovery::Run>) {
         match self {
-            State::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand } => (State::DfuAgain { device, why, seen, recovery: None, again, awaits_start, by_hand }, recovery),
+            State::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand, started } => (State::DfuAgain { device, why, seen, recovery: None, again, awaits_start, by_hand, started }, recovery),
             other => (other, None),
         }
     }
@@ -2843,7 +2848,7 @@ pub fn update_with(app: App, ctx: &Ctx, state: State, event: Event) -> (State, V
 /// it didn't work.
 fn tried(state: State) -> State {
     match state {
-        State::DfuAgain { device, why, seen, recovery: None, awaits_start, by_hand, .. } => State::DfuAgain { device, why, seen, recovery: None, again: true, awaits_start, by_hand },
+        State::DfuAgain { device, why, seen, recovery: None, awaits_start, by_hand, started, .. } => State::DfuAgain { device, why, seen, recovery: None, again: true, awaits_start, by_hand, started },
         other => other,
     }
 }
@@ -2854,14 +2859,16 @@ fn tried(state: State) -> State {
 fn settle(state: State, had: Option<recovery::Run>) -> State {
     use recovery::{Phase, Run};
     match state {
-        State::DfuAgain { device, why, seen, again, awaits_start, by_hand, .. } => {
-            let (recovery, again) = match (had, seen) {
-                (Some(run), Some(UsbMode::Recovery)) => (Some(run), again),
-                (Some(run), _) if run.phase.restarting() => (Some(run), again),
-                (_, Some(UsbMode::Recovery)) => (Some(Run { device: device.clone(), phase: Phase::Ready { again, problem: None } }), false),
-                _ => (None, again),
+        State::DfuAgain { device, why, seen, again, awaits_start, by_hand, started, .. } => {
+            let (recovery, again, started) = match (had, seen) {
+                (Some(run), Some(UsbMode::Recovery)) => (Some(run), again, started),
+                (Some(run), _) if run.phase.restarting() => (Some(run), again, started),
+                // Start was pressed in iOS: the run begins with that press.
+                (_, Some(UsbMode::Recovery)) if started => (Some(Run { device: device.clone(), phase: Phase::GetReady }), false, false),
+                (_, Some(UsbMode::Recovery)) => (Some(Run { device: device.clone(), phase: Phase::Ready { again, problem: None } }), false, started),
+                _ => (None, again, started),
             };
-            State::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand }
+            State::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand, started }
         }
         other => other,
     }
@@ -3083,7 +3090,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::SplitDone { device, .. }, E::Continue) if rules::helper(&ctx.options, &device) == Some(Helper::Ramdisk) => {
             let state = match dfu_round(device, Again::Install, None) {
                 // Skip recovery chosen here: the buttons' steps once iOS is up.
-                S::DfuAgain { device, why, seen, recovery, again, awaits_start, .. } => S::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand: ctx.options.skip_recovery },
+                S::DfuAgain { device, why, seen, recovery, again, awaits_start, started, .. } => S::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand: ctx.options.skip_recovery, started },
                 other => other,
             };
             (state, vec![Effect::RestartIpad])
@@ -3131,18 +3138,22 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::DfuAgain { device: d, why, seen, again, by_hand, .. }, E::Attached { device, mode: UsbMode::Normal }) if d.id == device.id => {
             let device = carried(&d, device);
             let again = again || seen == Some(UsbMode::Recovery);
-            (S::DfuAgain { device, why, seen: Some(UsbMode::Normal), recovery: None, again, awaits_start: !by_hand, by_hand }, none())
+            (S::DfuAgain { device, why, seen: Some(UsbMode::Normal), recovery: None, again, awaits_start: !by_hand, by_hand, started: false }, none())
         }
-        (S::DfuAgain { device: d, why, again, by_hand, .. }, E::Attached { device, mode }) if d.id == device.id => {
-            (S::DfuAgain { device: carried(&d, device), why, seen: Some(mode), recovery: None, again, awaits_start: false, by_hand }, none())
+        (S::DfuAgain { device: d, why, again, by_hand, started, .. }, E::Attached { device, mode }) if d.id == device.id => {
+            (S::DfuAgain { device: carried(&d, device), why, seen: Some(mode), recovery: None, again, awaits_start: false, by_hand, started }, none())
         }
         // Off USB: on its way between modes, or unplugged.
-        (S::DfuAgain { device, why, again, by_hand, .. }, E::Detached { id }) if device.id == id => {
-            (S::DfuAgain { device, why, seen: None, recovery: None, again, awaits_start: false, by_hand }, none())
+        (S::DfuAgain { device, why, again, by_hand, started, .. }, E::Detached { id }) if device.id == id => {
+            (S::DfuAgain { device, why, seen: None, recovery: None, again, awaits_start: false, by_hand, started }, none())
         }
         // Start: into recovery mode (with Skip recovery: the buttons' steps).
         (S::DfuAgain { device, why, seen: Some(at), recovery: None, again, awaits_start: true, .. }, E::Continue) => match restart_for_round(ctx, device, why, at) {
-            (S::DfuAgain { device, why, seen, recovery, awaits_start, by_hand, .. }, effects) => (S::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand }, effects),
+            // The press also starts the guided run once it is in recovery mode.
+            (S::DfuAgain { device, why, seen, recovery, awaits_start, by_hand, .. }, effects) => {
+                let started = effects.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::RestartLinuxIntoRecovery(_)));
+                (S::DfuAgain { device, why, seen, recovery, again, awaits_start, by_hand, started }, effects)
+            }
             other => other,
         },
         // Still in DFU mode after a start that didn't work: Start tries again.
@@ -3469,7 +3480,7 @@ fn helper_setup(device: Device) -> (State, Vec<Effect>) {
 /// for Start).
 fn dfu_round(device: Device, why: Again, at: Option<UsbMode>) -> State {
     let awaits_start = matches!(at, Some(UsbMode::Normal | UsbMode::Installed));
-    State::DfuAgain { device, why, seen: at, recovery: None, again: false, awaits_start, by_hand: false }
+    State::DfuAgain { device, why, seen: at, recovery: None, again: false, awaits_start, by_hand: false, started: false }
 }
 
 /// Begins a round into DFU mode after a button for it (Continue, Skip,
@@ -3525,8 +3536,8 @@ fn round(ctx: &Ctx, device: Device, why: Again, at: Option<UsbMode>, go: bool) -
         _ => (Vec::new(), false),
     };
     let state = match dfu_round(device, why, at) {
-        State::DfuAgain { device, why, seen, recovery, again, awaits_start, .. } => {
-            State::DfuAgain { device, why, seen, recovery, again, awaits_start: awaits_start && effects.is_empty() && !by_hand, by_hand }
+        State::DfuAgain { device, why, seen, recovery, again, awaits_start, started, .. } => {
+            State::DfuAgain { device, why, seen, recovery, again, awaits_start: awaits_start && effects.is_empty() && !by_hand, by_hand, started }
         }
         other => other,
     };

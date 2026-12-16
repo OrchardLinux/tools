@@ -30,10 +30,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   a button for it is pressed (Continue, Skip, Start, Try again). A start
   that didn't work, or the device showing up in iPadOS again during a round,
   no longer restarts it by itself: "Put your iPad in DFU mode" waits for
-  Start, and a device put into DFU mode by hand meanwhile is taken.
+  Start, and a device put into DFU mode by hand meanwhile is taken. That one
+  Start also begins the guided steps once the device is in recovery mode.
 - "Skip recovery" in the Options of every screen whose button restarts the
   device into recovery mode ("Next, make room", "Found your iPad", "Your
-  iPad is ready", Try again, and the launcher's): that button then shows
+  iPad is ready", "Erase iPadOS", Try again, and the launcher's): that button then shows
   how to put the device into DFU mode with its buttons straight from iPadOS
   instead (a device on the usbliter8 path waits for pwned DFU mode as
   before). The choice holds for that screen only.

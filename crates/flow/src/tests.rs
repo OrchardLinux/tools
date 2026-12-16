@@ -689,12 +689,12 @@ fn a_round_that_begins_in_the_install_system_waits_for_the_users_restart() {
     assert!(matches!(s, State::DfuAgain { why: Again::Retry, seen: Some(UsbMode::Install), .. }));
     assert!(rules::user_restarts(UsbMode::Install) && !rules::user_restarts(UsbMode::Normal));
     // iPadOS comes up: Start sends it into recovery mode (nothing before),
-    // and the run from there.
+    // and the guided run begins there with that same press.
     let (s, e) = update(app, s, seen(on(ipad6(), "16.5"), UsbMode::Normal));
     assert!(e.is_empty() && matches!(s, State::DfuAgain { awaits_start: true, .. }), "{e:?}");
     let (s, e) = update(app, s, Event::Continue);
     assert_eq!(e, vec![Effect::EnterRecovery(ipad6().id)]);
-    assert_eq!(phase(&update(app, s, recovery(ipad6())).0), Some(recovery::Phase::ready()));
+    assert_eq!(phase(&update(app, s, recovery(ipad6())).0), Some(recovery::Phase::GetReady));
     // The same for storage that isn't prepared.
     let (s, e) = update_with(app, &ctx, State::NotPrepared { device: ipad6(), env: None }, Event::Continue);
     assert!(e.is_empty() && matches!(s, State::DfuAgain { why: Again::Split, .. }));
@@ -1669,7 +1669,7 @@ fn another_device_holds_the_start_until_it_is_gone() {
     let mut flow = Flow::new();
     // palera1n takes the first device it finds; iBSS, the default, would not wait.
     flow.options.start = Some(Start::Palera1n);
-    flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false };
+    flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
     let (flow, _) = step(app, flow, Event::Others(vec![Other { name: "iPad (6th generation)".into(), mode: "dfu".into(), held_by: None }, iphone()]));
     assert!(flow.refusing());
     assert_eq!(view_flow(app, &flow).1, ScreenKind::Several);
@@ -1700,6 +1700,7 @@ fn an_addressed_ibss_start_does_not_wait_for_other_devices() {
             again: false,
             awaits_start: false,
             by_hand: false,
+            started: false,
         };
         let (flow, _) = step(app, flow, Event::Others(vec![iphone(), iphone()]));
         let (_, effects) = step(app, flow, seen(phone.clone(), UsbMode::PwnedDfu));
@@ -1716,7 +1717,7 @@ fn a_held_start_is_dropped_when_the_flow_moves_on() {
     let app = App::Installer;
     let mut flow = Flow::new();
     flow.options.start = Some(Start::Palera1n);
-    flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false };
+    flow.state = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
     let (flow, _) = step(app, flow, Event::Others(vec![iphone(), iphone()]));
     let (flow, _) = step(app, flow, dfu(ipad6()));
     assert_eq!(flow.held.len(), 1);
@@ -1752,7 +1753,7 @@ fn the_launcher_holds_its_start_too_and_lets_go_once_the_system_starts() {
     assert!(!effects.iter().any(|e| matches!(e, Effect::ListEntries(_))), "{effects:?}");
     // Starting again after a failure (no press) is held until they're gone.
     let mut again = flow.clone();
-    again.state = State::DfuAgain { device: ipad6(), why: Again::Retry, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false };
+    again.state = State::DfuAgain { device: ipad6(), why: Again::Retry, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
     let (again, _) = step(app, again, Event::Others(vec![iphone(), iphone()]));
     let (again, effects) = step(app, again, dfu(ipad6()));
     assert!(!effects.iter().any(|e| matches!(e, Effect::ListEntries(_))), "{effects:?}");
@@ -1998,7 +1999,7 @@ fn another_device_before_the_restart_goes_back_to_start() {
 #[test]
 fn the_second_round_ends_in_the_install_from_dfu_or_pwned_dfu() {
     let app = App::Installer;
-    let again = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false };
+    let again = State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
     let (s, _) = update(app, again.clone(), recovery(ipad6()));
     assert_eq!(phase(&s), Some(recovery::Phase::ready()));
     assert_eq!(kind(app, &s), ScreenKind::DfuAgain);
@@ -2009,7 +2010,7 @@ fn the_second_round_ends_in_the_install_from_dfu_or_pwned_dfu() {
     assert_eq!(e, vec![Effect::BootInstallEnv(ipad6().id)]);
     // Pwned DFU mode ends this round too, but never the one for the split.
     assert_eq!(update(app, again, seen(ipad6(), UsbMode::PwnedDfu)).1, vec![Effect::BootInstallEnv(ipad6().id)]);
-    let split = State::DfuAgain { device: ipad6(), why: Again::Prepare, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false };
+    let split = State::DfuAgain { device: ipad6(), why: Again::Prepare, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
     let (s, e) = update(app, split, seen(ipad6(), UsbMode::PwnedDfu));
     assert!(e.is_empty() && matches!(s, State::DfuAgain { .. }));
 }
@@ -3302,7 +3303,7 @@ fn nothing_restarts_a_device_into_recovery_mode_without_a_press() {
         assert!(matches!(s, State::DfuAgain { awaits_start: false, .. }));
     }
     // Off USB nothing waits for Start; back in iOS it does again.
-    let s = State::DfuAgain { device: ipad.clone(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false };
+    let s = State::DfuAgain { device: ipad.clone(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
     let (s, e) = update(app, s, seen(ipad.clone(), UsbMode::Normal));
     assert!(e.is_empty() && matches!(s, State::DfuAgain { awaits_start: true, .. }), "{e:?} {s:?}");
     // A restart that didn't go out (locked, not trusted, given up): Start again.
@@ -3370,7 +3371,7 @@ fn skip_recovery_is_offered_wherever_a_button_restarts_into_recovery_mode() {
         (App::Launcher, State::Found { device: ipad.clone(), mode: UsbMode::Normal, confirm_skip: false, restart: false }),
         (App::Installer, State::SplitDone { device: ipad.clone(), omarchy_gb: 32 }),
         (App::Installer, State::InstallFailed { device: ipad.clone() }),
-        (App::Installer, State::DfuAgain { device: ipad.clone(), why: Again::Retry, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false }),
+        (App::Installer, State::DfuAgain { device: ipad.clone(), why: Again::Retry, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }),
     ] {
         let flow = at_ios(state.clone());
         assert!(flow.offers_skip_recovery(app), "{state:?}");
@@ -3413,4 +3414,68 @@ fn the_command_line_waits_for_enter_before_every_restart_into_recovery_mode() {
     assert!(e.is_empty() && matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Installed), awaits_start: true, .. }), "{e:?}");
     let (_, e) = step(app, flow, Event::Continue);
     assert_eq!(e, vec![Effect::RestartLinuxIntoRecovery(ipad6().id)]);
+}
+
+#[test]
+fn one_start_in_ios_restarts_into_recovery_mode_and_runs_the_guided_hold() {
+    // After a start that didn't work the round waits in iOS for Start: that
+    // one press sends it into recovery mode and, once it is there, begins
+    // the guided run (no second Start).
+    let app = App::Installer;
+    let ipad = on(ipad6(), "16.5");
+    let ios = Ctx { at: Some(UsbMode::Normal), ..Ctx::default() };
+    let (s, _) = update_with(app, &ios, State::WaitingForIpados { device: ipad.clone(), slow: false }, Event::ChainFailed("it restarted".into()));
+    assert!(matches!(s, State::DfuAgain { awaits_start: true, .. }));
+    let (s, e) = update_with(app, &ios, s, Event::Continue);
+    assert_eq!(e, vec![Effect::EnterRecovery(ipad.id.clone())]);
+    assert!(matches!(s, State::DfuAgain { started: true, .. }));
+    // On its way: off USB, then in recovery mode, where the run is already
+    // getting ready (auto-boot set first, as after Start there).
+    let (s, _) = update(app, s, Event::Detached { id: ipad.id.clone() });
+    assert!(matches!(s, State::DfuAgain { started: true, .. }), "kept off USB");
+    let (s, e) = update(app, s, recovery(ipad6()));
+    assert_eq!(e, vec![Effect::PrepareRecovery(ipad.id.clone())]);
+    assert_eq!(phase(&s), Some(recovery::Phase::GetReady));
+    assert!(matches!(s, State::DfuAgain { started: false, .. }));
+    // The hold follows on its timer, and the restart from recovery mode.
+    let (s, _) = update(app, s, Event::Timeout);
+    assert_eq!(phase(&s), Some(recovery::Phase::Hold));
+    let (s, e) = update(app, s, Event::Timeout);
+    assert_eq!(e, vec![Effect::RestartFromRecovery(ipad.id.clone())]);
+    assert_eq!(phase(&s), Some(recovery::Phase::Restarted));
+    // Back in recovery mode after that attempt: Start again, as ever.
+    let s = run(app, s, vec![Event::Timeout, Event::Detached { id: ipad.id.clone() }, Event::Timeout]).0;
+    let (s, _) = update(app, s, recovery(ipad6()));
+    assert_eq!(phase(&s), Some(recovery::Phase::Ready { again: true, problem: None }));
+    // Back in iOS before it got there: no guided run waits any more.
+    let s = State::DfuAgain { device: ipad.clone(), why: Again::Retry, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false };
+    let (s, _) = update_with(app, &ios, s, Event::Continue);
+    let (s, _) = update(app, s, Event::Detached { id: ipad.id.clone() });
+    let (s, _) = update(app, s, seen(ipad.clone(), UsbMode::Normal));
+    assert!(matches!(s, State::DfuAgain { started: false, awaits_start: true, .. }));
+}
+
+#[test]
+fn erase_ipados_offers_skip_recovery_in_its_options() {
+    let app = App::Installer;
+    let (flow, _) = steps(app, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: too_small() }]);
+    let mut flow = flow;
+    flow.at = Some((ipad6().id, UsbMode::Normal));
+    assert!(!flow.offers_skip_recovery(app), "the split itself restarts nothing");
+    let (flow, _) = step(app, flow, Event::AskWholeIpad(true));
+    assert!(flow.confirming_whole && flow.offers_skip_recovery(app));
+    // As it is: Erase iPadOS restarts it into recovery mode.
+    let (plain, e) = steps_in(app, flow.clone(), vec![Event::ApproveWholeIpad(true), Event::UseWholeIpad]);
+    assert!(e.contains(&Effect::EnterRecovery(ipad6().id)), "{e:?}");
+    assert!(plain.whole_ipad);
+    // Skip recovery chosen in its Options: the buttons' steps instead.
+    let chosen = Options { skip_recovery: true, ..flow.options.clone() };
+    let (flow, _) = step(app, flow, Event::SetOptions(chosen));
+    let (s, e) = steps_in(app, flow.clone(), vec![Event::ApproveWholeIpad(true), Event::UseWholeIpad]);
+    assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_))), "{e:?}");
+    assert!(matches!(s.state, State::DfuAgain { why: Again::Install, by_hand: true, .. }), "{:?}", s.state);
+    assert!(s.whole_ipad && !s.options.skip_recovery);
+    // Cancel closes the dialog, and the choice with it.
+    let (s, _) = step(app, flow, Event::Cancel);
+    assert!(!s.confirming_whole && !s.options.skip_recovery);
 }

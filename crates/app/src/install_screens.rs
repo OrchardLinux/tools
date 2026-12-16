@@ -593,9 +593,12 @@ pub fn whole_ipad_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHan
                 .w_full()
                 .flex()
                 .flex_row()
-                .justify_end()
+                .items_center()
                 .gap(px(10.))
                 .pt(px(4.))
+                // Skip recovery for Erase iPadOS (the start's Options).
+                .child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))
+                .child(div().flex_1())
                 .child(cancel)
                 .child(gated("erase-ipados", orchard_flow::for_device("Erase iPadOS"), approved, Event::UseWholeIpad, cx)),
         )

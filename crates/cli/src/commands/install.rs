@@ -4490,7 +4490,7 @@ mod tests {
         let mut shared = Shared::new(App::Launcher, 0, &cli.global);
         let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
         let round = Flow {
-            state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false },
+            state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false, started: false },
             ..Flow::new()
         };
         shared.dfu_again(&mut out, &round, &device, Again::Install, "", 0, true);
@@ -4513,7 +4513,7 @@ mod tests {
     fn a_round_in_ios_waits_for_enter_and_takes_dfu_mode_by_hand_meanwhile() {
         use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
         let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
-        let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false }, ..Flow::new() };
+        let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }, ..Flow::new() };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         // At a terminal: the DFU steps, and Enter restarts it; nothing before.
         let screen = Screen::default();
@@ -4529,7 +4529,7 @@ mod tests {
         assert_eq!(shared.start_typed(&['\n']), Some(Event::Continue));
         assert_eq!(shared.start_typed(&['\n']), None, "once");
         // Pressed: on its way into recovery mode.
-        let sent = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: false, by_hand: false }, ..Flow::new() };
+        let sent = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: false, by_hand: false, started: false }, ..Flow::new() };
         shared.dfu_again(&mut out, &sent, &device, Again::Install, "", 0, false);
         assert!(screen.take().contains("Restarting your"));
         // Back in iOS: the steps and Enter again.
