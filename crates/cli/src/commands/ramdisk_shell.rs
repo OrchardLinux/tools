@@ -101,6 +101,14 @@ fn one(client: &mut Client, command: &str) -> Result<i32> {
         ["snapshot"] => print_json(client.call(json!({"snapshot": {}}))?),
         ["prepare"] => print_json(client.call(json!({"prepare": {}}))?),
         ["spacemap"] => print_json(client.call(json!({"spacemap": {}}))?),
+        // Every APFS volume the kernel has and what the disk says of the
+        // container's; changes nothing.
+        ["volumes"] => print_json(client.call(json!({"volumes": {}}))?),
+        // Any request of the program's protocol, as JSON.
+        ["request", rest @ ..] => {
+            let body: Value = serde_json::from_str(&rest.join(" ")).map_err(|e| Error::new(Code::InvalidInput, format!("not JSON: {e}")))?;
+            print_json(client.call(body)?)
+        }
         ["resize", bytes] => {
             let bytes: i64 = bytes.parse().map_err(|_| Error::new(Code::InvalidInput, "resize takes a size in bytes"))?;
             print_json(client.call(json!({"resize": {"bytes": bytes}}))?)

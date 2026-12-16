@@ -407,7 +407,7 @@ typedef struct {
 // The storage inspect() last read, and its newest checkpoint's space
 // manager, kept for `spacemap`.
 static char storage_path[256];
-static uint8_t space_manager[65536];
+static uint8_t space_manager[65536], nx_super[65536];
 static uint32_t space_block;
 static uint64_t container_base;
 
@@ -470,6 +470,7 @@ static int apfs_metadata(int fd, uint64_t base, uint64_t part_bytes, layout *l) 
         l->capacity = (int64_t)(block * count);
         l->allocated = (int64_t)((count - le64(sm + 72)) * block);
         memcpy(space_manager, sm, block);
+        memcpy(nx_super, c, block);
         space_block = block;
         container_base = base;
         found = 0;
@@ -942,9 +943,98 @@ static void operation_json(buf *b) {
     puts_(b, text);
 }
 
+#ifndef ORCHARD_SLOT
+// The container's volumes as the disk itself has them: each one's place in
+// the container's list, its role and its name, from its superblock. Found
+// through the container's object map, as of the checkpoint inspect() took.
+// No part of it is encrypted, and none depends on what a kernel publishes.
+typedef struct { int index; unsigned role; char name[64]; } disk_volume;
+
+static const char *role_name(unsigned role) {
+    switch (role) {
+        case 0x0001: return "System";
+        case 0x0002: return "User";
+        case 0x0010: return "Preboot";
+        case 0x0040: return "Data";
+        case 0x0080: return "Baseband";
+        case 0x00c0: return "Update";
+        case 0x0100: return "xART";
+        case 0x0140: return "Hardware";
+        default: return "";
+    }
+}
+
+// The newest address the object map has for `oid`, walking its B-tree from
+// `node` (a physical block); 0 when it has none.
+static uint64_t omap_find(int fd, uint64_t node, uint64_t oid, int depth, uint64_t *newest) {
+    uint32_t block = space_block;
+    uint8_t *n = malloc(block);
+    uint64_t found = 0;
+    if (!n || depth > 6 || readat(fd, n, block, container_base + node * block) || !apfs_valid(n, block)) { free(n); return 0; }
+    unsigned flags = n[32] | n[33] << 8, level = n[34] | n[35] << 8, toc_off = n[40] | n[41] << 8, toc_len = n[42] | n[43] << 8;
+    uint32_t keys = le32(n + 36);
+    size_t key_area = 56 + toc_off + toc_len, value_end = block - ((flags & 1) ? 40 : 0);
+    for (uint32_t i = 0; i < keys && (flags & 4); i++) {
+        const uint8_t *entry = n + 56 + toc_off + (size_t)i * 4;
+        size_t k = entry[0] | entry[1] << 8, v = entry[2] | entry[3] << 8;
+        if (56 + toc_off + (size_t)i * 4 + 4 > key_area || key_area + k + 16 > block || v > value_end || v < (level ? 8u : 16u)) break;
+        uint64_t key_oid = le64(n + key_area + k), key_xid = le64(n + key_area + k + 8);
+        const uint8_t *value = n + value_end - v;
+        if (level) {
+            // A child holds the keys from its own first one up to the next child's.
+            uint64_t next_oid = ~0ull;
+            if (i + 1 < keys) {
+                const uint8_t *e2 = n + 56 + toc_off + (size_t)(i + 1) * 4;
+                next_oid = le64(n + key_area + (e2[0] | e2[1] << 8));
+            }
+            if (key_oid <= oid && oid <= next_oid) {
+                uint64_t below = omap_find(fd, le64(value), oid, depth + 1, newest);
+                if (below) found = below;
+            }
+        } else if (key_oid == oid && key_xid >= *newest) {
+            *newest = key_xid;
+            found = le64(value + 8);
+        }
+    }
+    free(n);
+    return found;
+}
+
+static int disk_volumes(disk_volume *out, int max) {
+    int fd = open(storage_path, O_RDONLY), n = 0;
+    uint32_t block = space_block;
+    if (fd < 0 || !block) { if (fd >= 0) close(fd); return 0; }
+    static uint8_t o[65536], v[65536];
+    uint64_t omap = le64(nx_super + 160);
+    uint32_t most = le32(nx_super + 180);
+    if (!readat(fd, o, block, container_base + omap * block) && apfs_valid(o, block)) {
+        uint64_t tree = le64(o + 48);
+        for (uint32_t i = 0; i < most && i < 100 && n < max; i++) {
+            uint64_t oid = le64(nx_super + 184 + 8 * (size_t)i), newest = 0;
+            if (!oid) continue;
+            uint64_t at = omap_find(fd, tree, oid, 0, &newest);
+            if (!at || readat(fd, v, block, container_base + at * block) || !apfs_valid(v, block) || memcmp(v + 32, "APSB", 4)) {
+                say("volume %u of the container (object %llu): its superblock was not found", i, (unsigned long long)oid);
+                continue;
+            }
+            disk_volume *d = &out[n++];
+            d->index = (int)le32(v + 36);
+            d->role = v[964] | v[965] << 8;
+            memcpy(d->name, v + 704, sizeof d->name - 1);
+            d->name[sizeof d->name - 1] = 0;
+        }
+    }
+    close(fd);
+    return n;
+}
+#endif
+
 #if !defined(ORCHARD_TEST) && !defined(ORCHARD_SLOT)
-// The container's volumes as the kernel publishes them, with their roles.
-typedef struct { char dev[32], role[32], name[64]; } apfs_volume;
+// The container's volumes as the kernel publishes them, each with what the
+// disk says of it. A volume is the container's when one of the disks above
+// it in the registry is iOS's partition. The disk's word on its role counts;
+// the registry's own (where this kernel gives one) only without it.
+typedef struct { char dev[32], role[32], name[64], registry[96]; int ours, index; } apfs_volume;
 
 static void cf_text(io_object_t o, CFStringRef key, char *out, size_t max) {
     CFTypeRef v = IORegistryEntryCreateCFProperty(o, key, kCFAllocatorDefault, 0);
@@ -955,59 +1045,72 @@ static void cf_text(io_object_t o, CFStringRef key, char *out, size_t max) {
     if (v) CFRelease(v);
 }
 
-// The disk the kernel makes of the container on <disk>s<part_index>.
-static void container_disk(int part_index, char *container, size_t max) {
-    snprintf(container, max, "%ss%d", disk, part_index);
+// Every APFS volume the kernel has, the container's marked; `all` also
+// keeps the others (the ramdisk's own), for the `volumes` request.
+static int list_volumes(int part_index, apfs_volume *out, int max, int all) {
+    char partition[32];
+    snprintf(partition, sizeof partition, "%ss%d", disk, part_index);
+    static disk_volume on_disk[32];
+    int nd = disk_volumes(on_disk, 32), n = 0;
     io_iterator_t it = 0;
-    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("AppleAPFSContainerScheme"), &it)) return;
-    io_object_t scheme;
-    while ((scheme = IOIteratorNext(it))) {
-        CFTypeRef v = IORegistryEntrySearchCFProperty(scheme, kIOServicePlane, CFSTR("BSD Name"), kCFAllocatorDefault,
-                                                      kIORegistryIterateRecursively | kIORegistryIterateParents);
-        char physical[32] = "";
-        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, physical, sizeof physical, kCFStringEncodingUTF8);
-        if (v) CFRelease(v);
-        io_iterator_t kids = 0;
-        if (!strcmp(physical, container) && !IORegistryEntryGetChildIterator(scheme, kIOServicePlane, &kids)) {
-            io_object_t media;
-            while ((media = IOIteratorNext(kids))) {
-                cf_text(media, CFSTR("BSD Name"), container, max);
-                IOObjectRelease(media);
-            }
-            IOObjectRelease(kids);
-            IOObjectRelease(scheme);
-            break;
-        }
-        IOObjectRelease(scheme);
-    }
-    IOObjectRelease(it);
-}
-
-static int list_volumes(const char *container, apfs_volume *out, int max) {
-    io_iterator_t it = 0;
-    int n = 0;
-    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("AppleAPFSVolume"), &it)) return 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOMedia"), &it)) { say("volumes: the registry lists no disks"); return 0; }
     io_object_t m;
-    size_t prefix = strlen(container);
     while ((m = IOIteratorNext(it))) {
-        apfs_volume v = {"", "", ""};
-        char bsd[24] = "";
+        io_name_t cls = "";
+        IOObjectGetClass(m, cls);
+        if (strcmp(cls, "AppleAPFSVolume") || n >= max) { IOObjectRelease(m); continue; }
+        apfs_volume v;
+        memset(&v, 0, sizeof v);
+        v.index = -1;
+        char bsd[24] = "", role[32] = "", full[64] = "", chain[96] = "";
         cf_text(m, CFSTR("BSD Name"), bsd, sizeof bsd);
-        cf_text(m, CFSTR("Role"), v.role, sizeof v.role);
-        cf_text(m, CFSTR("FullName"), v.name, sizeof v.name);
+        cf_text(m, CFSTR("Role"), role, sizeof role);
+        cf_text(m, CFSTR("FullName"), full, sizeof full);
+        // Up the registry: the disks this volume lies on.
+        io_registry_entry_t at = m;
+        IOObjectRetain(at);
+        for (int up = 0; up < 12; up++) {
+            io_registry_entry_t parent = 0;
+            if (IORegistryEntryGetParentEntry(at, kIOServicePlane, &parent)) break;
+            IOObjectRelease(at);
+            at = parent;
+            char above[24] = "";
+            cf_text(at, CFSTR("BSD Name"), above, sizeof above);
+            if (above[0]) {
+                strlcat(chain, chain[0] ? " < " : "", sizeof chain);
+                strlcat(chain, above, sizeof chain);
+                if (!strcmp(above, partition)) v.ours = 1;
+            }
+        }
+        IOObjectRelease(at);
         IOObjectRelease(m);
-        if (strncmp(bsd, container, prefix) || bsd[prefix] != 's' || n >= max) continue;
         snprintf(v.dev, sizeof v.dev, "/dev/%s", bsd);
-        say("volume %s: role \"%s\", name \"%s\"", v.dev, v.role, v.name);
-        out[n++] = v;
+        snprintf(v.registry, sizeof v.registry, "role \"%s\", name \"%s\", on %s", role, full, chain[0] ? chain : "nothing named");
+        // <container>s<N> is the container's volume N - 1.
+        const char *slice = strrchr(bsd, 's');
+        int number = slice ? atoi(slice + 1) : 0;
+        for (int i = 0; i < nd && v.ours; i++) {
+            if (on_disk[i].index != number - 1) continue;
+            v.index = on_disk[i].index;
+            strlcpy(v.role, role_name(on_disk[i].role), sizeof v.role);
+            strlcpy(v.name, on_disk[i].name, sizeof v.name);
+        }
+        if (v.index < 0) {
+            strlcpy(v.role, role, sizeof v.role);
+            strlcpy(v.name, full, sizeof v.name);
+        }
+        say("volume %s: %s; registry: %s; the disk: %s%s%s", v.dev, v.ours ? "the container's" : "another container's", v.registry,
+            v.index >= 0 ? "role \"" : "not found", v.index >= 0 ? v.role : "", v.index >= 0 ? "\"" : "");
+        if (v.ours || all) out[n++] = v;
     }
     IOObjectRelease(it);
+    say("volumes: %d listed, %d on the disk", n, nd);
     return n;
 }
 
 static const apfs_volume *volume_of(const apfs_volume *v, int n, const char *what) {
-    for (int i = 0; i < n; i++) if (!strcasecmp(v[i].role, what)) return &v[i];
-    for (int i = 0; i < n; i++) if (!strcasecmp(v[i].name, what)) return &v[i];
+    for (int i = 0; i < n; i++) if (v[i].ours && !strcasecmp(v[i].role, what)) return &v[i];
+    for (int i = 0; i < n; i++) if (v[i].ours && !strcasecmp(v[i].name, what)) return &v[i];
     return NULL;
 }
 
@@ -1023,13 +1126,11 @@ static int mount_at(const char *dev, const char *at, int read_only) {
 // (xART) in place, the Secure Enclave running, and the encrypted volumes
 // mounted, which loads their keys. 0, or why not in `why`.
 static int ready(int part_index, char *why, size_t max) {
-    char container[32];
-    container_disk(part_index, container, sizeof container);
-    static apfs_volume v[16];
-    int n = list_volumes(container, v, 16);
+    static apfs_volume v[24];
+    int n = list_volumes(part_index, v, 24, 0);
     const apfs_volume *xart = volume_of(v, n, "xART"), *data = volume_of(v, n, "Data"), *user = volume_of(v, n, "User"),
                       *preboot = volume_of(v, n, "Preboot");
-    if (!data) { snprintf(why, max, "No data volume was found in the container (%d volumes).", n); return -1; }
+    if (!data) { snprintf(why, max, "No data volume was found among the container's %d volumes (the log lists them).", n); return -1; }
     char bootargs[1024] = "", at[64];
     size_t size = sizeof bootargs - 1;
     sysctlbyname("kern.bootargs", bootargs, &size, NULL, 0);
@@ -1401,6 +1502,37 @@ static void serve(int fd) {
                 free(bytes);
             }
 #ifndef ORCHARD_SLOT
+        } else if (!strcmp(name, "volumes")) {
+            // {"volumes": {}}: every APFS volume the kernel has and what the
+            // disk says of the container's; changes nothing.
+            static layout l;
+            if (inspect(&l, 0)) fail(fd, l.issue);
+            else {
+                puts_(&b, "{\"ok\":{\"volumes\":[");
+#ifndef ORCHARD_TEST
+                static apfs_volume v[32];
+                int n = list_volumes(l.parts[l.apfs].index, v, 32, 1);
+                for (int i = 0; i < n; i++) {
+                    putf(&b, "%s{\"dev\":\"%s\",\"ours\":%s,\"index\":%d,\"role\":", i ? "," : "", v[i].dev, v[i].ours ? "true" : "false", v[i].index);
+                    putstr(&b, v[i].role, strlen(v[i].role));
+                    puts_(&b, ",\"name\":");
+                    putstr(&b, v[i].name, strlen(v[i].name));
+                    puts_(&b, ",\"registry\":");
+                    putstr(&b, v[i].registry, strlen(v[i].registry));
+                    puts_(&b, "}");
+                }
+#else
+                static disk_volume d[32];
+                int n = disk_volumes(d, 32);
+                for (int i = 0; i < n; i++) {
+                    putf(&b, "%s{\"index\":%d,\"role\":\"%s\",\"role_bits\":%u,\"name\":", i ? "," : "", d[i].index, role_name(d[i].role), d[i].role);
+                    putstr(&b, d[i].name, strlen(d[i].name));
+                    puts_(&b, "}");
+                }
+#endif
+                puts_(&b, "]}}");
+                answer(fd, &b);
+            }
         } else if (!strcmp(name, "spacemap")) {
             static layout l;
             buf map = {0};
