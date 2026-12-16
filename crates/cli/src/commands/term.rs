@@ -66,6 +66,181 @@ pub fn bar(filled: usize, width: usize) -> Vec<Span> {
     out
 }
 
+/// The columns TEXT takes on a terminal (not its bytes or characters).
+pub fn text_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// The columns a line of spans takes.
+pub fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|(text, _)| text_width(text)).sum()
+}
+
+/// Where a line's next rows start when it is wrapped: under its own indent,
+/// and after its mark where it starts with one ("✓ ", "! ", "  1  ": a
+/// first span of at most two characters besides its spaces).
+pub fn hang_of(spans: &[Span]) -> usize {
+    let Some((first, _)) = spans.first() else { return 0 };
+    if spans.len() > 1 && first.trim().chars().count() <= 2 {
+        return text_width(first);
+    }
+    first.chars().take_while(|c| *c == ' ').count()
+}
+
+/// SPANS in rows of at most ROOM columns: broken at a space (after a `/`
+/// where a word alone is longer than a row, else anywhere), the next rows
+/// HANG columns in. The spaces a row is broken at go; the line's own indent
+/// and what it ends with stay. A line that fits is returned as it is.
+pub fn wrap_spans(spans: &[Span], room: usize, hang: usize) -> Vec<Vec<Span>> {
+    if spans_width(spans) <= room {
+        return vec![spans.to_vec()];
+    }
+    let room = room.max(1);
+    // An indent that would leave less than half the row is no indent.
+    let hang = if hang * 2 > room { 0 } else { hang };
+    let cells: Vec<(char, u32)> = spans.iter().flat_map(|(text, color)| text.chars().map(move |ch| (ch, *color))).collect();
+    let wide = |ch: char| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    let row = |cells: &[(char, u32)], indent: usize| {
+        let mut out: Vec<Span> = Vec::new();
+        if indent > 0 {
+            out.push((" ".repeat(indent), cells.first().map_or(FG, |c| c.1)));
+        }
+        for (ch, color) in cells {
+            match out.last_mut() {
+                Some((text, last)) if last == color => text.push(*ch),
+                _ => out.push((ch.to_string(), *color)),
+            }
+        }
+        out
+    };
+    let mut rows = Vec::new();
+    let mut at = 0;
+    while at < cells.len() {
+        let indent = if rows.is_empty() { 0 } else { hang };
+        let avail = room.saturating_sub(indent).max(1);
+        // As far as the row goes.
+        let (mut end, mut used) = (at, 0);
+        while end < cells.len() && used + wide(cells[end].0) <= avail {
+            used += wide(cells[end].0);
+            end += 1;
+        }
+        if end == cells.len() {
+            rows.push(row(&cells[at..], indent));
+            break;
+        }
+        // The row's words start after its own indent: no break inside it.
+        let words = at + cells[at..end].iter().take_while(|c| c.0 == ' ').count();
+        let space = (words + 1..=end).rev().find(|&i| cells[i].0 == ' ');
+        let slash = (words + 1..end).rev().find(|&i| cells[i - 1].0 == '/');
+        let cut = space.or(slash).unwrap_or(end).max(at + 1);
+        let mut kept = cut;
+        while kept > at && cells[kept - 1].0 == ' ' {
+            kept -= 1;
+        }
+        rows.push(row(&cells[at..kept], indent));
+        at = cut;
+        while at < cells.len() && cells[at].0 == ' ' {
+            at += 1;
+        }
+        // Only spaces were left: they are the line's end (a question's).
+        if at == cells.len() {
+            if let Some((text, _)) = rows.last_mut().and_then(|row: &mut Vec<Span>| row.last_mut()) {
+                text.push(' ');
+            }
+            break;
+        }
+    }
+    rows
+}
+
+/// A line as it goes on a terminal with ROOM columns: wrapped under its own
+/// indent ([`hang_of`]); as it is where the width isn't known.
+pub fn fit_line(spans: &[Span], room: Option<usize>) -> Vec<Vec<Span>> {
+    match room {
+        Some(room) => wrap_spans(spans, room, hang_of(spans)),
+        None => vec![spans.to_vec()],
+    }
+}
+
+/// The live line in ROOM columns: it is drawn again in place, so it never
+/// wraps. What doesn't fit goes from its end (the notes after its words),
+/// then its words are cut with "…"; ELAPSED (the time after it) stays until
+/// there is no room for anything else.
+pub fn fit_live(mut spans: Vec<Span>, elapsed: Option<Span>, room: Option<usize>) -> Vec<Span> {
+    let Some(room) = room else {
+        spans.extend(elapsed);
+        return spans;
+    };
+    let time = elapsed.as_ref().map_or(0, |(text, _)| text_width(text));
+    let (avail, elapsed) = if room >= time + 12 { (room - time, elapsed) } else { (room, None) };
+    while spans.len() > 1 && spans_width(&spans) > avail {
+        spans.pop();
+    }
+    // What is left may end in the spaces before what went.
+    if let Some((text, _)) = spans.last_mut() {
+        let trimmed = text.trim_end().len();
+        text.truncate(trimmed);
+    }
+    if spans_width(&spans) > avail {
+        if let Some((text, _)) = spans.first_mut() {
+            *text = cut_end(text, avail);
+        }
+    }
+    spans.extend(elapsed);
+    spans
+}
+
+/// `text` in at most `max` columns, cut at the end with "…".
+pub fn cut_end(text: &str, max: usize) -> String {
+    if text_width(text) <= max {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 1;
+    for ch in text.chars() {
+        used += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used > max {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// A row of a list of choices, the mark before it, in ROOM columns: a row
+/// of two columns that doesn't fit puts the second under the first.
+pub fn pick_rows(row: &[Span], marked: bool, room: Option<usize>) -> Vec<Vec<Span>> {
+    let mark = match marked {
+        true => s("  ❯ ", BLUE),
+        false => s("    ", MUTED),
+    };
+    // The row under the mark reads as the title does.
+    let shade = |(text, color): &Span| match (marked, *color) {
+        (true, FG) => (text.clone(), TITLE),
+        (false, FG) => (text.clone(), SUB),
+        _ => (text.clone(), *color),
+    };
+    let mut all = vec![mark.clone()];
+    all.extend(row.iter().map(shade));
+    let Some(room) = room else { return vec![all] };
+    if spans_width(&all) <= room || row.len() < 2 {
+        return wrap_spans(&all, room, 4);
+    }
+    let (first, color) = shade(&row[0]);
+    let mut rows = wrap_spans(&[mark, (first.trim_end().to_owned(), color)], room, 4);
+    let mut second = vec![s("      ", MUTED)];
+    second.extend(row[1..].iter().map(shade));
+    rows.extend(wrap_spans(&second, room, 6));
+    rows
+}
+
+/// The fewest columns anything is laid out for: a narrower terminal wraps.
+const NARROWEST: usize = 20;
+
+/// The columns left free for what is typed after a question.
+const ANSWER_ROOM: usize = 6;
+
 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Whether a person is at the run: stdin and stderr are a terminal (what
@@ -79,6 +254,8 @@ pub struct Term {
     out: Box<dyn Write + Send>,
     /// Its fd, for its size.
     fd: i32,
+    /// A width given instead of the terminal's own (tests): None is unknown.
+    fixed: Option<Option<usize>>,
     pub tty: bool,
     color: bool,
     live: Option<(Vec<Span>, Instant)>,
@@ -135,13 +312,28 @@ impl Term {
                 }
             }
         }
-        Term { out: Box::new(out), fd, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, prompt: None }
+        Term { out: Box::new(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, prompt: None }
     }
 
-    /// A terminal that writes to OUT, plain, as a terminal (tests).
+    /// The terminal as it is, for a command that prints its own lines and
+    /// only needs a chooser drawn: stderr stays where it is, nothing is logged.
+    pub fn beside() -> Term {
+        let tty = interactive();
+        let color = tty && std::env::var_os("NO_COLOR").is_none();
+        Term { out: Box::new(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None }
+    }
+
+    /// A terminal that writes to OUT, plain, as a terminal (tests). Its
+    /// width is unknown: nothing is wrapped or cut.
     #[cfg(test)]
     pub fn to(out: Box<dyn Write + Send>) -> Term {
-        Term { out, fd: -1, tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None }
+        Term::wide(out, None)
+    }
+
+    /// As [`Term::to`], COLUMNS wide.
+    #[cfg(test)]
+    pub fn wide(out: Box<dyn Write + Send>, columns: Option<usize>) -> Term {
+        Term { out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None }
     }
 
     fn paint(&self, spans: &[Span]) -> String {
@@ -165,19 +357,23 @@ impl Term {
         }
     }
 
-    /// A permanent line.
+    /// A permanent line. On a terminal it is wrapped here, under its own
+    /// indent, so the terminal never breaks it mid-word ([`fit_line`]).
     pub fn line(&mut self, spans: Vec<Span>) {
+        let rows = fit_line(&spans, self.room());
         match self.counting {
-            Some(rows) => self.counting = Some(rows + self.rows(&spans)),
+            Some(counted) => self.counting = Some(counted + rows.len()),
             None => self.block = None,
         }
         self.clear_live();
-        let text = self.paint(&spans);
-        match &self.prompt {
-            // Above the question, which is drawn again below it as it was.
-            Some(prompt) if self.tty => prompt.above(&mut self.out, &text),
-            _ => {
-                let _ = writeln!(self.out, "{text}");
+        for row in &rows {
+            let text = self.paint(row);
+            match &self.prompt {
+                // Above the question, which is drawn again below it as it was.
+                Some(prompt) if self.tty => prompt.above(&mut self.out, &text),
+                _ => {
+                    let _ = writeln!(self.out, "{text}");
+                }
             }
         }
         if self.log {
@@ -209,20 +405,49 @@ impl Term {
         self.block = self.counting.take();
     }
 
-    /// The rows a line takes on the terminal: a long one wraps.
-    fn rows(&self, spans: &[Span]) -> usize {
-        let width: usize = spans.iter().map(|(text, _)| text.chars().count()).sum();
-        width.div_ceil(self.columns()).max(1)
-    }
-
-    /// The terminal's width; 80 where it doesn't say.
-    pub fn columns(&self) -> usize {
+    /// The terminal's width now (asked each time, so a resized window is
+    /// followed): COLUMNS where the person set it, else the terminal's own.
+    /// None without a terminal or where neither says.
+    fn columns(&self) -> Option<usize> {
+        if !self.tty {
+            return None;
+        }
+        if let Some(fixed) = self.fixed {
+            return fixed;
+        }
+        if let Some(columns) = std::env::var("COLUMNS").ok().and_then(|c| c.trim().parse::<usize>().ok()).filter(|&c| c > 0) {
+            return Some(columns);
+        }
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
         // SAFETY: asks the terminal for its size into a struct this owns.
         match unsafe { libc::ioctl(self.fd, libc::TIOCGWINSZ, &mut size) } {
-            0 if size.ws_col > 0 => usize::from(size.ws_col),
-            _ => 80,
+            0 if size.ws_col > 0 => Some(usize::from(size.ws_col)),
+            _ => None,
         }
+    }
+
+    /// The columns a line may take: the terminal's width without its last
+    /// column (some terminals wrap on it). None where the width isn't
+    /// known (no terminal, a pipe): nothing is wrapped or cut then.
+    pub fn room(&self) -> Option<usize> {
+        self.columns().map(|columns| columns.saturating_sub(1).max(NARROWEST))
+    }
+
+    /// The columns the live line's own words may take: [`Term::room`]
+    /// without the spinner before them and the time after them.
+    pub fn live_room(&self) -> Option<usize> {
+        self.room().map(|room| room.saturating_sub(SPINNER + ELAPSED))
+    }
+
+    /// A question as it is asked in the terminal's width: the rows that go
+    /// above (permanent), and the row what is typed follows.
+    fn question(&self, prompt: &[Span]) -> (Vec<Vec<Span>>, Vec<Span>) {
+        let mut rows = match self.room() {
+            Some(room) => wrap_spans(prompt, room.saturating_sub(ANSWER_ROOM).max(NARROWEST), hang_of(prompt)),
+            None => vec![prompt.to_vec()],
+        };
+        let last = rows.pop().unwrap_or_default();
+        (rows, last)
     }
 
     pub fn blank(&mut self) {
@@ -262,11 +487,10 @@ impl Term {
         if let Some((spans, started)) = &self.live {
             let frame = FRAMES[(started.elapsed().as_millis() / 100) as usize % FRAMES.len()];
             let mut all = vec![s(format!("{frame} "), VIOLET)];
-            all.extend(spans.iter().cloned());
             let secs = started.elapsed().as_secs();
-            if secs >= 3 {
-                all.push(s(format!("  {}:{:02}", secs / 60, secs % 60), MUTED));
-            }
+            let elapsed = (secs >= 3).then(|| s(format!("  {}:{:02}", secs / 60, secs % 60), MUTED));
+            // Drawn again in place: a wrapped one would stay behind.
+            all.extend(fit_live(spans.clone(), elapsed, self.room().map(|room| room.saturating_sub(SPINNER))));
             let text = self.paint(&all);
             let _ = write!(self.out, "{text}");
             let _ = self.out.flush();
@@ -305,7 +529,12 @@ impl Term {
     fn ask_line(&mut self, prompt: Vec<Span>) -> Option<String> {
         self.clear_live();
         self.block = None;
-        let text = self.paint(&prompt);
+        let (above, last) = self.question(&prompt);
+        for row in &above {
+            let text = self.paint(row);
+            let _ = writeln!(self.out, "{text}");
+        }
+        let text = self.paint(&last);
         let _ = write!(self.out, "{text}");
         let _ = self.out.flush();
         let mut line = String::new();
@@ -324,7 +553,13 @@ impl Term {
         self.clear_live();
         self.block = None;
         let live = self.live.take();
-        let open = Prompt::new(self.paint(&prompt), prompt.iter().map(|(t, _)| t.as_str()).collect(), secret, self.paint(&[s("•", BLUE)]), live);
+        // A long question's first rows stand above the one typed into.
+        let (above, last) = self.question(&prompt);
+        for row in &above {
+            let text = self.paint(row);
+            let _ = writeln!(self.out, "{text}");
+        }
+        let open = Prompt::new(self.paint(&last), prompt.iter().map(|(t, _)| t.as_str()).collect(), secret, self.paint(&[s("•", BLUE)]), live);
         open.draw(&mut self.out);
         self.prompt = Some(open);
         ASKING.store(true, Ordering::SeqCst);
@@ -394,28 +629,25 @@ impl Term {
         let live = self.live.take();
         let saved = cbreak()?;
         let mut at = selected.min(rows.len() - 1);
-        let mut drawn = false;
+        // The rows on the terminal, the hint's with them: a row that doesn't
+        // fit the width takes more than one.
+        let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
         let chosen = loop {
-            if drawn {
-                let _ = write!(self.out, "\x1b[{}A", rows.len() + 1);
+            if drawn > 0 {
+                let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
             }
-            drawn = true;
+            let room = self.room();
+            drawn = 1;
             for (i, row) in rows.iter().enumerate() {
-                let mut all = vec![match i == at {
-                    true => s("  ❯ ", BLUE),
-                    false => s("    ", MUTED),
-                }];
-                // The row under the mark reads as the title does.
-                all.extend(row.iter().map(|(text, color)| match (i == at, *color) {
-                    (true, FG) => (text.clone(), TITLE),
-                    (false, FG) => (text.clone(), SUB),
-                    _ => (text.clone(), *color),
-                }));
-                let text = self.paint(&all);
-                let _ = writeln!(self.out, "\r\x1b[2K{text}");
+                for shown in pick_rows(row, i == at, room) {
+                    drawn += 1;
+                    let text = self.paint(&shown);
+                    let _ = writeln!(self.out, "\r\x1b[2K{text}");
+                }
             }
-            let under = why_not(at).map_or_else(|| format!("  {hint}"), |why| one_line(&format!("  {why}"), self.columns()));
+            let under = why_not(at).map_or_else(|| format!("  {hint}"), |why| format!("  {why}"));
+            let under = room.map_or(under.clone(), |room| one_line(&under, room + 1));
             let text = self.paint(&[s(under, MUTED)]);
             let _ = writeln!(self.out, "\r\x1b[2K{text}");
             let _ = self.out.flush();
@@ -448,6 +680,87 @@ impl Term {
         }
         self.live = live;
         chosen
+    }
+
+    /// Whether [`Term::choose_split`] can draw here: a terminal with colours.
+    pub fn can_choose(&self) -> bool {
+        self.tty && self.color
+    }
+
+    /// The split's size on a bar, moved with the arrow keys
+    /// ([`super::split_bar`]): draws the chooser under what is printed,
+    /// again in place after every key, and leaves it as it was taken. The
+    /// GB for the system, or None when the person left (or this is no
+    /// terminal with colours to draw it on: the caller asks in words then).
+    pub fn choose_split(&mut self, view: &super::split_bar::View, start: u32) -> Option<u32> {
+        use super::split_bar::{apply, bar_width, chooser, press, Chosen, Ends};
+        if !self.tty || !self.color {
+            return None;
+        }
+        self.keys(false);
+        self.clear_live();
+        self.block = None;
+        let live = self.live.take();
+        let saved = cbreak()?;
+        let mut at = Chosen { gb: start.clamp(view.least, view.most), ..Default::default() };
+        let mut drawn = 0;
+        ASKING.store(true, Ordering::SeqCst);
+        let _ = write!(self.out, "\x1b[?25l");
+        let ended = loop {
+            let room = self.room().unwrap_or(79);
+            let lines = chooser(view, at.gb, &at.typed, at.note.as_deref(), room);
+            if drawn > 0 {
+                let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
+            }
+            drawn = lines.len();
+            for line in &lines {
+                let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
+            }
+            let _ = self.out.flush();
+            let Some(first) = terminal_byte() else { break Ends::Left };
+            let key = press(first, &mut || if waiting_byte() { terminal_byte() } else { None });
+            let (next, ends) = apply(view, &at, key, bar_width(room));
+            at = next;
+            if let Some(ends) = ends {
+                break ends;
+            }
+        };
+        // What was chosen stays; the message's line and the keys go.
+        let room = self.room().unwrap_or(79);
+        let last = chooser(view, at.gb, "", None, room);
+        let keep = last.len() - 2;
+        let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
+        for line in &last[..keep] {
+            let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
+        }
+        let _ = write!(self.out, "\x1b[?25h");
+        let _ = self.out.flush();
+        ASKING.store(false, Ordering::SeqCst);
+        restore(saved);
+        if self.log {
+            for line in &last[..keep] {
+                orchard_cache::runlog::line("shown", &line.plain);
+            }
+        }
+        self.live = live;
+        match ended {
+            Ends::Taken(gb) => Some(gb),
+            Ends::Left => None,
+        }
+    }
+
+    /// Lines drawn elsewhere (the storage's bar and its parts), printed as
+    /// they are: on a terminal without colours, and in the log, their plain text.
+    pub fn drawn(&mut self, lines: &[super::split_bar::Line]) {
+        self.clear_live();
+        self.block = None;
+        for line in lines {
+            let _ = writeln!(self.out, "{}", if self.color { &line.painted } else { &line.plain });
+            if self.log {
+                orchard_cache::runlog::line("shown", &line.plain);
+            }
+        }
+        self.draw_live();
     }
 
     /// Single keys without Enter (while waiting for DFU mode), or back to lines.
@@ -604,17 +917,16 @@ fn restore(t: libc::termios) {
     }
 }
 
+/// The columns the live line's spinner takes, and those kept for the time
+/// after it ("  12:34").
+const SPINNER: usize = 2;
+const ELAPSED: usize = 8;
+
 /// `text` on one line of a terminal `columns` wide: cut with … where it
 /// would wrap.
 fn one_line(text: &str, columns: usize) -> String {
     // The last column stays free: some terminals wrap on it.
-    let room = columns.saturating_sub(1).max(1);
-    if text.chars().count() <= room {
-        return text.to_owned();
-    }
-    let mut cut: String = text.chars().take(room - 1).collect();
-    cut.push('…');
-    cut
+    cut_end(text, columns.saturating_sub(1).max(1))
 }
 
 #[cfg(test)]
@@ -626,6 +938,58 @@ mod tests {
         assert_eq!(one_line("  Fedora has no 32-bit ARM version.", 80), "  Fedora has no 32-bit ARM version.");
         assert_eq!(one_line("  Fedora has no 32-bit ARM version.", 20), "  Fedora has no 32…");
         assert_eq!(one_line("  Fedora has no 32-bit ARM version.", 20).chars().count(), 19);
+    }
+
+    fn texts(rows: &[Vec<Span>]) -> Vec<String> {
+        rows.iter().map(|row| row.iter().map(|(text, _)| text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn a_line_wraps_at_spaces_by_its_width_on_the_terminal() {
+        // Spans in their colours: broken between words, the colours kept.
+        let line = vec![s("✓ ", GREEN), s("The storage is split", FG), s("  iPadOS 65 GB · Debian 63 GB", MUTED)];
+        assert_eq!(hang_of(&line), 2);
+        assert_eq!(fit_line(&line, None), vec![line.clone()]);
+        assert_eq!(fit_line(&line, Some(79)), vec![line.clone()]);
+        let rows = fit_line(&line, Some(30));
+        assert_eq!(texts(&rows), ["✓ The storage is split  iPadOS", "  65 GB · Debian 63 GB"]);
+        assert_eq!(rows[0], vec![s("✓ ", GREEN), s("The storage is split", FG), s("  iPadOS", MUTED)]);
+        assert_eq!(rows[1], vec![s("  65 GB · Debian 63 GB", MUTED)]);
+        // By columns, not bytes or characters: "·", "✓" and the bars' cells
+        // take one each, a wide character two.
+        assert_eq!(text_width("✓ · ❯ ✕ ░▒▓█ …"), 14);
+        assert_eq!("✓ · ❯ ✕ ░▒▓█ …".len(), 31);
+        assert_eq!(text_width("日本語"), 6);
+        assert_eq!(texts(&wrap_spans(&[s("  · · · · · · · ·", FG)], 9, 2)), ["  · · · ·", "  · · · ·"]);
+        assert_eq!(texts(&wrap_spans(&[s("日本語 日本語", FG)], 7, 0)), ["日本語", "日本語"]);
+        // The indent of a line is its own; a mark's is after the mark.
+        assert_eq!(hang_of(&[s("  Quit it if starting doesn't work", SUB)]), 2);
+        assert_eq!(hang_of(&[s("  1  ", MUTED), s("Connect it", FG)]), 5);
+        assert_eq!(hang_of(&[s("A disk file is there already", TITLE)]), 0);
+        assert_eq!(hang_of(&[s("  I have a backup. Type ", FG), s("yes", BLUE)]), 2);
+        // A word longer than the row: after a `/`, else where the row ends.
+        assert_eq!(texts(&wrap_spans(&[s("  see https://example.org/a/long/path", FG)], 20, 2)), ["  see", "  https://", "  example.org/a/", "  long/path"]);
+        assert_eq!(texts(&wrap_spans(&[s("abcdefghij", FG)], 4, 0)), ["abcd", "efgh", "ij"]);
+        // What a question ends with stays, also where the break falls on it.
+        assert_eq!(texts(&wrap_spans(&[s("  Type yes to go on: ", FG)], 12, 2)), ["  Type yes", "  to go on: "]);
+        assert_eq!(texts(&wrap_spans(&[s("  Type yes: ", FG)], 11, 2)), ["  Type yes: "]);
+        for room in 1..40 {
+            for row in wrap_spans(&line, room, hang_of(&line)) {
+                assert!(spans_width(&row) <= room.max(2), "{room}: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_width_is_unknown_without_a_terminal() {
+        let mut plain = Term::wide(Box::new(Vec::new()), Some(80));
+        assert_eq!((plain.room(), plain.live_room()), (Some(79), Some(69)));
+        // A window narrower than anything is laid out for.
+        assert_eq!(Term::wide(Box::new(Vec::new()), Some(8)).room(), Some(NARROWEST));
+        assert_eq!(Term::to(Box::new(Vec::new())).room(), None);
+        // A pipe, an agent: nothing is wrapped, whatever COLUMNS says.
+        plain.tty = false;
+        assert_eq!((plain.room(), plain.live_room()), (None, None));
     }
 
     #[test]

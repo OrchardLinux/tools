@@ -390,6 +390,9 @@ static void machine(char *out, size_t max) {
 
 typedef struct {
     char id[37], type[37], name[80];
+    // The file system in it, where its first blocks say: "ext4", "FAT", or
+    // nothing (never the engine's "Not inspected", which says nothing).
+    char contents[8];
     int64_t first, last;
     int index;  // GPT slot + 1: <disk>s<index>
 } part;
@@ -642,6 +645,17 @@ static int inspect(layout *l, int query_minimum) {
             p->name[n++] = w < 0x80 ? (char)w : '?';
         }
         p->name[n] = 0;
+#ifndef ORCHARD_SLOT
+        if (strcmp(p->type, APFS_TYPE)) {
+            static uint8_t start[4096];
+            if (!readat(fd, start, sizeof start, (uint64_t)p->first * l->sector)) {
+                // ext2/3/4: the superblock's magic at 1024 + 56. FAT: a boot
+                // sector with its signature and the type's name.
+                if (start[1080] == 0x53 && start[1081] == 0xef) strlcpy(p->contents, "ext4", sizeof p->contents);
+                else if (start[510] == 0x55 && start[511] == 0xaa && (!memcmp(start + 82, "FAT", 3) || !memcmp(start + 54, "FAT", 3))) strlcpy(p->contents, "FAT", sizeof p->contents);
+            }
+        }
+#endif
         if (!strcmp(p->type, APFS_TYPE)) {
             if (l->apfs >= 0) { snprintf(l->issue, sizeof l->issue, "more than one APFS container on disk0"); close(fd); return -1; }
             l->apfs = l->count - 1;
@@ -743,7 +757,7 @@ static void layout_json(buf *b, const layout *l, const char *dev) {
         putstr(b, p->name, strlen(p->name));
         putf(b, ",\"bsdName\":\"%ss%d\",\"kind\":\"%s\",\"firstLBA\":%lld,\"lastLBA\":%lld,\"typeGUID\":\"%s\",\"contents\":\"%s\"}",
              disk, p->index, apfs ? "apfs" : linux_ ? "linux" : "other", (long long)p->first, (long long)p->last, p->type,
-             apfs ? "APFS" : "Not inspected");
+             apfs ? "APFS" : p->contents);
     }
     putf(b, "],\"containerID\":\"%s\",\"backingPartitionID\":\"%s\",\"containerBytes\":%lld,\"allocatedBytes\":%lld,"
             "\"minimumContainerBytes\":",
@@ -1482,7 +1496,37 @@ static void serve(int fd) {
         char name[32] = "";
         request(line, name, sizeof name);
         buf b = {0};
-        if (!hello) {
+        if (!hello && (!strcmp(name, "status") || !strcmp(name, "restart"))) {
+            // Without the token, for an installer that did not start this
+            // boot (another computer, or a run that ended): what runs here
+            // and what a split is doing, and the way back to iOS. Nothing
+            // that changes the storage. Whoever holds the cable can restart
+            // the device by its buttons anyway.
+            if (!strcmp(name, "restart")) {
+                // A split that is running finishes first: a restart in the
+                // middle of one is the only thing here that could do harm.
+                buf op = {0};
+                operation_json(&op);
+                int running = op.p && strstr(op.p, "\"status\":\"running\"") != NULL;
+                free(op.p);
+                if (running) fail(fd, "A split is running.");
+                else {
+                    puts_(&b, "{\"ok\":{}}");
+                    answer(fd, &b);
+                    say("restarting (asked without the token)");
+                    sync();
+                    reboot(0);
+                }
+            } else {
+                char id[32], dev[32];
+                ecid(id, sizeof id);
+                machine(dev, sizeof dev);
+                putf(&b, "{\"ok\":{\"ramdisk\":true,\"ecid\":\"%s\",\"machine\":\"%s\",\"operation\":", id, dev);
+                operation_json(&b);
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+        } else if (!hello) {
             char given[80] = "";
             if (strcmp(name, "hello") || text(line, "token", given, sizeof given) || !token[0] || strcmp(given, token)) {
                 say("refused a connection without the right hello");

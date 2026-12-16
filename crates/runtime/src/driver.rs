@@ -257,6 +257,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
         told: Default::default(),
+        ramdisks: Default::default(),
         ramdisk_files: options.ramdisk_files.clone(),
         linux_at: Default::default(),
         cache: options.cache.clone(),
@@ -361,6 +362,9 @@ struct Driver<O: Observer> {
     /// What each device running iOS said of itself (lockdown), by UDID: the
     /// ramdisk route takes the restore firmware of that iOS.
     told: std::collections::BTreeMap<String, crate::lockdown::Answers>,
+    /// The devices that are in our ramdisk now, with their UDID there (it
+    /// is not the one iOS has).
+    ramdisks: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
     ramdisk_files: Option<PathBuf>,
     /// The USB location of each device seen running Orchard Linux, to reach
     /// it there.
@@ -387,8 +391,8 @@ struct Driver<O: Observer> {
 impl<O: Observer> Driver<O> {
     /// Whether the device with this UDID is in Apple's restore ramdisk, where
     /// the ramdisk route put it: it lists like a device running iOS.
-    fn in_ramdisk(&self, flow: &Flow, udid: &str) -> bool {
-        flow.helper() == Some(orchard_flow::Helper::Ramdisk) && crate::ramdisk_access::is_ramdisk(std::path::Path::new(crate::usbmux::SOCKET), udid)
+    fn in_ramdisk(&self, udid: &str) -> bool {
+        crate::ramdisk_access::is_ramdisk(std::path::Path::new(crate::usbmux::SOCKET), udid)
     }
 
     /// Hands a start what the Options chose. `system`: it starts the
@@ -633,6 +637,17 @@ impl<O: Observer> Driver<O> {
                 // Work the flow asks for that nothing does yet: the flow
                 // goes on when the device gets there another way (a restart
                 // into recovery mode by hand), and the helper app says so.
+                // In our ramdisk no iOS takes that request: the device restarts
+                // out of it into iOS, and is asked from there.
+                Effect::EnterRecovery(id) if self.ramdisks.contains_key(&id) => {
+                    let (tx, rx) = mpsc::channel();
+                    let taken = self.companion_jobs.send(CompanionJob::Restart(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(3)) == Ok(true);
+                    if !taken {
+                        if let Some(udid) = self.ramdisks.get(&id) {
+                            let _ = crate::ramdisk_access::restart(std::path::Path::new(crate::usbmux::SOCKET), udid);
+                        }
+                    }
+                }
                 Effect::EnterRecovery(id) => enter_recovery(self.udids.get(&id).cloned(), self.events.clone()),
                 Effect::RestartLinuxIntoRecovery(id) => restart_linux(self.cache.clone(), self.linux_at.get(&id).cloned(), self.events.clone()),
                 // kDFU from the device's own iOS: kloader over SSH, on a
@@ -870,7 +885,15 @@ impl<O: Observer> Driver<O> {
                                 asking.insert(udid.clone());
                                 let tx = asked_tx.clone();
                                 std::thread::spawn(move || {
-                                    let answers = crate::lockdown::ask(std::path::Path::new(crate::usbmux::SOCKET), &udid).map_err(|e| e.to_string());
+                                    let socket = std::path::Path::new(crate::usbmux::SOCKET);
+                                    // No iOS answers there: a ramdisk of ours from an
+                                    // earlier start says who it is the same way.
+                                    let answers = crate::lockdown::ask(socket, &udid)
+                                        .or_else(|e| match crate::ramdisk_access::status(socket, &udid) {
+                                            Ok(s) => Ok(crate::lockdown::Answers { ecid: Some(s.ecid), product: Some(s.machine), ..Default::default() }),
+                                            Err(_) => Err(e),
+                                        })
+                                        .map_err(|e| e.to_string());
                                     let _ = tx.send((udid, answers));
                                 });
                             }
@@ -1007,8 +1030,13 @@ impl<O: Observer> Driver<O> {
                         for seen in &seen_events {
                             if let Event::Attached { device, mode: UsbMode::Normal } = seen {
                                 // Apple's restore ramdisk (the ramdisk route) is not iOS.
-                                if let Some(udid) = watcher.udid(&device.id).filter(|u| !self.in_ramdisk(&flow, u)) {
-                                    self.udids.insert(device.id.clone(), udid);
+                                match watcher.udid(&device.id) {
+                                    Some(udid) if self.in_ramdisk(&udid) => drop(self.ramdisks.insert(device.id.clone(), udid)),
+                                    Some(udid) => {
+                                        self.ramdisks.remove(&device.id);
+                                        self.udids.insert(device.id.clone(), udid);
+                                    }
+                                    None => {}
                                 }
                             }
                             if let Event::Attached { device, mode: UsbMode::Installed } = seen {
@@ -1078,8 +1106,39 @@ impl<O: Observer> Driver<O> {
                             // The companion and the install system are the installer's; the
                             // launcher leaves them alone (an installer may be running too).
                             let installer = flow.app_for(self.app) == App::Installer;
-                            let in_ramdisk = matches!(&event, Event::Attached { device, mode: UsbMode::Normal }
-                                if watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone()).is_some_and(|u| self.in_ramdisk(&flow, &u)));
+                            let in_ramdisk = match &event {
+                                Event::Attached { device, mode: UsbMode::Normal } => self.ramdisks.contains_key(&device.id),
+                                _ => false,
+                            };
+                            // Our ramdisk, from this run's start or an earlier
+                            // run's: with the token kept for the device the
+                            // companion's worker attaches, and the flow picks up
+                            // at the split, or in the one that runs. Without it
+                            // (another computer started it) nothing there can be
+                            // changed: it is sent back into iOS once no split runs.
+                            if let (true, true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk, &event) {
+                                let udid = self.ramdisks.get(&device.id).cloned().unwrap_or_default();
+                                match crate::ramdisk_access::saved_token(&self.cache, &device.id.0) {
+                                    Some(token) => drop(self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT })),
+                                    None => {
+                                        std::thread::spawn(move || {
+                                            let socket = std::path::Path::new(crate::usbmux::SOCKET);
+                                            eprintln!("{} ramdisk: Apple's restore system runs from a start this computer has no key for", crate::install::stamp());
+                                            // A split there finishes first (at most a day).
+                                            for _ in 0..(24 * 360) {
+                                                match crate::ramdisk_access::status(socket, &udid) {
+                                                    Ok(s) if s.operation.as_deref() == Some("running") => std::thread::sleep(Duration::from_secs(10)),
+                                                    _ => break,
+                                                }
+                                            }
+                                            match crate::ramdisk_access::restart(socket, &udid) {
+                                                Ok(()) => eprintln!("{} ramdisk: restarting the device into iOS", crate::install::stamp()),
+                                                Err(e) => eprintln!("{} ramdisk: restart: {e}", crate::install::stamp()),
+                                            }
+                                        });
+                                    }
+                                }
+                            }
                             if let (true, false, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk, &event) {
                                 let udid = watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone());
                                 // The token of the helper that runs there: the

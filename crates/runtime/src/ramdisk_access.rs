@@ -79,6 +79,9 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
     let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted };
+    // Kept before the boot: a run that ends meanwhile leaves a ramdisk the
+    // next one can still talk to.
+    save_token(executor.cache(), &device.id.0, &token)?;
     let mut session = chain::session(device)?;
     say("Starting Apple's restore ramdisk");
     if THROUGH_PONGO.contains(&chip.soc.as_str()) {
@@ -124,6 +127,81 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     Ok(Started { udid, token })
 }
 
+/// What a ramdisk of ours says of itself without the token: an installer
+/// that did not start this boot (another computer, a run that ended) asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// The device's ECID, as the flow keys it.
+    pub ecid: String,
+    /// Its product type, such as iPad7,5.
+    pub machine: String,
+    /// A split's state there (`running`, `completed`, `stopped`), if one ran.
+    pub operation: Option<String>,
+}
+
+/// One request to our program without a hello: only `status` and `restart`
+/// are answered that way (ramdisk/orchard-ramdisk.c).
+fn ask(socket: &Path, udid: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let fail = |message: &str| Error::new(Code::Network, format!("the ramdisk's program: {message}"));
+    let mut stream = usbmux::connect(socket, udid, orchard_boards::ramdisk::PROBE_PORT)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = body.to_string().into_bytes();
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    let mut answer = String::new();
+    if BufReader::new(stream).read_line(&mut answer)? == 0 {
+        return Err(fail("no answer"));
+    }
+    let value: serde_json::Value = serde_json::from_str(&answer).map_err(|_| fail("its answer is not JSON"))?;
+    match value.get("ok") {
+        Some(ok) => Ok(ok.clone()),
+        None => Err(Error::new(Code::Refused, value["error"]["message"].as_str().unwrap_or("refused").to_owned())),
+    }
+}
+
+/// Asks the device with this UDID whether it runs our ramdisk, and what a
+/// split is doing there.
+pub fn status(socket: &Path, udid: &str) -> Result<Status> {
+    let said = ask(socket, udid, json!({"status": {}}))?;
+    let text = |key: &str| said[key].as_str().map(str::to_owned).ok_or_else(|| Error::new(Code::Format, format!("the ramdisk's status has no {key}")));
+    Ok(Status { ecid: crate::ecid_key(&text("ecid")?), machine: text("machine")?, operation: said["operation"]["status"].as_str().map(str::to_owned) })
+}
+
+/// Restarts the device out of our ramdisk into iOS, without the token.
+/// Refused while a split runs there.
+pub fn restart(socket: &Path, udid: &str) -> Result<()> {
+    ask(socket, udid, json!({"restart": {}})).map(drop)
+}
+
+/// Where a boot's token is kept for the device with this ECID, so that a
+/// run started later finds the ramdisk it can still talk to.
+fn token_file(cache: &Path, ecid: &str) -> std::path::PathBuf {
+    let name: String = crate::ecid_key(ecid).chars().filter(char::is_ascii_alphanumeric).collect();
+    cache.join("ramdisk-tokens").join(name)
+}
+
+/// Keeps `token` for the device (readable by this user only).
+pub fn save_token(cache: &Path, ecid: &str, token: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = token_file(cache, ecid);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut open = std::fs::OpenOptions::new();
+    std::io::Write::write_all(&mut open.write(true).create(true).truncate(true).mode(0o600).open(&file)?, token.as_bytes())?;
+    Ok(())
+}
+
+/// The token kept for the device, if one was.
+pub fn saved_token(cache: &Path, ecid: &str) -> Option<String> {
+    let token = std::fs::read_to_string(token_file(cache, ecid)).ok()?;
+    let token = token.trim();
+    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())).then(|| token.to_owned())
+}
+
 /// Whether the device with this UDID runs Apple's restore ramdisk, not iOS.
 pub fn is_ramdisk(socket: &Path, udid: &str) -> bool {
     lockdown::query_type(socket, udid).is_ok_and(|kind| kind == "com.apple.mobile.restored")
@@ -157,6 +235,24 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_boots_token_is_kept_for_its_device_only() {
+        let cache = std::env::temp_dir().join(format!("orchard-ramdisk-token-{}", std::process::id()));
+        let token = "0123456789abcdef".repeat(4);
+        assert_eq!(super::saved_token(&cache, "0x000A45D0"), None);
+        super::save_token(&cache, "0x000A45D0", &token).unwrap();
+        // The same device in another spelling of its ECID; no other device.
+        assert_eq!(super::saved_token(&cache, "a45d0").as_deref(), Some(token.as_str()));
+        assert_eq!(super::saved_token(&cache, "a45d1"), None);
+        // Readable by this user only.
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(super::token_file(&cache, "a45d0")).unwrap().permissions());
+        assert_eq!(mode & 0o077, 0);
+        // Anything that is not a token is none.
+        std::fs::write(super::token_file(&cache, "a45d0"), "not a token").unwrap();
+        assert_eq!(super::saved_token(&cache, "a45d0"), None);
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
     #[test]
     fn base64_pads() {
         assert_eq!(super::base64(b"a"), "YQ==");
