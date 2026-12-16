@@ -158,8 +158,9 @@ newer release is out.
 first route that fits the device and its version is taken. Naming a route also
 answers "Next, make room": the run goes to the split screen without asking
 whether to split. `--dopamine`,
-`--amethyst` and `--ramdisk` are short forms, as `orchard resize` has them;
-`--palera1n` and `--checkra1n` name the boot route here ([How the device is entered](#how-the-device-is-entered)).
+`--amethyst` and `--ramdisk` are short forms, as `orchard resize` has them.
+palera1n and checkra1n are boot routes too, so they have no short form here:
+`--access palera1n` or `--boot palera1n` says which is meant.
 
 | Route | Is |
 | --- | --- |

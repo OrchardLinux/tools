@@ -441,8 +441,9 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
 }
 
 /// Short forms of `--access ROUTE`, as `orchard resize` has them, for the
-/// routes whose names are no boot route's: `--palera1n` and `--checkra1n`
-/// name the boot route here.
+/// routes whose names are no boot route's: palera1n and checkra1n are both,
+/// so they have no short form on this command (as [`BootOnlyFlags`] has
+/// none for them): `--access` or `--boot` says which is meant.
 #[derive(clap::Args)]
 #[group(multiple = false)]
 pub struct AccessOnlyFlags {
