@@ -9,6 +9,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Command line
+
+- Firmware recipes can now assemble the A7 video decoder's FSA image
+  from AppleVXD393 in an iOS 12 kernelcache.
+
 ## [0.4.20] - 2026-12-16
 
 ### Command line
