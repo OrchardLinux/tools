@@ -920,7 +920,7 @@ impl Installer {
             orchard_flow::State::Connect | orchard_flow::State::Several { .. } => true,
             orchard_flow::State::Found { device, mode, restart, .. } => {
                 let view = orchard_flow::rules::found(self.app, &self.flow.options, device, *mode, *restart);
-                !view.can_continue && view.next != orchard_flow::rules::Next::VersionUnsupported
+                !view.can_continue && !matches!(view.next, orchard_flow::rules::Next::VersionUnsupported | orchard_flow::rules::Next::PasscodeBlocksPalera1n)
             }
             _ => false,
         }
@@ -1543,6 +1543,8 @@ mod tests {
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
             arm: false,
+            a11: false,
+            passcode: None,
         }
     }
 
@@ -1611,6 +1613,8 @@ mod tests {
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
             arm: false,
+            a11: false,
+            passcode: None,
         };
         let installing = |percent| State::Installing { device: device.clone(), percent, link: Link::Up, streamed: false, step: None };
         let starting = State::Starting { device: device.clone(), title: "System".into() };

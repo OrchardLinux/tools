@@ -668,6 +668,7 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
         Next::RestartNormally => ("Next, restart it normally".into(), restart()),
         Next::LinuxRunning => ("Linux is running".into(), format!("To install again, shut down Linux and start your {name} normally.")),
         Next::LinuxSteps => ("Put it in DFU mode".into(), format!("Linux is running, so use the buttons: it cannot enter DFU mode by itself.")),
+        Next::PasscodeBlocksPalera1n => ("Turn off the passcode to use palera1n".into(), orchard_flow::rules::passcode_message(device)),
         Next::VersionUnsupported => unreachable!("shown above"),
     };
     let mut next = div().w_full().flex().flex_col().gap(px(10.));
@@ -675,6 +676,9 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
         next = next.child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child(heading));
     }
     next = next.child(paragraph(body));
+    if view.next == Next::PasscodeBlocksPalera1n && orchard_flow::rules::helper_fit(device, orchard_flow::Helper::Dopamine) == orchard_flow::rules::Fit::Yes {
+        next = next.child(paragraph("Or choose Dopamine in Options, which keeps your passcode."));
+    }
     if view.can_skip {
         next = next.child(paragraph("If you have done this before, you can skip this step."));
     }
@@ -689,6 +693,15 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
         }
         if view.can_make_room {
             actions = actions.child(secondary("make-room", "Make room first", 16., 9., Event::MakeRoom, cx));
+        }
+        if let Some(kind) = view.options {
+            actions = actions.child(options_link(kind, cx));
+        }
+        column = column.child(actions);
+    } else if view.next == Next::PasscodeBlocksPalera1n {
+        let mut actions = div().flex().flex_row().items_center().gap(px(12.));
+        if view.can_skip {
+            actions = actions.child(secondary("skip", "Skip this step", 16., 9., Event::Skip, cx));
         }
         if let Some(kind) = view.options {
             actions = actions.child(options_link(kind, cx));

@@ -410,6 +410,15 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
             out.muted("Supported devices: https://github.com/OrchardLinux/orchard/blob/main/docs/compatibility.md");
             return Some((Exit::Unsupported, "unsupported-version", said.to_owned()));
         }
+        Then::PasscodeBlocksPalera1n => {
+            let said = "Turn off the passcode to use palera1n";
+            out.fail(said);
+            out.sub(orchard_flow::rules::passcode_message(device));
+            if orchard_flow::rules::helper_fit(device, orchard_flow::Helper::Dopamine) == orchard_flow::rules::Fit::Yes {
+                out.sub("Or use Dopamine, which keeps your passcode (leave out --access palera1n, or pass --dopamine).");
+            }
+            return Some((Exit::NeedsInput, "passcode", said.to_owned()));
+        }
         Then::LinuxSteps => {
             // `orchard dfu enter` on a device running Orchard Linux (a RAM
             // payload or an installed system). The boot ROM only enters DFU
@@ -4832,7 +4841,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "install", "omarchy-a"]).unwrap();
         let mut shared = Shared::new(App::Installer, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let account = Flow { state: State::CreateAccount { device: device.clone(), account: Account::default(), env: None, erase_approved: false, slow: false }, ..Flow::new() };
         shared.see(&mut out, &account);
         out.term.open_prompt(vec![s("  Password           ", SUB)], true);
@@ -4868,7 +4877,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         let mut shared = Shared::new(App::Launcher, 900, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "n71".into(), name: "iPhone 6s".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "n71".into(), name: "iPhone 6s".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let found = Flow { state: State::Found { device, mode: UsbMode::Normal, confirm_skip: false, restart: false }, ..Flow::new() };
         let refusal = "the device at 3-3 is in use by another orchard (pid 3810109: orchard launch)\nwait for it to finish, or stop it";
         let refused = orchard_flow::step(App::Launcher, found, Event::LockRefused(Some(refusal.into()))).0;
@@ -4887,7 +4896,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "dfu", "enter"]).unwrap();
         let mut shared = Shared::new(App::Launcher, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let round = Flow {
             state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false, started: false },
             ..Flow::new()
@@ -4911,7 +4920,7 @@ mod tests {
     #[test]
     fn a_round_in_ios_waits_for_enter_and_takes_dfu_mode_by_hand_meanwhile() {
         use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }, ..Flow::new() };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         // At a terminal: the DFU steps, and Enter restarts it; nothing before.
@@ -5270,6 +5279,8 @@ channels = [{ name = "stable" }]
             os: OsVersion::Unknown,
             routes: Routes::default(),
             arm: false,
+            a11: false,
+            passcode: None,
         };
         let options = FlowOptions { stop_in_dfu: true, ..Default::default() };
         // The install system: Orchard doesn't restart it, the buttons do.
@@ -5282,6 +5293,45 @@ channels = [{ name = "stable" }]
         assert!(shown.contains("DFU mode"), "{shown:?}");
         assert!(shown.contains("Hold Home and Power together"), "{shown:?}");
         assert!(!shown.contains("shut down Linux"), "{shown:?}");
+    }
+
+    #[test]
+    fn a11_passcode_blocks_palera1n_in_cli_with_ios16_and_dopamine_guidance() {
+        use orchard_flow::rules::{found, Next, Options as FlowOptions};
+        use orchard_flow::{Access, Device, DeviceId, Helper, Model, OsVersion, Routes, Start, Support, Version};
+        let v = |s: &str| Version::parse(s).unwrap();
+        let device = Device {
+            id: DeviceId("1".into()),
+            board: "d221".into(),
+            name: "iPhone X".into(),
+            model: Model::IphoneNoHome,
+            sequence: Sequence::VolumeSequence,
+            support: Support::Supported,
+            os: OsVersion::Exact(v("16.7.10")),
+            routes: Routes {
+                access: vec![
+                    Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+                    Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
+                ],
+                boot: vec![Start::Ibss, Start::Palera1n],
+                kdfu: false,
+            },
+            arm: false,
+            a11: true,
+            passcode: Some(true),
+        };
+        let options = FlowOptions { helper: Some(Helper::Palera1n), ..Default::default() };
+        let view = found(App::Installer, &options, &device, UsbMode::Normal, false);
+        assert_eq!(view.next, Next::PasscodeBlocksPalera1n);
+        assert!(!view.can_continue);
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let stopped = found_stop(&mut out, &device, UsbMode::Normal, &view, 30);
+        assert!(matches!(stopped, Some((Exit::NeedsInput, "passcode", _))));
+        let shown = screen.take();
+        assert!(shown.contains("Face ID / Touch ID & Passcode"), "{shown:?}");
+        assert!(shown.contains("since the last restore"), "{shown:?}");
+        assert!(shown.contains("--dopamine"), "{shown:?}");
     }
 
     #[test]
@@ -5311,6 +5361,8 @@ channels = [{ name = "stable" }]
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
             arm: false,
+            a11: false,
+            passcode: None,
         };
         Run { device, phase }
     }

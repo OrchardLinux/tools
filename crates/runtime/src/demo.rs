@@ -43,6 +43,8 @@ fn ipad6() -> Device {
         os: OsVersion::Unknown,
         // An A10, as routes.toml has it.
         arm: false,
+        a11: false,
+        passcode: None,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },

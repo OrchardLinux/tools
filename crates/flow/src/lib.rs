@@ -183,6 +183,12 @@ pub struct Device {
     /// A 32-bit board (armv7): a system without a 32-bit version is shown
     /// as not available on it, with its reason.
     pub arm: bool,
+    /// A11 chip (`t8015`: iPhone 8, 8 Plus, X): palera1n has no SEP exploit
+    /// here, so a passcode keeps it from starting the helper (tools#129).
+    pub a11: bool,
+    /// Whether lockdown reported a passcode (`PasswordProtected`) while the
+    /// device ran iOS; `None` when not yet read.
+    pub passcode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3345,13 +3351,12 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
 }
 
 /// What a new sighting of the same device says of it, with what was known
-/// before: the version it told in iOS, or the user's answer, stays.
+/// before: the version and passcode state it told in iOS, or the user's
+/// answer, stay.
 fn carried(before: &Device, now: Device) -> Device {
-    if matches!(now.os, OsVersion::Exact(_)) {
-        now
-    } else {
-        Device { os: before.os, ..now }
-    }
+    let os = if matches!(now.os, OsVersion::Exact(_)) { now.os } else { before.os };
+    let passcode = now.passcode.or(before.passcode);
+    Device { os, passcode, ..now }
 }
 
 /// While "Choose a system" is up: the selected system's first channel (a
@@ -3656,7 +3661,7 @@ mod device_words {
 
     #[test]
     fn a_start_that_didnt_work_keeps_its_reason_for_dfu_mode_again() {
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let flow = Flow { state: State::WaitingForIpados { device, slow: false }, ..Flow::new() };
         let (flow, _) = step(App::Installer, flow, Event::StartAttempt(3));
         assert_eq!(flow.start_attempt, 3);

@@ -877,10 +877,13 @@ impl<O: Observer> Driver<O> {
                         // Other ports are still listed for tools that require exclusive USB access.
                         let requested_port = |d: &orchard_usb::Device| self.only.as_ref().is_none_or(|only| only.at_requested_port(d));
                         // A device plugged in running iPadOS: ask it who it is,
-                        // one question at a time, at most every 5 s.
+                        // one question at a time, at most every 5 s. On A11
+                        // waiting on Found with a passcode set, re-check so
+                        // turning the passcode off clears the block live.
+                        let recheck_passcode = matches!(&flow.state, orchard_flow::State::Found { device, .. } if device.a11 && device.passcode == Some(true));
                         for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)) {
                             let due = |u: &str| lockdown_next.get(u).is_none_or(|t| Instant::now() >= *t);
-                            if let Some(udid) = usb.identity.udid.clone().filter(|u| !watcher.knows(u) && due(u) && !asking.contains(u)) {
+                            if let Some(udid) = usb.identity.udid.clone().filter(|u| (!watcher.knows(u) || recheck_passcode) && due(u) && !asking.contains(u)) {
                                 lockdown_next.insert(udid.clone(), Instant::now() + Duration::from_secs(5));
                                 asking.insert(udid.clone());
                                 let tx = asked_tx.clone();

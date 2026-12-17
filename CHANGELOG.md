@@ -11,6 +11,13 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- On A11 iPhones (iPhone 8, 8 Plus and X), read `PasswordProtected` over
+  lockdown while iOS is running: when a passcode is set, prefer Dopamine
+  (which keeps the passcode) where it fits, and refuse to start palera1n
+  before DFU mode with clear guidance to turn off Face ID / Touch ID &
+  Passcode (and, on iOS 16 and later, that no passcode may have been set
+  since the last restore) in both the command line and graphical installer
+  (#129).
 - On the checkra1n route (iOS 12 to 14), wait for the device to be unlocked
   once after checkra1n starts iOS before copying the helper onto `/private/var`.
   Before, a device with a passcode failed immediately with
