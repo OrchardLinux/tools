@@ -23,6 +23,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   Before, a device with a passcode failed immediately with
   `Copying orchard-companion failed on the device: cat: stdout: Operation not permitted`
   before there was time to unlock it at the Lock Screen (#277).
+- An install into a disk file (`--disk`) goes only into that file: when the
+  install system reads the device's own storage instead (its install tools
+  predate installs into a disk file), the installer stops before planning
+  and says a newer release of the system is needed. Before, it asked for a
+  storage split that `--disk` doesn't need (#103).
 
 ## [0.4.20] - 2026-12-16
 
