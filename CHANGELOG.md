@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Making room for Linux no longer waits before each resize step for iOS to
+  stop writing to the disk. On a busy device that wait took up to 10
+  minutes per step, so a split could take many hours, and on iOS 12 it
+  crashed the storage helper (Resize APFS 0.6.4).
 - Downloads from GitHub, above all the system image, use eight connections
   at once, so they are much faster when GitHub is slow: it limits each
   connection, not the computer. The same goes for `orchard update`, the
