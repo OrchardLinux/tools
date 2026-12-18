@@ -3,9 +3,11 @@
 What changed for people who use Orchard's tools: the command line (`orchard`)
 and the installer and launcher apps. Every pull request that changes what a
 user sees or can do adds a line under `[Unreleased]`, in the section of the
-program it changes. To release, rename `[Unreleased]` to the version and
-date and raise the version in Cargo.toml, in the same pull request: once it
-is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
+program it changes. Every merge to main is released as the next patch
+version, with the entries under `[Unreleased]` the previous release didn't
+have as its notes; nothing is renamed per release. A minor release's pull
+request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
+`[Unreleased]` to that version and date (AGENTS.md, Releasing).
 
 ## [Unreleased]
 
@@ -13,6 +15,87 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 - Firmware recipes can now assemble the A7 video decoder's FSA image
   from AppleVXD393 in an iOS 12 kernelcache.
+### Installer and launcher
+
+- On Linux the install script no longer offers to install usbmuxd, and
+  `orchard setup` no longer counts it as missing: without it Orchard talks
+  to devices running iOS itself. One thing less to install.
+- On Linux without usbmuxd, Orchard talks to an iPad or iPhone running
+  iOS by itself: nothing to install. It asks the device to trust this
+  computer, and the USB rule now covers devices running iOS (asked once).
+  Where usbmuxd is installed, it keeps being used.
+- Making room for Linux no longer waits before each resize step for iOS to
+  stop writing to the disk. On a busy device that wait took up to 10
+  minutes per step, so a split could take many hours, and on iOS 12 it
+  crashed the storage helper (Resize APFS 0.6.4).
+- The usbmuxd notice starts usbmuxd, or installs and starts it, with one
+  press: "Start usbmuxd" in the window, `u` in the terminal. It asks for
+  the administrator password, and the notice goes once usbmuxd answers.
+- On Linux, starts from DFU mode work on computers where an iPad came
+  back from the exploit with a garbled USB descriptor and then restarted
+  into recovery mode (seen on A7 iPads, orchard#934): Orchard's USB rule
+  now has the iPad's USB port enumerate its next stages with the kernel's
+  old scheme, that port only. The installer asks once to update the rule.
+  The run log says whether the port has it.
+- A ramdisk resize that fails right after the ramdisk has started no longer
+  ends with a bare error and the device left in the ramdisk: the program's
+  log from the device is shown, kept in the logs folder, and the device
+  restarts into iOS. A ramdisk whose folder for the program takes no files
+  is named as that, with the system's reason.
+- The ramdisk resize shrinks iPadOS in one go again, and shows APFS's own
+  progress while it does, a percent that moves every second or so. Before,
+  it shrank in steps only to have something to report, and each step cost
+  time. It makes no pauses between steps, as the app's resize does for
+  iPadOS's watchdog: in Apple's restore system there is none. A second
+  Ctrl-C during it cancels the resize: iPadOS is put back at the size it
+  had, and the device restarts.
+
+## [0.4.21] - 2026-12-18
+
+### Installer and launcher
+
+- When an iPad or iPhone running iOS is connected and usbmuxd doesn't
+  answer (stopped, or not installed), the installer and the launcher say
+  so in the window and in the terminal, with the command that starts or
+  installs it on this computer (and a Copy link in the window). Before, a
+  stopped usbmuxd showed as "not responding, replug", and the log told
+  everyone to install it even while it was only stopped between modes.
+- Downloads from GitHub, above all the system image, use eight connections
+  at once, so they are much faster when GitHub is slow: it limits each
+  connection, not the computer. The same goes for `orchard update`, the
+  published components `orchard build` reuses, and the installer on the
+  device. The progress percent counts all of them, and a stopped download
+  still goes on where it left off.
+- A failed start says what got in its way, on Linux as on macOS: the
+  program that has the device open is named in the window and the terminal
+  (with the offer to quit it), and when checkra1n, palera1n or gaster could
+  not take the device ("Resource busy") the error names who had it, or how
+  to find out when it runs under another account. A busy serial port names
+  its holder too.
+- Causes that were dropped now reach the run log: the SSH connection error
+  on the checkra1n route, an SSH step that timed out, checkra1n's own last
+  error, the device helpers' logs before they are removed, why a WSL
+  attach failed, the USB controller and hubs on macOS, and gaster's errors
+  in runs with keybags (hex values withheld). On Linux the install script
+  shows why the window did not open, the "stays awake" note appears only
+  when the computer really is kept awake, and an update that fails to
+  restart says so.
+- The install log says how long each download took and at what speed, and,
+  with an install system that reports it, how the device spent its time
+  writing the system image (reading back, writing, flushing). A slow install
+  or download now shows where its time went.
+- On A11 iPhones (iPhone 8, 8 Plus and X), read `PasswordProtected` over
+  lockdown while iOS is running: when a passcode is set, prefer Dopamine
+  (which keeps the passcode) where it fits, and refuse to start palera1n
+  before DFU mode with clear guidance to turn off Face ID / Touch ID &
+  Passcode (and, on iOS 16 and later, that no passcode may have been set
+  since the last restore) in both the command line and graphical installer
+  (#129).
+- On the checkra1n route (iOS 12 to 14), wait for the device to be unlocked
+  once after checkra1n starts iOS before copying the helper onto `/private/var`.
+  Before, a device with a passcode failed immediately with
+  `Copying orchard-companion failed on the device: cat: stdout: Operation not permitted`
+  before there was time to unlock it at the Lock Screen (#277).
 
 ## [0.4.20] - 2026-12-16
 

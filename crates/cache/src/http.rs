@@ -1,15 +1,44 @@
-//! Reading byte ranges of a remote file over HTTPS.
+//! Reading byte ranges of a remote file over HTTPS. A large read asks for
+//! several ranges at once, each over its own connection.
 use crate::source::Source;
 use crate::{Code, Error, Result};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
+use ureq::ResponseExt;
 
-/// Tries per range. Only connection failures, 429 and 5xx are retried.
+/// Tries per range that bring nothing. Only connection failures, 429 and
+/// 5xx are retried; a try that delivered bytes goes on from there and
+/// doesn't count.
 const ATTEMPTS: u32 = 3;
 /// The slowest body rate a range may have, in bytes per second. A slow link
 /// that keeps delivering succeeds; a stalled one fails.
 const MIN_RATE: u64 = 64 * 1024;
+/// Connections one large read uses at once. GitHub's release CDN (the
+/// signed address a release asset redirects to) limits each connection, not
+/// the client: when it is busy one connection gets a few hundred KB/s to a
+/// couple of MB/s however fast the link is, and N ranges at once get about N
+/// times that. Eight fills a typical home link on such a day and stays a
+/// polite number of connections to one host (what download accelerators
+/// settle on too).
+pub const CONNECTIONS: usize = 8;
+/// Reads shorter than this go in one request, as before: more connections
+/// would cost more round trips than they save.
+pub const PARALLEL_FROM: u64 = 4 << 20;
+/// The size a large read's ranges aim at; they are cut evenly. Small enough
+/// that the connections share the end of a file and a retried range repeats
+/// little, large enough that a request's round trip is small next to its
+/// body.
+const PART: u64 = 4 << 20;
+/// How often the thread that waits for the ranges reports progress and asks
+/// whether to go on.
+const TICK: Duration = Duration::from_millis(100);
+/// The longest wait a server's Retry-After may ask for.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
 
 /// Ranges asked for in one request: the header stays far below what servers
 /// accept.
@@ -29,12 +58,17 @@ pub fn downloaded() -> u64 {
 /// server's idea of the size is checked, not trusted.
 pub struct Http {
     agent: ureq::Agent,
+    /// The address as given.
     url: String,
+    /// Where ranges are asked for: `url`, or the address its redirect led to
+    /// once it is resolved. GitHub's is signed and expires; it is resolved
+    /// again from `url` when it is refused.
+    target: Mutex<String>,
     size: u64,
     timeout: Duration,
     /// ETag or Last-Modified of the first response. A different one later
     /// means the file changed, and members would mix two versions.
-    version: Option<String>,
+    version: Mutex<Option<String>>,
     /// Whether the server answers several ranges in one response: unknown
     /// until the first such request.
     multipart: Option<bool>,
@@ -46,54 +80,238 @@ impl Http {
         Ok(Http {
             agent: agent(url, timeout)?,
             url: url.into(),
+            target: Mutex::new(url.into()),
             size,
             timeout,
-            version: None,
+            version: Mutex::new(None),
             multipart: None,
         })
     }
 
     /// Opens a remote file whose size is not known in advance, asking the
-    /// server for it.
+    /// server for it. Its redirect is resolved on the way.
     pub fn probe(url: &str, timeout: Duration) -> Result<Http> {
         let agent = agent(url, timeout)?;
-        let response = agent
-            .get(url)
-            .header("Range", "bytes=0-0")
-            .header("Accept-Encoding", "identity")
-            .call()
-            .map_err(|e| match e {
-                ureq::Error::StatusCode(404) => Error::new(Code::NotFound, format!("{url} is not there (HTTP 404)")),
-                e => Error::new(Code::Network, e.to_string()),
-            })?;
-        let size = response
-            .headers()
-            .get("Content-Range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("bytes 0-0/"))
-            .and_then(|n| n.parse().ok())
-            .filter(|_| response.status().as_u16() == 206)
-            .ok_or_else(|| Error::new(Code::Network, "server does not support byte ranges"))?;
+        let (target, size) = first_byte(&agent, url)?;
         Ok(Http {
             agent,
             url: url.into(),
+            target: Mutex::new(target),
             size,
             timeout,
-            version: None,
+            version: Mutex::new(None),
             multipart: None,
         })
     }
 
-    fn request(&mut self, offset: u64, len: usize) -> std::result::Result<Vec<u8>, Failure> {
-        let last = offset + len as u64 - 1;
-        let deadline = self.timeout + Duration::from_secs((len as u64).div_ceil(MIN_RATE));
+    /// Downloads the whole file into `file`, which must be open for reading
+    /// and writing, from `from` on: the first `from` bytes are in the file
+    /// and in `hash` already. The file is sized first and every range is
+    /// written at its place; what is complete from the start is hashed in
+    /// order. `progress` hears the bytes in so far, `from` included and
+    /// counted across all ranges; `go` returning false stops it. `Ok(false)`
+    /// when it was stopped. On a stop or an error the file is cut back to
+    /// what is hashed, so a later call goes on from there.
+    pub fn download(
+        &self,
+        file: &File,
+        from: u64,
+        hash: &mut Sha256,
+        progress: &mut dyn FnMut(u64),
+        go: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        file.set_len(self.size)?;
+        let mut buffer = vec![0u8; 1 << 20];
+        let mut hashed = from;
+        let result = self.ranges(
+            from,
+            self.size,
+            file,
+            &mut |start, end| {
+                let mut at = start;
+                while at < end {
+                    let n = (end - at).min(buffer.len() as u64) as usize;
+                    read_at(file, &mut buffer[..n], at)?;
+                    hash.update(&buffer[..n]);
+                    at += n as u64;
+                }
+                hashed = end;
+                Ok(())
+            },
+            &mut |received| progress(from + received),
+            go,
+        );
+        if !matches!(result, Ok(true)) {
+            let _ = file.set_len(hashed);
+        }
+        result
+    }
+
+    /// Reads `[start, end)` into `sink`: one request for a short stretch,
+    /// else `CONNECTIONS` threads taking evenly cut ranges in turn. `ready`
+    /// hears each range once it and all before it are in, in order.
+    fn ranges(
+        &self,
+        start: u64,
+        end: u64,
+        sink: &dyn Sink,
+        ready: &mut dyn FnMut(u64, u64) -> Result<()>,
+        progress: &mut dyn FnMut(u64),
+        go: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let len = end - start;
+        if len == 0 {
+            return Ok(true);
+        }
+        let (step, parts) = cut(len);
+        let part = |i: u64| (start + i * step, (start + (i + 1) * step).min(end));
+        if parts > 1 {
+            // Resolved once here, so the ranges don't each follow the redirect.
+            let url = self.target.lock().expect("target lock").clone();
+            if url == self.url {
+                self.renew(&url)?;
+            }
+        }
+        let next = AtomicU64::new(0);
+        let received = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let (next, received, stop) = (&next, &received, &stop);
+        let (tx, rx) = mpsc::channel::<Result<u64>>();
+        std::thread::scope(|scope| {
+            for _ in 0..parts.min(CONNECTIONS as u64) {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= parts {
+                            break;
+                        }
+                        let (a, b) = part(i);
+                        match self.range(a, b, sink, received, stop) {
+                            Ok(true) => {
+                                let _ = tx.send(Ok(i));
+                            }
+                            Ok(false) => break,
+                            Err(e) => {
+                                stop.store(true, Ordering::Relaxed);
+                                let _ = tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            let mut done = BTreeSet::new();
+            let mut in_order = 0;
+            let mut failure = None;
+            let mut stopped = false;
+            loop {
+                match rx.recv_timeout(TICK) {
+                    Ok(Ok(i)) => {
+                        done.insert(i);
+                        while failure.is_none() && done.remove(&in_order) {
+                            let (a, b) = part(in_order);
+                            match ready(a, b) {
+                                Ok(()) => in_order += 1,
+                                Err(e) => {
+                                    stop.store(true, Ordering::Relaxed);
+                                    failure = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        failure.get_or_insert(e);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                progress(received.load(Ordering::Relaxed));
+                if !stopped && failure.is_none() && !go() {
+                    stopped = true;
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+            match failure {
+                Some(e) => Err(e),
+                None if stopped => Ok(false),
+                None if in_order == parts => Ok(true),
+                None => Err(Error::new(Code::Network, "a byte range went missing")),
+            }
+        })
+    }
+
+    /// One range, tried again where it broke off. `Ok(false)` when stopped.
+    fn range(
+        &self,
+        start: u64,
+        end: u64,
+        sink: &dyn Sink,
+        received: &AtomicU64,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
+        let mut at = start;
+        let mut failures = 0;
+        let mut renewals = 0;
+        loop {
+            let url = self.target.lock().expect("target lock").clone();
+            let before = at;
+            match self.stream(&url, &mut at, end, sink, received, stop) {
+                Ok(()) => return Ok(true),
+                Err(Failure::Stopped) => return Ok(false),
+                Err(Failure::Expired(_)) if renewals < ATTEMPTS => {
+                    renewals += 1;
+                    self.renew(&url)?;
+                }
+                Err(Failure::Expired(message)) => return Err(Error::new(Code::Network, message)),
+                Err(Failure::Retry(message, after)) => {
+                    if at == before {
+                        failures += 1;
+                    }
+                    if failures >= ATTEMPTS {
+                        return Err(Error::new(Code::Network, message));
+                    }
+                    let backoff = Duration::from_millis(500 << failures.saturating_sub(1).min(4));
+                    std::thread::sleep(after.unwrap_or(backoff).min(RETRY_AFTER_MAX));
+                }
+                Err(Failure::Final(e)) => return Err(e),
+            }
+        }
+    }
+
+    /// Resolves the redirect again after `refused` was refused, unless
+    /// another range has done so already.
+    fn renew(&self, refused: &str) -> Result<()> {
+        let mut target = self.target.lock().expect("target lock");
+        if *target == refused {
+            *target = first_byte(&self.agent, &self.url)?.0;
+        }
+        Ok(())
+    }
+
+    /// Asks `url` for `[at, end)` and writes what comes at its place,
+    /// moving `at` along.
+    fn stream(
+        &self,
+        url: &str,
+        at: &mut u64,
+        end: u64,
+        sink: &dyn Sink,
+        received: &AtomicU64,
+        stop: &AtomicBool,
+    ) -> std::result::Result<(), Failure> {
+        let (offset, last) = (*at, end - 1);
+        let len = end - offset;
+        let deadline = self.timeout + Duration::from_secs(len.div_ceil(MIN_RATE));
         let mut response = self
             .agent
-            .get(&self.url)
+            .get(url)
             .header("Range", format!("bytes={offset}-{last}"))
             .header("Accept-Encoding", "identity")
             .config()
             .timeout_per_call(Some(deadline))
+            .http_status_as_error(false)
             .build()
             .call()
             .map_err(Failure::from)?;
@@ -104,31 +322,142 @@ impl Http {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned)
         };
+        let status = response.status().as_u16();
+        if status == 429 || status >= 500 {
+            let after = header("Retry-After")
+                .and_then(|v| v.trim().parse().ok())
+                .map(Duration::from_secs);
+            return Err(Failure::Retry(format!("{url}: HTTP {status}"), after));
+        }
+        if matches!(status, 401 | 403 | 410) && url != self.url {
+            return Err(Failure::Expired(format!("the download address was refused (HTTP {status})")));
+        }
+        if status == 404 {
+            return Err(Failure::Final(Error::new(Code::NotFound, format!("{} is not there (HTTP 404)", self.url))));
+        }
         let reply = Reply {
-            status: response.status().as_u16(),
+            status,
             content_range: header("Content-Range"),
             content_encoding: header("Content-Encoding"),
             version: header("ETag").or_else(|| header("Last-Modified")),
         };
         reply
-            .check(offset, last, self.size, &mut self.version)
+            .check(offset, last, self.size, &mut self.version.lock().expect("version lock"))
             .map_err(Failure::Final)?;
-        let mut data = Vec::with_capacity(len);
-        response
-            .body_mut()
-            .as_reader()
-            .take(len as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|e| Failure::Retry(e.to_string()))?;
-        DOWNLOADED.fetch_add(data.len() as u64, Ordering::Relaxed);
-        if data.len() != len {
-            return Err(Failure::Final(Error::new(
-                Code::Network,
-                "range response has the wrong length",
-            )));
+        let mut body = response.body_mut().as_reader().take(len);
+        let mut buffer = vec![0u8; 256 << 10];
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(Failure::Stopped);
+            }
+            let n = match body.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Failure::Retry(e.to_string(), None)),
+            };
+            sink.put(*at, &buffer[..n]).map_err(|e| Failure::Final(e.into()))?;
+            *at += n as u64;
+            received.fetch_add(n as u64, Ordering::Relaxed);
+            DOWNLOADED.fetch_add(n as u64, Ordering::Relaxed);
         }
-        Ok(data)
+        if *at < end {
+            return Err(Failure::Retry("the connection closed before the range was complete".into(), None));
+        }
+        Ok(())
     }
+}
+
+/// How a stretch of `len` bytes is cut: the range size and the number of
+/// ranges, about `PART` bytes each (from glu's segmenting).
+fn cut(len: u64) -> (u64, u64) {
+    if len < PARALLEL_FROM {
+        return (len, 1);
+    }
+    let parts = ((len + PART / 2) / PART).max(1);
+    let step = len.div_ceil(parts);
+    (step, len.div_ceil(step))
+}
+
+/// Asks for the first byte of `url`, following its redirects: where they
+/// led, and the file's size.
+fn first_byte(agent: &ureq::Agent, url: &str) -> Result<(String, u64)> {
+    let response = agent
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::StatusCode(404) => Error::new(Code::NotFound, format!("{url} is not there (HTTP 404)")),
+            e => Error::new(Code::Network, e.to_string()),
+        })?;
+    let size = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes 0-0/"))
+        .and_then(|n| n.parse().ok())
+        .filter(|_| response.status().as_u16() == 206)
+        .ok_or_else(|| Error::new(Code::Network, "server does not support byte ranges"))?;
+    Ok((response.get_uri().to_string(), size))
+}
+
+/// Where the ranges of a read go.
+trait Sink: Sync {
+    fn put(&self, offset: u64, data: &[u8]) -> std::io::Result<()>;
+}
+
+impl Sink for File {
+    fn put(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        write_at(self, data, offset)
+    }
+}
+
+/// A read into memory, starting at `base` of the file.
+struct Memory {
+    base: u64,
+    bytes: Mutex<Vec<u8>>,
+}
+
+impl Sink for Memory {
+    fn put(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        let at = (offset - self.base) as usize;
+        self.bytes.lock().expect("memory lock")[at..at + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, data, offset)
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, data, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(file, data, offset)?;
+        data = &data[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut data: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(file, data, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        data = &mut data[n..];
+        offset += n as u64;
+    }
+    Ok(())
 }
 
 impl Http {
@@ -171,15 +500,18 @@ impl Http {
             return Ok(None);
         };
         let version = header("ETag").or_else(|| header("Last-Modified"));
-        match (&self.version, version) {
-            (Some(first), Some(now)) if *first != now => {
-                return Err(Failure::Final(Error::new(
-                    Code::Network,
-                    "remote file changed while reading it",
-                )))
+        {
+            let mut seen = self.version.lock().expect("version lock");
+            match (&*seen, version) {
+                (Some(first), Some(now)) if *first != now => {
+                    return Err(Failure::Final(Error::new(
+                        Code::Network,
+                        "remote file changed while reading it",
+                    )))
+                }
+                (None, Some(now)) => *seen = Some(now),
+                _ => {}
             }
-            (None, Some(now)) => self.version = Some(now),
-            _ => {}
         }
         let mut body = Vec::with_capacity(limit);
         response
@@ -187,7 +519,7 @@ impl Http {
             .as_reader()
             .take(limit as u64 + 1)
             .read_to_end(&mut body)
-            .map_err(|e| Failure::Retry(e.to_string()))?;
+            .map_err(|e| Failure::Retry(e.to_string(), None))?;
         DOWNLOADED.fetch_add(body.len() as u64, Ordering::Relaxed);
         if body.len() > limit {
             return Err(Failure::Final(Error::new(
@@ -289,14 +621,16 @@ fn parts(body: &[u8], boundary: &str, ranges: &[(u64, usize)], size: u64) -> Res
 }
 
 pub fn agent(url: &str, timeout: Duration) -> Result<ureq::Agent> {
-    if !url.starts_with("https://") {
+    // The tests serve files over plain HTTP from this machine.
+    let local_test = cfg!(test) && url.starts_with("http://127.0.0.1:");
+    if !url.starts_with("https://") && !local_test {
         return Err(Error::new(
             Code::InvalidInput,
             "firmware URLs must use HTTPS",
         ));
     }
     let config = ureq::Agent::config_builder()
-        .https_only(true)
+        .https_only(!local_test)
         .timeout_resolve(Some(timeout))
         .timeout_connect(Some(timeout))
         .timeout_send_request(Some(timeout))
@@ -312,20 +646,12 @@ impl Source for Http {
     }
 
     fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        for attempt in 1.. {
-            match self.request(offset, len) {
-                Ok(data) => return Ok(data),
-                Err(Failure::Retry(_)) if attempt < ATTEMPTS => {
-                    std::thread::sleep(Duration::from_millis(500 << (attempt - 1)));
-                }
-                Err(Failure::Retry(message)) => return Err(Error::new(Code::Network, message)),
-                Err(Failure::Final(e)) => return Err(e),
-            }
-        }
-        unreachable!()
+        let memory = Memory {
+            base: offset,
+            bytes: Mutex::new(vec![0; len]),
+        };
+        self.ranges(offset, offset + len as u64, &memory, &mut |_, _| Ok(()), &mut |_| {}, &|| true)?;
+        Ok(memory.bytes.into_inner().expect("memory lock"))
     }
 
     /// The same file over the same pool of connections.
@@ -333,9 +659,10 @@ impl Source for Http {
         Some(Box::new(Http {
             agent: self.agent.clone(),
             url: self.url.clone(),
+            target: Mutex::new(self.target.lock().expect("target lock").clone()),
             size: self.size,
             timeout: self.timeout,
-            version: self.version.clone(),
+            version: Mutex::new(self.version.lock().expect("version lock").clone()),
             multipart: self.multipart,
         }))
     }
@@ -364,11 +691,15 @@ impl Source for Http {
             let answer = loop {
                 match self.request_ranges(batch) {
                     Ok(answer) => break answer,
-                    Err(Failure::Retry(_)) if attempt < ATTEMPTS => {
-                        std::thread::sleep(Duration::from_millis(500 << (attempt - 1)));
+                    Err(Failure::Retry(_, after)) if attempt < ATTEMPTS => {
+                        let backoff = Duration::from_millis(500 << (attempt - 1));
+                        std::thread::sleep(after.unwrap_or(backoff).min(RETRY_AFTER_MAX));
                         attempt += 1;
                     }
-                    Err(Failure::Retry(message)) => return Err(Error::new(Code::Network, message)),
+                    Err(Failure::Retry(message, _) | Failure::Expired(message)) => {
+                        return Err(Error::new(Code::Network, message))
+                    }
+                    Err(Failure::Stopped) => return Err(Error::new(Code::Network, "stopped")),
                     Err(Failure::Final(e)) => return Err(e),
                 }
             };
@@ -387,7 +718,11 @@ impl Source for Http {
 }
 
 enum Failure {
-    Retry(String),
+    /// Worth another try, after the wait the server asked for if it did.
+    Retry(String, Option<Duration>),
+    /// The resolved address was refused: its signature expired.
+    Expired(String),
+    Stopped,
     Final(Error),
 }
 
@@ -395,9 +730,9 @@ impl From<ureq::Error> for Failure {
     fn from(e: ureq::Error) -> Failure {
         use ureq::Error::*;
         match e {
-            StatusCode(code) if code == 429 || code >= 500 => Failure::Retry(e.to_string()),
+            StatusCode(code) if code == 429 || code >= 500 => Failure::Retry(e.to_string(), None),
             Io(_) | Timeout(_) | ConnectionFailed | HostNotFound | BodyStalled => {
-                Failure::Retry(e.to_string())
+                Failure::Retry(e.to_string(), None)
             }
             _ => Failure::Final(Error::new(Code::Network, e.to_string())),
         }
@@ -549,6 +884,265 @@ mod tests {
     #[test]
     fn plain_http_is_refused() {
         assert!(Http::new("http://example.com/x.ipsw", 10, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn large_reads_are_cut_evenly_and_small_ones_are_not() {
+        assert_eq!(cut(1), (1, 1));
+        assert_eq!(cut(PARALLEL_FROM - 1), (PARALLEL_FROM - 1, 1));
+        let (step, parts) = cut(765_097_446);
+        assert_eq!(parts, 182);
+        assert!(step * parts >= 765_097_446 && step * (parts - 1) < 765_097_446);
+        // The last range is never empty.
+        for len in [PARALLEL_FROM, 9 << 20, (21 << 20) + 7, 1 << 30] {
+            let (step, parts) = cut(len);
+            assert!(step * (parts - 1) < len && step * parts >= len, "{len}");
+        }
+    }
+
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    /// What the test server sends back.
+    struct Answer {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+        /// Closes the connection after this much of the body.
+        cut: Option<usize>,
+        delay: Duration,
+    }
+
+    impl Answer {
+        fn status(status: u16) -> Answer {
+            Answer { status, headers: vec![], body: vec![], cut: None, delay: Duration::ZERO }
+        }
+
+        /// A range of `data`, as a server that supports ranges sends it.
+        fn range(data: &[u8], (first, last): (u64, u64)) -> Answer {
+            Answer {
+                status: 206,
+                headers: vec![
+                    ("Content-Range", format!("bytes {first}-{last}/{}", data.len())),
+                    ("ETag", "\"v1\"".into()),
+                ],
+                body: data[first as usize..=last as usize].to_vec(),
+                cut: None,
+                delay: Duration::ZERO,
+            }
+        }
+    }
+
+    /// A plain HTTP server on this machine, in this process; `answer`
+    /// decides each reply from the path and the range asked for. Its address.
+    fn serve(answer: impl Fn(&str, (u64, u64)) -> Answer + Send + Sync + 'static) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let mut range = (0, 0);
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                            break;
+                        }
+                        let (name, value) = header.split_once(':').unwrap();
+                        if name.eq_ignore_ascii_case("range") {
+                            let (a, b) = value.trim().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                            range = (a.parse().unwrap(), b.parse().unwrap());
+                        }
+                    }
+                    let a = answer(&path, range);
+                    std::thread::sleep(a.delay);
+                    let mut head = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n", a.status, a.body.len());
+                    for (name, value) in &a.headers {
+                        head += &format!("{name}: {value}\r\n");
+                    }
+                    head += "\r\n";
+                    let body = &a.body[..a.cut.unwrap_or(a.body.len())];
+                    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body));
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn data(len: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        crate::store::sha256(bytes)
+    }
+
+    const QUICK: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn ranges_arriving_out_of_order_make_the_file() {
+        let file = Arc::new(data((21 << 20) + 7));
+        let served = file.clone();
+        let base = serve(move |_, range| {
+            let mut a = Answer::range(&served, range);
+            // The later a range, the sooner it is answered.
+            a.delay = Duration::from_millis(300 * (served.len() as u64 - range.0) / served.len() as u64);
+            a
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(Some(dir.path())).unwrap();
+        let path = store.fetch(&format!("{base}/root"), &sha(&file), 1 << 30).unwrap();
+        assert_eq!(fs_read(&path), *file);
+        // Into memory too.
+        let mut http = Http::probe(&format!("{base}/root"), QUICK).unwrap();
+        assert_eq!(http.read_at(5, file.len() - 9).unwrap(), file[5..file.len() - 4]);
+    }
+
+    fn fs_read(path: &std::path::Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn a_failed_range_is_tried_again_and_goes_on_where_it_broke_off() {
+        // Three ranges: from 0, about 4.3 MiB and about 8.7 MiB.
+        let file = Arc::new(data(13 << 20));
+        let served = file.clone();
+        let tries = Arc::new(Mutex::new(BTreeMap::<u64, usize>::new()));
+        let seen = tries.clone();
+        let cut = AtomicBool::new(false);
+        let base = serve(move |_, range| {
+            let n = {
+                let mut tries = seen.lock().unwrap();
+                *tries.entry(range.0).and_modify(|n| *n += 1).or_insert(1)
+            };
+            match (range.0, n) {
+                // The second range: a server error first.
+                (o, 1) if o > 0 && o < (5 << 20) => Answer::status(503),
+                // The last: cut off halfway first.
+                (o, 1) if o >= (5 << 20) && !cut.swap(true, Ordering::SeqCst) => {
+                    let mut a = Answer::range(&served, range);
+                    a.cut = Some(a.body.len() / 2);
+                    a
+                }
+                _ => Answer::range(&served, range),
+            }
+        });
+        let http = Http::new(&format!("{base}/root"), file.len() as u64, QUICK).unwrap();
+        let out = tempfile::tempfile().unwrap();
+        let mut hash = Sha256::new();
+        let mut heard = vec![];
+        assert!(http.download(&out, 0, &mut hash, &mut |n| heard.push(n), &|| true).unwrap());
+        assert_eq!(hex(&hash.finalize()), sha(&file));
+        assert!(heard.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(heard.last(), Some(&(file.len() as u64)));
+        // The cut-off range went on from where it broke off.
+        let tries = tries.lock().unwrap();
+        assert_eq!(tries.keys().filter(|&&o| o >= (5 << 20)).count(), 2, "{tries:?}");
+        assert_eq!(tries.values().filter(|&&n| n == 2).count(), 2, "{tries:?}");
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn an_expired_redirect_is_resolved_again_once() {
+        let file = Arc::new(data(13 << 20));
+        let served = file.clone();
+        let resolved = Arc::new(AtomicUsize::new(0));
+        let used = Arc::new(AtomicUsize::new(0));
+        let (resolves, uses) = (resolved.clone(), used.clone());
+        let base = serve(move |path, range| {
+            if path == "/root" {
+                let generation = resolves.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut a = Answer::status(302);
+                a.headers.push(("Location", format!("/signed/{generation}")));
+                return a;
+            }
+            // The first signed address expires after three requests.
+            if path == "/signed/1" && uses.fetch_add(1, Ordering::SeqCst) >= 3 {
+                return Answer::status(403);
+            }
+            Answer::range(&served, range)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(Some(dir.path())).unwrap();
+        let path = store.fetch(&format!("{base}/root"), &sha(&file), 1 << 30).unwrap();
+        assert_eq!(fs_read(&path), *file);
+        // Once for the size, once again when it expired: not once per range.
+        assert_eq!(resolved.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_wrong_hash_is_refused_and_nothing_is_kept() {
+        let file = Arc::new(data(6 << 20));
+        let served = file.clone();
+        let base = serve(move |_, range| Answer::range(&served, range));
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(Some(dir.path())).unwrap();
+        let e = store.fetch(&format!("{base}/root"), &sha(b"other"), 1 << 30).unwrap_err();
+        assert_eq!(e.code, Code::Format);
+        assert_eq!(std::fs::read_dir(dir.path().join("files")).unwrap().count(), 0);
+        // Larger than allowed: refused before downloading.
+        let e = store.fetch(&format!("{base}/root"), &sha(&file), 1 << 20).unwrap_err();
+        assert_eq!(e.code, Code::TooLarge);
+    }
+
+    #[test]
+    fn a_stopped_download_keeps_what_is_in_order_and_goes_on_from_there() {
+        let file = Arc::new(data(17 << 20));
+        let served = file.clone();
+        let base = serve(move |_, range| {
+            let mut a = Answer::range(&served, range);
+            // The first range is slow, so it is stopped with later ones in.
+            if range.0 == 0 {
+                a.delay = Duration::from_millis(400);
+            }
+            a
+        });
+        let http = Http::new(&format!("{base}/root"), file.len() as u64, QUICK).unwrap();
+        let out = tempfile::tempfile().unwrap();
+        let mut hash = Sha256::new();
+        let started = std::time::Instant::now();
+        let go = || started.elapsed() < Duration::from_millis(200);
+        assert!(!http.download(&out, 0, &mut hash, &mut |_| {}, &go).unwrap());
+        // Nothing was in order yet: nothing is kept.
+        assert_eq!(out.metadata().unwrap().len(), 0);
+        let mut hash = Sha256::new();
+        assert!(http.download(&out, 0, &mut hash, &mut |_| {}, &|| true).unwrap());
+        assert_eq!(hex(&hash.finalize()), sha(&file));
+    }
+
+    #[test]
+    fn a_small_file_is_one_request() {
+        let file = Arc::new(data(100_000));
+        let served = file.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let base = serve(move |_, range| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Answer::range(&served, range)
+        });
+        let mut http = Http::probe(&format!("{base}/small"), QUICK).unwrap();
+        assert_eq!(http.read_at(0, file.len()).unwrap(), *file);
+        // The probe for the size, then the file.
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 }
 

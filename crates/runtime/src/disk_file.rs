@@ -388,21 +388,56 @@ mod power {
     }
 }
 
+/// The inhibitor, if it still holds a moment after it started: one that
+/// ends at once (no logind, refused by polkit) holds nothing, and what it
+/// said goes to the log.
+#[cfg(not(target_os = "macos"))]
+fn holding(mut child: std::process::Child) -> Option<std::process::Child> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut said = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = pipe.read_to_string(&mut said);
+                }
+                eprintln!("awake: systemd-inhibit ended at once ({status}): this computer may sleep: {}", said.trim());
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => break,
+        }
+    }
+    // Holding. Its stderr stays open: closing it could end it at its next word.
+    Some(child)
+}
+
 impl Awake {
     pub fn hold(why: &str) -> Awake {
         #[cfg(target_os = "macos")]
         {
-            Awake { assertion: power::hold(why) }
+            let assertion = power::hold(why);
+            if assertion.is_none() {
+                eprintln!("awake: macOS refused the power assertion: this computer may sleep");
+            }
+            Awake { assertion }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let inhibitor = std::process::Command::new("systemd-inhibit")
+            let started = std::process::Command::new("systemd-inhibit")
                 .args(["--what=idle:sleep", "--who=orchard", &format!("--why={why}"), "--mode=block", "sleep", "infinity"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok();
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            let inhibitor = match started {
+                Ok(child) => holding(child),
+                Err(e) => {
+                    eprintln!("awake: systemd-inhibit could not start ({e}): this computer may sleep");
+                    None
+                }
+            };
             Awake { inhibitor }
         }
     }

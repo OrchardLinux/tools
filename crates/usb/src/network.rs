@@ -37,7 +37,7 @@ pub(crate) fn ethernet_name(name: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn lookup() -> impl Fn(&str) -> Option<String> {
-    let registry = crate::serial_port::registry::read().ok();
+    let registry = crate::serial_port::registry::read_or_say();
     move |location| {
         let location = u64::from_str_radix(location.strip_prefix("0x")?, 16).ok()?;
         crate::serial_port::registry::network_interface(registry.as_ref()?, location)

@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+/// How long udev may take to start usbmuxd for a device running iOS.
+const MUXD_GRACE: Duration = Duration::from_secs(5);
+
 /// How long a device in normal mode may go unanswered after it is plugged
 /// in before it counts as not responding: ORCHARD_UNRESPONSIVE_SECONDS, else 10.
 fn unresponsive_after() -> Duration {
@@ -542,6 +545,15 @@ impl<O: Observer> Driver<O> {
                     }
                 }
                 Effect::Notify(text) => records::notify(&text),
+                Effect::FixUsbmuxd => {
+                    let events = self.events.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = crate::usbmuxd_fix::fix() {
+                            eprintln!("usbmuxd: {e}");
+                            let _ = events.send(Event::UsbmuxdFixFailed(e.to_string()));
+                        }
+                    });
+                }
                 Effect::RequestUsbAccess => {
                     let events = self.events.clone();
                     std::thread::spawn(move || match usb_access::request() {
@@ -840,6 +852,11 @@ impl<O: Observer> Driver<O> {
         let (using_tx, using_rx) = mpsc::channel::<Option<(u32, String)>>();
         let mut using_next = Instant::now();
         let mut using_asked = false;
+        // usbmuxd while a device running iOS is on USB: since when one is,
+        // when it was last asked, and what the flow was told.
+        let mut ios_since: Option<Instant> = None;
+        let mut muxd_next = Instant::now();
+        let mut muxd_said: Option<orchard_flow::Usbmuxd> = None;
         loop {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
@@ -877,10 +894,13 @@ impl<O: Observer> Driver<O> {
                         // Other ports are still listed for tools that require exclusive USB access.
                         let requested_port = |d: &orchard_usb::Device| self.only.as_ref().is_none_or(|only| only.at_requested_port(d));
                         // A device plugged in running iPadOS: ask it who it is,
-                        // one question at a time, at most every 5 s.
+                        // one question at a time, at most every 5 s. On A11
+                        // waiting on Found with a passcode set, re-check so
+                        // turning the passcode off clears the block live.
+                        let recheck_passcode = matches!(&flow.state, orchard_flow::State::Found { device, .. } if device.a11 && device.passcode == Some(true));
                         for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)) {
                             let due = |u: &str| lockdown_next.get(u).is_none_or(|t| Instant::now() >= *t);
-                            if let Some(udid) = usb.identity.udid.clone().filter(|u| !watcher.knows(u) && due(u) && !asking.contains(u)) {
+                            if let Some(udid) = usb.identity.udid.clone().filter(|u| (!watcher.knows(u) || recheck_passcode) && due(u) && !asking.contains(u)) {
                                 lockdown_next.insert(udid.clone(), Instant::now() + Duration::from_secs(5));
                                 asking.insert(udid.clone());
                                 let tx = asked_tx.clone();
@@ -924,6 +944,27 @@ impl<O: Observer> Driver<O> {
                             unresponsive = silent;
                             flow = self.feed(flow, Event::Unresponsive(silent));
                         }
+                        // usbmuxd: udev starts it when a device running iOS
+                        // arrives, so it is asked once one has been there for
+                        // MUXD_GRACE; with none on USB it isn't needed.
+                        let ios_here = devices.iter().any(|d| d.mode == orchard_usb::Mode::Normal);
+                        ios_since = if ios_here { ios_since.or(Some(Instant::now())) } else { None };
+                        if Instant::now() >= muxd_next {
+                            muxd_next = Instant::now() + Duration::from_secs(1);
+                            let now = match ios_since {
+                                Some(since) if since.elapsed() >= MUXD_GRACE => crate::usbmux::problem().map(|p| orchard_flow::Usbmuxd { installed: p.installed, command: p.command }),
+                                _ => None,
+                            };
+                            if now != muxd_said {
+                                match &now {
+                                    Some(p) => eprintln!("{} usbmuxd: a device running iOS is on USB, and usbmuxd {}{}", crate::install::stamp(), if p.installed { "doesn't answer" } else { "isn't installed" }, p.command.as_ref().map_or_else(String::new, |c| format!(" (fix: {c})"))),
+                                    None if muxd_said.is_some() => eprintln!("{} usbmuxd: answers again", crate::install::stamp()),
+                                    None => {}
+                                }
+                                muxd_said = now.clone();
+                                flow = self.feed(flow, Event::Usbmuxd(now));
+                            }
+                        }
                         // With one device named, the flow hears of no other.
                         // A device that does not tell its ECID (the installed
                         // system, Pongo) is the named one at the port it was at.
@@ -946,7 +987,7 @@ impl<O: Observer> Driver<O> {
                             })
                         });
                         // Who else has the run's device open, where there is exactly one.
-                        if !using_asked && Instant::now() >= using_next && cfg!(target_os = "macos") {
+                        if !using_asked && Instant::now() >= using_next {
                             using_next = Instant::now() + Duration::from_secs(1);
                             match named.as_slice() {
                                 [device] => {

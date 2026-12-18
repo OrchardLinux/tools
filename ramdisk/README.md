@@ -27,6 +27,12 @@ it goes wrong, iOS may need a restore.
 A failure before the split writes nothing; the device restarts into iOS, or
 needs a forced restart by its buttons.
 
+The shrink is one call to Apple's resize. While it runs, the program asks
+APFS how far it is (a percent, `APFSContainerGetResizeProgress`; where APFS
+gives none, the disk's own checkpoints say it) and the installer shows
+that. Nothing waits between steps, because there are none. `cancel` asks
+APFS to give the shrink up; APFS then puts the container back as it was.
+
 ## Running it
 
 The route's two programs are published with each release and fetched when

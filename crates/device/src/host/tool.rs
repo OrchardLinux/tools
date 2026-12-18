@@ -192,9 +192,28 @@ fn stage(tool: &Tool<'_>, dir: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// Whether a line could carry a secret value: a run of 8 or more hex
+/// digits with a digit in it.
+fn secret_like(line: &str) -> bool {
+    let (mut run, mut digit) = (0, false);
+    for c in line.chars() {
+        if c.is_ascii_hexdigit() {
+            run += 1;
+            digit |= c.is_ascii_digit();
+            if run >= 8 && digit {
+                return true;
+            }
+        } else {
+            (run, digit) = (0, false);
+        }
+    }
+    false
+}
+
 /// Fixed-size secret reply over a private socket, never a file or a log.
 /// With `diagnostics`, what the tool says on stderr goes into the run log
-/// as it is said: only for a run that handles no secret.
+/// as it is said; without (a run that handles secrets), only its lines
+/// that carry no hex value.
 pub(super) fn reply(
     tool: &Tool<'_>,
     timeout: Duration,
@@ -209,25 +228,31 @@ pub(super) fn reply(
     let (reader, writer) = UnixStream::pair()?;
     reader.set_read_timeout(Some(Duration::from_secs(1)))?;
     command.stdout(Stdio::from(OwnedFd::from(writer)));
-    let said = match diagnostics {
-        true => {
-            let (said, says) = UnixStream::pair()?;
-            command.stderr(Stdio::from(OwnedFd::from(says)));
-            let name = tool.name.to_owned();
-            Some(std::thread::spawn(move || {
-                use std::io::BufRead;
-                let mut reader = std::io::BufReader::new(said);
-                let mut bytes = Vec::new();
-                while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
-                    orchard_cache::runlog::line(&name, &String::from_utf8_lossy(&bytes));
-                    bytes.clear();
+    // What the tool says goes into the run log. A run that handles secrets
+    // (`diagnostics` false) keeps only lines without a run of hex digits,
+    // where a key could be: its errors stay readable, its values don't.
+    let said = {
+        let (said, says) = UnixStream::pair()?;
+        command.stderr(Stdio::from(OwnedFd::from(says)));
+        let name = tool.name.to_owned();
+        Some(std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(said);
+            let mut bytes = Vec::new();
+            let mut withheld = 0;
+            while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&bytes);
+                if diagnostics || !secret_like(&line) {
+                    orchard_cache::runlog::line(&name, &line);
+                } else {
+                    withheld += 1;
                 }
-            }))
-        }
-        false => {
-            command.stderr(Stdio::null());
-            None
-        }
+                bytes.clear();
+            }
+            if withheld > 0 {
+                orchard_cache::runlog::line(&name, &format!("({withheld} lines with hex values withheld)"));
+            }
+        }))
     };
     inherit(&mut command)?;
     orchard_cache::runlog::line("orchard", &format!("Starting {}, limit {:.0} s", tool.name, timeout.as_secs_f64()));
@@ -279,7 +304,7 @@ mod tests {
         let log = orchard_cache::runlog::start_at(&log, "test").unwrap().to_owned();
         let tool = |name| Tool {
             name,
-            executable: b"#!/bin/sh\nprintf reply\necho \"said by $0\" >&2\n",
+            executable: b"#!/bin/sh\nprintf reply\necho \"said by the tool\" >&2\necho \"key 0123456789abcdef\" >&2\n",
             args: &[],
             files: &[],
             dir: dir.path(),
@@ -287,8 +312,13 @@ mod tests {
         reply(&tool("quiet-fixture"), LIMIT, 5, false, &|_| Ok(())).unwrap();
         reply(&tool("loud-fixture"), LIMIT, 5, true, &|_| Ok(())).unwrap();
         let text = std::fs::read_to_string(log).unwrap();
-        assert!(text.lines().any(|l| l.contains("] [loud-fixture] said by ")), "{text}");
-        assert!(!text.contains("[quiet-fixture]"), "{text}");
+        assert!(text.lines().any(|l| l.contains("] [loud-fixture] said by the tool")), "{text}");
+        assert!(text.contains("] [loud-fixture] key 0123456789abcdef"), "{text}");
+        // A run with secrets: its words stay, a hex value doesn't.
+        assert!(text.contains("] [quiet-fixture] said by the tool"), "{text}");
+        assert!(!text.contains("[quiet-fixture] key"), "{text}");
+        assert!(text.contains("] [quiet-fixture] (1 lines with hex values withheld)"), "{text}");
+        assert!(secret_like("iv 3f2a9c81") && !secret_like("attempts 1472 of 20500") && !secret_like("deadbeef"));
         assert!(text.contains("] [orchard] Starting loud-fixture, limit 2 s"), "{text}");
     }
 

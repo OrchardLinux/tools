@@ -817,6 +817,32 @@ pub(crate) fn used_notice(flow: &Flow, cx: &mut Context<Installer>) -> Option<Di
     )
 }
 
+/// usbmuxd doesn't answer while the iPad runs iPadOS: said, with the
+/// command that fixes it on this computer and the link that copies it. It
+/// goes once usbmuxd answers again.
+pub(crate) fn usbmuxd_notice(installer: &Installer, cx: &mut Context<Installer>) -> Option<Div> {
+    let problem = installer.flow.usbmuxd.as_ref()?;
+    let (head, body) = problem.text();
+    let Some(command) = problem.command.clone() else {
+        return Some(notice(NoticeTone::Warning, head, orchard_flow::for_device(&body).to_owned()));
+    };
+    let intro = orchard_flow::for_device("Orchard reaches your iPad through usbmuxd while it runs iPadOS.").to_owned();
+    let label = if problem.installed { "Start usbmuxd" } else { "Install usbmuxd" };
+    let mut box_ = notice(NoticeTone::Warning, head, intro);
+    box_ = match &installer.flow.usbmuxd_fix {
+        // The system's password prompt is up, or it runs.
+        Some(orchard_flow::UsbmuxdFix::Running) => box_.child(status(if problem.installed { "Starting usbmuxd…" } else { "Installing usbmuxd…" }, installer.seconds())),
+        fix => {
+            let failed = match fix {
+                Some(orchard_flow::UsbmuxdFix::Failed(why)) => Some(div().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(format!("That didn't work: {why}. In a terminal: {command}"))),
+                _ => None,
+            };
+            box_.children(failed).child(div().pt(px(4.)).flex().flex_row().child(event_link("fix-usbmuxd", "play", label, Tone::Accent, Event::FixUsbmuxd, cx)))
+        }
+    };
+    Some(box_)
+}
+
 /// Found, with what comes next: through DFU mode (Continue), or the helper
 /// app opened again (a Status while the window waits for it); the Options
 /// change the way for this round.

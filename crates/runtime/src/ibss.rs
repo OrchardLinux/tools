@@ -189,6 +189,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     // From here to m1n1 the run log has what USB shows whenever it changes:
     // gaster and the uploads say nothing about where the device went.
     crate::bench::say_usb_path(&session.device().location);
+    crate::usb_node::old_scheme(&session.device().location);
     let _usb = crate::chain::UsbWatch::start();
     // Where gaster cannot enter the boot ROM, a board the device is plugged
     // into has: the route starts from its mark.

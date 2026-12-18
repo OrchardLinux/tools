@@ -1,7 +1,7 @@
 //! Linux: lets the user's own account reach the device on USB, once per
 //! computer: a udev rule for every stage orchard and the windows talk to
-//! (DFU, recovery, Pongo, m1n1, and Orchard's own systems with their serial
-//! consoles), plus write access to the port's `disable` control of a device
+//! (DFU, recovery, Pongo, m1n1, Orchard's own systems with their serial
+//! consoles, and iOS itself for orchard's own usbmux), plus write access to the port's `disable` control of a device
 //! in DFU, for the USB port reset after checkm8 (replug.rs). ModemManager
 //! and libmtp's mtp-probe are told to leave all of them alone.
 //!
@@ -38,6 +38,10 @@ const WITH_CONSOLE: [u16; 4] = [0x4142, 0x4144, 0x4145, 0x4146];
 /// `launch --disk` can't claim the disk interface and the system waits for its
 /// disk.
 const INSTALLED: u16 = 0x1014;
+/// Devices running iOS (0x1290 to 0x12bf, as usbmuxd's rule matches them):
+/// without usbmuxd orchard opens their usbmux interface itself
+/// (orchard_usbmux_direct), and sets their configuration.
+const IOS: &str = "129[0-9a-f]|12[ab][0-9a-f]";
 /// m1n1's proxy, which is a serial port too.
 const M1N1: (u16, u16) = (0x1209, 0x316d);
 const DFU: u16 = 0x1227;
@@ -48,6 +52,11 @@ const FASTCHARGE: &str = "apple-mfi-fastcharge";
 /// `ORCHARD_FASTCHARGE_OFF=1`: the rule also takes that driver off a device
 /// in DFU or recovery mode.
 const FASTCHARGE_OFF: &str = "ORCHARD_FASTCHARGE_OFF";
+/// The rule's match for an Apple device arriving in recovery or DFU mode.
+const OLD_SCHEME_MATCH: &str = "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227|1281\"";
+/// What it runs: bit 0 of its port's quirks on, the other bits kept. udev
+/// reads `$$` as `$` and `%%` as `%`; `%p` is the device's path.
+const OLD_SCHEME_RUN: &str = "/bin/sh -c 'q=/sys%p/port/quirks; [ -w $$q ] && printf %%x $$(( 0x$$(cat $$q) | 1 )) > $$q'";
 /// What tells ModemManager to leave a device alone.
 const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
 /// What tells libmtp's rule not to probe a device (mtp-probe).
@@ -97,6 +106,7 @@ fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
             lines.push(format!("SUBSYSTEM==\"tty\", ATTRS{{idVendor}}==\"{vendor:04x}\", ATTRS{{idProduct}}==\"{product:04x}\", {access}"));
         }
     }
+    lines.push(format!("SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{APPLE:04x}\", ATTR{{idProduct}}==\"{IOS}\", {access}"));
     lines.push(format!(
         "SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{APPLE:04x}\", ATTR{{idProduct}}==\"{INSTALLED:04x}\", ATTR{{serial}}==\"*BOARD:*\", {access}"
     ));
@@ -108,6 +118,15 @@ fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
         "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
          ATTR{{idProduct}}==\"{DFU:04x}\", RUN+=\"/bin/sh -c 'chgrp {group} /sys%p/port/disable && chmod g+w /sys%p/port/disable'\""
     ));
+    // A7 boot ROMs and Pongo come back from the exploit with a garbled
+    // descriptor (-71) or not at all (-110) under the kernel's new
+    // enumeration scheme on some computers; the old scheme on their port
+    // fixes it (orchard#934: 2 of 2 with it, every run without it failed;
+    // docs/bring-up/j85m.md). Bit 0 of the port's quirks
+    // (USB_PORT_QUIRK_OLD_SCHEME) is that port only, set as the device
+    // shows up in recovery or DFU mode, so its next stages enumerate so.
+    lines.push("# Enumerates the device's next stages (pwned DFU, Pongo, m1n1) with the old scheme on its port.".to_owned());
+    lines.push(format!("{OLD_SCHEME_MATCH}, RUN+=\"{OLD_SCHEME_RUN}\""));
     // Not by default: taking the driver off makes the kernel unconfigure
     // the device (SET_CONFIGURATION 0), and what that does to a boot ROM
     // mid-exploit is not known. For a computer where starts fail with the
@@ -194,20 +213,35 @@ pub fn request() -> Result<()> {
         return Ok(());
     }
     let text = rules(&group()?)?;
+    as_root(&script(&text), "installing the USB rule", "usb access")
+}
+
+/// Runs the shell `script` as root, asking for the administrator password:
+/// pkexec in a desktop session, else sudo in the terminal; as root already,
+/// directly. `what` names it in the error, `tag` in the run log.
+pub fn as_root(script: &str, what: &str, tag: &str) -> Result<()> {
     let desktop = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has = |tool: &str| Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().is_ok_and(|o| o.status.success());
     // WSL sets DISPLAY (WSLg), but polkit has no session to authorise there:
     // pkexec refuses even the right password. sudo in the terminal works.
     let wsl = std::fs::read_to_string("/proc/version").is_ok_and(|v| is_wsl(&v));
+    #[cfg(unix)]
+    let root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let root = false;
     let mut tools: Vec<&str> = Vec::new();
-    if desktop && !wsl && has("pkexec") {
-        tools.push("pkexec");
-    }
-    if has("sudo") {
-        tools.push("sudo");
+    if root {
+        tools.push("");
+    } else {
+        if desktop && !wsl && has("pkexec") {
+            tools.push("pkexec");
+        }
+        if has("sudo") {
+            tools.push("sudo");
+        }
     }
     if tools.is_empty() {
-        return Err(Error::new(Code::NotFound, "USB access needs pkexec or sudo"));
+        return Err(Error::new(Code::NotFound, format!("{what} needs pkexec or sudo")));
     }
     // pkexec first in a desktop session; when it fails (no polkit agent,
     // authentication refused), sudo in the terminal gets its turn.
@@ -216,10 +250,12 @@ pub fn request() -> Result<()> {
     // desktop's own dialog.
     let mut status = None;
     for tool in tools {
-        let s = Command::new(tool).args(["/bin/sh", "-c", &script(&text)]).stdin(std::process::Stdio::inherit()).output();
+        let mut command = if tool.is_empty() { Command::new("/bin/sh") } else { let mut c = Command::new(tool); c.arg("/bin/sh"); c };
+        let s = command.args(["-c", script]).stdin(std::process::Stdio::inherit()).output();
+        let shown = if tool.is_empty() { "root" } else { tool };
         if let Ok(out) = &s {
             for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
-                eprintln!("usb access: {tool}: {line}");
+                eprintln!("{tag}: {shown}: {line}");
             }
         }
         let ok = s.as_ref().is_ok_and(|s| s.status.success());
@@ -233,7 +269,7 @@ pub fn request() -> Result<()> {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(|l| format!(": {}", l.trim())).unwrap_or_default();
-            Err(Error::new(Code::Usb, format!("installing the USB rule failed or was cancelled ({}){said}", out.status)))
+            Err(Error::new(Code::Usb, format!("{what} failed or was cancelled ({}){said}", out.status)))
         }
         Err(e) => Err(e.into()),
     }
@@ -247,6 +283,23 @@ fn is_wsl(version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn the_rule_turns_on_the_old_scheme_on_the_port_only() {
+        let rule = rules_with("staff", false).unwrap();
+        assert!(rule.contains(&format!("{OLD_SCHEME_MATCH}, RUN+=\"{OLD_SCHEME_RUN}\"")), "{rule}");
+        // What udev runs, with its substitutions, on a port that has the
+        // fast-enumeration quirk (bit 1) already: bit 0 joins it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("3-5/port")).unwrap();
+        std::fs::write(dir.path().join("3-5/port/quirks"), "00000002\n").unwrap();
+        let command = OLD_SCHEME_RUN.replace("$$", "$").replace("%%", "%").replace("/sys%p", &dir.path().join("3-5").display().to_string());
+        let script = command.strip_prefix("/bin/sh -c '").and_then(|c| c.strip_suffix('\'')).unwrap();
+        let ran = std::process::Command::new("/bin/sh").arg("-c").arg(script).status().unwrap();
+        assert!(ran.success());
+        assert_eq!(std::fs::read_to_string(dir.path().join("3-5/port/quirks")).unwrap(), "3");
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -274,6 +327,8 @@ mod tests {
             assert!(r.contains(&format!("ATTR{{idProduct}}==\"{product}\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\"")), "{product}");
         }
         assert!(r.contains("chgrp staff /sys%p/port/disable && chmod g+w /sys%p/port/disable"));
+        // iOS itself, for orchard's own usbmux: 0x1290 to 0x12bf.
+        assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"129[0-9a-f]|12[ab][0-9a-f]\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\""));
         // m1n1's proxy and the systems' consoles are serial ports as well.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1209\", ATTR{idProduct}==\"316d\""));
         assert_eq!(r.matches("SUBSYSTEM==\"tty\"").count(), 6);

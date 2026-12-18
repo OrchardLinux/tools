@@ -120,7 +120,7 @@ pub fn drivers(_location: &str) -> Vec<String> {
 }
 
 /// The programs that have the device at `location` open, other than this
-/// one (macOS; orchard_usb::holders).
+/// one (orchard_usb::holders).
 pub fn programs(location: &str) -> Vec<(u32, String)> {
     orchard_usb::holders(location)
 }
@@ -1087,6 +1087,47 @@ pub fn computer() -> Vec<String> {
     ]
 }
 
+/// The way to the device at macOS `location` ("0x1100000") in `ioreg -p
+/// IOUSB` output: each entry's depth is where its "+-o" sits, its location
+/// the hex after "@"; the device's parents are the controller and hubs.
+fn usb_path_macos(tree: &str, location: &str) -> Vec<String> {
+    let wanted = location.strip_prefix("0x").and_then(|l| u64::from_str_radix(l, 16).ok());
+    let entries: Vec<(usize, String, Option<u64>, String)> = tree
+        .lines()
+        .filter_map(|line| {
+            let depth = line.find("+-o ")?;
+            let rest = &line[depth + 4..];
+            let (name, class) = rest.split_once("  <class ").unwrap_or((rest, ""));
+            let (shown, at) = name.rsplit_once('@').map_or((name, None), |(n, a)| (n, u64::from_str_radix(a.trim(), 16).ok()));
+            Some((depth, shown.trim().to_owned(), at, class.split(',').next().unwrap_or("").to_owned()))
+        })
+        .collect();
+    let Some(index) = wanted.and_then(|w| entries.iter().position(|e| e.2 == Some(w))) else {
+        return vec![format!("USB location: {location} (not in the USB registry now)")];
+    };
+    let mut parents = Vec::new();
+    let mut depth = entries[index].0;
+    for entry in entries[..index].iter().rev() {
+        if entry.0 < depth {
+            depth = entry.0;
+            parents.push(entry);
+        }
+    }
+    parents.reverse();
+    let mut lines = Vec::new();
+    // The first parent under Root is the controller; the rest are hubs.
+    for (n, (_, name, at, class)) in parents.iter().filter(|e| e.1 != "Root").enumerate() {
+        let at = at.map_or_else(String::new, |a| format!(" at 0x{a:x}"));
+        lines.push(match n {
+            0 => format!("USB controller: {name} ({class}){at}"),
+            _ => format!("Hub{at}: {name}"),
+        });
+    }
+    let direct = parents.iter().filter(|e| e.1 != "Root").count() <= 1;
+    lines.push(format!("Port: {location}{}", if direct { " (on the computer itself, no hub)" } else { "" }));
+    lines
+}
+
 /// [`usb_path`] into the run log, once for each location in a process: where
 /// a start first knows which port its device is on.
 pub fn say_usb_path(location: &str) {
@@ -1101,12 +1142,21 @@ pub fn say_usb_path(location: &str) {
     }
 }
 
-/// The way from the computer to the device at `location` (Linux): the
-/// controller and every hub between, with what they say they are.
+/// The way from the computer to the device at `location`: the controller
+/// and every hub between, with what they say they are (Linux: sysfs; macOS:
+/// the registry's USB plane).
 pub fn usb_path(location: &str) -> Vec<String> {
     let mut lines = Vec::new();
+    if cfg!(target_os = "macos") {
+        let tree = std::process::Command::new("/usr/sbin/ioreg").args(["-p", "IOUSB", "-w0"]).output();
+        return match tree {
+            Ok(out) if out.status.success() => usb_path_macos(&String::from_utf8_lossy(&out.stdout), location),
+            Ok(out) => vec![format!("USB location: {location} (ioreg failed: {})", String::from_utf8_lossy(&out.stderr).trim())],
+            Err(e) => vec![format!("USB location: {location} (ioreg could not start: {e})")],
+        };
+    }
     if !cfg!(target_os = "linux") || location.is_empty() || location.starts_with("0x") || location.contains('/') {
-        lines.push(format!("USB location: {location} (controller and hubs are read on Linux only for now)"));
+        lines.push(format!("USB location: {location} (controller and hubs not read on this system)"));
         return lines;
     }
     let sysfs = Path::new(SYSFS);
@@ -1133,6 +1183,14 @@ pub fn usb_path(location: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usb_path_on_macos_names_the_controller_and_hubs() {
+        let tree = "+-o Root  <class IORegistryEntry, id 0x1>\n  +-o AppleT8132USBXHCI@01000000  <class AppleT8132USBXHCI, id 0x2>\n  +-o AppleT8132USBXHCI@00000000  <class AppleT8132USBXHCI, id 0x3>\n  | +-o USB2.0 Hub@00100000  <class IOUSBHostDevice, id 0x4>\n  | | +-o iPad@00140000  <class IOUSBHostDevice, id 0x5>\n  | +-o Omarchy@00200000  <class IOUSBHostDevice, id 0x6>\n";
+        assert_eq!(usb_path_macos(tree, "0x140000"), vec!["USB controller: AppleT8132USBXHCI (AppleT8132USBXHCI) at 0x0", "Hub at 0x100000: USB2.0 Hub", "Port: 0x140000"]);
+        assert_eq!(usb_path_macos(tree, "0x200000"), vec!["USB controller: AppleT8132USBXHCI (AppleT8132USBXHCI) at 0x0", "Port: 0x200000 (on the computer itself, no hub)"]);
+        assert_eq!(usb_path_macos(tree, "0x300000"), vec!["USB location: 0x300000 (not in the USB registry now)"]);
+    }
     use orchard_usb::Identity;
 
     fn device(mode: Mode, pwned: Option<&str>) -> Device {

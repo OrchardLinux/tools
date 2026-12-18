@@ -293,7 +293,13 @@ fn checks(cache: &Path) -> Vec<Check> {
         found.push(check);
     }
     if cfg!(target_os = "linux") {
-        found.push(tool("usbmuxd", "usbmuxd", "install: reaching a device running iOS on USB (Trust This Computer)"));
+        // Optional: without it orchard talks to devices running iOS itself
+        // (its own usbmux, runtime usbmux.rs), so it is never missing.
+        let mut usbmuxd = tool("usbmuxd", "usbmuxd", "install: reaching a device running iOS on USB (optional: orchard does it itself without usbmuxd)");
+        if usbmuxd.state != State::Ready {
+            usbmuxd = Check { state: State::Ready, detail: "not installed: orchard talks to devices running iOS itself".to_owned(), setup: None, ..usbmuxd };
+        }
+        found.push(usbmuxd);
         found.push(service("fwupd", "fwupd", FWUPD, running("fwupd")));
         // Orchard's USB rule tells ModemManager to leave the device alone.
         let in_the_way = running("ModemManager") && !orchard_runtime::usb_access::keeps_modemmanager_away();

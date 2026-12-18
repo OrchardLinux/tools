@@ -410,6 +410,15 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
             out.muted("Supported devices: https://github.com/OrchardLinux/orchard/blob/main/docs/compatibility.md");
             return Some((Exit::Unsupported, "unsupported-version", said.to_owned()));
         }
+        Then::PasscodeBlocksPalera1n => {
+            let said = "Turn off the passcode to use palera1n";
+            out.fail(said);
+            out.sub(orchard_flow::rules::passcode_message(device));
+            if orchard_flow::rules::helper_fit(device, orchard_flow::Helper::Dopamine) == orchard_flow::rules::Fit::Yes {
+                out.sub("Or use Dopamine, which keeps your passcode (leave out --access palera1n, or pass --dopamine).");
+            }
+            return Some((Exit::NeedsInput, "passcode", said.to_owned()));
+        }
         Then::LinuxSteps => {
             // `orchard dfu enter` on a device running Orchard Linux (a RAM
             // payload or an installed system). The boot ROM only enters DFU
@@ -1785,6 +1794,10 @@ struct Shared {
     stalled: bool,
     /// The program last said to be using the device.
     used: Option<String>,
+    /// The usbmuxd problem last said, so each change is said once.
+    usbmuxd: Option<orchard_flow::Usbmuxd>,
+    /// Its start's state last said.
+    usbmuxd_fix: Option<orchard_flow::UsbmuxdFix>,
     /// Its notice, as it stands on the terminal.
     used_notice: UsedNotice,
     /// The devices last listed for "More than one device connected".
@@ -1888,7 +1901,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1906,6 +1919,10 @@ impl Shared {
         // take (the device is off the cable) can be made again.
         if self.retry_key && typed.iter().any(|k| matches!(k, 'r' | 'R')) {
             events.push(Event::Retry);
+        }
+        // u starts usbmuxd while its notice stands.
+        if self.usbmuxd.is_some() && typed.iter().any(|k| matches!(k, 'u' | 'U')) {
+            events.push(Event::FixUsbmuxd);
         }
         events
     }
@@ -2370,6 +2387,34 @@ impl Shared {
             out.warn(orchard_flow::for_device(&format!("{name} is using your iPad")));
             out.sub(orchard_flow::for_device("Quit it if starting your iPad doesn't work: it can keep the installer from starting it."));
         }
+        // usbmuxd doesn't answer while the device runs iOS: said once per
+        // change, with the command that fixes it here.
+        if flow.usbmuxd != self.usbmuxd {
+            if let Some(problem) = &flow.usbmuxd {
+                let (head, body) = problem.text();
+                out.event(json!({"event": "needs", "action": "usbmuxd", "installed": problem.installed, "command": problem.command}));
+                out.warn(head);
+                out.sub(orchard_flow::for_device(&body));
+                if problem.command.is_some() {
+                    let what = if problem.installed { "start" } else { "install" };
+                    out.term.line(vec![s("  Press ", MUTED), s("u", BLUE), s(format!(" to {what} it now (asks for your password)"), MUTED)]);
+                }
+            } else if self.usbmuxd.is_some() {
+                out.event(json!({"event": "usbmuxd", "answers": true}));
+            }
+            self.usbmuxd = flow.usbmuxd.clone();
+        }
+        if flow.usbmuxd_fix != self.usbmuxd_fix {
+            match &flow.usbmuxd_fix {
+                Some(orchard_flow::UsbmuxdFix::Running) => out.sub("Starting usbmuxd…"),
+                Some(orchard_flow::UsbmuxdFix::Failed(why)) => {
+                    out.warn(format!("That didn't work: {why}"));
+                    out.term.line(vec![s("  Press ", MUTED), s("u", BLUE), s(" to try again", MUTED)]);
+                }
+                None => {}
+            }
+            self.usbmuxd_fix = flow.usbmuxd_fix.clone();
+        }
         // The guided run's phases, one event per change.
         match flow.state.recovery() {
             Some(run) if self.phase_said.as_ref() != Some(&run.phase) => {
@@ -2392,7 +2437,7 @@ impl Shared {
                     self.waiting = Waiting::new();
                     self.unresponsive_said = false;
                 }
-                if flow.unresponsive && !self.unresponsive_said {
+                if flow.unresponsive && flow.usbmuxd.is_none() && !self.unresponsive_said {
                     self.unresponsive_said = true;
                     out.event(json!({"event": "needs", "action": "replug"}));
                     out.warn(orchard_runtime::usbmux::unresponsive_text());
@@ -2742,6 +2787,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // The ramdisk route's split: whether the run is on that route, and when
     // its first Ctrl-C was said.
     let mut ramdisk_route = false;
+    let mut ramdisk_device: Option<String> = None;
     let mut resize_warned: Option<Instant> = None;
     let mut disk_asked = false;
     let mut disk_said = false;
@@ -2776,7 +2822,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             match pressed {
                 ResizeInterrupt::Warn => {
                     resize_warned = Some(Instant::now());
-                    out.warn(orchard_flow::for_device(&format!("The storage is being resized. Ctrl-C again within {} seconds quits; the resize goes on on your iPad either way.", RESIZE_QUIT.as_secs())));
+                    out.warn(orchard_flow::for_device(&format!("iPadOS is being resized. Press Ctrl-C again within {} seconds to cancel the resize and end the installer: iPadOS is put back as it was, and your iPad restarts.", RESIZE_QUIT.as_secs())));
                 }
                 // A press that came just now stays: it is the second one.
                 ResizeInterrupt::Forget if INTERRUPTS.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => resize_warned = None,
@@ -2789,6 +2835,22 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.warn(orchard_flow::for_device("Wait until it's done: your iPad is working on it. Ctrl-C again quits anyway."));
                 }
             } else {
+                // The ramdisk route's resize: the second Ctrl-C cancels it.
+                // APFS puts iPadOS back as it was, and the device restarts.
+                if resizing {
+                    out.term.live(None);
+                    out.warn(orchard_flow::for_device("Cancelling the resize"));
+                    let cache = orchard_cache::store::Store::open(global.cache.as_deref()).map(|s| s.dir().to_owned());
+                    let cancelled = match (&ramdisk_device, cache) {
+                        (Some(ecid), Ok(cache)) => orchard_runtime::ramdisk_access::cancel(std::path::Path::new(orchard_runtime::usbmux::SOCKET), &cache, ecid, Duration::from_secs(90)),
+                        _ => Ok(false),
+                    };
+                    match cancelled {
+                        Ok(true) => out.muted(orchard_flow::for_device("The resize was cancelled. iPadOS is as it was; your iPad restarts.")),
+                        Ok(false) => out.fail(orchard_flow::for_device("Your iPad wasn't found to cancel the resize: it goes on by itself")),
+                        Err(e) => out.fail(format!("{}: {e}", orchard_flow::for_device("The resize couldn't be cancelled and goes on on your iPad"))),
+                    }
+                }
                 // Leaves a temporary iPadOS by restarting the iPad, as the window does.
                 send(Event::Quit);
                 std::thread::sleep(Duration::from_secs(2));
@@ -2857,6 +2919,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             Next::Go { first } => first,
         };
         ramdisk_route = flow.helper() == Some(orchard_flow::Helper::Ramdisk);
+        ramdisk_device = flow.state.device().map(|d| d.id.0.clone()).or(ramdisk_device);
         // Renamed: the iPad restarts without the snapshot (T.3j); the round
         // into DFU mode and the start follow as usual.
         if snapshot_busy == Some(false) && !matches!(flow.state, State::ChooseSplit { .. }) && !renamed_said {
@@ -4832,7 +4895,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "install", "omarchy-a"]).unwrap();
         let mut shared = Shared::new(App::Installer, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let account = Flow { state: State::CreateAccount { device: device.clone(), account: Account::default(), env: None, erase_approved: false, slow: false }, ..Flow::new() };
         shared.see(&mut out, &account);
         out.term.open_prompt(vec![s("  Password           ", SUB)], true);
@@ -4868,7 +4931,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         let mut shared = Shared::new(App::Launcher, 900, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "n71".into(), name: "iPhone 6s".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "n71".into(), name: "iPhone 6s".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let found = Flow { state: State::Found { device, mode: UsbMode::Normal, confirm_skip: false, restart: false }, ..Flow::new() };
         let refusal = "the device at 3-3 is in use by another orchard (pid 3810109: orchard launch)\nwait for it to finish, or stop it";
         let refused = orchard_flow::step(App::Launcher, found, Event::LockRefused(Some(refusal.into()))).0;
@@ -4887,7 +4950,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "dfu", "enter"]).unwrap();
         let mut shared = Shared::new(App::Launcher, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let round = Flow {
             state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false, started: false },
             ..Flow::new()
@@ -4911,7 +4974,7 @@ mod tests {
     #[test]
     fn a_round_in_ios_waits_for_enter_and_takes_dfu_mode_by_hand_meanwhile() {
         use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
         let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }, ..Flow::new() };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         // At a terminal: the DFU steps, and Enter restarts it; nothing before.
@@ -5270,6 +5333,8 @@ channels = [{ name = "stable" }]
             os: OsVersion::Unknown,
             routes: Routes::default(),
             arm: false,
+            a11: false,
+            passcode: None,
         };
         let options = FlowOptions { stop_in_dfu: true, ..Default::default() };
         // The install system: Orchard doesn't restart it, the buttons do.
@@ -5282,6 +5347,45 @@ channels = [{ name = "stable" }]
         assert!(shown.contains("DFU mode"), "{shown:?}");
         assert!(shown.contains("Hold Home and Power together"), "{shown:?}");
         assert!(!shown.contains("shut down Linux"), "{shown:?}");
+    }
+
+    #[test]
+    fn a11_passcode_blocks_palera1n_in_cli_with_ios16_and_dopamine_guidance() {
+        use orchard_flow::rules::{found, Next, Options as FlowOptions};
+        use orchard_flow::{Access, Device, DeviceId, Helper, Model, OsVersion, Routes, Start, Support, Version};
+        let v = |s: &str| Version::parse(s).unwrap();
+        let device = Device {
+            id: DeviceId("1".into()),
+            board: "d221".into(),
+            name: "iPhone X".into(),
+            model: Model::IphoneNoHome,
+            sequence: Sequence::VolumeSequence,
+            support: Support::Supported,
+            os: OsVersion::Exact(v("16.7.10")),
+            routes: Routes {
+                access: vec![
+                    Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+                    Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
+                ],
+                boot: vec![Start::Ibss, Start::Palera1n],
+                kdfu: false,
+            },
+            arm: false,
+            a11: true,
+            passcode: Some(true),
+        };
+        let options = FlowOptions { helper: Some(Helper::Palera1n), ..Default::default() };
+        let view = found(App::Installer, &options, &device, UsbMode::Normal, false);
+        assert_eq!(view.next, Next::PasscodeBlocksPalera1n);
+        assert!(!view.can_continue);
+        let screen = Screen::default();
+        let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+        let stopped = found_stop(&mut out, &device, UsbMode::Normal, &view, 30);
+        assert!(matches!(stopped, Some((Exit::NeedsInput, "passcode", _))));
+        let shown = screen.take();
+        assert!(shown.contains("Face ID / Touch ID & Passcode"), "{shown:?}");
+        assert!(shown.contains("since the last restore"), "{shown:?}");
+        assert!(shown.contains("--dopamine"), "{shown:?}");
     }
 
     #[test]
@@ -5311,6 +5415,8 @@ channels = [{ name = "stable" }]
             os: orchard_flow::OsVersion::Unknown,
             routes: orchard_flow::Routes::default(),
             arm: false,
+            a11: false,
+            passcode: None,
         };
         Run { device, phase }
     }

@@ -14,7 +14,8 @@
 # ~/.local/bin (ORCHARD_BIN names another directory) goes on PATH for new
 # terminals (one line in the shell's startup file); on Linux,
 # `orchard setup --ask` then offers what this computer lacks for installing
-# (usbmuxd; in WSL usbipd-win; the window's libraries), asking first.
+# (in WSL usbipd-win; the window's libraries), asking first. usbmuxd is not
+# needed: without it Orchard talks to devices running iOS itself.
 # `orchard update` replaces it later, and the app updates itself.
 #   sh -s -- --dev              the newest build of main instead of the release
 #   sh -s -- --cli              the command line on its own
@@ -273,7 +274,7 @@ old=${XDG_CACHE_HOME:-$HOME/.cache}/orchard/tooling
 # What installing on a device needs from this computer, offered before the
 # first install (asks on the terminal; never fails this script).
 if [ "$os" = Linux ] && "$bin/orchard" setup --help 2>/dev/null | grep -q -- --ask; then
-    needs="usbmuxd usbipd"
+    needs="usbipd"
     [ -n "$cli" ] || needs="$needs window"
     # shellcheck disable=SC2086
     "$bin/orchard" setup --ask $needs || true
@@ -297,11 +298,26 @@ case "$os:$cli" in
         open "$apps/Orchard.app" --args app "$@"
         say "$opens" ;;
     Linux:)
-        # Detached: the window stays when this terminal closes.
+        # Detached: the window stays when this terminal closes. What it says
+        # goes to a file, and a window that ends at once with an error says
+        # why here (a missing library, no graphics driver) instead of nothing.
+        out=${XDG_CACHE_HOME:-$HOME/.cache}/orchard/logs/window-start.log
+        mkdir -p "$(dirname "$out")"
         if command -v setsid >/dev/null 2>&1; then
-            (setsid "$bin/orchard" app "$@" </dev/null >/dev/null 2>&1 &)
+            setsid "$bin/orchard" app "$@" </dev/null >"$out" 2>&1 &
         else
-            (nohup "$bin/orchard" app "$@" </dev/null >/dev/null 2>&1 &)
+            nohup "$bin/orchard" app "$@" </dev/null >"$out" 2>&1 &
+        fi
+        pid=$!
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+        status=0
+        kill -0 "$pid" 2>/dev/null || wait "$pid" || status=$?
+        if [ "$status" -ne 0 ]; then
+            say "Orchard's window did not open (exit status $status). What it said:" >&2
+            tail -n 20 "$out" >&2
+            say "All of it is in $out. The same install works in this terminal: orchard install ${system:-NAME}" >&2
+            exit 1
         fi
         say "$opens" ;;
     *)

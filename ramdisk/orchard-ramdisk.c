@@ -64,6 +64,9 @@ extern int launch_activate_socket(const char *name, int **fds, size_t *count);
 static const char *base = "";
 static const char *self_path = SELF;
 static char log_path[64] = "/mnt10/orchard.log", ram_bin[64] = "/mnt10/bin", ram_dir[64] = "/mnt10", ram_toybox[64] = "/mnt10/bin/toybox";
+// Why the folder in RAM takes no files (an errno), 0 when it does: every
+// connection says it in its hello, since nothing works without the folder.
+static int ram_refused;
 
 static const char APFS_TYPE[] = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 // The Linux partition types, as resize-apfs counts them (Partition.isLinux;
@@ -1267,55 +1270,80 @@ static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int n
     return 0;
 }
 
-// Where the next shrink step ends: the container is cut back from `at`
-// towards `target` by as much as holds about `quantum` bytes in use, which
-// is what a step has to move and so what its time goes by. An empty stretch
-// costs nothing and is cut in one step however long; a full one takes a
-// step per 128 MiB chunk at most. From the space manager inspect() read
-// last (its chunk counts; no bitmap is read). Without them: `quantum` of
-// the container at a time.
-static long long shrink_step(long long at, long long target, long long quantum) {
+// How far a shrink is, read from the disk while Apple's resize call runs.
+//
+// APFS reports nothing through the call, but it writes a checkpoint every
+// second or two as it works, and each one says where it is (measured on
+// macOS's APFS, 2026-12-18, a second process reading the disk during one
+// call):
+// - the container's superblock names the range being cut off
+//   (nx_blocked_out_prange) from the first checkpoint of the shrink to the
+//   last; before and after it is empty. The container's size itself only
+//   changes in the last one;
+// - the space manager's free count falls as the blocks in that range are
+//   moved below it, a 128 MiB chunk at a time.
+// So what is to move is what is in use inside the range when it first
+// appears (counted in the allocation bitmaps, which are current then), and
+// what is moved is how far the free count has fallen since.
+typedef struct {
+    uint64_t range_start, range_count;  // 0, 0: no shrink is under way
+    uint64_t free_at_start, to_move;    // blocks
+} shrink_watch;
+
+// The blocks in use from `start` on, by the allocation bitmaps of the space
+// manager inspect() read last. -1 where they can't be read.
+static int64_t used_from(uint64_t start) {
     const uint8_t *sm = space_manager;
     uint32_t block = space_block;
-    long long plain = at - quantum > target ? at - quantum : target;
-    if (!block) return plain;
-    uint64_t per_chunk = le32(sm + 36);
+    if (!block) return -1;
     uint32_t cib_count = le32(sm + 64), cab_count = le32(sm + 68), addr_offset = le32(sm + 80);
-    if (cab_count || !cib_count || !per_chunk || addr_offset + 8ull * cib_count > block) return plain;
-    uint64_t chunks = ((uint64_t)at / block + per_chunk - 1) / per_chunk;
-    if (!chunks || chunks > (1u << 22)) return plain;
-    uint32_t *used = calloc(chunks, sizeof *used);
-    int fd = open(storage_path, O_RDONLY), ok = used && fd >= 0;
-    static uint8_t cib[65536];
-    for (uint32_t c = 0; ok && c < cib_count; c++) {
-        uint64_t where = le64(sm + addr_offset + 8ull * c);
-        if (readat(fd, cib, block, container_base + where * block) || !apfs_valid(cib, block)) { ok = 0; break; }
+    if (cab_count || !cib_count || addr_offset + 8ull * cib_count > block) return -1;
+    int fd = open(storage_path, O_RDONLY);
+    if (fd < 0) return -1;
+    static uint8_t cib[65536], bitmap[65536];
+    int64_t used = 0;
+    for (uint32_t c = 0; c < cib_count; c++) {
+        uint64_t at = le64(sm + addr_offset + 8ull * c);
+        if (readat(fd, cib, block, container_base + at * block) || !apfs_valid(cib, block)) { close(fd); return -1; }
         uint32_t infos = le32(cib + 36);
         for (uint32_t i = 0; i < infos && 40 + 32ull * (i + 1) <= block; i++) {
             const uint8_t *ci = cib + 40 + 32 * i;
-            uint64_t index = le64(ci + 8) / per_chunk;
+            uint64_t first = le64(ci + 8), bitmap_at = le64(ci + 24);
             uint32_t n = le32(ci + 16), free_ = le32(ci + 20);
-            if (index < chunks && free_ <= n) used[index] = n - free_;
+            if (first + n <= start || free_ >= n) continue;
+            // A chunk wholly in use has no bitmap; one wholly inside the
+            // range is counted by its free count.
+            if (first >= start) { used += n - free_; continue; }
+            if (!bitmap_at) { used += (int64_t)(first + n - start); continue; }
+            if (readat(fd, bitmap, block, container_base + bitmap_at * block)) { close(fd); return -1; }
+            for (uint64_t k = start - first; k < n; k++) used += bitmap[k / 8] >> (k % 8) & 1;
         }
     }
-    if (fd >= 0) close(fd);
-    long long next = plain;
-    if (ok) {
-        long long moved = 0;
-        uint64_t first = (uint64_t)target / block / per_chunk, i = chunks;
-        // Down from the end, chunk by chunk, while the step stays within the quantum.
-        while (i > first) {
-            long long here = (long long)used[i - 1] * block;
-            if (moved && moved + here > quantum) break;
-            moved += here;
-            i--;
-        }
-        next = (long long)(i * per_chunk * block);
-        if (next < target) next = target;
-        if (next >= at) next = plain;
+    close(fd);
+    return used;
+}
+
+// One look at the disk: the fraction of the shrink that is done, 0 to 1, or
+// -1 while the disk shows none (not begun, over, or not readable just now:
+// a checkpoint caught half written fails its checksum and is tried again).
+static double shrink_fraction(shrink_watch *w) {
+    static layout l;
+    if (inspect(&l, 0)) return -1;
+    uint64_t start = le64(nx_super + 1240), count = le64(nx_super + 1248), free_now = le64(space_manager + 72);
+    if (!count) { w->range_count = 0; return -1; }
+    if (w->range_start != start || w->range_count != count) {
+        int64_t used = used_from(start);
+        if (used < 0) return -1;
+        w->range_start = start;
+        w->range_count = count;
+        w->free_at_start = free_now;
+        w->to_move = (uint64_t)used;
+        say("shrink: the range from block %llu (%llu blocks) is being cut off; %lld MiB in it to move", (unsigned long long)start,
+            (unsigned long long)count, (long long)(w->to_move * space_block >> 20));
     }
-    free(used);
-    return next;
+    if (!w->to_move) return 1;
+    double done = free_now < w->free_at_start ? (double)(w->free_at_start - free_now) / (double)w->to_move : 0;
+    return done > 1 ? 1 : done;
 }
 
 // The split itself, in its own process.
@@ -1325,6 +1353,9 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd >= 0) { write(fd, pid, (size_t)snprintf(pid, sizeof pid, "%d", getpid())); close(fd); }
     long long before = l->capacity;
+    char stale[96];
+    operation_path(stale, sizeof stale, "cancelled");
+    unlink(stale);
     operation_write("running", NULL, bytes, before, before);
     const part *a = &l->parts[l->apfs];
     static layout now;
@@ -1335,37 +1366,65 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
         snprintf(bsd, sizeof bsd, "%ss%d", disk, a->index);
         void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
         int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
-        // In steps, only so that there is progress to report: APFS says
-        // nothing while a call runs, and a resize takes half a minute or
-        // five hours, by how much lies in the part that is cut off. A bar
-        // that stands still for hours is worse than a somewhat slower
-        // resize. (The companion's engine keeps its steps small for iOS's
-        // watchdog; no such thing runs here.) A step is as much of the
-        // container as holds 1 GiB in use (shrink_step): steps then take
-        // about the same time each, an empty stretch goes in one call, and
-        // what the calls themselves cost stays small against what they
-        // move. Each call is a complete resize of its own: the container is
-        // whole after every one, and an interruption costs one step.
-        const long long quantum = 1ll << 30;
-        long long at = before;
-        while (at > bytes) {
-            long long next = shrink_step(at, bytes, quantum);
-            next -= next % 4096;
-            if (next < bytes || next >= at) next = bytes;
-            struct timespec t0, t1;
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            int status = fn ? fn(bsd, (uint64_t)next) : ENOSYS;
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
-            say("APFSContainerResize(%s, %lld) from %lld: %d, %.1f s for %lld MiB", bsd, next, at, status, took, (at - next) >> 20);
-            if (inspect(&now, 0) || now.capacity != next) {
-                // Nothing is half done: APFS either shrank the container or left it.
-                snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
-                operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : at);
-                return;
+        // One call for the whole shrink: nothing here watches a clock, as
+        // iOS's watchdog does the app, so there is no reason for steps, and
+        // every step costs time. The progress is APFS's own: a process
+        // beside the call asks it (APFSContainerGetResizeProgress, a percent;
+        // in the restore ramdisks of iOS 12, 15 and 17 alike) and writes it
+        // where the installer reads it, as the container's size on the way
+        // from where it was to where it goes. Where APFS doesn't answer,
+        // the disk says how far it is (shrink_fraction).
+        int (*asked)(const char *, uint32_t *) = apfs ? (int (*)(const char *, uint32_t *))dlsym(apfs, "APFSContainerGetResizeProgress") : NULL;
+        pid_t watcher = fork();
+        if (watcher == 0) {
+            shrink_watch w = {0};
+            double last = -1;
+            int refused = 0, told = 0;
+            for (;;) {
+                usleep(500000);
+                double done = -1;
+                uint32_t percent = 0;
+                if (asked && refused < 6) {
+                    int status = asked(bsd, &percent);
+                    if (!status && percent <= 100) {
+                        done = percent / 100.0;
+                        refused = 0;
+                    } else if (++refused == 6) {
+                        say("shrink: APFS gives no progress (status %d); reading it from the disk", status);
+                    }
+                }
+                if (!told && (done >= 0 || !asked || refused >= 6)) {
+                    told = 1;
+                    say("shrink: progress from %s", done >= 0 ? "APFS" : "the disk");
+                }
+                if (done < 0 && (!asked || refused >= 6)) done = shrink_fraction(&w);
+                if (done < 0 || done == last) continue;
+                last = done;
+                long long shown = before - (long long)((double)(before - bytes) * done);
+                shown -= shown % 4096;
+                // The size itself is the call's to report, at its end.
+                if (shown <= bytes) shown = bytes + 4096;
+                operation_write("running", NULL, bytes, before, shown);
             }
-            at = next;
-            if (at > bytes) operation_write("running", NULL, bytes, before, at);
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if (watcher > 0) {
+            kill(watcher, SIGKILL);
+            usleep(200000);
+        }
+        say("APFSContainerResize(%s, %lld) from %lld: %d, %.1f s for %lld MiB", bsd, (long long)bytes, before, status,
+            (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9, (before - (long long)bytes) >> 20);
+        if (inspect(&now, 0) || now.capacity != bytes) {
+            // Nothing is half done: APFS either shrank the container or left it.
+            char mark[96];
+            operation_path(mark, sizeof mark, "cancelled");
+            if (!unlink(mark)) snprintf(why, sizeof why, "The resize was cancelled. iOS has its %lld bytes as before.", (long long)now.capacity);
+            else snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
+            operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : before);
+            return;
         }
     }
 #else
@@ -1536,7 +1595,9 @@ static void serve(int fd) {
             char id[32], dev[32];
             ecid(id, sizeof id);
             machine(dev, sizeof dev);
-            putf(&b, "{\"ok\":{\"protocol\":1,\"ecid\":\"%s\",\"machine\":\"%s\"}}", id, dev);
+            putf(&b, "{\"ok\":{\"protocol\":1,\"ecid\":\"%s\",\"machine\":\"%s\"", id, dev);
+            if (ram_refused) putf(&b, ",\"ramError\":\"%s: %s\"", ram_bin, strerror(ram_refused));
+            puts_(&b, "}}");
             say("hello from the computer (%s, ecid %s)", dev, id);
             answer(fd, &b);
         } else if (!strcmp(name, "ping")) {
@@ -1624,8 +1685,11 @@ static void serve(int fd) {
                 uint8_t *bytes = malloc(strlen(data));
                 size_t n = b64_get(data + 1, bytes);
                 int f = open(path, O_WRONLY | O_CREAT | (boolean(line, "append") ? O_APPEND : O_TRUNC), (mode_t)number(line, "mode", 0644));
-                if (f < 0 || write(f, bytes, n) != (ssize_t)n) fail(fd, strerror(errno));
-                else {
+                if (f < 0 || write(f, bytes, n) != (ssize_t)n) {
+                    char why[1200];
+                    snprintf(why, sizeof why, "%s: %s", path, strerror(errno));
+                    fail(fd, why);
+                } else {
                     fchmod(f, (mode_t)number(line, "mode", 0644));
                     puts_(&b, "{\"ok\":{}}");
                     answer(fd, &b);
@@ -1656,17 +1720,43 @@ static void serve(int fd) {
                 free(bytes);
             }
 #ifndef ORCHARD_SLOT
-        } else if (!strcmp(name, "step")) {
-            // {"step": {"target": N}}: where the first step of a shrink to N
-            // would end; changes nothing.
+#ifndef ORCHARD_TEST
+        } else if (!strcmp(name, "cancel")) {
+            // {"cancel": {}}: asks APFS to give up the shrink that runs
+            // (APFSCancelContainerResize). APFS then puts the container back
+            // as it was and the resize call ends with an error (on macOS's
+            // APFS, 2026-12-18: the size and the files as before, and a
+            // later shrink runs normally). Nothing to cancel is no error.
             static layout l;
-            long long target = number(line, "target", -1);
             if (inspect(&l, 0)) fail(fd, l.issue);
-            else if (target <= 0 || target >= l.capacity) fail(fd, "step takes a target below the container's size");
             else {
-                putf(&b, "{\"ok\":{\"from\":%lld,\"next\":%lld}}", (long long)l.capacity, shrink_step(l.capacity, target, 1ll << 30));
-                answer(fd, &b);
+                char bsd[32], mark[96];
+                snprintf(bsd, sizeof bsd, "%ss%d", disk, l.parts[l.apfs].index);
+                void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+                int (*fn)(const char *) = apfs ? (int (*)(const char *))dlsym(apfs, "APFSCancelContainerResize") : NULL;
+                // For the split's process: its call ending now is the person's doing.
+                operation_path(mark, sizeof mark, "cancelled");
+                close(open(mark, O_WRONLY | O_CREAT | O_TRUNC, 0600));
+                int status = fn ? fn(bsd) : ENOSYS;
+                say("APFSCancelContainerResize(%s): %d", bsd, status);
+                if (status) unlink(mark);
+                if (status) fail(fd, "iOS's APFS did not take the cancel.");
+                else {
+                    puts_(&b, "{\"ok\":{}}");
+                    answer(fd, &b);
+                }
             }
+#endif
+        } else if (!strcmp(name, "progress")) {
+            // {"progress": {}}: what the disk says of a shrink under way;
+            // changes nothing. Each connection keeps its own baseline, so
+            // ask on one connection from before the shrink on.
+            static shrink_watch w;
+            double done = shrink_fraction(&w);
+            putf(&b, "{\"ok\":{\"fraction\":%.4f,\"rangeStart\":%llu,\"rangeBlocks\":%llu,\"toMoveBlocks\":%llu,\"freeBlocks\":%llu}}", done,
+                 (unsigned long long)w.range_start, (unsigned long long)w.range_count, (unsigned long long)w.to_move,
+                 (unsigned long long)le64(space_manager + 72));
+            answer(fd, &b);
         } else if (!strcmp(name, "volumes")) {
             // {"volumes": {}}: every APFS volume the kernel has and what the
             // disk says of the container's; changes nothing.
@@ -1954,9 +2044,15 @@ int main(int argc, char **argv) {
         // No tmpfs (iOS 12's ramdisk): the ramdisk itself is in RAM, so its
         // own folder does, once the root takes writes.
         const char *writable[] = {"/sbin/mount", "-u", "-w", "/", NULL};
-        say("the ramdisk's root writable instead: %s", run(writable, 30) == 0 ? "yes" : "no");
+        run(writable, 30);
+        // What the kernel says of the root now (the tool's status is lost
+        // where the kernel reaps children).
+        struct statfs root;
+        if (!statfs("/", &root)) say("the ramdisk's root (%s on %s) takes writes instead: %s", root.f_fstypename, root.f_mntfromname, root.f_flags & MNT_RDONLY ? "no" : "yes");
     }
-    mkdir(ram_bin, 0755);
+    if (mkdir(ram_bin, 0755) && errno != EEXIST) ram_refused = errno;
+    else if (access(ram_bin, W_OK)) ram_refused = errno;
+    say("%s: %s", ram_bin, ram_refused ? strerror(ram_refused) : "takes files");
 #endif
     int *fds = NULL;
     size_t count = 0;

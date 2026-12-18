@@ -115,25 +115,6 @@ orchard --json install NAME --yes --no-ssh \
     --password-file pw --pin-file pin --wait 600
 ```
 
-## A preview of the next release
-
-Every merge to main publishes the `dev` build: Orchard, the app (on macOS one
-for Apple silicon and one for Intel Macs), and the command line on its own,
-everything a release carries; what a merge didn't change is taken from the
-dev build before it instead of built again. The next release is
-that dev build, promoted: the same files with only the version written in.
-To try it before it is one, this installs the dev build app, which then opens
-to install the newest Omarchy A release:
-
-```sh
-curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/dev/install.sh sh
-```
-
-`--cli` after `sh -s --` installs the dev build command line on its own and
-installs in the terminal instead. `orchard update` (without `--dev`)
-later returns to the release, as the window does at its next start once a
-newer release is out.
-
 ## Finding the device
 
 - **Nothing is connected**: the run asks for the device and waits.
@@ -501,6 +482,8 @@ device still running the resize helper is restarted first. Exit status 8.
 
 On the ramdisk route, while the storage is resized, the first press says so
 and a second one within 5 seconds ends the run; after that a press is a
-first one again. The resize goes on on the device either way.
+first one again. The second press cancels the resize: APFS puts iPadOS back
+at the size it had, and the device restarts. A lost cable or a closed
+terminal doesn't stop the resize.
 
 Events and exit statuses: [reference.md](reference.md#install-and-launch).
