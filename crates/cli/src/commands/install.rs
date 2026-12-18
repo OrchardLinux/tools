@@ -2766,6 +2766,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // The ramdisk route's split: whether the run is on that route, and when
     // its first Ctrl-C was said.
     let mut ramdisk_route = false;
+    let mut ramdisk_device: Option<String> = None;
     let mut resize_warned: Option<Instant> = None;
     let mut disk_asked = false;
     let mut disk_said = false;
@@ -2800,7 +2801,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             match pressed {
                 ResizeInterrupt::Warn => {
                     resize_warned = Some(Instant::now());
-                    out.warn(orchard_flow::for_device(&format!("The storage is being resized. Ctrl-C again within {} seconds quits; the resize goes on on your iPad either way.", RESIZE_QUIT.as_secs())));
+                    out.warn(orchard_flow::for_device(&format!("iPadOS is being resized. Press Ctrl-C again within {} seconds to cancel the resize and end the installer: iPadOS is put back as it was, and your iPad restarts.", RESIZE_QUIT.as_secs())));
                 }
                 // A press that came just now stays: it is the second one.
                 ResizeInterrupt::Forget if INTERRUPTS.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => resize_warned = None,
@@ -2813,6 +2814,22 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.warn(orchard_flow::for_device("Wait until it's done: your iPad is working on it. Ctrl-C again quits anyway."));
                 }
             } else {
+                // The ramdisk route's resize: the second Ctrl-C cancels it.
+                // APFS puts iPadOS back as it was, and the device restarts.
+                if resizing {
+                    out.term.live(None);
+                    out.warn(orchard_flow::for_device("Cancelling the resize"));
+                    let cache = orchard_cache::store::Store::open(global.cache.as_deref()).map(|s| s.dir().to_owned());
+                    let cancelled = match (&ramdisk_device, cache) {
+                        (Some(ecid), Ok(cache)) => orchard_runtime::ramdisk_access::cancel(std::path::Path::new(orchard_runtime::usbmux::SOCKET), &cache, ecid, Duration::from_secs(90)),
+                        _ => Ok(false),
+                    };
+                    match cancelled {
+                        Ok(true) => out.muted(orchard_flow::for_device("The resize was cancelled. iPadOS is as it was; your iPad restarts.")),
+                        Ok(false) => out.fail(orchard_flow::for_device("Your iPad wasn't found to cancel the resize: it goes on by itself")),
+                        Err(e) => out.fail(format!("{}: {e}", orchard_flow::for_device("The resize couldn't be cancelled and goes on on your iPad"))),
+                    }
+                }
                 // Leaves a temporary iPadOS by restarting the iPad, as the window does.
                 send(Event::Quit);
                 std::thread::sleep(Duration::from_secs(2));
@@ -2881,6 +2898,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             Next::Go { first } => first,
         };
         ramdisk_route = flow.helper() == Some(orchard_flow::Helper::Ramdisk);
+        ramdisk_device = flow.state.device().map(|d| d.id.0.clone()).or(ramdisk_device);
         // Renamed: the iPad restarts without the snapshot (T.3j); the round
         // into DFU mode and the start follow as usual.
         if snapshot_busy == Some(false) && !matches!(flow.state, State::ChooseSplit { .. }) && !renamed_said {
