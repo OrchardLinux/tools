@@ -2786,7 +2786,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             match pressed {
                 ResizeInterrupt::Warn => {
                     resize_warned = Some(Instant::now());
-                    out.warn(orchard_flow::for_device(&format!("The storage is being resized. Ctrl-C again within {} seconds cancels it: iPadOS is put back as it was, and your iPad restarts.", RESIZE_QUIT.as_secs())));
+                    out.warn(orchard_flow::for_device(&format!("iPadOS is being resized. Press Ctrl-C again within {} seconds to cancel the resize and end the installer: iPadOS is put back as it was, and your iPad restarts.", RESIZE_QUIT.as_secs())));
                 }
                 // A press that came just now stays: it is the second one.
                 ResizeInterrupt::Forget if INTERRUPTS.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => resize_warned = None,

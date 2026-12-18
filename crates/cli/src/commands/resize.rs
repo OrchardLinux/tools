@@ -440,7 +440,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             1 if !warned => {
                 warned = true;
                 eprintln!();
-                say("The storage is being resized. Press Ctrl-C again to cancel it: iOS is put back as it was, and the device restarts.");
+                say("iOS is being resized. Press Ctrl-C again to cancel the resize and end orchard resize: iOS is put back as it was, and the device restarts.");
             }
             1 => {}
             // The second press cancels: APFS gives the shrink up and puts
