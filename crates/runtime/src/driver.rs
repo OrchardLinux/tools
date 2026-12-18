@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+/// How long udev may take to start usbmuxd for a device running iOS.
+const MUXD_GRACE: Duration = Duration::from_secs(5);
+
 /// How long a device in normal mode may go unanswered after it is plugged
 /// in before it counts as not responding: ORCHARD_UNRESPONSIVE_SECONDS, else 10.
 fn unresponsive_after() -> Duration {
@@ -840,6 +843,11 @@ impl<O: Observer> Driver<O> {
         let (using_tx, using_rx) = mpsc::channel::<Option<(u32, String)>>();
         let mut using_next = Instant::now();
         let mut using_asked = false;
+        // usbmuxd while a device running iOS is on USB: since when one is,
+        // when it was last asked, and what the flow was told.
+        let mut ios_since: Option<Instant> = None;
+        let mut muxd_next = Instant::now();
+        let mut muxd_said: Option<orchard_flow::Usbmuxd> = None;
         loop {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
@@ -926,6 +934,27 @@ impl<O: Observer> Driver<O> {
                         if silent != unresponsive {
                             unresponsive = silent;
                             flow = self.feed(flow, Event::Unresponsive(silent));
+                        }
+                        // usbmuxd: udev starts it when a device running iOS
+                        // arrives, so it is asked once one has been there for
+                        // MUXD_GRACE; with none on USB it isn't needed.
+                        let ios_here = devices.iter().any(|d| d.mode == orchard_usb::Mode::Normal);
+                        ios_since = if ios_here { ios_since.or(Some(Instant::now())) } else { None };
+                        if Instant::now() >= muxd_next {
+                            muxd_next = Instant::now() + Duration::from_secs(1);
+                            let now = match ios_since {
+                                Some(since) if since.elapsed() >= MUXD_GRACE => crate::usbmux::problem().map(|p| orchard_flow::Usbmuxd { installed: p.installed, command: p.command }),
+                                _ => None,
+                            };
+                            if now != muxd_said {
+                                match &now {
+                                    Some(p) => eprintln!("{} usbmuxd: a device running iOS is on USB, and usbmuxd {}{}", crate::install::stamp(), if p.installed { "doesn't answer" } else { "isn't installed" }, p.command.as_ref().map_or_else(String::new, |c| format!(" (fix: {c})"))),
+                                    None if muxd_said.is_some() => eprintln!("{} usbmuxd: answers again", crate::install::stamp()),
+                                    None => {}
+                                }
+                                muxd_said = now.clone();
+                                flow = self.feed(flow, Event::Usbmuxd(now));
+                            }
                         }
                         // With one device named, the flow hears of no other.
                         // A device that does not tell its ECID (the installed
