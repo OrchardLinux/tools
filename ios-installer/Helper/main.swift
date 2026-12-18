@@ -221,8 +221,8 @@ do {
         }
         close(gate)
         // The engine wrote its journal before releasing this worker; the copy
-        // follows it before the APFS call, which may freeze the device, and the
-        // disk settles. Its line is logged after the call: the log is on that disk.
+        // follows it before the APFS call, which may freeze the device, and is
+        // written out. Its line is logged after the call: the log is on that disk.
         let settled = SplitCopy.beforeCall(journal: stateDirectory)
         do {
             try DeviceWorker.runFile(URL(fileURLWithPath: job))

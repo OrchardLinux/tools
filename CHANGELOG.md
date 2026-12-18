@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- Making room for Linux no longer waits before each resize step for iOS to
+  stop writing to the disk. On a busy device that wait took up to 10
+  minutes per step, so a split could take many hours, and on iOS 12 it
+  crashed the storage helper (Resize APFS 0.6.4).
 - On Linux, starts from DFU mode work on computers where an iPad came
   back from the exploit with a garbled USB descriptor and then restarted
   into recovery mode (seen on A7 iPads, orchard#934): Orchard's USB rule
