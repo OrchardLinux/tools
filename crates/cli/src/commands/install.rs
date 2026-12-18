@@ -1796,6 +1796,8 @@ struct Shared {
     used: Option<String>,
     /// The usbmuxd problem last said, so each change is said once.
     usbmuxd: Option<orchard_flow::Usbmuxd>,
+    /// Its start's state last said.
+    usbmuxd_fix: Option<orchard_flow::UsbmuxdFix>,
     /// Its notice, as it stands on the terminal.
     used_notice: UsedNotice,
     /// The devices last listed for "More than one device connected".
@@ -1899,7 +1901,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1917,6 +1919,10 @@ impl Shared {
         // take (the device is off the cable) can be made again.
         if self.retry_key && typed.iter().any(|k| matches!(k, 'r' | 'R')) {
             events.push(Event::Retry);
+        }
+        // u starts usbmuxd while its notice stands.
+        if self.usbmuxd.is_some() && typed.iter().any(|k| matches!(k, 'u' | 'U')) {
+            events.push(Event::FixUsbmuxd);
         }
         events
     }
@@ -2389,10 +2395,25 @@ impl Shared {
                 out.event(json!({"event": "needs", "action": "usbmuxd", "installed": problem.installed, "command": problem.command}));
                 out.warn(head);
                 out.sub(orchard_flow::for_device(&body));
+                if problem.command.is_some() {
+                    let what = if problem.installed { "start" } else { "install" };
+                    out.term.line(vec![s("  Press ", MUTED), s("u", BLUE), s(format!(" to {what} it now (asks for your password)"), MUTED)]);
+                }
             } else if self.usbmuxd.is_some() {
                 out.event(json!({"event": "usbmuxd", "answers": true}));
             }
             self.usbmuxd = flow.usbmuxd.clone();
+        }
+        if flow.usbmuxd_fix != self.usbmuxd_fix {
+            match &flow.usbmuxd_fix {
+                Some(orchard_flow::UsbmuxdFix::Running) => out.sub("Starting usbmuxd…"),
+                Some(orchard_flow::UsbmuxdFix::Failed(why)) => {
+                    out.warn(format!("That didn't work: {why}"));
+                    out.term.line(vec![s("  Press ", MUTED), s("u", BLUE), s(" to try again", MUTED)]);
+                }
+                None => {}
+            }
+            self.usbmuxd_fix = flow.usbmuxd_fix.clone();
         }
         // The guided run's phases, one event per change.
         match flow.state.recovery() {
