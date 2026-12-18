@@ -21,7 +21,12 @@ fn main() -> ExitCode {
     if first == Some("usbmux-proxy") {
         if let [_, _, port, udid] = args.as_slice() {
             if let (Some(port), Some(udid)) = (port.to_str().and_then(|p| p.parse().ok()), udid.to_str()) {
-                let _ = orchard_runtime::usbmux::proxy(port, udid);
+                // ssh shows the proxy's stderr: the real cause of a refused
+                // connection (usbmuxd down, the device gone, the port shut).
+                if let Err(e) = orchard_runtime::usbmux::proxy(port, udid) {
+                    eprintln!("usbmux-proxy: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
         return ExitCode::SUCCESS;

@@ -119,6 +119,16 @@ Linux)
     i=0
     while [ ! -s "$work/log" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
     [ "$(cat "$work/log")" = "orchard app --system omarchy-a" ] || { echo "started: "; cat "$work/log"; exit 1; }
+    # A window that can't start says why, in the terminal.
+    printf '#!/bin/sh\ncase "$1" in --version) echo "orchard 9.9.9" ;; setup) ;; *) echo "error while loading shared libraries: libvulkan.so.1" >&2; exit 127 ;; esac\n' > "$stage/orchard"
+    tar -C "$stage" -czf "$builds/Orchard-linux-$arch.tar.gz" .
+    (cd "$builds" && sha256sum "Orchard-linux-$arch.tar.gz" > SHA256SUMS)
+    rm -f "$bin/orchard"
+    if env -i PATH="/usr/bin:/bin" HOME="$work/home" LOG="$work/log" DISPLAY=:0 ORCHARD_BUILDS_URL="file://$builds" \
+        sh "$here/../install.sh" --system omarchy-a </dev/null > "$work/said" 2>&1; then
+        echo "a window that failed to start passed"; cat "$work/said"; exit 1
+    fi
+    grep -q 'libvulkan.so.1' "$work/said" && grep -q 'orchard install omarchy-a' "$work/said" || { echo "failed window, said:"; cat "$work/said"; exit 1; }
     echo "ok: install.sh, the app on Linux" ;;
 esac
 

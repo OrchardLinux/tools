@@ -364,7 +364,16 @@ impl Windows for Real {
         if let Some(d) = self.distribution() {
             command.arg(d);
         }
-        command.args(["--auto-attach", "--busid", busid]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // What it says goes to a file of the session, read when a device
+        // stays on Windows (watch): the reason an attach fails.
+        let log = session_dir().join(format!("attach-{busid}.log"));
+        let out = std::fs::File::create(&log).ok();
+        let err = out.as_ref().and_then(|f| f.try_clone().ok());
+        command
+            .args(["--auto-attach", "--busid", busid])
+            .stdin(Stdio::null())
+            .stdout(out.map_or_else(Stdio::null, Stdio::from))
+            .stderr(err.map_or_else(Stdio::null, Stdio::from));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -377,7 +386,13 @@ impl Windows for Real {
                 });
             }
         }
-        command.spawn().ok().map(|child| child.id())
+        match command.spawn() {
+            Ok(child) => Some(child.id()),
+            Err(e) => {
+                eprintln!("wsl: usbipd attach for {busid} could not start: {e}");
+                None
+            }
+        }
     }
 
     fn running(&self, pid: u32) -> bool {
@@ -502,6 +517,23 @@ pub fn prepare() {
 
 /// Keeps attaching ports a device turns up on, and says once when one has
 /// waited a minute on Windows without reaching WSL.
+/// The last lines each attach loop in `dir` wrote, named by its port.
+fn attach_logs(dir: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return lines };
+    let mut logs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "log")).collect();
+    logs.sort();
+    for log in logs {
+        let name = log.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        for line in &all[all.len().saturating_sub(10)..] {
+            lines.push(format!("usbipd {name}: {line}"));
+        }
+    }
+    lines
+}
+
 fn watch(mut win: Real, dir: PathBuf) {
     let mut stalls = Stalls::default();
     let mut told = false;
@@ -513,6 +545,10 @@ fn watch(mut win: Real, dir: PathBuf) {
         if stalls.update(&rows, Instant::now(), Duration::from_secs(60)) && !told {
             told = true;
             eprintln!("{STALLED}");
+            // What the attach loops said: why the device stays on Windows.
+            for line in attach_logs(&dir) {
+                eprintln!("wsl: {line}");
+            }
         }
     }
 }
@@ -579,6 +615,14 @@ mod tests {
         }
         assert!(!ids.iter().any(|id| id.starts_with("1d6b:") || id.starts_with("0525:")));
         assert_eq!(ids.len(), 41);
+    }
+
+    #[test]
+    fn what_the_attach_loops_said_is_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("attach-1-4.log"), "usbipd: info: Using WSL distribution 'Ubuntu'\nusbipd: error: Device is not shared\n").unwrap();
+        std::fs::write(dir.path().join("attach-1-4.pid"), "77").unwrap();
+        assert_eq!(attach_logs(dir.path()), vec!["usbipd attach-1-4: usbipd: info: Using WSL distribution 'Ubuntu'", "usbipd attach-1-4: usbipd: error: Device is not shared"]);
     }
 
     #[test]
