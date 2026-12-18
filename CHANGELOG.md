@@ -15,7 +15,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   progress while it does, a percent that moves every second or so. Before,
   it shrank in steps only to have something to report, and each step cost
   time. It makes no pauses between steps, as the app's resize does for
-  iPadOS's watchdog: in Apple's restore system there is none.
+  iPadOS's watchdog: in Apple's restore system there is none. A second
+  Ctrl-C during it cancels the resize: iPadOS is put back at the size it
+  had, and the device restarts.
 - Downloads from GitHub, above all the system image, use eight connections
   at once, so they are much faster when GitHub is slow: it limits each
   connection, not the computer. The same goes for `orchard update`, the

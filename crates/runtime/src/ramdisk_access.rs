@@ -175,6 +175,34 @@ pub fn restart(socket: &Path, udid: &str) -> Result<()> {
     ask(socket, udid, json!({"restart": {}})).map(drop)
 }
 
+/// Cancels the shrink that runs in our ramdisk on the device with this ECID:
+/// APFS gives it up and puts the container back as it was (the program's
+/// `cancel`). Needs the token kept for the device. Then, once the program
+/// says the shrink has ended (at most `wait`), restarts the device into iOS.
+/// Ok(true) when a ramdisk was found and took the cancel.
+pub fn cancel(socket: &Path, cache: &Path, ecid: &str, wait: Duration) -> Result<bool> {
+    let ecid = crate::ecid_key(ecid);
+    let Some(udid) = usbmux::devices(socket)?.into_iter().filter(|d| d.usb).map(|d| d.udid).find(|udid| status(socket, udid).is_ok_and(|s| s.ecid == ecid)) else {
+        return Ok(false);
+    };
+    let token = saved_token(cache, &ecid).ok_or_else(|| Error::new(Code::NotFound, "this computer has no key for the ramdisk that runs on the device"))?;
+    let (mut client, _) = Client::connect_port(socket, &udid, orchard_boards::ramdisk::PROBE_PORT, &token)?;
+    client.answer_within(Duration::from_secs(30))?;
+    client.call(json!({"cancel": {}}))?;
+    drop(client);
+    // APFS takes a moment to put the container back; the restart is refused
+    // until the split's process has said how it ended.
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        match status(socket, &udid) {
+            Ok(s) if s.operation.as_deref() == Some("running") => std::thread::sleep(Duration::from_millis(500)),
+            _ => break,
+        }
+    }
+    let _ = restart(socket, &udid);
+    Ok(true)
+}
+
 /// Where a boot's token is kept for the device with this ECID, so that a
 /// run started later finds the ramdisk it can still talk to.
 fn token_file(cache: &Path, ecid: &str) -> std::path::PathBuf {

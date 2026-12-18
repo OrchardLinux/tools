@@ -440,11 +440,18 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             1 if !warned => {
                 warned = true;
                 eprintln!();
-                say("The storage is being resized. Press Ctrl-C again to quit; the resize goes on on the device either way.");
+                say("The storage is being resized. Press Ctrl-C again to cancel it: iOS is put back as it was, and the device restarts.");
             }
             1 => {}
+            // The second press cancels: APFS gives the shrink up and puts
+            // the container back, and the device restarts into iOS.
             _ => {
-                return Err(Error::new(Code::Refused, "stopped watching; the resize goes on on the device").hint("run orchard resize --ramdisk again to see how it ends"));
+                say("Cancelling the resize");
+                return match orchard_runtime::ramdisk_access::cancel(socket, executor.cache(), &device.id.0, Duration::from_secs(90)) {
+                    Ok(true) => Err(Error::new(Code::Refused, "the resize was cancelled: iOS is as it was, and the device restarts")),
+                    Ok(false) => Err(Error::new(Code::NoDevice, "the device wasn't found to cancel the resize: it goes on by itself").hint("run orchard resize --ramdisk again to see how it ends")),
+                    Err(e) => Err(e.context("the resize couldn't be cancelled and goes on on the device")),
+                };
             }
         }
         let event = match heard.recv_timeout(Duration::from_secs(1)) {
