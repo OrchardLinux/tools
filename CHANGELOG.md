@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- On Linux without usbmuxd, Orchard talks to an iPad or iPhone running
+  iOS by itself: nothing to install. It asks the device to trust this
+  computer, and the USB rule now covers devices running iOS (asked once).
+  Where usbmuxd is installed, it keeps being used.
 - Making room for Linux no longer waits before each resize step for iOS to
   stop writing to the disk. On a busy device that wait took up to 10
   minutes per step, so a split could take many hours, and on iOS 12 it

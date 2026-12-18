@@ -314,6 +314,13 @@ impl Report for Installed {
 
 /// stdin and stdout piped to `port` on the device `udid`, until either side
 /// closes: what `ssh` runs as its ProxyCommand to reach a device over the cable.
+/// `orchard usbmuxd`: orchard's own usbmux server (Linux without
+/// usbmuxd), which orchard starts detached itself; nothing on stdout.
+pub fn usbmuxd() -> Result<Output> {
+    orchard_runtime::usbmux::serve_own()?;
+    std::process::exit(0)
+}
+
 pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
     orchard_runtime::usbmux::proxy(port, udid)?;
     std::process::exit(0)

@@ -1,7 +1,10 @@
-//! A usbmuxd of orchard's own on a private socket, served by the process
-//! that opened the devices: every orchard process (and the `usbmux-proxy`
-//! that ssh starts) talks to it with the same client code it uses for the
-//! system's usbmuxd, and only one of them holds the USB interface.
+//! A usbmuxd of orchard's own on a private socket, served by one process
+//! of its own (`orchard usbmuxd`, [`crate::run`]) that opened the devices:
+//! every orchard process (and the `usbmux-proxy` that ssh starts) talks to
+//! it with the same client code it uses for the system's usbmuxd, and only
+//! it holds the USB interface. It serves only its own user (the peer's
+//! uid), and ends after a while with no client and no device, or as soon
+//! as the system's usbmuxd answers (releasing the devices to it).
 //!
 //! The client protocol, as usbmuxd's client.c speaks it: a 16-byte
 //! little-endian header (length including the header, version 1, message
@@ -16,6 +19,7 @@ use plist::{Dictionary, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,23 +78,86 @@ pub struct Server {
     bus: Box<dyn Bus>,
     store: Store,
     devices: Mutex<Devices>,
+    /// Clients connected now.
+    clients: AtomicUsize,
+}
+
+/// How a server runs.
+pub struct Options {
+    /// The only user it serves.
+    pub uid: u32,
+    /// It ends after this long with no client and no device.
+    pub idle: Duration,
+    /// It ends when this says so: the system's usbmuxd answers.
+    pub stop: Box<dyn Fn() -> bool + Send>,
+}
+
+/// Why a server ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Idle,
+    Stopped,
+}
+
+/// Counts a client while it is connected.
+struct Client<'a>(&'a AtomicUsize);
+
+impl Drop for Client<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Server {
     pub fn new(bus: Box<dyn Bus>, store: Store) -> Arc<Server> {
-        Arc::new(Server { bus, store, devices: Mutex::new(Devices { next_id: 1, ..Default::default() }) })
+        Arc::new(Server { bus, store, devices: Mutex::new(Devices { next_id: 1, ..Default::default() }), clients: AtomicUsize::new(0) })
     }
 
-    /// Serves clients on `listener` on a thread of its own.
-    pub fn spawn(self: &Arc<Self>, listener: UnixListener) -> io::Result<()> {
-        let server = self.clone();
-        std::thread::Builder::new().name("usbmux-server".into()).spawn(move || {
-            for client in listener.incoming().flatten() {
-                let server = server.clone();
-                let _ = std::thread::Builder::new().name("usbmux-client".into()).spawn(move || server.client(client));
+    /// Whether a device is open, its session alive.
+    fn live(&self) -> bool {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).attached.iter().any(|a| a.mux.gone().is_none())
+    }
+
+    /// Serves clients on `listener` until it is idle or told to stop; then
+    /// the devices are closed (their interfaces released).
+    pub fn serve(self: &Arc<Self>, listener: UnixListener, options: Options) -> io::Result<Ended> {
+        listener.set_nonblocking(true)?;
+        let mut idle_since = Instant::now();
+        let mut checked = Instant::now();
+        let ended = loop {
+            match listener.accept() {
+                Ok((client, _)) => {
+                    // Only this user's processes; anyone else is hung up on.
+                    if crate::peer_uid(&client).ok() != Some(options.uid) || client.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    self.clients.fetch_add(1, Ordering::SeqCst);
+                    let server = self.clone();
+                    let spawned = std::thread::Builder::new().name("usbmux-client".into()).spawn(move || {
+                        let _counted = Client(&server.clients);
+                        server.client(client);
+                    });
+                    if spawned.is_err() {
+                        self.clients.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(e),
             }
-        })?;
-        Ok(())
+            if checked.elapsed() >= Duration::from_millis(250) {
+                checked = Instant::now();
+                if (options.stop)() {
+                    break Ended::Stopped;
+                }
+                if self.clients.load(Ordering::SeqCst) > 0 || self.live() {
+                    idle_since = Instant::now();
+                } else if idle_since.elapsed() >= options.idle {
+                    break Ended::Idle;
+                }
+            }
+        };
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).attached.clear();
+        Ok(ended)
     }
 
     /// The devices running iOS now, opened: new ones get their session
@@ -313,6 +380,69 @@ mod tests {
         }
     }
 
+    fn options(uid: u32, idle: Duration, stop: impl Fn() -> bool + Send + 'static) -> Options {
+        Options { uid, idle, stop: Box::new(stop) }
+    }
+
+    struct NoDevices;
+    impl Bus for NoDevices {
+        fn scan(&self) -> io::Result<Vec<Seen>> {
+            Ok(vec![])
+        }
+        fn open(&self, _: &str) -> io::Result<Box<dyn Transport>> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    fn served(dir: &std::path::Path, bus: Box<dyn Bus>, o: Options) -> (std::path::PathBuf, std::thread::JoinHandle<io::Result<Ended>>) {
+        let path = dir.join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = Server::new(bus, Store::new(dir.join("lockdown")));
+        (path, std::thread::spawn(move || server.serve(listener, o)))
+    }
+
+    #[test]
+    fn it_ends_when_idle_but_not_while_a_client_is_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, run) = served(dir.path(), Box::new(NoDevices), options(unsafe { libc::getuid() }, Duration::from_millis(300), || false));
+        let client = UnixStream::connect(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(!run.is_finished(), "a client is connected");
+        drop(client);
+        let started = Instant::now();
+        while !run.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(run.join().unwrap().unwrap(), Ended::Idle);
+    }
+
+    #[test]
+    fn it_stops_and_lets_the_devices_go_when_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let (path, run) = served(dir.path(), Box::new(FakeBus), options(unsafe { libc::getuid() }, Duration::from_secs(600), move || flag.load(Ordering::SeqCst)));
+        let (_, list) = request(&path, message("ListDevices", &[]));
+        assert_eq!(list.get("DeviceList").and_then(Value::as_array).map(Vec::len), Some(1));
+        stop.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        while !run.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(run.join().unwrap().unwrap(), Ended::Stopped);
+    }
+
+    #[test]
+    fn another_user_is_hung_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = unsafe { libc::getuid() } + 1;
+        let (path, _run) = served(dir.path(), Box::new(FakeBus), options(other, Duration::from_secs(600), || false));
+        let mut s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = send(&mut s, 1, message("ListDevices", &[]));
+        assert!(receive(&mut s).is_err(), "no answer, the socket is closed");
+    }
+
     fn request(path: &std::path::Path, message: Dictionary) -> (UnixStream, Dictionary) {
         let mut s = UnixStream::connect(path).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -336,7 +466,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sock");
         let server = Server::new(Box::new(FakeBus), Store::new(dir.path().join("lockdown")));
-        server.spawn(UnixListener::bind(&path).unwrap()).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || server.serve(listener, options(unsafe { libc::getuid() }, Duration::from_secs(600), || false)));
 
         let (_, list) = request(&path, message("ListDevices", &[]));
         let devices = list.get("DeviceList").and_then(Value::as_array).unwrap();

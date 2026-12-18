@@ -16,6 +16,7 @@ use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, In, Out};
 use nusb::MaybeFuture;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -49,6 +50,8 @@ pub struct Found {
     pub info: nusb::DeviceInfo,
     pub udid: String,
     pub product: u16,
+    /// Its directory in sysfs (Linux): where its interfaces' drivers show.
+    pub sysfs: Option<PathBuf>,
 }
 
 /// The devices running iOS on USB now.
@@ -58,7 +61,11 @@ pub fn find() -> io::Result<Vec<Found>> {
         .filter(|i| is_ios(i.vendor_id(), i.product_id()))
         .filter_map(|info| {
             let udid = udid(info.serial_number()?);
-            Some(Found { udid, product: info.product_id(), info })
+            #[cfg(target_os = "linux")]
+            let sysfs = Some(info.sysfs_path().to_owned());
+            #[cfg(not(target_os = "linux"))]
+            let sysfs = None;
+            Some(Found { udid, product: info.product_id(), sysfs, info })
         })
         .collect())
 }
@@ -122,10 +129,15 @@ impl UsbTransport {
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "the device has no usbmux interface"))?;
         let current = device.active_configuration().ok().map(|c| c.configuration_value());
         if current != Some(value) {
-            if let Ok(c) = device.active_configuration() {
+            if let (Ok(c), Some(sysfs)) = (device.active_configuration(), &found.sysfs) {
                 for i in c.interfaces() {
-                    // Linux only; no kernel driver is the usual case.
-                    let _ = device.detach_kernel_driver(i.interface_number());
+                    // Kernel drivers only: an interface usbfs holds is
+                    // another program's claim, left alone (the
+                    // configuration change then fails, and says so).
+                    let n = i.interface_number();
+                    if detachable(driver(sysfs, c.configuration_value(), n).as_deref()) {
+                        let _ = device.detach_kernel_driver(n);
+                    }
                 }
             }
             device.set_configuration(value).wait()?;
@@ -138,13 +150,42 @@ impl UsbTransport {
     }
 }
 
+/// The driver bound to interface `number` of configuration `config` of the
+/// device at `sysfs` (its `<device>:<config>.<interface>/driver` link).
+fn driver(sysfs: &Path, config: u8, number: u8) -> Option<String> {
+    let name = sysfs.file_name()?.to_str()?;
+    let link = std::fs::read_link(sysfs.join(format!("{name}:{config}.{number}")).join("driver")).ok()?;
+    link.file_name()?.to_str().map(str::to_owned)
+}
+
+/// Whether an interface with this driver is the kernel's to take off:
+/// usbfs is a program's claim, none is nothing to do.
+fn detachable(driver: Option<&str>) -> bool {
+    driver.is_some_and(|d| d != "usbfs")
+}
+
+/// One transfer out, waiting as long as the device takes: no timeout ends
+/// the session (usbmuxd has none), a stall is said every 5 s.
+fn transfer(out: &mut nusb::Endpoint<Bulk, Out>, data: Vec<u8>) -> io::Result<()> {
+    out.submit(Buffer::from(data));
+    let mut waited = 0;
+    loop {
+        match out.wait_next_complete(Duration::from_secs(5)) {
+            Some(done) => return done.status.map_err(io::Error::from),
+            None => {
+                waited += 5;
+                eprintln!("usbmux: the device hasn't taken a packet for {waited} s");
+            }
+        }
+    }
+}
+
 impl Transport for UsbTransport {
     fn send(&self, packet: &[u8]) -> io::Result<()> {
         let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
-        let done = out.transfer_blocking(Buffer::from(packet.to_vec()), Duration::from_secs(5));
-        done.status.map_err(io::Error::from)?;
+        transfer(&mut out, packet.to_vec())?;
         if packet.len().is_multiple_of(self.packet) {
-            out.transfer_blocking(Buffer::from(Vec::<u8>::new()), Duration::from_secs(5)).status.map_err(io::Error::from)?;
+            transfer(&mut out, Vec::new())?;
         }
         Ok(())
     }
@@ -174,6 +215,26 @@ mod tests {
         assert!(!is_ios(0x05ac, 0x1227), "DFU");
         assert!(!is_ios(0x05ac, 0x1281), "recovery");
         assert!(!is_ios(0x1234, 0x12a8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_kernel_drivers_are_taken_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("1-2");
+        for (iface, drv) in [("1-2:1.0", Some("usbfs")), ("1-2:1.1", Some("ipheth")), ("1-2:1.2", None)] {
+            std::fs::create_dir_all(dev.join(iface)).unwrap();
+            if let Some(d) = drv {
+                std::os::unix::fs::symlink(format!("../../../bus/usb/drivers/{d}"), dev.join(iface).join("driver")).unwrap();
+            }
+        }
+        assert_eq!(driver(&dev, 1, 0).as_deref(), Some("usbfs"));
+        assert_eq!(driver(&dev, 1, 1).as_deref(), Some("ipheth"));
+        assert_eq!(driver(&dev, 1, 2), None);
+        assert!(!detachable(driver(&dev, 1, 0).as_deref()), "another program's claim");
+        assert!(detachable(driver(&dev, 1, 1).as_deref()));
+        assert!(!detachable(driver(&dev, 1, 2).as_deref()));
+        assert!(!detachable(driver(&dev, 2, 0).as_deref()), "no such interface");
     }
 
     #[test]

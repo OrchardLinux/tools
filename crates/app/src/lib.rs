@@ -1297,6 +1297,17 @@ pub fn run(app: Kind) {
     // As ssh's ProxyCommand (the checkra1n helper's session): the cable's
     // connection on this program's input and output, and nothing else.
     let args: Vec<String> = std::env::args().collect();
+    // orchard's own usbmux server (Linux without usbmuxd), started detached
+    // by this program itself.
+    if let [_, command] = args.as_slice() {
+        if command == orchard_runtime::usbmux::OWN_COMMAND {
+            if let Err(e) = orchard_runtime::usbmux::serve_own() {
+                eprintln!("usbmuxd: {e}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+    }
     if let [_, command, port, udid] = args.as_slice() {
         if command == "usbmux-proxy" {
             if let Ok(port) = port.parse() {

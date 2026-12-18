@@ -1,15 +1,17 @@
 //! A device's usbmux session over its bulk pipes: the version exchange,
 //! then any number of connections to its ports, each a [`Stream`].
 //!
-//! One lock guards the session; packets go out while it is held, so the
-//! counters in their headers go out in order. A thread reads the device's
+//! One lock guards the session. Packets are stamped with the session's
+//! counters under it and queued in that order; a writer thread sends them,
+//! so a device slow to take a packet holds up no one but the queue (as
+//! usbmuxd, which has no send timeout either). A thread reads the device's
 //! packets and wakes whoever waits on a connection.
 use crate::conn::{self, Conn, State};
 use crate::wire::{self, Reassembler, Tcp};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// The bulk pipes to one device (USB, or a fake in tests).
@@ -30,10 +32,12 @@ struct Session {
     conns: HashMap<u16, Conn>,
     /// Why the session ended.
     gone: Option<String>,
+    /// The writer thread's queue.
+    out: mpsc::Sender<Vec<u8>>,
 }
 
 struct Inner {
-    transport: Box<dyn Transport>,
+    transport: Arc<dyn Transport>,
     session: Mutex<Session>,
     changed: Condvar,
     stop: AtomicBool,
@@ -44,7 +48,7 @@ impl Inner {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Sends one packet, stamping the session's counters.
+    /// Queues one packet, stamped with the session's counters.
     fn send(&self, s: &mut Session, protocol: u32, body: &[u8]) -> io::Result<()> {
         if let Some(why) = &s.gone {
             return Err(io::Error::new(io::ErrorKind::NotConnected, why.clone()));
@@ -61,13 +65,7 @@ impl Inner {
             s.tx_seq = s.tx_seq.wrapping_add(1);
         }
         let packet = wire::encode(version, protocol, seq, body);
-        self.transport.send(&packet).inspect_err(|e| {
-            s.gone = Some(format!("sending to the device failed: {e}"));
-            for c in s.conns.values_mut() {
-                c.lost();
-            }
-            self.changed.notify_all();
-        })
+        s.out.send(packet).map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "the session's writer ended"))
     }
 
     fn send_tcp(&self, s: &mut Session, tcp: Tcp, payload: &[u8]) -> io::Result<()> {
@@ -153,19 +151,34 @@ impl Mux {
     /// Starts the session: asks for version 2 and waits up to `timeout`
     /// for the device's answer.
     pub fn start(transport: impl Transport, timeout: Duration) -> io::Result<Mux> {
+        let (out, queue) = mpsc::channel::<Vec<u8>>();
         let inner = Arc::new(Inner {
-            transport: Box::new(transport),
-            session: Mutex::new(Session { version: None, tx_seq: 0, rx_seq: 0xffff, next_sport: 1, conns: HashMap::new(), gone: None }),
+            transport: Arc::new(transport),
+            session: Mutex::new(Session { version: None, tx_seq: 0, rx_seq: 0xffff, next_sport: 1, conns: HashMap::new(), gone: None, out }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
         });
+        // The writer: ends with the session (its queue's sender), or when
+        // the device takes no more packets.
+        let (transport, session): (Arc<dyn Transport>, Weak<Inner>) = (inner.transport.clone(), Arc::downgrade(&inner));
+        std::thread::Builder::new().name("usbmux-writer".into()).spawn(move || {
+            for packet in queue {
+                if let Err(e) = transport.send(&packet) {
+                    if let Some(inner) = session.upgrade() {
+                        inner.end(format!("sending to the device failed: {e}"));
+                    }
+                    return;
+                }
+            }
+        })?;
         let reader = inner.clone();
         std::thread::Builder::new().name("usbmux-reader".into()).spawn(move || {
             let mut packets = Reassembler::default();
             while !reader.stop.load(Ordering::Relaxed) {
                 match reader.transport.receive() {
                     Ok(data) => match packets.push(&data) {
-                        Ok(whole) => whole.iter().for_each(|p| reader.input(p)),
+                        Ok(Some(packet)) => reader.input(&packet),
+                        Ok(None) => {}
                         Err(e) => eprintln!("usbmux: {e}"),
                     },
                     Err(e) => return reader.end(format!("the device is gone ({e})")),
@@ -493,8 +506,14 @@ pub(crate) mod tests {
         let other = s.clone();
         drop(s);
         let resets = || sent.lock().unwrap().iter().filter(|p| wire::decode(2, p).is_ok_and(|p| p.protocol == wire::TCP && p.body[13] == RST)).count();
+        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(resets(), 0);
         drop(other);
+        // Sent by the writer thread.
+        let started = Instant::now();
+        while resets() == 0 && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(resets(), 1);
     }
 
@@ -519,6 +538,47 @@ pub(crate) mod tests {
         fn receive(&self) -> io::Result<Vec<u8>> {
             Err(io::ErrorKind::NotConnected.into())
         }
+    }
+
+    /// A device that takes the version exchange, then no packet until the
+    /// gate opens.
+    struct Stuck {
+        fake: Fake,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Transport for Stuck {
+        fn send(&self, packet: &[u8]) -> io::Result<()> {
+            if wire::decode(2, packet).is_ok_and(|p| p.protocol == wire::TCP) {
+                let (open, cv) = &*self.gate;
+                let mut o = open.lock().unwrap();
+                while !*o {
+                    o = cv.wait(o).unwrap();
+                }
+            }
+            self.fake.send(packet)
+        }
+        fn receive(&self) -> io::Result<Vec<u8>> {
+            self.fake.receive()
+        }
+    }
+
+    #[test]
+    fn a_device_slow_to_take_a_packet_holds_up_no_one_else() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mux = Arc::new(Mux::start(Stuck { fake: Fake::new(&[62078]), gate: gate.clone() }, Duration::from_secs(5)).unwrap());
+        let connecting = {
+            let mux = mux.clone();
+            std::thread::spawn(move || mux.connect(62078, Duration::from_secs(10)).map(drop))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        // The SYN waits in the queue; the session isn't held meanwhile.
+        let asked = Instant::now();
+        assert_eq!(mux.version(), 2);
+        assert!(mux.gone().is_none());
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        connecting.join().unwrap().unwrap();
     }
 
     #[test]

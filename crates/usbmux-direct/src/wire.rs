@@ -113,31 +113,58 @@ pub fn decode(version: u32, packet: &[u8]) -> io::Result<Packet> {
     Ok(Packet { protocol, seq, body: packet[header..].to_vec() })
 }
 
-/// Cuts the byte stream from the device into packets, whatever the
-/// transfer boundaries: a packet longer than one transfer (16 KiB) comes in
-/// several, and each packet says its own length at bytes 4..8.
+/// Puts together a packet from the device that came in several
+/// transfers, as usbmuxd's device.c does: each transfer starts a packet,
+/// unless one is pending; a packet longer than a transfer comes in full
+/// 16 KiB transfers and ends with a shorter one or when its length is
+/// reached. A packet whose length doesn't match its header is dropped.
 #[derive(Default)]
 pub struct Reassembler {
     pending: Vec<u8>,
 }
 
+fn length(packet: &[u8]) -> usize {
+    be32(&packet[4..]) as usize
+}
+
 impl Reassembler {
-    pub fn push(&mut self, data: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        self.pending.extend_from_slice(data);
-        let mut out = Vec::new();
-        while self.pending.len() >= 8 {
-            let len = be32(&self.pending[4..]) as usize;
-            if !(8..=MAX_PACKET).contains(&len) {
-                self.pending.clear();
-                return Err(bad("packet length out of range"));
-            }
-            if self.pending.len() < len {
-                break;
-            }
-            out.push(self.pending.drain(..len).collect());
+    /// One transfer's bytes; the packet they complete, if any. An error is
+    /// a dropped packet: what was pending is gone, the next transfer starts
+    /// afresh.
+    pub fn push(&mut self, transfer: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        if transfer.is_empty() {
+            return Ok(None);
         }
-        Ok(out)
+        if !self.pending.is_empty() {
+            if self.pending.len() + transfer.len() > MAX_PACKET {
+                self.pending.clear();
+                return Err(bad("split packet too large, dropped"));
+            }
+            self.pending.extend_from_slice(transfer);
+            if transfer.len() < MRU || length(&self.pending) == self.pending.len() {
+                return whole(std::mem::take(&mut self.pending)).map(Some);
+            }
+            return Ok(None);
+        }
+        if transfer.len() < 8 {
+            return Err(bad("transfer shorter than a header, dropped"));
+        }
+        if transfer.len() == MRU && length(transfer) > MRU {
+            if length(transfer) > MAX_PACKET {
+                return Err(bad("packet length out of range, dropped"));
+            }
+            self.pending = transfer.to_vec();
+            return Ok(None);
+        }
+        whole(transfer.to_vec()).map(Some)
     }
+}
+
+fn whole(packet: Vec<u8>) -> io::Result<Vec<u8>> {
+    if packet.len() < 8 || length(&packet) != packet.len() {
+        return Err(bad("packet size doesn't match its header, dropped"));
+    }
+    Ok(packet)
 }
 
 /// The TCP header of a mux TCP packet.
@@ -223,16 +250,37 @@ mod tests {
     }
 
     #[test]
-    fn packets_are_cut_out_of_any_transfer_boundaries() {
-        let a = encode(2, TCP, (1, 2), &[1; 30000]);
-        let b = encode(2, CONTROL, (2, 2), b"\x07hello");
-        let stream: Vec<u8> = a.iter().chain(&b).copied().collect();
+    fn packets_longer_than_a_transfer_are_put_together() {
         let mut r = Reassembler::default();
-        let mut got = Vec::new();
-        for chunk in stream.chunks(MRU) {
-            got.extend(r.push(chunk).unwrap());
-        }
-        assert_eq!(got, [a, b]);
-        assert!(Reassembler::default().push(&[0, 0, 0, 6, 0xff, 0xff, 0xff, 0xff]).is_err());
+        let a = encode(2, TCP, (1, 2), &[1; 30000]);
+        let chunks: Vec<&[u8]> = a.chunks(MRU).collect();
+        assert_eq!(r.push(chunks[0]).unwrap(), None);
+        assert_eq!(r.push(chunks[1]).unwrap(), Some(a.clone()), "a short transfer ends it");
+        // Exactly two full transfers: ended by reaching the length.
+        let b = encode(2, TCP, (2, 2), &vec![2; 2 * MRU - 16]);
+        assert_eq!(r.push(&b[..MRU]).unwrap(), None);
+        assert_eq!(r.push(&b[MRU..]).unwrap(), Some(b.clone()));
+        let c = encode(2, CONTROL, (3, 2), b"\x07hello");
+        assert_eq!(r.push(&c).unwrap(), Some(c));
+    }
+
+    #[test]
+    fn a_packet_whose_size_is_wrong_is_dropped_and_the_next_starts_afresh() {
+        let mut r = Reassembler::default();
+        let mut wrong = encode(2, TCP, (1, 2), &[0; 40]);
+        wrong.truncate(50);
+        assert!(r.push(&wrong).is_err(), "shorter than its header says");
+        let ok = encode(2, TCP, (2, 2), &[0; 40]);
+        assert_eq!(r.push(&ok).unwrap(), Some(ok.clone()));
+        // A split packet ended early by a short transfer.
+        let long = encode(2, TCP, (3, 2), &[0; 40000]);
+        assert_eq!(r.push(&long[..MRU]).unwrap(), None);
+        assert!(r.push(&long[MRU..MRU + 100]).is_err());
+        assert_eq!(r.push(&ok).unwrap(), Some(ok.clone()), "nothing left pending");
+        assert!(r.push(&[0, 0, 0, 6]).is_err());
+        let mut huge = vec![0u8; MRU];
+        huge[4..8].copy_from_slice(&(1u32 << 20).to_be_bytes());
+        assert!(r.push(&huge).is_err());
+        assert_eq!(r.push(&[]).unwrap(), None);
     }
 }
