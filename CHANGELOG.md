@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard run` boots the iPad 4 (A6X) from DFU: its iBEC cannot take the
+  generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
+  sends the iBEC with the signature patch and without the APTicket bypass when
+  the ticket-check cannot be patched, instead of failing the stage.
 - Firmware recipes can now assemble the A7 video decoder's FSA image
   from AppleVXD393 in an iOS 12 kernelcache.
 ### Installer and launcher
