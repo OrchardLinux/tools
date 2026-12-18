@@ -3,9 +3,11 @@
 What changed for people who use Orchard's tools: the command line (`orchard`)
 and the installer and launcher apps. Every pull request that changes what a
 user sees or can do adds a line under `[Unreleased]`, in the section of the
-program it changes. To release, rename `[Unreleased]` to the version and
-date and raise the version in Cargo.toml, in the same pull request: once it
-is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
+program it changes. Every merge to main is released as the next patch
+version, with the entries under `[Unreleased]` the previous release didn't
+have as its notes; nothing is renamed per release. A minor release's pull
+request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
+`[Unreleased]` to that version and date (AGENTS.md, Releasing).
 
 ## [Unreleased]
 

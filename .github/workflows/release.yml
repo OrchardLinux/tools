@@ -9,9 +9,9 @@ name: Build and release
 #   one for apps from before that split) and Linux (x86_64, aarch64), and the
 #   command line on its own, orchard, for each. It publishes all of it as the
 #   rolling `dev` pre-release, with the commit its programs were built
-#   from (BUILD) and its build keys (BUILD-KEY, PROGRAMS-KEY): install.sh
-#   --dev, `orchard update --dev` and the preview install
-#   (docs/install.md) take it from there.
+#   from (BUILD) and its build keys (BUILD-KEY, PROGRAMS-KEY): what the
+#   release promotes, and what the next run takes again instead of building
+#   it. Nobody is pointed at it; every such run is released.
 # - The build key (packaging/build-key.sh) hashes what the files are built
 #   from, without the version and the changelog. A main run whose key the
 #   dev build has already builds nothing: the dev build stays as it is.
@@ -25,18 +25,16 @@ name: Build and release
 #   the storage split needs it. Packaging writes its pin (name, size,
 #   checksum) into the programs, so nothing waits for it to start: only
 #   packaging waits for a companion that is being built.
-# - A release is a promoted dev build. When the workspace version (Cargo.toml)
-#   has no tag v<version> yet, the run releases it: if the dev build's build key
-#   is this commit's, the dev build's own files are taken, checked against its
-#   checksums, and only the version is written into them
-#   (packaging/promote.sh); then the commit is tagged and the release
-#   published with the version's CHANGELOG.md section. What was tested as the
-#   dev build is what ships, in minutes. Only when no dev build matches (the
-#   version pull request carried a change of its own) does the run build
-#   what changed first, publish that as the dev build and promote it the same
-#   way. Releasing is a pull request that changes only the version and the
-#   changelog.
-# - A tag v<version> pushed by hand is released the same way.
+# - Every main run releases what changed since the newest release (v*), as
+#   that release's patch version plus one; when Cargo.toml's version has a
+#   higher major.minor (a minor release's pull request), as exactly that
+#   version. Only a run whose build key is the newest release's (docs or the
+#   changelog alone changed) releases nothing. The release is this run's dev
+#   build, promoted: the same files, checked against its checksums, with only
+#   the version written in (packaging/promote.sh); then the commit is tagged
+#   and the release published with CHANGELOG.md's entries the previous
+#   release didn't have (packaging/release-notes.sh). Nothing is written back
+#   to main: it takes no direct pushes.
 # - Run by hand with `rehearse` (a version): the release is assembled as it
 #   would be, but kept as this run's artifact, not published; no tag, no
 #   dev build. `rehearse_build` builds everything instead of taking the dev build.
@@ -59,14 +57,14 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
 
 permissions:
   contents: read
 
-# A pull request's newer push replaces its older run; main and tags finish
-# every run, so a release is never cut off halfway.
+# A pull request's newer push replaces its older run; main finishes every
+# run, one at a time, so a release is never cut off halfway and two runs
+# never choose the same version. A main run still waiting when a newer one
+# comes is cancelled by GitHub: the newer one releases its changes too.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -95,6 +93,7 @@ jobs:
       release: ${{ steps.plan.outputs.release }}
       dev: ${{ steps.plan.outputs.dev }}
       rehearsal: ${{ steps.plan.outputs.rehearsal }}
+      previous: ${{ steps.plan.outputs.previous }}
       key: ${{ steps.builds.outputs.key }}
       build: ${{ steps.builds.outputs.build }}
       promote-dev: ${{ steps.builds.outputs.promote-dev }}
@@ -117,9 +116,18 @@ jobs:
         with:
           persist-credentials: false
 
-      # A version without its tag is a release to be: on main it is released,
-      # in a pull request it is checked, so that the merge can release it.
-      - name: Read the version and its tag
+      # Which version this run releases, if any. Every main run releases what
+      # changed since the newest release (v*): as its patch version plus one,
+      # or, when Cargo.toml's version has a higher major.minor (a minor
+      # release's pull request), as exactly Cargo.toml's version. Only when
+      # nothing a release carries changed (the build key, which leaves out the
+      # docs, the changelog and the version, is the newest release's) and no
+      # minor release is due, nothing is released. A main run that is
+      # cancelled loses nothing: the next one releases everything since the
+      # newest release. Main runs run one at a time (concurrency, above), so
+      # two never take the same version. A pull request says what its merge
+      # would release.
+      - name: Choose the version
         id: plan
         shell: bash
         env:
@@ -130,43 +138,41 @@ jobs:
           if [[ -n "$REHEARSE" ]]; then
             [[ "$REHEARSE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $REHEARSE" >&2; exit 1; }
             echo "::notice::A rehearsal of $REHEARSE: assembled, not published."
-            printf '%s\n' "version=$REHEARSE" release=true dev=false rehearsal=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' "version=$REHEARSE" release=true dev=false rehearsal=true previous= >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected workspace version '$version'" >&2; exit 1; }
-          tag=v$version
-          # 0: the tag exists, 2: it doesn't; anything else is an error, never "release".
-          status=0
-          timeout 60 git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/$tag" >/dev/null || status=$?
-          case $status in
-            0) tagged=true ;;
-            2) tagged=false ;;
-            *) echo "Could not list the tags ($status)" >&2; exit 1 ;;
-          esac
-          release=false dev=false
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
-              echo "The tag $GITHUB_REF_NAME isn't the workspace version $version" >&2
-              exit 1
+          minor=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$minor" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected workspace version '$minor'" >&2; exit 1; }
+          tags=$(timeout 60 git ls-remote --tags --refs "$REPO_URL" 'v*') || { echo 'Could not list the tags' >&2; exit 1; }
+          newest=$(awk '{ sub(/.*refs\/tags\/v/, "") } /^[0-9]+\.[0-9]+\.[0-9]+$/' <<< "$tags" | sort -V | tail -1)
+          changed=true
+          if [[ -z "$newest" ]]; then
+            version=$minor
+          else
+            IFS=. read -r nx ny nz <<< "$newest"
+            IFS=. read -r cx cy _ <<< "$minor"
+            if (( cx > nx || (cx == nx && cy > ny) )); then
+              version=$minor
+            else
+              version=$nx.$ny.$((nz + 1))
+              # The newest release's sources, to compare their build key.
+              timeout 120 git fetch --quiet --no-tags --depth=1 origin "+refs/tags/v$newest:refs/tags/v$newest"
+              [[ "$(packaging/build-key.sh "v$newest")" == "$(packaging/build-key.sh)" ]] && changed=false
             fi
-            [[ "$EVENT" == push ]] && release=true
-          elif [[ "$GITHUB_REF" == refs/heads/main && "$EVENT" != pull_request ]]; then
-            dev=true
-            [[ "$tagged" == false ]] && release=true
           fi
-          if [[ "$tagged" == false ]]; then
-            packaging/changelog-section.sh "$version" >/dev/null
-            newest=$(timeout 60 git ls-remote --tags --refs "$REPO_URL" 'v*' | sed 's|.*refs/tags/v||' \
-              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-            if [[ -n "$newest" && "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]]; then
-              echo "The version $version is older than the newest release $newest" >&2
-              exit 1
-            fi
-            echo "::notice::$tag is not released yet; $([[ $release == true ]] && echo 'this run releases it' || echo 'merging to main releases it')."
+          release=false dev=false
+          if [[ "$GITHUB_REF" == refs/heads/main && "$EVENT" != pull_request ]]; then
+            dev=true
+            release=$changed
+          fi
+          if [[ "$changed" == true ]]; then
+            echo "::notice::$([[ $release == true ]] && echo 'This run releases' || echo 'Merged, this releases') v$version (the newest release: ${newest:-none})."
+          else
+            echo "::notice::Nothing a release carries changed since v$newest: $([[ $release == true || $dev == true ]] && echo 'this run releases nothing' || echo 'merged, this releases nothing')."
           fi
           {
             echo "version=$version"
+            echo "previous=${newest:+v$newest}"
             echo "release=$release"
             echo "dev=$dev"
             echo "rehearsal=false"
@@ -230,7 +236,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           if [[ "$EVENT" == pull_request ]]; then
             if [[ "$same" == true ]]; then
-              echo "::notice::Merged as it is, this builds nothing new: the dev build ($dev_build) has these sources, and a version change promotes it."
+              echo "::notice::Merged as it is, this builds nothing new: the dev build ($dev_build) has these sources."
             elif [[ "$programs_same" == true ]]; then
               echo "::notice::Merged, this publishes a new dev build without compiling: its programs are the dev build's."
             else
@@ -896,12 +902,10 @@ jobs:
           # The build keys come last (below).
           assets=(VERSION BUILD install.sh distribution-install.sh)
           [[ "$BUILT" == true ]] && assets+=("${programs[@]}")
-          base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/dev"
           {
-            printf 'Orchard tools built from %s: everything a release carries, before it is one. ' "$COMMIT"
-            printf '%s\n\n' 'A release promotes these same files, with only its version written in.'
-            printf 'Orchard, the app: `curl -fsSL %s/install.sh | sh` (`sh -s -- --cli`: the command line on its own).\n\n' "$base"
-            printf '%s\n' 'With a distribution: the preview install in docs/install.md.'
+            printf 'Orchard tools built from %s: the files the release workflow promotes, kept for its next run. ' "$COMMIT"
+            printf '%s\n\n' 'Every merge to main is released: install the latest release instead.'
+            echo 'Install Orchard: `curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh`'
           } > notes.md
           # The tag moves with each build. The build keys go first and come
           # back last: while files are replaced, or when a failed run left
@@ -1046,7 +1050,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             CHANGELOG.md
-            packaging/changelog-section.sh
+            packaging/release-notes.sh
             install.sh
             packaging/distribution-install.sh
           sparse-checkout-cone-mode: false
@@ -1057,9 +1061,15 @@ jobs:
           name: release
           path: dist
 
+      # The notes: CHANGELOG.md's entries the previous release didn't have
+      # (packaging/release-notes.sh), its CHANGELOG.md read from its tag.
       - name: Assemble the release
         working-directory: dist
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
         run: |
           if [[ "$(cat VERSION)" != "$VERSION" ]]; then
             echo "The build's version $(cat VERSION) isn't $VERSION" >&2
@@ -1079,7 +1089,12 @@ jobs:
           if [[ "$REHEARSAL" == true ]]; then
             changes="## [$VERSION] (a rehearsal)"
           else
-            changes=$(../source/packaging/changelog-section.sh "$VERSION")
+            : > "$RUNNER_TEMP/previous.md"
+            if [[ -n "$PREVIOUS" ]]; then
+              timeout 60 gh api -H 'Accept: application/vnd.github.raw' \
+                "repos/$GH_REPO/contents/CHANGELOG.md?ref=$PREVIOUS" > "$RUNNER_TEMP/previous.md"
+            fi
+            changes=$(../source/packaging/release-notes.sh "$VERSION" ../source/CHANGELOG.md "$RUNNER_TEMP/previous.md")
           fi
           {
             printf '%s\n\n' "$changes"
@@ -1147,12 +1162,7 @@ jobs:
             fi
             gh release delete "$TAG" --yes
           fi
-          if [[ "$GITHUB_REF" == "refs/tags/$TAG" ]]; then
-            where=(--verify-tag)
-          else
-            where=(--target "$GITHUB_SHA")
-          fi
-          gh release create "$TAG" "${where[@]}" --latest \
+          gh release create "$TAG" --target "$GITHUB_SHA" --latest \
             --title "Orchard tools $VERSION" \
             --notes-file release-notes.md "${assets[@]}"
           echo "::notice::Published $TAG: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG"

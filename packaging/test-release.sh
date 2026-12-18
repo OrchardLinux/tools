@@ -1,8 +1,8 @@
 #!/bin/bash
 # The release's two halves, with stand-ins for the built programs:
-# - build-key.sh: a version pull request (Cargo.toml's version, the workspace
-#   crates' versions in Cargo.lock, CHANGELOG.md) keeps the key, so the
-#   release promotes the dev build; a change to a source changes it. An
+# - build-key.sh: a change to the version (Cargo.toml's version, the workspace
+#   crates' versions in Cargo.lock) or CHANGELOG.md keeps the key, so it
+#   releases nothing new by itself; a change to a source changes it. An
 #   install script's change keeps the programs' key (they are published
 #   again, not compiled), as does a workflow change outside its build steps
 #   or in their comments; a build step's change changes it. The companion's
@@ -11,6 +11,8 @@
 #   checked against their digests; an incomplete dev build (no BUILD-KEY) or
 #   a mix of builds (a file that isn't its SHA256SUMS') isn't taken, and a
 #   file replaced since the plan stops the run instead of mixing builds.
+# - release-notes.sh: a release names the changelog entries that are new
+#   since the previous release.
 # - promote.sh (macOS): every program, the app and its archives of a dev build get the
 #   version in its slot and Info.plist, signatures stay valid, and a file
 #   that doesn't match the dev build's checksums stops it.
@@ -95,6 +97,61 @@ echo other > "$assets/4"
 echo replaced > "$assets/1"
 ! devb fetch "$list" "$work/took2" prog 2>/dev/null || { echo 'dev-build.sh took a file replaced since the plan' >&2; exit 1; }
 echo "ok: dev build files"
+
+# release-notes.sh: the entries the previous release's [Unreleased] lacked,
+# under their headings; a section named for the version instead of
+# [Unreleased]; a fixed line when nothing is new.
+cat > "$work/prev.md" <<'MD'
+## [Unreleased]
+
+### Installer and launcher
+
+- Old entry,
+  two lines.
+
+## [1.0.0] - 2026-01-01
+
+- Released before.
+MD
+cat > "$work/now.md" <<'MD'
+## [Unreleased]
+
+### Command line
+
+- New in the command line.
+
+### Installer and launcher
+
+- Old entry,
+  two lines.
+- New entry,
+  continued.
+
+## [1.0.0] - 2026-01-01
+
+- Released before.
+MD
+expected='### Command line
+
+- New in the command line.
+
+### Installer and launcher
+
+- New entry,
+  continued.'
+[[ "$("$here/release-notes.sh" 1.0.1 "$work/now.md" "$work/prev.md")" == "$expected" ]] \
+  || { echo 'release-notes.sh: not the new entries' >&2; "$here/release-notes.sh" 1.0.1 "$work/now.md" "$work/prev.md" >&2; exit 1; }
+[[ "$("$here/release-notes.sh" 1.0.1 "$work/now.md")" == *'- Old entry,'*'- New entry,'* ]] \
+  || { echo 'release-notes.sh: without a previous release, not every entry' >&2; exit 1; }
+sed 's/^- Old entry,$/- Old entry, reworded,/' "$work/now.md" > "$work/reworded.md"
+[[ "$("$here/release-notes.sh" 1.0.1 "$work/reworded.md" "$work/prev.md")" == *'- Old entry, reworded,'* ]] \
+  || { echo 'release-notes.sh: a reworded entry is not new' >&2; exit 1; }
+sed 's/^## \[Unreleased\]$/## [1.1.0] - 2026-02-01/' "$work/now.md" > "$work/minor.md"
+[[ "$("$here/release-notes.sh" 1.1.0 "$work/minor.md" "$work/prev.md")" == "$expected" ]] \
+  || { echo "release-notes.sh: not the version's own section" >&2; exit 1; }
+[[ "$("$here/release-notes.sh" 1.0.1 "$work/prev.md" "$work/prev.md")" == 'Nothing new in CHANGELOG.md since the previous release.' ]] \
+  || { echo 'release-notes.sh: nothing new, but not said so' >&2; exit 1; }
+echo "ok: release notes"
 
 [[ "$(uname -s)" == Darwin ]] || exit 0
 # A stand-in program: a script that stops before its version slot.

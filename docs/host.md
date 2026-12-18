@@ -18,8 +18,7 @@ to its program; on Linux with a display, the program is `~/.local/bin/orchard`,
 with a desktop entry and icons in `~/.local/share`. `sh -s -- --cli`, and
 Linux without a display, install `orchard`, the command line on its own,
 into `~/.local/bin` instead (`ORCHARD_BIN` names another directory). It
-takes the files for this computer from the latest release (`sh -s --
---dev`: the newest build of main that passed its tests), checks them
+takes the files for this computer from the latest release, checks them
 against the published checksums, and replaces an older install in one step.
 What the earlier installers left (`Orchard Installer.app`, a stamped
 `Install <system>.app`, `orchard-launcher`) is removed. `--system NAME
