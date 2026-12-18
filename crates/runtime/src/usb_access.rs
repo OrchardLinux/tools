@@ -83,21 +83,42 @@ fn fastcharge_off() -> bool {
     }
 }
 
-/// The rule file for this group.
+/// The rule file for this group: the device nodes' and the port switch's.
 pub fn rules(group: &str) -> Result<String> {
-    rules_with(group, fastcharge_off())
+    rules_for(Some(group), group, fastcharge_off())
+}
+
+/// The rule file for this user's groups (see [`groups`]).
+fn rules_here() -> Result<String> {
+    let (node, port) = groups()?;
+    rules_for(node.as_deref(), &port, fastcharge_off())
 }
 
 /// The rule file for this group, with or without the fast-charge line.
 fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
-    if group.is_empty() || !group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err(Error::new(Code::InvalidInput, format!("unsupported group name: {group}")));
+    rules_for(Some(group), group, fastcharge_off)
+}
+
+/// The rule file: the device nodes owned by `node` (a system group; none:
+/// the logged-in user's access alone, uaccess), the port's switch by `port`
+/// (a shell command's chgrp, where any group works).
+fn rules_for(node: Option<&str>, port: &str, fastcharge_off: bool) -> Result<String> {
+    let valid = |g: &str| !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    for g in node.into_iter().chain([port]) {
+        if !valid(g) {
+            return Err(Error::new(Code::InvalidInput, format!("unsupported group name: {g}")));
+        }
     }
+    let group = port;
     // ModemManager probes every new serial port as a modem: on Orchard's
     // consoles and m1n1's proxy that garbles logins and proxy commands.
     // mtp-probe holds up the access to a new node (see above), and talks to
     // a boot ROM in the middle of the exploit.
-    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\", {MM_IGNORE}, {MTP_NO_PROBE}");
+    // udev (systemd 256 and later) deprecates GROUP= with a group that
+    // isn't a system group: "Support for device node ownership by
+    // non-system accounts is deprecated and will be removed".
+    let owner = node.map_or_else(String::new, |g| format!("GROUP=\"{g}\", "));
+    let access = format!("MODE=\"0660\", {owner}TAG+=\"uaccess\", {MM_IGNORE}, {MTP_NO_PROBE}");
     let mut lines = vec!["# Orchard: the device's USB stages and m1n1, with their serial consoles, for the logged-in user.".to_owned()];
     let devices = PRODUCTS.iter().map(|product| (APPLE, *product, WITH_CONSOLE.contains(product))).chain([(M1N1.0, M1N1.1, true)]);
     for (vendor, product, console) in devices {
@@ -150,6 +171,40 @@ fn group() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// The groups the rule names: a system group of the user's for the device
+/// nodes (where there is one), and the primary group for the port switch.
+fn groups() -> Result<(Option<String>, String)> {
+    let port = group()?;
+    let ask = |flag: &str| Command::new("id").arg(flag).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+    let (names, ids) = (ask("-Gn").unwrap_or_default(), ask("-G").unwrap_or_default());
+    let mine: Vec<(String, u32)> = names.into_iter().zip(ids).filter_map(|(n, id)| Some((n, id.parse().ok()?))).collect();
+    let defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
+    Ok((node_group(&mine, sys_gid_max(&defs)), port))
+}
+
+/// The highest system group number: SYS_GID_MAX, else below GID_MIN, else 999.
+fn sys_gid_max(login_defs: &str) -> u32 {
+    let value = |key: &str| {
+        login_defs.lines().find_map(|l| {
+            let mut words = l.split_whitespace();
+            (words.next() == Some(key)).then(|| words.next()?.parse::<u32>().ok()).flatten()
+        })
+    };
+    value("SYS_GID_MAX").or_else(|| value("GID_MIN").map(|m| m.saturating_sub(1))).unwrap_or(999)
+}
+
+/// Of the user's groups (`mine`: name and number), the one the device nodes
+/// go to: plugdev (Debian, Ubuntu: for removable devices), else users, else
+/// the first other system group but root; none without one.
+fn node_group(mine: &[(String, u32)], sys_max: u32) -> Option<String> {
+    let system = |&&(_, id): &&(String, u32)| id > 0 && id <= sys_max;
+    ["plugdev", "users"]
+        .iter()
+        .find_map(|want| mine.iter().filter(system).find(|(n, _)| n == want))
+        .or_else(|| mine.iter().filter(system).next())
+        .map(|(n, _)| n.clone())
+}
+
 #[cfg(target_os = "linux")]
 fn uses_usb_rule(euid: libc::uid_t) -> bool {
     // An elevated run must leave the regular user's rule alone, regardless
@@ -175,7 +230,7 @@ pub fn needed() -> bool {
     if !current_user_uses_usb_rule() {
         return false;
     }
-    match (group().and_then(|g| rules(&g)), std::fs::read_to_string(RULES)) {
+    match (rules_here(), std::fs::read_to_string(RULES)) {
         (Ok(want), Ok(have)) => want != have || Path::new(OLD_RULES).exists(),
         _ => true,
     }
@@ -212,7 +267,7 @@ pub fn request() -> Result<()> {
     if cfg!(target_os = "linux") && !current_user_uses_usb_rule() {
         return Ok(());
     }
-    let text = rules(&group()?)?;
+    let text = rules_here()?;
     as_root(&script(&text), "installing the USB rule", "usb access")
 }
 
@@ -283,6 +338,35 @@ fn is_wsl(version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_nodes_go_to_a_system_group_of_the_users() {
+        let g = |list: &[(&str, u32)]| list.iter().map(|(n, i)| ((*n).to_owned(), *i)).collect::<Vec<_>>();
+        // Ubuntu: henrik (1000) adm (4) sudo (27) plugdev (46).
+        assert_eq!(node_group(&g(&[("henrik", 1000), ("adm", 4), ("sudo", 27), ("plugdev", 46)]), 999).as_deref(), Some("plugdev"));
+        // openSUSE: users (100) as the primary group.
+        assert_eq!(node_group(&g(&[("users", 100)]), 499).as_deref(), Some("users"));
+        // Fedora: henrik (1000) wheel (10): wheel, a system group.
+        assert_eq!(node_group(&g(&[("henrik", 1000), ("wheel", 10)]), 999).as_deref(), Some("wheel"));
+        // Only a personal group, or root: none (uaccess alone).
+        assert_eq!(node_group(&g(&[("henrik", 1000)]), 999), None);
+        assert_eq!(node_group(&g(&[("root", 0)]), 999), None);
+        assert_eq!(sys_gid_max("GID_MIN 1000\nSYS_GID_MAX 499\n"), 499);
+        assert_eq!(sys_gid_max("# x\nGID_MIN 1000\n"), 999);
+        assert_eq!(sys_gid_max(""), 999);
+    }
+
+    #[test]
+    fn without_a_system_group_the_rule_names_none() {
+        let rule = rules_for(None, "henrik", false).unwrap();
+        assert!(!rule.contains("GROUP="), "{rule}");
+        assert!(rule.contains("TAG+=\"uaccess\""));
+        // The port switch still goes to the primary group, by chgrp.
+        assert!(rule.contains("chgrp henrik /sys%p/port/disable"), "{rule}");
+        let rule = rules_for(Some("plugdev"), "henrik", false).unwrap();
+        assert!(rule.contains("GROUP=\"plugdev\"") && rule.contains("chgrp henrik"), "{rule}");
+        assert!(rules_for(Some("bad\"g"), "henrik", false).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_rule_turns_on_the_old_scheme_on_the_port_only() {
