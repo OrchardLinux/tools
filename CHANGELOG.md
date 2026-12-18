@@ -30,6 +30,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   now has the iPad's USB port enumerate its next stages with the kernel's
   old scheme, that port only. The installer asks once to update the rule.
   The run log says whether the port has it.
+- A ramdisk resize that fails right after the ramdisk has started no longer
+  ends with a bare error and the device left in the ramdisk: the program's
+  log from the device is shown, kept in the logs folder, and the device
+  restarts into iOS. A ramdisk whose folder for the program takes no files
+  is named as that, with the system's reason.
 - The ramdisk resize shrinks iPadOS in one go again, and shows APFS's own
   progress while it does, a percent that moves every second or so. Before,
   it shrank in steps only to have something to report, and each step cost

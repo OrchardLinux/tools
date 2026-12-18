@@ -64,6 +64,9 @@ extern int launch_activate_socket(const char *name, int **fds, size_t *count);
 static const char *base = "";
 static const char *self_path = SELF;
 static char log_path[64] = "/mnt10/orchard.log", ram_bin[64] = "/mnt10/bin", ram_dir[64] = "/mnt10", ram_toybox[64] = "/mnt10/bin/toybox";
+// Why the folder in RAM takes no files (an errno), 0 when it does: every
+// connection says it in its hello, since nothing works without the folder.
+static int ram_refused;
 
 static const char APFS_TYPE[] = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 // The Linux partition types, as resize-apfs counts them (Partition.isLinux;
@@ -1592,7 +1595,9 @@ static void serve(int fd) {
             char id[32], dev[32];
             ecid(id, sizeof id);
             machine(dev, sizeof dev);
-            putf(&b, "{\"ok\":{\"protocol\":1,\"ecid\":\"%s\",\"machine\":\"%s\"}}", id, dev);
+            putf(&b, "{\"ok\":{\"protocol\":1,\"ecid\":\"%s\",\"machine\":\"%s\"", id, dev);
+            if (ram_refused) putf(&b, ",\"ramError\":\"%s: %s\"", ram_bin, strerror(ram_refused));
+            puts_(&b, "}}");
             say("hello from the computer (%s, ecid %s)", dev, id);
             answer(fd, &b);
         } else if (!strcmp(name, "ping")) {
@@ -1680,8 +1685,11 @@ static void serve(int fd) {
                 uint8_t *bytes = malloc(strlen(data));
                 size_t n = b64_get(data + 1, bytes);
                 int f = open(path, O_WRONLY | O_CREAT | (boolean(line, "append") ? O_APPEND : O_TRUNC), (mode_t)number(line, "mode", 0644));
-                if (f < 0 || write(f, bytes, n) != (ssize_t)n) fail(fd, strerror(errno));
-                else {
+                if (f < 0 || write(f, bytes, n) != (ssize_t)n) {
+                    char why[1200];
+                    snprintf(why, sizeof why, "%s: %s", path, strerror(errno));
+                    fail(fd, why);
+                } else {
                     fchmod(f, (mode_t)number(line, "mode", 0644));
                     puts_(&b, "{\"ok\":{}}");
                     answer(fd, &b);
@@ -2036,9 +2044,15 @@ int main(int argc, char **argv) {
         // No tmpfs (iOS 12's ramdisk): the ramdisk itself is in RAM, so its
         // own folder does, once the root takes writes.
         const char *writable[] = {"/sbin/mount", "-u", "-w", "/", NULL};
-        say("the ramdisk's root writable instead: %s", run(writable, 30) == 0 ? "yes" : "no");
+        run(writable, 30);
+        // What the kernel says of the root now (the tool's status is lost
+        // where the kernel reaps children).
+        struct statfs root;
+        if (!statfs("/", &root)) say("the ramdisk's root (%s on %s) takes writes instead: %s", root.f_fstypename, root.f_mntfromname, root.f_flags & MNT_RDONLY ? "no" : "yes");
     }
-    mkdir(ram_bin, 0755);
+    if (mkdir(ram_bin, 0755) && errno != EEXIST) ram_refused = errno;
+    else if (access(ram_bin, W_OK)) ram_refused = errno;
+    say("%s: %s", ram_bin, ram_refused ? strerror(ram_refused) : "takes files");
 #endif
     int *fds = NULL;
     size_t count = 0;
