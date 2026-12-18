@@ -9,6 +9,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+## [0.4.21] - 2026-12-18
+
 ### Installer and launcher
 
 - When an iPad or iPhone running iOS is connected and usbmuxd doesn't
