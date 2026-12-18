@@ -21,6 +21,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   from AppleVXD393 in an iOS 12 kernelcache.
 ### Installer and launcher
 
+- The ramdisk resize gets past its start on iOS 12 (seen on an iPhone 6
+  Plus with iOS 12.5.8, where it stopped with "no folder that takes the
+  program"): that ramdisk takes no files once it runs, so on iOS 12 to 15
+  the whole program is in the ramdisk from the start and nothing is sent
+  to it. On iOS before 13 the Secure Enclave's firmware is taken from the
+  system volume, which has it there.
 - After Enter (Start in the window) restarts a device from iOS into
   recovery mode, the DFU steps wait for Enter (Start) again before the
   countdown begins. The countdown used to start the moment the device

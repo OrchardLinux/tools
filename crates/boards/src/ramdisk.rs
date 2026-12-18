@@ -225,7 +225,13 @@ pub fn raw(fetched: &[Vec<u8>], probe: Option<&Program>) -> Result<Vec<u8>> {
 fn disk(ramdisk: &[u8], probe: Option<&Program>) -> Result<Vec<u8>> {
     let disk = img4::decode(ramdisk, None, MAX_COMPONENT as usize).map_err(Error::from).context(COMPONENTS[1].0.to_owned())?;
     match probe {
-        Some(program) => with_probe(&disk, &[program.binary, b"ORCHARD-TOKEN=", program.token.as_bytes()].concat()),
+        Some(program) => {
+            let with = |binary: &[u8]| with_probe(&disk, &[binary, b"ORCHARD-TOKEN=", program.token.as_bytes()].concat());
+            match program.whole.filter(|_| hfs_edit::is_volume(&disk)) {
+                Some(whole) => with(whole).or_else(|_| with(program.binary)),
+                None => with(program.binary),
+            }
+        }
         None => Ok(disk),
     }
 }
@@ -240,6 +246,10 @@ pub struct Program<'a> {
     /// Further signed programs the trust cache lists, to be put into the
     /// running ramdisk later (such as a shell).
     pub trusted: &'a [Vec<u8>],
+    /// The program that needs nothing put beside it later, for a ramdisk
+    /// that has room for it: an HFS+ one (iOS 12 to 15), whose root takes
+    /// no files once it runs. It is one of `trusted`.
+    pub whole: Option<&'a [u8]>,
 }
 
 /// The SHA-256 CDHash of a signed Mach-O, as a trust cache lists it.
@@ -383,7 +393,7 @@ mod tests {
             let dir = std::path::Path::new(&dir);
             std::fs::write(dir.join("ramdisk.raw"), raw(&fetched, None).unwrap()).unwrap();
             std::fs::write(dir.join("trustcache.raw"), img4::decode(&fetched[2], None, MAX_COMPONENT as usize).unwrap()).unwrap();
-            match raw(&fetched, Some(&Program { binary: &binary, token: &token, trusted: &[] })) {
+            match raw(&fetched, Some(&Program { binary: &binary, token: &token, trusted: &[], whole: None })) {
                 Ok(disk) => std::fs::write(dir.join("ramdisk-with-program.raw"), disk).unwrap(),
                 Err(e) => eprintln!("the program does not go in: {e:?}"),
             }
@@ -395,7 +405,7 @@ mod tests {
             let was = orchard_formats::hfs::Volume::open(&plain[..], 0).unwrap().file_size(PROBE_IN_PLACE_OF).unwrap();
             eprintln!("HFS+ ramdisk: {PROBE_IN_PLACE_OF} was {was} bytes, the program with its token is {}: {:?}", file.len(), hfs_edit::replace(&mut plain.clone(), PROBE_IN_PLACE_OF, &file));
         }
-        let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[] })).unwrap();
+        let boot = wrap(&fetched, &im4m, Some(&Program { binary: &binary, token: &token, trusted: &[], whole: None })).unwrap();
         eprintln!("device tree {} bytes, ramdisk {}, trust cache {}, kernel {}", boot.devicetree.len(), boot.ramdisk.len(), boot.trustcache.len(), boot.kernelcache.len());
         for (name, image) in &boot.firmware {
             eprintln!("iBoot loads {name}: {} bytes, type {}", image.len(), String::from_utf8_lossy(&orchard_formats::im4p::kind(&fetched_kind(&fetched, name)).unwrap()));
@@ -426,7 +436,17 @@ mod tests {
         assert_eq!(orchard_formats::hfs::Volume::open(&with[..], 0).unwrap().read(PROBE_IN_PLACE_OF).unwrap(), probe);
         // The same through the ramdisk as it is fetched.
         let fetched = vec![im4p(b"dtre", b"tree"), im4p(b"rdsk", &disk), im4p(b"rtsc", b"trust"), im4p(b"krnl", b"kernel")];
-        let program = Program { binary: &probe, token: "ab", trusted: &[] };
+        let program = Program { binary: &probe, token: "ab", trusted: &[], whole: None };
+        let file = orchard_formats::hfs::Volume::open(&raw(&fetched, Some(&program)).unwrap()[..], 0).unwrap().read(PROBE_IN_PLACE_OF).unwrap();
+        assert_eq!(file, [&probe[..], b"ORCHARD-TOKEN=ab"].concat());
+        // An HFS+ ramdisk takes the whole program where one is given, and
+        // the small one where the whole has no room.
+        let whole: Vec<u8> = (0..30_000u32).map(|i| (i % 241) as u8).collect();
+        let program = Program { binary: &probe, token: "ab", trusted: &[], whole: Some(&whole) };
+        let file = orchard_formats::hfs::Volume::open(&raw(&fetched, Some(&program)).unwrap()[..], 0).unwrap().read(PROBE_IN_PLACE_OF).unwrap();
+        assert_eq!(file, [&whole[..], b"ORCHARD-TOKEN=ab"].concat());
+        let large = vec![7; 1 << 20];
+        let program = Program { binary: &probe, token: "ab", trusted: &[], whole: Some(&large) };
         let file = orchard_formats::hfs::Volume::open(&raw(&fetched, Some(&program)).unwrap()[..], 0).unwrap().read(PROBE_IN_PLACE_OF).unwrap();
         assert_eq!(file, [&probe[..], b"ORCHARD-TOKEN=ab"].concat());
         // More than the volume has free.
