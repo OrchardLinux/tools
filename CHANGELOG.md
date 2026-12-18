@@ -9,6 +9,16 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ## [Unreleased]
 
+### Installer and launcher
+
+- The ramdisk resize shrinks iPadOS in one go again, and shows APFS's own
+  progress while it does, a percent that moves every second or so. Before,
+  it shrank in steps only to have something to report, and each step cost
+  time. It makes no pauses between steps, as the app's resize does for
+  iPadOS's watchdog: in Apple's restore system there is none. A second
+  Ctrl-C during it cancels the resize: iPadOS is put back at the size it
+  had, and the device restarts.
+
 ## [0.4.21] - 2026-12-18
 
 ### Installer and launcher

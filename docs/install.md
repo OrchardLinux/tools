@@ -501,6 +501,8 @@ device still running the resize helper is restarted first. Exit status 8.
 
 On the ramdisk route, while the storage is resized, the first press says so
 and a second one within 5 seconds ends the run; after that a press is a
-first one again. The resize goes on on the device either way.
+first one again. The second press cancels the resize: APFS puts iPadOS back
+at the size it had, and the device restarts. A lost cable or a closed
+terminal doesn't stop the resize.
 
 Events and exit statuses: [reference.md](reference.md#install-and-launch).
