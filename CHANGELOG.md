@@ -17,6 +17,20 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   published components `orchard build` reuses, and the installer on the
   device. The progress percent counts all of them, and a stopped download
   still goes on where it left off.
+- A failed start says what got in its way, on Linux as on macOS: the
+  program that has the device open is named in the window and the terminal
+  (with the offer to quit it), and when checkra1n, palera1n or gaster could
+  not take the device ("Resource busy") the error names who had it, or how
+  to find out when it runs under another account. A busy serial port names
+  its holder too.
+- Causes that were dropped now reach the run log: the SSH connection error
+  on the checkra1n route, an SSH step that timed out, checkra1n's own last
+  error, the device helpers' logs before they are removed, why a WSL
+  attach failed, the USB controller and hubs on macOS, and gaster's errors
+  in runs with keybags (hex values withheld). On Linux the install script
+  shows why the window did not open, the "stays awake" note appears only
+  when the computer really is kept awake, and an update that fails to
+  restart says so.
 - The install log says how long each download took and at what speed, and,
   with an install system that reports it, how the device spent its time
   writing the system image (reading back, writing, flushing). A slow install

@@ -297,11 +297,26 @@ case "$os:$cli" in
         open "$apps/Orchard.app" --args app "$@"
         say "$opens" ;;
     Linux:)
-        # Detached: the window stays when this terminal closes.
+        # Detached: the window stays when this terminal closes. What it says
+        # goes to a file, and a window that ends at once with an error says
+        # why here (a missing library, no graphics driver) instead of nothing.
+        out=${XDG_CACHE_HOME:-$HOME/.cache}/orchard/logs/window-start.log
+        mkdir -p "$(dirname "$out")"
         if command -v setsid >/dev/null 2>&1; then
-            (setsid "$bin/orchard" app "$@" </dev/null >/dev/null 2>&1 &)
+            setsid "$bin/orchard" app "$@" </dev/null >"$out" 2>&1 &
         else
-            (nohup "$bin/orchard" app "$@" </dev/null >/dev/null 2>&1 &)
+            nohup "$bin/orchard" app "$@" </dev/null >"$out" 2>&1 &
+        fi
+        pid=$!
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+        status=0
+        kill -0 "$pid" 2>/dev/null || wait "$pid" || status=$?
+        if [ "$status" -ne 0 ]; then
+            say "Orchard's window did not open (exit status $status). What it said:" >&2
+            tail -n 20 "$out" >&2
+            say "All of it is in $out. The same install works in this terminal: orchard install ${system:-NAME}" >&2
+            exit 1
         fi
         say "$opens" ;;
     *)

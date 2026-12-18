@@ -949,7 +949,7 @@ impl<O: Observer> Driver<O> {
                             })
                         });
                         // Who else has the run's device open, where there is exactly one.
-                        if !using_asked && Instant::now() >= using_next && cfg!(target_os = "macos") {
+                        if !using_asked && Instant::now() >= using_next {
                             using_next = Instant::now() + Duration::from_secs(1);
                             match named.as_slice() {
                                 [device] => {

@@ -285,7 +285,10 @@ fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
         if !done {
             if let Ok(Some(status)) = child.try_wait() {
                 if !status.success() {
-                    break Err(fail(format!("checkra1n failed ({status}); its log: {}", log_path.display())));
+                    // Its own last error (and who took the device, if that was it).
+                    let text = read_log();
+                    let failed = last_word(&text).unwrap_or_else(|| fail(format!("checkra1n failed ({status}); its log: {}", log_path.display())));
+                    break Err(crate::usb_node::taken("checkra1n", at.as_deref(), &text, failed));
                 }
             }
         }
@@ -295,11 +298,11 @@ fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
         }
         if changed.elapsed() >= SILENT_AFTER_ERROR {
             if let Some(failed) = last_word(&text) {
-                break Err(failed);
+                break Err(crate::usb_node::taken("checkra1n", at.as_deref(), &text, failed));
             }
         }
         if Instant::now() > until {
-            break Err(timed_out(&text, usbmuxd_down));
+            break Err(crate::usb_node::taken("checkra1n", at.as_deref(), &text, timed_out(&text, usbmuxd_down)));
         }
     };
     let _ = child.kill();
@@ -383,6 +386,17 @@ impl Ssh {
 
     fn wait(mut command: Command, stdin: Option<&[u8]>, most: Duration) -> Result<Ran> {
         let mut child = command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+        // Read on the side: a ProxyCommand that outlives a stopped ssh keeps
+        // the pipe open, and what was said must not wait for it.
+        let (said_tx, said_rx) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                let _ = said_tx.send(text);
+            });
+        }
+        let said = |wait: Duration| said_rx.recv_timeout(wait).unwrap_or_default();
         if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
             // The device reads as it writes: a write error is the command's to report.
             let _ = pipe.write_all(data);
@@ -394,16 +408,16 @@ impl Ssh {
                 None if Instant::now() > until => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Ok(Ran { code: None, stderr: String::new() });
+                    // That it was stopped, and what ssh said until then.
+                    let text = said(Duration::from_secs(2));
+                    let text = text.trim();
+                    let stderr = format!("no answer within {} s{}", most.as_secs(), if text.is_empty() { String::new() } else { format!(" ({text})") });
+                    return Ok(Ran { code: None, stderr });
                 }
                 None => std::thread::sleep(Duration::from_millis(100)),
             }
         };
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        Ok(Ran { code, stderr })
+        Ok(Ran { code, stderr: said(Duration::from_secs(5)) })
     }
 
     /// Runs `script` on the device.
@@ -467,6 +481,21 @@ fn busy(ssh: &Ssh) -> Result<Option<bool>> {
     })
 }
 
+/// The last lines of a helper's own log on the device, into the run log,
+/// before its folder goes: what it said before it stopped or died is the
+/// cause a lost helper leaves nowhere else.
+fn keep_log(ssh: &Ssh, path: &str, who: &str) {
+    match ssh.sh(&format!("[ -f {path} ] && tail -n 40 {path} 1>&2"), None, Duration::from_secs(20)) {
+        Ok(ran) if ran.code == Some(0) => {
+            for line in ran.stderr.lines().filter(|l| !l.trim().is_empty()) {
+                eprintln!("{} {who}: {line}", crate::install::stamp());
+            }
+        }
+        Ok(ran) => eprintln!("{} {who}: its log could not be read ({})", crate::install::stamp(), if ran.stderr.trim().is_empty() { "none on the device".to_owned() } else { ran.stderr.trim().to_owned() }),
+        Err(e) => eprintln!("{} {who}: its log could not be read ({e})", crate::install::stamp()),
+    }
+}
+
 /// How taking the app off went.
 enum Left {
     Removed,
@@ -491,6 +520,7 @@ fn finish(ssh: &Ssh) -> Result<Left> {
         Some(3) => return Ok(Left::Busy),
         _ => return Ok(Left::Unanswered),
     }
+    keep_log(ssh, HELPER_LOG, "resize helper");
     let removed = ssh.sh(&format!("{HELPER} --unregister-app {APP}; rm -rf {SESSION}"), None, Duration::from_secs(90))?;
     match removed.code {
         Some(0) => Ok(Left::Removed),
@@ -619,6 +649,7 @@ pub fn companion(executor: &Executor, soc: &str, ecid: Option<&str>, helper: &[u
 impl Companion {
     /// Stops the helper and removes its folder.
     pub fn remove(&self) -> Result<()> {
+        keep_log(&self.ssh, &format!("{COMPANION}/helper.out"), "companion helper");
         let pidfile = format!("{COMPANION}/helper.pid");
         self.ssh.must(&format!("if [ -f {pidfile} ]; then kill \"$(cat {pidfile})\" 2>/dev/null; fi; rm -rf {COMPANION}"), "Removing the helper", None)
     }

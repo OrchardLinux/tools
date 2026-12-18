@@ -224,9 +224,15 @@ pub fn restart() -> Result<()> {
     let path = READY.get().ok_or_else(|| Error::new(Code::NotFound, "no newer release is in place"))?;
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).filter(|a| !a.to_string_lossy().starts_with("-psn_")).collect();
     // Waits (at most 30 s) until this program is gone, then starts the new one.
-    let wait = r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i+1)); done; exec "$@""#;
+    // What the new release says goes to a log; one that fails to start says
+    // so on the desktop (Linux; macOS's open shows its own alert) instead
+    // of nothing at all.
+    let wait = r#"pid=$1; log=$2; shift 2; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i+1)); done; "$@" >"$log" 2>&1; s=$?; if [ "$s" -ne 0 ]; then command -v notify-send >/dev/null 2>&1 && notify-send "Orchard did not start after its update" "$(tail -n 3 "$log") (all of it: $log)"; fi; exit "$s""#;
+    let log = store::default_dir().map(|d| d.join("logs")).unwrap_or_else(|_| std::env::temp_dir());
+    let _ = std::fs::create_dir_all(&log);
+    let log = log.join("update-restart.log");
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(wait).arg("sh").arg(std::process::id().to_string());
+    command.arg("-c").arg(wait).arg("sh").arg(std::process::id().to_string()).arg(&log);
     if cfg!(target_os = "macos") {
         // Without arguments the bundle's Info.plist opens the window.
         command.arg("/usr/bin/open").arg("-n").arg(path);
