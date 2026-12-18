@@ -79,6 +79,32 @@ pub(crate) fn wait_accessible(location: &str) -> Result<(), Error> {
     wait_at(location, Path::new("/sys/bus/usb/devices"), Path::new("/dev/bus/usb"), ACCESS_WAIT)
 }
 
+/// Before a start from DFU or recovery (Linux): the old enumeration scheme
+/// on the device's port (bit 0 of its quirks), which the device's next
+/// stages need on some computers (usb_access.rs). Orchard's rule sets it as
+/// the device arrives; run as root, this sets it too. Said in the run log
+/// either way, so a run without it shows that.
+pub(crate) fn old_scheme(location: &str) {
+    if !cfg!(target_os = "linux") || location.is_empty() || location.contains('/') || location.starts_with("0x") {
+        return;
+    }
+    let line = old_scheme_at(&Path::new("/sys/bus/usb/devices").join(location).join("port/quirks"));
+    crate::bench::say("setup", &line);
+}
+
+fn old_scheme_at(quirks: &Path) -> String {
+    let Some(value) = std::fs::read_to_string(quirks).ok().and_then(|v| u32::from_str_radix(v.trim(), 16).ok()) else {
+        return "USB port: its quirks can't be read; enumeration scheme unknown".to_owned();
+    };
+    if value & 1 == 1 {
+        return "USB port: old enumeration scheme on".to_owned();
+    }
+    match std::fs::write(quirks, format!("{:x}", value | 1)) {
+        Ok(()) => "USB port: old enumeration scheme turned on for this port".to_owned(),
+        Err(_) => "USB port: old enumeration scheme off (Orchard's USB rule turns it on: `orchard setup usb`)".to_owned(),
+    }
+}
+
 /// The node stayed refused.
 fn denied(node: &str) -> Error {
     Error::new(Code::Usb, format!("USB permission: this account may not open the device ({node}), and it got no access within {} s", ACCESS_WAIT.as_secs()))
@@ -196,6 +222,18 @@ mod tests {
     fn mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn the_old_scheme_is_said_and_set_where_it_can_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let quirks = dir.path().join("quirks");
+        std::fs::write(&quirks, "00000001\n").unwrap();
+        assert_eq!(old_scheme_at(&quirks), "USB port: old enumeration scheme on");
+        std::fs::write(&quirks, "00000002\n").unwrap();
+        assert_eq!(old_scheme_at(&quirks), "USB port: old enumeration scheme turned on for this port");
+        assert_eq!(std::fs::read_to_string(&quirks).unwrap(), "3");
+        assert!(old_scheme_at(&dir.path().join("none")).contains("can't be read"));
     }
 
     #[test]

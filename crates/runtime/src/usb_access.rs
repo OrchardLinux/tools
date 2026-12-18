@@ -48,6 +48,11 @@ const FASTCHARGE: &str = "apple-mfi-fastcharge";
 /// `ORCHARD_FASTCHARGE_OFF=1`: the rule also takes that driver off a device
 /// in DFU or recovery mode.
 const FASTCHARGE_OFF: &str = "ORCHARD_FASTCHARGE_OFF";
+/// The rule's match for an Apple device arriving in recovery or DFU mode.
+const OLD_SCHEME_MATCH: &str = "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227|1281\"";
+/// What it runs: bit 0 of its port's quirks on, the other bits kept. udev
+/// reads `$$` as `$` and `%%` as `%`; `%p` is the device's path.
+const OLD_SCHEME_RUN: &str = "/bin/sh -c 'q=/sys%p/port/quirks; [ -w $$q ] && printf %%x $$(( 0x$$(cat $$q) | 1 )) > $$q'";
 /// What tells ModemManager to leave a device alone.
 const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
 /// What tells libmtp's rule not to probe a device (mtp-probe).
@@ -108,6 +113,15 @@ fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
         "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
          ATTR{{idProduct}}==\"{DFU:04x}\", RUN+=\"/bin/sh -c 'chgrp {group} /sys%p/port/disable && chmod g+w /sys%p/port/disable'\""
     ));
+    // A7 boot ROMs and Pongo come back from the exploit with a garbled
+    // descriptor (-71) or not at all (-110) under the kernel's new
+    // enumeration scheme on some computers; the old scheme on their port
+    // fixes it (orchard#934: 2 of 2 with it, every run without it failed;
+    // docs/bring-up/j85m.md). Bit 0 of the port's quirks
+    // (USB_PORT_QUIRK_OLD_SCHEME) is that port only, set as the device
+    // shows up in recovery or DFU mode, so its next stages enumerate so.
+    lines.push("# Enumerates the device's next stages (pwned DFU, Pongo, m1n1) with the old scheme on its port.".to_owned());
+    lines.push(format!("{OLD_SCHEME_MATCH}, RUN+=\"{OLD_SCHEME_RUN}\""));
     // Not by default: taking the driver off makes the kernel unconfigure
     // the device (SET_CONFIGURATION 0), and what that does to a boot ROM
     // mid-exploit is not known. For a computer where starts fail with the
@@ -247,6 +261,23 @@ fn is_wsl(version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn the_rule_turns_on_the_old_scheme_on_the_port_only() {
+        let rule = rules_with("staff", false).unwrap();
+        assert!(rule.contains(&format!("{OLD_SCHEME_MATCH}, RUN+=\"{OLD_SCHEME_RUN}\"")), "{rule}");
+        // What udev runs, with its substitutions, on a port that has the
+        // fast-enumeration quirk (bit 1) already: bit 0 joins it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("3-5/port")).unwrap();
+        std::fs::write(dir.path().join("3-5/port/quirks"), "00000002\n").unwrap();
+        let command = OLD_SCHEME_RUN.replace("$$", "$").replace("%%", "%").replace("/sys%p", &dir.path().join("3-5").display().to_string());
+        let script = command.strip_prefix("/bin/sh -c '").and_then(|c| c.strip_suffix('\'')).unwrap();
+        let ran = std::process::Command::new("/bin/sh").arg("-c").arg(script).status().unwrap();
+        assert!(ran.success());
+        assert_eq!(std::fs::read_to_string(dir.path().join("3-5/port/quirks")).unwrap(), "3");
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]
