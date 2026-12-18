@@ -11,6 +11,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- Downloads from GitHub, above all the system image, use eight connections
+  at once, so they are much faster when GitHub is slow: it limits each
+  connection, not the computer. The same goes for `orchard update`, the
+  published components `orchard build` reuses, and the installer on the
+  device. The progress percent counts all of them, and a stopped download
+  still goes on where it left off.
 - The install log says how long each download took and at what speed, and,
   with an install system that reports it, how the device spent its time
   writing the system image (reading back, writing, flushing). A slow install
