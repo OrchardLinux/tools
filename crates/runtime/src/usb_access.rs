@@ -1,7 +1,7 @@
 //! Linux: lets the user's own account reach the device on USB, once per
 //! computer: a udev rule for every stage orchard and the windows talk to
-//! (DFU, recovery, Pongo, m1n1, and Orchard's own systems with their serial
-//! consoles), plus write access to the port's `disable` control of a device
+//! (DFU, recovery, Pongo, m1n1, Orchard's own systems with their serial
+//! consoles, and iOS itself for orchard's own usbmux), plus write access to the port's `disable` control of a device
 //! in DFU, for the USB port reset after checkm8 (replug.rs). ModemManager
 //! and libmtp's mtp-probe are told to leave all of them alone.
 //!
@@ -38,6 +38,10 @@ const WITH_CONSOLE: [u16; 4] = [0x4142, 0x4144, 0x4145, 0x4146];
 /// `launch --disk` can't claim the disk interface and the system waits for its
 /// disk.
 const INSTALLED: u16 = 0x1014;
+/// Devices running iOS (0x1290 to 0x12bf, as usbmuxd's rule matches them):
+/// without usbmuxd orchard opens their usbmux interface itself
+/// (orchard_usbmux_direct), and sets their configuration.
+const IOS: &str = "129[0-9a-f]|12[ab][0-9a-f]";
 /// m1n1's proxy, which is a serial port too.
 const M1N1: (u16, u16) = (0x1209, 0x316d);
 const DFU: u16 = 0x1227;
@@ -102,6 +106,7 @@ fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
             lines.push(format!("SUBSYSTEM==\"tty\", ATTRS{{idVendor}}==\"{vendor:04x}\", ATTRS{{idProduct}}==\"{product:04x}\", {access}"));
         }
     }
+    lines.push(format!("SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{APPLE:04x}\", ATTR{{idProduct}}==\"{IOS}\", {access}"));
     lines.push(format!(
         "SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{APPLE:04x}\", ATTR{{idProduct}}==\"{INSTALLED:04x}\", ATTR{{serial}}==\"*BOARD:*\", {access}"
     ));
@@ -322,6 +327,8 @@ mod tests {
             assert!(r.contains(&format!("ATTR{{idProduct}}==\"{product}\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\"")), "{product}");
         }
         assert!(r.contains("chgrp staff /sys%p/port/disable && chmod g+w /sys%p/port/disable"));
+        // iOS itself, for orchard's own usbmux: 0x1290 to 0x12bf.
+        assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"129[0-9a-f]|12[ab][0-9a-f]\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\""));
         // m1n1's proxy and the systems' consoles are serial ports as well.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1209\", ATTR{idProduct}==\"316d\""));
         assert_eq!(r.matches("SUBSYSTEM==\"tty\"").count(), 6);

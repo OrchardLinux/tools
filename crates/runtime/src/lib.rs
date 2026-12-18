@@ -37,6 +37,7 @@ pub mod timezone;
 pub mod session_log;
 pub mod lockdown;
 pub mod overlay;
+pub mod pairing;
 pub mod ready;
 pub mod records;
 pub mod ramdisk_access;

@@ -7,6 +7,8 @@
 //! - `orchard usbmux-proxy PORT UDID`: ssh's ProxyCommand into this program
 //!   (the checkra1n helper's session): the cable's connection on its input
 //!   and output, and nothing else.
+//! - `orchard usbmuxd`: orchard's own usbmux server (Linux without
+//!   usbmuxd), which orchard starts detached itself.
 //! - `orchard boot-test`: the Boot Test window, a boot chain started by hand,
 //!   a step at a time, with one log of everything.
 //! - Anything else: the command line, as `orchard` on its own.
@@ -18,6 +20,17 @@ fn main() -> ExitCode {
     orchard_cache::panic_log::install();
     let args: Vec<OsString> = std::env::args_os().collect();
     let first = args.get(1).and_then(|a| a.to_str());
+    // orchard's own usbmux server, started detached where usbmuxd isn't
+    // installed (Linux).
+    if first == Some(orchard_runtime::usbmux::OWN_COMMAND) && args.len() == 2 {
+        return match orchard_runtime::usbmux::serve_own() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("usbmuxd: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if first == Some("usbmux-proxy") {
         if let [_, _, port, udid] = args.as_slice() {
             if let (Some(port), Some(udid)) = (port.to_str().and_then(|p| p.parse().ok()), udid.to_str()) {
