@@ -3042,8 +3042,20 @@ fn usbmuxd_not_answering_is_said_until_it_answers() {
     let missing = Usbmuxd { installed: false, command: None };
     assert_eq!(missing.text().0, "usbmuxd isn't installed");
     assert!(missing.text().1.ends_with("Install the usbmuxd package for this computer."));
+    // The button: one start at a time; a failure says why; answering ends it.
+    let (flow, effects) = step(App::Installer, flow, Event::FixUsbmuxd);
+    assert_eq!(effects, vec![Effect::FixUsbmuxd]);
+    assert_eq!(flow.usbmuxd_fix, Some(UsbmuxdFix::Running));
+    let (flow, effects) = step(App::Installer, flow, Event::FixUsbmuxd);
+    assert!(effects.is_empty(), "already running");
+    let (flow, _) = step(App::Installer, flow, Event::UsbmuxdFixFailed("cancelled".into()));
+    assert_eq!(flow.usbmuxd_fix, Some(UsbmuxdFix::Failed("cancelled".into())));
     let (flow, _) = step(App::Installer, flow, Event::Usbmuxd(None));
     assert_eq!(flow.usbmuxd, None);
+    assert_eq!(flow.usbmuxd_fix, None);
+    // Nothing to start: the button does nothing.
+    let (_, effects) = step(App::Installer, flow, Event::FixUsbmuxd);
+    assert!(effects.is_empty());
 }
 
 // ---- A system without a version for every board ----

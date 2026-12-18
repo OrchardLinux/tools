@@ -689,6 +689,15 @@ pub enum State {
     ChooseSystem { device: Device, mode: UsbMode, selected: usize, channel: Channel },
 }
 
+/// Starting usbmuxd from the notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbmuxdFix {
+    /// Asked for; the password prompt is up or it runs.
+    Running,
+    /// It failed or was cancelled, and why.
+    Failed(String),
+}
+
 /// usbmuxd not answering while a device running iOS is on USB: the
 /// installers say so, with the command that fixes it on this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -788,6 +797,10 @@ pub enum Event {
     /// usbmuxd doesn't answer while a device running iOS is on USB, or
     /// answers again (None): nothing reaches a device in iOS without it.
     Usbmuxd(Option<Usbmuxd>),
+    /// The person asked to start (or install) usbmuxd: the notice's button.
+    FixUsbmuxd,
+    /// Starting it failed or was cancelled, and why.
+    UsbmuxdFixFailed(String),
     /// Another orchard holds the device the flow works on (its lock): the
     /// lock's refusal, or None once this run holds the device it works on.
     LockRefused(Option<String>),
@@ -955,6 +968,8 @@ pub enum Effect {
     /// In recovery mode: restart the device, while the user holds the buttons.
     RestartFromRecovery(DeviceId),
     /// Send a device running iOS into recovery mode.
+    /// Start (or install and start) usbmuxd, with the password prompt.
+    FixUsbmuxd,
     EnterRecovery(DeviceId),
     /// Restart a device running Orchard Linux (a RAM payload or an installed
     /// system) into recovery mode: iBoot's auto-boot off, then a restart.
@@ -1013,6 +1028,8 @@ pub struct Flow {
     pub used_by: Option<(u32, String)>,
     /// usbmuxd doesn't answer while a device running iOS is on USB.
     pub usbmuxd: Option<Usbmuxd>,
+    /// Starting usbmuxd: running (the password prompt is up), or why it failed.
+    pub usbmuxd_fix: Option<UsbmuxdFix>,
     /// Another orchard holds the device this run took up: the lock's
     /// refusal as it reads (its message, its hint on a line of its own).
     /// Nothing is done to the device meanwhile; the runtime leaves it to
@@ -1533,7 +1550,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2325,7 +2342,22 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             return (flow, out);
         }
         Event::Usbmuxd(problem) => {
+            // Answering again ends a start that was running or failed.
+            if problem.is_none() {
+                flow.usbmuxd_fix = None;
+            }
             flow.usbmuxd = problem;
+            return (flow, out);
+        }
+        Event::FixUsbmuxd => {
+            if flow.usbmuxd.is_some() && flow.usbmuxd_fix != Some(UsbmuxdFix::Running) {
+                flow.usbmuxd_fix = Some(UsbmuxdFix::Running);
+                out.push(Effect::FixUsbmuxd);
+            }
+            return (flow, out);
+        }
+        Event::UsbmuxdFixFailed(why) => {
+            flow.usbmuxd_fix = Some(UsbmuxdFix::Failed(why));
             return (flow, out);
         }
         Event::LockRefused(refusal) => {
