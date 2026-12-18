@@ -817,6 +817,30 @@ pub(crate) fn used_notice(flow: &Flow, cx: &mut Context<Installer>) -> Option<Di
     )
 }
 
+/// usbmuxd doesn't answer while the iPad runs iPadOS: said, with the
+/// command that fixes it on this computer and the link that copies it. It
+/// goes once usbmuxd answers again.
+pub(crate) fn usbmuxd_notice(installer: &Installer, cx: &mut Context<Installer>) -> Option<Div> {
+    let problem = installer.flow.usbmuxd.as_ref()?;
+    let (head, body) = problem.text();
+    let Some(command) = problem.command.clone() else {
+        return Some(notice(NoticeTone::Warning, head, orchard_flow::for_device(&body).to_owned()));
+    };
+    let intro = orchard_flow::for_device("Orchard reaches your iPad through usbmuxd while it runs iPadOS. Run this in a terminal:").to_owned();
+    let copied = installer.copied_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500));
+    let line = command.clone();
+    let copy = pressable(crate::screens::link("copy-usbmuxd"), crate::screens::link_ring, cx, move |this, _, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(line.clone()));
+        this.copied_at = Some(Instant::now());
+        cx.notify();
+    });
+    Some(
+        notice(NoticeTone::Warning, head, intro)
+            .child(div().font_family(MONO).text_size(px(12.)).text_color(c(SUBTITLE)).child(command))
+            .child(div().pt(px(4.)).flex().flex_row().child(crate::screens::link_look(copy, if copied { "check" } else { "copy" }, if copied { "Copied" } else { "Copy" }, Tone::Accent))),
+    )
+}
+
 /// Found, with what comes next: through DFU mode (Continue), or the helper
 /// app opened again (a Status while the window waits for it); the Options
 /// change the way for this round.

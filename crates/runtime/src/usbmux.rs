@@ -16,19 +16,69 @@ use std::time::Duration;
 pub const SOCKET: &str = "/var/run/usbmuxd";
 
 /// What the installer says about a connected device that doesn't answer:
-/// on Linux without usbmuxd, no device running iOS ever can (and none shows
-/// "Trust This Computer"), so that is said instead of a replug.
+/// on Linux without a usbmuxd that answers, no device running iOS ever can
+/// (and none shows "Trust This Computer"), so the usbmuxd notice says that;
+/// otherwise a replug.
 pub fn unresponsive_text() -> &'static str {
-    unresponsive_text_for(cfg!(target_os = "linux"), Path::new(SOCKET).exists())
+    unresponsive_text_for(cfg!(target_os = "linux"), answers(Path::new(SOCKET)))
 }
 
-fn unresponsive_text_for(linux: bool, usbmuxd_running: bool) -> &'static str {
-    if linux && !usbmuxd_running {
-        "This computer can't talk to devices running iOS yet. Install usbmuxd, then plug the device in again."
+fn unresponsive_text_for(linux: bool, usbmuxd_answers: bool) -> &'static str {
+    if linux && !usbmuxd_answers {
+        "This computer can't talk to devices running iOS: usbmuxd isn't running."
     } else {
         "A device is connected but isn't responding. Unplug the cable at the device and plug it back in."
     }
 }
+
+/// Whether usbmuxd answers at `socket`: a socket file that refuses is a
+/// usbmuxd that stopped (it leaves the file behind).
+pub fn answers(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}
+
+/// What is wrong with usbmuxd while a device running iOS is on USB, if
+/// anything. usbmuxd runs only while such a device is there: udev starts
+/// it when one arrives and stops it when the last one leaves
+/// (39-usbmuxd.rules, `usbmuxd -x`), so it not answering matters only then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Installed, but not answering; else not installed at all.
+    pub installed: bool,
+    /// The command that fixes it on this computer, where one is known.
+    pub command: Option<String>,
+}
+
+/// usbmuxd's problem now, None when it answers (macOS: it is part of the
+/// system and always answers).
+pub fn problem() -> Option<Problem> {
+    if answers(Path::new(SOCKET)) {
+        return None;
+    }
+    let installed = ["/usr/sbin/usbmuxd", "/usr/bin/usbmuxd", "/sbin/usbmuxd", "/usr/local/sbin/usbmuxd", "/usr/local/bin/usbmuxd"].iter().any(|p| Path::new(p).is_file());
+    let on_path = |name: &str| ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().any(|d| Path::new(d).join(name).is_file());
+    Some(Problem { installed, command: fix(installed, &on_path) })
+}
+
+/// The command that starts (installed) or installs usbmuxd, from what is on
+/// this computer (`on_path`): systemd starts it; a package manager installs it.
+fn fix(installed: bool, on_path: &dyn Fn(&str) -> bool) -> Option<String> {
+    if installed {
+        return Some(if on_path("systemctl") { "sudo systemctl restart usbmuxd".into() } else { "sudo usbmuxd".into() });
+    }
+    [
+        ("apt-get", "sudo apt-get install -y usbmuxd"),
+        ("dnf", "sudo dnf install -y usbmuxd"),
+        ("pacman", "sudo pacman -S --needed usbmuxd"),
+        ("zypper", "sudo zypper install usbmuxd"),
+        ("apk", "sudo apk add usbmuxd"),
+        ("xbps-install", "sudo xbps-install -y usbmuxd"),
+    ]
+    .iter()
+    .find(|(manager, _)| on_path(manager))
+    .map(|(_, line)| (*line).to_owned())
+}
+
 const PLIST: u32 = 8;
 const VERSION: u32 = 1;
 const MAX_MESSAGE: u32 = 1 << 20;
@@ -84,8 +134,9 @@ fn request(kind: &str) -> Dictionary {
 
 fn open(socket: &Path) -> Result<UnixStream> {
     let stream = UnixStream::connect(socket).map_err(|e| {
+        // Normal while no device runs iOS: udev starts usbmuxd for one.
         Error::new(Code::NotFound, format!("usbmuxd is not running ({e})"))
-            .hint("on Linux, install and start the usbmuxd package")
+            .hint("on Linux it runs while a device running iOS is connected; with one connected, start it (systemctl restart usbmuxd) or install the usbmuxd package")
     })?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     Ok(stream)
@@ -250,10 +301,31 @@ mod tests {
     }
 
     #[test]
-    fn linux_without_usbmuxd_says_to_install_it() {
-        assert!(unresponsive_text_for(true, false).contains("Install usbmuxd"));
+    fn linux_without_usbmuxd_says_so() {
+        assert!(unresponsive_text_for(true, false).contains("usbmuxd isn't running"));
         assert!(unresponsive_text_for(true, true).contains("isn't responding"));
         assert!(unresponsive_text_for(false, false).contains("isn't responding"), "macOS has its own");
+    }
+
+    #[test]
+    fn a_socket_file_that_refuses_is_a_stopped_usbmuxd() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usbmuxd");
+        assert!(!answers(&path), "no file");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(answers(&path));
+        drop(listener);
+        assert!(path.exists() && !answers(&path), "the file stays when it stops");
+    }
+
+    #[test]
+    fn the_fix_is_the_command_for_this_computer() {
+        let has = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
+        assert_eq!(fix(true, &has(&["systemctl", "pacman"])).as_deref(), Some("sudo systemctl restart usbmuxd"));
+        assert_eq!(fix(true, &has(&["apk"])).as_deref(), Some("sudo usbmuxd"));
+        assert_eq!(fix(false, &has(&["systemctl", "pacman"])).as_deref(), Some("sudo pacman -S --needed usbmuxd"));
+        assert_eq!(fix(false, &has(&["systemctl", "apt-get"])).as_deref(), Some("sudo apt-get install -y usbmuxd"));
+        assert_eq!(fix(false, &has(&[])), None);
     }
 
 }

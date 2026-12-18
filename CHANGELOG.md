@@ -11,6 +11,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- When an iPad or iPhone running iOS is connected and usbmuxd doesn't
+  answer (stopped, or not installed), the installer and the launcher say
+  so in the window and in the terminal, with the command that starts or
+  installs it on this computer (and a Copy link in the window). Before, a
+  stopped usbmuxd showed as "not responding, replug", and the log told
+  everyone to install it even while it was only stopped between modes.
 - Downloads from GitHub, above all the system image, use eight connections
   at once, so they are much faster when GitHub is slow: it limits each
   connection, not the computer. The same goes for `orchard update`, the
