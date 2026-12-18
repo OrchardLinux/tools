@@ -6,21 +6,91 @@
 //! header, version 1, message type 8 for property lists, tag), then an XML
 //! property list. After a successful `Connect`, the socket carries the
 //! device port's bytes.
+//!
+//! On Linux without a usbmuxd that answers, the requests for [`SOCKET`]
+//! go to orchard's own (orchard_usbmux_direct): the same protocol on a
+//! private socket, served by the first orchard process that needs it,
+//! which talks to the devices over USB itself. Nothing to install.
 use orchard_cache::{Code, Error, Result};
 use plist::{Dictionary, Value};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SOCKET: &str = "/var/run/usbmuxd";
 
+/// Which usbmux the requests for `socket` go to: the one asked for, unless
+/// it is the system's usbmuxd on Linux and orchard's own takes its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    /// The socket as given: the system's usbmuxd (or a test's).
+    Given,
+    /// orchard's own, served by this process or another orchard process.
+    Own(orchard_usbmux_direct::Served),
+    /// orchard's own couldn't start; the system's socket stays.
+    OwnFailed(String),
+}
+
+/// Where requests for `socket` go, and which way that is. orchard's own
+/// stays once it serves (in this process or another): the devices are
+/// then claimed by it, and a usbmuxd started later can't reach them.
+fn route(socket: &Path) -> (PathBuf, Route) {
+    if socket != Path::new(SOCKET) || !cfg!(target_os = "linux") {
+        return (socket.to_owned(), Route::Given);
+    }
+    let own = orchard_usbmux_direct::socket_path();
+    if UnixStream::connect(&own).is_ok() {
+        return (own, Route::Own(orchard_usbmux_direct::Served::Elsewhere));
+    }
+    if answers(socket) {
+        return (socket.to_owned(), Route::Given);
+    }
+    match orchard_usbmux_direct::serve() {
+        Ok((path, served)) => (path, Route::Own(served)),
+        Err(e) => (socket.to_owned(), Route::OwnFailed(e.to_string())),
+    }
+}
+
+/// The socket to send requests for `socket` to; the run log says which
+/// way they go, once and whenever that changes.
+fn routed(socket: &Path) -> PathBuf {
+    static SAID: std::sync::Mutex<Option<(PathBuf, Route)>> = std::sync::Mutex::new(None);
+    let (path, how) = route(socket);
+    if socket == Path::new(SOCKET) {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        // Here and elsewhere are the same way for the log.
+        let same = |a: &Route, b: &Route| matches!((a, b), (Route::Own(_), Route::Own(_))) || a == b;
+        if !said.as_ref().is_some_and(|(p, h)| *p == path && same(h, &how)) {
+            let line = match &how {
+                Route::Given => format!("through the system's usbmuxd ({})", path.display()),
+                Route::Own(orchard_usbmux_direct::Served::Here) => {
+                    format!("usbmuxd doesn't answer; orchard talks to devices running iOS over USB itself (served here at {})", path.display())
+                }
+                Route::Own(orchard_usbmux_direct::Served::Elsewhere) => {
+                    format!("usbmuxd doesn't answer; through orchard's own usbmux of another orchard process ({})", path.display())
+                }
+                Route::OwnFailed(e) => format!("usbmuxd doesn't answer, and orchard's own usbmux couldn't start: {e}"),
+            };
+            eprintln!("{} usbmux: {line}", crate::install::stamp());
+            *said = Some((path.clone(), how));
+        }
+    }
+    path
+}
+
+/// Whether requests for `socket` go to orchard's own usbmux: then orchard
+/// also pairs with the device itself, as usbmuxd's preflight would.
+pub fn is_own(socket: &Path) -> bool {
+    matches!(route(socket).1, Route::Own(_))
+}
+
 /// What the installer says about a connected device that doesn't answer:
-/// on Linux without a usbmuxd that answers, no device running iOS ever can
-/// (and none shows "Trust This Computer"), so the usbmuxd notice says that;
-/// otherwise a replug.
+/// on Linux without a usbmux that answers (the system's or orchard's own),
+/// no device running iOS ever can (and none shows "Trust This Computer"),
+/// so the usbmuxd notice says that; otherwise a replug.
 pub fn unresponsive_text() -> &'static str {
-    unresponsive_text_for(cfg!(target_os = "linux"), answers(Path::new(SOCKET)))
+    unresponsive_text_for(cfg!(target_os = "linux"), problem().is_none())
 }
 
 fn unresponsive_text_for(linux: bool, usbmuxd_answers: bool) -> &'static str {
@@ -52,7 +122,8 @@ pub struct Problem {
 /// usbmuxd's problem now, None when it answers (macOS: it is part of the
 /// system and always answers).
 pub fn problem() -> Option<Problem> {
-    if answers(Path::new(SOCKET)) {
+    // orchard's own usbmux takes usbmuxd's place where it can start.
+    if answers(Path::new(SOCKET)) || is_own(Path::new(SOCKET)) {
         return None;
     }
     let installed = ["/usr/sbin/usbmuxd", "/usr/bin/usbmuxd", "/sbin/usbmuxd", "/usr/local/sbin/usbmuxd", "/usr/local/bin/usbmuxd"].iter().any(|p| Path::new(p).is_file());
@@ -133,7 +204,7 @@ fn request(kind: &str) -> Dictionary {
 }
 
 fn open(socket: &Path) -> Result<UnixStream> {
-    let stream = UnixStream::connect(socket).map_err(|e| {
+    let stream = UnixStream::connect(routed(socket)).map_err(|e| {
         // Normal while no device runs iOS: udev starts usbmuxd for one.
         Error::new(Code::NotFound, format!("usbmuxd is not running ({e})"))
             .hint("on Linux it runs while a device running iOS is connected; with one connected, start it (systemctl restart usbmuxd) or install the usbmuxd package")
@@ -208,6 +279,39 @@ pub fn pair_record(socket: &Path, udid: &str) -> Result<Dictionary> {
             .ok_or_else(|| fail("usbmuxd's pair record is not a property list"));
     }
     Err(Error::new(Code::Refused, "the device has not trusted this computer").hint("unlock the device and tap Trust"))
+}
+
+/// Keeps `record` as the pair record of the device `udid` (usbmuxd's
+/// SavePairRecord): after this computer paired with it itself.
+pub fn save_pair_record(socket: &Path, udid: &str, record: &Dictionary) -> Result<()> {
+    let mut data = Vec::new();
+    Value::Dictionary(record.clone()).to_writer_xml(&mut data).map_err(|e| fail(e.to_string()))?;
+    let mut stream = open(socket)?;
+    let mut message = request("SavePairRecord");
+    message.insert("PairRecordID".into(), udid.into());
+    message.insert("PairRecordData".into(), Value::Data(data));
+    send(&mut stream, 4, message)?;
+    match receive(&mut stream)?.get("Number").and_then(Value::as_unsigned_integer) {
+        Some(0) => Ok(()),
+        other => Err(fail(format!("usbmux didn't keep the pair record ({other:?})"))),
+    }
+}
+
+/// Forgets the pair record of the device `udid` (usbmuxd's
+/// DeletePairRecord): the device took its trust back.
+pub fn delete_pair_record(socket: &Path, udid: &str) -> Result<()> {
+    let mut stream = open(socket)?;
+    let mut message = request("DeletePairRecord");
+    message.insert("PairRecordID".into(), udid.into());
+    send(&mut stream, 5, message)?;
+    receive(&mut stream).map(drop)
+}
+
+/// This computer's SystemBUID, as usbmux keeps it (ReadBUID).
+pub fn buid(socket: &Path) -> Result<String> {
+    let mut stream = open(socket)?;
+    send(&mut stream, 6, request("ReadBUID"))?;
+    receive(&mut stream)?.get("BUID").and_then(Value::as_string).map(str::to_owned).ok_or_else(|| fail("usbmux gave no BUID"))
 }
 
 /// A stream to `port` on the device with this UDID, over USB.
