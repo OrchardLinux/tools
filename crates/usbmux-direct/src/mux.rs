@@ -466,6 +466,12 @@ pub(crate) mod tests {
         let sent = fake.sent.clone();
         let mux = Mux::start(fake, Duration::from_secs(5)).unwrap();
         assert_eq!(mux.version(), 2);
+        // The reader answers the version with the setup packet, which the
+        // writer thread sends: it may still be on its way when start returns.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sent.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let sent = sent.lock().unwrap();
         assert_eq!(sent[0], wire::encode(0, wire::VERSION, (0, 0), &wire::version_body(2, 0)));
         assert_eq!(sent[1], wire::encode(2, wire::SETUP, (0, 0xffff), &[7]));
