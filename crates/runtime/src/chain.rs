@@ -492,6 +492,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     // this account access.
     crate::bench::say_usb_path(&location);
     crate::usb_node::wait_accessible(&location)?;
+    crate::usb_node::old_scheme(&location);
     if let Some(ecid) = &session.identity().ecid {
         orchard_cache::runlog::hide(ecid);
     }
