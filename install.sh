@@ -14,7 +14,8 @@
 # ~/.local/bin (ORCHARD_BIN names another directory) goes on PATH for new
 # terminals (one line in the shell's startup file); on Linux,
 # `orchard setup --ask` then offers what this computer lacks for installing
-# (usbmuxd; in WSL usbipd-win; the window's libraries), asking first.
+# (in WSL usbipd-win; the window's libraries), asking first. usbmuxd is not
+# needed: without it Orchard talks to devices running iOS itself.
 # `orchard update` replaces it later, and the app updates itself.
 #   sh -s -- --dev              the newest build of main instead of the release
 #   sh -s -- --cli              the command line on its own
@@ -273,7 +274,7 @@ old=${XDG_CACHE_HOME:-$HOME/.cache}/orchard/tooling
 # What installing on a device needs from this computer, offered before the
 # first install (asks on the terminal; never fails this script).
 if [ "$os" = Linux ] && "$bin/orchard" setup --help 2>/dev/null | grep -q -- --ask; then
-    needs="usbmuxd usbipd"
+    needs="usbipd"
     [ -n "$cli" ] || needs="$needs window"
     # shellcheck disable=SC2086
     "$bin/orchard" setup --ask $needs || true

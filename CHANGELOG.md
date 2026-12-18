@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- On Linux the install script no longer offers to install usbmuxd, and
+  `orchard setup` no longer counts it as missing: without it Orchard talks
+  to devices running iOS itself. One thing less to install.
 - On Linux without usbmuxd, Orchard talks to an iPad or iPhone running
   iOS by itself: nothing to install. It asks the device to trust this
   computer, and the USB rule now covers devices running iOS (asked once).
