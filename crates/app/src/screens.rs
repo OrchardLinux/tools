@@ -563,7 +563,7 @@ fn beside_art(rgb: u32, seconds: f32, text: Div) -> Div {
 }
 
 /// 1.2 (1.6 with a device that doesn't answer): nothing is connected yet.
-fn connect(unresponsive: bool, seconds: f32) -> Div {
+fn connect(unresponsive: bool, usbmuxd: Option<Div>, seconds: f32) -> Div {
     let mut head = div()
         .flex()
         .flex_col()
@@ -576,6 +576,8 @@ fn connect(unresponsive: bool, seconds: f32) -> Div {
             div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_runtime::usbmux::unresponsive_text()),
         );
     }
+    // usbmuxd doesn't answer for the device running iPadOS.
+    head = head.children(usbmuxd);
     beside_art(BLUE, seconds, column().child(head).child(waiting_line("Looking for a device…", seconds)))
 }
 
@@ -623,7 +625,7 @@ fn board_notice(name: &str) -> Div {
 
 /// Rows 2 to 4 (and the launcher's 14.2, 14.3): one device, in whatever
 /// mode it is in; `view` says what comes next.
-fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, view: FoundView, used: Option<Div>, seconds: f32, cx: &mut Context<Installer>) -> Div {
+fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, view: FoundView, used: Vec<Div>, seconds: f32, cx: &mut Context<Installer>) -> Div {
     let (name, os) = kind(device);
     let sys = orchard_flow::system_name();
     if view.next == Next::VersionUnsupported {
@@ -649,7 +651,7 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
     if view.board_notice {
         header = header.child(board_notice(name));
     }
-    // 2.8: another program has the device open.
+    // 2.8: another program has the device open; usbmuxd doesn't answer.
     header = header.children(used);
     let restart = || {
         let steps = restart_steps(device);
@@ -1251,7 +1253,20 @@ fn skip_dialog(restarts: bool, focus: &gpui::FocusHandle, cx: &mut Context<Insta
         )
 }
 
+/// The screen's text column, with the usbmuxd notice above it while
+/// usbmuxd doesn't answer for a device running iPadOS: every screen that
+/// talks to the iPad in iPadOS depends on it.
 pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context<Installer>) -> AnyElement {
+    // Connect and Found carry it in their header, as "X is using your iPad".
+    let in_header = matches!(installer.flow.state, State::Connect | State::Found { .. }) && !installer.flow.welcome && !installer.flow.refusing();
+    let screen = screen_column(installer, kind, cx);
+    match crate::install_screens::usbmuxd_notice(installer, cx).filter(|_| !in_header) {
+        Some(notice) => div().w_full().flex().flex_col().gap(px(12.)).child(notice).child(screen).into_any_element(),
+        None => screen,
+    }
+}
+
+fn screen_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context<Installer>) -> AnyElement {
     if installer.flow.welcome {
         return welcome(cx).into_any_element();
     }
@@ -1272,13 +1287,16 @@ pub fn text_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context
         return screen;
     }
     match (&installer.flow.state, kind) {
-        (State::Connect, _) => connect(installer.flow.unresponsive, installer.started.elapsed().as_secs_f32()).into_any_element(),
+        (State::Connect, _) => {
+            let muxd = crate::install_screens::usbmuxd_notice(installer, cx);
+            connect(installer.flow.unresponsive && muxd.is_none(), muxd, installer.started.elapsed().as_secs_f32()).into_any_element()
+        }
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
             // Locked since it started: what the iPad says of a split can't be
             // read yet, and Continue waits for it.
             let locked = matches!(installer.flow.split_check, Some(orchard_flow::SplitCheck::Locked));
-            let used = crate::install_screens::used_notice(&installer.flow, cx);
+            let used = crate::install_screens::used_notice(&installer.flow, cx).into_iter().chain(crate::install_screens::usbmuxd_notice(installer, cx)).collect::<Vec<_>>();
             found(installer.app, installer.flow.one_app, device, *mode, view, used, installer.started.elapsed().as_secs_f32(), cx)
                 .when(locked, |d| d.child(div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_flow::for_device("Unlock your iPad and tap Trust."))))
                 .into_any_element()

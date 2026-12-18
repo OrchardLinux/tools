@@ -15,6 +15,17 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   stop writing to the disk. On a busy device that wait took up to 10
   minutes per step, so a split could take many hours, and on iOS 12 it
   crashed the storage helper (Resize APFS 0.6.4).
+
+## [0.4.21] - 2026-12-18
+
+### Installer and launcher
+
+- When an iPad or iPhone running iOS is connected and usbmuxd doesn't
+  answer (stopped, or not installed), the installer and the launcher say
+  so in the window and in the terminal, with the command that starts or
+  installs it on this computer (and a Copy link in the window). Before, a
+  stopped usbmuxd showed as "not responding, replug", and the log told
+  everyone to install it even while it was only stopped between modes.
 - Downloads from GitHub, above all the system image, use eight connections
   at once, so they are much faster when GitHub is slow: it limits each
   connection, not the computer. The same goes for `orchard update`, the

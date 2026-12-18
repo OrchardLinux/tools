@@ -209,6 +209,15 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
     if std::env::var_os("ORCHARD_DEMO_USED").is_some() {
         due.push((at(wait + 0.5), Event::UsedBy(Some((1, "Brave Browser".into())))));
     }
+    // ORCHARD_DEMO_USBMUXD=stopped|missing: usbmuxd doesn't answer for the
+    // device running iPadOS.
+    if let Some(how) = std::env::var("ORCHARD_DEMO_USBMUXD").ok() {
+        let problem = match how.as_str() {
+            "missing" => orchard_flow::Usbmuxd { installed: false, command: Some("sudo pacman -S --needed usbmuxd".into()) },
+            _ => orchard_flow::Usbmuxd { installed: true, command: Some("sudo systemctl restart usbmuxd".into()) },
+        };
+        due.push((at(wait + 0.5), Event::Usbmuxd(Some(problem))));
+    }
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let (next, effects) = step(app, flow, event);
         observer.stepped(&next);
