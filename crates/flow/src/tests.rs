@@ -693,12 +693,12 @@ fn a_round_that_begins_in_the_install_system_waits_for_the_users_restart() {
     assert!(matches!(s, State::DfuAgain { why: Again::Retry, seen: Some(UsbMode::Install), .. }));
     assert!(rules::user_restarts(UsbMode::Install) && !rules::user_restarts(UsbMode::Normal));
     // iPadOS comes up: Start sends it into recovery mode (nothing before),
-    // and the guided run begins there with that same press.
+    // and the guided run waits there for Start again.
     let (s, e) = update(app, s, seen(on(ipad6(), "16.5"), UsbMode::Normal));
     assert!(e.is_empty() && matches!(s, State::DfuAgain { awaits_start: true, .. }), "{e:?}");
     let (s, e) = update(app, s, Event::Continue);
     assert_eq!(e, vec![Effect::EnterRecovery(ipad6().id)]);
-    assert_eq!(phase(&update(app, s, recovery(ipad6())).0), Some(recovery::Phase::GetReady));
+    assert_eq!(phase(&update(app, s, recovery(ipad6())).0), Some(recovery::Phase::ready()));
     // The same for storage that isn't prepared.
     let (s, e) = update_with(app, &ctx, State::NotPrepared { device: ipad6(), env: None }, Event::Continue);
     assert!(e.is_empty() && matches!(s, State::DfuAgain { why: Again::Split, .. }));
@@ -3450,10 +3450,10 @@ fn the_command_line_waits_for_enter_before_every_restart_into_recovery_mode() {
 }
 
 #[test]
-fn one_start_in_ios_restarts_into_recovery_mode_and_runs_the_guided_hold() {
+fn start_in_ios_restarts_into_recovery_mode_and_the_guided_hold_waits_for_start_again() {
     // After a start that didn't work the round waits in iOS for Start: that
-    // one press sends it into recovery mode and, once it is there, begins
-    // the guided run (no second Start).
+    // press sends it into recovery mode, where the guided run waits for
+    // Start again, so its steps can be read before anything counts down.
     let app = App::Installer;
     let ipad = on(ipad6(), "16.5");
     let ios = Ctx { at: Some(UsbMode::Normal), ..Ctx::default() };
@@ -3462,14 +3462,18 @@ fn one_start_in_ios_restarts_into_recovery_mode_and_runs_the_guided_hold() {
     let (s, e) = update_with(app, &ios, s, Event::Continue);
     assert_eq!(e, vec![Effect::EnterRecovery(ipad.id.clone())]);
     assert!(matches!(s, State::DfuAgain { started: true, .. }));
-    // On its way: off USB, then in recovery mode, where the run is already
-    // getting ready (auto-boot set first, as after Start there).
+    // On its way: off USB, then in recovery mode, where the steps wait
+    // (auto-boot set first, as for any device seen there): nothing counts
+    // down before Start.
     let (s, _) = update(app, s, Event::Detached { id: ipad.id.clone() });
     assert!(matches!(s, State::DfuAgain { started: true, .. }), "kept off USB");
     let (s, e) = update(app, s, recovery(ipad6()));
     assert_eq!(e, vec![Effect::PrepareRecovery(ipad.id.clone())]);
-    assert_eq!(phase(&s), Some(recovery::Phase::GetReady));
+    assert_eq!(phase(&s), Some(recovery::Phase::ready()));
     assert!(matches!(s, State::DfuAgain { started: false, .. }));
+    let (s, e) = update(app, s, Event::Continue);
+    assert_eq!(e, vec![Effect::PrepareRecovery(ipad.id.clone())]);
+    assert_eq!(phase(&s), Some(recovery::Phase::GetReady));
     // The hold follows on its timer, and the restart from recovery mode.
     let (s, _) = update(app, s, Event::Timeout);
     assert_eq!(phase(&s), Some(recovery::Phase::Hold));

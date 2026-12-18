@@ -21,6 +21,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   from AppleVXD393 in an iOS 12 kernelcache.
 ### Installer and launcher
 
+- After Enter (Start in the window) restarts a device from iOS into
+  recovery mode, the DFU steps wait for Enter (Start) again before the
+  countdown begins. The countdown used to start the moment the device
+  reached recovery mode, before the steps could be read.
 - On Linux the install script no longer offers to install usbmuxd, and
   `orchard setup` no longer counts it as missing: without it Orchard talks
   to devices running iOS itself. One thing less to install.
