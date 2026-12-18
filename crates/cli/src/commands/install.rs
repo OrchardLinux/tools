@@ -1794,6 +1794,8 @@ struct Shared {
     stalled: bool,
     /// The program last said to be using the device.
     used: Option<String>,
+    /// The usbmuxd problem last said, so each change is said once.
+    usbmuxd: Option<orchard_flow::Usbmuxd>,
     /// Its notice, as it stands on the terminal.
     used_notice: UsedNotice,
     /// The devices last listed for "More than one device connected".
@@ -1897,7 +1899,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -2379,6 +2381,19 @@ impl Shared {
             out.warn(orchard_flow::for_device(&format!("{name} is using your iPad")));
             out.sub(orchard_flow::for_device("Quit it if starting your iPad doesn't work: it can keep the installer from starting it."));
         }
+        // usbmuxd doesn't answer while the device runs iOS: said once per
+        // change, with the command that fixes it here.
+        if flow.usbmuxd != self.usbmuxd {
+            if let Some(problem) = &flow.usbmuxd {
+                let (head, body) = problem.text();
+                out.event(json!({"event": "needs", "action": "usbmuxd", "installed": problem.installed, "command": problem.command}));
+                out.warn(head);
+                out.sub(orchard_flow::for_device(&body));
+            } else if self.usbmuxd.is_some() {
+                out.event(json!({"event": "usbmuxd", "answers": true}));
+            }
+            self.usbmuxd = flow.usbmuxd.clone();
+        }
         // The guided run's phases, one event per change.
         match flow.state.recovery() {
             Some(run) if self.phase_said.as_ref() != Some(&run.phase) => {
@@ -2401,7 +2416,7 @@ impl Shared {
                     self.waiting = Waiting::new();
                     self.unresponsive_said = false;
                 }
-                if flow.unresponsive && !self.unresponsive_said {
+                if flow.unresponsive && flow.usbmuxd.is_none() && !self.unresponsive_said {
                     self.unresponsive_said = true;
                     out.event(json!({"event": "needs", "action": "replug"}));
                     out.warn(orchard_runtime::usbmux::unresponsive_text());

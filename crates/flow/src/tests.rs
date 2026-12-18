@@ -3031,6 +3031,21 @@ fn a_program_using_the_device_is_kept_until_it_lets_go() {
     assert_eq!(flow.used_by, None);
 }
 
+#[test]
+fn usbmuxd_not_answering_is_said_until_it_answers() {
+    let stopped = Usbmuxd { installed: true, command: Some("sudo systemctl restart usbmuxd".into()) };
+    let (flow, effects) = step(App::Installer, Flow::new(), Event::Usbmuxd(Some(stopped.clone())));
+    assert_eq!(flow.usbmuxd, Some(stopped.clone()));
+    assert!(effects.is_empty());
+    assert_eq!(stopped.text().0, "usbmuxd isn't running");
+    assert!(stopped.text().1.ends_with("Run this in a terminal: sudo systemctl restart usbmuxd"));
+    let missing = Usbmuxd { installed: false, command: None };
+    assert_eq!(missing.text().0, "usbmuxd isn't installed");
+    assert!(missing.text().1.ends_with("Install the usbmuxd package for this computer."));
+    let (flow, _) = step(App::Installer, flow, Event::Usbmuxd(None));
+    assert_eq!(flow.usbmuxd, None);
+}
+
 // ---- A system without a version for every board ----
 
 /// Fedora as orchard's list has it: aarch64 only, with its reason.
