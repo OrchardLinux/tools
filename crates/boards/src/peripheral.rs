@@ -85,6 +85,8 @@ enum Step {
     Vxd,
     /// The VXD390 decoder's MTX image, from a decoded ARMv7 kernelcache.
     Vxd390,
+    /// The A7 decoder's FSA image, assembled from AppleVXD393.
+    Vxd393,
     /// A10 video encoder firmware: the AVE2 image of AppleAVE2 whose hash is
     /// the output's.
     Ave2,
@@ -432,6 +434,9 @@ fn run(
                 kernelcache::vxd(&Kernelcache::new(kernel(kernels, first, &data)?)?)?.to_vec()
             }
             Step::Vxd390 => kernelcache::vxd390(&Kernelcache::new(&data)?)?,
+            Step::Vxd393 => {
+                kernelcache::vxd393(&Kernelcache::new(kernel(kernels, first, &data)?)?)?
+            }
             Step::Ave2 => pinned(
                 output,
                 kernelcache::ave2_images(&Kernelcache::new(kernel(kernels, first, &data)?)?)?,
@@ -836,6 +841,7 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
         ),
         "vxd-firmware-from-kernelcache@1" => (Step::Vxd, &[]),
         "vxd390-firmware-from-kernelcache@1" => (Step::Vxd390, &[]),
+        "vxd393-firmware-from-kernelcache@1" => (Step::Vxd393, &[]),
         "ave2-firmware-from-kernelcache@1" => (Step::Ave2, &[]),
         "agx-g9p-firmware-from-kernelcache@1" => (Step::AgxG9p, &[]),
         "agx-g9g-firmware-from-kernelcache@1" => (Step::AgxG9g, &[]),
@@ -1079,6 +1085,16 @@ mod tests {
         let plan = Plan::new(&recipe).unwrap();
         assert!(plan.unsupported.is_empty());
         assert_eq!(plan.build[0].1, [Step::AgxG9g]);
+    }
+
+    #[test]
+    fn vxd393_takes_only_a_kernelcache() {
+        let recipe = recipe(&[("kernelcache", b"kernel")], vec![]);
+        let name = "vxd393-firmware-from-kernelcache@1";
+        let plain = step(name, Some("kernelcache"), &[]);
+        assert_eq!(parse(&plain, &recipe).unwrap(), Some(Step::Vxd393));
+        let extra = step(name, Some("kernelcache"), &[("offset", "123")]);
+        assert!(parse(&extra, &recipe).is_err());
     }
 
     #[test]

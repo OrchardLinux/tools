@@ -11,6 +11,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ## [Unreleased]
 
+### Command line
+
+- Firmware recipes can now assemble the A7 video decoder's FSA image
+  from AppleVXD393 in an iOS 12 kernelcache.
 ### Installer and launcher
 
 - On Linux the install script no longer offers to install usbmuxd, and
