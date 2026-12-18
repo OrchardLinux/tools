@@ -212,8 +212,17 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         // (Project Cascadia `devices/a12/boot/boot-device.py`).
         say("Starting the patched iBSS on the entered boot ROM");
         let mut dfu = session.dfu()?;
-        dfu.start_pwned(Pwned::Usbliter8, pack::file(&images, "ibss.raw")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+        let started = dfu.start_pwned(Pwned::Usbliter8, pack::file(&images, "ibss.raw")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error);
         drop(dfu);
+        // As after the plain upload below: the iBSS can start while the
+        // request that starts it goes unanswered (a Mac's 0xe00002ed).
+        if let Err(e) = started {
+            say(&format!("The start was not confirmed ({}); looking whether the iBSS runs", e.message));
+            if !runs_after_unconfirmed(session, false) {
+                return Err(e);
+            }
+            say("The iBSS runs: going on");
+        }
         return send_kernel(session, &restore, &mut say);
     }
     let worker = (!pwned || needs_keys).then(|| Host.gaster_worker(&store)).transpose()?;
