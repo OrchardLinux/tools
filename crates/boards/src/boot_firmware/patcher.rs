@@ -56,7 +56,7 @@ impl Patcher {
         // need the extra bypass (the iPad 4, booted on the identical iBEC).
         let wants_ticket = matches!(self, Self::Arm32) && arm32_has_kernel_load(data);
 
-        let run_once = |ticket: bool| -> Result<std::result::Result<Vec<u8>, String>> {
+        let run_once = |ticket: bool| -> Result<Outcome> {
             let dir = tempfile::tempdir()?;
             let tool = dir.path().join("patcher");
             let input = dir.path().join("input");
@@ -128,17 +128,7 @@ impl Patcher {
             Ok(Ok(bytes))
         };
 
-        let mut outcome = run_once(wants_ticket)?;
-        let retry_without_ticket = wants_ticket
-            && matches!(&outcome, Err(message) if message.contains("patch_ticket_check"));
-        if retry_without_ticket {
-            eprintln!(
-                "iboot32patcher: this iBoot build's ticket-check could not be patched; \
-                 sending the iBEC with the signature patch but without the APTicket bypass"
-            );
-            outcome = run_once(false)?;
-        }
-        let bytes = match outcome {
+        let bytes = match with_ticket_fallback(wants_ticket, run_once)? {
             Ok(bytes) => bytes,
             Err(message) => {
                 return Err(Error::new(Code::Format, message)
@@ -152,9 +142,80 @@ impl Patcher {
     }
 }
 
+/// What the patcher made of an image, or why it refused (its log).
+type Outcome = std::result::Result<Vec<u8>, String>;
+
+/// Runs the patcher with the APTicket bypass where the stage `wants_ticket`,
+/// and once more without it when only the ticket-check could not be patched.
+/// The fallback goes into the run log, which the installer's and launcher's
+/// Details show, as the other library steps' notes do.
+fn with_ticket_fallback(
+    wants_ticket: bool,
+    mut run: impl FnMut(bool) -> Result<Outcome>,
+) -> Result<Outcome> {
+    let outcome = run(wants_ticket)?;
+    if !(wants_ticket && matches!(&outcome, Err(message) if message.contains("patch_ticket_check")))
+    {
+        return Ok(outcome);
+    }
+    orchard_cache::runlog::line(
+        "iboot32patcher",
+        "this iBoot build's ticket-check could not be patched; \
+         sending the iBEC with the signature patch but without the APTicket bypass",
+    );
+    run(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A patcher that refuses the ticket bypass as iBoot32Patcher does on the
+    /// iPad 4's iBEC, and patches without it.
+    fn refuses_ticket(calls: &mut Vec<bool>) -> impl FnMut(bool) -> Result<Outcome> + '_ {
+        move |ticket| {
+            calls.push(ticket);
+            Ok(match ticket {
+                true => Err("iBoot patcher exited with exit status: 255: patch_ticket_check: unable to find".into()),
+                false => Ok(b"patched".to_vec()),
+            })
+        }
+    }
+
+    #[test]
+    fn a_refused_ticket_patch_is_retried_without_it_and_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = orchard_cache::runlog::start_at(&dir.path().join("run.log"), "test").unwrap();
+        let mut calls = Vec::new();
+        let outcome = with_ticket_fallback(true, refuses_ticket(&mut calls)).unwrap();
+        assert_eq!(outcome, Ok(b"patched".to_vec()));
+        assert_eq!(calls, [true, false]);
+        let text = fs::read_to_string(log).unwrap();
+        assert!(
+            text.contains("[iboot32patcher] this iBoot build's ticket-check could not be patched"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn other_refusals_and_stages_without_the_ticket_are_not_retried() {
+        let mut calls = Vec::new();
+        let other = |ticket: bool| -> Result<Outcome> {
+            calls.push(ticket);
+            Ok(Err(
+                "iBoot patcher exited with exit status: 255: patch_rsa_check: unable to find"
+                    .into(),
+            ))
+        };
+        assert!(with_ticket_fallback(true, other).unwrap().is_err());
+        assert_eq!(calls, [true]);
+
+        let mut calls = Vec::new();
+        assert!(with_ticket_fallback(false, refuses_ticket(&mut calls))
+            .unwrap()
+            .is_ok());
+        assert_eq!(calls, [false]);
+    }
 
     #[test]
     fn ticket_patch_is_only_selected_for_a_kernel_loading_stage() {
