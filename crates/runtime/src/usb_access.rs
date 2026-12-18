@@ -208,20 +208,35 @@ pub fn request() -> Result<()> {
         return Ok(());
     }
     let text = rules(&group()?)?;
+    as_root(&script(&text), "installing the USB rule", "usb access")
+}
+
+/// Runs the shell `script` as root, asking for the administrator password:
+/// pkexec in a desktop session, else sudo in the terminal; as root already,
+/// directly. `what` names it in the error, `tag` in the run log.
+pub fn as_root(script: &str, what: &str, tag: &str) -> Result<()> {
     let desktop = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has = |tool: &str| Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().is_ok_and(|o| o.status.success());
     // WSL sets DISPLAY (WSLg), but polkit has no session to authorise there:
     // pkexec refuses even the right password. sudo in the terminal works.
     let wsl = std::fs::read_to_string("/proc/version").is_ok_and(|v| is_wsl(&v));
+    #[cfg(unix)]
+    let root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let root = false;
     let mut tools: Vec<&str> = Vec::new();
-    if desktop && !wsl && has("pkexec") {
-        tools.push("pkexec");
-    }
-    if has("sudo") {
-        tools.push("sudo");
+    if root {
+        tools.push("");
+    } else {
+        if desktop && !wsl && has("pkexec") {
+            tools.push("pkexec");
+        }
+        if has("sudo") {
+            tools.push("sudo");
+        }
     }
     if tools.is_empty() {
-        return Err(Error::new(Code::NotFound, "USB access needs pkexec or sudo"));
+        return Err(Error::new(Code::NotFound, format!("{what} needs pkexec or sudo")));
     }
     // pkexec first in a desktop session; when it fails (no polkit agent,
     // authentication refused), sudo in the terminal gets its turn.
@@ -230,10 +245,12 @@ pub fn request() -> Result<()> {
     // desktop's own dialog.
     let mut status = None;
     for tool in tools {
-        let s = Command::new(tool).args(["/bin/sh", "-c", &script(&text)]).stdin(std::process::Stdio::inherit()).output();
+        let mut command = if tool.is_empty() { Command::new("/bin/sh") } else { let mut c = Command::new(tool); c.arg("/bin/sh"); c };
+        let s = command.args(["-c", script]).stdin(std::process::Stdio::inherit()).output();
+        let shown = if tool.is_empty() { "root" } else { tool };
         if let Ok(out) = &s {
             for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
-                eprintln!("usb access: {tool}: {line}");
+                eprintln!("{tag}: {shown}: {line}");
             }
         }
         let ok = s.as_ref().is_ok_and(|s| s.status.success());
@@ -247,7 +264,7 @@ pub fn request() -> Result<()> {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(|l| format!(": {}", l.trim())).unwrap_or_default();
-            Err(Error::new(Code::Usb, format!("installing the USB rule failed or was cancelled ({}){said}", out.status)))
+            Err(Error::new(Code::Usb, format!("{what} failed or was cancelled ({}){said}", out.status)))
         }
         Err(e) => Err(e.into()),
     }

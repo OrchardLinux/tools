@@ -826,19 +826,21 @@ pub(crate) fn usbmuxd_notice(installer: &Installer, cx: &mut Context<Installer>)
     let Some(command) = problem.command.clone() else {
         return Some(notice(NoticeTone::Warning, head, orchard_flow::for_device(&body).to_owned()));
     };
-    let intro = orchard_flow::for_device("Orchard reaches your iPad through usbmuxd while it runs iPadOS. Run this in a terminal:").to_owned();
-    let copied = installer.copied_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500));
-    let line = command.clone();
-    let copy = pressable(crate::screens::link("copy-usbmuxd"), crate::screens::link_ring, cx, move |this, _, cx| {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(line.clone()));
-        this.copied_at = Some(Instant::now());
-        cx.notify();
-    });
-    Some(
-        notice(NoticeTone::Warning, head, intro)
-            .child(div().font_family(MONO).text_size(px(12.)).text_color(c(SUBTITLE)).child(command))
-            .child(div().pt(px(4.)).flex().flex_row().child(crate::screens::link_look(copy, if copied { "check" } else { "copy" }, if copied { "Copied" } else { "Copy" }, Tone::Accent))),
-    )
+    let intro = orchard_flow::for_device("Orchard reaches your iPad through usbmuxd while it runs iPadOS.").to_owned();
+    let label = if problem.installed { "Start usbmuxd" } else { "Install usbmuxd" };
+    let mut box_ = notice(NoticeTone::Warning, head, intro);
+    box_ = match &installer.flow.usbmuxd_fix {
+        // The system's password prompt is up, or it runs.
+        Some(orchard_flow::UsbmuxdFix::Running) => box_.child(status(if problem.installed { "Starting usbmuxd…" } else { "Installing usbmuxd…" }, installer.seconds())),
+        fix => {
+            let failed = match fix {
+                Some(orchard_flow::UsbmuxdFix::Failed(why)) => Some(div().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(format!("That didn't work: {why}. In a terminal: {command}"))),
+                _ => None,
+            };
+            box_.children(failed).child(div().pt(px(4.)).flex().flex_row().child(event_link("fix-usbmuxd", "play", label, Tone::Accent, Event::FixUsbmuxd, cx)))
+        }
+    };
+    Some(box_)
 }
 
 /// Found, with what comes next: through DFU mode (Continue), or the helper

@@ -545,6 +545,15 @@ impl<O: Observer> Driver<O> {
                     }
                 }
                 Effect::Notify(text) => records::notify(&text),
+                Effect::FixUsbmuxd => {
+                    let events = self.events.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = crate::usbmuxd_fix::fix() {
+                            eprintln!("usbmuxd: {e}");
+                            let _ = events.send(Event::UsbmuxdFixFailed(e.to_string()));
+                        }
+                    });
+                }
                 Effect::RequestUsbAccess => {
                     let events = self.events.clone();
                     std::thread::spawn(move || match usb_access::request() {
