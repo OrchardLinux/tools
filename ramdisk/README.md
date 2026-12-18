@@ -64,3 +64,14 @@ target/debug/orchard install --access ramdisk
 The tool's output, and its logs: `~/Library/Caches/orchard/logs/`, the
 newest run log and `companion-<udid>.log` (the ramdisk program's own log).
 A serial console's log, where there is one, says the most.
+
+## Ramdisks that take no files
+
+Apple's ramdisk of iOS 12 has no `mount_tmpfs`, and its kernel refuses to
+make the root writable (`mount -u -w /`: "Operation not permitted", iPhone 6
+Plus, iOS 12.5.8, 2026-12-18). So in an HFS+ ramdisk (iOS 12 to 15), which
+has free blocks, the computer puts the whole program in place of
+`PurpleReverseProxy`, not the starter: its hello says `"split": true`, and
+nothing is put beside it. Where no folder takes files, the program keeps its
+log and a split's state in POSIX shared memory by the files' names. A test
+build on the Mac does the same with `ORCHARD_TEST_NO_FOLDER=1`.

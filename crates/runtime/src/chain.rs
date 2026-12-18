@@ -1156,7 +1156,7 @@ fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Sessio
 mod program_image {
     #[test]
     fn carries_the_program_as_ploosh_with_its_token_and_the_mount_folders() {
-        let program = orchard_boards::ramdisk::Program { binary: b"macho", token: "ab", trusted: &[] };
+        let program = orchard_boards::ramdisk::Program { binary: b"macho", token: "ab", trusted: &[], whole: None };
         let image = super::program_image(&program).unwrap();
         assert!(image.len() >= 4 << 20);
         let mut volume = orchard_formats::hfs::Volume::open(image.as_slice(), 0).unwrap();

@@ -78,7 +78,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build));
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
-    let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted };
+    let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted, whole: Some(&full) };
     // Kept before the boot: a run that ends meanwhile leaves a ramdisk the
     // next one can still talk to.
     save_token(executor.cache(), &device.id.0, &token)?;
@@ -101,7 +101,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     say("Waiting for the ramdisk on USB");
     let socket = Path::new(usbmux::SOCKET);
     let until = Instant::now() + most;
-    let (udid, mut client, ram_error) = loop {
+    let (udid, mut client, ram_error, whole) = loop {
         let restored = usbmux::devices(socket)
             .unwrap_or_default()
             .into_iter()
@@ -113,7 +113,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
                 if hello.ecid.as_deref() != Some(device.id.0.as_str()) {
                     return Err(Error::new(Code::DeviceChanged, "the device in the ramdisk is not the one that was in DFU mode"));
                 }
-                break (udid, client, hello.ram_error);
+                break (udid, client, hello.ram_error, hello.split);
             }
             _ if Instant::now() > until => {
                 return Err(Error::new(Code::Timeout, "the ramdisk did not answer on USB").hint("restart the device by holding its buttons; nothing was written"));
@@ -121,6 +121,11 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
             _ => std::thread::sleep(Duration::from_secs(2)),
         }
     };
+    // An older ramdisk has the whole program in it already (its root takes
+    // no files, and the program keeps what it must in memory).
+    if whole {
+        return Ok(Started { udid, token });
+    }
     say("Sending the split's program");
     let sent = match ram_error {
         Some(why) => Err(Error::new(Code::Io, format!("Apple's restore ramdisk of iOS {} has no folder that takes the program ({why})", restore.version))),
