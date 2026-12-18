@@ -232,6 +232,7 @@ fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
     // account yet; checkra1n 0.12.4 doesn't try again when refused.
     if let [device] = in_dfu.as_slice() {
         crate::usb_node::wait_accessible(&device.location)?;
+        crate::usb_node::old_scheme(&device.location);
     }
     let replug = match in_dfu.as_slice() {
         [device] if !reset_off => crate::replug::port_control(&device.location, Path::new("/sys/bus/usb/devices")).map(|c| crate::replug::Watcher::start(log_path.clone(), c)),

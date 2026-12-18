@@ -15,6 +15,12 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   stop writing to the disk. On a busy device that wait took up to 10
   minutes per step, so a split could take many hours, and on iOS 12 it
   crashed the storage helper (Resize APFS 0.6.4).
+- On Linux, starts from DFU mode work on computers where an iPad came
+  back from the exploit with a garbled USB descriptor and then restarted
+  into recovery mode (seen on A7 iPads, orchard#934): Orchard's USB rule
+  now has the iPad's USB port enumerate its next stages with the kernel's
+  old scheme, that port only. The installer asks once to update the rule.
+  The run log says whether the port has it.
 - The ramdisk resize shrinks iPadOS in one go again, and shows APFS's own
   progress while it does, a percent that moves every second or so. Before,
   it shrank in steps only to have something to report, and each step cost
