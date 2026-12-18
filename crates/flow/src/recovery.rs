@@ -199,6 +199,40 @@ pub fn rows(sequence: Sequence) -> Vec<(Vec<Part>, Option<&'static str>)> {
     }
 }
 
+/// Into DFU mode with the buttons straight from a running device, without
+/// recovery mode ("Skip recovery"; the steps 1.2 showed for a connected
+/// device): as long as the user holds each step, no restart by the
+/// installer. The Apple TV 4K's are its power cord's.
+pub fn by_hand_rows(sequence: Sequence) -> Vec<(Vec<Part>, Option<&'static str>)> {
+    use Part::*;
+    let let_go = (vec![Text("Let go when this window changes")], None);
+    match sequence {
+        Sequence::HomePower => vec![
+            (vec![Text("Hold "), Button("Home"), Text(" and "), Button("Power"), Text(" together")], Some("~10 s")),
+            (vec![Text("Let go of "), Button("Power"), Text(", keep holding "), Button("Home")], Some("~10 s")),
+            let_go,
+        ],
+        Sequence::VolumeSequence => vec![
+            (vec![Text("Press "), Button("Volume Up"), Text(", then "), Button("Volume Down")], None),
+            (vec![Text("Hold "), Button("Power"), Text(" until the screen goes black")], Some("~10 s")),
+            (vec![Text("Keep holding "), Button("Power"), Text(", also hold "), Button("Volume Down")], Some("~5 s")),
+            (vec![Text("Let go of "), Button("Power"), Text(", keep holding "), Button("Volume Down")], Some("~10 s")),
+            let_go,
+        ],
+        Sequence::VolumeDownSide => vec![
+            (vec![Text("Hold "), Button("Volume Down"), Text(" and "), Button("Power"), Text(" together")], Some("~10 s")),
+            (vec![Text("Let go of "), Button("Power"), Text(", keep holding "), Button("Volume Down")], Some("~10 s")),
+            let_go,
+        ],
+        Sequence::MenuPlayPause => vec![
+            (vec![Text("Hold "), Button("Menu"), Text(" and "), Button("TV"), Text(" until the light flashes")], Some("~6 s")),
+            (vec![Text("Let go of "), Button("TV"), Text(", hold "), Button("Menu"), Text(" and "), Button("Play/Pause")], Some("~8 s")),
+            let_go,
+        ],
+        Sequence::Cable => power_cord_rows(),
+    }
+}
+
 /// The power cord steps (5.22): where tvOS can't be reached, the cable
 /// stays connected and the power cord goes out and back in.
 pub fn power_cord_rows() -> Vec<(Vec<Part>, Option<&'static str>)> {

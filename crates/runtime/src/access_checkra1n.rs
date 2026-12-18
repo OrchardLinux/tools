@@ -36,11 +36,18 @@ const HELPER_LOG: &str = "/private/var/ResizeAPFS/helper.log";
 /// Where earlier releases put them.
 const OLD_APP: &str = "/Applications/ResizeAPFS.app";
 const OLD_SESSION: &str = "/var/root/ResizeAPFS/session";
+/// Temporary probe file on the data partition: before the first unlock after
+/// a checkra1n start, iOS keeps `/private/var` locked and refuses writes with
+/// `Operation not permitted` even though checkra1n's SSH server already answers.
+const UNLOCK_PROBE: &str = "/private/var/.orchard-unlock-check";
 const SSH_PORT: u16 = 44;
 /// checkra1n's SSH server takes root with iOS's default password.
 const PASSWORD: &str = "alpine";
 /// checkra1n's own run, then iOS's start until its SSH server answers.
 const BOOT: Duration = Duration::from_secs(120 + 300);
+/// How long to wait for the first unlock once checkra1n's SSH server answers.
+const UNLOCK_WAIT: Duration = Duration::from_secs(300);
+const UNLOCK_POLL: Duration = Duration::from_secs(2);
 /// How long checkra1n may say nothing more after an error before the start
 /// counts as failed: after "Timed out in state 1" it waits on with the
 /// device in DFU mode and never tries again (orchard#416).
@@ -225,6 +232,7 @@ fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
     // account yet; checkra1n 0.12.4 doesn't try again when refused.
     if let [device] = in_dfu.as_slice() {
         crate::usb_node::wait_accessible(&device.location)?;
+        crate::usb_node::old_scheme(&device.location);
     }
     let replug = match in_dfu.as_slice() {
         [device] if !reset_off => crate::replug::port_control(&device.location, Path::new("/sys/bus/usb/devices")).map(|c| crate::replug::Watcher::start(log_path.clone(), c)),
@@ -278,7 +286,10 @@ fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
         if !done {
             if let Ok(Some(status)) = child.try_wait() {
                 if !status.success() {
-                    break Err(fail(format!("checkra1n failed ({status}); its log: {}", log_path.display())));
+                    // Its own last error (and who took the device, if that was it).
+                    let text = read_log();
+                    let failed = last_word(&text).unwrap_or_else(|| fail(format!("checkra1n failed ({status}); its log: {}", log_path.display())));
+                    break Err(crate::usb_node::taken("checkra1n", at.as_deref(), &text, failed));
                 }
             }
         }
@@ -288,11 +299,11 @@ fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
         }
         if changed.elapsed() >= SILENT_AFTER_ERROR {
             if let Some(failed) = last_word(&text) {
-                break Err(failed);
+                break Err(crate::usb_node::taken("checkra1n", at.as_deref(), &text, failed));
             }
         }
         if Instant::now() > until {
-            break Err(timed_out(&text, usbmuxd_down));
+            break Err(crate::usb_node::taken("checkra1n", at.as_deref(), &text, timed_out(&text, usbmuxd_down)));
         }
     };
     let _ = child.kill();
@@ -376,6 +387,17 @@ impl Ssh {
 
     fn wait(mut command: Command, stdin: Option<&[u8]>, most: Duration) -> Result<Ran> {
         let mut child = command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+        // Read on the side: a ProxyCommand that outlives a stopped ssh keeps
+        // the pipe open, and what was said must not wait for it.
+        let (said_tx, said_rx) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                let _ = said_tx.send(text);
+            });
+        }
+        let said = |wait: Duration| said_rx.recv_timeout(wait).unwrap_or_default();
         if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
             // The device reads as it writes: a write error is the command's to report.
             let _ = pipe.write_all(data);
@@ -387,16 +409,16 @@ impl Ssh {
                 None if Instant::now() > until => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Ok(Ran { code: None, stderr: String::new() });
+                    // That it was stopped, and what ssh said until then.
+                    let text = said(Duration::from_secs(2));
+                    let text = text.trim();
+                    let stderr = format!("no answer within {} s{}", most.as_secs(), if text.is_empty() { String::new() } else { format!(" ({text})") });
+                    return Ok(Ran { code: None, stderr });
                 }
                 None => std::thread::sleep(Duration::from_millis(100)),
             }
         };
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        Ok(Ran { code, stderr })
+        Ok(Ran { code, stderr: said(Duration::from_secs(5)) })
     }
 
     /// Runs `script` on the device.
@@ -460,6 +482,21 @@ fn busy(ssh: &Ssh) -> Result<Option<bool>> {
     })
 }
 
+/// The last lines of a helper's own log on the device, into the run log,
+/// before its folder goes: what it said before it stopped or died is the
+/// cause a lost helper leaves nowhere else.
+fn keep_log(ssh: &Ssh, path: &str, who: &str) {
+    match ssh.sh(&format!("[ -f {path} ] && tail -n 40 {path} 1>&2"), None, Duration::from_secs(20)) {
+        Ok(ran) if ran.code == Some(0) => {
+            for line in ran.stderr.lines().filter(|l| !l.trim().is_empty()) {
+                eprintln!("{} {who}: {line}", crate::install::stamp());
+            }
+        }
+        Ok(ran) => eprintln!("{} {who}: its log could not be read ({})", crate::install::stamp(), if ran.stderr.trim().is_empty() { "none on the device".to_owned() } else { ran.stderr.trim().to_owned() }),
+        Err(e) => eprintln!("{} {who}: its log could not be read ({e})", crate::install::stamp()),
+    }
+}
+
 /// How taking the app off went.
 enum Left {
     Removed,
@@ -484,6 +521,7 @@ fn finish(ssh: &Ssh) -> Result<Left> {
         Some(3) => return Ok(Left::Busy),
         _ => return Ok(Left::Unanswered),
     }
+    keep_log(ssh, HELPER_LOG, "resize helper");
     let removed = ssh.sh(&format!("{HELPER} --unregister-app {APP}; rm -rf {SESSION}"), None, Duration::from_secs(90))?;
     match removed.code {
         Some(0) => Ok(Left::Removed),
@@ -505,11 +543,90 @@ pub struct Companion {
 
 const COMPANION: &str = "/private/var/OrchardCompanion";
 
+/// Whether a device command failed because iOS still keeps the data partition
+/// locked before the first unlock (`EPERM`).
+fn write_locked(ran: &Ran) -> bool {
+    ran.code != Some(0) && ran.stderr.to_ascii_lowercase().contains("operation not permitted")
+}
+
+/// Shell command that writes two bytes to `path` and removes it again:
+/// creating an empty file can succeed while writing its data fails with
+/// `Operation not permitted` before the first unlock. Removes any empty stub
+/// left behind on failure.
+fn unlock_probe_script(path: &str) -> String {
+    let p = quote(path);
+    format!("rm -f {p}; if (echo x > {p}); then rm -f {p}; else rc=$?; rm -f {p} 2>/dev/null; exit $rc; fi")
+}
+
+/// Waits until `probe` succeeds (the data partition accepts writes), calling
+/// `on_locked` once the first time `probe` reports `Operation not permitted`.
+/// Stops early if `restarted` becomes true, if `probe` fails for another
+/// reason, or once `limit` has elapsed.
+fn wait_for_unlock(
+    mut probe: impl FnMut() -> Result<Ran>,
+    mut restarted: impl FnMut() -> bool,
+    mut on_locked: impl FnMut(),
+    mut sleep: impl FnMut(Duration),
+    limit: Duration,
+    poll: Duration,
+) -> Result<()> {
+    let until = Instant::now() + limit;
+    let mut told = false;
+    loop {
+        let ran = probe()?;
+        if ran.code == Some(0) {
+            return Ok(());
+        }
+        if !write_locked(&ran) {
+            if restarted() {
+                return Err(fail("the device restarted without checkra1n while waiting to unlock"));
+            }
+            return Err(fail(format!(
+                "Checking whether the device is unlocked failed on the device{}",
+                if ran.stderr.trim().is_empty() { ".".into() } else { format!(": {}", ran.stderr.trim()) }
+            )));
+        }
+        if restarted() {
+            return Err(fail("the device restarted without checkra1n while waiting to unlock"));
+        }
+        if !told {
+            on_locked();
+            told = true;
+        }
+        if Instant::now() >= until {
+            return Err(
+                fail("the device stayed locked and refused writes to its data partition")
+                    .hint("Unlock the device when the Lock Screen appears, or turn off its passcode in Settings before installing."),
+            );
+        }
+        sleep(poll);
+    }
+}
+
+/// Waits until the device's data partition accepts writes after checkra1n
+/// starts iOS. With a passcode set, checkra1n's SSH server answers before the
+/// first unlock, while writes under `/private/var` still fail with
+/// `Operation not permitted` (tools#277).
+fn wait_unlocked(ssh: &Ssh, udid: &str, on_locked: impl FnMut()) -> Result<()> {
+    let script = unlock_probe_script(UNLOCK_PROBE);
+    wait_for_unlock(
+        || ssh.sh(&script, None, Duration::from_secs(30)),
+        || checkra1n_gone(udid),
+        on_locked,
+        std::thread::sleep,
+        UNLOCK_WAIT,
+        UNLOCK_POLL,
+    )
+}
+
 /// Starts iOS on the device in DFU mode, on a chip with `soc`, with
 /// checkra1n and the companion's `helper` there, taking `token` and saying
 /// `system` for what is installed. With `ecid`, only that device is started.
 pub fn companion(executor: &Executor, soc: &str, ecid: Option<&str>, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
     let (udid, ssh) = start(executor, soc, ecid)?;
+    wait_unlocked(&ssh, &udid, || {
+        eprintln!("{} checkra1n: data partition is locked; waiting for the device to be unlocked", crate::install::stamp());
+    })?;
     let (program, pidfile) = (format!("{COMPANION}/orchard-companion"), format!("{COMPANION}/helper.pid"));
     ssh.must(
         &format!("if [ -f {pidfile} ]; then kill \"$(cat {pidfile})\" 2>/dev/null; fi; rm -rf {COMPANION}; umask 077; mkdir -p {COMPANION}"),
@@ -533,6 +650,7 @@ pub fn companion(executor: &Executor, soc: &str, ecid: Option<&str>, helper: &[u
 impl Companion {
     /// Stops the helper and removes its folder.
     pub fn remove(&self) -> Result<()> {
+        keep_log(&self.ssh, &format!("{COMPANION}/helper.out"), "companion helper");
         let pidfile = format!("{COMPANION}/helper.pid");
         self.ssh.must(&format!("if [ -f {pidfile} ]; then kill \"$(cat {pidfile})\" 2>/dev/null; fi; rm -rf {COMPANION}"), "Removing the helper", None)
     }
@@ -589,6 +707,7 @@ pub fn run(executor: &Executor, soc: &str, app: &Older, say: &dyn Fn(&str), done
 fn round(executor: &Executor, soc: &str, app: &Older, say: &dyn Fn(&str), done: &mut dyn FnMut(&dyn Fn() -> bool) -> Result<Asked>) -> Result<Asked> {
     say("Starting iOS with checkra1n");
     let (udid, ssh) = start(executor, soc, None)?;
+    wait_unlocked(&ssh, &udid, || say("The device is locked. Unlock it so Resize APFS can be copied."))?;
     say("iOS is up; copying Resize APFS");
     ssh.must(&format!("{}; {}", leftover(OLD_SESSION, OLD_APP), leftover(SESSION, APP)), "Removing an earlier session", None)?;
     // 755: the app runs as mobile and must read its bundle; the helper trusts
@@ -780,5 +899,112 @@ mod tests {
         assert!(script.contains("kill \"$(cat /private/var/ResizeAPFS/helper.pid)\""));
         assert!(script.contains("/private/var/ResizeAPFS/resize-helper --unregister-app /private/var/ResizeAPFS/ResizeAPFS.app"));
         assert!(script.ends_with("rm -rf /private/var/ResizeAPFS/ResizeAPFS.app /private/var/ResizeAPFS"));
+    }
+
+    #[test]
+    fn only_operation_not_permitted_means_the_data_partition_is_locked() {
+        assert!(write_locked(&Ran { code: Some(1), stderr: "sh: /private/var/.orchard-unlock-check: Operation not permitted\n".into() }));
+        assert!(write_locked(&Ran { code: Some(1), stderr: "cat: stdout: Operation not permitted\n".into() }));
+        assert!(!write_locked(&Ran { code: Some(0), stderr: "Operation not permitted".into() }));
+        assert!(!write_locked(&Ran { code: Some(1), stderr: "No space left on device".into() }));
+        assert!(!write_locked(&Ran { code: None, stderr: String::new() }));
+    }
+
+    #[test]
+    fn unlocked_device_does_not_wait_before_copying() {
+        let mut locked_notices = 0;
+        let mut sleeps = 0;
+        wait_for_unlock(
+            || Ok(Ran { code: Some(0), stderr: String::new() }),
+            || false,
+            || locked_notices += 1,
+            |_| sleeps += 1,
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(locked_notices, 0);
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn locked_device_waits_for_first_unlock_and_notifies_once() {
+        let mut replies = [
+            Ran { code: Some(1), stderr: "sh: Operation not permitted\n".into() },
+            Ran { code: Some(1), stderr: "sh: Operation not permitted\n".into() },
+            Ran { code: Some(0), stderr: String::new() },
+        ]
+        .into_iter();
+        let mut locked_notices = 0;
+        let mut sleeps = 0;
+        wait_for_unlock(
+            || Ok(replies.next().unwrap()),
+            || false,
+            || locked_notices += 1,
+            |_| sleeps += 1,
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(locked_notices, 1);
+        assert_eq!(sleeps, 2);
+    }
+
+    #[test]
+    fn unlock_wait_stops_on_restart_other_errors_or_timeout() {
+        // Non-lock error fails right away without sleeping.
+        let mut sleeps = 0;
+        let err = wait_for_unlock(
+            || Ok(Ran { code: Some(1), stderr: "No space left on device\n".into() }),
+            || false,
+            || panic!("non-lock failure must not say locked"),
+            |_| sleeps += 1,
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("No space left on device"), "{}", err.message);
+        assert_eq!(sleeps, 0);
+
+        // Device restarted without checkra1n stops waiting right away.
+        let err = wait_for_unlock(
+            || Ok(Ran { code: Some(255), stderr: "Connection closed".into() }),
+            || true,
+            || panic!("restart must not say locked"),
+            |_| panic!("restart must not sleep"),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("restarted without checkra1n"), "{}", err.message);
+
+        // Staying locked past the limit gives an actionable hint.
+        let mut locked_notices = 0;
+        let err = wait_for_unlock(
+            || Ok(Ran { code: Some(1), stderr: "sh: Operation not permitted\n".into() }),
+            || false,
+            || locked_notices += 1,
+            |_| panic!("zero limit must not sleep"),
+            Duration::ZERO,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(locked_notices, 1);
+        assert!(err.message.contains("stayed locked"), "{}", err.message);
+        assert!(err.hint.as_deref().is_some_and(|h| h.contains("passcode")), "{:?}", err.hint);
+    }
+
+    #[test]
+    fn unlock_probe_writes_and_cleans_up_under_sh() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join(".orchard-unlock-check");
+        let ok = Command::new("sh").args(["-c", &unlock_probe_script(&probe.to_string_lossy())]).output().unwrap();
+        assert!(ok.status.success(), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+        assert!(!probe.exists());
+
+        let missing = dir.path().join("no-such-dir/.orchard-unlock-check");
+        let fail = Command::new("sh").args(["-c", &unlock_probe_script(&missing.to_string_lossy())]).output().unwrap();
+        assert!(!fail.status.success());
+        assert!(!missing.exists());
     }
 }

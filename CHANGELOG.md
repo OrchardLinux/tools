@@ -3,9 +3,11 @@
 What changed for people who use Orchard's tools: the command line (`orchard`)
 and the installer and launcher apps. Every pull request that changes what a
 user sees or can do adds a line under `[Unreleased]`, in the section of the
-program it changes. To release, rename `[Unreleased]` to the version and
-date and raise the version in Cargo.toml, in the same pull request: once it
-is on main, the release is published with that section as its notes (AGENTS.md, Releasing).
+program it changes. Every merge to main is released as the next patch
+version, with the entries under `[Unreleased]` the previous release didn't
+have as its notes; nothing is renamed per release. A minor release's pull
+request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
+`[Unreleased]` to that version and date (AGENTS.md, Releasing).
 
 ## [Unreleased]
 
@@ -15,15 +17,130 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
   sends the iBEC with the signature patch and without the APTicket bypass when
   the ticket-check cannot be patched, instead of failing the stage.
+- Firmware recipes can now assemble the A7 video decoder's FSA image
+  from AppleVXD393 in an iOS 12 kernelcache.
+### Installer and launcher
+
+- On Linux the install script no longer offers to install usbmuxd, and
+  `orchard setup` no longer counts it as missing: without it Orchard talks
+  to devices running iOS itself. One thing less to install.
+- On Linux without usbmuxd, Orchard talks to an iPad or iPhone running
+  iOS by itself: nothing to install. It asks the device to trust this
+  computer, and the USB rule now covers devices running iOS (asked once).
+  Where usbmuxd is installed, it keeps being used.
+- Making room for Linux no longer waits before each resize step for iOS to
+  stop writing to the disk. On a busy device that wait took up to 10
+  minutes per step, so a split could take many hours, and on iOS 12 it
+  crashed the storage helper (Resize APFS 0.6.4).
+- The usbmuxd notice starts usbmuxd, or installs and starts it, with one
+  press: "Start usbmuxd" in the window, `u` in the terminal. It asks for
+  the administrator password, and the notice goes once usbmuxd answers.
+- On Linux, starts from DFU mode work on computers where an iPad came
+  back from the exploit with a garbled USB descriptor and then restarted
+  into recovery mode (seen on A7 iPads, orchard#934): Orchard's USB rule
+  now has the iPad's USB port enumerate its next stages with the kernel's
+  old scheme, that port only. The installer asks once to update the rule.
+  The run log says whether the port has it.
+- A ramdisk resize that fails right after the ramdisk has started no longer
+  ends with a bare error and the device left in the ramdisk: the program's
+  log from the device is shown, kept in the logs folder, and the device
+  restarts into iOS. A ramdisk whose folder for the program takes no files
+  is named as that, with the system's reason.
+- The ramdisk resize shrinks iPadOS in one go again, and shows APFS's own
+  progress while it does, a percent that moves every second or so. Before,
+  it shrank in steps only to have something to report, and each step cost
+  time. It makes no pauses between steps, as the app's resize does for
+  iPadOS's watchdog: in Apple's restore system there is none. A second
+  Ctrl-C during it cancels the resize: iPadOS is put back at the size it
+  had, and the device restarts.
+
+## [0.4.21] - 2026-12-18
+
+### Installer and launcher
+
+- When an iPad or iPhone running iOS is connected and usbmuxd doesn't
+  answer (stopped, or not installed), the installer and the launcher say
+  so in the window and in the terminal, with the command that starts or
+  installs it on this computer (and a Copy link in the window). Before, a
+  stopped usbmuxd showed as "not responding, replug", and the log told
+  everyone to install it even while it was only stopped between modes.
+- Downloads from GitHub, above all the system image, use eight connections
+  at once, so they are much faster when GitHub is slow: it limits each
+  connection, not the computer. The same goes for `orchard update`, the
+  published components `orchard build` reuses, and the installer on the
+  device. The progress percent counts all of them, and a stopped download
+  still goes on where it left off.
+- A failed start says what got in its way, on Linux as on macOS: the
+  program that has the device open is named in the window and the terminal
+  (with the offer to quit it), and when checkra1n, palera1n or gaster could
+  not take the device ("Resource busy") the error names who had it, or how
+  to find out when it runs under another account. A busy serial port names
+  its holder too.
+- Causes that were dropped now reach the run log: the SSH connection error
+  on the checkra1n route, an SSH step that timed out, checkra1n's own last
+  error, the device helpers' logs before they are removed, why a WSL
+  attach failed, the USB controller and hubs on macOS, and gaster's errors
+  in runs with keybags (hex values withheld). On Linux the install script
+  shows why the window did not open, the "stays awake" note appears only
+  when the computer really is kept awake, and an update that fails to
+  restart says so.
+- The install log says how long each download took and at what speed, and,
+  with an install system that reports it, how the device spent its time
+  writing the system image (reading back, writing, flushing). A slow install
+  or download now shows where its time went.
+- On A11 iPhones (iPhone 8, 8 Plus and X), read `PasswordProtected` over
+  lockdown while iOS is running: when a passcode is set, prefer Dopamine
+  (which keeps the passcode) where it fits, and refuse to start palera1n
+  before DFU mode with clear guidance to turn off Face ID / Touch ID &
+  Passcode (and, on iOS 16 and later, that no passcode may have been set
+  since the last restore) in both the command line and graphical installer
+  (#129).
+- On the checkra1n route (iOS 12 to 14), wait for the device to be unlocked
+  once after checkra1n starts iOS before copying the helper onto `/private/var`.
+  Before, a device with a passcode failed immediately with
+  `Copying orchard-companion failed on the device: cat: stdout: Operation not permitted`
+  before there was time to unlock it at the Lock Screen (#277).
+
+## [0.4.20] - 2026-12-16
+
+### Command line
+
+- `orchard kernel add` without `--initrd` makes the development kernel an
+  initrd of its own: the system's, with the root's storage modules and the
+  USB modules taken from the kernel's `--modules`. Before, it reused the
+  system's initrd, whose modules fit only the system's own kernel, so a
+  kernel whose root driver is a module (nvme-apple, as on the iPad Pro
+  10.5-inch) never found its root and stayed on the boot splash. A kernel
+  without that driver is refused, naming it. `orchard kernel list` now asks
+  for the sudo password at a terminal instead of failing.
 
 - `orchard install` and `orchard launch` stop at once when another orchard
   already has the device, and say so on screen with who has it (its process
   number and command) and to wait for it to finish or stop it. Before, this
   went only to the run log, and the run went on to restart the device into
   recovery mode and show the DFU steps, which could only fail.
+- `orchard install`, `orchard launch`, `orchard run` and `orchard dfu enter`
+  never restart a device into recovery mode by themselves any more: the DFU
+  steps show, and the restart goes out only after Enter (or once with
+  `orchard install --yes`). A device put into DFU mode by hand meanwhile is
+  taken. Without a terminal the run waits for DFU mode by hand. Before, the
+  restart went out a moment after the steps appeared, before anyone could
+  put the device into DFU mode themselves.
 
 ### Installer and launcher
 
+- The installer and launcher restart a device into recovery mode only when
+  a button for it is pressed (Continue, Skip, Start, Try again). A start
+  that didn't work, or the device showing up in iPadOS again during a round,
+  no longer restarts it by itself: "Put your iPad in DFU mode" waits for
+  Start, and a device put into DFU mode by hand meanwhile is taken. That one
+  Start also begins the guided steps once the device is in recovery mode.
+- "Skip recovery" in the Options of every screen whose button restarts the
+  device into recovery mode ("Next, make room", "Found your iPad", "Your
+  iPad is ready", "Erase iPadOS", Try again, and the launcher's): that button then shows
+  how to put the device into DFU mode with its buttons straight from iPadOS
+  instead (a device on the usbliter8 path waits for pwned DFU mode as
+  before). The choice holds for that screen only.
 - A device that another orchard already has is listed as in use, as one in
   DFU mode already was, and nothing is done to it until that orchard lets go;
   before, the installer and launcher took it up and restarted it into
@@ -39,9 +156,23 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
   jailbreak, on A7 to A10 devices with iOS 12 or later: the new `ramdisk`
   route starts Apple's own restore system from DFU mode and shrinks iOS from
   there. It is experimental and taken only when chosen, in the installer's
-  options or with `orchard install --access ramdisk`; `orchard resize
+  options or with `orchard install --ramdisk`; `orchard resize
   --ramdisk` does the resize alone, with the size asked for or given with
   `--size`.
+  The resize runs on the device by itself and reports as it goes. A run
+  that ends meanwhile, or a pulled cable, doesn't stop it: started again,
+  the installer and `orchard resize --ramdisk` find the device still in
+  Apple's restore system and go on there. Ctrl-C during the resize asks once
+  more before it quits.
+- In the terminal, the split's size is chosen on a bar: the storage is shown
+  as one bar with a line for each part of it (what iPadOS uses and has free,
+  and each partition after it with its file system), and the new split on a
+  second bar whose handle the arrow keys move; a size can still be typed.
+- The terminal installer lays itself out for the terminal's width: text
+  wraps at words and keeps its indent, bars and lists shrink or stack, and a
+  line that is redrawn never wraps. Before, long lines were left to the
+  terminal, which broke them in the middle of words. A notice such as
+  "… is using your iPad" is said once, not at every step.
 
 ## [0.4.19] - 2026-12-15
 

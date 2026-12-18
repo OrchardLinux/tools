@@ -43,6 +43,8 @@ fn ipad6() -> Device {
         os: OsVersion::Unknown,
         // An A10, as routes.toml has it.
         arm: false,
+        a11: false,
+        passcode: None,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },
@@ -172,7 +174,9 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
 }
 
 /// Runs the flow against the script until the receiver closes.
-pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
+/// `wait_for_start`: the command line's demo asks for Enter before each
+/// restart into recovery mode, as its real runs do.
+pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
     // Events due at a time, in order.
     let mut due: Vec<(Instant, Event)> = Vec::new();
     let at = |secs: f32| Instant::now() + Duration::from_secs_f32(secs);
@@ -180,6 +184,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
     // The terminal's system, as the driver gives it.
     let named = system.as_deref().filter(|_| !one_app).and_then(|id| crate::distributions::find(&systems, id)).map(|d| vec![d.system.clone()]).unwrap_or_default();
     let mut flow = Flow { one_app, only_system: system, systems: named, ..Flow::new() };
+    flow.options.wait_for_start = wait_for_start;
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -203,6 +208,15 @@ pub fn run(app: App, one_app: bool, system: Option<String>, mut observer: impl O
     // ORCHARD_DEMO_USED=1: a browser has the device open until it is quit.
     if std::env::var_os("ORCHARD_DEMO_USED").is_some() {
         due.push((at(wait + 0.5), Event::UsedBy(Some((1, "Brave Browser".into())))));
+    }
+    // ORCHARD_DEMO_USBMUXD=stopped|missing: usbmuxd doesn't answer for the
+    // device running iPadOS.
+    if let Some(how) = std::env::var("ORCHARD_DEMO_USBMUXD").ok() {
+        let problem = match how.as_str() {
+            "missing" => orchard_flow::Usbmuxd { installed: false, command: Some("sudo pacman -S --needed usbmuxd".into()) },
+            _ => orchard_flow::Usbmuxd { installed: true, command: Some("sudo systemctl restart usbmuxd".into()) },
+        };
+        due.push((at(wait + 0.5), Event::Usbmuxd(Some(problem))));
     }
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let (next, effects) = step(app, flow, event);

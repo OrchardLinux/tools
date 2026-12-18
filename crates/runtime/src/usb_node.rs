@@ -79,6 +79,32 @@ pub(crate) fn wait_accessible(location: &str) -> Result<(), Error> {
     wait_at(location, Path::new("/sys/bus/usb/devices"), Path::new("/dev/bus/usb"), ACCESS_WAIT)
 }
 
+/// Before a start from DFU or recovery (Linux): the old enumeration scheme
+/// on the device's port (bit 0 of its quirks), which the device's next
+/// stages need on some computers (usb_access.rs). Orchard's rule sets it as
+/// the device arrives; run as root, this sets it too. Said in the run log
+/// either way, so a run without it shows that.
+pub(crate) fn old_scheme(location: &str) {
+    if !cfg!(target_os = "linux") || location.is_empty() || location.contains('/') || location.starts_with("0x") {
+        return;
+    }
+    let line = old_scheme_at(&Path::new("/sys/bus/usb/devices").join(location).join("port/quirks"));
+    crate::bench::say("setup", &line);
+}
+
+fn old_scheme_at(quirks: &Path) -> String {
+    let Some(value) = std::fs::read_to_string(quirks).ok().and_then(|v| u32::from_str_radix(v.trim(), 16).ok()) else {
+        return "USB port: its quirks can't be read; enumeration scheme unknown".to_owned();
+    };
+    if value & 1 == 1 {
+        return "USB port: old enumeration scheme on".to_owned();
+    }
+    match std::fs::write(quirks, format!("{:x}", value | 1)) {
+        Ok(()) => "USB port: old enumeration scheme turned on for this port".to_owned(),
+        Err(_) => "USB port: old enumeration scheme off (Orchard's USB rule turns it on: `orchard setup usb`)".to_owned(),
+    }
+}
+
 /// The node stayed refused.
 fn denied(node: &str) -> Error {
     Error::new(Code::Usb, format!("USB permission: this account may not open the device ({node}), and it got no access within {} s", ACCESS_WAIT.as_secs()))
@@ -113,15 +139,66 @@ pub(crate) fn refused(name: &str, then: &Error) -> Error {
     .hint(fix())
 }
 
-/// `failed` as the run's real failure: a USB permission timeout when the
-/// tool's log at `log` shows it was refused the device.
-pub(crate) fn explain(name: &str, log: &Path, failed: Error) -> Error {
-    let text = std::fs::read(log).map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
-    if cfg!(target_os = "linux") && refused_in(&text) && !failed.message.starts_with("USB permission") {
-        refused(name, &failed)
-    } else {
-        failed
+/// What checkra1n, palera1n and libusb say when another program (or a
+/// kernel driver) has the device's interface: the system's EBUSY.
+const BUSY: [&str; 3] = ["Resource busy", "LIBUSB_ERROR_BUSY", "claim_interface_error"];
+
+/// Whether `tool`'s log says another program had the device, without the
+/// tool getting the device again after that.
+pub(crate) fn busy_in(log: &str) -> bool {
+    let Some(at) = BUSY.iter().filter_map(|b| log.rfind(b)).max() else { return false };
+    let after = log[at..].split_once('\n').map_or("", |(_, rest)| rest).to_ascii_lowercase();
+    !RECOVERED.iter().any(|r| after.contains(r))
+}
+
+/// The failure of a start whose tool `name` found the device taken: who
+/// has it, as far as this computer tells (`holders`, `drivers`), in place
+/// of what followed (`then`).
+pub(crate) fn busy(name: &str, holders: &[(u32, String)], drivers: &[String], node: Option<&str>, then: &Error) -> Error {
+    let named: Vec<String> = holders.iter().map(|(pid, program)| format!("{program} (pid {pid})")).collect();
+    // A kernel driver other than the plain one, or usbfs: a program's claim.
+    let kernel: Vec<&String> = drivers.iter().filter(|d| d.as_str() != "usbfs").collect();
+    let who = match (named.is_empty(), kernel.is_empty()) {
+        (false, _) => named.join(", "),
+        (true, false) => format!("the kernel driver {}", kernel.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", ")),
+        (true, true) => "a program of another account (root or a system service), which this account can't see".to_owned(),
+    };
+    let error = Error::new(Code::Usb, format!("USB busy: {name} could not take the device: {who} had it open ({})", then.message));
+    match (named.is_empty() && kernel.is_empty(), node) {
+        (true, Some(node)) => error.hint(format!("`sudo lsof {node}` names it; quit it and enter DFU mode again")),
+        (true, None) => error.hint("quit the program that has the device open and enter DFU mode again"),
+        (false, _) => error.hint(format!("quit {who} and enter DFU mode again")),
     }
+}
+
+/// `failed` as the run's real failure: a USB permission timeout when the
+/// tool's log at `log` shows it was refused the device; the program that
+/// had the device when the log shows it was taken. `location`: the device's
+/// port, where the holders are looked up.
+pub(crate) fn explain(name: &str, location: &str, log: &Path, failed: Error) -> Error {
+    let text = std::fs::read(log).map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
+    if failed.message.starts_with("USB permission") || failed.message.starts_with("USB busy") {
+        return failed;
+    }
+    if cfg!(target_os = "linux") && refused_in(&text) {
+        return refused(name, &failed);
+    }
+    taken(name, Some(location), &text, failed)
+}
+
+/// `failed` as "USB busy", naming who has the device at `location`, when
+/// the tool's log `text` says the device was taken from it; else as it is.
+pub(crate) fn taken(name: &str, location: Option<&str>, text: &str, failed: Error) -> Error {
+    if !busy_in(text) || failed.message.starts_with("USB permission") || failed.message.starts_with("USB busy") {
+        return failed;
+    }
+    let location = location.unwrap_or_default();
+    let holders = orchard_usb::all_holders(location);
+    let drivers = crate::bench::drivers(location);
+    let node = orchard_usb::usbfs_node(location, Path::new("/sys/bus/usb/devices"), Path::new("/dev/bus/usb")).map(|n| n.display().to_string());
+    let error = busy(name, &holders, &drivers, node.as_deref(), &failed);
+    eprintln!("chain: {error}");
+    error
 }
 
 #[cfg(test)]
@@ -145,6 +222,18 @@ mod tests {
     fn mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn the_old_scheme_is_said_and_set_where_it_can_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let quirks = dir.path().join("quirks");
+        std::fs::write(&quirks, "00000001\n").unwrap();
+        assert_eq!(old_scheme_at(&quirks), "USB port: old enumeration scheme on");
+        std::fs::write(&quirks, "00000002\n").unwrap();
+        assert_eq!(old_scheme_at(&quirks), "USB port: old enumeration scheme turned on for this port");
+        assert_eq!(std::fs::read_to_string(&quirks).unwrap(), "3");
+        assert!(old_scheme_at(&dir.path().join("none")).contains("can't be read"));
     }
 
     #[test]
@@ -194,6 +283,24 @@ mod tests {
     }
 
     #[test]
+    fn a_taken_device_names_who_has_it() {
+        // smplRik5, 2026-12-18: checkra1n 0.1337.3, j86m, Ubuntu.
+        let log = "Entered initial checkm8 state after 1 steps\nDFU mode device disconnected\n<Error> src/stage1/linux/usb.c:103:usb_open_device():\nFailed to claim USB device interface: (Resource busy) (error code: -status_usb_claim_interface_error)\nTimed out waiting for exploit trigger stage (error code: -status_exploit_timeout_error)\n";
+        assert!(busy_in(log));
+        assert!(!busy_in("Failed to claim USB device interface: (Resource busy)\nDFU mode device found\nCheckmate!\n"), "taken again later");
+        assert!(!busy_in("Timed out waiting for exploit trigger stage"));
+        let then = Error::new(Code::Usb, "Timed out waiting for exploit trigger stage");
+        let error = busy("checkra1n", &[(812, "fwupd".into())], &["usbfs".into()], Some("/dev/bus/usb/003/007"), &then);
+        assert_eq!(error.message, "USB busy: checkra1n could not take the device: fwupd (pid 812) had it open (Timed out waiting for exploit trigger stage)");
+        assert_eq!(error.hint.as_deref(), Some("quit fwupd (pid 812) and enter DFU mode again"));
+        let error = busy("checkra1n", &[], &["usbfs".into()], Some("/dev/bus/usb/003/007"), &then);
+        assert!(error.message.contains("a program of another account"), "{}", error.message);
+        assert_eq!(error.hint.as_deref(), Some("`sudo lsof /dev/bus/usb/003/007` names it; quit it and enter DFU mode again"));
+        let error = busy("palera1n", &[], &["apple-mfi-fastcharge".into()], None, &then);
+        assert!(error.message.contains("the kernel driver apple-mfi-fastcharge had it open"), "{}", error.message);
+    }
+
+    #[test]
     fn a_tool_refused_the_device_is_named_with_the_fix() {
         // orchard#416: checkra1n 0.12.4 right after the checkm8 trigger.
         assert!(refused_in("[Error]: Couldn't open USB interface due to EACCES. Run as root maybe? (error code: -75)"));
@@ -215,17 +322,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("palera1n.log");
         std::fs::write(&log, "Checkmate!\nCouldn't open USB interface due to EACCES. Run as root maybe?\nBooting PongoOS...\n").unwrap();
-        let explained = explain("palera1n", &log, Error::new(Code::NotFound, "Pongo did not appear on USB"));
+        let explained = explain("palera1n", "9-3", &log, Error::new(Code::NotFound, "Pongo did not appear on USB"));
         if cfg!(target_os = "linux") {
             assert!(explained.message.starts_with("USB permission: palera1n was refused"));
             assert!(explained.message.contains("(Pongo did not appear on USB)"));
             // Once is enough.
-            let again = explain("palera1n", &log, explained.clone());
+            let again = explain("palera1n", "9-3", &log, explained.clone());
             assert_eq!(again.message, explained.message);
         } else {
             assert_eq!(explained.message, "Pongo did not appear on USB", "macOS has no udev");
         }
         std::fs::write(&log, "Checkmate!\nBooting PongoOS...\n").unwrap();
-        assert_eq!(explain("palera1n", &log, Error::new(Code::NotFound, "Pongo did not appear on USB")).message, "Pongo did not appear on USB");
+        assert_eq!(explain("palera1n", "9-3", &log, Error::new(Code::NotFound, "Pongo did not appear on USB")).message, "Pongo did not appear on USB");
     }
 }

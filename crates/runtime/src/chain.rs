@@ -492,6 +492,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     // this account access.
     crate::bench::say_usb_path(&location);
     crate::usb_node::wait_accessible(&location)?;
+    crate::usb_node::old_scheme(&location);
     if let Some(ecid) = &session.identity().ecid {
         orchard_cache::runlog::hide(ecid);
     }
@@ -563,7 +564,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
             Ok(None) if Instant::now() > deadline => {
                 step(&format!("{label} did not end within {seconds} s: ended by orchard"));
                 child.stop();
-                break Err(crate::usb_node::explain(name, &log_path, fail(format!("{name} did not finish"))));
+                break Err(crate::usb_node::explain(name, &location, &log_path, fail(format!("{name} did not finish"))));
             }
             // From DFU mode, iOS on USB means the device restarted normally:
             // this start can't work any more, whatever palera1n still waits for.
@@ -598,7 +599,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     let status = status?;
     if !status.success() {
         let failed = fail(last_error(&log_path).unwrap_or_else(|| format!("{name} failed ({status})")));
-        return Err(crate::usb_node::explain(name, &log_path, failed));
+        return Err(crate::usb_node::explain(name, &location, &log_path, failed));
     }
     Ok(log_path)
 }
@@ -736,7 +737,7 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
                     if Instant::now() > deadline {
                         // The tool said it started Pongo: one refused open
                         // on the way is what went wrong.
-                        break crate::usb_node::explain(name, &log, fail("Pongo did not appear on USB"));
+                        break crate::usb_node::explain(name, &session.device().location.clone(), &log, fail("Pongo did not appear on USB"));
                     }
                     std::thread::sleep(Duration::from_millis(250));
                 }

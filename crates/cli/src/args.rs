@@ -112,6 +112,10 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         line: Vec<String>,
     },
+    /// orchard's own usbmux server, for Linux without usbmuxd: orchard
+    /// starts it detached itself where it needs one
+    #[command(hide = true)]
+    Usbmuxd,
     /// Pipe stdin and stdout to a port on a device running iOS, through
     /// usbmuxd (an ssh ProxyCommand for the checkra1n access route)
     #[command(hide = true)]
@@ -514,7 +518,8 @@ pub enum KernelCommand {
         /// Its modules as make modules_install leaves them: lib/modules/RELEASE
         #[arg(long)]
         modules: std::path::PathBuf,
-        /// An initrd (default: the system's own entry's)
+        /// An initrd made for this kernel (default: one made from the
+        /// system's own, with this kernel's modules)
         #[arg(long)]
         initrd: Option<std::path::PathBuf>,
         /// The device tree (default: the system's own entry's)

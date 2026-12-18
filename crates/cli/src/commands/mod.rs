@@ -17,6 +17,7 @@ pub mod remote;
 pub mod resize;
 pub mod run;
 pub mod session;
+pub mod split_bar;
 pub mod term;
 pub mod update;
 

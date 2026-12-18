@@ -17,7 +17,8 @@ the device's own boot partition and starts one.
   release that tells it apart from an entry of the same title (a kernel
   `orchard kernel add` put there: "Omarchy A dev-flip2"), then the release,
   then "(default)". Rows fit the terminal's width (COLUMNS, else the
-  terminal's own, else 80): a long release is cut in the middle with "…".
+  terminal's own; where neither says, nothing is cut): a long release is
+  cut in the middle with "…".
 - `--list` prints the systems (id, name, kernel where the id doesn't carry
   it, which is the default) and starts nothing. The device stays in m1n1.
 - `--from-proxy` uses an already connected m1n1. Run `orchard launch --from-proxy --list`, then
@@ -42,8 +43,9 @@ the device's own boot partition and starts one.
   goes on from it when the m1n1 that runs can start the entry; otherwise it
   restarts the device into iOS and goes on from there.
 - **The installed system runs already**: a plain launch says so and ends
-  (status 0). With `--entry ID` or `--list` it restarts the system straight
-  into recovery mode, as `orchard dfu enter` does (iBoot's auto-boot off
+  (status 0). With `--entry ID` or `--list`, after Enter (the DFU steps
+  show meanwhile, and DFU mode by hand counts too), it restarts the system
+  straight into recovery mode, as `orchard dfu enter` does (iBoot's auto-boot off
   over SSH with `sudo -n`, then a restart), and goes on from there. Where
   that can't be done (no SSH, sudo wants a password, the kernel keeps
   iBoot's settings read-only) it says why, shows the button steps and goes
@@ -128,9 +130,14 @@ user the install let this computer sign in as (`--user`, `--host` as for
 Without one (a script, `--json`), give it with `--password-file FILE`
 (`-` for stdin), never on the command line; if sudo refuses, its reason is
 in the error. Its entry, `dev-TOKEN-RELEASE`, titled the system's title and a
-short word from the kernel's own release part (`Omarchy A dev-flip2`), takes the system's own initrd
-and device tree unless `--initrd` or `--dtb` give others, and the system's
-kernel arguments with `--options ARGS` after them. The device tree keeps
+short word from the kernel's own release part (`Omarchy A dev-flip2`), takes the system's own device
+tree unless `--dtb` gives another, and the system's kernel arguments with
+`--options ARGS` after them. Its initrd is the one `--initrd` gives, or else
+made from the system's own: the same BusyBox and init, with the storage and
+USB modules it loads taken from `--modules` (they must match the kernel). A
+kernel that has the root's storage driver neither as a module nor built in
+gets no entry, and the error says which driver; the system's own initrd is
+never reused, since it holds only its own kernel's modules. The device tree keeps
 the board's file name (`t8010-j71b.dtb`), whichever file `--dtb` names, and
 the entry is checked against m1n1's rules before `kernel add` reports it,
 so `orchard launch --entry` finds it. The system's own entry stays the

@@ -452,17 +452,19 @@ impl Session {
     /// Stages a file under `name`; `sha256` is what the device checks.
     pub fn put(&mut self, name: &str, bytes: u64, sha256: &str, data: &mut dyn Read) -> Result<(), Failure> {
         let body = serde_json::json!({"name": name, "bytes": bytes, "sha256": sha256});
-        self.transfer("put", Type::Put, &body, bytes, data)
+        self.transfer("put", Type::Put, &body, bytes, data).map(drop)
     }
 
     /// Streams the root image. Restarting after a cut-off stream is sending it
-    /// again from the start.
-    pub fn stream(&mut self, bytes: u64, sha256: &str, data: &mut dyn Read) -> Result<(), Failure> {
+    /// again from the start. Answers the device's answer: `bytes`, `sha256`
+    /// and, from install systems that report it, `writer` (where the write's
+    /// time went).
+    pub fn stream(&mut self, bytes: u64, sha256: &str, data: &mut dyn Read) -> Result<Value, Failure> {
         let body = serde_json::json!({"bytes": bytes, "sha256": sha256});
         self.transfer("stream", Type::Stream, &body, bytes, data)
     }
 
-    fn transfer(&mut self, action: &'static str, kind: Type, body: &Value, bytes: u64, data: &mut dyn Read) -> Result<(), Failure> {
+    fn transfer(&mut self, action: &'static str, kind: Type, body: &Value, bytes: u64, data: &mut dyn Read) -> Result<Value, Failure> {
         self.request(action, kind, body)?;
         // Compatibility mode also keeps Data messages small. A 32-bit board
         // gets its smaller bound in open while keeping the combined frame.
@@ -495,7 +497,7 @@ impl Session {
                 }
             }
         }
-        self.answer(action).map(drop)
+        self.answer(action)
     }
 }
 

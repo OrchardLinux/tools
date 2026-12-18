@@ -8,6 +8,13 @@ installs a distribution on the connected iPad or iPhone. It is the flow of
 Orchard's window (`orchard app`) on a terminal: it shows the same steps, asks the same
 questions, and takes an option where a script cannot answer.
 
+What it prints fits the terminal's width, as it is at that moment (`COLUMNS`
+where it is set, else the terminal's own): long lines are wrapped between
+words under their indent, the storage's bars get shorter or put their
+legend on the row below, and the progress line drops what doesn't fit
+instead of wrapping. Without a terminal, or where the width isn't known,
+nothing is wrapped or cut.
+
 ## The source
 
 `orchard install [SOURCE]`, or `--index SOURCE`:
@@ -30,7 +37,11 @@ the release. Each file is checked before it is used.
    ([Finding the device](#finding-the-device)).
 2. **The storage.** The system goes into the space after iPadOS.
    `--split [GB]` resizes iPadOS first to make that space: with a number it
-   is the system's size, without one it is asked. `--no-split` installs into
+   is the system's size, without one it is asked: the storage is shown as a
+   bar with a line for each part of it, and the new size is chosen on a
+   second bar whose handle the arrow keys move (left gives the system more;
+   up and down go ten times as far; a number can be typed; without colours
+   the size is typed). `--no-split` installs into
    the existing split. With a terminal and neither, the run offers both to
    choose from. How much the system needs is its release's: at least its
    `minimum_bytes` plus a 512 MiB boot partition (10 GB in all for a release
@@ -47,9 +58,9 @@ the release. Each file is checked before it is used.
    snapshot is renamed, the device restarts without it, the round into DFU
    mode and the start follow, and the run removes it without asking again.
    `--remove-snapshot` or `--yes` answer the question for scripts.
-3. **DFU mode.** To start the install system, orchard restarts the device
-   into recovery mode and guides it from there into DFU mode
-   ([DFU mode](#dfu-mode)).
+3. **DFU mode.** To start the install system, the device goes into DFU
+   mode: put it there with its buttons, or press Enter and orchard restarts
+   it into recovery mode and guides it from there ([DFU mode](#dfu-mode)).
 4. **Erasing.** Partitions after iPadOS are erased. They are listed, and the
    run goes on after a typed `yes`, or with `--yes`.
 5. **The account.** The user's password (8 characters or more) and the lock
@@ -104,25 +115,6 @@ orchard --json install NAME --yes --no-ssh \
     --password-file pw --pin-file pin --wait 600
 ```
 
-## A preview of the next release
-
-Every merge to main publishes the `dev` build: Orchard, the app (on macOS one
-for Apple silicon and one for Intel Macs), and the command line on its own,
-everything a release carries; what a merge didn't change is taken from the
-dev build before it instead of built again. The next release is
-that dev build, promoted: the same files with only the version written in.
-To try it before it is one, this installs the dev build app, which then opens
-to install the newest Omarchy A release:
-
-```sh
-curl -fsSL https://github.com/OrchardLinux/omarchy-a/releases/latest/download/install.sh | ORCHARD_TOOLS_SCRIPT=https://github.com/OrchardLinux/tools/releases/download/dev/install.sh sh
-```
-
-`--cli` after `sh -s --` installs the dev build command line on its own and
-installs in the terminal instead. `orchard update` (without `--dev`)
-later returns to the release, as the window does at its next start once a
-newer release is out.
-
 ## Finding the device
 
 - **Nothing is connected**: the run asks for the device and waits.
@@ -155,7 +147,12 @@ newer release is out.
 ## The helper that resizes
 
 `--access ROUTE` names how iPadOS is entered for the resize; without it the
-first route that fits the device and its version is taken.
+first route that fits the device and its version is taken. Naming a route also
+answers "Next, make room": the run goes to the split screen without asking
+whether to split. `--dopamine`,
+`--amethyst` and `--ramdisk` are short forms, as `orchard resize` has them.
+palera1n and checkra1n are boot routes too, so they have no short form here:
+`--access palera1n` or `--boot palera1n` says which is meant.
 
 | Route | Is |
 | --- | --- |
@@ -193,8 +190,14 @@ instead: install Resize APFS from its package manager, make room there
 
 ## DFU mode
 
-- **In a terminal**: orchard restarts the device into recovery mode, and a
-  guided run takes it into DFU mode. Enter starts it; the lit step counts
+- **Nothing restarts the device into recovery mode by itself**: not the
+  command, not `--split`, not a start that failed, not the device showing
+  up in iOS again. Its DFU steps show, and the run waits for DFU mode
+  reached by hand, or for Enter, which restarts it into recovery mode.
+  `--yes` presses Enter once per round (not again after the restart didn't
+  go through).
+- **In a terminal**: after Enter, a guided run takes it from recovery mode
+  into DFU mode. Enter starts it; the lit step counts
   down while you hold the buttons, and orchard restarts the device at the
   right moment. Esc (or q) stops it until that restart has gone out. When
   the device comes back in recovery mode instead, the steps stand again.
@@ -204,9 +207,11 @@ instead: install Resize APFS from its package manager, make room there
   ([low-level.md](low-level.md#recovery)).
 - **Without a terminal** (stdin or stderr is piped or redirected): nobody
   can press Enter, so the DFU steps show, and the run waits for DFU mode
-  reached by hand. With `--json` the `recovery` events are written either
+  reached by hand (with `--yes`, the restart into recovery mode goes out
+  and it waits there for DFU mode by hand). With `--json` the `recovery` events are written either
   way ([reference.md](reference.md#install-and-launch)).
-- **A start that fails** asks for DFU mode again and tries again.
+- **A start that fails** asks for DFU mode again (by hand, or Enter) and
+  tries again.
 - `--wait SECONDS` also limits this wait.
 
 ## Which devices
@@ -446,8 +451,9 @@ here from the orchard checkout that `--data` or `ORCHARD_DATA` names:
   that fails, ends the run; the published tools are never taken instead.
 - **Said either way**: the run names the install tools it uses, the
   checkout with its commit (and whether it has uncommitted changes) and the
-  archive's SHA-256, or the build they are published with. With `--json`
-  this is the event `install_tools`.
+  archive's SHA-256, or the build they are published with (on a terminal
+  its name, such as `Orchard dev-20261216.0416`; otherwise its URL). With
+  `--json` this is the event `install_tools`, with the URL.
 
 `orchard launch --disk` still takes the published install tools.
 
@@ -473,5 +479,11 @@ The run's log is `--log FILE`, else `logs/DATE-TIME-cli.log` in the cache
 At a question it ends the run at once. While the storage is split or the
 system is written the first press only warns. Otherwise it ends the run; a
 device still running the resize helper is restarted first. Exit status 8.
+
+On the ramdisk route, while the storage is resized, the first press says so
+and a second one within 5 seconds ends the run; after that a press is a
+first one again. The second press cancels the resize: APFS puts iPadOS back
+at the size it had, and the device restarts. A lost cable or a closed
+terminal doesn't stop the resize.
 
 Events and exit statuses: [reference.md](reference.md#install-and-launch).

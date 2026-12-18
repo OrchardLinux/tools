@@ -79,6 +79,9 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
     let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted };
+    // Kept before the boot: a run that ends meanwhile leaves a ramdisk the
+    // next one can still talk to.
+    save_token(executor.cache(), &device.id.0, &token)?;
     let mut session = chain::session(device)?;
     say("Starting Apple's restore ramdisk");
     if THROUGH_PONGO.contains(&chip.soc.as_str()) {
@@ -98,7 +101,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     say("Waiting for the ramdisk on USB");
     let socket = Path::new(usbmux::SOCKET);
     let until = Instant::now() + most;
-    let (udid, mut client) = loop {
+    let (udid, mut client, ram_error) = loop {
         let restored = usbmux::devices(socket)
             .unwrap_or_default()
             .into_iter()
@@ -110,7 +113,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
                 if hello.ecid.as_deref() != Some(device.id.0.as_str()) {
                     return Err(Error::new(Code::DeviceChanged, "the device in the ramdisk is not the one that was in DFU mode"));
                 }
-                break (udid, client);
+                break (udid, client, hello.ram_error);
             }
             _ if Instant::now() > until => {
                 return Err(Error::new(Code::Timeout, "the ramdisk did not answer on USB").hint("restart the device by holding its buttons; nothing was written"));
@@ -119,9 +122,150 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
         }
     };
     say("Sending the split's program");
-    client.answer_within(Duration::from_secs(120))?;
-    client.put(&full, FULL, 0o755)?;
-    Ok(Started { udid, token })
+    let sent = match ram_error {
+        Some(why) => Err(Error::new(Code::Io, format!("Apple's restore ramdisk of iOS {} has no folder that takes the program ({why})", restore.version))),
+        None => client.answer_within(Duration::from_secs(120)).and_then(|()| client.put(&full, FULL, 0o755)),
+    };
+    match sent {
+        Ok(()) => Ok(Started { udid, token }),
+        Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
+    }
+}
+
+/// A start that failed once the ramdisk answered: the program's log is
+/// fetched and kept in the logs folder, its last lines go to `say`, and the
+/// device restarts into iOS (nothing was written to it by then). `why` comes
+/// back saying so.
+fn give_up(cache: &Path, socket: &Path, udid: &str, mut client: Client, why: Error, say: &dyn Fn(&str)) -> Error {
+    let _ = client.answer_within(Duration::from_secs(20));
+    let text = client.log().unwrap_or_default();
+    drop(client);
+    let short: String = udid.chars().take(12).collect();
+    let file = cache.join("logs").join(format!("ramdisk-{short}.log"));
+    let kept = !text.is_empty() && std::fs::create_dir_all(cache.join("logs")).and_then(|()| std::fs::write(&file, &text)).is_ok();
+    if text.is_empty() {
+        say("The ramdisk's program gave no log");
+    } else {
+        say("The ramdisk's program says:");
+        for line in tail(&text, 40) {
+            say(&format!("  {line}"));
+        }
+    }
+    let restarted = restart(socket, udid).is_ok();
+    let mut hint = String::from(if restarted { "nothing was written to the device, and it restarts into iOS" } else { "nothing was written to the device; restart it by holding its buttons" });
+    if kept {
+        hint.push_str(&format!("; the ramdisk's log is {}", file.display()));
+    }
+    why.hint(hint)
+}
+
+/// The last `most` lines of a log.
+fn tail(text: &str, most: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(most)..].to_vec()
+}
+
+/// What a ramdisk of ours says of itself without the token: an installer
+/// that did not start this boot (another computer, a run that ended) asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// The device's ECID, as the flow keys it.
+    pub ecid: String,
+    /// Its product type, such as iPad7,5.
+    pub machine: String,
+    /// A split's state there (`running`, `completed`, `stopped`), if one ran.
+    pub operation: Option<String>,
+}
+
+/// One request to our program without a hello: only `status` and `restart`
+/// are answered that way (ramdisk/orchard-ramdisk.c).
+fn ask(socket: &Path, udid: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let fail = |message: &str| Error::new(Code::Network, format!("the ramdisk's program: {message}"));
+    let mut stream = usbmux::connect(socket, udid, orchard_boards::ramdisk::PROBE_PORT)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = body.to_string().into_bytes();
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    let mut answer = String::new();
+    if BufReader::new(stream).read_line(&mut answer)? == 0 {
+        return Err(fail("no answer"));
+    }
+    let value: serde_json::Value = serde_json::from_str(&answer).map_err(|_| fail("its answer is not JSON"))?;
+    match value.get("ok") {
+        Some(ok) => Ok(ok.clone()),
+        None => Err(Error::new(Code::Refused, value["error"]["message"].as_str().unwrap_or("refused").to_owned())),
+    }
+}
+
+/// Asks the device with this UDID whether it runs our ramdisk, and what a
+/// split is doing there.
+pub fn status(socket: &Path, udid: &str) -> Result<Status> {
+    let said = ask(socket, udid, json!({"status": {}}))?;
+    let text = |key: &str| said[key].as_str().map(str::to_owned).ok_or_else(|| Error::new(Code::Format, format!("the ramdisk's status has no {key}")));
+    Ok(Status { ecid: crate::ecid_key(&text("ecid")?), machine: text("machine")?, operation: said["operation"]["status"].as_str().map(str::to_owned) })
+}
+
+/// Restarts the device out of our ramdisk into iOS, without the token.
+/// Refused while a split runs there.
+pub fn restart(socket: &Path, udid: &str) -> Result<()> {
+    ask(socket, udid, json!({"restart": {}})).map(drop)
+}
+
+/// Cancels the shrink that runs in our ramdisk on the device with this ECID:
+/// APFS gives it up and puts the container back as it was (the program's
+/// `cancel`). Needs the token kept for the device. Then, once the program
+/// says the shrink has ended (at most `wait`), restarts the device into iOS.
+/// Ok(true) when a ramdisk was found and took the cancel.
+pub fn cancel(socket: &Path, cache: &Path, ecid: &str, wait: Duration) -> Result<bool> {
+    let ecid = crate::ecid_key(ecid);
+    let Some(udid) = usbmux::devices(socket)?.into_iter().filter(|d| d.usb).map(|d| d.udid).find(|udid| status(socket, udid).is_ok_and(|s| s.ecid == ecid)) else {
+        return Ok(false);
+    };
+    let token = saved_token(cache, &ecid).ok_or_else(|| Error::new(Code::NotFound, "this computer has no key for the ramdisk that runs on the device"))?;
+    let (mut client, _) = Client::connect_port(socket, &udid, orchard_boards::ramdisk::PROBE_PORT, &token)?;
+    client.answer_within(Duration::from_secs(30))?;
+    client.call(json!({"cancel": {}}))?;
+    drop(client);
+    // APFS takes a moment to put the container back; the restart is refused
+    // until the split's process has said how it ended.
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        match status(socket, &udid) {
+            Ok(s) if s.operation.as_deref() == Some("running") => std::thread::sleep(Duration::from_millis(500)),
+            _ => break,
+        }
+    }
+    let _ = restart(socket, &udid);
+    Ok(true)
+}
+
+/// Where a boot's token is kept for the device with this ECID, so that a
+/// run started later finds the ramdisk it can still talk to.
+fn token_file(cache: &Path, ecid: &str) -> std::path::PathBuf {
+    let name: String = crate::ecid_key(ecid).chars().filter(char::is_ascii_alphanumeric).collect();
+    cache.join("ramdisk-tokens").join(name)
+}
+
+/// Keeps `token` for the device (readable by this user only).
+pub fn save_token(cache: &Path, ecid: &str, token: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = token_file(cache, ecid);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut open = std::fs::OpenOptions::new();
+    std::io::Write::write_all(&mut open.write(true).create(true).truncate(true).mode(0o600).open(&file)?, token.as_bytes())?;
+    Ok(())
+}
+
+/// The token kept for the device, if one was.
+pub fn saved_token(cache: &Path, ecid: &str) -> Option<String> {
+    let token = std::fs::read_to_string(token_file(cache, ecid)).ok()?;
+    let token = token.trim();
+    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())).then(|| token.to_owned())
 }
 
 /// Whether the device with this UDID runs Apple's restore ramdisk, not iOS.
@@ -157,6 +301,31 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_logs_last_lines_are_shown() {
+        assert_eq!(super::tail("a\nb\nc\n", 2), ["b", "c"]);
+        assert_eq!(super::tail("a\n", 40), ["a"]);
+        assert!(super::tail("", 40).is_empty());
+    }
+
+    #[test]
+    fn a_boots_token_is_kept_for_its_device_only() {
+        let cache = std::env::temp_dir().join(format!("orchard-ramdisk-token-{}", std::process::id()));
+        let token = "0123456789abcdef".repeat(4);
+        assert_eq!(super::saved_token(&cache, "0x000A45D0"), None);
+        super::save_token(&cache, "0x000A45D0", &token).unwrap();
+        // The same device in another spelling of its ECID; no other device.
+        assert_eq!(super::saved_token(&cache, "a45d0").as_deref(), Some(token.as_str()));
+        assert_eq!(super::saved_token(&cache, "a45d1"), None);
+        // Readable by this user only.
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(super::token_file(&cache, "a45d0")).unwrap().permissions());
+        assert_eq!(mode & 0o077, 0);
+        // Anything that is not a token is none.
+        std::fs::write(super::token_file(&cache, "a45d0"), "not a token").unwrap();
+        assert_eq!(super::saved_token(&cache, "a45d0"), None);
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
     #[test]
     fn base64_pads() {
         assert_eq!(super::base64(b"a"), "YQ==");

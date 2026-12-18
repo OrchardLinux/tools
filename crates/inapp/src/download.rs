@@ -7,7 +7,7 @@ use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,7 +32,8 @@ pub fn have(cache: &Path, receipt: &Receipt) -> u64 {
     let len = |path: PathBuf| std::fs::metadata(path).map(|m| m.len()).ok();
     match len(place(cache, receipt)) {
         Some(n) if n == receipt.bytes => n,
-        _ => len(partial(cache, receipt)).unwrap_or(0).min(receipt.bytes),
+        // A partial file as long as the file may have holes (see `fetch`).
+        _ => len(partial(cache, receipt)).filter(|&n| n < receipt.bytes).unwrap_or(0),
     }
 }
 
@@ -47,8 +48,9 @@ fn local(path: &Path, receipt: &Receipt) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
-/// The file in the cache, fetching what is missing. `go` is asked before
-/// every piece; `Ok(None)` when it said no. `got` hears each piece's size.
+/// The file in the cache, fetching what is missing, several ranges at once.
+/// `go` is asked every moment; `Ok(None)` when it said no. `got` hears the
+/// bytes that came in since it last heard.
 pub fn fetch(cache: &Path, receipt: &Receipt, go: &dyn Fn() -> bool, got: &dyn Fn(u64)) -> Result<Option<PathBuf>> {
     if let Some(path) = receipt.url.strip_prefix("file://") {
         return local(Path::new(path), receipt).map(Some);
@@ -60,11 +62,14 @@ pub fn fetch(cache: &Path, receipt: &Receipt, go: &dyn Fn() -> bool, got: &dyn F
     std::fs::create_dir_all(cache.join("files"))?;
     let part = partial(cache, receipt);
     let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part)?;
-    // What is there already counts once it has been hashed again.
+    // What is there already counts once it has been hashed again. A file
+    // that is sized but not complete was cut off mid-download (its ranges
+    // come in any order) and may have holes, so it starts over.
     let mut hash = Sha256::new();
     let mut offset = 0u64;
     let mut buffer = vec![0u8; PIECE];
-    let kept = file.metadata()?.len().min(receipt.bytes);
+    let kept = file.metadata()?.len();
+    let kept = if kept < receipt.bytes { kept } else { 0 };
     while offset < kept {
         let n = file.read(&mut buffer[..PIECE.min((kept - offset) as usize)])?;
         if n == 0 {
@@ -74,18 +79,15 @@ pub fn fetch(cache: &Path, receipt: &Receipt, go: &dyn Fn() -> bool, got: &dyn F
         offset += n as u64;
     }
     file.set_len(offset)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
-    while offset < receipt.bytes {
-        if !go() {
-            file.sync_all()?;
-            return Ok(None);
-        }
-        let piece = http.fetch(offset, PIECE.min((receipt.bytes - offset) as usize))?;
-        hash.update(&piece);
-        file.write_all(&piece)?;
-        offset += piece.len() as u64;
-        got(piece.len() as u64);
+    let http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
+    let mut reported = offset;
+    let finished = http.download(&file, offset, &mut hash, &mut |done| {
+        got(done - reported);
+        reported = done;
+    }, go)?;
+    if !finished {
+        file.sync_all()?;
+        return Ok(None);
     }
     file.sync_all()?;
     drop(file);

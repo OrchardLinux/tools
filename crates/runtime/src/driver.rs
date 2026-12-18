@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+/// How long udev may take to start usbmuxd for a device running iOS.
+const MUXD_GRACE: Duration = Duration::from_secs(5);
+
 /// How long a device in normal mode may go unanswered after it is plugged
 /// in before it counts as not responding: ORCHARD_UNRESPONSIVE_SECONDS, else 10.
 fn unresponsive_after() -> Duration {
@@ -205,8 +208,8 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
     let handle = Handle { events: tx.clone(), executor, launcher: None };
-    let (app, one_app, system) = (options.app, options.one_app, options.system.clone());
-    std::thread::spawn(move || crate::demo::run(app, one_app, system, observer, rx, tx));
+    let (app, one_app, system, wait_for_start) = (options.app, options.one_app, options.system.clone(), options.flow_options.wait_for_start);
+    std::thread::spawn(move || crate::demo::run(app, one_app, system, wait_for_start, observer, rx, tx));
     Ok(handle)
 }
 
@@ -257,6 +260,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         companion_jobs: companion::spawn(tx.clone(), options.cache.join("logs")),
         udids: Default::default(),
         told: Default::default(),
+        ramdisks: Default::default(),
         ramdisk_files: options.ramdisk_files.clone(),
         linux_at: Default::default(),
         cache: options.cache.clone(),
@@ -361,6 +365,9 @@ struct Driver<O: Observer> {
     /// What each device running iOS said of itself (lockdown), by UDID: the
     /// ramdisk route takes the restore firmware of that iOS.
     told: std::collections::BTreeMap<String, crate::lockdown::Answers>,
+    /// The devices that are in our ramdisk now, with their UDID there (it
+    /// is not the one iOS has).
+    ramdisks: std::collections::BTreeMap<orchard_flow::DeviceId, String>,
     ramdisk_files: Option<PathBuf>,
     /// The USB location of each device seen running Orchard Linux, to reach
     /// it there.
@@ -387,8 +394,8 @@ struct Driver<O: Observer> {
 impl<O: Observer> Driver<O> {
     /// Whether the device with this UDID is in Apple's restore ramdisk, where
     /// the ramdisk route put it: it lists like a device running iOS.
-    fn in_ramdisk(&self, flow: &Flow, udid: &str) -> bool {
-        flow.helper() == Some(orchard_flow::Helper::Ramdisk) && crate::ramdisk_access::is_ramdisk(std::path::Path::new(crate::usbmux::SOCKET), udid)
+    fn in_ramdisk(&self, udid: &str) -> bool {
+        crate::ramdisk_access::is_ramdisk(std::path::Path::new(crate::usbmux::SOCKET), udid)
     }
 
     /// Hands a start what the Options chose. `system`: it starts the
@@ -538,6 +545,15 @@ impl<O: Observer> Driver<O> {
                     }
                 }
                 Effect::Notify(text) => records::notify(&text),
+                Effect::FixUsbmuxd => {
+                    let events = self.events.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = crate::usbmuxd_fix::fix() {
+                            eprintln!("usbmuxd: {e}");
+                            let _ = events.send(Event::UsbmuxdFixFailed(e.to_string()));
+                        }
+                    });
+                }
                 Effect::RequestUsbAccess => {
                     let events = self.events.clone();
                     std::thread::spawn(move || match usb_access::request() {
@@ -633,6 +649,17 @@ impl<O: Observer> Driver<O> {
                 // Work the flow asks for that nothing does yet: the flow
                 // goes on when the device gets there another way (a restart
                 // into recovery mode by hand), and the helper app says so.
+                // In our ramdisk no iOS takes that request: the device restarts
+                // out of it into iOS, and is asked from there.
+                Effect::EnterRecovery(id) if self.ramdisks.contains_key(&id) => {
+                    let (tx, rx) = mpsc::channel();
+                    let taken = self.companion_jobs.send(CompanionJob::Restart(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(3)) == Ok(true);
+                    if !taken {
+                        if let Some(udid) = self.ramdisks.get(&id) {
+                            let _ = crate::ramdisk_access::restart(std::path::Path::new(crate::usbmux::SOCKET), udid);
+                        }
+                    }
+                }
                 Effect::EnterRecovery(id) => enter_recovery(self.udids.get(&id).cloned(), self.events.clone()),
                 Effect::RestartLinuxIntoRecovery(id) => restart_linux(self.cache.clone(), self.linux_at.get(&id).cloned(), self.events.clone()),
                 // kDFU from the device's own iOS: kloader over SSH, on a
@@ -825,6 +852,11 @@ impl<O: Observer> Driver<O> {
         let (using_tx, using_rx) = mpsc::channel::<Option<(u32, String)>>();
         let mut using_next = Instant::now();
         let mut using_asked = false;
+        // usbmuxd while a device running iOS is on USB: since when one is,
+        // when it was last asked, and what the flow was told.
+        let mut ios_since: Option<Instant> = None;
+        let mut muxd_next = Instant::now();
+        let mut muxd_said: Option<orchard_flow::Usbmuxd> = None;
         loop {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
@@ -862,15 +894,26 @@ impl<O: Observer> Driver<O> {
                         // Other ports are still listed for tools that require exclusive USB access.
                         let requested_port = |d: &orchard_usb::Device| self.only.as_ref().is_none_or(|only| only.at_requested_port(d));
                         // A device plugged in running iPadOS: ask it who it is,
-                        // one question at a time, at most every 5 s.
+                        // one question at a time, at most every 5 s. On A11
+                        // waiting on Found with a passcode set, re-check so
+                        // turning the passcode off clears the block live.
+                        let recheck_passcode = matches!(&flow.state, orchard_flow::State::Found { device, .. } if device.a11 && device.passcode == Some(true));
                         for usb in devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && requested_port(d)) {
                             let due = |u: &str| lockdown_next.get(u).is_none_or(|t| Instant::now() >= *t);
-                            if let Some(udid) = usb.identity.udid.clone().filter(|u| !watcher.knows(u) && due(u) && !asking.contains(u)) {
+                            if let Some(udid) = usb.identity.udid.clone().filter(|u| (!watcher.knows(u) || recheck_passcode) && due(u) && !asking.contains(u)) {
                                 lockdown_next.insert(udid.clone(), Instant::now() + Duration::from_secs(5));
                                 asking.insert(udid.clone());
                                 let tx = asked_tx.clone();
                                 std::thread::spawn(move || {
-                                    let answers = crate::lockdown::ask(std::path::Path::new(crate::usbmux::SOCKET), &udid).map_err(|e| e.to_string());
+                                    let socket = std::path::Path::new(crate::usbmux::SOCKET);
+                                    // No iOS answers there: a ramdisk of ours from an
+                                    // earlier start says who it is the same way.
+                                    let answers = crate::lockdown::ask(socket, &udid)
+                                        .or_else(|e| match crate::ramdisk_access::status(socket, &udid) {
+                                            Ok(s) => Ok(crate::lockdown::Answers { ecid: Some(s.ecid), product: Some(s.machine), ..Default::default() }),
+                                            Err(_) => Err(e),
+                                        })
+                                        .map_err(|e| e.to_string());
                                     let _ = tx.send((udid, answers));
                                 });
                             }
@@ -901,6 +944,27 @@ impl<O: Observer> Driver<O> {
                             unresponsive = silent;
                             flow = self.feed(flow, Event::Unresponsive(silent));
                         }
+                        // usbmuxd: udev starts it when a device running iOS
+                        // arrives, so it is asked once one has been there for
+                        // MUXD_GRACE; with none on USB it isn't needed.
+                        let ios_here = devices.iter().any(|d| d.mode == orchard_usb::Mode::Normal);
+                        ios_since = if ios_here { ios_since.or(Some(Instant::now())) } else { None };
+                        if Instant::now() >= muxd_next {
+                            muxd_next = Instant::now() + Duration::from_secs(1);
+                            let now = match ios_since {
+                                Some(since) if since.elapsed() >= MUXD_GRACE => crate::usbmux::problem().map(|p| orchard_flow::Usbmuxd { installed: p.installed, command: p.command }),
+                                _ => None,
+                            };
+                            if now != muxd_said {
+                                match &now {
+                                    Some(p) => eprintln!("{} usbmuxd: a device running iOS is on USB, and usbmuxd {}{}", crate::install::stamp(), if p.installed { "doesn't answer" } else { "isn't installed" }, p.command.as_ref().map_or_else(String::new, |c| format!(" (fix: {c})"))),
+                                    None if muxd_said.is_some() => eprintln!("{} usbmuxd: answers again", crate::install::stamp()),
+                                    None => {}
+                                }
+                                muxd_said = now.clone();
+                                flow = self.feed(flow, Event::Usbmuxd(now));
+                            }
+                        }
                         // With one device named, the flow hears of no other.
                         // A device that does not tell its ECID (the installed
                         // system, Pongo) is the named one at the port it was at.
@@ -923,7 +987,7 @@ impl<O: Observer> Driver<O> {
                             })
                         });
                         // Who else has the run's device open, where there is exactly one.
-                        if !using_asked && Instant::now() >= using_next && cfg!(target_os = "macos") {
+                        if !using_asked && Instant::now() >= using_next {
                             using_next = Instant::now() + Duration::from_secs(1);
                             match named.as_slice() {
                                 [device] => {
@@ -1007,8 +1071,13 @@ impl<O: Observer> Driver<O> {
                         for seen in &seen_events {
                             if let Event::Attached { device, mode: UsbMode::Normal } = seen {
                                 // Apple's restore ramdisk (the ramdisk route) is not iOS.
-                                if let Some(udid) = watcher.udid(&device.id).filter(|u| !self.in_ramdisk(&flow, u)) {
-                                    self.udids.insert(device.id.clone(), udid);
+                                match watcher.udid(&device.id) {
+                                    Some(udid) if self.in_ramdisk(&udid) => drop(self.ramdisks.insert(device.id.clone(), udid)),
+                                    Some(udid) => {
+                                        self.ramdisks.remove(&device.id);
+                                        self.udids.insert(device.id.clone(), udid);
+                                    }
+                                    None => {}
                                 }
                             }
                             if let Event::Attached { device, mode: UsbMode::Installed } = seen {
@@ -1078,8 +1147,39 @@ impl<O: Observer> Driver<O> {
                             // The companion and the install system are the installer's; the
                             // launcher leaves them alone (an installer may be running too).
                             let installer = flow.app_for(self.app) == App::Installer;
-                            let in_ramdisk = matches!(&event, Event::Attached { device, mode: UsbMode::Normal }
-                                if watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone()).is_some_and(|u| self.in_ramdisk(&flow, &u)));
+                            let in_ramdisk = match &event {
+                                Event::Attached { device, mode: UsbMode::Normal } => self.ramdisks.contains_key(&device.id),
+                                _ => false,
+                            };
+                            // Our ramdisk, from this run's start or an earlier
+                            // run's: with the token kept for the device the
+                            // companion's worker attaches, and the flow picks up
+                            // at the split, or in the one that runs. Without it
+                            // (another computer started it) nothing there can be
+                            // changed: it is sent back into iOS once no split runs.
+                            if let (true, true, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk, &event) {
+                                let udid = self.ramdisks.get(&device.id).cloned().unwrap_or_default();
+                                match crate::ramdisk_access::saved_token(&self.cache, &device.id.0) {
+                                    Some(token) => drop(self.companion_jobs.send(CompanionJob::Attach { udid, device: device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT })),
+                                    None => {
+                                        std::thread::spawn(move || {
+                                            let socket = std::path::Path::new(crate::usbmux::SOCKET);
+                                            eprintln!("{} ramdisk: Apple's restore system runs from a start this computer has no key for", crate::install::stamp());
+                                            // A split there finishes first (at most a day).
+                                            for _ in 0..(24 * 360) {
+                                                match crate::ramdisk_access::status(socket, &udid) {
+                                                    Ok(s) if s.operation.as_deref() == Some("running") => std::thread::sleep(Duration::from_secs(10)),
+                                                    _ => break,
+                                                }
+                                            }
+                                            match crate::ramdisk_access::restart(socket, &udid) {
+                                                Ok(()) => eprintln!("{} ramdisk: restarting the device into iOS", crate::install::stamp()),
+                                                Err(e) => eprintln!("{} ramdisk: restart: {e}", crate::install::stamp()),
+                                            }
+                                        });
+                                    }
+                                }
+                            }
                             if let (true, false, Event::Attached { device, mode: UsbMode::Normal }) = (installer, in_ramdisk, &event) {
                                 let udid = watcher.normal_device(&device.id).and_then(|u| u.identity.udid.clone());
                                 // The token of the helper that runs there: the

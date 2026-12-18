@@ -1,0 +1,15 @@
+[package]
+name = "orchard-usbmux-direct"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Talks usbmux to a device running iOS over USB in-process, for Linux without the usbmuxd daemon."
+
+[dependencies]
+nusb.workspace = true
+plist.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -99,11 +99,21 @@ pub struct Options {
     /// A device that enters kDFU from its own jailbroken iOS is taken there
     /// by the installer (kloader over SSH); off, the user does it.
     pub kloader: bool,
+    /// "Skip recovery", in the Options of a screen whose button restarts
+    /// the device into recovery mode: that button leads to the buttons'
+    /// steps into DFU mode straight from iOS instead. It belongs to that
+    /// one screen and goes when the screen does (`step`).
+    pub skip_recovery: bool,
+    /// Every restart into recovery mode waits on the round's screen for
+    /// Start, also after a button elsewhere: the command line, where
+    /// running the command is no press for it (it asks for Enter). Not a
+    /// choice in the Options; SetOptions keeps it.
+    pub wait_for_start: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false }
     }
 }
 
@@ -198,11 +208,34 @@ pub fn helper_fit(device: &Device, helper: Helper) -> Fit {
 }
 
 /// The helper taken when none is chosen: the first that fits, in the data's
-/// order; else the first that may.
+/// order; else the first that may. On A11 with a passcode set, Dopamine is
+/// preferred over palera1n when it fits, because Dopamine keeps the passcode
+/// while palera1n has no SEP exploit on A11 (tools#129).
 pub fn default_helper(device: &Device) -> Option<Helper> {
+    if device.a11 && device.passcode == Some(true) && helper_fit(device, Helper::Dopamine) == Fit::Yes {
+        return Some(Helper::Dopamine);
+    }
     // The ramdisk route is taken only when named (routes.toml: `named`).
     let fits = |want: Fit| device.routes.access.iter().find(|a| a.helper != Helper::Ramdisk && a.fit(device.os) == want).map(|a| a.helper);
     fits(Fit::Yes).or_else(|| fits(Fit::Later))
+}
+
+/// Whether a passcode set on `device` prevents palera1n from starting the
+/// helper: on A11 (iPhone 8, 8 Plus, X) palera1n boots stock iOS while a
+/// passcode or Face ID / Touch ID is set (tools#129). No effect on other chips.
+pub fn passcode_blocks_palera1n(options: &Options, device: &Device) -> bool {
+    device.a11 && device.passcode == Some(true) && helper(options, device) == Some(Helper::Palera1n)
+}
+
+/// Plain guidance shown in both the CLI and the graphical installer when an
+/// A11 device has a passcode set and palera1n is the chosen helper.
+pub fn passcode_message(device: &Device) -> String {
+    let ios16 = matches!(device.os, OsVersion::Exact(v) if v.0 >= 16);
+    if ios16 {
+        "palera1n can't start on this iPhone while a passcode or Face ID / Touch ID is set. Turn it off in Settings (Face ID / Touch ID & Passcode). On iOS 16 and later, palera1n also requires that no passcode has been set since the last restore.".to_owned()
+    } else {
+        "palera1n can't start on this iPhone while a passcode or Face ID / Touch ID is set. Turn it off in Settings (Face ID / Touch ID & Passcode).".to_owned()
+    }
 }
 
 /// The helper a start of the split uses: the chosen one where it works.
@@ -280,6 +313,9 @@ pub enum Next {
     LinuxSteps,
     /// No helper works on this version: "This iOS version isn't supported yet".
     VersionUnsupported,
+    /// A11 + palera1n with a passcode set: palera1n would boot stock iOS and
+    /// wait forever (tools#129).
+    PasscodeBlocksPalera1n,
 }
 
 /// Which Options a screen opens.
@@ -349,6 +385,12 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         UsbMode::Normal if kdfu_from_ios(options, device, mode) && helper(options, device).is_none() => acting(Next::Install, OptionsFor::Start),
         mode => {
             let Some(helper) = helper(options, device) else { return waiting(Next::VersionUnsupported) };
+            if passcode_blocks_palera1n(options, device) {
+                return FoundView {
+                    options: Some(OptionsFor::Helper),
+                    ..waiting(Next::PasscodeBlocksPalera1n)
+                };
+            }
             let next = match (mode, helper) {
                 (UsbMode::Normal, h) if h.is_app() => Next::RoomWithHelperApp,
                 (UsbMode::Normal, _) => Next::RoomAfterRestart,

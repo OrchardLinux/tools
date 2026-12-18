@@ -1,8 +1,9 @@
 //! cpio archives in the "newc" format, as Linux unpacks them for an initramfs.
 //!
-//! Only writing is supported, and only directories and regular files. Every
-//! entry belongs to root and has time 0, so the same files always give the
-//! same bytes.
+//! Writing makes only directories and regular files. Every entry belongs to
+//! root and has time 0, so the same files always give the same bytes.
+//! [`read`] takes one archive apart again, gzip-compressed or not, as orchard's
+//! initrds are.
 //!
 //! Linux accepts several archives back to back, each one compressed or not,
 //! and unpacks them over each other in order. Zero bytes may separate them,
@@ -128,6 +129,69 @@ pub fn append(initramfs: &mut Vec<u8>, files: &[File]) -> Result<()> {
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(&layer);
     Ok(())
+}
+
+/// An entry [`read`] found: its path, its mode (type and permission bits) and
+/// its data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+/// The entries of one newc archive, plain or gzip-compressed, up to its end
+/// marker; zero bytes may follow, nothing else.
+pub fn read(archive: &[u8]) -> Result<Vec<Entry>> {
+    let plain;
+    let archive = if archive.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(archive), &mut out)
+            .map_err(|_| Error("the gzip stream around the cpio archive is broken"))?;
+        plain = out;
+        &plain[..]
+    } else {
+        archive
+    };
+    let mut entries = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let header = archive
+            .get(at..at + 110)
+            .ok_or(Error("the cpio archive ends before its end marker"))?;
+        if &header[..6] != MAGIC {
+            return Err(Error("not a newc cpio archive (nor a gzip-compressed one)"));
+        }
+        let field = |n: usize| -> Result<usize> {
+            std::str::from_utf8(&header[6 + n * 8..14 + n * 8])
+                .ok()
+                .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+                .ok_or(Error("a cpio header field is not hexadecimal"))
+        };
+        let (mode, size, name_size) = (field(1)?, field(6)?, field(11)?);
+        let name_end = at + 110 + name_size;
+        let name = archive
+            .get(at + 110..name_end.saturating_sub(1))
+            .filter(|_| name_size > 0)
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .ok_or(Error("a cpio entry's name is cut off or not UTF-8"))?;
+        let data_at = name_end.next_multiple_of(4);
+        let data = archive
+            .get(data_at..data_at + size)
+            .ok_or(Error("a cpio entry's data is cut off"))?;
+        at = (data_at + size).next_multiple_of(4);
+        if name == TRAILER {
+            if archive.get(at..).unwrap_or_default().iter().any(|&b| b != 0) {
+                return Err(Error("more follows the cpio archive's end marker"));
+            }
+            return Ok(entries);
+        }
+        let path = name.trim_start_matches("./").trim_start_matches('/');
+        if path != "." && !path.is_empty() {
+            check_path(path)?;
+            entries.push(Entry { path: path.to_owned(), mode: mode as u32, data: data.to_vec() });
+        }
+    }
 }
 
 /// A path is relative, uses `/` between non-empty names, and has no `.` or
@@ -390,5 +454,40 @@ mod tests {
             ]
         );
         assert!(write_nodes(&[Node::Directory { path: "a", mode: 0o755 }, Node::File { path: "a", mode: 0o644, data: b"" }]).is_err());
+    }
+
+    #[test]
+    fn read_takes_back_what_write_made_plain_or_gzipped() {
+        let archive = write_nodes(&[
+            Node::File { path: "init", mode: 0o755, data: b"#!/bin/sh\n" },
+            Node::File { path: "lib/modules/6.1/x.ko", mode: 0o644, data: b"ko" },
+        ])
+        .unwrap();
+        let mut gzipped = Vec::new();
+        {
+            let mut encoder = flate2::write::GzEncoder::new(&mut gzipped, flate2::Compression::fast());
+            std::io::Write::write_all(&mut encoder, &archive).unwrap();
+            std::io::Write::write_all(&mut encoder, &[0; 512]).unwrap();
+            encoder.finish().unwrap();
+        }
+        for given in [&archive, &gzipped] {
+            let entries = super::read(given).unwrap();
+            let got: Vec<(&str, u32, &[u8])> = entries.iter().map(|e| (e.path.as_str(), e.mode, e.data.as_slice())).collect();
+            assert_eq!(
+                got,
+                [
+                    ("lib", 0o040755, &b""[..]),
+                    ("lib/modules", 0o040755, b""),
+                    ("lib/modules/6.1", 0o040755, b""),
+                    ("init", 0o100755, b"#!/bin/sh\n"),
+                    ("lib/modules/6.1/x.ko", 0o100644, b"ko"),
+                ]
+            );
+        }
+        assert!(super::read(b"not an archive").is_err());
+        assert!(super::read(&archive[..archive.len() - 8]).is_err(), "cut off before its end marker");
+        let mut more = archive.clone();
+        more.extend_from_slice(&archive);
+        assert!(super::read(&more).is_err(), "a second archive after the first");
     }
 }

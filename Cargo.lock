@@ -533,6 +533,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "bindgen"
 version = "0.71.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1066,6 +1072,12 @@ dependencies = [
 
 [[package]]
 name = "const-oid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
@@ -1376,6 +1388,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
 
 [[package]]
+name = "der"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
+dependencies = [
+ "const-oid 0.9.6",
+ "pem-rfc7468",
+ "zeroize",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1401,6 +1424,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
+ "const-oid 0.9.6",
  "crypto-common 0.1.7",
  "subtle",
 ]
@@ -1412,7 +1436,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
- "const-oid",
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
 ]
 
@@ -3814,7 +3838,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orchard-boards"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "cc",
  "crc32fast",
@@ -3833,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-build"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "flate2",
  "libc",
@@ -3849,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-cache"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "libc",
  "orchard-formats",
@@ -3862,9 +3886,10 @@ dependencies = [
 
 [[package]]
 name = "orchard-cli"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "clap",
+ "flate2",
  "libc",
  "orchard-boards",
  "orchard-build",
@@ -3886,7 +3911,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-device"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "libc",
  "orchard-boards",
@@ -3901,11 +3926,11 @@ dependencies = [
 
 [[package]]
 name = "orchard-flow"
-version = "0.4.19"
+version = "0.4.21"
 
 [[package]]
 name = "orchard-formats"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "aes",
  "bzip2",
@@ -3921,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-inapp"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -3939,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-installer-app"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "gpui",
  "orchard-boards",
@@ -3954,7 +3979,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-remote"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "libc",
  "orchard-cache",
@@ -3968,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-runtime"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -3980,9 +4005,12 @@ dependencies = [
  "orchard-formats",
  "orchard-remote",
  "orchard-usb",
+ "orchard-usbmux-direct",
  "orchard-version",
  "plist",
+ "rsa",
  "rustls",
+ "rustls-webpki",
  "ruzstd",
  "serde",
  "serde_json",
@@ -3994,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "orchard-usb"
-version = "0.4.19"
+version = "0.4.21"
 dependencies = [
  "crc32fast",
  "libc",
@@ -4007,8 +4035,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "orchard-usbmux-direct"
+version = "0.4.21"
+dependencies = [
+ "libc",
+ "nusb",
+ "plist",
+ "tempfile",
+]
+
+[[package]]
 name = "orchard-version"
-version = "0.4.19"
+version = "0.4.21"
 
 [[package]]
 name = "ordered-stream"
@@ -4091,6 +4129,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem-rfc7468"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+dependencies = [
+ "base64ct",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4143,6 +4190,27 @@ dependencies = [
  "atomic-waker",
  "fastrand 2.5.0",
  "futures-io",
+]
+
+[[package]]
+name = "pkcs1"
+version = "0.7.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
+dependencies = [
+ "der",
+ "pkcs8",
+ "spki",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
+dependencies = [
+ "der",
+ "spki",
 ]
 
 [[package]]
@@ -4758,6 +4826,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
+name = "rsa"
+version = "0.9.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
+dependencies = [
+ "const-oid 0.9.6",
+ "digest 0.10.7",
+ "num-bigint-dig",
+ "num-integer",
+ "num-traits",
+ "pkcs1",
+ "pkcs8",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "signature",
+ "spki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "rust-embed"
 version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5264,6 +5353,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signature"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
+dependencies = [
+ "digest 0.10.7",
+ "rand_core 0.6.4",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5379,6 +5478,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eda41003dc44290527a59b13432d4a0379379fa074b70174882adfbdfd917844"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "spki"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
+dependencies = [
+ "base64ct",
+ "der",
 ]
 
 [[package]]
