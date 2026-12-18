@@ -23,10 +23,15 @@ release's releases nothing. The notes are CHANGELOG.md's `[Unreleased]`
 entries the previous release didn't have (`packaging/release-notes.sh`).
 Nothing is written back to main (it takes no direct pushes): Cargo.toml
 keeps the minor version and `[Unreleased]` gathers every entry since the
-last minor release, which renames it to `[X.Y.0] - date`. Main runs run one
-at a time; one cancelled while it waits loses nothing, the next releases
-everything since the newest release. A failed run is fixed and the next
-merge releases (or run the workflow on main by hand).
+last minor release, which renames it to `[X.Y.0] - date`. A main run runs
+no tests (its pull request did) and builds both kinds of Mac side by side;
+main runs build at the same time, and only their `publish` job runs one at
+a time. It chooses the version then (`packaging/next-version.sh`), and
+publishes nothing when a newer commit's run already published the dev build
+or the release: an older commit is never released after a newer one, and the
+newer one carries its changes. A failed job cancels the whole run at once.
+A failed run is fixed and the next merge releases (or run the workflow on
+main by hand).
 
 The release is the run's `dev` build promoted: the same files, checked
 against their checksums, with only the version written in
@@ -45,7 +50,8 @@ programs again. The iPad companion is not built in: a programs' slot holds
 the pin of its published file (`packaging/set-companion.sh`,
 `crates/runtime/src/companion_asset.rs`), built only when its sources change. The ramdisk route's programs
 (`ramdisk/`) are published and pinned the same way, apart from it
-(`packaging/set-ramdisk.sh`, `crates/runtime/src/ramdisk_asset.rs`). Whatever needs a Mac
-runs in one job (`mac`), each part only when the plan job asks for it: a Mac
-runner is the slowest thing to get. Rehearse a release without publishing it: run the
+(`packaging/set-ramdisk.sh`, `crates/runtime/src/ramdisk_asset.rs`). The macOS
+programs build in `mac-build` (one job per kind of Mac) and are packaged in
+`mac-package`; what else needs a Mac runs in one job (`mac`), each part only
+when the plan job asks for it: a Mac runner is the slowest thing to get. Rehearse a release without publishing it: run the
 workflow by hand with `rehearse` set to a version.
