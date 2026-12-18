@@ -11,6 +11,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 ### Installer and launcher
 
+- The install log says how long each download took and at what speed, and,
+  with an install system that reports it, how the device spent its time
+  writing the system image (reading back, writing, flushing). A slow install
+  or download now shows where its time went.
 - On A11 iPhones (iPhone 8, 8 Plus and X), read `PasswordProtected` over
   lockdown while iOS is running: when a passcode is set, prefer Dopamine
   (which keeps the passcode) where it fits, and refuse to start palera1n
