@@ -1341,6 +1341,8 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
         )
         .child(form)
         .child(ssh_row(account, cx))
+        // How far the system's download is, while it runs in the meantime.
+        .children(installer.account_download.map(account_download_bar))
         // The hint beside the button, well apart from it.
         .child(
             div()
@@ -1352,6 +1354,29 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
                 .children(slow.then(|| secondary("start-over", "Start over", 16., 9., Event::Retry, cx)))
                 .children(hint),
         )
+}
+
+/// 3.2: the system image's download, under the account form: the same bar as
+/// the install's, with the percent beside what it is.
+fn account_download_bar(percent: u8) -> Div {
+    let done = percent.min(100) as f32 / 100.;
+    let track = div()
+        .w_full()
+        .h(px(6.))
+        .relative()
+        .bg(c(PANEL))
+        .border_1()
+        .border_color(c(PANEL_LINE))
+        .child(div().absolute().left(px(0.)).top(px(0.)).h(px(4.)).w(gpui::relative(done)).bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.))));
+    div().w_full().flex().flex_col().gap(px(10.)).child(track).child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .child(div().text_size(px(13.)).text_color(c(MUTED)).child(format!("Downloading {}", sys())))
+            .child(div().font_family(MONO).text_size(px(12.)).text_color(c(MUTED)).child(format!("{percent}%"))),
+    )
 }
 
 /// A password or PIN field with its eye button (3.2) to show what's typed.
