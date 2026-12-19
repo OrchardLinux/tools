@@ -46,6 +46,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - Starting an A12X/A12Z iPad from a usbliter8 board no longer stops on a
   Mac with "DFU start on a pwned boot ROM: … 0xe00002ed" when the patched
   iBSS does start.
+- A start that is given up no longer keeps working on the device: when the
+  installer, the launcher or `orchard install`/`orchard launch` move on
+  from starting the device (it came back in iPadOS, the start failed, Back
+  or Quit), gaster's entry into the boot ROM is stopped at once instead of
+  running on against the restarted device for up to two minutes, where it
+  disturbed the next DFU round.
 - The ramdisk resize gets past its start on iOS 12 (seen on an iPhone 6
   Plus with iOS 12.5.8, where it stopped with "no folder that takes the
   program"): that ramdisk takes no files once it runs, so on iOS 12 to 15

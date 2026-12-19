@@ -17,10 +17,25 @@ use std::time::Duration;
 mod tool;
 
 /// Ends the outside tool that runs now (gaster's worker), if one does: its
-/// caller gets "tool stopped". For a run a person watches and stops.
-pub fn stop_tool() {
+/// caller gets "tool stopped". For a run a person watches and stops, and
+/// for a start the flow gave up. Whether one ran.
+pub fn stop_tool() -> bool {
     #[cfg(unix)]
-    tool::stop();
+    return tool::stop();
+    #[cfg(not(unix))]
+    false
+}
+
+/// [`stop_tool`], then waits, for `limit` at most, until the tool and what
+/// it started are gone: for a program that quits right after.
+pub fn stop_tool_and_wait(limit: Duration) -> bool {
+    #[cfg(unix)]
+    return tool::stop_and_wait(limit);
+    #[cfg(not(unix))]
+    {
+        let _ = limit;
+        false
+    }
 }
 
 /// One argument of a tool: text passed as it is, or the path of one of the
