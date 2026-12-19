@@ -155,6 +155,7 @@ pub fn source_tree(build: &Build, device: &str) -> Result<String> {
     let (url, commit) = pin(&build.root, device)?;
     let work = work_directory(build, device, None)?;
     let source = work.join("source");
+    sources::relink(&build.cache.git(), &url, &source)?;
     let declared =
         sources::declared_tree(&build.cache.git(), &url, &commit, Some(&source), build.say)?;
     if !source.join(".git").exists() {
@@ -188,6 +189,7 @@ fn prepare_source(build: &Build, device: &str) -> Result<(PathBuf, PathBuf)> {
         sources::checkout(&build.cache.git(), &url, &commit, &source, build.say)?;
         fresh = true;
     }
+    sources::relink(&build.cache.git(), &url, &source)?;
     check_url(&source, &url)?;
     if git(&source, &["rev-parse", "HEAD"], &[])? != commit {
         if !clean(&work)? {

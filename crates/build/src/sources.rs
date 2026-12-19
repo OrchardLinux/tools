@@ -168,6 +168,27 @@ pub fn checkout(
     std::fs::rename(&stage, source).context(source.display())
 }
 
+/// Points a checkout that borrows from a shared store that is gone (the
+/// cache moved, as `orchard2`'s did to `orchard`'s) at this cache's store
+/// for `url`. Until then git can't read the checkout's own commit, so its
+/// edits can't be told apart and every check of it fails; nothing in the
+/// checkout itself changes. Stores that are there stay as they are.
+pub fn relink(git_cache: &Path, url: &str, source: &Path) -> Result<()> {
+    let alternates = source.join(".git/objects/info/alternates");
+    let Ok(known) = std::fs::read_to_string(&alternates) else { return Ok(()) };
+    let lines: Vec<&str> = known.lines().filter(|line| !line.trim().is_empty()).collect();
+    if lines.iter().all(|line| Path::new(line.trim()).exists()) {
+        return Ok(());
+    }
+    let shared = git_cache.join(format!("{}.git", crate::json::sha256(url.as_bytes()))).join("objects");
+    let shared = shared.display().to_string();
+    let mut kept: Vec<&str> = lines.into_iter().filter(|line| Path::new(line.trim()).exists()).collect();
+    if !kept.contains(&shared.as_str()) {
+        kept.push(&shared);
+    }
+    crate::write_text(&alternates, &(kept.join("\n") + "\n"))
+}
+
 /// The tree of `commit`, without a checkout.
 pub fn declared_tree(
     git_cache: &Path,
@@ -355,6 +376,32 @@ pub(crate) mod tests {
         git(&alone, &["checkout", "-q", "--detach", "FETCH_HEAD"], &[]).unwrap();
         move_to(&cache, &url, &next, &alone, &quiet).unwrap();
         assert_eq!(working_tree(&alone, true).unwrap(), second);
+    }
+
+    /// A checkout made while the cache was elsewhere (orchard2's) reads
+    /// again once it borrows from this cache's store, and moves on.
+    #[test]
+    fn a_checkout_of_a_moved_cache_borrows_from_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, commit) = upstream(dir.path());
+        let old = dir.path().join("old-cache");
+        let source = dir.path().join("source");
+        checkout(&old, &url, &commit, &source, &quiet).unwrap();
+        let cache = dir.path().join("git");
+        std::fs::rename(&old, dir.path().join("gone")).unwrap();
+        // The store holds the commit already (it was fetched for the lock).
+        declared_tree(&cache, &url, &commit, None, &quiet).unwrap();
+        assert!(!git_ok(&source, &["status", "--porcelain"]));
+        relink(&cache, &url, &source).unwrap();
+        assert_eq!(git(&source, &["status", "--porcelain"], &[]).unwrap(), "");
+        let next = advance(&url);
+        declared_tree(&cache, &url, &next, None, &quiet).unwrap();
+        move_to(&cache, &url, &next, &source, &quiet).unwrap();
+        assert_eq!(git(&source, &["rev-parse", "HEAD"], &[]).unwrap(), next);
+        // A checkout whose store is there is left as it is.
+        let before = std::fs::read_to_string(source.join(".git/objects/info/alternates")).unwrap();
+        relink(&dir.path().join("elsewhere"), &url, &source).unwrap();
+        assert_eq!(std::fs::read_to_string(source.join(".git/objects/info/alternates")).unwrap(), before);
     }
 
     #[test]

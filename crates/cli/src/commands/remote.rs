@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_tree_of_another_device_is_refused_and_the_rest_is_noted() {
-        let unit = Unit { ecid: 0xa45d028bbe0a6, model: Some("iPad7,5".into()), serial_number: Some("F4KXY12ZAB".into()) };
+        let unit = Unit { ecid: 0xa45d028bbe0a6, model: Some("iPad7,5".into()), serial_number: Some("F4KXY12ZAB".into()), chip_id: None, board_id: None };
         let products = ["iPad7,5".to_owned(), "iPad7,6".to_owned()];
         let said = orchard_runtime::ssh_keys::unit("F4KXY12ZAB");
         // All known and all as they should be: nothing to note.

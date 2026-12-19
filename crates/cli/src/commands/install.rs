@@ -358,6 +358,8 @@ fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orch
         // Running a command is no press for a restart into recovery mode:
         // each waits for Enter on the round's steps.
         wait_for_start: true,
+        // The program's, kept from the start's Options (SetOptions).
+        from_proxy: false,
     }))
 }
 
@@ -582,8 +584,8 @@ pub struct LaunchArgs {
     pub index: Option<String>,
     /// Start the system installed into a disk file on this computer
     /// (install --disk), and serve the file until it shuts down: FILE, else
-    /// the disks folder's one made with this device. The device must be in
-    /// DFU mode
+    /// the disks folder's one made with this device. The device is in DFU
+    /// mode, or waits in m1n1's proxy
     #[arg(long, num_args = 0..=1, value_name = "FILE", conflicts_with = "demo")]
     pub disk: Option<Option<PathBuf>>,
 }
@@ -2579,7 +2581,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
     // The orchard given, from the start (Options sent later can't change it).
     let given = flow_options(args.access_route(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
-    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), wait_for_start: true, ..Default::default() };
+    // A device waiting in m1n1's proxy is installed from there.
+    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), wait_for_start: true, from_proxy: true, ..Default::default() };
     // No system given: one of orchard's list, chosen once the terminal is
     // ours (below). Where it can't be asked (no terminal, --json, --yes,
     // which never chooses a system, or no list) the run ends at once,
@@ -3180,10 +3183,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                     match (*mode, resize) {
                         _ if kdfu => send(Event::Continue),
-                        // In pwned DFU mode the install comes next; making
-                        // room needs iPadOS first.
-                        (UsbMode::PwnedDfu, true) => send(Event::MakeRoom),
-                        (UsbMode::PwnedDfu, false) | (_, true) => send(Event::Continue),
+                        // In pwned DFU mode or m1n1's proxy the install
+                        // comes next; making room needs iPadOS first.
+                        (UsbMode::PwnedDfu | UsbMode::M1n1, true) => send(Event::MakeRoom),
+                        (UsbMode::PwnedDfu | UsbMode::M1n1, false) | (_, true) => send(Event::Continue),
                         // Into the existing split (the window's Skip).
                         (_, false) => {
                             send(Event::Skip);

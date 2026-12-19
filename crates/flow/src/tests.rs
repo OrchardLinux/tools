@@ -1054,6 +1054,33 @@ fn launcher_goes_on_from_a_device_left_in_pongo() {
     assert!(!found(App::Installer, &Options::default(), &ipad6(), UsbMode::Pongo, false).can_continue);
 }
 
+/// A device waiting in m1n1's proxy: the command line's installer
+/// (Options::from_proxy, which SetOptions keeps) installs from there, as
+/// from pwned DFU mode, with no DFU round; making room first restarts it.
+/// The installer app, and a 32-bit board, still ask for the restart.
+#[test]
+fn the_command_line_installs_from_a_device_waiting_in_m1n1() {
+    use rules::{found, Next, OptionsFor};
+    let app = App::Installer;
+    let proxy = Options { from_proxy: true, ..Options::default() };
+    let f = found(app, &proxy, &ipad6(), UsbMode::M1n1, false);
+    assert_eq!((f.next, f.can_continue, f.can_make_room, f.options, f.board_notice), (Next::Install, true, true, Some(OptionsFor::Start), false));
+    assert_eq!(found(app, &Options::default(), &ipad6(), UsbMode::M1n1, false).next, Next::RestartNormally);
+    assert_eq!(found(app, &proxy, &Device { arm: true, ..ipad6() }, UsbMode::M1n1, false).next, Next::RestartNormally);
+    assert_eq!(found(App::Launcher, &proxy, &ipad6(), UsbMode::M1n1, false).next, Next::RestartNormally);
+
+    let mut flow = Flow::new();
+    flow.options.from_proxy = true;
+    let (flow, _) = steps_in(app, flow, vec![seen(ipad6(), UsbMode::M1n1), Event::SetOptions(Options::default())]);
+    assert!(flow.options.from_proxy);
+    let (next, e) = step(app, flow.clone(), Event::Continue);
+    assert_eq!(e, vec![Effect::BootInstallEnv(ipad6().id)]);
+    assert!(matches!(next.state, State::CreateAccount { .. }), "{:?}", next.state);
+    let (next, e) = step(app, flow, Event::MakeRoom);
+    assert!(e.is_empty(), "{e:?}");
+    assert!(matches!(next.state, State::Found { mode: UsbMode::M1n1, restart: true, .. }), "{:?}", next.state);
+}
+
 #[test]
 fn the_replug_dialog_stays_while_the_launcher_starts_the_device() {
     let mut flow = Flow::new();
