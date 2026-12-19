@@ -33,6 +33,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   network the recipes and board data fetched last are used, with the kernel
   and m1n1 the cache holds for them, so a run that worked once works again
   offline. `orchard data update` is no longer needed for either.
+- `orchard run --firmware` (and a project whose run adds the board's
+  firmware) makes the board's peripheral firmware once and keeps it: a
+  repeat run takes it from the cache instead of taking it apart again.
 - `orchard run` and `orchard build` no longer stop with "the kernel tree
   has local edits or commits" on a kernel tree made before the cache moved
   from `orchard2` to `orchard`: the tree is pointed at the current cache and

@@ -486,22 +486,34 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
                 "Firmware recipe marks {destination} as pending; skipping it"
             ));
         }
-        let temporary = tempfile::tempdir()?;
-        let written = plan.build(&mut Inputs::new(&store, &board, &recipe), temporary.path())?;
-        let files = written
-            .iter()
-            .map(|file| {
-                Ok((
-                    file.destination.as_str(),
-                    read(&temporary.path().join(&file.destination))?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let files: Vec<_> = files
-            .iter()
-            .map(|(path, data)| cpio::File { path, data })
-            .collect();
-        cpio::append(&mut initramfs, &files)?;
+        // Made once per recipe: the archive of its files is kept in the
+        // cache by what it was made from, and taken as it is next time.
+        let made = firmware_origin(&board.name, &recipe);
+        let layer = match store.get(&made)? {
+            Some(layer) => layer,
+            None => {
+                let temporary = tempfile::tempdir()?;
+                let written = plan.build(&mut Inputs::new(&store, &board, &recipe), temporary.path())?;
+                let files = written
+                    .iter()
+                    .map(|file| {
+                        Ok((
+                            file.destination.as_str(),
+                            read(&temporary.path().join(&file.destination))?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let files: Vec<_> = files
+                    .iter()
+                    .map(|(path, data)| cpio::File { path, data })
+                    .collect();
+                let layer = cpio::write(&files)?;
+                store.put(&made, &layer)?;
+                layer
+            }
+        };
+        initramfs.resize(initramfs.len().next_multiple_of(4), 0);
+        initramfs.extend_from_slice(&layer);
     }
 
 
@@ -736,6 +748,16 @@ pub(crate) fn guide_first(global: &Global, wait: u64, kloader: bool) -> Result<(
 /// iOS, recovery mode, or a system of ours.
 fn elsewhere(devices: &[Device]) -> bool {
     devices.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some()))
+}
+
+/// The cache key of a board's peripheral firmware as `run` appends it: the
+/// board and everything the recipe says (its firmware, inputs with their
+/// hashes, outputs and steps). FORMAT changes when the way the files are
+/// made does.
+fn firmware_origin(board: &str, recipe: &orchard_boards::catalog::Recipe) -> orchard_cache::store::Key {
+    const FORMAT: u32 = 1;
+    let recipe = orchard_build::json::sha256(format!("{recipe:?}").as_bytes());
+    orchard_cache::store::Key::Origin(format!("peripheral firmware {FORMAT}, board {board}, recipe {recipe}"))
 }
 
 /// The one device in DFU mode, and the board its chip and board numbers
