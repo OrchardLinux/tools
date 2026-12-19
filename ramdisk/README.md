@@ -75,3 +75,13 @@ has free blocks, the computer puts the whole program in place of
 nothing is put beside it. Where no folder takes files, the program keeps its
 log and a split's state in POSIX shared memory by the files' names. A test
 build on the Mac does the same with `ORCHARD_TEST_NO_FOLDER=1`.
+
+## One sector at a time
+
+The program reads and writes the storage (`/dev/rdiskN`) one sector per
+call, through a buffer that starts on a page. A longer request is split by
+the kernel's block layer, which issues the second piece from where the first
+completes; the A8's storage driver (AppleStorageProcessor, iPhone 6 Plus,
+iOS 12.5.8) panics there: "ASP - Command issue is illegal in workloop
+context". The panic's backtrace: the request's completion, IOStorageFamily's
+next piece, `IONANDBlockDevice::doAsyncReadWrite`, `ASPStorage::ExecuteCommand`.

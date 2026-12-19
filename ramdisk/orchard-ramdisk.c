@@ -332,8 +332,38 @@ static void guid(const uint8_t *g, int mixed, char out[37]) {
     *o = 0;
 }
 
+// The storage is read and written one sector at a time, through a buffer
+// that starts on a page. A longer request the kernel's block layer splits,
+// and it issues the second piece from where the first one completes: the
+// storage driver of the A8 (AppleStorageProcessor, iOS 12.5.8) panics there
+// ("ASP - Command issue is illegal in workloop context").
+static uint32_t raw_sector = 512;
+static uint8_t raw_piece[65536] __attribute__((aligned(16384)));
+
 static int readat(int fd, void *dst, size_t n, uint64_t at) {
-    return pread(fd, dst, n, (off_t)at) == (ssize_t)n ? 0 : -1;
+    uint8_t *out = dst;
+    while (n) {
+        uint64_t start = at - at % raw_sector;
+        size_t skip = (size_t)(at - start), take = raw_sector - skip;
+        if (take > n) take = n;
+        ssize_t got = pread(fd, raw_piece, raw_sector, (off_t)start);
+        if (got < (ssize_t)(skip + take)) { if (got >= 0) errno = EIO; return -1; }
+        memcpy(out, raw_piece + skip, take);
+        out += take; at += take; n -= take;
+    }
+    return 0;
+}
+
+// `n` bytes at `at`, both whole sectors.
+static int writeat(int fd, const void *src, size_t n, uint64_t at) {
+    const uint8_t *in = src;
+    if (at % raw_sector || n % raw_sector) { errno = EINVAL; return -1; }
+    for (; n; in += raw_sector, at += raw_sector, n -= raw_sector) {
+        memcpy(raw_piece, in, raw_sector);
+        ssize_t put = pwrite(fd, raw_piece, raw_sector, (off_t)at);
+        if (put != (ssize_t)raw_sector) { if (put >= 0) errno = EIO; return -1; }
+    }
+    return 0;
 }
 
 // Runs a program; its output goes into `capture` where given, else into the
@@ -626,6 +656,7 @@ static void find_disk(void) {
             int gpt = 0, e3 = 0;
             char first[40] = "";
             if (sector >= 512 && sector <= 65536) {
+                raw_sector = sector;
                 if (readat(fd, head, 2 * sector, 0)) e3 = errno ? errno : EIO;
                 else {
                     gpt = !memcmp(head + sector, "EFI PART", 8);
@@ -672,6 +703,7 @@ static int inspect(layout *l, int query_minimum) {
         close(fd);
         return -1;
     }
+    raw_sector = l->sector;
     static uint8_t header[65536];
     if (readat(fd, header, l->sector, l->sector) || memcmp(header, "EFI PART", 8)) {
         snprintf(l->issue, sizeof l->issue, "no GPT header at LBA 1 of %s", path);
@@ -1339,6 +1371,7 @@ static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int n
     }
     if (fd < 0) { snprintf(why, max, "The disk could not be opened to write the partition table: %s", strerror(errno)); return -1; }
     static uint8_t header[65536], backup[65536], table[128 * 128 + 65536], check[128 * 128 + 65536];
+    raw_sector = sector;
     int bad = readat(fd, header, sector, sector) || memcmp(header, "EFI PART", 8);
     uint32_t hsize = le32(header + 12), entries = le32(header + 80), esize = le32(header + 84);
     uint64_t alternate = le64(header + 32), table_lba = le64(header + 72);
@@ -1364,13 +1397,13 @@ static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int n
         put64(backup + 72, backup_table);
         put32(backup + 16, 0);
         put32(backup + 16, crc32(backup, hsize));
-        if (pwrite(fd, table, padded, (off_t)(backup_table * sector)) != (ssize_t)padded || pwrite(fd, backup, sector, (off_t)(alternate * sector)) != (ssize_t)sector) {
+        if (writeat(fd, table, padded, backup_table * sector) || writeat(fd, backup, sector, alternate * sector)) {
             snprintf(why, max, "Writing the backup partition table failed: %s", strerror(errno));
             close(fd);
             return -1;
         }
     } else say("no backup GPT at block %llu; the primary alone is written", (unsigned long long)alternate);
-    if (pwrite(fd, table, padded, (off_t)(table_lba * sector)) != (ssize_t)padded || pwrite(fd, header, sector, (off_t)sector) != (ssize_t)sector) {
+    if (writeat(fd, table, padded, table_lba * sector) || writeat(fd, header, sector, sector)) {
         snprintf(why, max, "Writing the partition table failed: %s", strerror(errno));
         close(fd);
         return -1;
