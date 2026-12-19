@@ -25,8 +25,9 @@ is the same command line with a window, the installer and the launcher
 - `--json` prints one JSON document on stdout instead of text (`install` and
   `launch`: one event per line). Progress and what tools print go to stderr.
 - `--data DIR` (`ORCHARD_DATA`) is the orchard data: board descriptions, and
-  for `build` the recipes. Without it each command uses a copy it keeps in
-  the cache ([data-and-firmware.md](data-and-firmware.md),
+  for `build` the recipes. Without it each command uses orchard's newest,
+  kept in the cache for when there is no network
+  ([data-and-firmware.md](data-and-firmware.md),
   [build.md](build.md#recipes)).
 - `--cache DIR` (`ORCHARD_CACHE`) is the cache
   ([cache.md](cache.md#where-it-is)).

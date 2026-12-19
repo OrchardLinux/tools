@@ -115,8 +115,25 @@ pub fn fetch(url: &str, limit: u64) -> Result<Vec<u8>> {
     }
 }
 
+/// The dev build's pointer (`latest.json`), asked at the start of every
+/// build: one more try after a moment, then a network error, so a computer
+/// without a network goes on with what it has at once.
+pub fn fetch_pointer(url: &str) -> Result<Vec<u8>> {
+    fetch_within(url, 64 << 10, Duration::from_secs(10)).or_else(|error| match error.code {
+        Code::Network => {
+            std::thread::sleep(Duration::from_secs(1));
+            fetch_within(url, 64 << 10, Duration::from_secs(10))
+        }
+        _ => Err(error),
+    })
+}
+
 fn fetch_once(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let mut remote = Http::probe(url, Duration::from_secs(30))?;
+    fetch_within(url, limit, Duration::from_secs(30))
+}
+
+fn fetch_within(url: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
+    let mut remote = Http::probe(url, timeout)?;
     let size = remote.size();
     if size > limit {
         return Err(Error::new(
@@ -142,21 +159,32 @@ pub fn sums(text: &str) -> std::collections::BTreeMap<String, String> {
 }
 
 /// The dev build's row for a component, when it is of the state `key` names:
-/// `(tag, asset, sha256)`.
+/// `(tag, asset, sha256)`. `built`: the dev build the recipes are a copy
+/// of, whose parts are what they were built from; else (an orchard
+/// checkout, `--data`) the newest.
 fn offered(
     what: &str,
     key: &str,
+    built: Option<&str>,
     select: &dyn Fn(&Value) -> Option<Value>,
     say: &dyn Fn(&str),
 ) -> Option<(String, String, String)> {
     let found = (|| -> Result<Option<(String, String, String)>> {
-        let pointer: Value = parse(&fetch(
-            &format!("{RELEASES}/{POINTER}/latest.json"),
-            64 << 10,
-        )?)?;
-        let tag = pointer["name"]
-            .as_str()
-            .ok_or_else(|| Error::new(Code::Format, "the dev pointer has no name"))?;
+        let newest;
+        let tag = match built {
+            Some(tag) => tag,
+            None => {
+                let pointer: Value = parse(&fetch(
+                    &format!("{RELEASES}/{POINTER}/latest.json"),
+                    64 << 10,
+                )?)?;
+                newest = pointer["name"]
+                    .as_str()
+                    .ok_or_else(|| Error::new(Code::Format, "the dev pointer has no name"))?
+                    .to_owned();
+                &newest
+            }
+        };
         let listed = sums(&String::from_utf8_lossy(&fetch(
             &format!("{RELEASES}/{tag}/{SUMS}"),
             1 << 20,
@@ -216,7 +244,8 @@ fn published(
     let offer = if build.cache.dir().join(name).join(key).is_dir() {
         None
     } else {
-        match offered(what, key, select, build.say) {
+        let built = crate::snapshot::record(&build.root).and_then(|r| r["tag"].as_str().map(str::to_owned));
+        match offered(what, key, built.as_deref(), select, build.say) {
             Some(offer) => Some(offer),
             None => return Ok(None),
         }

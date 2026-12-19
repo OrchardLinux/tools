@@ -26,6 +26,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   reads the board from the device itself, so `orchard run` and
   `orchard build` also find the platform from a device waiting in m1n1.
   64-bit boards; a 32-bit board still starts from DFU mode.
+- `orchard run` and `orchard build` take orchard's newest dev build's recipes
+  every time, and with them its published kernel and m1n1: no more compiling
+  a kernel because a copy fetched days ago no longer matches the one
+  published. Board data is main as it is now for every command. Without a
+  network the recipes and board data fetched last are used, with the kernel
+  and m1n1 the cache holds for them, so a run that worked once works again
+  offline. `orchard data update` is no longer needed for either.
 - `orchard run` and `orchard build` no longer stop with "the kernel tree
   has local edits or commits" on a kernel tree made before the cache moved
   from `orchard2` to `orchard`: the tree is pointed at the current cache and
