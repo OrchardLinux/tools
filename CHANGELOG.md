@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- Starting an A12X/A12Z iPad from a usbliter8 board no longer stops on a
+  Mac with "DFU start on a pwned boot ROM: … 0xe00002ed" when the patched
+  iBSS does start.
 - Making room for Linux no longer waits before each resize step for iOS to
   stop writing to the disk. On a busy device that wait took up to 10
   minutes per step, so a split could take many hours, and on iOS 12 it
