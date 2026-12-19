@@ -136,6 +136,16 @@ fn download_percent(flow: &Flow, percent: Option<u8>) -> Option<u8> {
     flow.downloading().and(percent)
 }
 
+/// The system image's download in percent for the account screen's progress
+/// bar: unlike the hint above it shows from the start, also while the iPad is
+/// still getting ready, because the download runs in the meantime.
+fn account_download_percent(flow: &Flow, percent: Option<u8>) -> Option<u8> {
+    match flow.state {
+        orchard_flow::State::CreateAccount { .. } | orchard_flow::State::ConfirmErase { .. } => percent,
+        _ => None,
+    }
+}
+
 impl Observer for Bridge {
     fn stepped(&mut self, flow: &Flow) {
         let took = STOPWATCH.lock().unwrap().see(&flow.state, Instant::now());
@@ -478,6 +488,9 @@ pub struct Installer {
     /// How far the system image's download is, as the account step shows
     /// it. Its chunks send no event: the loop below picks it up.
     pub download_percent: Option<u8>,
+    /// The same download's percent for the account screen's progress bar,
+    /// which also shows while the iPad is still getting ready.
+    pub account_download: Option<u8>,
 }
 
 impl Installer {
@@ -1441,6 +1454,11 @@ pub fn run(app: Kind) {
                             installer.download_percent = percent;
                             cx.notify();
                         }
+                        let bar = account_download_percent(&installer.flow, orchard_runtime::exec::root_image_percent());
+                        if bar != installer.account_download {
+                            installer.account_download = bar;
+                            cx.notify();
+                        }
                         if QUIT.load(std::sync::atomic::Ordering::SeqCst) {
                             cx.quit();
                         } else if let Some(flow) = next {
@@ -1533,6 +1551,7 @@ pub fn run(app: Kind) {
                     companion_lost_at: None,
                     update: orchard_cli::UpdateState::Idle,
                     download_percent: None,
+                    account_download: None,
                 }
             });
             let root = view.read(cx).root_focus.clone();
@@ -1615,6 +1634,19 @@ mod tests {
         assert_eq!(download_percent(&waiting, None), None);
         // The device isn't ready yet: the hint is its, not the download's.
         assert_eq!(download_percent(&account(None), Some(69)), None);
+    }
+
+    /// The account screen's progress bar follows the download from the start
+    /// (also before the iPad is ready) and only on the account screens.
+    #[test]
+    fn the_account_download_bar_shows_while_the_account_is_asked_for() {
+        let account = |env| Flow {
+            state: State::CreateAccount { device: ipad(), account: Default::default(), env, erase_approved: false, slow: false },
+            ..Flow::new()
+        };
+        assert_eq!(account_download_percent(&account(None), Some(40)), Some(40));
+        assert_eq!(account_download_percent(&account(None), None), None);
+        assert_eq!(account_download_percent(&Flow::new(), Some(40)), None);
     }
 
     /// The account form fading out as the old screen (tools 0.4.3 and
