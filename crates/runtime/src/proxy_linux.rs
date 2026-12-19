@@ -167,10 +167,15 @@ const KBOOT_SET_INITRD: u64 = 0x702;
 const KBOOT_PREPARE_DT: u64 = 0x703;
 const CPUFREQ_INIT: u64 = 0x1300;
 
+/// One proxy call; what m1n1 printed meanwhile (its own view of the
+/// device tree, the memory and the start) goes to the run log.
 fn call(proxy: &mut Box<dyn M1n1Proxy>, deadline: &Deadline, operation: u64, args: &[u64]) -> Result<u64> {
-    proxy
-        .call(operation, args, deadline.left()?)
-        .map_err(usb::error)
+    let result = proxy.call(operation, args, deadline.left()?).map_err(usb::error);
+    let printed = proxy.take_console();
+    for line in String::from_utf8_lossy(&printed).lines().filter(|l| !l.trim().is_empty()) {
+        eprintln!("m1n1: {line}");
+    }
+    result
 }
 
 fn invalid(message: &str) -> Error {
