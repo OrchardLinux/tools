@@ -3600,3 +3600,44 @@ fn a11_with_passcode_prefers_dopamine_and_blocks_palera1n_before_dfu() {
     let (cleared, _) = step(App::Installer, in_dfu, seen(no_passcode, UsbMode::Normal));
     assert_eq!(cleared.state.device().and_then(|d| d.passcode), Some(false));
 }
+
+/// orchard#943: the launch gave up (the iPad came back running iPadOS while
+/// gaster still ran) and the flow went on to DFU mode again. Every step
+/// that leaves a start under way says so, in both apps, so the driver ends
+/// the tool still running for it; a step into a start, or one that stays
+/// in it, does not.
+#[test]
+fn leaving_a_start_under_way_is_seen_in_both_apps() {
+    let app = App::Launcher;
+    let (flow, _) = step(app, Flow::new(), dfu(ipad6()));
+    let (launching, effects) = step(app, flow.clone(), Event::Continue);
+    assert!(matches!(launching.state, State::Launching { .. }) && matches!(effects[..], [Effect::ListEntries(_)]), "{effects:?}");
+    assert!(launching.start_under_way() && !launching.left_start(&flow));
+    // Still launching: a new attempt and the device dropping off USB.
+    let (attempt, _) = step(app, launching.clone(), Event::StartAttempt(2));
+    assert!(!attempt.left_start(&launching));
+    let (gone, _) = step(app, launching.clone(), Event::Detached { id: ipad6().id });
+    assert!(matches!(gone.state, State::Launching { .. }) && !gone.left_start(&launching), "{:?}", gone.state);
+    // As in the report: back in iPadOS, DFU mode again.
+    let (again, _) = step(app, launching.clone(), seen(ipad6(), UsbMode::Normal));
+    assert!(matches!(again.state, State::DfuAgain { .. }), "{:?}", again.state);
+    assert!(again.left_start(&launching));
+    // Into the start again from there is no leaving.
+    let (relaunch, _) = step(app, again.clone(), dfu(ipad6()));
+    assert!(matches!(relaunch.state, State::Launching { .. }) && !relaunch.left_start(&again));
+    // The start failing, and going on to the entries, leave it too.
+    let (failed, _) = step(app, launching.clone(), Event::ChainFailed("gaster: tool time limit is up".into()));
+    assert!(failed.left_start(&launching));
+    let (listed, _) = step(app, launching.clone(), Event::EntriesListed(vec![entry("a", "Omarchy A", true), entry("b", "B", false)]));
+    assert!(matches!(listed.state, State::ChooseEntry { .. }) && listed.left_start(&launching), "{:?}", listed.state);
+    // The installer's start of its install system, given up the same way.
+    let ipad = on(ipad6(), "16.5");
+    let mut waiting = Flow::new();
+    waiting.state = State::CreateAccount { device: ipad.clone(), account: Account::default(), env: None, erase_approved: false, slow: false };
+    let (gave_up, _) = step(App::Installer, waiting.clone(), Event::ChainFailed("it restarted".into()));
+    assert!(matches!(gave_up.state, State::DfuAgain { .. }) && gave_up.left_start(&waiting), "{:?}", gave_up.state);
+    let mut ipados = Flow::new();
+    ipados.state = State::WaitingForIpados { device: ipad, slow: false };
+    let (gave_up, _) = step(App::Installer, ipados.clone(), Event::ChainFailed("it restarted".into()));
+    assert!(gave_up.left_start(&ipados));
+}

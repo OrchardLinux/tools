@@ -1383,6 +1383,23 @@ impl Flow {
         }
     }
 
+    /// Whether the flow waits for a start it handed to the device's tools
+    /// (gaster's entry into the boot ROM and what follows it), in either
+    /// app: the installer's start of iPadOS or of its install system, the
+    /// launcher's start of m1n1.
+    pub fn start_under_way(&self) -> bool {
+        matches!(self.state, State::WaitingForIpados { .. } | State::CreateAccount { env: None, .. } | State::Launching { .. })
+    }
+
+    /// Whether the step from `before` to this flow left a start under way
+    /// (given up, gone on, the user's Back or Quit): a tool still running
+    /// for it works on a device the flow no longer waits for, and is
+    /// stopped (orchard#943: gaster went on against the restarted iPad
+    /// until its time limit).
+    pub fn left_start(&self, before: &Flow) -> bool {
+        before.start_under_way() && !self.start_under_way()
+    }
+
     /// What a step knows besides the state.
     /// Which program's flow runs: the user's choice in the one app, the
     /// launcher's for a device found in DFU mode before one (Continue

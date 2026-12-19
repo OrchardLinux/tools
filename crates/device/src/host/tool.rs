@@ -22,8 +22,26 @@ static RUNNER: Mutex<()> = Mutex::new(());
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Ends the tool that runs now, if one does; its caller gets "tool stopped".
-pub(super) fn stop() {
+/// Whether one ran.
+pub(super) fn stop() -> bool {
     STOPPED.store(true, Ordering::SeqCst);
+    running()
+}
+
+/// [`stop`], then waits, for `limit` at most, until the tool and what it
+/// started are gone: for a program that quits right after.
+pub(super) fn stop_and_wait(limit: Duration) -> bool {
+    let ran = stop();
+    let deadline = Instant::now() + limit;
+    while running() && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    ran
+}
+
+/// Whether a tool runs now: its runner holds the lock.
+fn running() -> bool {
+    matches!(RUNNER.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 /// The signal that arrived while a tool ran, or 0.
@@ -431,6 +449,35 @@ mod tests {
         let error = run(&mut sh("sleep 10", &[]), Duration::from_millis(80)).unwrap_err();
         assert_eq!(error.code, Code::Timeout);
         assert!(started.elapsed() < LIMIT);
+    }
+
+    /// A start the flow gave up (orchard#943): stop ends the tool that runs
+    /// and what it started at once, long before its limit, and the wait
+    /// returns once they are gone.
+    #[test]
+    fn a_stopped_tool_ends_with_what_it_started_well_before_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, survived) = (dir.path().join("ready"), dir.path().join("survived"));
+        let script = "(sleep 0.5; touch \"$2\") & touch \"$1\"; wait";
+        let mut command = sh(script, &[&ready, &survived]);
+        let runner = std::thread::spawn(move || {
+            let started = Instant::now();
+            (run(&mut command, Duration::from_secs(30)), started.elapsed())
+        });
+        // Only this test's tool runs while it is ready: the next runner
+        // clears the stop before it starts.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the tool never started");
+            std::thread::sleep(POLL);
+        }
+        assert!(stop_and_wait(LIMIT), "a tool was running");
+        let (result, took) = runner.join().unwrap();
+        let error = result.unwrap_err();
+        assert_eq!((error.code, error.message.as_str()), (Code::Io, "tool stopped"));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!survived.exists(), "a descendant survived the stop");
     }
 
     #[test]

@@ -462,6 +462,7 @@ impl<O: Observer> Driver<O> {
                 self.observer.system(d);
             }
         }
+        let starting = flow.start_under_way();
         let (mut next, effects) = step(self.app, flow, event);
         // Erasing iPadOS reaches the install worker before its install
         // system shows up, so its first look at the disk is the whole of it.
@@ -479,6 +480,13 @@ impl<O: Observer> Driver<O> {
         let refused = said.is_some() && next.state.working().is_some();
         if said != next.lock_refused {
             next = step(self.app, next, Event::LockRefused(said)).0;
+        }
+        // A start the flow no longer waits for (given up, gone on, Back,
+        // Quit): the tool still running for it (gaster's entry) is ended
+        // now, before this step's effects start anything new, rather than
+        // going on against the device until its time limit (orchard#943).
+        if starting && !next.start_under_way() && orchard_device::host::stop_tool() {
+            eprintln!("{} start left: stopping the tool that still runs for it", crate::install::stamp());
         }
         self.observer.stepped(&next);
         for effect in effects {
@@ -571,6 +579,7 @@ impl<O: Observer> Driver<O> {
                 Effect::Quit => {
                     // Nothing it started outlives the window.
                     crate::terminal::stop_all();
+                    orchard_device::host::stop_tool_and_wait(Duration::from_secs(2));
                     self.observer.quit()
                 }
                 Effect::PrepareInstall => drop(self.jobs.send(Job::Prepare)),
