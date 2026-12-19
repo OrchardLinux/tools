@@ -43,6 +43,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- Starting an A12X/A12Z iPad from a usbliter8 board no longer stops on a
+  Mac with "DFU start on a pwned boot ROM: … 0xe00002ed" when the patched
+  iBSS does start.
 - A start that is given up no longer keeps working on the device: when the
   installer, the launcher or `orchard install`/`orchard launch` move on
   from starting the device (it came back in iPadOS, the start failed, Back
