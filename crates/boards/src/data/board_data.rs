@@ -40,10 +40,9 @@ pub struct Data {
     pub copy: Option<Copy>,
 }
 
-/// The data to use: `explicit` if given, otherwise the copy from main. A
-/// copy that is there is used as it is, however old: using a device never
-/// waits for a download. Only when there is none yet is main fetched.
-/// [`update`] is the way to a newer copy.
+/// The data to use: `explicit` if given, otherwise main as it is now (the
+/// copy, refreshed when main changed). Where GitHub can't be reached, the
+/// copy fetched last: a command that worked once works again offline.
 pub fn resolve(explicit: Option<&Path>, store: &Store) -> Result<Data> {
     if let Some(dir) = explicit {
         return Ok(Data {
@@ -51,12 +50,20 @@ pub fn resolve(explicit: Option<&Path>, store: &Store) -> Result<Data> {
             copy: None,
         });
     }
-    match read_copy(store) {
-        Some(copy) => Ok(Data {
-            dir: current(store),
-            copy: Some(copy),
-        }),
-        None => update(store),
+    // An unchanged main answers "not modified" at once.
+    match update(store) {
+        Ok(data) => Ok(data),
+        Err(error) if error.code == Code::Network => match read_copy(store) {
+            Some(copy) => {
+                eprintln!("orchard's board data can't be reached ({}); using the copy fetched before", error.message);
+                Ok(Data {
+                    dir: current(store),
+                    copy: Some(copy),
+                })
+            }
+            None => Err(error),
+        },
+        Err(error) => Err(error),
     }
 }
 

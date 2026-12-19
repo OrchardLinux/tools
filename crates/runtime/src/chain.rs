@@ -109,6 +109,15 @@ pub(crate) fn release_m1n1_armv7(executor: &Executor, board: &str) -> Result<Opt
 /// The install payload behind `m1n1`: its plain build for Pongo, its Mach-O
 /// build for a patched iBoot.
 fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<Vec<u8>> {
+    let (boot, add_on) = install_files(executor, device)?;
+    let rel = executor.release_for(&device.board)?;
+    let logo = rel.logo.as_ref().map(|l| executor.download(l).and_then(|p| Ok(std::fs::read(p)?))).transpose()?;
+    install_env::payload(m1n1, logo.as_deref(), &boot, &add_on)
+}
+
+/// The install system's files for this device: the layer's kernel, initrd
+/// and device tree, and the add-on with the install tools and its ECID.
+fn install_files(executor: &Executor, device: &Device) -> Result<(install_env::BootFiles, Vec<u8>)> {
     let rel = executor.release_for(&device.board)?;
     let layer = &rel
         .platform_for(&device.board)
@@ -121,8 +130,21 @@ fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<V
     executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
     let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
-    let logo = rel.logo.as_ref().map(|l| executor.download(l).and_then(|p| Ok(std::fs::read(p)?))).transpose()?;
-    install_env::payload(m1n1, logo.as_deref(), &boot, &add_on)
+    Ok((boot, add_on))
+}
+
+/// The install system through the proxy of the m1n1 the device waits in
+/// (`orchard install` finding it there): no boot route and no DFU round.
+/// Only the proxy's stable calls are used, so whichever m1n1 runs will do;
+/// it keeps its own screen (the release's logo goes with a payload only).
+fn install_env_from_proxy(executor: &Executor, session: &mut Session<Host>, device: &Device) -> Result<()> {
+    let (boot, add_on) = install_files(executor, device)?;
+    let (initramfs, bootargs) = install_env::install_parts(&boot, &add_on);
+    let compressed = boot.kernel.starts_with(&[0x1f, 0x8b]);
+    let deadline = orchard_device::deadline::Deadline::after(Duration::from_secs(300));
+    let say = |step: &str| eprintln!("{} install from m1n1: {step}", crate::install::stamp());
+    let _handoff = crate::handoff::begin();
+    crate::proxy_linux::start(session, &deadline, &say, &boot.kernel, compressed, &boot.tree, &initramfs, Some(&bootargs))
 }
 
 /// The install system for Cascadia's loader, on the 32-bit boards: the
@@ -930,6 +952,10 @@ pub fn boot_install_env(executor: &Executor, device: &Device) -> Result<()> {
 
 /// [`boot_install_env`] in a session that follows the device already.
 pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, device: &Device) -> Result<()> {
+    // Waiting in m1n1's proxy already: the install system goes through it.
+    if session.wait_for(Mode::M1n1, Duration::from_millis(1)).is_ok() {
+        return install_env_from_proxy(executor, session, device);
+    }
     let route = executor.boot_route(&device.board)?;
     if route.name == "ibss" {
         let given = match given_m1n1(executor, true)? {
@@ -1156,7 +1182,7 @@ fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Sessio
 mod program_image {
     #[test]
     fn carries_the_program_as_ploosh_with_its_token_and_the_mount_folders() {
-        let program = orchard_boards::ramdisk::Program { binary: b"macho", token: "ab", trusted: &[] };
+        let program = orchard_boards::ramdisk::Program { binary: b"macho", token: "ab", trusted: &[], whole: None };
         let image = super::program_image(&program).unwrap();
         assert!(image.len() >= 4 << 20);
         let mut volume = orchard_formats::hfs::Volume::open(image.as_slice(), 0).unwrap();

@@ -185,9 +185,13 @@ the 10 GB of free space on the tree's disk too.
 ## Recipes
 
 The recipes (`kernel/build`, `boot/m1n1/build`, the assembly scripts in
-`producers/` …) come from `--data DIR`, an orchard checkout, else from a
-copy of orchard's newest dev build in the cache (`recipes/TAG`), fetched once
-and refreshed by `orchard data update`. They are Python scripts and need
+`producers/` …) come from `--data DIR`, an orchard checkout, else from
+orchard's newest dev build: every build asks which one that is and fetches
+its recipes when they are new (`recipes/TAG` in the cache). Its kernel, m1n1
+and tools are looked for in that same dev build, so a build of its recipes
+downloads them instead of compiling. Without a network the recipes fetched
+last are used, with what the cache holds for them: a build that worked once
+works again offline. They are Python scripts and need
 Python 3.11 or newer: `ORCHARD_PYTHON`, else `python3`, else the newest
 `python3.N` on PATH. Most build in Podman containers; a failed recipe says
 when Podman is missing, does not answer, or its VM is not running.

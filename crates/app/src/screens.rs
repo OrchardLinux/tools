@@ -564,6 +564,9 @@ fn beside_art(rgb: u32, seconds: f32, text: Div) -> Div {
 
 /// 1.2 (1.6 with a device that doesn't answer): nothing is connected yet.
 fn connect(unresponsive: bool, usbmuxd: Option<Div>, seconds: f32) -> Div {
+    // From the flow's state (the driver asks usbmux once a second), not
+    // asked here: this runs every frame.
+    let usbmux_problem = usbmuxd.is_some();
     let mut head = div()
         .flex()
         .flex_col()
@@ -573,7 +576,7 @@ fn connect(unresponsive: bool, usbmuxd: Option<Div>, seconds: f32) -> Div {
         .child(paragraph("Plug your iPad or iPhone into this computer with a USB cable. Then unlock it and tap Trust."));
     if unresponsive {
         head = head.child(
-            div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_runtime::usbmux::unresponsive_text()),
+            div().w_full().text_size(px(13.)).line_height(px(19.)).text_color(c(AMBER)).child(orchard_runtime::usbmux::unresponsive_text_for(usbmux_problem)),
         );
     }
     // usbmuxd doesn't answer for the device running iPadOS.

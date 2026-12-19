@@ -434,6 +434,62 @@ pub fn vxd<'a>(kc: &Kernelcache<'a>) -> Result<&'a [u8]> {
     }
 }
 
+/// A7 FSA image. In iOS 12 AppleVXD393 is merged into the kernel. Its
+/// descriptor points at text, five 8-byte records and data in __TEXT.__const.
+/// The MTX gets the text and data at their destination offsets, omitting the
+/// records and filling the alignment gap with 0xcd.
+pub fn vxd393(kc: &Kernelcache<'_>) -> Result<Vec<u8>> {
+    const VERSION: &[u8] = b"REL_1667.0_4__FSA\0";
+    const TEXT: usize = 0x66dc;
+    const DATA: usize = 0x820;
+    const DEST: usize = 0x66e0;
+    const RECORDS: usize = 5;
+
+    let own = kc.kext_or_merged("com.apple.driver.AppleVXD393")?;
+    let sections = own.as_deref().unwrap_or(&kc.sections);
+    let records = kc.section("__DATA_CONST", "__const", sections)?;
+    let constants = kc.section("__TEXT", "__const", sections)?;
+    let strings = kc.section("__TEXT", "__cstring", sections)?;
+    let source = kc.read(constants.addr, constants.size)?;
+    let names = kc.read(strings.addr, strings.size)?;
+    let mut matches = kc
+        .read(records.addr, records.size)?
+        .windows(72)
+        .step_by(8)
+        .filter_map(|record| {
+            let word = |at| u32::from_le_bytes(record[at..at + 4].try_into().unwrap()) as usize;
+            if (word(16), word(20), word(24)) != (TEXT, DATA, DEST) || word(64) & 0xffff != RECORDS
+            {
+                return None;
+            }
+            // Prelinked pointers carry fixup information in their high 16 bits.
+            let pointer = |at| {
+                u64::from_le_bytes(record[at..at + 8].try_into().unwrap()) | 0xffff_0000_0000_0000
+            };
+            let name = usize::try_from(pointer(0).checked_sub(strings.addr)?).ok()?;
+            let text = pointer(32);
+            let data = TEXT + RECORDS * 8;
+            if !names.get(name..)?.starts_with(VERSION)
+                || pointer(56).checked_sub(text)? != TEXT as u64
+                || pointer(40).checked_sub(text)? != data as u64
+            {
+                return None;
+            }
+            let start = usize::try_from(text.checked_sub(constants.addr)?).ok()?;
+            let bytes = source.get(start..)?.get(..data + DATA)?;
+            Some((&bytes[..TEXT], &bytes[data..]))
+        });
+    let (Some((text, data)), None) = (matches.next(), matches.next()) else {
+        return Err(Error(
+            "AppleVXD393 does not hold exactly one FSA firmware descriptor",
+        ));
+    };
+    let mut image = vec![0xcd; DEST + DATA];
+    image[..TEXT].copy_from_slice(text);
+    image[DEST..].copy_from_slice(data);
+    Ok(image)
+}
+
 /// VXD390 firmware from a decoded 32-bit kernelcache. AppleVXD390 builds a
 /// 40 KiB MTX image from the text and data in __TEXT.__const. Its descriptor
 /// in __DATA.__const gives the two source pointers and the data's MTX offset.
@@ -653,6 +709,88 @@ mod tests {
         put(&mut file, 0, &header(macho::MH_FILESET, &commands));
         kexts(&mut file);
         file
+    }
+
+    fn merged_vxd393_kernel_with_tagged_pointers() -> Vec<u8> {
+        let info = b"<dict><key>_PrelinkInfoDictionary</key><array><dict>\
+            <key>CFBundleIdentifier</key><string>com.apple.driver.AppleVXD393</string>\
+            <key>ModuleIndex</key><integer>1</integer></dict></array></dict>\0";
+        let commands = [
+            segment(
+                "__TEXT",
+                BASE,
+                0,
+                0x8000,
+                &[
+                    ("__cstring", BASE + 0x400, 0x100),
+                    ("__const", BASE + 0x1000, 0x7000),
+                ],
+            ),
+            segment(
+                "__DATA_CONST",
+                BASE + 0x8000,
+                0x8000,
+                0x1000,
+                &[("__const", BASE + 0x8000, 0x200)],
+            ),
+            segment(
+                "__PRELINK_INFO",
+                BASE + 0x9000,
+                0x9000,
+                0x1000,
+                &[("__info", BASE + 0x9000, info.len() as u64)],
+            ),
+        ];
+        let mut file = vec![0; 0xa000];
+        put(&mut file, 0, &header(macho::MH_EXECUTE, &commands));
+        put(&mut file, 0x9000, info);
+        put(&mut file, 0x400, b"REL_1667.0_4__FSA\0");
+        file[0x1000..0x76dc].fill(0x12);
+        file[0x76dc..0x7704].fill(0xee);
+        file[0x7704..0x7f24].fill(0x34);
+        for (off, addr) in [(0, 0x400), (32, 0x1000), (40, 0x7704), (56, 0x76dc)] {
+            let tagged = (BASE + addr) ^ 0xabcd_0000_0000_0000;
+            put(&mut file, 0x8000 + off, &tagged.to_le_bytes());
+        }
+        for (off, word) in [(16, 0x66dcu32), (20, 0x820), (24, 0x66e0), (64, 5)] {
+            put(&mut file, 0x8000 + off, &word.to_le_bytes());
+        }
+        file
+    }
+
+    #[test]
+    fn vxd393_omits_records_and_pads_the_mtx_image() {
+        let mut file = merged_vxd393_kernel_with_tagged_pointers();
+        let outside_descriptor_section = 0x8300;
+        file.copy_within(0x8000..0x8048, outside_descriptor_section);
+        let image = vxd393(&Kernelcache::new(&file).unwrap()).unwrap();
+        assert_eq!(image.len(), 0x6f00);
+        assert!(image[..0x66dc].iter().all(|&b| b == 0x12));
+        assert_eq!(&image[0x66dc..0x66e0], &[0xcd; 4]);
+        assert!(image[0x66e0..].iter().all(|&b| b == 0x34));
+    }
+
+    #[test]
+    fn vxd393_rejects_bad_pointers_wrong_versions_and_ambiguous_records() {
+        for at in [
+            0x400, 0x8000, 0x8010, 0x8014, 0x8018, 0x8020, 0x8028, 0x8038, 0x8040,
+        ] {
+            let mut file = merged_vxd393_kernel_with_tagged_pointers();
+            file[at] ^= 1;
+            assert!(vxd393(&Kernelcache::new(&file).unwrap()).is_err());
+        }
+        let mut file = merged_vxd393_kernel_with_tagged_pointers();
+        file.copy_within(0x8000..0x8048, 0x8100);
+        assert!(vxd393(&Kernelcache::new(&file).unwrap()).is_err());
+    }
+
+    #[test]
+    fn vxd393_rejects_an_image_that_runs_past_the_constant_section() {
+        let mut file = merged_vxd393_kernel_with_tagged_pointers();
+        for (off, addr) in [(32, 0x1100), (40, 0x7804), (56, 0x77dc)] {
+            put(&mut file, 0x8000 + off, &(BASE + addr).to_le_bytes());
+        }
+        assert!(vxd393(&Kernelcache::new(&file).unwrap()).is_err());
     }
 
     /// A prelinked kernelcache whose prelink info lists both kexts.

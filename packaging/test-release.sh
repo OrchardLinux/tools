@@ -7,6 +7,7 @@
 #   again, not compiled), as does a workflow change outside its build steps
 #   or in their comments; a build step's change changes it. The companion's
 #   changes its key and the programs'.
+# - next-version.sh: the version a main run releases, from the tags.
 # - dev-build.sh: a run takes the dev build's files the plan saw, by id,
 #   checked against their digests; an incomplete dev build (no BUILD-KEY) or
 #   a mix of builds (a file that isn't its SHA256SUMS') isn't taken, and a
@@ -65,6 +66,21 @@ echo '// changed' >> "$repo/crates/cli/src/main.rs"
 [[ "$(commit source)" != "$base" ]] || { echo 'a source change kept the build key' >&2; exit 1; }
 [[ "$(part programs)" != "$programs" ]] || { echo "a source change kept the programs' key" >&2; exit 1; }
 echo "ok: build key"
+
+# next-version.sh in a clone, the tags read from $repo: the workspace's
+# version without a release; the newest release's patch plus one after it,
+# changed only when the build key did; a higher minor version as it is.
+cp "$here/next-version.sh" "$repo/packaging/" && git -C "$repo" add -A && commit next-version >/dev/null
+tag() { git -C "$repo" tag "$1"; }
+next() { rm -rf "$work/clone" && git clone -q "file://$repo" "$work/clone" && "$work/clone/packaging/next-version.sh" "file://$repo" | tr '\n' ' '; }
+[[ "$(next)" == 'version=99.0.0 previous= changed=true ' ]] || { echo "next-version.sh without a release: $(next)" >&2; exit 1; }
+tag v99.0.0
+[[ "$(next)" == 'version=99.0.1 previous=v99.0.0 changed=false ' ]] || { echo "next-version.sh with nothing new: $(next)" >&2; exit 1; }
+echo '// changed again' >> "$repo/crates/cli/src/main.rs" && commit source-again >/dev/null
+[[ "$(next)" == 'version=99.0.1 previous=v99.0.0 changed=true ' ]] || { echo "next-version.sh after a change: $(next)" >&2; exit 1; }
+tag v99.0.1 && sed -i.bak 's/^version = "99.0.0"/version = "99.1.0"/' "$repo/Cargo.toml" && rm "$repo/Cargo.toml.bak" && commit minor >/dev/null
+[[ "$(next)" == 'version=99.1.0 previous=v99.0.1 changed=true ' ]] || { echo "next-version.sh for a minor release: $(next)" >&2; exit 1; }
+echo "ok: next version"
 
 # dev-build.sh with a stand-in gh: the dev release's files by id in $assets.
 assets=$work/assets && mkdir -p "$assets" "$work/bin"
@@ -161,7 +177,7 @@ mkdir -p "$dev" "$stage"
 for name in orchard-macos orchard-linux-{x86_64,aarch64}; do program "$dev/$name"; done
 codesign --force --sign - "$dev/orchard-macos"
 for arch in x86_64 aarch64; do
-  rm -rf "$stage"/* && program "$stage/orchard" && mkdir "$stage/applications"
+  rm -rf "${stage:?}"/* && program "$stage/orchard" && mkdir "$stage/applications"
   tar -C "$stage" -czf "$dev/Orchard-linux-$arch.tar.gz" .
 done
 # The app: Orchard.app, its program orchard, for each kind of Mac and universal.

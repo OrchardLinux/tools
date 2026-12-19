@@ -206,17 +206,29 @@ pub fn payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8]
 }
 
 fn pack_payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8], defaults: &str) -> Result<Vec<u8>> {
+    let (initramfs, bootargs) = linux_parts(boot, add_on, defaults);
+    let dtbs = [boot.tree.as_slice()];
+    let linux = Linux { kernel: &boot.kernel, dtbs: &dtbs, initramfs: Some(&initramfs), bootargs: Some(&bootargs), logo };
+    pack::m1n1(m1n1, Some(&linux))
+}
+
+/// The install system's initramfs (the initrd with the add-on behind it)
+/// and kernel command line, for an m1n1 that already runs: its proxy takes
+/// them with the board's tree and the kernel (`boot.tree`, `boot.kernel`).
+pub fn install_parts(boot: &BootFiles, add_on: &[u8]) -> (Vec<u8>, String) {
+    linux_parts(boot, add_on, boot.install_args)
+}
+
+fn linux_parts(boot: &BootFiles, add_on: &[u8], defaults: &str) -> (Vec<u8>, String) {
     let mut initramfs = boot.initrd.clone();
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(add_on);
-    let dtbs = [boot.tree.as_slice()];
     // ORCHARD_EXTRA_BOOTARGS: more of the kernel's command line for the install
     // system, for debugging a device (e.g. earlycon=pram for a log that
     // outlives a watchdog reset).
     let extra = std::env::var("ORCHARD_EXTRA_BOOTARGS").unwrap_or_default();
     let bootargs = [BOOT_ARGS, defaults, extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-    let linux = Linux { kernel: &boot.kernel, dtbs: &dtbs, initramfs: Some(&initramfs), bootargs: Some(&bootargs), logo };
-    pack::m1n1(m1n1, Some(&linux))
+    (initramfs, bootargs)
 }
 
 #[cfg(test)]

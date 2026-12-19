@@ -636,8 +636,8 @@ pub enum State {
     /// screen that led here: the device is never sent into recovery mode in
     /// this round, and the screen shows how to enter DFU mode with the
     /// buttons straight from iOS. `started`: Start was pressed with the
-    /// device in iOS: in recovery mode the guided run begins at once, as
-    /// if Start were pressed there (one press for both).
+    /// device in iOS: in recovery mode its steps wait for Start again
+    /// (a press each, so the steps can be read before the countdown).
     DfuAgain { device: Device, why: Again, seen: Option<UsbMode>, recovery: Option<recovery::Run>, again: bool, awaits_start: bool, by_hand: bool, started: bool },
     /// The user brings the device into pwned DFU mode with a board of their
     /// own. `failed`: how often it came back in iOS instead. `left`: it has
@@ -2080,11 +2080,13 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             // The orchard follows the system's channel (or what was given at
             // the start), never the Options.
             let orchard = flow.options.orchard.clone();
-            let wait_for_start = flow.options.wait_for_start;
+            let (wait_for_start, from_proxy) = (flow.options.wait_for_start, flow.options.from_proxy);
             flow.options = options.clone();
             flow.options.orchard = orchard;
-            // How the program asks is the program's, not a choice.
+            // How the program asks, and what it starts from, are the
+            // program's, not a choice.
             flow.options.wait_for_start = wait_for_start;
+            flow.options.from_proxy = from_proxy;
             // A helper app (Dopamine, Amethyst), chosen during a round into
             // DFU mode for the split, ends that round (update_plain); any
             // other choice waits for the next step.
@@ -2935,8 +2937,10 @@ fn settle(state: State, had: Option<recovery::Run>) -> State {
             let (recovery, again, started) = match (had, seen) {
                 (Some(run), Some(UsbMode::Recovery)) => (Some(run), again, started),
                 (Some(run), _) if run.phase.restarting() => (Some(run), again, started),
-                // Start was pressed in iOS: the run begins with that press.
-                (_, Some(UsbMode::Recovery)) if started => (Some(Run { device: device.clone(), phase: Phase::GetReady }), false, false),
+                // Start was pressed in iOS: that press was the restart into
+                // recovery mode. The steps wait for Start again, so they
+                // can be read before anything counts down.
+                (_, Some(UsbMode::Recovery)) if started => (Some(Run { device: device.clone(), phase: Phase::ready() }), false, false),
                 (_, Some(UsbMode::Recovery)) => (Some(Run { device: device.clone(), phase: Phase::Ready { again, problem: None } }), false, started),
                 _ => (None, again, started),
             };
@@ -3040,8 +3044,8 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         },
         (S::Found { device, mode, restart: false, .. }, E::Continue) => go_on(app, ctx, device, mode, true),
         // In pwned DFU mode the install comes next; making room needs iOS.
-        (S::Found { device, mode: UsbMode::PwnedDfu, restart: false, .. }, E::MakeRoom) if app == App::Installer => {
-            (S::Found { device, mode: UsbMode::PwnedDfu, confirm_skip: false, restart: true }, none())
+        (S::Found { device, mode: mode @ (UsbMode::PwnedDfu | UsbMode::M1n1), restart: false, .. }, E::MakeRoom) if app == App::Installer => {
+            (S::Found { device, mode, confirm_skip: false, restart: true }, none())
         }
         (S::Found { device, mode, restart, .. }, E::Skip) => {
             let confirm_skip = rules::found(app, &ctx.options, &device, mode, restart).can_skip;
@@ -3518,6 +3522,11 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode, pressed: bool) -> (
     let id = device.id.clone();
     // Starting a system, or the install from pwned DFU mode or from the
     // device's own iOS through kDFU.
+    // Waiting in m1n1's proxy (Options::from_proxy): the install system
+    // goes through it.
+    if app == App::Installer && mode == UsbMode::M1n1 {
+        return install_from_dfu(device);
+    }
     if app == App::Launcher || mode == UsbMode::PwnedDfu || rules::kdfu_from_ios(&ctx.options, &device, mode) {
         return match mode {
             // Pongo is where a start from DFU mode gets to: it goes on from there.

@@ -37,6 +37,8 @@ pub mod timezone;
 pub mod session_log;
 pub mod lockdown;
 pub mod overlay;
+pub mod proxy_linux;
+pub mod pairing;
 pub mod ready;
 pub mod records;
 pub mod ramdisk_access;
@@ -262,6 +264,9 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
         // one left there by an earlier start is known by its own ECID, with
         // nothing kept on this computer (tools#164).
         orchard_usb::Mode::Pongo => UsbMode::Pongo,
+        // m1n1 names its chip and board only once they were read from the
+        // device tree through its proxy (orchard_device::m1n1_board).
+        orchard_usb::Mode::M1n1 => UsbMode::M1n1,
         _ => return None,
     };
     let device = match found {
@@ -452,6 +457,17 @@ impl Watcher {
                 normal.push(usb);
                 continue;
             }
+            // A device waiting in m1n1's proxy names no board: unless this
+            // run follows it already (its start may hold the proxy), the
+            // board is read from its device tree.
+            let filled;
+            let usb = match usb.mode == orchard_usb::Mode::M1n1 && !self.locations.values().any(|at| *at == usb.location) {
+                true => {
+                    filled = orchard_device::m1n1_board::with_board(usb);
+                    &filled
+                }
+                false => usb,
+            };
             if let Some(seen) = identify(catalog, usb) {
                 self.known.insert(seen.device.id.clone(), seen.device.clone());
                 self.locations.insert(seen.device.id.clone(), usb.location.clone());

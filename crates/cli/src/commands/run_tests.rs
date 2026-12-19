@@ -188,3 +188,19 @@ fn a_device_running_ios_is_taken_into_dfu_mode_first() {
     assert!(!elsewhere(&[device(Mode::Linux)]), "a Linux that isn't ours");
     assert!(!elsewhere(&[]));
 }
+
+/// A board's peripheral firmware is kept by board and recipe: the same
+/// recipe finds the same archive, another board or recipe another one.
+#[test]
+fn peripheral_firmware_is_kept_by_board_and_recipe() {
+    let Ok(dir) = std::env::var("ORCHARD_TEST_DATA") else {
+        eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+        return;
+    };
+    let catalog = Catalog::open(std::path::Path::new(&dir)).unwrap();
+    let recipe = |name: &str| catalog.board(name).unwrap().recipe(Kind::Peripheral).unwrap();
+    let (n71, j71b) = (recipe("n71"), recipe("j71b"));
+    assert_eq!(firmware_origin("n71", &n71), firmware_origin("n71", &recipe("n71")));
+    assert_ne!(firmware_origin("n71", &n71), firmware_origin("j71b", &j71b));
+    assert_ne!(firmware_origin("n71", &n71), firmware_origin("n71b", &n71));
+}

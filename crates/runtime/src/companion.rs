@@ -40,6 +40,12 @@ pub struct Hello {
     /// or the app opened again) is told apart from a reconnect to the same one.
     pub boot: Option<String>,
     pub started: Option<f64>,
+    /// The ramdisk program alone: why its folder in RAM takes no files (the
+    /// folder and the system's error). Nothing sent to it can be kept then.
+    pub ram_error: Option<String>,
+    /// The ramdisk program alone: it has the split itself, so nothing more
+    /// has to be put beside it.
+    pub split: bool,
 }
 
 impl Hello {
@@ -359,7 +365,9 @@ impl Client {
         let machine = hello["machine"].as_str().unwrap_or_default().to_owned();
         let boot = hello["boot"].as_str().map(str::to_owned);
         let started = hello["started"].as_f64();
-        Ok((client, Hello { ecid, machine, boot, started }))
+        let ram_error = hello["ramError"].as_str().map(str::to_owned);
+        let split = hello["split"].as_bool().unwrap_or(false);
+        Ok((client, Hello { ecid, machine, boot, started, ram_error, split }))
     }
 
     /// How long an answer may take: the ramdisk program's first snapshot

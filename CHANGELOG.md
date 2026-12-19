@@ -11,11 +11,58 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ## [Unreleased]
 
+### Command line
+
+- `orchard run` boots the iPad 4 (A6X) from DFU: its iBEC cannot take the
+  generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
+  sends the iBEC with the signature patch and without the APTicket bypass when
+  the ticket-check cannot be patched, instead of failing the stage.
+- Firmware recipes can now assemble the A7 video decoder's FSA image
+  from AppleVXD393 in an iOS 12 kernelcache.
+- A device already waiting in m1n1 is used as it is, with no DFU round:
+  `orchard install` (also with `--disk`), `orchard launch --disk` and
+  `orchard run` (a project, a kernel of your own, or a distribution's
+  installer system) send what they start through m1n1's proxy. Orchard
+  reads the board from the device itself, so `orchard run` and
+  `orchard build` also find the platform from a device waiting in m1n1.
+  64-bit boards; a 32-bit board still starts from DFU mode.
+- `orchard run` and `orchard build` take orchard's newest dev build's recipes
+  every time, and with them its published kernel and m1n1: no more compiling
+  a kernel because a copy fetched days ago no longer matches the one
+  published. Board data is main as it is now for every command. Without a
+  network the recipes and board data fetched last are used, with the kernel
+  and m1n1 the cache holds for them, so a run that worked once works again
+  offline. `orchard data update` is no longer needed for either.
+- `orchard run --firmware` (and a project whose run adds the board's
+  firmware) makes the board's peripheral firmware once and keeps it: a
+  repeat run takes it from the cache instead of taking it apart again.
+- `orchard run` and `orchard build` no longer stop with "the kernel tree
+  has local edits or commits" on a kernel tree made before the cache moved
+  from `orchard2` to `orchard`: the tree is pointed at the current cache and
+  moved on as usual. Its edits, if it has any, are kept.
+
 ### Installer and launcher
 
 - Starting an A12X/A12Z iPad from a usbliter8 board no longer stops on a
   Mac with "DFU start on a pwned boot ROM: … 0xe00002ed" when the patched
   iBSS does start.
+- The ramdisk resize gets past its start on iOS 12 (seen on an iPhone 6
+  Plus with iOS 12.5.8, where it stopped with "no folder that takes the
+  program"): that ramdisk takes no files once it runs, so on iOS 12 to 15
+  the whole program is in the ramdisk from the start and nothing is sent
+  to it. On iOS before 13 the Secure Enclave's firmware is taken from the
+  system volume, which has it there.
+- After Enter (Start in the window) restarts a device from iOS into
+  recovery mode, the DFU steps wait for Enter (Start) again before the
+  countdown begins. The countdown used to start the moment the device
+  reached recovery mode, before the steps could be read.
+- On Linux the install script no longer offers to install usbmuxd, and
+  `orchard setup` no longer counts it as missing: without it Orchard talks
+  to devices running iOS itself. One thing less to install.
+- On Linux without usbmuxd, Orchard talks to an iPad or iPhone running
+  iOS by itself: nothing to install. It asks the device to trust this
+  computer, and the USB rule now covers devices running iOS (asked once).
+  Where usbmuxd is installed, it keeps being used.
 - Making room for Linux no longer waits before each resize step for iOS to
   stop writing to the disk. On a busy device that wait took up to 10
   minutes per step, so a split could take many hours, and on iOS 12 it
@@ -29,6 +76,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   now has the iPad's USB port enumerate its next stages with the kernel's
   old scheme, that port only. The installer asks once to update the rule.
   The run log says whether the port has it.
+- A ramdisk resize that fails right after the ramdisk has started no longer
+  ends with a bare error and the device left in the ramdisk: the program's
+  log from the device is shown, kept in the logs folder, and the device
+  restarts into iOS. A ramdisk whose folder for the program takes no files
+  is named as that, with the system's reason.
 - The ramdisk resize shrinks iPadOS in one go again, and shows APFS's own
   progress while it does, a percent that moves every second or so. Before,
   it shrank in steps only to have something to report, and each step cost
