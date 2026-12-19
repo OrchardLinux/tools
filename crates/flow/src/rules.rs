@@ -109,11 +109,16 @@ pub struct Options {
     /// running the command is no press for it (it asks for Enter). Not a
     /// choice in the Options; SetOptions keeps it.
     pub wait_for_start: bool,
+    /// A device waiting in m1n1's proxy is installed from there: the
+    /// install system goes through the proxy, with no boot route and no
+    /// DFU round. The command line only for now (the installer app asks
+    /// for a restart there); not a choice in the Options either.
+    pub from_proxy: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false }
     }
 }
 
@@ -374,6 +379,10 @@ pub fn found(app: App, options: &Options, device: &Device, mode: UsbMode, restar
         // and goes on, as from DFU mode (tools#164). It is past the boot
         // ROM, so no board of the user's is needed for it.
         UsbMode::Pongo if app == App::Launcher && !options.stop_in_dfu => FoundView { board_notice: false, ..acting(Next::StartSystem, OptionsFor::Start) },
+        // Waiting in m1n1's proxy: the install goes on from there, as from
+        // pwned DFU mode (Options::from_proxy). A 64-bit board's only: the
+        // 32-bit m1n1 starts Linux only from what is packed behind it.
+        UsbMode::M1n1 if app == App::Installer && options.from_proxy && !device.arm => FoundView { can_make_room: true, board_notice: false, ..acting(Next::Install, OptionsFor::Start) },
         UsbMode::Pongo | UsbMode::M1n1 => waiting(Next::RestartNormally),
         // Nothing of ours starts from plain DFU mode here.
         UsbMode::Dfu if needs_pwned => waiting(Next::RestartNormally),

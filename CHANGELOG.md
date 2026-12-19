@@ -19,6 +19,28 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   the ticket-check cannot be patched, instead of failing the stage.
 - Firmware recipes can now assemble the A7 video decoder's FSA image
   from AppleVXD393 in an iOS 12 kernelcache.
+- A device already waiting in m1n1 is used as it is, with no DFU round:
+  `orchard install` (also with `--disk`), `orchard launch --disk` and
+  `orchard run` (a project, a kernel of your own, or a distribution's
+  installer system) send what they start through m1n1's proxy. Orchard
+  reads the board from the device itself, so `orchard run` and
+  `orchard build` also find the platform from a device waiting in m1n1.
+  64-bit boards; a 32-bit board still starts from DFU mode.
+- `orchard run` and `orchard build` take orchard's newest dev build's recipes
+  every time, and with them its published kernel and m1n1: no more compiling
+  a kernel because a copy fetched days ago no longer matches the one
+  published. Board data is main as it is now for every command. Without a
+  network the recipes and board data fetched last are used, with the kernel
+  and m1n1 the cache holds for them, so a run that worked once works again
+  offline. `orchard data update` is no longer needed for either.
+- `orchard run --firmware` (and a project whose run adds the board's
+  firmware) makes the board's peripheral firmware once and keeps it: a
+  repeat run takes it from the cache instead of taking it apart again.
+- `orchard run` and `orchard build` no longer stop with "the kernel tree
+  has local edits or commits" on a kernel tree made before the cache moved
+  from `orchard2` to `orchard`: the tree is pointed at the current cache and
+  moved on as usual. Its edits, if it has any, are kept.
+
 ### Installer and launcher
 
 - The ramdisk resize gets past its start on iOS 12 (seen on an iPhone 6

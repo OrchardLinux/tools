@@ -15,6 +15,10 @@ pub struct Unit {
     pub model: Option<String>,
     /// The root's `serial-number`.
     pub serial_number: Option<String>,
+    /// `/chosen`'s `chip-id` and `board-id`: the numbers the boot ROM names
+    /// as CPID and BDID, by which the catalog knows the board.
+    pub chip_id: Option<u32>,
+    pub board_id: Option<u32>,
 }
 
 struct Walk<'a> {
@@ -22,6 +26,7 @@ struct Walk<'a> {
     position: usize,
     budget: u32,
     ecids: Vec<u64>,
+    ids: (Option<u32>, Option<u32>),
     model: Option<String>,
     serial_number: Option<String>,
 }
@@ -52,6 +57,8 @@ impl<'a> Walk<'a> {
         }
         let mut name: &[u8] = b"";
         let (mut chip, mut model, mut serial) = (None, None, None);
+        let (mut chip_id, mut board_id) = (None, None);
+        let word = |value: &[u8]| value.try_into().ok().map(u32::from_le_bytes);
         for _ in 0..properties {
             let label = self.data.get(self.position..self.position + 32).ok_or(Error("ADT ends inside a property"))?;
             let label = &label[..label.iter().position(|&b| b == 0).unwrap_or(32)];
@@ -63,6 +70,8 @@ impl<'a> Walk<'a> {
             match label {
                 b"name" => name = &value[..value.iter().position(|&b| b == 0).unwrap_or(size)],
                 b"unique-chip-id" => chip = Some(value),
+                b"chip-id" => chip_id = word(value),
+                b"board-id" => board_id = word(value),
                 b"model" => model = text(value),
                 b"serial-number" => serial = text(value),
                 _ => {}
@@ -77,6 +86,7 @@ impl<'a> Walk<'a> {
             1 if name == b"chosen" => {
                 let chip: [u8; 8] = chip.and_then(|c| c.try_into().ok()).ok_or(Error("ADT's chosen node has no device identity"))?;
                 self.ecids.push(u64::from_le_bytes(chip));
+                self.ids = (chip_id, board_id);
             }
             _ => {}
         }
@@ -92,12 +102,12 @@ pub fn unit(tree: &[u8]) -> Result<Unit> {
     if !(8..=LIMIT).contains(&tree.len()) {
         return Err(Error("ADT length is out of bounds"));
     }
-    let mut walk = Walk { data: tree, position: 0, budget: 100_000, ecids: Vec::new(), model: None, serial_number: None };
+    let mut walk = Walk { data: tree, position: 0, budget: 100_000, ecids: Vec::new(), ids: (None, None), model: None, serial_number: None };
     if walk.node(0, 0)? != b"device-tree" {
         return Err(Error("ADT's root is not device-tree"));
     }
     match walk.ecids.as_slice() {
-        [ecid] if *ecid != 0 => Ok(Unit { ecid: *ecid, model: walk.model, serial_number: walk.serial_number }),
+        [ecid] if *ecid != 0 => Ok(Unit { ecid: *ecid, model: walk.model, serial_number: walk.serial_number, chip_id: walk.ids.0, board_id: walk.ids.1 }),
         _ => Err(Error("ADT does not name exactly one device")),
     }
 }
@@ -139,7 +149,10 @@ mod tests {
     fn a_tree_says_which_unit_it_is_of() {
         let ecid = 0x000a_45d0_28bb_e0a6u64;
         let unit = unit(&tree(&[property("unique-chip-id", &ecid.to_le_bytes())])).unwrap();
-        assert_eq!(unit, Unit { ecid, model: Some("iPad7,5".into()), serial_number: Some("F4KXY12ZAB".into()) });
+        assert_eq!(unit, Unit { ecid, model: Some("iPad7,5".into()), serial_number: Some("F4KXY12ZAB".into()), chip_id: None, board_id: None });
+        let ids = [property("unique-chip-id", &ecid.to_le_bytes()), property("chip-id", &0x8010u32.to_le_bytes()), property("board-id", &0x0cu32.to_le_bytes())];
+        let unit = super::unit(&tree(&ids)).unwrap();
+        assert_eq!((unit.chip_id, unit.board_id), (Some(0x8010), Some(0x0c)));
     }
 
     #[test]
