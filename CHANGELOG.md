@@ -21,6 +21,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   from AppleVXD393 in an iOS 12 kernelcache.
 ### Installer and launcher
 
+- The "Create your account" screen shows a progress bar for the system's
+  download while you type, from the moment it starts, instead of only the
+  "Still downloading" line once you press Install.
 - The ramdisk resize gets past its start on iOS 12 (seen on an iPhone 6
   Plus with iOS 12.5.8, where it stopped with "no folder that takes the
   program"): that ramdisk takes no files once it runs, so on iOS 12 to 15
@@ -1604,3 +1607,4 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 Releases up to 0.1.5 have no changelog entries; their notes are on the
 [releases page](https://github.com/OrchardLinux/tools/releases).
+
