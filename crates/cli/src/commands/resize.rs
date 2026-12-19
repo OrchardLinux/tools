@@ -207,6 +207,10 @@ impl Report for Started {
         if self.removed {
             return format!("Resize APFS {} is off {} again ({}).\n", self.version, self.board, self.route).into_bytes();
         }
+        // The ramdisk route puts no app on the device.
+        if self.route == "ramdisk" {
+            return format!("iOS on {} was resized from Apple's restore ramdisk ({:.0} s) and is starting again.\n", self.board, self.seconds).into_bytes();
+        }
         format!(
             "iPadOS is starting on {} with Resize APFS {} ({}, {:.0} s)\nUnlock the device: Resize APFS appears on the Home Screen within a minute.\n",
             self.board, self.version, self.route, self.seconds
