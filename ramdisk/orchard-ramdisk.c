@@ -1190,6 +1190,32 @@ static int disk_volumes(disk_volume *out, int max) {
 }
 #endif
 
+#ifndef ORCHARD_SLOT
+// The iOS installed under `root`, as its SystemVersion.plist says (either
+// property list format). 0 with the build; the version where it is told.
+static int system_version(const char *root, char *build, size_t bmax, char *version, size_t vmax) {
+    char path[600];
+    static uint8_t bytes[65536];
+    snprintf(path, sizeof path, "%s/System/Library/CoreServices/SystemVersion.plist", root);
+    int f = open(path, O_RDONLY);
+    if (f < 0) return -1;
+    ssize_t n = read(f, bytes, sizeof bytes);
+    close(f);
+    if (n <= 0) return -1;
+    build[0] = version[0] = 0;
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, (CFIndex)n);
+    CFPropertyListRef list = data ? CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+    if (list && CFGetTypeID(list) == CFDictionaryGetTypeID()) {
+        CFTypeRef b = CFDictionaryGetValue(list, CFSTR("ProductBuildVersion")), v = CFDictionaryGetValue(list, CFSTR("ProductVersion"));
+        if (b && CFGetTypeID(b) == CFStringGetTypeID()) CFStringGetCString(b, build, (CFIndex)bmax, kCFStringEncodingUTF8);
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, version, (CFIndex)vmax, kCFStringEncodingUTF8);
+    }
+    if (list) CFRelease(list);
+    if (data) CFRelease(data);
+    return build[0] ? 0 : -1;
+}
+#endif
+
 #if !defined(ORCHARD_TEST) && !defined(ORCHARD_SLOT)
 // The container's volumes as the kernel publishes them, each with what the
 // disk says of it. A volume is the container's when one of the disks above
@@ -1345,6 +1371,46 @@ static int ready(int part_index, char *why, size_t max) {
     snprintf(at, sizeof at, "%s/mnt3", base);
     if (user && mount_at(user->dev, at, 1)) say("the user volume did not mount; going on");
     return 0;
+}
+
+// Which iOS is installed: the system volume says, mounted read-only for the
+// moment it is read. No key is needed for it, so neither the Secure Enclave
+// nor the data volume is touched: a ramdisk of another iOS version can ask.
+static int installed_ios(int part_index, char *build, size_t bmax, char *version, size_t vmax) {
+    static apfs_volume v[24];
+    int n = list_volumes(part_index, v, 24, 0);
+    const apfs_volume *system = volume_of(v, n, "System"), *preboot = volume_of(v, n, "Preboot");
+    char at[64];
+    snprintf(at, sizeof at, "%s/mnt1", base);
+    // Mounted there already (a split before this): read as it is.
+    if (!system_version(at, build, bmax, version, vmax)) return 0;
+    // The system volume first, then any other that needs no key.
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            if (!v[i].ours || (pass == 0) != (&v[i] == system)) continue;
+            if (!strcasecmp(v[i].role, "Data") || !strcasecmp(v[i].role, "User") || !strcasecmp(v[i].role, "xART") || &v[i] == preboot) continue;
+            if (mount_at(v[i].dev, at, 1)) continue;
+            int found = !system_version(at, build, bmax, version, vmax);
+            if (unmount(at, 0)) say("unmount %s: %s", at, strerror(errno));
+            if (found) { say("installed: iOS %s (%s), as %s says", version, build, v[i].dev); return 0; }
+        }
+    }
+    // Preboot keeps a copy under the boot's own folder.
+    snprintf(at, sizeof at, "%s/mnt6", base);
+    int mounted = preboot && !mount_at(preboot->dev, at, 1), found = 0;
+    DIR *d = preboot ? opendir(at) : NULL;
+    struct dirent *e;
+    while (d && !found && (e = readdir(d))) {
+        char root[512];
+        if (e->d_name[0] == '.') continue;
+        snprintf(root, sizeof root, "%s/%s", at, e->d_name);
+        found = !system_version(root, build, bmax, version, vmax);
+    }
+    if (d) closedir(d);
+    if (mounted && unmount(at, 0)) say("unmount %s: %s", at, strerror(errno));
+    if (found) say("installed: iOS %s (%s), as Preboot says", version, build);
+    else say("installed: no volume told which iOS it holds");
+    return found ? 0 : -1;
 }
 
 #endif
@@ -1957,6 +2023,28 @@ static void serve(int fd) {
                 puts_(&b, "]}}");
                 answer(fd, &b);
             }
+#ifndef ORCHARD_SLOT
+        } else if (!strcmp(name, "installed")) {
+            // {"installed": {}}: the installed iOS's build and version, read
+            // from its system volume; mounts that read-only and nothing else.
+            char build[32] = "", version[32] = "";
+#ifdef ORCHARD_TEST
+            const char *root = getenv("ORCHARD_TEST_SYSTEM");
+            int found = root && !system_version(root, build, sizeof build, version, sizeof version);
+#else
+            static layout l;
+            int found = !inspect(&l, 0) && !installed_ios(l.parts[l.apfs].index, build, sizeof build, version, sizeof version);
+#endif
+            if (!found) fail(fd, "The installed iOS's version was not found on its volumes.");
+            else {
+                puts_(&b, "{\"ok\":{\"build\":");
+                putstr(&b, build, strlen(build));
+                puts_(&b, ",\"version\":");
+                putstr(&b, version, strlen(version));
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+#endif
         } else if (!strcmp(name, "spacemap")) {
             static layout l;
             buf map = {0};

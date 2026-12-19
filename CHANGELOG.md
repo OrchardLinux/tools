@@ -48,6 +48,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   empty in the ramdisk, because the second boot stage still started the
   kernel in restore mode. `orchard resize --ramdisk` also no longer ends
   with a note about an app on the Home Screen; this route installs none.
+  It no longer needs the device to tell its iOS version while iOS runs
+  (a device already in DFU mode, one whose iOS doesn't start, or one that
+  doesn't answer on USB): Apple's newest restore ramdisk for the model is
+  started and reads the installed version from the system volume. Another
+  version than the ramdisk's asks for DFU mode once more and goes on from
+  that version's own ramdisk; nothing is written before.
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at

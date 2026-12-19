@@ -17,6 +17,7 @@ use orchard_cache::{Code, Error, Result};
 use orchard_flow::Device;
 use serde_json::json;
 use std::path::Path;
+use orchard_usb::Mode;
 use std::time::{Duration, Instant};
 
 /// The chips whose Secure Enclave refuses a start from DFU mode: their
@@ -54,19 +55,72 @@ pub fn fits(chip: &str) -> bool {
     ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003", "t8010", "t8011"].contains(&chip)
 }
 
-/// The restore firmware of the device's installed iOS.
-pub fn firmware(catalog: &Catalog, device: &Device, installed: &Installed) -> Result<restore_firmware::Restore> {
-    if installed.build.is_none() && installed.version.is_none() {
-        return Err(Error::new(Code::NeedsInput, "which iOS the device has is read while iOS runs").hint("connect it running iOS first, then enter DFU mode"));
-    }
+/// The restore firmware of the device's installed iOS and true; where
+/// nothing told which iOS that is, the model's newest and false: its ramdisk
+/// is started to ask the device ([`start`]).
+pub fn firmware(catalog: &Catalog, device: &Device, installed: &Installed) -> Result<(restore_firmware::Restore, bool)> {
     let board = catalog.board(&device.board)?;
     let product = installed.product.clone().or_else(|| board.products.first().cloned()).ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
-    restore_firmware::find(&product, installed.build.as_deref(), installed.version.as_deref())
+    if installed.build.is_none() && installed.version.is_none() {
+        return Ok((restore_firmware::newest(&product)?, false));
+    }
+    Ok((restore_firmware::find(&product, installed.build.as_deref(), installed.version.as_deref())?, true))
+}
+
+/// How long the person has to put the device into DFU mode once more.
+const AGAIN: Duration = Duration::from_secs(600);
+
+/// Starts the ramdisk of the installed iOS on the device in DFU mode
+/// ([`start_once`]). Where nothing told which iOS is installed (the device
+/// was not seen running it, or did not answer), the model's newest ramdisk
+/// is started first and our program reads the build from the system volume,
+/// read-only and before anything else: the same build goes on as it is,
+/// another one is started in its place once the device is in DFU mode again.
+pub fn start(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
+    let (started, restore, known) = start_once(executor, device, installed, files, most, say)?;
+    if known {
+        return Ok(started);
+    }
+    let socket = Path::new(usbmux::SOCKET);
+    let (mut client, _) = Client::connect_port(socket, &started.udid, orchard_boards::ramdisk::PROBE_PORT, &started.token)?;
+    let asked = client.answer_within(Duration::from_secs(120)).and_then(|()| client.call(json!({"installed": {}})));
+    let has = match asked {
+        Ok(has) => has,
+        Err(why) => {
+            let why = Error::new(why.code, format!("which iOS the device has could not be read from Apple's restore ramdisk ({why}); name its build with --ios-build"));
+            return Err(give_up(executor.cache(), socket, &started.udid, client, why, say));
+        }
+    };
+    drop(client);
+    let (build, version) = (has["build"].as_str().unwrap_or_default().to_owned(), has["version"].as_str().unwrap_or_default().to_owned());
+    if build.eq_ignore_ascii_case(&restore.build) {
+        say(&format!("It has iOS {version} ({build}): this is its own restore ramdisk"));
+        return Ok(started);
+    }
+    say(&format!("It has iOS {version} ({build}): the resize runs from that version's own restore ramdisk"));
+    let installed = Installed { product: installed.product.clone(), build: Some(build), version: Some(version).filter(|v| !v.is_empty()) };
+    // Found before the person is asked: a version without a firmware ends here.
+    let catalog = Catalog::open(&executor.data()?)?;
+    firmware(&catalog, device, &installed)?;
+    say("Put it into DFU mode once more");
+    let until = Instant::now() + AGAIN;
+    loop {
+        let there = chain::session(device).is_ok_and(|mut session| session.wait_for(Mode::Dfu, Duration::from_millis(1)).is_ok() || chain::in_pongo(&mut session));
+        if there {
+            break;
+        }
+        if Instant::now() > until {
+            return Err(Error::new(Code::Timeout, "the device did not come back in DFU mode").hint("nothing was written; restart it by holding its buttons"));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    start_once(executor, device, &installed, files, most, say).map(|(started, _, _)| started)
 }
 
 /// Starts the ramdisk on the device in DFU mode, waits for it on USB and
-/// puts the full program there. `say` gets each step.
-pub fn start(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
+/// puts the full program there. `say` gets each step. With the firmware it
+/// is of, and whether that is known to be the installed iOS's.
+fn start_once(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<(Started, restore_firmware::Restore, bool)> {
     let (starter, full) = executor.ramdisk_programs(files)?;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
@@ -74,8 +128,11 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     if !fits(&chip.soc) {
         return Err(Error::new(Code::Unsupported, format!("the ramdisk route does not work on the {} chip", chip.name)));
     }
-    let restore = firmware(&catalog, device, installed)?;
-    say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build));
+    let (restore, known) = firmware(&catalog, device, installed)?;
+    match known {
+        true => say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build)),
+        false => say(&format!("Which iOS it has is not known: Apple's newest restore ramdisk for it ({}) reads that first", restore.version)),
+    }
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
     let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted, whole: Some(&full) };
@@ -132,7 +189,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     // An older ramdisk has the whole program in it already (its root takes
     // no files, and the program keeps what it must in memory).
     if whole {
-        return Ok(Started { udid, token });
+        return Ok((Started { udid, token }, restore, known));
     }
     say("Sending the split's program");
     let sent = match ram_error {
@@ -140,7 +197,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
         None => client.answer_within(Duration::from_secs(120)).and_then(|()| client.put(&full, FULL, 0o755)),
     };
     match sent {
-        Ok(()) => Ok(Started { udid, token }),
+        Ok(()) => Ok((Started { udid, token }, restore, known)),
         Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
     }
 }
