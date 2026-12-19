@@ -43,6 +43,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The resize from Apple's restore ramdisk (experimental) no longer makes an
+  iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
+  storage driver panics when one read of the disk is longer than it takes at
+  once, so the disk is now read and written one block at a time.
 - Starting an A12X/A12Z iPad from a usbliter8 board no longer stops on a
   Mac with "DFU start on a pwned boot ROM: … 0xe00002ed" when the patched
   iBSS does start.
