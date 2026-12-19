@@ -1090,7 +1090,9 @@ static void operation_json(buf *b) {
 // the container's list, its role and its name, from its superblock. Found
 // through the container's object map, as of the checkpoint inspect() took.
 // No part of it is encrypted, and none depends on what a kernel publishes.
-typedef struct { int index; unsigned role; char name[64]; } disk_volume;
+// `used`, `reserved` and `quota` in bytes (0: none), as the volume's
+// superblock has them; a snapshot's blocks count as the volume's.
+typedef struct { int index; unsigned role; char name[64]; uint64_t used, reserved, quota, snapshots, files; } disk_volume;
 
 static const char *role_name(unsigned role) {
     switch (role) {
@@ -1164,9 +1166,26 @@ static int disk_volumes(disk_volume *out, int max) {
             d->role = v[964] | v[965] << 8;
             memcpy(d->name, v + 704, sizeof d->name - 1);
             d->name[sizeof d->name - 1] = 0;
+            d->reserved = le64(v + 72) * block;
+            d->quota = le64(v + 80) * block;
+            d->used = le64(v + 88) * block;
+            d->files = le64(v + 184);
+            d->snapshots = le64(v + 216);
         }
     }
     close(fd);
+    // Once per connection: what fills the container, volume by volume.
+    static int told;
+    if (!told && n) {
+        told = 1;
+        uint64_t sum = 0;
+        for (int i = 0; i < n; i++) {
+            sum += out[i].used;
+            say("volume %d \"%s\" (%s): %llu bytes used, %llu snapshots, %llu files, reserve %llu, quota %llu", out[i].index, out[i].name, role_name(out[i].role),
+                (unsigned long long)out[i].used, (unsigned long long)out[i].snapshots, (unsigned long long)out[i].files, (unsigned long long)out[i].reserved, (unsigned long long)out[i].quota);
+        }
+        say("the volumes use %llu bytes together", (unsigned long long)sum);
+    }
     return n;
 }
 #endif
@@ -1763,7 +1782,10 @@ static void serve(int fd) {
             answer(fd, &b);
         } else if (!strcmp(name, "snapshot")) {
             static layout l;
-            inspect(&l, 1);
+            // APFS answers no question about the minimum while it resizes.
+            char current[256] = "";
+            operation_read("json", current, sizeof current);
+            inspect(&l, !strstr(current, "\"status\":\"running\""));
             if (l.issue[0]) {
                 say("layout: %s", l.issue);
                 fail(fd, l.issue);
@@ -1926,7 +1948,8 @@ static void serve(int fd) {
                 static disk_volume d[32];
                 int n = disk_volumes(d, 32);
                 for (int i = 0; i < n; i++) {
-                    putf(&b, "%s{\"index\":%d,\"role\":\"%s\",\"role_bits\":%u,\"name\":", i ? "," : "", d[i].index, role_name(d[i].role), d[i].role);
+                    putf(&b, "%s{\"index\":%d,\"role\":\"%s\",\"role_bits\":%u,\"used\":%llu,\"snapshots\":%llu,\"name\":", i ? "," : "", d[i].index, role_name(d[i].role), d[i].role,
+                         (unsigned long long)d[i].used, (unsigned long long)d[i].snapshots);
                     putstr(&b, d[i].name, strlen(d[i].name));
                     puts_(&b, "}");
                 }

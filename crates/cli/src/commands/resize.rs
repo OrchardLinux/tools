@@ -207,6 +207,10 @@ impl Report for Started {
         if self.removed {
             return format!("Resize APFS {} is off {} again ({}).\n", self.version, self.board, self.route).into_bytes();
         }
+        // The ramdisk route puts no app on the device.
+        if self.route == "ramdisk" {
+            return format!("iOS on {} was resized from Apple's restore ramdisk ({:.0} s) and is starting again.\n", self.board, self.seconds).into_bytes();
+        }
         format!(
             "iPadOS is starting on {} with Resize APFS {} ({}, {:.0} s)\nUnlock the device: Resize APFS appears on the Home Screen within a minute.\n",
             self.board, self.version, self.route, self.seconds
@@ -397,7 +401,9 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             return Err(Error::new(Code::NeedsInput, "which iOS the device has is read while iOS runs").hint("connect it running iOS first, or name its build with --ios-build"));
         }
         let wait = if running.is_some() && args.wait == 0 { 600 } else { args.wait };
-        let found = super::run::find(global, Duration::from_secs(wait))?;
+        // A device that already runs Pongo (put there by another loader) is
+        // taken as it is: the ramdisk starts from that Pongo.
+        let found = super::run::find_in(global, Duration::from_secs(wait), true)?;
         if let (Some(asked), Some(dfu)) = (running.as_ref().and_then(|a| a.ecid.as_deref()), found.identity.ecid.as_deref()) {
             if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
                 return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));

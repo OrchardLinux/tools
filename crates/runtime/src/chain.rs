@@ -1005,7 +1005,7 @@ pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str
 /// launch that failed half-way, a tool that ended there) left it there. The
 /// session follows the device by its ECID, which Pongo reports as the boot
 /// ROM does, so this is the device asked for and no other (tools#164).
-fn in_pongo<D: orchard_device::host::Connect>(session: &mut Session<D>) -> bool {
+pub(crate) fn in_pongo<D: orchard_device::host::Connect>(session: &mut Session<D>) -> bool {
     session.wait_for(Mode::Pongo, Duration::from_millis(1)).is_ok()
 }
 
@@ -1123,7 +1123,13 @@ pub fn start_ramdisk(
     let pongo_image = executor.pongo_image()?;
 
     let _usb = UsbWatch::start();
-    into_pongo(executor, session, &pongo_image, with)?;
+    // Pongo may run already, started by another loader: then nothing enters
+    // the boot ROM here.
+    if in_pongo(session) {
+        say("Pongo runs already: starting from there");
+    } else {
+        into_pongo(executor, session, &pongo_image, with)?;
+    }
     let mut pongo = session.pongo()?;
     // What Pongo printed while it started.
     pongo_wait(pongo.as_mut(), session, 10)?;

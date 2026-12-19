@@ -285,7 +285,22 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         }
         say("Sending the patched iBEC");
         let mut dfu = session.dfu()?;
-        dfu.send(pack::file(&images, "ibec.img4")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+        // For Apple's ramdisk the iBEC builds the kernel's boot arguments:
+        // the same replacements as where the iBSS goes again as the iBEC.
+        let ibec = pack::file(&images, "ibec.img4")?;
+        let ibec = match apple.is_some() {
+            // The wrapper holds the iBEC as it is, and the replacements keep
+            // every length: they are made in place.
+            true => {
+                let with = ramdisk_boot_args(ibec);
+                if !with.windows(9).any(|w| w == b" wdt=-1\0\0") {
+                    say("The iBEC's restore boot arguments were not found: the storage may show up empty");
+                }
+                with
+            }
+            false => ibec.to_vec(),
+        };
+        dfu.send(&ibec, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
         drop(dfu);
     }
 
@@ -816,6 +831,16 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_ibecs_restore_boot_arguments_are_replaced_in_place() {
+        let im4m = orchard_formats::der::write(orchard_formats::der::SEQUENCE, &orchard_formats::der::write(orchard_formats::der::IA5_STRING, b"IM4M"));
+        let ibec = b"code rd=md0\0 -progress\0 -restore\0 more".to_vec();
+        let wrapped = orchard_formats::img4::wrap(b"ibec", &ibec, &im4m).unwrap();
+        let with = ramdisk_boot_args(&wrapped);
+        assert_eq!(with.len(), wrapped.len());
+        assert_eq!(with, orchard_formats::img4::wrap(b"ibec", b"code rd=md0\0 serial=3\0\0 wdt=-1\0\0\0 more", &im4m).unwrap());
+    }
 
     fn images(names: &[&str]) -> boot_firmware::Images {
         names.iter().map(|name| ((*name).to_owned(), name.as_bytes().to_vec())).collect()

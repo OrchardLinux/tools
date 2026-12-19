@@ -84,7 +84,15 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     save_token(executor.cache(), &device.id.0, &token)?;
     let mut session = chain::session(device)?;
     say("Starting Apple's restore ramdisk");
-    if THROUGH_PONGO.contains(&chip.soc.as_str()) {
+    // For a test: ORCHARD_RAMDISK_THROUGH=pongo starts any chip's ramdisk
+    // through Pongo (as the A10's), =ibss through the patched iBSS.
+    let through_pongo = match std::env::var("ORCHARD_RAMDISK_THROUGH").as_deref() {
+        Ok("pongo") => true,
+        Ok("ibss") => false,
+        _ => THROUGH_PONGO.contains(&chip.soc.as_str()),
+    // A device that already runs Pongo starts from there, whatever the chip.
+    } || chain::in_pongo(&mut session);
+    if through_pongo {
         let kpf = match files.map(|dir| dir.join("kpf.bin")).filter(|path| path.exists()) {
             Some(path) => std::fs::read(&path).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", path.display())))?,
             None => executor.pongo_kernel_patcher()?,

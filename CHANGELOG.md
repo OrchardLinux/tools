@@ -43,6 +43,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The resize from Apple's restore ramdisk (experimental) works on an
+  iPhone 6s (A9, iOS 15.3.1): on A7 to A9 the phone's storage showed up
+  empty in the ramdisk, because the second boot stage still started the
+  kernel in restore mode. `orchard resize --ramdisk` also no longer ends
+  with a note about an app on the Home Screen; this route installs none.
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at
