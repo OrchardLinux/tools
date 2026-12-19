@@ -401,7 +401,9 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             return Err(Error::new(Code::NeedsInput, "which iOS the device has is read while iOS runs").hint("connect it running iOS first, or name its build with --ios-build"));
         }
         let wait = if running.is_some() && args.wait == 0 { 600 } else { args.wait };
-        let found = super::run::find(global, Duration::from_secs(wait))?;
+        // A device that already runs Pongo (put there by another loader) is
+        // taken as it is: the ramdisk starts from that Pongo.
+        let found = super::run::find_in(global, Duration::from_secs(wait), true)?;
         if let (Some(asked), Some(dfu)) = (running.as_ref().and_then(|a| a.ecid.as_deref()), found.identity.ecid.as_deref()) {
             if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
                 return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));

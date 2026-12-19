@@ -90,7 +90,8 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
         Ok("pongo") => true,
         Ok("ibss") => false,
         _ => THROUGH_PONGO.contains(&chip.soc.as_str()),
-    };
+    // A device that already runs Pongo starts from there, whatever the chip.
+    } || chain::in_pongo(&mut session);
     if through_pongo {
         let kpf = match files.map(|dir| dir.join("kpf.bin")).filter(|path| path.exists()) {
             Some(path) => std::fs::read(&path).map_err(|e| Error::new(Code::NotFound, format!("{}: {e}", path.display())))?,

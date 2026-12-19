@@ -822,13 +822,19 @@ pub(crate) fn parked_session(catalog: &Catalog, found: &Device) -> Result<(Sessi
 }
 
 pub(crate) fn find(global: &Global, wait: Duration) -> Result<Device> {
+    find_in(global, wait, false)
+}
+
+/// As [`find`]; with `pongo` a device that already runs Pongo is taken too
+/// (Orchard's Pongo names the device as the boot ROM does).
+pub(crate) fn find_in(global: &Global, wait: Duration, pongo: bool) -> Result<Device> {
     let until = Instant::now() + wait;
     loop {
         let devices = orchard_usb::list().map_err(usb::error)?;
         let candidates: Vec<_> = devices
             .into_iter()
             .filter(|device| {
-                device.mode == Mode::Dfu
+                (device.mode == Mode::Dfu || (pongo && device.mode == Mode::Pongo))
                     && global.device.location.as_ref().is_none_or(|p| p == &device.location)
                     && global.device.ecid.as_deref().is_none_or(|id| hex(Some(id)).is_some() && hex(Some(id)) == hex(device.identity.ecid.as_deref()))
             })
