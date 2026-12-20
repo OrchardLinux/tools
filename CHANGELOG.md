@@ -43,6 +43,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- On Linux without usbmuxd, recognize iOS 13.3 devices whose USB replies
+  previously caused device detection to time out.
+
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at

@@ -4,7 +4,7 @@
 //!
 //! Every packet starts with a mux header, all fields big-endian:
 //! protocol (u32), length of the whole packet (u32), and from protocol
-//! version 2 on also a magic 0xfeedface (u32), the sender's packet
+//! version 2 on also a magic (0xfeedface from the host, u32), the sender's packet
 //! counter and the last counter it saw from the other side (u16 each):
 //! 8 bytes before version 2, 16 bytes after. The version exchange itself
 //! uses the 8-byte form. TCP packets carry a plain 20-byte TCP header
@@ -103,8 +103,10 @@ pub fn decode(version: u32, packet: &[u8]) -> io::Result<Packet> {
         return Err(bad("packet shorter than its header"));
     }
     let seq = if version >= 2 {
-        if be32(&packet[8..]) != MAGIC {
-            return Err(bad("packet without the 0xfeedface magic"));
+        // iOS 13.3 replies to host 0xfeedface with 0xfaceface on TCP packets.
+        let marker = be32(&packet[8..]);
+        if marker != MAGIC && !(protocol == TCP && marker == 0xface_face) {
+            return Err(bad("unrecognized packet magic"));
         }
         Some((be16(&packet[12..]), be16(&packet[14..])))
     } else {
@@ -237,6 +239,21 @@ mod tests {
         wrong[8] = 0;
         assert!(decode(2, &wrong).is_err());
         assert!(decode(2, &p[..16]).is_err(), "length mismatch");
+    }
+
+    #[test]
+    fn ios_13_tcp_reply_marker_is_receive_only() {
+        let mut p = encode(2, TCP, (3, 2), &[0; TCP_LEN]);
+        assert_eq!(&p[8..12], &[0xfe, 0xed, 0xfa, 0xce]);
+        let expected = decode(2, &p).unwrap();
+        p[8..12].copy_from_slice(&0xface_face_u32.to_be_bytes());
+        assert_eq!(decode(2, &p).unwrap(), expected);
+        assert!(decode(2, &p[..16]).is_err());
+        p[..4].copy_from_slice(&SETUP.to_be_bytes());
+        assert!(decode(2, &p).is_err());
+        p[..4].copy_from_slice(&TCP.to_be_bytes());
+        p[8] = 0;
+        assert!(decode(2, &p).is_err());
     }
 
     #[test]
