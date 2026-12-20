@@ -846,6 +846,12 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         let op = snapshot.operation.as_ref();
                         let why = op.and_then(unknown_outcome).or_else(|| op.and_then(|o| o.message.clone())).unwrap_or_else(|| "The split stopped.".into());
                         eprintln!("companion: split stopped: {why}");
+                        // What stopped it is in the helper's log, and the device may
+                        // restart next: its copy is taken first.
+                        if let Some(t) = &target {
+                            save_log(&mut s.client, &logs, &t.udid);
+                            last_log = Instant::now();
+                        }
                         let _ = events.send(Event::SplitRefused(why));
                         // The split is chosen again from the layout as it is now.
                         let fresh = s.client.snapshot()?;
