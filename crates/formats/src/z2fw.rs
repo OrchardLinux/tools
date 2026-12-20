@@ -239,7 +239,7 @@ pub fn from_z2_packet_n1(p: &Profile, board: &N1) -> Result<Vec<u8>> {
     if !valid_z2_packet(packet) {
         return Err(Error("bad Z2 boot packet"));
     }
-    n1_container(&[packet], board)
+    n1_container(&[packet], board, &[])
 }
 
 /// `z2fw-from-z2-packet@3`: the same for a profile whose constructed
@@ -250,7 +250,60 @@ pub fn from_z2_packets_n1(p: &Profile, board: &N1) -> Result<Vec<u8>> {
     if !valid_z2_packet(packets[0]) {
         return Err(Error("bad Z2 boot packet"));
     }
-    n1_container(&packets, board)
+    n1_container(&packets, board, &[])
+}
+
+/// `z2fw-from-z2-packet@4`: as `@3`, with a calibration record for each of
+/// the profile's static calibrations after the unit's calibration: the
+/// "Calibration Config" entries without a MessageType (iPhone 6s Plus: the
+/// Orb's gap and force calibration). Entries with a MessageType are sent
+/// as messages by iOS after boot and stay out. A range's maximum is its
+/// length rounded up to whole words, as the driver pads what it sends.
+pub fn from_z2_packets_n1_calibration_config(p: &Profile, board: &N1) -> Result<Vec<u8>> {
+    let packets = n1_profile(p)?.firmware_list()?;
+    if !valid_z2_packet(packets[0]) {
+        return Err(Error("bad Z2 boot packet"));
+    }
+    n1_container(&packets, board, &static_calibrations(p)?)
+}
+
+/// The profile's "Calibration Config" entries without a MessageType, as a
+/// provider name, an address and a word-rounded maximum. Such an entry has
+/// exactly PropertyName, BaseAddress and Length; anything else is refused
+/// rather than ignored.
+fn static_calibrations(p: &Profile) -> Result<Vec<(String, u64, u64)>> {
+    let entries = p
+        .profile
+        .get("Calibration Config")
+        .and_then(Value::as_array)
+        .ok_or(Error("touch profile has no calibration config"))?;
+    let mut out = Vec::new();
+    for item in entries {
+        if !matches!(item, Value::Dict(_)) {
+            return Err(Error("calibration config entry is not a dictionary"));
+        }
+        if item.get("MessageType").is_some() {
+            continue;
+        }
+        let known = ["PropertyName", "BaseAddress", "Length"];
+        if dict_len(item) != known.len() || known.iter().any(|k| item.get(k).is_none()) {
+            return Err(Error("unexpected static calibration config entry"));
+        }
+        let name = field(item, "PropertyName")?
+            .as_str()
+            .ok_or(Error("calibration config property name is not a string"))?;
+        let address = uint(field(item, "BaseAddress")?, u32::MAX)?;
+        let length = uint(field(item, "Length")?, 0x40000)?;
+        out.push((
+            name.to_owned(),
+            u64::from(address),
+            u64::from(length).div_ceil(4) * 4,
+        ));
+    }
+    if out.is_empty() {
+        return Err(Error("calibration config has no static calibration"));
+    }
+    Ok(out)
 }
 
 /// An N1 profile: preconstructed Z2 packets and no firmware config, which
@@ -266,9 +319,10 @@ fn n1_profile(p: &Profile) -> Result<&Profile> {
 }
 
 /// CONFIG (HBPP 0x103), the zeroed proximity initialization, the unit's
-/// calibration, then each firmware packet as it is. Unlike HBPP 0x104, a
-/// packet's word count includes every payload word.
-fn n1_container(packets: &[&[u8]], board: &N1) -> Result<Vec<u8>> {
+/// calibration, the `extra` calibrations (provider, address, maximum), then
+/// each firmware packet as it is. Unlike HBPP 0x104, a packet's word count
+/// includes every payload word.
+fn n1_container(packets: &[&[u8]], board: &N1, extra: &[(String, u64, u64)]) -> Result<Vec<u8>> {
     const HBPP: u32 = 0x103;
     let loads: Vec<(u64, Vec<u8>)> = packets
         .iter()
@@ -288,6 +342,17 @@ fn n1_container(packets: &[&[u8]], board: &N1) -> Result<Vec<u8>> {
         &Value::Integer(board.calibration_size),
         &mut providers,
     )?;
+    let extra = extra
+        .iter()
+        .map(|(name, address, maximum)| {
+            calibration_record(
+                name,
+                &Value::Integer(*address),
+                &Value::Integer(*maximum),
+                &mut providers,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     let (prox_address, prox_size) = (providers[0].1, providers[0].2);
     if providers.iter().any(|&(_, address, maximum)| address % 4 != 0 || maximum % 4 != 0) {
         return Err(Error("N1 calibration ranges must be word aligned"));
@@ -326,6 +391,7 @@ fn n1_container(packets: &[&[u8]], board: &N1) -> Result<Vec<u8>> {
     config[0] = 1 << 3 | 1 << 4 | 1 << 11;
     config[10] = HBPP;
     let mut records = vec![(CONFIG, le32s(&config)), (SEND, prox), calibration];
+    records.extend(extra);
     records.extend(packets.iter().map(|packet| (SEND, packet.to_vec())));
     Ok(container(&records))
 }
@@ -1315,6 +1381,105 @@ mod tests {
                 ),
             ]),
         }
+    }
+
+    const N1_BOARD: N1 = N1 {
+        calibration_address: 0x1000_8000,
+        calibration_size: 1024,
+        prox_address: 0x1000_8600,
+        prox_size: 128,
+    };
+
+    /// The two-packet N1 profile of the step tests (loads at 0 and 0x2000),
+    /// with `entries` as its "Calibration Config".
+    fn calibration_config_profile(entries: &[&str]) -> Profile {
+        let mtprops = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/steps/n1.mtprops"
+        ));
+        let mut p = Profile::from_mtprops(mtprops, "Two,1").unwrap();
+        let entries = entries
+            .iter()
+            .map(|e| osserialize::xml(e.as_bytes()).unwrap())
+            .collect();
+        let Value::Dict(d) = &mut p.profile else {
+            unreachable!()
+        };
+        d.push(("Calibration Config".into(), Value::Array(entries)));
+        p
+    }
+
+    fn cal_entry(name: &str, address: u32, length: u32, more: &str) -> String {
+        format!(
+            "<dict><key>BaseAddress</key><integer>{address}</integer>\
+            <key>Length</key><integer>{length}</integer>{more}\
+            <key>PropertyName</key><string>{name}</string></dict>"
+        )
+    }
+
+    #[test]
+    fn n1_static_calibration_config() {
+        // As the iPhone 6s Plus's: gap, a dynamic entry, force, and two
+        // messages; lengths that are not whole words.
+        let dynamic = "<key>MessageType</key><integer>4096</integer>\
+            <key>NeedsHashMatch</key><true/>";
+        let message = "<key>MessageType</key><integer>4097</integer>";
+        let gap = cal_entry("orb-gap-cal", 0x1000, 6, "");
+        let force = cal_entry("orb-force-cal", 0x1008, 10, "");
+        let entries = [
+            gap.as_str(),
+            &cal_entry("orb-dynamic-accel-cal", 0x1014, 16, dynamic),
+            force.as_str(),
+            &cal_entry("in-pocket-prox-baseline", 0x1024, 4, message),
+        ];
+        let p = calibration_config_profile(&entries);
+        let with = read_records(&from_z2_packets_n1_calibration_config(&p, &N1_BOARD).unwrap());
+        let without = read_records(&from_z2_packets_n1(&p, &N1_BOARD).unwrap());
+        // @3 is unchanged by the list; @4 adds exactly the two static
+        // records after the unit's calibration, before the packets.
+        assert_eq!(
+            read_records(&from_z2_packets_n1(&calibration_config_profile(&[]), &N1_BOARD).unwrap()),
+            without
+        );
+        assert_eq!(with.len(), without.len() + 2);
+        assert_eq!(with[..3], without[..3]);
+        assert_eq!(with[5..], without[3..]);
+        assert_eq!(without[2], (CALIBRATION, le32s(&[0x1000_8000, 1024, 0])));
+        assert_eq!(with[3], (CALIBRATION, le32s(&[0x1000, 8, 1])));
+        assert_eq!(with[4], (CALIBRATION, le32s(&[0x1008, 12, 2])));
+
+        let refused = |entries: &[&str]| {
+            from_z2_packets_n1_calibration_config(&calibration_config_profile(entries), &N1_BOARD)
+                .is_err()
+        };
+        // No list, or no static entry in it.
+        let mut no_list = calibration_config_profile(&[]);
+        let Value::Dict(d) = &mut no_list.profile else {
+            unreachable!()
+        };
+        d.pop();
+        assert!(from_z2_packets_n1_calibration_config(&no_list, &N1_BOARD).is_err());
+        assert!(refused(&[]));
+        assert!(refused(&[&cal_entry("orb-gap-cal", 0x1000, 8, message)]));
+        // A key this step does not know, a name apple_z2 has no provider
+        // for, a repeated provider.
+        assert!(refused(&[&cal_entry(
+            "orb-gap-cal",
+            0x1000,
+            8,
+            "<key>NeedsHashMatch</key><true/>"
+        )]));
+        assert!(refused(&[&cal_entry("orb-unknown-cal", 0x1000, 8, "")]));
+        assert!(refused(&[&gap, &gap]));
+        // Unaligned, overlapping the rounded neighbour, the unit's
+        // calibration or a packet (0x2000..0x2020), empty, at 0, too large.
+        assert!(refused(&[&cal_entry("orb-gap-cal", 0x1002, 8, "")]));
+        assert!(refused(&[&gap, &cal_entry("orb-force-cal", 0x1006, 8, "")]));
+        assert!(refused(&[&cal_entry("orb-gap-cal", 0x1000_8100, 8, "")]));
+        assert!(refused(&[&cal_entry("orb-gap-cal", 0x201c, 8, "")]));
+        assert!(refused(&[&cal_entry("orb-gap-cal", 0x1000, 0, "")]));
+        assert!(refused(&[&cal_entry("orb-gap-cal", 0, 8, "")]));
+        assert!(refused(&[&cal_entry("orb-gap-cal", 0x1000, 0x40001, "")]));
     }
 
     fn read_records(data: &[u8]) -> Vec<(u32, Vec<u8>)> {
