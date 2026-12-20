@@ -622,11 +622,15 @@ static void list_media(void) {
         v = IORegistryEntryCreateCFProperty(m, CFSTR("Whole"), kCFAllocatorDefault, 0);
         if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) whole = CFBooleanGetValue(v);
         if (v) CFRelease(v);
+        int writable = -1;
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Writable"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) writable = CFBooleanGetValue(v);
+        if (v) CFRelease(v);
         io_name_t cls = "", parent_cls = "";
         IOObjectGetClass(m, cls);
         io_registry_entry_t parent = 0;
         if (!IORegistryEntryGetParentEntry(m, kIOServicePlane, &parent)) { IOObjectGetClass(parent, parent_cls); IOObjectRelease(parent); }
-        say("IOMedia %s: %s, %lld bytes, whole %d, content \"%s\", under %s", bsd, cls, size, whole, content, parent_cls);
+        say("IOMedia %s: %s, %lld bytes, whole %d, writable %d, content \"%s\", under %s", bsd, cls, size, whole, writable, content, parent_cls);
         IOObjectRelease(m);
         n++;
     }
@@ -1353,6 +1357,15 @@ static int ready(int part_index, char *why, size_t max) {
     sysctlbyname("kern.bootargs", bootargs, &size, NULL, 0);
     int up = strstr(bootargs, "orchard-sep=up") != NULL;
     say("the kernel's arguments: %s", bootargs);
+    // Whether the storage can be opened for writing at all (nothing is written).
+    const char *const kinds[] = {"/dev/r%s", "/dev/r%ss%d", "/dev/%ss%d"};
+    for (int i = 0; i < 3; i++) {
+        char path[48];
+        snprintf(path, sizeof path, kinds[i], disk, part_index);
+        int fd = open(path, O_RDWR);
+        say("open %s for writing: %s", path, fd >= 0 ? "ok" : strerror(errno));
+        if (fd >= 0) close(fd);
+    }
     if (xart) {
         snprintf(at, sizeof at, "%s/mnt7", base);
         if (mount_at(xart->dev, at, 0)) { snprintf(why, max, "The Secure Enclave's storage volume did not mount."); return -1; }
