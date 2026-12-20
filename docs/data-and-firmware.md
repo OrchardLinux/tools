@@ -13,8 +13,16 @@ features.
   cache). Without a network the copy fetched last is used.
 
 `install` and `launch` differ: without `--data` they use the board data of
-orchard's newest release, with its Pongo and m1n1. `build` takes its
-recipes from the newest dev build ([build.md](build.md#recipes)).
+the chosen Orchard build (the newest dev build unless `--orchard` or
+`ORCHARD_VERSION` names another), with its Pongo and m1n1. Every command that uses a device asks
+for the newest dev build first: one small request, given as long as
+`orchard build` gives it. When that build is newer than the one kept in the
+cache, its Pongo, m1n1 and board data (and the loaders this computer used
+before) are downloaded before they replace the ones kept, so the set in use
+is never left half replaced. Without a network, or when the download
+breaks off, the set kept is used, with one line naming its build: a device
+that started once starts again offline. `build` takes its recipes from the
+newest dev build the same way ([build.md](build.md#recipes)).
 
 ```sh
 orchard data            # where the data comes from: main at which commit, or local
@@ -22,9 +30,9 @@ orchard data update     # fetch main and the newest dev build's recipes now
 ```
 
 `data` also names the loaders that are current: the m1n1, Pongo and
-Cascadia loader of orchard's newest dev build, each by its key. `data update`
-refreshes that record, and the build's recipes when there is a copy of
-them.
+Cascadia loader of orchard's newest dev build, each by its key. Using a
+device refreshes that record by itself; `data update` refreshes it at once,
+and the build's recipes when there is a copy of them.
 
 ## boards, board
 

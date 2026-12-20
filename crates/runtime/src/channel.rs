@@ -12,6 +12,7 @@ use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
 use orchard_flow::Orchard;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 const RELEASES: &str = "https://github.com/OrchardLinux/orchard/releases";
@@ -42,20 +43,15 @@ fn get(url: &str, limit: usize) -> Result<Vec<u8>> {
     http.fetch(0, size)
 }
 
-/// Where a choice's files are, and the build's name.
-pub fn base(orchard: &Orchard) -> Result<(String, String)> {
+/// Where a choice's files are, and the build's name. The newest dev build
+/// is asked once per run; offline, the one named last
+/// ([`orchard_boards::data::newest`]).
+pub fn base(cache: &Path, orchard: &Orchard) -> Result<(String, String)> {
     match orchard {
         // orchard's `dev` release names the newest dev build (latest.json).
         Orchard::Dev => {
-            let pointer = orchard_cache::http::pointer(|| get(&format!("{RELEASES}/download/dev/latest.json"), 64 << 10))
-                .map_err(|e| e.context("orchard's newest dev build"))?;
-            let doc: serde_json::Value =
-                serde_json::from_slice(&pointer).map_err(|_| Error::new(Code::Format, "orchard's latest.json is not JSON"))?;
-            let name = doc["name"].as_str().unwrap_or_default();
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
-                return Err(Error::new(Code::Format, "orchard's latest.json names no build"));
-            }
-            Ok((format!("{RELEASES}/download/{name}/"), name.to_owned()))
+            let name = orchard_boards::data::newest::dev_build(cache)?;
+            Ok((format!("{RELEASES}/download/{name}/"), name))
         }
         Orchard::Latest => Ok((format!("{RELEASES}/latest/download/"), "latest".to_owned())),
         Orchard::Version(tag) => Ok((format!("{RELEASES}/download/{tag}/"), tag.clone())),
@@ -64,12 +60,62 @@ pub fn base(orchard: &Orchard) -> Result<(String, String)> {
 
 /// The build a choice names, for the boards of one architecture (`arm`:
 /// the 32-bit ones).
-pub fn build(orchard: &Orchard, arm: bool) -> Result<Build> {
-    let (base, name) = base(orchard)?;
+pub fn build(cache: &Path, orchard: &Orchard, arm: bool) -> Result<Build> {
+    let (base, name) = base(cache, orchard)?;
     let file = if arm { "platforms-armv7.toml" } else { "platforms.toml" };
-    let text = get(&format!("{base}{file}"), 1 << 20).map_err(|e| e.context(format!("Orchard {name}")))?;
+    let text = kept(cache, &name, file, || get(&format!("{base}{file}"), 1 << 20)).map_err(|e| e.context(format!("Orchard {name}")))?;
     let text = String::from_utf8(text).map_err(|_| Error::new(Code::Format, format!("{file} is not UTF-8")))?;
     parse(&text, &base, &name)
+}
+
+/// The small files read from orchard's builds (platform indexes, the
+/// receipts of single files), kept by build for offline:
+/// `orchard-builds/<build>/<file>`.
+const KEPT: &str = "orchard-builds";
+/// How many builds' small files stay.
+const KEEP_BUILDS: usize = 3;
+
+/// The build's small file `file`: fetched now, and kept; where orchard's
+/// releases can't be reached, the copy kept from before.
+fn kept(cache: &Path, build: &str, file: &str, fetch: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let dir = cache.join(KEPT).join(build);
+    let path = dir.join(file);
+    match fetch() {
+        Ok(bytes) => {
+            let temp = dir.join(format!(".{file}.{}", std::process::id()));
+            let wrote = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&temp, &bytes)).and_then(|()| std::fs::rename(&temp, &path));
+            if wrote.is_ok() {
+                prune(&cache.join(KEPT), build);
+            }
+            Ok(bytes)
+        }
+        Err(error) if error.code == Code::Network => match std::fs::read(&path) {
+            Ok(bytes) => {
+                // The newest dev build's line said which build is used.
+                if build == "latest" {
+                    eprintln!("orchard's newest release can't be reached ({}); using its {file} fetched before", error.message);
+                }
+                Ok(bytes)
+            }
+            Err(_) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+/// Keeps the newest few builds' small files, `build`'s among them.
+fn prune(root: &Path, build: &str) {
+    let Ok(items) = std::fs::read_dir(root) else { return };
+    let mut old: Vec<_> = items
+        .flatten()
+        .filter(|i| i.file_name() != build && i.path().is_dir())
+        .map(|i| (i.metadata().and_then(|m| m.modified()).ok(), i.path()))
+        .collect();
+    old.sort();
+    let extra = old.len().saturating_sub(KEEP_BUILDS - 1);
+    for (_, path) in old.into_iter().take(extra) {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
 
 /// A platform index (`orchard.platforms`, schema 1), its files below `base`.
@@ -117,18 +163,25 @@ pub fn parse(text: &str, base: &str, name: &str) -> Result<Build> {
 }
 
 /// One more file of the build, by its name there, with the hash its
-/// SHA256SUMS lists (the iBSS route's m1n1-idevice.macho).
-pub fn published(orchard: &Orchard, file: &str) -> Result<Receipt> {
-    let (base, name) = base(orchard)?;
-    let sums = get(&format!("{base}SHA256SUMS"), 1 << 20)?;
-    let sums = String::from_utf8(sums).map_err(|_| Error::new(Code::Format, "SHA256SUMS is not UTF-8"))?;
-    let sha256 = sums
-        .lines()
-        .find_map(|l| l.split_once("  ").filter(|(_, n)| n.trim_start_matches("./") == file).map(|(h, _)| h.to_owned()))
-        .ok_or_else(|| Error::new(Code::NotFound, format!("Orchard {name} has no {file}")))?;
-    let url = format!("{base}{file}");
-    let bytes = Http::probe(&url, TIMEOUT)?.size();
-    Ok(Receipt { url, bytes, sha256, expanded_bytes: None })
+/// SHA256SUMS lists (the iBSS route's m1n1-idevice.macho). Kept by build:
+/// offline, the receipt read before, for the file the cache holds.
+pub fn published(cache: &Path, orchard: &Orchard, file: &str) -> Result<Receipt> {
+    let (base, name) = base(cache, orchard)?;
+    let receipt = kept(cache, &name, &format!("{file}.receipt.json"), || {
+        let sums = get(&format!("{base}SHA256SUMS"), 1 << 20)?;
+        let sums = String::from_utf8(sums).map_err(|_| Error::new(Code::Format, "SHA256SUMS is not UTF-8"))?;
+        let sha256 = sums
+            .lines()
+            .find_map(|l| l.split_once("  ").filter(|(_, n)| n.trim_start_matches("./") == file).map(|(h, _)| h.to_owned()))
+            .ok_or_else(|| Error::new(Code::NotFound, format!("Orchard {name} has no {file}")))?;
+        let url = format!("{base}{file}");
+        let bytes = Http::probe(&url, TIMEOUT)?.size();
+        Ok(serde_json::to_vec(&serde_json::json!({"url": url, "bytes": bytes, "sha256": sha256})).expect("serializes"))
+    })?;
+    let v: serde_json::Value = serde_json::from_slice(&receipt).map_err(|e| Error::new(Code::Format, e.to_string()))?;
+    let field = |k: &str| v[k].as_str().map(str::to_owned).ok_or_else(|| Error::new(Code::Format, format!("a kept receipt has no {k}")));
+    let bytes = v["bytes"].as_u64().ok_or_else(|| Error::new(Code::Format, "a kept receipt has no size"))?;
+    Ok(Receipt { url: field("url")?, bytes, sha256: field("sha256")?, expanded_bytes: None })
 }
 
 #[cfg(test)]
@@ -187,8 +240,29 @@ mod tests {
     #[ignore]
     fn the_published_builds_have_indexes() {
         for orchard in [Orchard::Latest, Orchard::Dev] {
-            let b = build(&orchard, false).unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let b = build(cache.path(), &orchard, false).unwrap();
             assert!(!b.platforms.is_empty(), "{}", b.name);
         }
+    }
+
+    #[test]
+    fn a_builds_small_files_are_kept_for_offline() {
+        let cache = tempfile::tempdir().unwrap();
+        let offline = || Err(Error::new(Code::Network, "no route to host"));
+        assert_eq!(kept(cache.path(), "dev-1", "platforms.toml", offline).unwrap_err().code, Code::Network);
+        assert_eq!(kept(cache.path(), "dev-1", "platforms.toml", || Ok(b"one".to_vec())).unwrap(), b"one");
+        assert_eq!(kept(cache.path(), "dev-1", "platforms.toml", offline).unwrap(), b"one");
+        // Another failure is not covered by the copy.
+        let e = kept(cache.path(), "dev-1", "platforms.toml", || Err(Error::new(Code::NotFound, "gone"))).unwrap_err();
+        assert_eq!(e.code, Code::NotFound);
+        // Only the newest few builds' files stay.
+        for n in 2..=5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            kept(cache.path(), &format!("dev-{n}"), "platforms.toml", || Ok(b"x".to_vec())).unwrap();
+        }
+        let mut left: Vec<String> = std::fs::read_dir(cache.path().join(KEPT)).unwrap().map(|i| i.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["dev-3", "dev-4", "dev-5"]);
     }
 }

@@ -43,6 +43,15 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- `orchard launch` (every route), `orchard install` and the installer and
+  launcher windows start a device with orchard's newest dev build every
+  time: they ask for it first (one small request; without a network they
+  go on after about a second) and, when it is newer than the copy kept,
+  download its Pongo, m1n1 and board data before using them. A fix published since the
+  last start (such as a new m1n1) no longer waits for `orchard data update`
+  or a second start. Without a network, the copy that worked last is used,
+  with one line naming its build; a download that breaks off keeps that
+  copy whole.
 - An install into a disk file (`--disk`) goes only into that file: when the
   install system reads the device's own storage instead (its install tools
   predate installs into a disk file), the installer stops before planning
