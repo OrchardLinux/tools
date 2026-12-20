@@ -4,10 +4,12 @@
 //!
 //! Every packet starts with a mux header, all fields big-endian:
 //! protocol (u32), length of the whole packet (u32), and from protocol
-//! version 2 on also a magic 0xfeedface (u32), the sender's packet
-//! counter and the last counter it saw from the other side (u16 each):
-//! 8 bytes before version 2, 16 bytes after. The version exchange itself
-//! uses the 8-byte form. TCP packets carry a plain 20-byte TCP header
+//! version 2 on also a magic (u32), the sender's packet counter and the
+//! last counter it saw from the other side (u16 each): 8 bytes before
+//! version 2, 16 bytes after. The host sends the magic 0xfeedface; what a
+//! device sends there differs (iOS 13.3 on an iPhone 7 Plus: 0xfaceface,
+//! #395), and usbmuxd never reads it, so neither do we. The version
+//! exchange itself uses the 8-byte form. TCP packets carry a plain 20-byte TCP header
 //! (no options, no checksum) after the mux header.
 use std::io;
 
@@ -88,6 +90,7 @@ fn bad(what: &str) -> io::Error {
 
 /// One whole packet, read with the header form of `version`. A version
 /// packet always has the 8-byte form (the device answers the host's in it).
+/// The magic isn't checked, as usbmuxd doesn't: devices differ in it.
 pub fn decode(version: u32, packet: &[u8]) -> io::Result<Packet> {
     if packet.len() < 8 {
         return Err(bad("packet shorter than its header"));
@@ -102,14 +105,7 @@ pub fn decode(version: u32, packet: &[u8]) -> io::Result<Packet> {
     if packet.len() < header {
         return Err(bad("packet shorter than its header"));
     }
-    let seq = if version >= 2 {
-        if be32(&packet[8..]) != MAGIC {
-            return Err(bad("packet without the 0xfeedface magic"));
-        }
-        Some((be16(&packet[12..]), be16(&packet[14..])))
-    } else {
-        None
-    };
+    let seq = (version >= 2).then(|| (be16(&packet[12..]), be16(&packet[14..])));
     Ok(Packet { protocol, seq, body: packet[header..].to_vec() })
 }
 
@@ -233,10 +229,28 @@ mod tests {
         let p = encode(2, SETUP, (0, 0xffff), &[7]);
         assert_eq!(p, [0, 0, 0, 2, 0, 0, 0, 17, 0xfe, 0xed, 0xfa, 0xce, 0, 0, 0xff, 0xff, 7]);
         assert_eq!(decode(2, &p).unwrap().seq, Some((0, 0xffff)));
-        let mut wrong = p.clone();
-        wrong[8] = 0;
-        assert!(decode(2, &wrong).is_err());
         assert!(decode(2, &p[..16]).is_err(), "length mismatch");
+    }
+
+    #[test]
+    fn the_devices_magic_is_not_checked() {
+        // A SYN|ACK from lockdownd's port shaped like the 36-byte reply an
+        // iPhone 7 Plus on iOS 13.3 sent (#395): 16-byte mux header with
+        // 0xfaceface, 20-byte TCP header.
+        let p = [
+            0, 0, 0, 6, 0, 0, 0, 36, 0xfa, 0xce, 0xfa, 0xce, 0, 3, 0, 1, // mux
+            0xf2, 0x7e, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x50, SYN | ACK, 0, 1, 0, 0, 0, 0, // TCP
+        ];
+        let back = decode(2, &p).unwrap();
+        assert_eq!(back.protocol, TCP);
+        assert_eq!(back.seq, Some((3, 1)));
+        let (t, payload) = Tcp::decode(&back.body).unwrap();
+        assert_eq!(t, Tcp { sport: 62078, dport: 1, seq: 0, ack: 1, flags: SYN | ACK, window: 1 });
+        assert!(payload.is_empty());
+        // Nor any other value: usbmuxd ignores the field.
+        let mut zero = p;
+        zero[8..12].fill(0);
+        assert_eq!(decode(2, &zero).unwrap(), back);
     }
 
     #[test]
