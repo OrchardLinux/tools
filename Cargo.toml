@@ -10,6 +10,7 @@ members = [
     "crates/cli",
     "crates/flow",
     "crates/runtime",
+    "crates/usbmux-direct",
     "crates/inapp",
     "crates/app",
     "crates/version",
@@ -17,7 +18,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.4.20"
+version = "0.4.21"
 edition = "2021"
 license = "GPL-2.0-or-later"
 publish = false
@@ -31,6 +32,7 @@ orchard-device = { path = "crates/device" }
 orchard-build = { path = "crates/build" }
 orchard-remote = { path = "crates/remote" }
 orchard-version = { path = "crates/version" }
+orchard-usbmux-direct = { path = "crates/usbmux-direct" }
 clap = { version = "4", features = ["derive", "env"] }
 nusb = "0.2"
 unicode-width = "0.2"
@@ -53,11 +55,13 @@ gpui_media = { path = "vendor/gpui_media" }
 # libc dropped ENOATTR on Linux; zed-async-tar still pins xattr 0.2 (vendor/xattr).
 xattr = { path = "vendor/xattr" }
 
-# A small shipped binary: size over speed, one codegen unit, whole-program
-# optimisation, no unwinding tables, no symbols.
+# A small shipped binary, built quickly: size over speed, thin cross-crate
+# optimisation over 16 parallel codegen units (a fraction of fat LTO's
+# single-threaded build time on CI's runners), no unwinding tables, no
+# symbols.
 [profile.release]
 opt-level = "z"
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = true

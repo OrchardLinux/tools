@@ -22,8 +22,26 @@ static RUNNER: Mutex<()> = Mutex::new(());
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Ends the tool that runs now, if one does; its caller gets "tool stopped".
-pub(super) fn stop() {
+/// Whether one ran.
+pub(super) fn stop() -> bool {
     STOPPED.store(true, Ordering::SeqCst);
+    running()
+}
+
+/// [`stop`], then waits, for `limit` at most, until the tool and what it
+/// started are gone: for a program that quits right after.
+pub(super) fn stop_and_wait(limit: Duration) -> bool {
+    let ran = stop();
+    let deadline = Instant::now() + limit;
+    while running() && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    ran
+}
+
+/// Whether a tool runs now: its runner holds the lock.
+fn running() -> bool {
+    matches!(RUNNER.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 /// The signal that arrived while a tool ran, or 0.
@@ -192,9 +210,28 @@ fn stage(tool: &Tool<'_>, dir: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// Whether a line could carry a secret value: a run of 8 or more hex
+/// digits with a digit in it.
+fn secret_like(line: &str) -> bool {
+    let (mut run, mut digit) = (0, false);
+    for c in line.chars() {
+        if c.is_ascii_hexdigit() {
+            run += 1;
+            digit |= c.is_ascii_digit();
+            if run >= 8 && digit {
+                return true;
+            }
+        } else {
+            (run, digit) = (0, false);
+        }
+    }
+    false
+}
+
 /// Fixed-size secret reply over a private socket, never a file or a log.
 /// With `diagnostics`, what the tool says on stderr goes into the run log
-/// as it is said: only for a run that handles no secret.
+/// as it is said; without (a run that handles secrets), only its lines
+/// that carry no hex value.
 pub(super) fn reply(
     tool: &Tool<'_>,
     timeout: Duration,
@@ -209,25 +246,31 @@ pub(super) fn reply(
     let (reader, writer) = UnixStream::pair()?;
     reader.set_read_timeout(Some(Duration::from_secs(1)))?;
     command.stdout(Stdio::from(OwnedFd::from(writer)));
-    let said = match diagnostics {
-        true => {
-            let (said, says) = UnixStream::pair()?;
-            command.stderr(Stdio::from(OwnedFd::from(says)));
-            let name = tool.name.to_owned();
-            Some(std::thread::spawn(move || {
-                use std::io::BufRead;
-                let mut reader = std::io::BufReader::new(said);
-                let mut bytes = Vec::new();
-                while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
-                    orchard_cache::runlog::line(&name, &String::from_utf8_lossy(&bytes));
-                    bytes.clear();
+    // What the tool says goes into the run log. A run that handles secrets
+    // (`diagnostics` false) keeps only lines without a run of hex digits,
+    // where a key could be: its errors stay readable, its values don't.
+    let said = {
+        let (said, says) = UnixStream::pair()?;
+        command.stderr(Stdio::from(OwnedFd::from(says)));
+        let name = tool.name.to_owned();
+        Some(std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(said);
+            let mut bytes = Vec::new();
+            let mut withheld = 0;
+            while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&bytes);
+                if diagnostics || !secret_like(&line) {
+                    orchard_cache::runlog::line(&name, &line);
+                } else {
+                    withheld += 1;
                 }
-            }))
-        }
-        false => {
-            command.stderr(Stdio::null());
-            None
-        }
+                bytes.clear();
+            }
+            if withheld > 0 {
+                orchard_cache::runlog::line(&name, &format!("({withheld} lines with hex values withheld)"));
+            }
+        }))
     };
     inherit(&mut command)?;
     orchard_cache::runlog::line("orchard", &format!("Starting {}, limit {:.0} s", tool.name, timeout.as_secs_f64()));
@@ -279,7 +322,7 @@ mod tests {
         let log = orchard_cache::runlog::start_at(&log, "test").unwrap().to_owned();
         let tool = |name| Tool {
             name,
-            executable: b"#!/bin/sh\nprintf reply\necho \"said by $0\" >&2\n",
+            executable: b"#!/bin/sh\nprintf reply\necho \"said by the tool\" >&2\necho \"key 0123456789abcdef\" >&2\n",
             args: &[],
             files: &[],
             dir: dir.path(),
@@ -287,8 +330,13 @@ mod tests {
         reply(&tool("quiet-fixture"), LIMIT, 5, false, &|_| Ok(())).unwrap();
         reply(&tool("loud-fixture"), LIMIT, 5, true, &|_| Ok(())).unwrap();
         let text = std::fs::read_to_string(log).unwrap();
-        assert!(text.lines().any(|l| l.contains("] [loud-fixture] said by ")), "{text}");
-        assert!(!text.contains("[quiet-fixture]"), "{text}");
+        assert!(text.lines().any(|l| l.contains("] [loud-fixture] said by the tool")), "{text}");
+        assert!(text.contains("] [loud-fixture] key 0123456789abcdef"), "{text}");
+        // A run with secrets: its words stay, a hex value doesn't.
+        assert!(text.contains("] [quiet-fixture] said by the tool"), "{text}");
+        assert!(!text.contains("[quiet-fixture] key"), "{text}");
+        assert!(text.contains("] [quiet-fixture] (1 lines with hex values withheld)"), "{text}");
+        assert!(secret_like("iv 3f2a9c81") && !secret_like("attempts 1472 of 20500") && !secret_like("deadbeef"));
         assert!(text.contains("] [orchard] Starting loud-fixture, limit 2 s"), "{text}");
     }
 
@@ -401,6 +449,35 @@ mod tests {
         let error = run(&mut sh("sleep 10", &[]), Duration::from_millis(80)).unwrap_err();
         assert_eq!(error.code, Code::Timeout);
         assert!(started.elapsed() < LIMIT);
+    }
+
+    /// A start the flow gave up (orchard#943): stop ends the tool that runs
+    /// and what it started at once, long before its limit, and the wait
+    /// returns once they are gone.
+    #[test]
+    fn a_stopped_tool_ends_with_what_it_started_well_before_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, survived) = (dir.path().join("ready"), dir.path().join("survived"));
+        let script = "(sleep 0.5; touch \"$2\") & touch \"$1\"; wait";
+        let mut command = sh(script, &[&ready, &survived]);
+        let runner = std::thread::spawn(move || {
+            let started = Instant::now();
+            (run(&mut command, Duration::from_secs(30)), started.elapsed())
+        });
+        // Only this test's tool runs while it is ready: the next runner
+        // clears the stop before it starts.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the tool never started");
+            std::thread::sleep(POLL);
+        }
+        assert!(stop_and_wait(LIMIT), "a tool was running");
+        let (result, took) = runner.join().unwrap();
+        let error = result.unwrap_err();
+        assert_eq!((error.code, error.message.as_str()), (Code::Io, "tool stopped"));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!survived.exists(), "a descendant survived the stop");
     }
 
     #[test]

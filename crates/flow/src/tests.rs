@@ -693,12 +693,12 @@ fn a_round_that_begins_in_the_install_system_waits_for_the_users_restart() {
     assert!(matches!(s, State::DfuAgain { why: Again::Retry, seen: Some(UsbMode::Install), .. }));
     assert!(rules::user_restarts(UsbMode::Install) && !rules::user_restarts(UsbMode::Normal));
     // iPadOS comes up: Start sends it into recovery mode (nothing before),
-    // and the guided run begins there with that same press.
+    // and the guided run waits there for Start again.
     let (s, e) = update(app, s, seen(on(ipad6(), "16.5"), UsbMode::Normal));
     assert!(e.is_empty() && matches!(s, State::DfuAgain { awaits_start: true, .. }), "{e:?}");
     let (s, e) = update(app, s, Event::Continue);
     assert_eq!(e, vec![Effect::EnterRecovery(ipad6().id)]);
-    assert_eq!(phase(&update(app, s, recovery(ipad6())).0), Some(recovery::Phase::GetReady));
+    assert_eq!(phase(&update(app, s, recovery(ipad6())).0), Some(recovery::Phase::ready()));
     // The same for storage that isn't prepared.
     let (s, e) = update_with(app, &ctx, State::NotPrepared { device: ipad6(), env: None }, Event::Continue);
     assert!(e.is_empty() && matches!(s, State::DfuAgain { why: Again::Split, .. }));
@@ -1052,6 +1052,33 @@ fn launcher_goes_on_from_a_device_left_in_pongo() {
     let stop = Options { stop_in_dfu: true, ..Options::default() };
     assert_eq!(found(App::Launcher, &stop, &ipad6(), UsbMode::Pongo, false).next, Next::RestartNormally);
     assert!(!found(App::Installer, &Options::default(), &ipad6(), UsbMode::Pongo, false).can_continue);
+}
+
+/// A device waiting in m1n1's proxy: the command line's installer
+/// (Options::from_proxy, which SetOptions keeps) installs from there, as
+/// from pwned DFU mode, with no DFU round; making room first restarts it.
+/// The installer app, and a 32-bit board, still ask for the restart.
+#[test]
+fn the_command_line_installs_from_a_device_waiting_in_m1n1() {
+    use rules::{found, Next, OptionsFor};
+    let app = App::Installer;
+    let proxy = Options { from_proxy: true, ..Options::default() };
+    let f = found(app, &proxy, &ipad6(), UsbMode::M1n1, false);
+    assert_eq!((f.next, f.can_continue, f.can_make_room, f.options, f.board_notice), (Next::Install, true, true, Some(OptionsFor::Start), false));
+    assert_eq!(found(app, &Options::default(), &ipad6(), UsbMode::M1n1, false).next, Next::RestartNormally);
+    assert_eq!(found(app, &proxy, &Device { arm: true, ..ipad6() }, UsbMode::M1n1, false).next, Next::RestartNormally);
+    assert_eq!(found(App::Launcher, &proxy, &ipad6(), UsbMode::M1n1, false).next, Next::RestartNormally);
+
+    let mut flow = Flow::new();
+    flow.options.from_proxy = true;
+    let (flow, _) = steps_in(app, flow, vec![seen(ipad6(), UsbMode::M1n1), Event::SetOptions(Options::default())]);
+    assert!(flow.options.from_proxy);
+    let (next, e) = step(app, flow.clone(), Event::Continue);
+    assert_eq!(e, vec![Effect::BootInstallEnv(ipad6().id)]);
+    assert!(matches!(next.state, State::CreateAccount { .. }), "{:?}", next.state);
+    let (next, e) = step(app, flow, Event::MakeRoom);
+    assert!(e.is_empty(), "{e:?}");
+    assert!(matches!(next.state, State::Found { mode: UsbMode::M1n1, restart: true, .. }), "{:?}", next.state);
 }
 
 #[test]
@@ -3031,6 +3058,33 @@ fn a_program_using_the_device_is_kept_until_it_lets_go() {
     assert_eq!(flow.used_by, None);
 }
 
+#[test]
+fn usbmuxd_not_answering_is_said_until_it_answers() {
+    let stopped = Usbmuxd { installed: true, command: Some("sudo systemctl restart usbmuxd".into()) };
+    let (flow, effects) = step(App::Installer, Flow::new(), Event::Usbmuxd(Some(stopped.clone())));
+    assert_eq!(flow.usbmuxd, Some(stopped.clone()));
+    assert!(effects.is_empty());
+    assert_eq!(stopped.text().0, "usbmuxd isn't running");
+    assert!(stopped.text().1.ends_with("Run this in a terminal: sudo systemctl restart usbmuxd"));
+    let missing = Usbmuxd { installed: false, command: None };
+    assert_eq!(missing.text().0, "usbmuxd isn't installed");
+    assert!(missing.text().1.ends_with("Install the usbmuxd package for this computer."));
+    // The button: one start at a time; a failure says why; answering ends it.
+    let (flow, effects) = step(App::Installer, flow, Event::FixUsbmuxd);
+    assert_eq!(effects, vec![Effect::FixUsbmuxd]);
+    assert_eq!(flow.usbmuxd_fix, Some(UsbmuxdFix::Running));
+    let (flow, effects) = step(App::Installer, flow, Event::FixUsbmuxd);
+    assert!(effects.is_empty(), "already running");
+    let (flow, _) = step(App::Installer, flow, Event::UsbmuxdFixFailed("cancelled".into()));
+    assert_eq!(flow.usbmuxd_fix, Some(UsbmuxdFix::Failed("cancelled".into())));
+    let (flow, _) = step(App::Installer, flow, Event::Usbmuxd(None));
+    assert_eq!(flow.usbmuxd, None);
+    assert_eq!(flow.usbmuxd_fix, None);
+    // Nothing to start: the button does nothing.
+    let (_, effects) = step(App::Installer, flow, Event::FixUsbmuxd);
+    assert!(effects.is_empty());
+}
+
 // ---- A system without a version for every board ----
 
 /// Fedora as orchard's list has it: aarch64 only, with its reason.
@@ -3423,10 +3477,10 @@ fn the_command_line_waits_for_enter_before_every_restart_into_recovery_mode() {
 }
 
 #[test]
-fn one_start_in_ios_restarts_into_recovery_mode_and_runs_the_guided_hold() {
+fn start_in_ios_restarts_into_recovery_mode_and_the_guided_hold_waits_for_start_again() {
     // After a start that didn't work the round waits in iOS for Start: that
-    // one press sends it into recovery mode and, once it is there, begins
-    // the guided run (no second Start).
+    // press sends it into recovery mode, where the guided run waits for
+    // Start again, so its steps can be read before anything counts down.
     let app = App::Installer;
     let ipad = on(ipad6(), "16.5");
     let ios = Ctx { at: Some(UsbMode::Normal), ..Ctx::default() };
@@ -3435,14 +3489,18 @@ fn one_start_in_ios_restarts_into_recovery_mode_and_runs_the_guided_hold() {
     let (s, e) = update_with(app, &ios, s, Event::Continue);
     assert_eq!(e, vec![Effect::EnterRecovery(ipad.id.clone())]);
     assert!(matches!(s, State::DfuAgain { started: true, .. }));
-    // On its way: off USB, then in recovery mode, where the run is already
-    // getting ready (auto-boot set first, as after Start there).
+    // On its way: off USB, then in recovery mode, where the steps wait
+    // (auto-boot set first, as for any device seen there): nothing counts
+    // down before Start.
     let (s, _) = update(app, s, Event::Detached { id: ipad.id.clone() });
     assert!(matches!(s, State::DfuAgain { started: true, .. }), "kept off USB");
     let (s, e) = update(app, s, recovery(ipad6()));
     assert_eq!(e, vec![Effect::PrepareRecovery(ipad.id.clone())]);
-    assert_eq!(phase(&s), Some(recovery::Phase::GetReady));
+    assert_eq!(phase(&s), Some(recovery::Phase::ready()));
     assert!(matches!(s, State::DfuAgain { started: false, .. }));
+    let (s, e) = update(app, s, Event::Continue);
+    assert_eq!(e, vec![Effect::PrepareRecovery(ipad.id.clone())]);
+    assert_eq!(phase(&s), Some(recovery::Phase::GetReady));
     // The hold follows on its timer, and the restart from recovery mode.
     let (s, _) = update(app, s, Event::Timeout);
     assert_eq!(phase(&s), Some(recovery::Phase::Hold));
@@ -3541,4 +3599,45 @@ fn a11_with_passcode_prefers_dopamine_and_blocks_palera1n_before_dfu() {
     assert_eq!(in_dfu.state.device().and_then(|d| d.passcode), Some(true));
     let (cleared, _) = step(App::Installer, in_dfu, seen(no_passcode, UsbMode::Normal));
     assert_eq!(cleared.state.device().and_then(|d| d.passcode), Some(false));
+}
+
+/// orchard#943: the launch gave up (the iPad came back running iPadOS while
+/// gaster still ran) and the flow went on to DFU mode again. Every step
+/// that leaves a start under way says so, in both apps, so the driver ends
+/// the tool still running for it; a step into a start, or one that stays
+/// in it, does not.
+#[test]
+fn leaving_a_start_under_way_is_seen_in_both_apps() {
+    let app = App::Launcher;
+    let (flow, _) = step(app, Flow::new(), dfu(ipad6()));
+    let (launching, effects) = step(app, flow.clone(), Event::Continue);
+    assert!(matches!(launching.state, State::Launching { .. }) && matches!(effects[..], [Effect::ListEntries(_)]), "{effects:?}");
+    assert!(launching.start_under_way() && !launching.left_start(&flow));
+    // Still launching: a new attempt and the device dropping off USB.
+    let (attempt, _) = step(app, launching.clone(), Event::StartAttempt(2));
+    assert!(!attempt.left_start(&launching));
+    let (gone, _) = step(app, launching.clone(), Event::Detached { id: ipad6().id });
+    assert!(matches!(gone.state, State::Launching { .. }) && !gone.left_start(&launching), "{:?}", gone.state);
+    // As in the report: back in iPadOS, DFU mode again.
+    let (again, _) = step(app, launching.clone(), seen(ipad6(), UsbMode::Normal));
+    assert!(matches!(again.state, State::DfuAgain { .. }), "{:?}", again.state);
+    assert!(again.left_start(&launching));
+    // Into the start again from there is no leaving.
+    let (relaunch, _) = step(app, again.clone(), dfu(ipad6()));
+    assert!(matches!(relaunch.state, State::Launching { .. }) && !relaunch.left_start(&again));
+    // The start failing, and going on to the entries, leave it too.
+    let (failed, _) = step(app, launching.clone(), Event::ChainFailed("gaster: tool time limit is up".into()));
+    assert!(failed.left_start(&launching));
+    let (listed, _) = step(app, launching.clone(), Event::EntriesListed(vec![entry("a", "Omarchy A", true), entry("b", "B", false)]));
+    assert!(matches!(listed.state, State::ChooseEntry { .. }) && listed.left_start(&launching), "{:?}", listed.state);
+    // The installer's start of its install system, given up the same way.
+    let ipad = on(ipad6(), "16.5");
+    let mut waiting = Flow::new();
+    waiting.state = State::CreateAccount { device: ipad.clone(), account: Account::default(), env: None, erase_approved: false, slow: false };
+    let (gave_up, _) = step(App::Installer, waiting.clone(), Event::ChainFailed("it restarted".into()));
+    assert!(matches!(gave_up.state, State::DfuAgain { .. }) && gave_up.left_start(&waiting), "{:?}", gave_up.state);
+    let mut ipados = Flow::new();
+    ipados.state = State::WaitingForIpados { device: ipad, slow: false };
+    let (gave_up, _) = step(App::Installer, ipados.clone(), Event::ChainFailed("it restarted".into()));
+    assert!(gave_up.left_start(&ipados));
 }

@@ -8,9 +8,9 @@ features.
 
 - `--data DIR` or `ORCHARD_DATA` uses a directory as it is: an orchard
   checkout, or anything with `devices/` in it.
-- Without it, a copy of orchard's main branch in the cache
-  (`data/current`), fetched the first time it is needed and then used as it
-  is, however old. `orchard data update` fetches it again.
+- Without it, orchard's main branch as it is now: every command asks
+  whether main changed and fetches it when it did (`data/current` in the
+  cache). Without a network the copy fetched last is used.
 
 `install` and `launch` differ: without `--data` they use the board data of
 orchard's newest release, with its Pongo and m1n1. `build` takes its
@@ -18,7 +18,7 @@ recipes from the newest dev build ([build.md](build.md#recipes)).
 
 ```sh
 orchard data            # where the data comes from: main at which commit, or local
-orchard data update     # fetch main now
+orchard data update     # fetch main and the newest dev build's recipes now
 ```
 
 `data` also names the loaders that are current: the m1n1, Pongo and

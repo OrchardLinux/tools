@@ -3,8 +3,9 @@
 //!
 //! The dev build's source is the state its published kernels, m1n1 and tools
 //! were built from, so a build from it finds them by key instead of
-//! compiling. A copy that is there is used as it is; [`update`] fetches the
-//! newest.
+//! compiling. Every build takes the newest dev build's; the copy fetched
+//! last stands in only where orchard's releases can't be reached (offline),
+//! with what was fetched and built for it.
 use crate::{published, read_text, write_text, RELEASES};
 use orchard_cache::component::Components;
 use orchard_cache::store::Store;
@@ -34,13 +35,30 @@ pub fn existing(store: &Store) -> Option<PathBuf> {
     path.join("kernel/build").is_file().then_some(path)
 }
 
-/// The recipes to build from: `explicit`, else the copy in the cache,
-/// fetched when there is none yet.
+/// The recipes to build from: `explicit`, else the newest dev build's
+/// (fetched when it is new). Where orchard's releases can't be reached, the
+/// copy fetched last, whose kernel, m1n1 and tools the cache holds by their
+/// keys: a build that worked once works again offline.
 pub fn resolve(explicit: Option<&Path>, store: &Store, say: &dyn Fn(&str)) -> Result<PathBuf> {
-    match (explicit, existing(store)) {
-        (Some(path), _) => Ok(path.to_owned()),
-        (None, Some(path)) => Ok(path),
-        (None, None) => update(store, say),
+    if let Some(path) = explicit {
+        return Ok(path.to_owned());
+    }
+    offline(update(store, say), || existing(store), say)
+}
+
+/// The newest copy where it was fetched; where only the network failed,
+/// the copy fetched last, said; else the error.
+fn offline(newest: Result<PathBuf>, last: impl FnOnce() -> Option<PathBuf>, say: &dyn Fn(&str)) -> Result<PathBuf> {
+    match newest {
+        Err(error) if error.code == Code::Network => match last() {
+            Some(path) => {
+                let tag = record(&path).and_then(|r| r["tag"].as_str().map(str::to_owned)).unwrap_or_default();
+                say(&format!("orchard's newest dev build can't be reached ({}); using the recipes of {tag}, fetched before", error.message));
+                Ok(path)
+            }
+            None => Err(error),
+        },
+        newest => newest,
     }
 }
 
@@ -52,7 +70,7 @@ pub fn record(root: &Path) -> Option<Value> {
 /// Makes the newest dev build's source the copy in use.
 pub fn update(store: &Store, say: &dyn Fn(&str)) -> Result<PathBuf> {
     let pointer =
-        published::fetch(&format!("{RELEASES}/dev/latest.json"), 64 << 10).map_err(|e| {
+        published::fetch_pointer(&format!("{RELEASES}/dev/latest.json")).map_err(|e| {
             e.context("orchard's newest dev build")
                 .hint("connect to the network once, or point --data at an orchard checkout")
         })?;
@@ -186,4 +204,30 @@ fn download(url: &str, to: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a failed network brings the copy fetched last in, and it says
+    /// so; anything else that fails stays a failure.
+    #[test]
+    fn the_copy_fetched_last_stands_in_only_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = dir.path().join("dev-1");
+        std::fs::create_dir_all(&last).unwrap();
+        write_text(&last.join(RECORD), r#"{"tag": "dev-1"}"#).unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let newest = dir.path().join("dev-2");
+        assert_eq!(offline(Ok(newest.clone()), || Some(last.clone()), &say).unwrap(), newest);
+        assert!(said.borrow().is_empty());
+        let down = || Err(Error::new(Code::Network, "no route to host"));
+        assert_eq!(offline(down(), || Some(last.clone()), &say).unwrap(), last);
+        assert!(said.borrow()[0].contains("dev-1"), "{:?}", said.borrow());
+        assert_eq!(offline(down(), || None, &say).unwrap_err().code, Code::Network);
+        let broken = Err(Error::new(Code::Format, "the dev pointer names no build"));
+        assert_eq!(offline(broken, || Some(last.clone()), &say).unwrap_err().code, Code::Format);
+    }
 }

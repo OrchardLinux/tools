@@ -18,16 +18,16 @@ to its program; on Linux with a display, the program is `~/.local/bin/orchard`,
 with a desktop entry and icons in `~/.local/share`. `sh -s -- --cli`, and
 Linux without a display, install `orchard`, the command line on its own,
 into `~/.local/bin` instead (`ORCHARD_BIN` names another directory). It
-takes the files for this computer from the latest release (`sh -s --
---dev`: the newest build of main that passed its tests), checks them
+takes the files for this computer from the latest release, checks them
 against the published checksums, and replaces an older install in one step.
 What the earlier installers left (`Orchard Installer.app`, a stamped
 `Install <system>.app`, `orchard-launcher`) is removed. `--system NAME
 [--channel stable|edge]` then installs that system: in the window, or with
 `--cli` in the terminal (`orchard install NAME`); a distribution's own
 install.sh passes it. On
-Linux it then runs `orchard setup --ask usbmuxd`: what installing on a device
-needs from this computer, installed with the system's package manager (apt,
+Linux it then runs `orchard setup --ask`: what installing on a device
+needs from this computer (usbmuxd is not among it: without it Orchard talks
+to devices running iOS itself), installed with the system's package manager (apt,
 dnf, pacman, zypper, apk or xbps) only after you say yes; without a terminal
 it says the command instead. `orchard update` follows releases the same way
 (`--dev`: main), and replaces what it runs in: the whole `Orchard.app`,

@@ -314,6 +314,13 @@ impl Report for Installed {
 
 /// stdin and stdout piped to `port` on the device `udid`, until either side
 /// closes: what `ssh` runs as its ProxyCommand to reach a device over the cable.
+/// `orchard usbmuxd`: orchard's own usbmux server (Linux without
+/// usbmuxd), which orchard starts detached itself; nothing on stdout.
+pub fn usbmuxd() -> Result<Output> {
+    orchard_runtime::usbmux::serve_own()?;
+    std::process::exit(0)
+}
+
 pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
     orchard_runtime::usbmux::proxy(port, udid)?;
     std::process::exit(0)
@@ -413,6 +420,11 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
     };
     let board = catalog.board(&device.board)?;
     let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+    // From here on the lines name the device as it is: an iPad with iPadOS,
+    // an iPhone or iPod touch with iOS, an Apple TV with tvOS. They are
+    // written for an iPad (orchard_flow::for_device).
+    orchard_flow::set_device_model(device.model);
+    let named = orchard_flow::for_device;
 
     let (events, heard) = std::sync::mpsc::channel();
     let logs = store.dir().join("logs");
@@ -427,7 +439,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         std::thread::sleep(Duration::from_secs(3));
         let _ = jobs.send(Job::Restart(done));
         let _ = answered.recv_timeout(Duration::from_secs(20));
-        why.hint(format!("the device restarts into iOS; the ramdisk's log is {}", log.display()))
+        why.hint(format!("{}; the ramdisk's log is {}", named("your iPad restarts into iPadOS"), log.display()))
     };
     let mut asked = false;
     let mut warned = false;
@@ -440,11 +452,18 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             1 if !warned => {
                 warned = true;
                 eprintln!();
-                say("The storage is being resized. Press Ctrl-C again to quit; the resize goes on on the device either way.");
+                say(named("iPadOS is being resized. Press Ctrl-C again to cancel the resize and end orchard resize: iPadOS is put back as it was, and your iPad restarts."));
             }
             1 => {}
+            // The second press cancels: APFS gives the shrink up and puts
+            // the container back, and the device restarts into iOS.
             _ => {
-                return Err(Error::new(Code::Refused, "stopped watching; the resize goes on on the device").hint("run orchard resize --ramdisk again to see how it ends"));
+                say("Cancelling the resize");
+                return match orchard_runtime::ramdisk_access::cancel(socket, executor.cache(), &device.id.0, Duration::from_secs(90)) {
+                    Ok(true) => Err(Error::new(Code::Refused, named("the resize was cancelled: iPadOS is as it was, and your iPad restarts"))),
+                    Ok(false) => Err(Error::new(Code::NoDevice, named("your iPad wasn't found to cancel the resize: it goes on by itself")).hint("run orchard resize --ramdisk again to see how it ends")),
+                    Err(e) => Err(e.context(named("the resize couldn't be cancelled and goes on on your iPad"))),
+                };
             }
         }
         let event = match heard.recv_timeout(Duration::from_secs(1)) {
@@ -456,7 +475,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             Event::IpadosReady { layout } if !asked => {
                 asked = true;
                 let most = layout.total_gb.saturating_sub(layout.ipados_kept_gb());
-                say(&format!("Storage {} GB. iOS has {} GB and needs at least {} GB: up to {} GB can go to Linux.", layout.total_gb, layout.ipados_gb, layout.ipados_kept_gb(), most));
+                say(named(&format!("Storage {} GB. iPadOS has {} GB and needs at least {} GB: up to {} GB can go to Linux.", layout.total_gb, layout.ipados_gb, layout.ipados_kept_gb(), most)));
                 let mut term = super::term::Term::beside();
                 let gb = match args.size {
                     Some(gb) => gb,
@@ -497,7 +516,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
                 // What the split removes is approved first, as on the
                 // installers' split screen.
                 if !layout.outside.is_empty() && !args.erase_linux {
-                    let what = format!("{} partition(s) after iOS, an installed Linux, would be erased", layout.outside.len());
+                    let what = named(&format!("{} partition(s) after iPadOS, an installed Linux, would be erased", layout.outside.len())).to_owned();
                     let agreed = std::io::stdin().is_terminal() && {
                         eprint!("{what}. Type yes to go on: ");
                         let mut typed = String::new();
@@ -511,7 +530,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
                 if gb == 0 || gb > most {
                     return Err(restart(Error::new(Code::InvalidInput, format!("{gb} GB is not between 1 and {most}: nothing was changed"))));
                 }
-                say(&format!("Shrinking iOS to leave {gb} GB for Linux"));
+                say(named(&format!("Shrinking iPadOS to leave {gb} GB for Linux")));
                 send(Job::Split { omarchy_gb: gb })?;
                 guard_interrupt();
                 last = 0;
@@ -519,12 +538,12 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             }
             Event::SplitProgress(p) if p.measured_bytes != last => {
                 last = p.measured_bytes;
-                say(&format!("iOS is {:.2} GB, going to {:.2} GB", p.measured_bytes as f64 / 1e9, p.target_bytes as f64 / 1e9));
+                say(named(&format!("iPadOS is {:.2} GB, going to {:.2} GB", p.measured_bytes as f64 / 1e9, p.target_bytes as f64 / 1e9)));
             }
             // A split an earlier run started is still going: watched from here on.
             Event::SplitRunning { omarchy_gb, .. } if !asked => {
                 asked = true;
-                say(&format!("iOS is being resized to leave {omarchy_gb} GB for Linux"));
+                say(named(&format!("iPadOS is being resized to leave {omarchy_gb} GB for Linux")));
                 guard_interrupt();
             }
             Event::SplitRefused(why) => return Err(restart(Error::new(Code::Refused, why))),
@@ -533,7 +552,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             _ => {}
         }
     };
-    say("Done. Restarting into iOS");
+    say(named("Done. Restarting into iPadOS"));
     let (done, answered) = std::sync::mpsc::channel();
     send(Job::Restart(done))?;
     let _ = answered.recv_timeout(Duration::from_secs(20));

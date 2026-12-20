@@ -78,7 +78,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build));
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
-    let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted };
+    let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted, whole: Some(&full) };
     // Kept before the boot: a run that ends meanwhile leaves a ramdisk the
     // next one can still talk to.
     save_token(executor.cache(), &device.id.0, &token)?;
@@ -101,7 +101,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
     say("Waiting for the ramdisk on USB");
     let socket = Path::new(usbmux::SOCKET);
     let until = Instant::now() + most;
-    let (udid, mut client) = loop {
+    let (udid, mut client, ram_error, whole) = loop {
         let restored = usbmux::devices(socket)
             .unwrap_or_default()
             .into_iter()
@@ -113,7 +113,7 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
                 if hello.ecid.as_deref() != Some(device.id.0.as_str()) {
                     return Err(Error::new(Code::DeviceChanged, "the device in the ramdisk is not the one that was in DFU mode"));
                 }
-                break (udid, client);
+                break (udid, client, hello.ram_error, hello.split);
             }
             _ if Instant::now() > until => {
                 return Err(Error::new(Code::Timeout, "the ramdisk did not answer on USB").hint("restart the device by holding its buttons; nothing was written"));
@@ -121,10 +121,53 @@ pub fn start(executor: &Executor, device: &Device, installed: &Installed, files:
             _ => std::thread::sleep(Duration::from_secs(2)),
         }
     };
+    // An older ramdisk has the whole program in it already (its root takes
+    // no files, and the program keeps what it must in memory).
+    if whole {
+        return Ok(Started { udid, token });
+    }
     say("Sending the split's program");
-    client.answer_within(Duration::from_secs(120))?;
-    client.put(&full, FULL, 0o755)?;
-    Ok(Started { udid, token })
+    let sent = match ram_error {
+        Some(why) => Err(Error::new(Code::Io, format!("Apple's restore ramdisk of iOS {} has no folder that takes the program ({why})", restore.version))),
+        None => client.answer_within(Duration::from_secs(120)).and_then(|()| client.put(&full, FULL, 0o755)),
+    };
+    match sent {
+        Ok(()) => Ok(Started { udid, token }),
+        Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
+    }
+}
+
+/// A start that failed once the ramdisk answered: the program's log is
+/// fetched and kept in the logs folder, its last lines go to `say`, and the
+/// device restarts into iOS (nothing was written to it by then). `why` comes
+/// back saying so.
+fn give_up(cache: &Path, socket: &Path, udid: &str, mut client: Client, why: Error, say: &dyn Fn(&str)) -> Error {
+    let _ = client.answer_within(Duration::from_secs(20));
+    let text = client.log().unwrap_or_default();
+    drop(client);
+    let short: String = udid.chars().take(12).collect();
+    let file = cache.join("logs").join(format!("ramdisk-{short}.log"));
+    let kept = !text.is_empty() && std::fs::create_dir_all(cache.join("logs")).and_then(|()| std::fs::write(&file, &text)).is_ok();
+    if text.is_empty() {
+        say("The ramdisk's program gave no log");
+    } else {
+        say("The ramdisk's program says:");
+        for line in tail(&text, 40) {
+            say(&format!("  {line}"));
+        }
+    }
+    let restarted = restart(socket, udid).is_ok();
+    let mut hint = String::from(if restarted { "nothing was written to the device, and it restarts into iOS" } else { "nothing was written to the device; restart it by holding its buttons" });
+    if kept {
+        hint.push_str(&format!("; the ramdisk's log is {}", file.display()));
+    }
+    why.hint(hint)
+}
+
+/// The last `most` lines of a log.
+fn tail(text: &str, most: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(most)..].to_vec()
 }
 
 /// What a ramdisk of ours says of itself without the token: an installer
@@ -173,6 +216,34 @@ pub fn status(socket: &Path, udid: &str) -> Result<Status> {
 /// Refused while a split runs there.
 pub fn restart(socket: &Path, udid: &str) -> Result<()> {
     ask(socket, udid, json!({"restart": {}})).map(drop)
+}
+
+/// Cancels the shrink that runs in our ramdisk on the device with this ECID:
+/// APFS gives it up and puts the container back as it was (the program's
+/// `cancel`). Needs the token kept for the device. Then, once the program
+/// says the shrink has ended (at most `wait`), restarts the device into iOS.
+/// Ok(true) when a ramdisk was found and took the cancel.
+pub fn cancel(socket: &Path, cache: &Path, ecid: &str, wait: Duration) -> Result<bool> {
+    let ecid = crate::ecid_key(ecid);
+    let Some(udid) = usbmux::devices(socket)?.into_iter().filter(|d| d.usb).map(|d| d.udid).find(|udid| status(socket, udid).is_ok_and(|s| s.ecid == ecid)) else {
+        return Ok(false);
+    };
+    let token = saved_token(cache, &ecid).ok_or_else(|| Error::new(Code::NotFound, "this computer has no key for the ramdisk that runs on the device"))?;
+    let (mut client, _) = Client::connect_port(socket, &udid, orchard_boards::ramdisk::PROBE_PORT, &token)?;
+    client.answer_within(Duration::from_secs(30))?;
+    client.call(json!({"cancel": {}}))?;
+    drop(client);
+    // APFS takes a moment to put the container back; the restart is refused
+    // until the split's process has said how it ended.
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        match status(socket, &udid) {
+            Ok(s) if s.operation.as_deref() == Some("running") => std::thread::sleep(Duration::from_millis(500)),
+            _ => break,
+        }
+    }
+    let _ = restart(socket, &udid);
+    Ok(true)
 }
 
 /// Where a boot's token is kept for the device with this ECID, so that a
@@ -235,6 +306,13 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_logs_last_lines_are_shown() {
+        assert_eq!(super::tail("a\nb\nc\n", 2), ["b", "c"]);
+        assert_eq!(super::tail("a\n", 40), ["a"]);
+        assert!(super::tail("", 40).is_empty());
+    }
+
     #[test]
     fn a_boots_token_is_kept_for_its_device_only() {
         let cache = std::env::temp_dir().join(format!("orchard-ramdisk-token-{}", std::process::id()));

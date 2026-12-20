@@ -6,29 +6,211 @@
 //! header, version 1, message type 8 for property lists, tag), then an XML
 //! property list. After a successful `Connect`, the socket carries the
 //! device port's bytes.
+//!
+//! On Linux without a usbmuxd that answers, the requests for [`SOCKET`]
+//! go to orchard's own (orchard_usbmux_direct): the same protocol on a
+//! private socket, served by the first orchard process that needs it,
+//! which talks to the devices over USB itself. Nothing to install.
 use orchard_cache::{Code, Error, Result};
 use plist::{Dictionary, Value};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const SOCKET: &str = "/var/run/usbmuxd";
 
-/// What the installer says about a connected device that doesn't answer:
-/// on Linux without usbmuxd, no device running iOS ever can (and none shows
-/// "Trust This Computer"), so that is said instead of a replug.
-pub fn unresponsive_text() -> &'static str {
-    unresponsive_text_for(cfg!(target_os = "linux"), Path::new(SOCKET).exists())
+/// Which usbmux requests for the system's socket go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// The system's usbmuxd: it answers, or it is installed (udev starts
+    /// it when a device running iOS arrives, `usbmuxd -x` ends it when the
+    /// last one leaves), or this isn't Linux.
+    System,
+    /// orchard's own: Linux without usbmuxd installed.
+    Own,
 }
 
-fn unresponsive_text_for(linux: bool, usbmuxd_running: bool) -> &'static str {
-    if linux && !usbmuxd_running {
-        "This computer can't talk to devices running iOS yet. Install usbmuxd, then plug the device in again."
+/// Where usbmuxd would be if it were installed: its program, or its udev
+/// rule (which starts it).
+const PROGRAMS: [&str; 5] = ["usr/sbin/usbmuxd", "usr/bin/usbmuxd", "sbin/usbmuxd", "usr/local/sbin/usbmuxd", "usr/local/bin/usbmuxd"];
+const RULE_DIRS: [&str; 3] = ["usr/lib/udev/rules.d", "lib/udev/rules.d", "etc/udev/rules.d"];
+
+/// Whether usbmuxd's program is under `root`.
+fn program_in(root: &Path) -> bool {
+    PROGRAMS.iter().any(|p| root.join(p).is_file())
+}
+
+/// Whether usbmuxd is installed under `root`: its program or a
+/// `*usbmuxd*.rules`.
+fn installed_in(root: &Path) -> bool {
+    program_in(root)
+        || RULE_DIRS.iter().any(|d| {
+            std::fs::read_dir(root.join(d)).is_ok_and(|entries| {
+                entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.contains("usbmuxd") && n.ends_with(".rules")))
+            })
+        })
+}
+
+/// The way, from what is true now; the system's socket is asked first,
+/// on every request.
+fn way_for(linux: bool, system_answers: bool, installed: bool) -> Way {
+    if !linux || system_answers || installed {
+        Way::System
+    } else {
+        Way::Own
+    }
+}
+
+fn way() -> Way {
+    let linux = cfg!(target_os = "linux");
+    way_for(linux, linux && answers(Path::new(SOCKET)), linux && installed_in(Path::new("/")))
+}
+
+/// Where orchard's own server writes what it does: the cache's logs.
+fn own_log() -> Option<PathBuf> {
+    let logs = orchard_cache::store::default_dir().ok()?.join("logs");
+    std::fs::create_dir_all(&logs).ok()?;
+    let log = logs.join("usbmuxd.log");
+    // Kept small: started again, a log over 1 MB starts afresh.
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::remove_file(&log);
+    }
+    Some(log)
+}
+
+/// orchard's own server, started (detached: `PROGRAM usbmuxd`) where it
+/// doesn't answer.
+fn own() -> std::io::Result<PathBuf> {
+    if cfg!(test) {
+        // A test program would run its tests again as the server.
+        return orchard_usbmux_direct::socket_path();
+    }
+    let program = std::env::current_exe()?;
+    orchard_usbmux_direct::ensure(&program, own_log().as_deref(), Duration::from_secs(5))
+}
+
+/// The argument that makes an orchard program orchard's own usbmux server.
+pub const OWN_COMMAND: &str = orchard_usbmux_direct::COMMAND;
+
+/// `orchard usbmuxd`: orchard's own usbmux server, started detached by the
+/// first orchard process that needs it; it ends after a minute with no
+/// client and no device, or once the system's usbmuxd answers.
+pub fn serve_own() -> Result<()> {
+    orchard_usbmux_direct::run(|| answers(Path::new(SOCKET))).map_err(Error::from)
+}
+
+/// Where requests for `socket` go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// The socket as given: the system's usbmuxd (or a test's).
+    Given(PathBuf),
+    /// orchard's own server's socket.
+    Own(PathBuf),
+}
+
+/// Where requests for `socket` go; the run log says which way, once and
+/// whenever that changes.
+fn routed(socket: &Path) -> Target {
+    if socket != Path::new(SOCKET) {
+        return Target::Given(socket.to_owned());
+    }
+    let (target, line) = match way() {
+        Way::System => (Target::Given(socket.to_owned()), format!("through the system's usbmuxd ({})", socket.display())),
+        Way::Own => match own() {
+            Ok(path) => {
+                let line = format!("usbmuxd isn't installed; orchard talks to devices running iOS over USB itself ({})", path.display());
+                (Target::Own(path), line)
+            }
+            Err(e) => (Target::Given(socket.to_owned()), format!("usbmuxd isn't installed, and orchard's own usbmux didn't start: {e}")),
+        },
+    };
+    static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.as_deref() != Some(line.as_str()) {
+        eprintln!("{} usbmux: {line}", crate::install::stamp());
+        *said = Some(line);
+    }
+    target
+}
+
+/// Whether requests for `socket` go to orchard's own usbmux: then orchard
+/// also pairs with the device itself, as usbmuxd's preflight would.
+pub fn is_own(socket: &Path) -> bool {
+    socket == Path::new(SOCKET) && way() == Way::Own
+}
+
+/// What the installer says about a connected device that doesn't answer:
+/// on Linux without a usbmux that answers (the system's or orchard's own),
+/// no device running iOS ever can (and none shows "Trust This Computer"),
+/// so the usbmuxd notice says that; otherwise a replug.
+pub fn unresponsive_text() -> &'static str {
+    unresponsive_text_for(problem().is_some())
+}
+
+/// The same, from what is known about usbmux already (the flow's state).
+pub fn unresponsive_text_for(usbmux_problem: bool) -> &'static str {
+    if usbmux_problem {
+        "This computer can't talk to devices running iOS: usbmuxd isn't running."
     } else {
         "A device is connected but isn't responding. Unplug the cable at the device and plug it back in."
     }
 }
+
+/// Whether usbmuxd answers at `socket`: a socket file that refuses is a
+/// usbmuxd that stopped (it leaves the file behind).
+pub fn answers(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}
+
+/// What is wrong with usbmuxd while a device running iOS is on USB, if
+/// anything. usbmuxd runs only while such a device is there: udev starts
+/// it when one arrives and stops it when the last one leaves
+/// (39-usbmuxd.rules, `usbmuxd -x`), so it not answering matters only then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Installed, but not answering; else not installed at all.
+    pub installed: bool,
+    /// The command that fixes it on this computer, where one is known.
+    pub command: Option<String>,
+}
+
+/// usbmuxd's problem now, None when it answers (macOS: it is part of the
+/// system and always answers), or where it isn't installed and orchard's
+/// own answers instead. Asks, starts nothing.
+pub fn problem() -> Option<Problem> {
+    let root = Path::new("/");
+    let own_answers = || cfg!(target_os = "linux") && orchard_usbmux_direct::answers();
+    let on_path = |name: &str| ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().any(|d| Path::new(d).join(name).is_file());
+    problem_for(answers(Path::new(SOCKET)), program_in(root), installed_in(root), &own_answers, &on_path)
+}
+
+fn problem_for(system_answers: bool, program: bool, installed: bool, own_answers: &dyn Fn() -> bool, on_path: &dyn Fn(&str) -> bool) -> Option<Problem> {
+    if system_answers || (!installed && own_answers()) {
+        return None;
+    }
+    Some(Problem { installed: program, command: fix(program, on_path) })
+}
+
+/// The command that starts (installed) or installs usbmuxd, from what is on
+/// this computer (`on_path`): systemd starts it; a package manager installs it.
+fn fix(installed: bool, on_path: &dyn Fn(&str) -> bool) -> Option<String> {
+    if installed {
+        return Some(if on_path("systemctl") { "sudo systemctl restart usbmuxd".into() } else { "sudo usbmuxd".into() });
+    }
+    [
+        ("apt-get", "sudo apt-get install -y usbmuxd"),
+        ("dnf", "sudo dnf install -y usbmuxd"),
+        ("pacman", "sudo pacman -S --needed usbmuxd"),
+        ("zypper", "sudo zypper install usbmuxd"),
+        ("apk", "sudo apk add usbmuxd"),
+        ("xbps-install", "sudo xbps-install -y usbmuxd"),
+    ]
+    .iter()
+    .find(|(manager, _)| on_path(manager))
+    .map(|(_, line)| (*line).to_owned())
+}
+
 const PLIST: u32 = 8;
 const VERSION: u32 = 1;
 const MAX_MESSAGE: u32 = 1 << 20;
@@ -83,9 +265,15 @@ fn request(kind: &str) -> Dictionary {
 }
 
 fn open(socket: &Path) -> Result<UnixStream> {
-    let stream = UnixStream::connect(socket).map_err(|e| {
+    let stream = match routed(socket) {
+        Target::Given(path) => UnixStream::connect(path),
+        // Checked to be this user's server.
+        Target::Own(_) => orchard_usbmux_direct::connect(),
+    }
+    .map_err(|e| {
+        // Normal while no device runs iOS: udev starts usbmuxd for one.
         Error::new(Code::NotFound, format!("usbmuxd is not running ({e})"))
-            .hint("on Linux, install and start the usbmuxd package")
+            .hint("on Linux it runs while a device running iOS is connected; with one connected, start it (systemctl restart usbmuxd) or install the usbmuxd package")
     })?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     Ok(stream)
@@ -157,6 +345,39 @@ pub fn pair_record(socket: &Path, udid: &str) -> Result<Dictionary> {
             .ok_or_else(|| fail("usbmuxd's pair record is not a property list"));
     }
     Err(Error::new(Code::Refused, "the device has not trusted this computer").hint("unlock the device and tap Trust"))
+}
+
+/// Keeps `record` as the pair record of the device `udid` (usbmuxd's
+/// SavePairRecord): after this computer paired with it itself.
+pub fn save_pair_record(socket: &Path, udid: &str, record: &Dictionary) -> Result<()> {
+    let mut data = Vec::new();
+    Value::Dictionary(record.clone()).to_writer_xml(&mut data).map_err(|e| fail(e.to_string()))?;
+    let mut stream = open(socket)?;
+    let mut message = request("SavePairRecord");
+    message.insert("PairRecordID".into(), udid.into());
+    message.insert("PairRecordData".into(), Value::Data(data));
+    send(&mut stream, 4, message)?;
+    match receive(&mut stream)?.get("Number").and_then(Value::as_unsigned_integer) {
+        Some(0) => Ok(()),
+        other => Err(fail(format!("usbmux didn't keep the pair record ({other:?})"))),
+    }
+}
+
+/// Forgets the pair record of the device `udid` (usbmuxd's
+/// DeletePairRecord): the device took its trust back.
+pub fn delete_pair_record(socket: &Path, udid: &str) -> Result<()> {
+    let mut stream = open(socket)?;
+    let mut message = request("DeletePairRecord");
+    message.insert("PairRecordID".into(), udid.into());
+    send(&mut stream, 5, message)?;
+    receive(&mut stream).map(drop)
+}
+
+/// This computer's SystemBUID, as usbmux keeps it (ReadBUID).
+pub fn buid(socket: &Path) -> Result<String> {
+    let mut stream = open(socket)?;
+    send(&mut stream, 6, request("ReadBUID"))?;
+    receive(&mut stream)?.get("BUID").and_then(Value::as_string).map(str::to_owned).ok_or_else(|| fail("usbmux gave no BUID"))
 }
 
 /// A stream to `port` on the device with this UDID, over USB.
@@ -250,10 +471,71 @@ mod tests {
     }
 
     #[test]
-    fn linux_without_usbmuxd_says_to_install_it() {
-        assert!(unresponsive_text_for(true, false).contains("Install usbmuxd"));
-        assert!(unresponsive_text_for(true, true).contains("isn't responding"));
-        assert!(unresponsive_text_for(false, false).contains("isn't responding"), "macOS has its own");
+    fn a_usbmux_problem_is_said_else_a_replug() {
+        assert!(unresponsive_text_for(true).contains("usbmuxd isn't running"));
+        assert!(unresponsive_text_for(false).contains("isn't responding"));
+    }
+
+    #[test]
+    fn usbmuxd_counts_as_installed_by_its_program_or_its_udev_rule() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!installed_in(root.path()));
+        let rules = root.path().join("usr/lib/udev/rules.d");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("60-other.rules"), "").unwrap();
+        assert!(!installed_in(root.path()));
+        std::fs::write(rules.join("39-usbmuxd.rules"), "").unwrap();
+        assert!(installed_in(root.path()) && !program_in(root.path()), "the rule alone: udev starts it");
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other.path().join("usr/sbin")).unwrap();
+        std::fs::write(other.path().join("usr/sbin/usbmuxd"), "").unwrap();
+        assert!(installed_in(other.path()) && program_in(other.path()));
+    }
+
+    /// orchard's own only on Linux without usbmuxd installed: where it is
+    /// installed but idle, udev starts it for the device, and the two
+    /// must not fight over it.
+    #[test]
+    fn orchard_uses_its_own_usbmux_only_where_usbmuxd_isnt_installed() {
+        assert_eq!(way_for(true, false, false), Way::Own);
+        assert_eq!(way_for(true, false, true), Way::System, "installed but idle");
+        assert_eq!(way_for(true, true, false), Way::System, "answers: asked first");
+        assert_eq!(way_for(false, false, false), Way::System, "macOS");
+    }
+
+    #[test]
+    fn the_problem_is_none_only_when_a_usbmux_answers() {
+        let none = |_: &str| false;
+        let yes = || true;
+        let no = || false;
+        assert_eq!(problem_for(true, true, true, &no, &none), None);
+        // Not installed: orchard's own counts only if it answers.
+        assert_eq!(problem_for(false, false, false, &yes, &none), None);
+        assert_eq!(problem_for(false, false, false, &no, &none), Some(Problem { installed: false, command: None }));
+        // Installed but not running: its notice stays, whatever orchard's own does.
+        let systemd = |n: &str| n == "systemctl";
+        assert_eq!(problem_for(false, true, true, &yes, &systemd), Some(Problem { installed: true, command: Some("sudo systemctl restart usbmuxd".into()) }));
+    }
+
+    #[test]
+    fn a_socket_file_that_refuses_is_a_stopped_usbmuxd() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usbmuxd");
+        assert!(!answers(&path), "no file");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(answers(&path));
+        drop(listener);
+        assert!(path.exists() && !answers(&path), "the file stays when it stops");
+    }
+
+    #[test]
+    fn the_fix_is_the_command_for_this_computer() {
+        let has = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
+        assert_eq!(fix(true, &has(&["systemctl", "pacman"])).as_deref(), Some("sudo systemctl restart usbmuxd"));
+        assert_eq!(fix(true, &has(&["apk"])).as_deref(), Some("sudo usbmuxd"));
+        assert_eq!(fix(false, &has(&["systemctl", "pacman"])).as_deref(), Some("sudo pacman -S --needed usbmuxd"));
+        assert_eq!(fix(false, &has(&["systemctl", "apt-get"])).as_deref(), Some("sudo apt-get install -y usbmuxd"));
+        assert_eq!(fix(false, &has(&[])), None);
     }
 
 }

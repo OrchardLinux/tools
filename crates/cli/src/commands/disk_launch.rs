@@ -130,25 +130,40 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     // The device, in DFU mode, as `orchard run` takes it: one running iOS
     // is guided there first, and a jailbroken 32-bit one goes into kDFU from
     // its own iOS, as install and launch take it.
+    // A device waiting in m1n1's proxy already starts through it, with no
+    // DFU round (not with --m1n1, which is to start).
     args.kdfu.apply().map_err(|e| Error::new(Code::InvalidInput, e))?;
-    super::run::guide_first(global, args.wait, !args.kdfu.no_kloader)?;
-    let wait = match args.wait {
-        0 => Duration::from_secs(u64::MAX / 4),
-        s => Duration::from_secs(s),
-    };
-    say("Waiting for the device in DFU mode");
-    let found = super::run::find(global, wait)?;
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
-    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
-    let mut session = Session::start(Host, &selector, None)?;
-    let seen = orchard_runtime::identify(&catalog, session.device())
-        .filter(|seen| !seen.device.board.is_empty())
-        .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
-    let device = seen.device;
+    let parked = match args.m1n1 {
+        Some(_) => None,
+        None => super::run::parked(global),
+    };
+    let (mut session, found, device) = match &parked {
+        Some(found) => {
+            let (session, device) = super::run::parked_session(&catalog, found)?;
+            say(&format!("{} waiting in m1n1: it starts from there", device.name));
+            (session, found.clone(), device)
+        }
+        None => {
+            super::run::guide_first(global, args.wait, !args.kdfu.no_kloader)?;
+            let wait = match args.wait {
+                0 => Duration::from_secs(u64::MAX / 4),
+                s => Duration::from_secs(s),
+            };
+            say("Waiting for the device in DFU mode");
+            let found = super::run::find(global, wait)?;
+            let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
+            let session = Session::start(Host, &selector, None)?;
+            let seen = orchard_runtime::identify(&catalog, session.device())
+                .filter(|seen| !seen.device.board.is_empty())
+                .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
+            say(&format!("{} in DFU mode", seen.device.name));
+            (session, found, seen.device)
+        }
+    };
     let board = catalog.board(&device.board)?;
     let ecid = ecid_of(found.identity.ecid.as_deref()).ok_or_else(|| Error::new(Code::Format, "the device's ECID is not hex"))?;
-    say(&format!("{} in DFU mode", device.name));
 
     // The disk file: the one given, else the disks folder's one made for this device.
     let path = match file {
@@ -211,7 +226,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     let executor = options.executor(events)?;
     executor.check_boot()?;
     let route = executor.boot_route(&device.board)?;
-    if route.ends.as_deref() != Some("m1n1") {
+    if parked.is_none() && route.ends.as_deref() != Some("m1n1") {
         return Err(Error::new(Code::Unsupported, format!("starting from a disk file goes through m1n1; the {} route ends elsewhere", route.name)));
     }
     if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
@@ -230,7 +245,12 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
         let linux = pack::Linux { kernel: &kernel, dtbs: &dtbs, initramfs: Some(&initramfs), bootargs: Some(&bootargs), logo: None };
         Ok(pack::m1n1(m1n1, Some(&linux))?)
     };
-    if route.name == "ibss" {
+    if parked.is_some() {
+        // The entry's kernel, tree and initrd through the proxy.
+        let deadline = orchard_device::deadline::Deadline::after(Duration::from_secs(300));
+        let compressed = kernel.starts_with(&[0x1f, 0x8b]);
+        orchard_runtime::proxy_linux::start(&mut session, &deadline, &say, &kernel, compressed, &tree, &initramfs, Some(&bootargs))?;
+    } else if route.name == "ibss" {
         orchard_runtime::ibss::start(&executor, &mut session, &device.board, None, image)?;
     } else {
         let published = match &local_m1n1 {

@@ -32,6 +32,19 @@ fn timed(what: &str, bytes: u64, started: std::time::Instant) {
     eprintln!("{} timing: {what}: {mb:.1} MB in {secs:.1} s ({:.1} MB/s)", stamp(), mb / secs.max(0.001));
 }
 
+/// The device's writer's result as one line: where the image write's time
+/// went (reading back, writing, flushing) and how much it wrote.
+fn writer_timing(writer: &Value) -> String {
+    let n = |key: &str| writer.get(key).and_then(Value::as_f64).unwrap_or(0.);
+    let mb = |key: &str| n(key) / 1e6;
+    format!(
+        "device write: {:.1} s in all, reading {:.1} s, writing {:.1} s, flushing {:.1} s; \
+         {:.1} MB compared, {:.1} MB skipped, {:.1} MB written",
+        n("total_s"), n("read_s"), n("write_s"), n("flush_s"),
+        mb("compared_bytes"), mb("skipped_bytes"), mb("written_bytes"),
+    )
+}
+
 /// A return to iOS needs the target ECID from USB or lockdown. On older phones
 /// the USB serial is a hashed UDID and the port alone cannot identify the phone.
 pub(crate) fn back_in_ios(watcher: &crate::Watcher, listing: &[orchard_usb::Device], id: &orchard_flow::DeviceId) -> bool {
@@ -732,8 +745,11 @@ impl Worker {
         let mut file = std::fs::File::open(&root).map_err(|e| Fail::Other(e.into()))?;
         let t = std::time::Instant::now();
         eprintln!("{} timing: stream starts", stamp());
-        self.session()?.stream(release.root.bytes, &release.root.sha256, &mut file)?;
+        let answer = self.session()?.stream(release.root.bytes, &release.root.sha256, &mut file)?;
         timed("stream root image (verified on the device)", release.root.bytes, t);
+        if let Some(writer) = answer.get("writer") {
+            eprintln!("{} timing: {}", stamp(), writer_timing(writer));
+        }
         self.send(Event::Streamed);
         Ok(())
     }
@@ -873,6 +889,16 @@ impl std::fmt::Display for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_device_writers_result_becomes_one_log_line() {
+        let writer = json!({"bytes": 1175906970u64, "compared_bytes": 0, "skipped_bytes": 0,
+                            "written_bytes": 4358250496u64, "read_ops": 0, "write_ops": 1040, "flushes": 260,
+                            "total_s": 139.5, "read_s": 0.0, "write_s": 80.25, "flush_s": 40.0});
+        assert_eq!(writer_timing(&writer),
+                   "device write: 139.5 s in all, reading 0.0 s, writing 80.2 s, flushing 40.0 s; \
+                    0.0 MB compared, 0.0 MB skipped, 4358.3 MB written");
+    }
 
     fn install_usb(location: &str, ecid: &str) -> orchard_usb::Device {
         orchard_usb::Device {

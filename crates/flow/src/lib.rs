@@ -636,8 +636,8 @@ pub enum State {
     /// screen that led here: the device is never sent into recovery mode in
     /// this round, and the screen shows how to enter DFU mode with the
     /// buttons straight from iOS. `started`: Start was pressed with the
-    /// device in iOS: in recovery mode the guided run begins at once, as
-    /// if Start were pressed there (one press for both).
+    /// device in iOS: in recovery mode its steps wait for Start again
+    /// (a press each, so the steps can be read before the countdown).
     DfuAgain { device: Device, why: Again, seen: Option<UsbMode>, recovery: Option<recovery::Run>, again: bool, awaits_start: bool, by_hand: bool, started: bool },
     /// The user brings the device into pwned DFU mode with a board of their
     /// own. `failed`: how often it came back in iOS instead. `left`: it has
@@ -687,6 +687,40 @@ pub enum State {
     /// "Choose a system": which system of orchard's list to install, and
     /// its channel. `mode`: the device's, for Found after it.
     ChooseSystem { device: Device, mode: UsbMode, selected: usize, channel: Channel },
+}
+
+/// Starting usbmuxd from the notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbmuxdFix {
+    /// Asked for; the password prompt is up or it runs.
+    Running,
+    /// It failed or was cancelled, and why.
+    Failed(String),
+}
+
+/// usbmuxd not answering while a device running iOS is on USB: the
+/// installers say so, with the command that fixes it on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usbmuxd {
+    /// Installed but not running; else not installed.
+    pub installed: bool,
+    /// The command that starts or installs it here, where one is known.
+    pub command: Option<String>,
+}
+
+impl Usbmuxd {
+    /// The notice's title and text.
+    pub fn text(&self) -> (&'static str, String) {
+        let title = if self.installed { "usbmuxd isn't running" } else { "usbmuxd isn't installed" };
+        let body = format!(
+            "Orchard reaches your iPad through usbmuxd while it runs iPadOS.{}",
+            match &self.command {
+                Some(command) => format!(" Run this in a terminal: {command}"),
+                None => " Install the usbmuxd package for this computer.".to_owned(),
+            }
+        );
+        (title, body)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,6 +794,13 @@ pub enum Event {
     /// Another program has the device open (its process number and name),
     /// or no longer: a start can't have the device until it lets go.
     UsedBy(Option<(u32, String)>),
+    /// usbmuxd doesn't answer while a device running iOS is on USB, or
+    /// answers again (None): nothing reaches a device in iOS without it.
+    Usbmuxd(Option<Usbmuxd>),
+    /// The person asked to start (or install) usbmuxd: the notice's button.
+    FixUsbmuxd,
+    /// Starting it failed or was cancelled, and why.
+    UsbmuxdFixFailed(String),
     /// Another orchard holds the device the flow works on (its lock): the
     /// lock's refusal, or None once this run holds the device it works on.
     LockRefused(Option<String>),
@@ -927,6 +968,8 @@ pub enum Effect {
     /// In recovery mode: restart the device, while the user holds the buttons.
     RestartFromRecovery(DeviceId),
     /// Send a device running iOS into recovery mode.
+    /// Start (or install and start) usbmuxd, with the password prompt.
+    FixUsbmuxd,
     EnterRecovery(DeviceId),
     /// Restart a device running Orchard Linux (a RAM payload or an installed
     /// system) into recovery mode: iBoot's auto-boot off, then a restart.
@@ -983,6 +1026,10 @@ pub struct Flow {
     pub resuming: bool,
     /// Another program that has the device open, by process number and name.
     pub used_by: Option<(u32, String)>,
+    /// usbmuxd doesn't answer while a device running iOS is on USB.
+    pub usbmuxd: Option<Usbmuxd>,
+    /// Starting usbmuxd: running (the password prompt is up), or why it failed.
+    pub usbmuxd_fix: Option<UsbmuxdFix>,
     /// Another orchard holds the device this run took up: the lock's
     /// refusal as it reads (its message, its hint on a line of its own).
     /// Nothing is done to the device meanwhile; the runtime leaves it to
@@ -1336,6 +1383,23 @@ impl Flow {
         }
     }
 
+    /// Whether the flow waits for a start it handed to the device's tools
+    /// (gaster's entry into the boot ROM and what follows it), in either
+    /// app: the installer's start of iPadOS or of its install system, the
+    /// launcher's start of m1n1.
+    pub fn start_under_way(&self) -> bool {
+        matches!(self.state, State::WaitingForIpados { .. } | State::CreateAccount { env: None, .. } | State::Launching { .. })
+    }
+
+    /// Whether the step from `before` to this flow left a start under way
+    /// (given up, gone on, the user's Back or Quit): a tool still running
+    /// for it works on a device the flow no longer waits for, and is
+    /// stopped (orchard#943: gaster went on against the restarted iPad
+    /// until its time limit).
+    pub fn left_start(&self, before: &Flow) -> bool {
+        before.start_under_way() && !self.start_under_way()
+    }
+
     /// What a step knows besides the state.
     /// Which program's flow runs: the user's choice in the one app, the
     /// launcher's for a device found in DFU mode before one (Continue
@@ -1503,7 +1567,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2033,11 +2097,13 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             // The orchard follows the system's channel (or what was given at
             // the start), never the Options.
             let orchard = flow.options.orchard.clone();
-            let wait_for_start = flow.options.wait_for_start;
+            let (wait_for_start, from_proxy) = (flow.options.wait_for_start, flow.options.from_proxy);
             flow.options = options.clone();
             flow.options.orchard = orchard;
-            // How the program asks is the program's, not a choice.
+            // How the program asks, and what it starts from, are the
+            // program's, not a choice.
             flow.options.wait_for_start = wait_for_start;
+            flow.options.from_proxy = from_proxy;
             // A helper app (Dopamine, Amethyst), chosen during a round into
             // DFU mode for the split, ends that round (update_plain); any
             // other choice waits for the next step.
@@ -2292,6 +2358,25 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::UsedBy(program) => {
             flow.used_by = program;
+            return (flow, out);
+        }
+        Event::Usbmuxd(problem) => {
+            // Answering again ends a start that was running or failed.
+            if problem.is_none() {
+                flow.usbmuxd_fix = None;
+            }
+            flow.usbmuxd = problem;
+            return (flow, out);
+        }
+        Event::FixUsbmuxd => {
+            if flow.usbmuxd.is_some() && flow.usbmuxd_fix != Some(UsbmuxdFix::Running) {
+                flow.usbmuxd_fix = Some(UsbmuxdFix::Running);
+                out.push(Effect::FixUsbmuxd);
+            }
+            return (flow, out);
+        }
+        Event::UsbmuxdFixFailed(why) => {
+            flow.usbmuxd_fix = Some(UsbmuxdFix::Failed(why));
             return (flow, out);
         }
         Event::LockRefused(refusal) => {
@@ -2869,8 +2954,10 @@ fn settle(state: State, had: Option<recovery::Run>) -> State {
             let (recovery, again, started) = match (had, seen) {
                 (Some(run), Some(UsbMode::Recovery)) => (Some(run), again, started),
                 (Some(run), _) if run.phase.restarting() => (Some(run), again, started),
-                // Start was pressed in iOS: the run begins with that press.
-                (_, Some(UsbMode::Recovery)) if started => (Some(Run { device: device.clone(), phase: Phase::GetReady }), false, false),
+                // Start was pressed in iOS: that press was the restart into
+                // recovery mode. The steps wait for Start again, so they
+                // can be read before anything counts down.
+                (_, Some(UsbMode::Recovery)) if started => (Some(Run { device: device.clone(), phase: Phase::ready() }), false, false),
                 (_, Some(UsbMode::Recovery)) => (Some(Run { device: device.clone(), phase: Phase::Ready { again, problem: None } }), false, started),
                 _ => (None, again, started),
             };
@@ -2974,8 +3061,8 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         },
         (S::Found { device, mode, restart: false, .. }, E::Continue) => go_on(app, ctx, device, mode, true),
         // In pwned DFU mode the install comes next; making room needs iOS.
-        (S::Found { device, mode: UsbMode::PwnedDfu, restart: false, .. }, E::MakeRoom) if app == App::Installer => {
-            (S::Found { device, mode: UsbMode::PwnedDfu, confirm_skip: false, restart: true }, none())
+        (S::Found { device, mode: mode @ (UsbMode::PwnedDfu | UsbMode::M1n1), restart: false, .. }, E::MakeRoom) if app == App::Installer => {
+            (S::Found { device, mode, confirm_skip: false, restart: true }, none())
         }
         (S::Found { device, mode, restart, .. }, E::Skip) => {
             let confirm_skip = rules::found(app, &ctx.options, &device, mode, restart).can_skip;
@@ -3452,6 +3539,11 @@ fn go_on(app: App, ctx: &Ctx, device: Device, mode: UsbMode, pressed: bool) -> (
     let id = device.id.clone();
     // Starting a system, or the install from pwned DFU mode or from the
     // device's own iOS through kDFU.
+    // Waiting in m1n1's proxy (Options::from_proxy): the install system
+    // goes through it.
+    if app == App::Installer && mode == UsbMode::M1n1 {
+        return install_from_dfu(device);
+    }
     if app == App::Launcher || mode == UsbMode::PwnedDfu || rules::kdfu_from_ios(&ctx.options, &device, mode) {
         return match mode {
             // Pongo is where a start from DFU mode gets to: it goes on from there.

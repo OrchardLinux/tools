@@ -283,34 +283,29 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
 
-    // The one device in DFU mode, and the board its chip and board numbers name.
-    // A session follows it from here on, at its port, with its lock.
-    guide_first(global, args.wait, true)?;
-    let found = find(global, Duration::from_secs(args.wait))?;
-    // Where a board enters the boot ROM, the person brings the device into
-    // pwned DFU mode; run waits for that, as install and launch do.
-    let found = match board_enters(&catalog, &found) {
-        true => {
-            let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
-            match global.json {
-                true => {
-                    let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"}));
-                }
-                false => say("Waiting for the device in pwned DFU mode"),
-            }
-            wait_pwned(&found, most, || orchard_usb::list().map_err(usb::error))?
-        }
-        false => found,
+    // A device waiting in m1n1's proxy already: what is to boot goes
+    // through it, with no DFU round. Not where m1n1 itself is what is to
+    // start (--bare, --m1n1) or Apple's ramdisk.
+    let parked = match args.bare || args.apple_ramdisk || args.m1n1.is_some() {
+        true => None,
+        false => parked(global),
     };
-    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
-    let mut session = Session::start(Host, &selector, None)?;
-    let original = session.device().clone();
-    let seen = orchard_runtime::identify(&catalog, &original)
-        .filter(|seen| !seen.device.board.is_empty())
-        .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
-    let device = seen.device;
+    let (mut session, original, device) = match &parked {
+        Some(found) => {
+            let (session, device) = parked_session(&catalog, found)?;
+            let original = session.device().clone();
+            (session, original, device)
+        }
+        None => {
+            let (session, original, device) = from_dfu(global, args, &catalog, &say)?;
+            (session, original, device)
+        }
+    };
     let board = catalog.board(&device.board)?;
-    say(&format!("{} at {}", device.name, original.location));
+    match parked {
+        Some(_) => say(&format!("{} at {}, waiting in m1n1: it starts from there", device.name, original.location)),
+        None => say(&format!("{} at {}", device.name, original.location)),
+    }
 
     // The runtime's routes, as install and launch take them.
     let (events, log) = std::sync::mpsc::channel();
@@ -328,12 +323,24 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let executor = options.executor(events)?;
     executor.check_boot()?;
     let route = executor.boot_route(&device.board)?;
+    // How the start is made: the route from DFU mode, or the m1n1 running.
+    let how = match parked {
+        Some(_) => "through the m1n1 running on it".to_owned(),
+        None => format!("by the {} route", route.name),
+    };
+    let route_name = match parked {
+        Some(_) => "m1n1".to_owned(),
+        None => route.name.clone(),
+    };
+    if parked.is_some() && local_pongo.is_some() {
+        return Err(invalid("the device runs m1n1 already: --pongo is for a start from DFU mode"));
+    }
     if explicit && local_pongo.is_some() && !through_pongo(&route.name) {
         return Err(invalid(&format!("the {} route does not go through Pongo: --pongo is for the palera1n and checkra1n routes", route.name)));
     }
     if release.is_some() {
         let name = executor.release()?.name;
-        say(&format!("Starting {name}'s installer system by the {} route; nothing is installed", route.name));
+        say(&format!("Starting {name}'s installer system {how}; nothing is installed"));
         let deadline = Deadline::after(Duration::from_secs(args.timeout));
         let device_started = Instant::now();
         orchard_runtime::chain::boot_install_env_in(&executor, &mut session, &device)?;
@@ -352,7 +359,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             reached,
             board: board.name,
             location: original.location,
-            route: route.name,
+            route: route_name.clone(),
             through_proxy: false,
             total_seconds: started.elapsed().as_secs_f64(),
             device_seconds: device_started.elapsed().as_secs_f64(),
@@ -479,22 +486,34 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
                 "Firmware recipe marks {destination} as pending; skipping it"
             ));
         }
-        let temporary = tempfile::tempdir()?;
-        let written = plan.build(&mut Inputs::new(&store, &board, &recipe), temporary.path())?;
-        let files = written
-            .iter()
-            .map(|file| {
-                Ok((
-                    file.destination.as_str(),
-                    read(&temporary.path().join(&file.destination))?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let files: Vec<_> = files
-            .iter()
-            .map(|(path, data)| cpio::File { path, data })
-            .collect();
-        cpio::append(&mut initramfs, &files)?;
+        // Made once per recipe: the archive of its files is kept in the
+        // cache by what it was made from, and taken as it is next time.
+        let made = firmware_origin(&board.name, &recipe);
+        let layer = match store.get(&made)? {
+            Some(layer) => layer,
+            None => {
+                let temporary = tempfile::tempdir()?;
+                let written = plan.build(&mut Inputs::new(&store, &board, &recipe), temporary.path())?;
+                let files = written
+                    .iter()
+                    .map(|file| {
+                        Ok((
+                            file.destination.as_str(),
+                            read(&temporary.path().join(&file.destination))?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let files: Vec<_> = files
+                    .iter()
+                    .map(|(path, data)| cpio::File { path, data })
+                    .collect();
+                let layer = cpio::write(&files)?;
+                store.put(&made, &layer)?;
+                layer
+            }
+        };
+        initramfs.resize(initramfs.len().next_multiple_of(4), 0);
+        initramfs.extend_from_slice(&layer);
     }
 
 
@@ -503,7 +522,8 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let linux = kernel.as_ref();
     let size = linux.map_or(0, |kernel| kernel.len() + dtbs.iter().map(Vec::len).sum::<usize>() + initramfs.len());
     // What a 32-bit iBEC takes in one upload has not been measured.
-    let through_proxy = linux.is_some() && (args.proxy || (ibss && !arm && size > IBOOT_UPLOAD));
+    // A device waiting in m1n1 takes everything through its proxy.
+    let through_proxy = linux.is_some() && (args.proxy || parked.is_some() || (ibss && !arm && size > IBOOT_UPLOAD));
     let image = |m1n1: &[u8]| -> Result<Vec<u8>> {
         let m1n1 = local_m1n1.as_deref().unwrap_or(m1n1);
         match linux {
@@ -548,7 +568,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if args.apple_ramdisk {
         say(&format!("Starting Apple's update ramdisk by the {} route; nothing is restored", route.name));
         let device_started = Instant::now();
-        let program = ramdisk_program.as_deref().map(|binary| orchard_boards::ramdisk::Program { binary, token: &ramdisk_token, trusted: &ramdisk_trusted });
+        let program = ramdisk_program.as_deref().map(|binary| orchard_boards::ramdisk::Program { binary, token: &ramdisk_token, trusted: &ramdisk_trusted, whole: None });
         // orchard ramdisk-shell finds this boot's token there.
         if ramdisk_program.is_some() {
             std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk_token)?;
@@ -602,25 +622,31 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             reached,
             board: board.name,
             location: original.location,
-            route: route.name,
+            route: route_name.clone(),
             through_proxy: false,
             total_seconds: started.elapsed().as_secs_f64(),
             device_seconds: device_started.elapsed().as_secs_f64(),
         }
         .into());
     }
-    say(&format!("Starting {} by the {} route", if autogo { "Linux" } else { "m1n1" }, route.name));
     let device_started = Instant::now();
-    if let Some(bundle) = &bundle {
-        orchard_runtime::autogo::start(&executor, &mut session, &device.board, args.keys.as_deref(), bundle)?;
-    } else if ibss {
-        orchard_runtime::ibss::start(&executor, &mut session, &device.board, args.keys.as_deref(), image)?;
+    if parked.is_some() {
+        if built_m1n1.is_some() {
+            say("The m1n1 built with the project isn't started: the device runs m1n1 already");
+        }
     } else {
-        let published = match &local_m1n1 {
-            Some(_) => Vec::new(),
-            None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
-        };
-        orchard_runtime::chain::start_image(&executor, &mut session, &device.board, &image(&published)?)?;
+        say(&format!("Starting {} by the {} route", if autogo { "Linux" } else { "m1n1" }, route.name));
+        if let Some(bundle) = &bundle {
+            orchard_runtime::autogo::start(&executor, &mut session, &device.board, args.keys.as_deref(), bundle)?;
+        } else if ibss {
+            orchard_runtime::ibss::start(&executor, &mut session, &device.board, args.keys.as_deref(), image)?;
+        } else {
+            let published = match &local_m1n1 {
+                Some(_) => Vec::new(),
+                None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
+            };
+            orchard_runtime::chain::start_image(&executor, &mut session, &device.board, &image(&published)?)?;
+        }
     }
     drop(executor);
     drop(log);
@@ -639,7 +665,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             "Linux is running in RAM"
         }
         (Some(kernel), true) => {
-            upload(&mut session, &deadline, &say, kernel, compressed, own_dtb()?, &initramfs, bootargs.as_deref())?;
+            orchard_runtime::proxy_linux::start(&mut session, &deadline, &say, kernel, compressed, own_dtb()?, &initramfs, bootargs.as_deref())?;
             match args.no_wait {
                 true => "The start has gone out; not waited for",
                 false => {
@@ -655,7 +681,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         reached,
         board: board.name,
         location: original.location,
-        route: route.name,
+        route: route_name.clone(),
         through_proxy,
         total_seconds: started.elapsed().as_secs_f64(),
         device_seconds: device_started.elapsed().as_secs_f64(),
@@ -699,169 +725,7 @@ fn ask_ramdisk_program(socket: &Path, token: &str, deadline: &Deadline, say: &dy
     Ok(())
 }
 
-/// The kernel, device tree and initramfs through m1n1's proxy, and the
-/// start of Linux from there: for what is too large for the route's upload.
-#[allow(clippy::too_many_arguments)]
-fn upload(
-    session: &mut Session<Host>,
-    deadline: &Deadline,
-    say: &dyn Fn(&str),
-    kernel: &[u8],
-    compressed: bool,
-    dtb: &[u8],
-    initramfs: &[u8],
-    bootargs: Option<&str>,
-) -> Result<()> {
-    say("Waiting for the m1n1 proxy");
-    session.wait_for(Mode::M1n1, deadline.left()?)?;
-    // The USB device appears before the system has attached its serial driver.
-    let mut proxy = loop {
-        match session.m1n1() {
-            Ok(proxy) => break proxy,
-            Err(error) if error.code == Code::Usb => {
-                deadline.sleep(Duration::from_millis(200)).context("waiting for the m1n1 serial port")?;
-                session.wait_for(Mode::M1n1, deadline.left()?)?;
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    proxy.ping(deadline.left()?).map_err(usb::error)?;
-
-    // Match proxyclient/tools/linux.py: leave 128 MiB for m1n1, then use
-    // a separate 1 GiB host-managed heap. Reserve 512 MiB for the kernel
-    // so decompression cannot overwrite the DTB or initramfs.
-    let heap = call(&mut proxy, deadline, HEAPBLOCK_ALLOC, &[0])? + (128 << 20);
-    call(&mut proxy, deadline, HEAPBLOCK_SET_LIMIT, &[heap])?;
-    let mut next = heap;
-    let mut allocate = |alignment: u64, size: usize| -> Result<u64> {
-        let address = next.next_multiple_of(alignment);
-        next = address
-            .checked_add(size as u64)
-            .filter(|end| *end <= heap + (1 << 30))
-            .ok_or_else(|| invalid("Linux files exceed the 1 GiB proxy upload area"))?;
-        Ok(address)
-    };
-    let kernel_capacity = 512 << 20;
-    if kernel.len() > kernel_capacity {
-        return Err(invalid("kernel exceeds 512 MiB"));
-    }
-    let kernel_address = allocate(2 << 20, kernel_capacity)?;
-    let upload_address = if compressed {
-        allocate(64, kernel.len())?
-    } else {
-        kernel_address
-    };
-    let dtb_address = allocate(64, dtb.len())?;
-    let initramfs_address = allocate(65536, initramfs.len())?;
-
-    say("Uploading the kernel through m1n1");
-    proxy
-        .write(upload_address, &kernel, deadline.left()?)
-        .map_err(usb::error)?;
-    say("Uploading the Linux device tree");
-    proxy
-        .write(dtb_address, &dtb, deadline.left()?)
-        .map_err(usb::error)?;
-    say("Uploading the initramfs");
-    proxy
-        .write(initramfs_address, &initramfs, deadline.left()?)
-        .map_err(usb::error)?;
-    call(
-        &mut proxy,
-        deadline,
-        KBOOT_SET_INITRD,
-        &[initramfs_address, initramfs.len() as u64],
-    )?;
-
-    if let Some(bootargs) = &bootargs {
-        let name = b"bootargs\0";
-        let value = [bootargs.as_bytes(), &[0]].concat();
-        let name_address = allocate(8, name.len())?;
-        let value_address = allocate(8, value.len())?;
-        proxy
-            .write(name_address, name, deadline.left()?)
-            .map_err(usb::error)?;
-        proxy
-            .write(value_address, &value, deadline.left()?)
-            .map_err(usb::error)?;
-        if (call(
-            &mut proxy,
-            deadline,
-            KBOOT_SET_CHOSEN,
-            &[name_address, value_address],
-        )? as i64)
-            < 0
-        {
-            return Err(invalid("m1n1 could not set the Linux boot arguments"));
-        }
-    }
-
-    say("Preparing Linux in m1n1");
-    call(&mut proxy, deadline, CPUFREQ_INIT, &[])?;
-    call(&mut proxy, deadline, SMP_START_SECONDARIES, &[])?;
-    if call(&mut proxy, deadline, KBOOT_PREPARE_DT, &[dtb_address])? != 0 {
-        return Err(Error::new(
-            Code::Usb,
-            "m1n1 could not prepare the Linux device tree",
-        ));
-    }
-    let kernel_size = if compressed {
-        say("Decompressing the kernel in m1n1");
-        let size = call(
-            &mut proxy,
-            deadline,
-            GZDEC,
-            &[
-                upload_address,
-                kernel.len() as u64,
-                kernel_address,
-                kernel_capacity as u64,
-            ],
-        )?;
-        if size == 0 || size > kernel_capacity as u64 {
-            return Err(invalid("m1n1 could not decompress the kernel"));
-        }
-        size
-    } else {
-        kernel.len() as u64
-    };
-    call(
-        &mut proxy,
-        deadline,
-        DC_CVAU,
-        &[kernel_address, kernel_size],
-    )?;
-    call(
-        &mut proxy,
-        deadline,
-        IC_IVAU,
-        &[kernel_address, kernel_size],
-    )?;
-    say("Starting Linux");
-    call(&mut proxy, deadline, KBOOT_BOOT, &[kernel_address])?;
-    Ok(())
-}
-
 // Helpers below do file/byte work or one bounded device observation.
-
-// Stable m1n1 proxy opcodes from src/proxy.h.
-const IC_IVAU: u64 = 0x302;
-const DC_CVAU: u64 = 0x309;
-const GZDEC: u64 = 0x401;
-const SMP_START_SECONDARIES: u64 = 0x500;
-const HEAPBLOCK_ALLOC: u64 = 0x600;
-const HEAPBLOCK_SET_LIMIT: u64 = 0x604;
-const KBOOT_BOOT: u64 = 0x700;
-const KBOOT_SET_CHOSEN: u64 = 0x701;
-const KBOOT_SET_INITRD: u64 = 0x702;
-const KBOOT_PREPARE_DT: u64 = 0x703;
-const CPUFREQ_INIT: u64 = 0x1300;
-
-fn call(proxy: &mut Box<dyn M1n1Proxy>, deadline: &Deadline, operation: u64, args: &[u64]) -> Result<u64> {
-    proxy
-        .call(operation, args, deadline.left()?)
-        .map_err(usb::error)
-}
 
 /// The one device in DFU mode that --ecid and --location leave, waited for
 /// up to `wait`.
@@ -884,6 +748,77 @@ pub(crate) fn guide_first(global: &Global, wait: u64, kloader: bool) -> Result<(
 /// iOS, recovery mode, or a system of ours.
 fn elsewhere(devices: &[Device]) -> bool {
     devices.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some()))
+}
+
+/// The cache key of a board's peripheral firmware as `run` appends it: the
+/// board and everything the recipe says (its firmware, inputs with their
+/// hashes, outputs and steps). FORMAT changes when the way the files are
+/// made does.
+fn firmware_origin(board: &str, recipe: &orchard_boards::catalog::Recipe) -> orchard_cache::store::Key {
+    const FORMAT: u32 = 1;
+    let recipe = orchard_build::json::sha256(format!("{recipe:?}").as_bytes());
+    orchard_cache::store::Key::Origin(format!("peripheral firmware {FORMAT}, board {board}, recipe {recipe}"))
+}
+
+/// The one device in DFU mode, and the board its chip and board numbers
+/// name. A session follows it from here on, at its port, with its lock.
+fn from_dfu(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str)) -> Result<(Session<Host>, Device, orchard_flow::Device)> {
+    guide_first(global, args.wait, true)?;
+    let found = find(global, Duration::from_secs(args.wait))?;
+    // Where a board enters the boot ROM, the person brings the device into
+    // pwned DFU mode; run waits for that, as install and launch do.
+    let found = match board_enters(catalog, &found) {
+        true => {
+            let most = if args.no_wait { Duration::ZERO } else { orchard_runtime::flags::pwned_dfu_wait() };
+            match global.json {
+                true => {
+                    let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({"event": "needs", "action": "pwned-dfu"}));
+                }
+                false => say("Waiting for the device in pwned DFU mode"),
+            }
+            wait_pwned(&found, most, || orchard_usb::list().map_err(usb::error))?
+        }
+        false => found,
+    };
+    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
+    let session = Session::start(Host, &selector, None)?;
+    let original = session.device().clone();
+    let seen = orchard_runtime::identify(catalog, &original)
+        .filter(|seen| !seen.device.board.is_empty())
+        .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
+    Ok((session, original, seen.device))
+}
+
+/// The one device (of those --ecid and --location leave) waiting in m1n1's
+/// proxy, with the board its device tree names: a start goes through that
+/// m1n1 instead of a DFU round. None where no device, or more than one,
+/// waits there, or a device is in DFU mode too (that one is meant).
+pub(crate) fn parked(global: &Global) -> Option<Device> {
+    let devices = orchard_usb::list().ok()?;
+    let chosen = |device: &&Device| {
+        global.device.location.as_ref().is_none_or(|p| p == &device.location)
+            && global.device.ecid.as_deref().is_none_or(|id| hex(Some(id)).is_some() && hex(Some(id)) == hex(device.identity.ecid.as_deref()))
+    };
+    if devices.iter().filter(chosen).any(|d| d.mode == Mode::Dfu) {
+        return None;
+    }
+    let mut waiting = devices.iter().filter(chosen).filter(|d| d.mode == Mode::M1n1 && d.identity.ecid.is_some());
+    match (waiting.next(), waiting.next()) {
+        (Some(device), None) => Some(orchard_device::m1n1_board::with_board(device)),
+        _ => None,
+    }
+}
+
+/// The session on a device `parked` found, and what it is.
+pub(crate) fn parked_session(catalog: &Catalog, found: &Device) -> Result<(Session<Host>, orchard_flow::Device)> {
+    let seen = orchard_runtime::identify(catalog, found)
+        .filter(|seen| !seen.device.board.is_empty())
+        .ok_or_else(|| Error::new(Code::Unsupported, "the device waiting in m1n1 is no board the data knows").hint("put it in DFU mode"))?;
+    if seen.device.arm {
+        return Err(Error::new(Code::Unsupported, "a 32-bit board's m1n1 starts Linux only from what is packed behind it").hint("put the device in DFU mode"));
+    }
+    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::M1n1) };
+    Ok((Session::start(Host, &selector, None)?, seen.device))
 }
 
 pub(crate) fn find(global: &Global, wait: Duration) -> Result<Device> {

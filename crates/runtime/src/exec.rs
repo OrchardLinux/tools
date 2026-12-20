@@ -942,27 +942,23 @@ impl Executor {
         // What an earlier run got of it is kept and added to; the SHA-256
         // over the whole file decides at the end, as for a fresh download.
         let mut hash = Sha256::new();
-        let mut offset = resume(&partial, receipt.bytes, &mut hash);
-        let mut file = match offset {
-            0 => std::fs::File::create(&partial)?,
-            _ => std::fs::OpenOptions::new().append(true).open(&partial)?,
-        };
-        let mut http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
-        while offset < receipt.bytes {
-            // A newer choice no longer needs it: what came so far stays.
-            if STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale())) {
-                return Err(Error::new(Code::Io, "stopped: no longer needed"));
-            }
-            let len = CHUNK.min((receipt.bytes - offset) as usize);
-            let chunk = http.fetch(offset, len)?;
-            hash.update(&chunk);
-            file.write_all(&chunk)?;
-            offset += chunk.len() as u64;
-            if let Some((sha, done, _)) = ROOT_IMAGE.lock().expect("root image lock").as_mut() {
+        let offset = resume(&partial, receipt.bytes, &mut hash);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(offset == 0).open(&partial)?;
+        let kept = offset;
+        let started = std::time::Instant::now();
+        let http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
+        // A newer choice no longer needs it: what came so far stays.
+        let needed = || !STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale()));
+        // Several ranges at once; the system image's percent counts them all.
+        let finished = http.download(&file, offset, &mut hash, &mut |done| {
+            if let Some((sha, now, _)) = ROOT_IMAGE.lock().expect("root image lock").as_mut() {
                 if *sha == receipt.sha256 {
-                    *done = offset;
+                    *now = done;
                 }
             }
+        }, &needed)?;
+        if !finished {
+            return Err(Error::new(Code::Io, "stopped: no longer needed"));
         }
         file.sync_all()?;
         let actual = hex(&hash.finalize());
@@ -972,13 +968,25 @@ impl Executor {
                 .context(&receipt.url));
         }
         std::fs::rename(&partial, &path)?;
+        eprintln!("{}", download_timing(&receipt.url, receipt.bytes - kept, kept, started.elapsed()));
         Ok(path)
     }
 }
 
+/// How long a download took, for the run log: the file's name, what came
+/// over the network and at what rate, and what an earlier run had kept.
+fn download_timing(url: &str, fetched: u64, kept: u64, took: Duration) -> String {
+    let name = url.rsplit('/').next().unwrap_or(url);
+    let (mb, secs) = (fetched as f64 / 1e6, took.as_secs_f64());
+    let kept = if kept > 0 { format!(", {:.1} MB kept from before", kept as f64 / 1e6) } else { String::new() };
+    format!("timing: download {name}: {mb:.1} MB in {secs:.1} s ({:.1} MB/s){kept}", mb / secs.max(0.001))
+}
+
 /// The bytes of an unfinished download that are kept: all of `partial`
 /// while it is shorter than the file, hashed into `hash`. Zero where there
-/// is none or it can't be read; the download then starts over.
+/// is none or it can't be read; the download then starts over. One as long
+/// as the file was cut off mid-download (it is sized first and its ranges
+/// come in any order) and may have holes, so it starts over too.
 fn resume(partial: &Path, bytes: u64, hash: &mut Sha256) -> u64 {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(partial) else { return 0 };
@@ -1094,6 +1102,15 @@ mod tests {
         let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         z.write_all(&write(entries).unwrap()).unwrap();
         z.finish().unwrap()
+    }
+
+    #[test]
+    fn a_download_logs_its_size_time_and_rate() {
+        let url = "https://github.com/OrchardLinux/omarchy-a/releases/download/dev-1/root.blocks.zst";
+        assert_eq!(download_timing(url, 1_175_900_000, 0, Duration::from_secs(50)),
+                   "timing: download root.blocks.zst: 1175.9 MB in 50.0 s (23.5 MB/s)");
+        assert_eq!(download_timing(url, 100_000_000, 20_000_000, Duration::from_secs(10)),
+                   "timing: download root.blocks.zst: 100.0 MB in 10.0 s (10.0 MB/s), 20.0 MB kept from before");
     }
 
     #[test]

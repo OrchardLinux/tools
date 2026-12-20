@@ -3,15 +3,18 @@ name: Build and release
 # One workflow for every commit:
 # - A pull request runs the tests and the command line's smoke test on a
 #   debug build, on Linux and macOS, so its result is there in minutes.
+#   A push to main runs no tests: its pull request ran them (see test).
+# - Any failed job stops the whole run at once (the stop job cancels it):
+#   nothing goes on building after something failed.
 # - A push to main builds what changed of everything a release carries:
 #   Orchard, the one app (the installer and the launcher in its window, and
 #   the command line), for macOS (one app per kind of Mac, and a universal
 #   one for apps from before that split) and Linux (x86_64, aarch64), and the
 #   command line on its own, orchard, for each. It publishes all of it as the
 #   rolling `dev` pre-release, with the commit its programs were built
-#   from (BUILD) and its build keys (BUILD-KEY, PROGRAMS-KEY): install.sh
-#   --dev, `orchard update --dev` and the preview install
-#   (docs/install.md) take it from there.
+#   from (BUILD) and its build keys (BUILD-KEY, PROGRAMS-KEY): what the
+#   release promotes, and what the next run takes again instead of building
+#   it. Nobody is pointed at it; every such run is released.
 # - The build key (packaging/build-key.sh) hashes what the files are built
 #   from, without the version and the changelog. A main run whose key the
 #   dev build has already builds nothing: the dev build stays as it is.
@@ -25,18 +28,20 @@ name: Build and release
 #   the storage split needs it. Packaging writes its pin (name, size,
 #   checksum) into the programs, so nothing waits for it to start: only
 #   packaging waits for a companion that is being built.
-# - A release is a promoted dev build. When the workspace version (Cargo.toml)
-#   has no tag v<version> yet, the run releases it: if the dev build's build key
-#   is this commit's, the dev build's own files are taken, checked against its
-#   checksums, and only the version is written into them
-#   (packaging/promote.sh); then the commit is tagged and the release
-#   published with the version's CHANGELOG.md section. What was tested as the
-#   dev build is what ships, in minutes. Only when no dev build matches (the
-#   version pull request carried a change of its own) does the run build
-#   what changed first, publish that as the dev build and promote it the same
-#   way. Releasing is a pull request that changes only the version and the
-#   changelog.
-# - A tag v<version> pushed by hand is released the same way.
+# - Every main run releases what changed since the newest release (v*), as
+#   that release's patch version plus one; when Cargo.toml's version has a
+#   higher major.minor (a minor release's pull request), as exactly that
+#   version (packaging/next-version.sh). Only a run whose build key is the
+#   newest release's (docs or the changelog alone changed) releases nothing.
+#   Main runs build at the same time; only their publish job (the dev build
+#   and the release) runs one at a time, and it publishes nothing when a
+#   newer commit's run already published: never an older commit after a
+#   newer one. The release is this run's dev
+#   build, promoted: the same files, checked against its checksums, with only
+#   the version written in (packaging/promote.sh); then the commit is tagged
+#   and the release published with CHANGELOG.md's entries the previous
+#   release didn't have (packaging/release-notes.sh). Nothing is written back
+#   to main: it takes no direct pushes.
 # - Run by hand with `rehearse` (a version): the release is assembled as it
 #   would be, but kept as this run's artifact, not published; no tag, no
 #   dev build. `rehearse_build` builds everything instead of taking the dev build.
@@ -59,16 +64,16 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
 
 permissions:
   contents: read
 
-# A pull request's newer push replaces its older run; main and tags finish
-# every run, so a release is never cut off halfway.
+# A pull request's newer push replaces its older run. Main runs run side by
+# side: only their publish job is one at a time (its own concurrency), so a
+# release is never cut off halfway and two runs never choose the same
+# version.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -86,6 +91,39 @@ env:
     orchard-macos orchard-linux-x86_64 orchard-linux-aarch64
 
 jobs:
+  # Fails fast across jobs: watches the run's other jobs and cancels the run
+  # as soon as one fails. From a job of its own, so the failed job keeps its
+  # failure (a job that cancels its own run shows as cancelled). Ends when
+  # every other job has finished.
+  stop:
+    name: Stop the run when a job fails
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    permissions:
+      actions: write
+    steps:
+      - name: Watch the jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SELF: Stop the run when a job fails
+        run: |
+          idle=0
+          while :; do
+            sleep 30
+            jobs=$(timeout 30 gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+              --jq ".jobs[] | select(.name != env.SELF) | \"\(.status) \(.conclusion) \(.name)\"") || continue
+            if failed=$(grep '^completed failure ' <<< "$jobs"); then
+              echo "::error::Failed: ${failed#completed failure }. Stopping the run."
+              gh run cancel "$GITHUB_RUN_ID"
+              exit 0
+            fi
+            # Every job finished, twice in a row: a job whose needs just
+            # finished may not be listed yet.
+            if grep -qv '^completed ' <<< "$jobs"; then idle=0; else idle=$((idle + 1)); fi
+            [[ $idle -lt 2 ]] || exit 0
+          done
+
   plan:
     name: Decide what this run publishes
     runs-on: ubuntu-22.04
@@ -95,6 +133,7 @@ jobs:
       release: ${{ steps.plan.outputs.release }}
       dev: ${{ steps.plan.outputs.dev }}
       rehearsal: ${{ steps.plan.outputs.rehearsal }}
+      previous: ${{ steps.plan.outputs.previous }}
       key: ${{ steps.builds.outputs.key }}
       build: ${{ steps.builds.outputs.build }}
       promote-dev: ${{ steps.builds.outputs.promote-dev }}
@@ -117,9 +156,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # A version without its tag is a release to be: on main it is released,
-      # in a pull request it is checked, so that the merge can release it.
-      - name: Read the version and its tag
+      # Which version this run would release, if any (packaging/next-version.sh):
+      # what changed since the newest release (v*), as its patch version plus
+      # one, or as Cargo.toml's version when that has a higher major.minor.
+      # Nothing when nothing a release carries changed. The publish job asks
+      # again when it is its turn: the version it publishes is that one. A
+      # pull request says what its merge would release.
+      - name: Choose the version
         id: plan
         shell: bash
         env:
@@ -130,43 +173,26 @@ jobs:
           if [[ -n "$REHEARSE" ]]; then
             [[ "$REHEARSE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $REHEARSE" >&2; exit 1; }
             echo "::notice::A rehearsal of $REHEARSE: assembled, not published."
-            printf '%s\n' "version=$REHEARSE" release=true dev=false rehearsal=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' "version=$REHEARSE" release=true dev=false rehearsal=true previous= >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected workspace version '$version'" >&2; exit 1; }
-          tag=v$version
-          # 0: the tag exists, 2: it doesn't; anything else is an error, never "release".
-          status=0
-          timeout 60 git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/$tag" >/dev/null || status=$?
-          case $status in
-            0) tagged=true ;;
-            2) tagged=false ;;
-            *) echo "Could not list the tags ($status)" >&2; exit 1 ;;
-          esac
+          next=$(packaging/next-version.sh "$REPO_URL")
+          version=$(sed -n 's/^version=//p' <<< "$next")
+          newest=$(sed -n 's/^previous=v//p' <<< "$next")
+          changed=$(sed -n 's/^changed=//p' <<< "$next")
           release=false dev=false
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
-              echo "The tag $GITHUB_REF_NAME isn't the workspace version $version" >&2
-              exit 1
-            fi
-            [[ "$EVENT" == push ]] && release=true
-          elif [[ "$GITHUB_REF" == refs/heads/main && "$EVENT" != pull_request ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/main && "$EVENT" != pull_request ]]; then
             dev=true
-            [[ "$tagged" == false ]] && release=true
+            release=$changed
           fi
-          if [[ "$tagged" == false ]]; then
-            packaging/changelog-section.sh "$version" >/dev/null
-            newest=$(timeout 60 git ls-remote --tags --refs "$REPO_URL" 'v*' | sed 's|.*refs/tags/v||' \
-              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-            if [[ -n "$newest" && "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]]; then
-              echo "The version $version is older than the newest release $newest" >&2
-              exit 1
-            fi
-            echo "::notice::$tag is not released yet; $([[ $release == true ]] && echo 'this run releases it' || echo 'merging to main releases it')."
+          if [[ "$changed" == true ]]; then
+            echo "::notice::$([[ $release == true ]] && echo 'This run releases' || echo 'Merged, this releases') v$version (the newest release: ${newest:-none})."
+          else
+            echo "::notice::Nothing a release carries changed since v$newest: $([[ $release == true || $dev == true ]] && echo 'this run releases nothing' || echo 'merged, this releases nothing')."
           fi
           {
             echo "version=$version"
+            echo "previous=${newest:+v$newest}"
             echo "release=$release"
             echo "dev=$dev"
             echo "rehearsal=false"
@@ -230,7 +256,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           if [[ "$EVENT" == pull_request ]]; then
             if [[ "$same" == true ]]; then
-              echo "::notice::Merged as it is, this builds nothing new: the dev build ($dev_build) has these sources, and a version change promotes it."
+              echo "::notice::Merged as it is, this builds nothing new: the dev build ($dev_build) has these sources."
             elif [[ "$programs_same" == true ]]; then
               echo "::notice::Merged, this publishes a new dev build without compiling: its programs are the dev build's."
             else
@@ -269,26 +295,38 @@ jobs:
           companion_build=false ramdisk_build=false
           [[ "$programs_build" == true && -z "$pin" ]] && companion_build=true
           [[ "$programs_build" == true && -z "$ramdisk_pin" ]] && ramdisk_build=true
-          # One Mac for everything that needs one: the tests, the companion,
-          # the ramdisk route's programs, both macOS programs and their packages.
+          # A push to main runs no tests: its pull request ran them on the
+          # same sources (see test). A run started by hand does.
+          mac_test=false
+          [[ "$EVENT" == workflow_dispatch ]] && mac_test=$programs_build
+          # The Mac job: the tests (by hand), the companion and the ramdisk
+          # route's programs. Each kind of Mac's programs build in a job of
+          # their own (mac-build), side by side.
+          mac=false
+          [[ "$mac_test" == true || "$companion_build" == true || "$ramdisk_build" == true ]] && mac=true
           printf '%s\n' "build=$build" "promote-dev=$promote" "programs-build=$programs_build" \
             "companion-build=$companion_build" "ramdisk-build=$ramdisk_build" \
-            "mac-test=$programs_build" layout=false "mac=$programs_build" layout-commit= >> "$GITHUB_OUTPUT"
+            "mac-test=$mac_test" layout=false "mac=$mac" layout-commit= >> "$GITHUB_OUTPUT"
 
   test:
     name: Test on ${{ matrix.name }}
     needs: plan
-    # Sources the dev build has were tested when it was built. A run that
-    # compiles no program (an install script changed) runs only the scripts'
-    # tests.
-    if: github.event_name == 'pull_request' || needs.plan.outputs.build == 'true'
-    # On Linux; the tests on macOS run in the one Mac job (mac).
+    # A pull request, and a run started by hand. Not a push to main: main
+    # takes no direct pushes, so its commit is a merged pull request whose
+    # run passed these tests, and testing it again only delays the release.
+    # (A pull request merged without being up to date is the merge of a
+    # tested head with a main that was tested too; the build still has to
+    # compile, and the release's smoke tests still run its programs.) A run
+    # that compiles no program (an install script changed) runs only the
+    # scripts' tests.
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && needs.plan.outputs.build == 'true')
+    # On Linux; the tests on macOS run in the Mac job (mac).
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       CODE: ${{ github.event_name == 'pull_request' || needs.plan.outputs.programs-build == 'true' }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - name: Linux x86_64
@@ -401,11 +439,12 @@ jobs:
           test -s "$RUNNER_TEMP/payload/out/$PLATFORM/linux.bin"
           grep -q "$PLATFORM kernel: its source key matches" build.log
 
-  # Everything that needs a Mac, on one runner: waiting for a Mac runner is
-  # the slowest part of a run, so there is one wait, and none at all when the
-  # plan finds nothing for a Mac to do. Each part runs only when the plan
-  # asks for it:
-  # - the tests on macOS (programs' sources the dev build doesn't have);
+  # What needs a Mac besides the macOS programs (mac-build), on one runner:
+  # waiting for a Mac runner is slow, so there is one wait, and none at all
+  # when the plan finds nothing for it to do. Each part runs only when the
+  # plan asks for it:
+  # - the tests on macOS (a pull request's programs' sources the dev build
+  #   doesn't have);
   # - the screens' layout check (a pull request that changes the companion,
   #   the in-app installer or the fonts): every screen at the size of every
   #   iPhone, iPod touch and iPad, and the companion's tvOS screens in a tvOS
@@ -413,12 +452,11 @@ jobs:
   # - the ramdisk route's programs and the iPad companion, each only when
   #   these sources' file isn't published yet: built here, on Apple's SDKs,
   #   and added to their release under their source key's name. A name is
-  #   never published twice with other contents;
-  # - both macOS programs, the pins written into them, and the downloads.
+  #   never published twice with other contents.
   # Always an Intel Mac: GitHub is short of arm64 Mac runners and drops a
   # job that gets none within 15 minutes, pull requests included.
   mac:
-    name: Everything on the Mac
+    name: Everything else on the Mac
     needs: plan
     if: needs.plan.outputs.mac == 'true'
     runs-on: macos-15-intel
@@ -437,22 +475,19 @@ jobs:
       LAYOUT: ${{ needs.plan.outputs.layout }}
       COMPANION: ${{ needs.plan.outputs.companion-build }}
       RAMDISK: ${{ needs.plan.outputs.ramdisk-build }}
-      PROGRAMS_BUILD: ${{ needs.plan.outputs.programs-build }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Install the Rust toolchain
-        if: env.TEST == 'true' || env.PROGRAMS_BUILD == 'true'
-        run: |
-          rustup toolchain install 1.98.0 --profile minimal
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin --toolchain 1.98.0
+        if: env.TEST == 'true'
+        run: rustup toolchain install 1.98.0 --profile minimal
 
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
-        if: env.TEST == 'true' || env.PROGRAMS_BUILD == 'true'
+        if: env.TEST == 'true'
         with:
-          # Saved on main, restored by pull requests.
+          # Saved on main (the warm job), restored by pull requests.
           shared-key: mac
           save-if: ${{ github.event_name != 'pull_request' }}
 
@@ -617,34 +652,94 @@ jobs:
           echo "pin=$pin" >> "$GITHUB_OUTPUT"
 
       # ---- The macOS programs ----
+  # Each kind of Mac's programs in a job of its own, side by side.
+  mac-build:
+    name: Build for ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.programs-build == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      # Before the cache: its key names the toolchain.
+      - name: Install the Rust toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup target add "$TARGET" --toolchain 1.98.0
+
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        with:
+          shared-key: mac-${{ matrix.target }}
+
       # Built for an explicit target, so the result is the same on either kind
       # of Mac; an Intel one because arm64 runners are short.
-      - name: Build for both kinds of Mac
-        if: env.PROGRAMS_BUILD == 'true'
+      - name: Build
         env:
           ORCHARD_BUILD: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
         run: |
           # Named here again: this part of the workflow is in the programs' key
           # (packaging/build-key.sh), the toolchain with it.
           rustup toolchain install 1.98.0 --profile minimal
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin --toolchain 1.98.0
-          packaging/ci-build.sh aarch64-apple-darwin
-          packaging/ci-build.sh x86_64-apple-darwin
+          rustup target add "$TARGET" --toolchain 1.98.0
+          packaging/ci-build.sh "$TARGET"
 
-      # The pins written into every program, then the downloads: an app
-      # bundle is signed when it is made, the command line here.
-      - name: Write the companion's and the ramdisk programs' pins
-        if: env.PROGRAMS_BUILD == 'true'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: mac-build-${{ matrix.target }}
+          path: out/build/${{ matrix.target }}
+          if-no-files-found: error
+
+  # Both kinds of Mac's programs together: the pins written into every
+  # program, the universal command line, then the downloads: an app bundle
+  # is signed when it is made, the command line here.
+  mac-package:
+    name: Package for macOS
+    needs: [plan, mac, mac-build]
+    if: ${{ !cancelled() && needs.plan.outputs.programs-build == 'true' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Require both builds and the companion
         env:
-          PIN: ${{ steps.companion.outputs.pin || needs.plan.outputs.companion-pin }}
-          RAMDISK_PIN: ${{ steps.ramdisk.outputs.pin || needs.plan.outputs.ramdisk-pin }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e '([.plan, ."mac-build"] | all(.result == "success")) and (.mac.result == "success" or .mac.result == "skipped")' <<< "$NEEDS" >/dev/null
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: mac-build-aarch64-apple-darwin
+          path: out/build/aarch64-apple-darwin
+
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: mac-build-x86_64-apple-darwin
+          path: out/build/x86_64-apple-darwin
+
+      - name: Write the companion's and the ramdisk programs' pins
+        env:
+          PIN: ${{ needs.mac.outputs.companion-pin || needs.plan.outputs.companion-pin }}
+          RAMDISK_PIN: ${{ needs.mac.outputs.ramdisk-pin || needs.plan.outputs.ramdisk-pin }}
         run: |
           chmod +x out/build/*-apple-darwin/*
           packaging/set-companion.sh "$PIN" out/build/*-apple-darwin/*
           packaging/set-ramdisk.sh "$RAMDISK_PIN" out/build/*-apple-darwin/*
 
       - name: Install and try the command line
-        if: env.PROGRAMS_BUILD == 'true'
         run: |
           mkdir -p out/generic
           lipo -create -output out/generic/orchard-macos out/build/{aarch64,x86_64}-apple-darwin/orchard
@@ -653,7 +748,6 @@ jobs:
           packaging/smoke-cli.sh out/generic/orchard-macos
 
       - name: Package
-        if: env.PROGRAMS_BUILD == 'true'
         run: |
           packaging/build-macos.sh Orchard-macOS-arm64.zip out/build/aarch64-apple-darwin/orchard-app
           packaging/build-macos.sh Orchard-macOS-x86_64.zip out/build/x86_64-apple-darwin/orchard-app
@@ -667,7 +761,6 @@ jobs:
           done
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: env.PROGRAMS_BUILD == 'true'
         with:
           name: macos
           path: |
@@ -740,23 +833,17 @@ jobs:
 
   # The dev build's files: this run's programs, or (their sources unchanged)
   # the dev build's own, checked against its checksums; with this commit's
-  # install scripts. Published as the dev build on main; kept as this run's
-  # artifact for promotion either way.
+  # install scripts. Kept as this run's artifact, which the publish job
+  # publishes as the dev build and promotes.
   dev:
-    name: Publish the dev build
-    needs: [plan, test, mac, linux]
-    # Runs whatever happened before it, so that a failed, cancelled or
-    # skipped build fails it instead of leaving the dev build silently old.
-    if: ${{ always() && needs.plan.outputs.build == 'true' }}
+    name: Assemble the dev build
+    needs: [plan, test, mac, mac-package, linux]
+    # Runs when a job before it was skipped; a failed one cancels the run.
+    if: ${{ !cancelled() && needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
-    permissions:
-      contents: write
-      id-token: write      # sign the attestation as this workflow
-      attestations: write  # store it
-    concurrency:
-      group: dev
-      cancel-in-progress: false
+    outputs:
+      superseded: ${{ steps.take.outputs.superseded }}
     env:
       KEY: ${{ needs.plan.outputs.key }}
       PROGRAMS_KEY: ${{ needs.plan.outputs.programs-key }}
@@ -770,10 +857,12 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          # The tests and the Mac job run only when the plan asks for them.
+          jq -e '[.test, .mac] | all(.result == "success" or .result == "skipped")' <<< "$NEEDS" >/dev/null
           if [[ "$BUILT" == true ]]; then
-            jq -e '[.plan, .test, .mac, .linux] | all(.result == "success")' <<< "$NEEDS" >/dev/null
+            jq -e '[.plan, ."mac-package", .linux] | all(.result == "success")' <<< "$NEEDS" >/dev/null
           else
-            jq -e '[.plan, .test] | all(.result == "success")' <<< "$NEEDS" >/dev/null
+            jq -e '.plan.result == "success"' <<< "$NEEDS" >/dev/null
           fi
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -815,8 +904,11 @@ jobs:
 
       # Nothing compiled: the dev build's programs, as it published them for
       # these same programs' sources, and the commit they were built from:
-      # the very files the plan saw, each checked against its digest.
+      # the very files the plan saw, each checked against its digest. When
+      # they are gone because a newer commit's run published the dev build
+      # since, this run has nothing left to publish: the newer one releases.
       - name: Take the dev build's programs
+        id: take
         if: env.BUILT != 'true'
         timeout-minutes: 5
         shell: bash
@@ -825,7 +917,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           read -ra programs <<< "$PROGRAMS"
-          source/packaging/dev-build.sh fetch "$DEV_FILES" dist "${programs[@]}" SHA256SUMS BUILD PROGRAMS-KEY
+          if ! source/packaging/dev-build.sh fetch "$DEV_FILES" dist "${programs[@]}" SHA256SUMS BUILD PROGRAMS-KEY; then
+            dev=$(timeout 60 gh api "repos/$GH_REPO/commits/dev" --jq .sha) || exit 1
+            if [[ "$(timeout 60 gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$dev" --jq .status)" == ahead ]]; then
+              echo "::notice::A newer commit's run ($dev) published the dev build since: it releases this one's changes too."
+              echo superseded=true >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit 1
+          fi
           cd dist
           [[ "$(cat PROGRAMS-KEY)" == "$PROGRAMS_KEY" ]] || { echo "The dev build's programs changed: their key is $(cat PROGRAMS-KEY), not $PROGRAMS_KEY" >&2; exit 1; }
           for name in "${programs[@]}"; do
@@ -837,6 +937,7 @@ jobs:
           echo "::notice::Publishing the dev build's programs (built from $(cat BUILD)) again with this commit's scripts."
 
       - name: Assemble the dev build
+        if: steps.take.outputs.superseded != 'true'
         working-directory: dist
         shell: bash
         env:
@@ -861,34 +962,149 @@ jobs:
           done
           sha256sum "${programs[@]}" VERSION BUILD install.sh distribution-install.sh > SHA256SUMS
 
-      # What a release of this run promotes, when it can't take the dev build.
+      # What the publish job publishes as the dev build, and promotes.
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: needs.plan.outputs.release == 'true'
+        if: steps.take.outputs.superseded != 'true'
         with:
           name: dev
           path: dist
           if-no-files-found: error
 
+  # Everything a run publishes, the dev build and the release, in one job
+  # that runs one run at a time: main runs build side by side, and this is
+  # where they line up. When it is a run's turn, it first checks that no
+  # newer commit's run published already (the newest release's commit, or
+  # the dev build's, is newer than its own): then it publishes nothing, the
+  # newer one carried its changes. So an older commit is never published
+  # after a newer one. Then it chooses the version (packaging/next-version.sh,
+  # from the tags as they are now: two runs never take the same one),
+  # publishes the dev build, and promotes it to the release: the same files,
+  # checked against their checksums, the version written in and the macOS
+  # programs signed again with codesign, as packaging signed them. A Mac for
+  # codesign, an Intel one: GitHub is short of arm64 Mac runners. While one
+  # run publishes, the newest run waiting replaces any older one waiting
+  # (GitHub cancels that one): it publishes its changes too.
+  publish:
+    name: Publish
+    needs: [plan, dev]
+    if: ${{ !cancelled() && (needs.plan.outputs.build == 'true' || needs.plan.outputs.release == 'true') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write      # sign the attestations as this workflow
+      attestations: write  # store them
+    concurrency:
+      group: ${{ needs.plan.outputs.rehearsal == 'true' && format('rehearsal-{0}', github.run_id) || 'tools-publish' }}
+      cancel-in-progress: false
+    env:
+      KEY: ${{ needs.plan.outputs.key }}
+      DEV_FILES: ${{ needs.plan.outputs.dev-files }}
+      BUILT: ${{ needs.plan.outputs.programs-build }}
+      REHEARSAL: ${{ needs.plan.outputs.rehearsal }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # From the dev build: only the plan has run. Otherwise this run's dev
+      # build files, which required every test and build.
+      - name: Require what is published
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          BUILD: ${{ needs.plan.outputs.build }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          if [[ "$BUILD" == true ]]; then
+            jq -e '[.plan, .dev] | all(.result == "success")' <<< "$NEEDS" >/dev/null
+          else
+            jq -e '.plan.result == "success"' <<< "$NEEDS" >/dev/null
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      # macOS has no timeout(1): the step bounds the calls.
+      - name: Choose what to publish
+        id: decide
+        timeout-minutes: 5
+        shell: bash
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          PLANNED: ${{ needs.plan.outputs.version }}
+          BUILD: ${{ needs.plan.outputs.build }}
+          SUPERSEDED: ${{ needs.dev.outputs.superseded }}
+        run: |
+          if [[ "$REHEARSAL" == true ]]; then
+            printf '%s\n' go=true publish-dev=false release=true "version=$PLANNED" previous= >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # How REF's commit relates to this run's: ahead (newer), identical,
+          # behind (older) or diverged; nothing when there is no REF.
+          relation() {
+            local sha
+            sha=$(gh api "repos/$GH_REPO/commits/$1" --jq .sha 2>/dev/null) || return 0
+            gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$sha" --jq .status
+          }
+          next=$(packaging/next-version.sh "$REPO_URL")
+          version=$(sed -n 's/^version=//p' <<< "$next")
+          previous=$(sed -n 's/^previous=//p' <<< "$next")
+          changed=$(sed -n 's/^changed=//p' <<< "$next")
+          go=true
+          if [[ "$SUPERSEDED" == true ]]; then
+            go=false
+          fi
+          if [[ -n "$previous" ]]; then
+            case $(relation "$previous") in
+              ahead|identical)
+                echo "::notice::$previous is of this commit or a newer one: this run publishes nothing."
+                go=false ;;
+            esac
+          fi
+          if [[ "$(relation dev)" == ahead ]]; then
+            echo "::notice::A newer commit's run published the dev build: it releases this one's changes too; this run publishes nothing."
+            go=false
+          fi
+          if [[ "$go" == true ]]; then
+            if [[ "$changed" == true ]]; then
+              echo "::notice::This run releases v$version (the newest release: ${previous:-none})."
+            else
+              echo "::notice::Nothing a release carries changed since $previous: this run releases nothing."
+            fi
+          fi
+          {
+            echo "go=$go"
+            echo "publish-dev=$([[ "$go" == true && "$BUILD" == true ]] && echo true || echo false)"
+            echo "release=$([[ "$go" == true && "$changed" == true ]] && echo true || echo false)"
+            echo "version=$version"
+            echo "previous=$previous"
+          } >> "$GITHUB_OUTPUT"
+
+      # This run's dev build files, with their BUILD and checksums.
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        if: steps.decide.outputs.publish-dev == 'true' || (steps.decide.outputs.release == 'true' && needs.plan.outputs.promote-dev != 'true')
+        with:
+          name: dev
+          path: build
+
       # As a release attests its files: whoever takes a preview from the
       # dev build can check it with gh attestation verify.
-      - name: Attest the build
-        if: toJSON(github.event.repository.private) == 'false' && needs.plan.outputs.dev == 'true'
+      - name: Attest the dev build
+        if: toJSON(github.event.repository.private) == 'false' && steps.decide.outputs.publish-dev == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
-            dist/Orchard-*
-            dist/orchard-*
-            dist/VERSION
-            dist/BUILD
-            dist/SHA256SUMS
+            build/Orchard-*
+            build/orchard-*
+            build/VERSION
+            build/BUILD
+            build/SHA256SUMS
 
-      - name: Publish
-        if: needs.plan.outputs.dev == 'true'
-        working-directory: dist
+      - name: Publish the dev build
+        if: steps.decide.outputs.publish-dev == 'true'
+        timeout-minutes: 15
+        working-directory: build
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
         run: |
           read -ra programs <<< "$PROGRAMS"
@@ -896,13 +1112,12 @@ jobs:
           # The build keys come last (below).
           assets=(VERSION BUILD install.sh distribution-install.sh)
           [[ "$BUILT" == true ]] && assets+=("${programs[@]}")
-          base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/dev"
+          notes=$RUNNER_TEMP/dev-notes.md
           {
-            printf 'Orchard tools built from %s: everything a release carries, before it is one. ' "$COMMIT"
-            printf '%s\n\n' 'A release promotes these same files, with only its version written in.'
-            printf 'Orchard, the app: `curl -fsSL %s/install.sh | sh` (`sh -s -- --cli`: the command line on its own).\n\n' "$base"
-            printf '%s\n' 'With a distribution: the preview install in docs/install.md.'
-          } > notes.md
+            printf 'Orchard tools built from %s: the files the release workflow promotes, kept for its next run. ' "$COMMIT"
+            printf '%s\n\n' 'Every merge to main is released: install the latest release instead.'
+            echo 'Install Orchard: `curl -fsSL https://github.com/OrchardLinux/tools/releases/latest/download/install.sh | sh`'
+          } > "$notes"
           # The tag moves with each build. The build keys go first and come
           # back last: while files are replaced, or when a failed run left
           # them half replaced, the dev build is neither promoted nor are its
@@ -915,7 +1130,7 @@ jobs:
           retry() {
             local try
             for try in 1 2 3; do
-              timeout 300 "$@" && return 0
+              "$@" && return 0
               [[ $try == 3 ]] || { echo "Failed, trying again: $*" >&2; sleep 15; }
             done
             return 1
@@ -926,9 +1141,9 @@ jobs:
               if grep -qx "$key" <<< "$present"; then retry gh release delete-asset dev "$key" --yes; fi
             done
             retry gh api -X PATCH "repos/$GH_REPO/git/refs/tags/dev" -f sha="$COMMIT" -F force=true >/dev/null
-            retry gh release edit dev --title 'Orchard tools dev build' --notes-file notes.md --prerelease
+            retry gh release edit dev --title 'Orchard tools dev build' --notes-file "$notes" --prerelease
           else
-            gh release create dev --target "$COMMIT" --title 'Orchard tools dev build' --notes-file notes.md --prerelease
+            gh release create dev --target "$COMMIT" --title 'Orchard tools dev build' --notes-file "$notes" --prerelease
           fi
           retry gh release upload dev "${assets[@]}" --clobber
           retry gh release upload dev SHA256SUMS --clobber
@@ -939,127 +1154,49 @@ jobs:
           retry gh release upload dev PROGRAMS-KEY --clobber
           retry gh release upload dev BUILD-KEY --clobber
 
-  promote:
-    name: Promote the build to ${{ needs.plan.outputs.version }}
-    needs: [plan, dev]
-    if: ${{ always() && needs.plan.outputs.release == 'true' }}
-    # Writing the version into the macOS apps signs them again, with
-    # codesign, as packaging signed them. An Intel Mac: GitHub is short of
-    # arm64 Mac runners (see companion).
-    runs-on: macos-15-intel
-    timeout-minutes: 15
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      KEY: ${{ needs.plan.outputs.key }}
-      FROM_DEV: ${{ needs.plan.outputs.promote-dev }}
-      DEV_FILES: ${{ needs.plan.outputs.dev-files }}
-    steps:
-      # From the dev build: only the plan has run. Otherwise this run's
-      # dev build files, which required every test and build.
-      - name: Require what the release is made from
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          if [[ "$FROM_DEV" == true ]]; then
-            jq -e '.plan.result == "success"' <<< "$NEEDS" >/dev/null
-          else
-            jq -e '[.plan, .dev] | all(.result == "success")' <<< "$NEEDS" >/dev/null
-          fi
-
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          sparse-checkout: packaging
-          path: source
-
       # The dev build as it was tested, and only if it was built from these
       # sources (its build key) and from no other: the files the plan saw,
-      # each checked against its digest, even if the dev build moved since.
+      # each checked against its digest. No other run published since: a
+      # newer one's dev build would have stopped this one above.
       - name: Take the dev build
-        if: needs.plan.outputs.promote-dev == 'true'
-        # macOS has no timeout(1); the step bounds the download.
+        if: steps.decide.outputs.release == 'true' && needs.plan.outputs.promote-dev == 'true'
         timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
-          source/packaging/dev-build.sh fetch "$DEV_FILES" build
+          packaging/dev-build.sh fetch "$DEV_FILES" build
           [[ "$(cat build/BUILD-KEY)" == "$KEY" ]] || { echo "The dev build changed: its key is $(cat build/BUILD-KEY), not $KEY" >&2; exit 1; }
-          echo "::notice::Promoting the dev build built from $(cat build/BUILD) to $VERSION."
-
-      # This run's dev build files, with their BUILD and checksums.
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        if: needs.plan.outputs.promote-dev != 'true'
-        with:
-          name: dev
-          path: build
+          echo "::notice::Promoting the dev build built from $(cat build/BUILD)."
 
       - name: Promote
+        if: steps.decide.outputs.release == 'true'
         timeout-minutes: 5
-        run: source/packaging/promote.sh "$VERSION" build out
+        env:
+          VERSION: ${{ steps.decide.outputs.version }}
+        run: packaging/promote.sh "$VERSION" build dist
 
       # The promoted programs say their version (the Intel ones run here).
       - name: Try the promoted programs
+        if: steps.decide.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.decide.outputs.version }}
         run: |
-          out/orchard-macos --version | tee /dev/stderr | grep -q "^orchard $VERSION "
+          dist/orchard-macos --version | tee /dev/stderr | grep -q "^orchard $VERSION "
           for zip in Orchard-macOS-arm64.zip Orchard-macOS-x86_64.zip Orchard-macOS.zip; do
-            rm -rf "$RUNNER_TEMP/check" && ditto -x -k "out/$zip" "$RUNNER_TEMP/check"
+            rm -rf "$RUNNER_TEMP/check" && ditto -x -k "dist/$zip" "$RUNNER_TEMP/check"
             codesign --verify --strict "$RUNNER_TEMP/check/Orchard.app"
             [[ "$zip" == *arm64* ]] && continue
             "$RUNNER_TEMP/check/Orchard.app/Contents/MacOS/orchard" --version | tee /dev/stderr | grep -q "^orchard $VERSION "
           done
 
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: release
-          path: out
-          if-no-files-found: error
-
-  release:
-    name: Publish the release
-    needs: [plan, promote]
-    if: ${{ always() && needs.plan.outputs.release == 'true' }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      id-token: write      # sign the attestation as this workflow
-      attestations: write  # store it
-    concurrency:
-      group: release-${{ needs.plan.outputs.version }}
-      cancel-in-progress: false
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      TAG: v${{ needs.plan.outputs.version }}
-      REHEARSAL: ${{ needs.plan.outputs.rehearsal }}
-    steps:
-      - name: Require the promoted build
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" >/dev/null
-
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            CHANGELOG.md
-            packaging/changelog-section.sh
-            install.sh
-            packaging/distribution-install.sh
-          sparse-checkout-cone-mode: false
-          path: source
-
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
-        with:
-          name: release
-          path: dist
-
+      # The notes: CHANGELOG.md's entries the previous release didn't have
+      # (packaging/release-notes.sh), its CHANGELOG.md read from its tag.
       - name: Assemble the release
+        if: steps.decide.outputs.release == 'true'
+        timeout-minutes: 5
         working-directory: dist
         shell: bash
+        env:
+          VERSION: ${{ steps.decide.outputs.version }}
+          PREVIOUS: ${{ steps.decide.outputs.previous }}
         run: |
           if [[ "$(cat VERSION)" != "$VERSION" ]]; then
             echo "The build's version $(cat VERSION) isn't $VERSION" >&2
@@ -1070,16 +1207,21 @@ jobs:
           build=$(cat BUILD)
           read -ra programs <<< "$PROGRAMS"
           assets=("${programs[@]}" VERSION BUILD install.sh distribution-install.sh)
-          cp ../source/install.sh install.sh
-          cp ../source/packaging/distribution-install.sh distribution-install.sh
+          cp ../install.sh install.sh
+          cp ../packaging/distribution-install.sh distribution-install.sh
           for asset in "${assets[@]}"; do
             test -s "$asset"
           done
-          sha256sum "${assets[@]}" > SHA256SUMS
+          shasum -a 256 "${assets[@]}" > SHA256SUMS
           if [[ "$REHEARSAL" == true ]]; then
             changes="## [$VERSION] (a rehearsal)"
           else
-            changes=$(../source/packaging/changelog-section.sh "$VERSION")
+            : > "$RUNNER_TEMP/previous.md"
+            if [[ -n "$PREVIOUS" ]]; then
+              gh api -H 'Accept: application/vnd.github.raw' \
+                "repos/$GH_REPO/contents/CHANGELOG.md?ref=$PREVIOUS" > "$RUNNER_TEMP/previous.md"
+            fi
+            changes=$(../packaging/release-notes.sh "$VERSION" ../CHANGELOG.md "$RUNNER_TEMP/previous.md")
           fi
           {
             printf '%s\n\n' "$changes"
@@ -1089,15 +1231,15 @@ jobs:
             printf '%s\n\n' 'Distributions publish distribution-install.sh with their name filled in, as their own install.sh.'
             printf '%s\n' '| Asset | Bytes | SHA-256 |' '| --- | ---: | --- |'
             while read -r hash asset; do
-              printf "| \`%s\` | %s | \`%s\` |\n" "$asset" "$(stat -c %s "$asset")" "$hash"
+              printf "| \`%s\` | %s | \`%s\` |\n" "$asset" "$(wc -c < "$asset" | tr -d ' ')" "$hash"
             done < SHA256SUMS
-          } > release-notes.md
-          tee -a "$GITHUB_STEP_SUMMARY" < release-notes.md
+          } > "$RUNNER_TEMP/release-notes.md"
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/release-notes.md"
 
       # Private repositories can't attest; a public one attests every asset, as
       # orchard does, so publishing can check the build with gh attestation verify.
-      - name: Attest the build
-        if: toJSON(github.event.repository.private) == 'false' && needs.plan.outputs.rehearsal != 'true'
+      - name: Attest the release
+        if: toJSON(github.event.repository.private) == 'false' && steps.decide.outputs.release == 'true' && env.REHEARSAL != 'true'
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
@@ -1110,16 +1252,16 @@ jobs:
       # The same attestation as a file next to the assets, for checking
       # without asking GitHub.
       - name: Add the attestation bundle
-        if: toJSON(github.event.repository.private) == 'false' && needs.plan.outputs.rehearsal != 'true'
+        if: toJSON(github.event.repository.private) == 'false' && steps.decide.outputs.release == 'true' && env.REHEARSAL != 'true'
         env:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
         run: cp "$BUNDLE_PATH" dist/orchard-tools.sigstore.jsonl
 
       # A rehearsal ends here: the release as it would be published.
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: needs.plan.outputs.rehearsal == 'true'
+        if: env.REHEARSAL == 'true'
         with:
-          name: rehearsal-${{ needs.plan.outputs.version }}
+          name: rehearsal-${{ steps.decide.outputs.version }}
           path: dist
           if-no-files-found: error
 
@@ -1127,13 +1269,14 @@ jobs:
       # creates the tag on this commit: the tag and the release appear
       # together, complete, or not at all. A draft left by a failed attempt
       # is replaced; a published release is never touched.
-      - name: Publish
-        if: needs.plan.outputs.rehearsal != 'true'
+      - name: Publish the release
+        if: steps.decide.outputs.release == 'true' && env.REHEARSAL != 'true'
+        timeout-minutes: 10
         working-directory: dist
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          TAG: v${{ steps.decide.outputs.version }}
+          VERSION: ${{ steps.decide.outputs.version }}
         run: |
           read -ra programs <<< "$PROGRAMS"
           assets=("${programs[@]}" VERSION BUILD install.sh distribution-install.sh SHA256SUMS)
@@ -1147,12 +1290,56 @@ jobs:
             fi
             gh release delete "$TAG" --yes
           fi
-          if [[ "$GITHUB_REF" == "refs/tags/$TAG" ]]; then
-            where=(--verify-tag)
-          else
-            where=(--target "$GITHUB_SHA")
-          fi
-          gh release create "$TAG" "${where[@]}" --latest \
+          gh release create "$TAG" --target "$GITHUB_SHA" --latest \
             --title "Orchard tools $VERSION" \
-            --notes-file release-notes.md "${assets[@]}"
+            --notes-file "$RUNNER_TEMP/release-notes.md" "${assets[@]}"
           echo "::notice::Published $TAG: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG"
+
+  # After the release, off its path: the tests' build cache that pull
+  # requests restore (restoring, never saving, as caches are per branch),
+  # compiled for the new main without running anything, so a pull
+  # request's tests stay as quick as when main ran them.
+  warm:
+    name: Prepare the tests' cache on ${{ matrix.name }}
+    needs: [plan, publish]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.plan.outputs.programs-build == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-22.04
+            cache: test
+          - name: Linux aarch64
+            runner: ubuntu-22.04-arm
+            cache: test
+          - name: macOS
+            runner: macos-15-intel
+            cache: mac
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install the build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libvulkan-dev \
+            libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.98.0 --profile minimal
+
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        with:
+          shared-key: ${{ matrix.cache }}
+
+      # What a pull request's tests and smoke test compile.
+      - name: Compile the tests
+        run: |
+          cargo test --workspace --no-run
+          cargo build -p orchard-cli

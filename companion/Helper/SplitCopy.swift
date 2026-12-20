@@ -5,8 +5,8 @@
 // there (PROTOCOL.md, "The split's copy"). The engine's own journal stays where
 // it is (root's, 0700/0600); this copy is written in the same moments: by the
 // worker right before each APFS call (after the engine wrote its journal), and
-// by the helper whenever the operation changes. The worker then waits for the
-// disk to settle before the call (`beforeCall`).
+// by the helper whenever the operation changes. The worker then writes out
+// everything cached before the call (`beforeCall`).
 //
 // Shared by the companion's helper and the in-app installer's helper.
 import Foundation
@@ -124,13 +124,10 @@ enum SplitCopy {
     }
 
     /// The worker, right before its APFS call: the engine's journal names the
-    /// step it is released into. Writes the copy, writes out everything cached
-    /// and waits until the disk has settled (`settle`), so that no write of
-    /// ours is still in flight when the call takes its APFS lock: a write
-    /// completing on the storage workloop needs that lock, and iPadOS then
-    /// deadlocks and restarts (omarchy-a#113). The engine's quiet gate ran
-    /// before the journal and this copy were written. Returns the log line,
-    /// which the caller writes after the call: the log is on the same disk.
+    /// step it is released into. Writes the copy and writes out everything
+    /// cached, so that no write of ours is still in flight when the call takes
+    /// its APFS lock (omarchy-a#113). Returns the log line, which the caller
+    /// writes after the call: the log is on the same disk.
     static func beforeCall(journal: String) -> String {
         struct Journal: Decodable { var operation: ResizeCore.Operation }
         var step = "APFS call"
@@ -139,68 +136,8 @@ enum SplitCopy {
             update(saved.operation, boot: DeviceEngine.bootIdentity())
             if let number = saved.operation.apfsStep?.number { step = "APFS shrink step \(number)" }
         }
-        let wrote = ProcessInfo.processInfo.systemUptime
         Darwin.sync()
-        let settled = settle(wrote: wrote, now: { ProcessInfo.processInfo.systemUptime },
-                             sample: diskActivity, sleep: { Thread.sleep(forTimeInterval: $0) })
-        return step + ": " + describe(settled)
-    }
-
-    /// How long the disk must show no write before the call, and how long the
-    /// worker waits for that at most: the engine's gate found the disk quiet for
-    /// 45 s just before, so what is left are the journal, this copy and their
-    /// flush. A disk that does not settle must not hold the split: the call
-    /// then goes ahead, and the log says so.
-    static let settleQuietSeconds: Double = 5
-    static let settleMaximumWait: Double = 30
-    static let settlePollSeconds: Double = 0.5
-
-    struct Settled: Equatable {
-        /// The disk showed no write for `settleQuietSeconds`.
-        var quiet: Bool
-        /// Seconds the worker waited.
-        var waited: Double
-        /// Seconds from the last write seen (or the copy's own) to the call.
-        var sinceLastWrite: Double
-    }
-
-    /// Polls `sample` until it has not changed for `settleQuietSeconds`, or
-    /// `settleMaximumWait` passed. `wrote` is when the worker's own writes
-    /// ended (before their flush). Clocks and probe are passed in for tests.
-    static func settle(wrote: Double, now: () -> Double, sample: () -> DiskActivity, sleep: (Double) -> Void) -> Settled {
-        let start = now()
-        var last = sample()
-        var lastWrite = wrote
-        while true {
-            let current = now()
-            if current - start >= settleQuietSeconds && current - lastWrite >= settleQuietSeconds {
-                return Settled(quiet: true, waited: current - start, sinceLastWrite: current - lastWrite)
-            }
-            if current - start >= settleMaximumWait {
-                return Settled(quiet: false, waited: current - start, sinceLastWrite: current - lastWrite)
-            }
-            sleep(settlePollSeconds)
-            let next = sample()
-            if next != last { last = next; lastWrite = now() }
-        }
-    }
-
-    static func describe(_ settled: Settled) -> String {
-        let last = String(format: "last write %.1f s before the call", settled.sinceLastWrite)
-        return settled.quiet
-            ? "split copy written; the disk was quiet after \(Int(settled.waited)) s (\(last))"
-            : "split copy written; the disk was still being written after \(Int(settled.waited)) s; called anyway (\(last))"
-    }
-
-    /// What the disk has written so far, read without touching it: the block
-    /// drivers' write counters (IOKit, as the engine's quiet gate reads them)
-    /// and the data volume's free blocks.
-    static func diskActivity() -> DiskActivity {
-        var bytes: UInt64 = 0, operations: UInt64 = 0
-        let counted = raf_disk_write_totals(&bytes, &operations) == 0
-        var info = statfs()
-        let free = statfs("/private/var", &info) == 0 ? UInt64(info.f_bfree) : nil
-        return DiskActivity(writeBytes: counted ? bytes : nil, writeOperations: counted ? operations : nil, freeBlocks: free)
+        return step + ": split copy written and flushed"
     }
 
     /// The helper's start: a copy that says running from another boot means

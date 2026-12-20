@@ -1297,10 +1297,25 @@ pub fn run(app: Kind) {
     // As ssh's ProxyCommand (the checkra1n helper's session): the cable's
     // connection on this program's input and output, and nothing else.
     let args: Vec<String> = std::env::args().collect();
+    // orchard's own usbmux server (Linux without usbmuxd), started detached
+    // by this program itself.
+    if let [_, command] = args.as_slice() {
+        if command == orchard_runtime::usbmux::OWN_COMMAND {
+            if let Err(e) = orchard_runtime::usbmux::serve_own() {
+                eprintln!("usbmuxd: {e}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+    }
     if let [_, command, port, udid] = args.as_slice() {
         if command == "usbmux-proxy" {
             if let Ok(port) = port.parse() {
-                let _ = orchard_runtime::usbmux::proxy(port, udid);
+                // ssh shows the proxy's stderr: the real cause of a refused connection.
+                if let Err(e) = orchard_runtime::usbmux::proxy(port, udid) {
+                    eprintln!("usbmux-proxy: {e}");
+                    std::process::exit(1);
+                }
             }
             std::process::exit(0);
         }
@@ -1336,7 +1351,18 @@ pub fn run(app: Kind) {
                     .args(["-e", &format!("display alert \"{name} can't start\" message \"{quoted}\" as critical")])
                     .status();
             } else {
-                let _ = std::process::Command::new("notify-send").args(["-u", "critical", &format!("{name} can't start"), &text]).status();
+                // The first alert this desktop has; the terminal's line above stays either way.
+                let title = format!("{name} can't start");
+                let shown = [
+                    ("notify-send", vec!["-u".to_owned(), "critical".to_owned(), title.clone(), text.clone()]),
+                    ("zenity", vec!["--error".to_owned(), format!("--title={title}"), format!("--text={text}")]),
+                    ("kdialog", vec!["--title".to_owned(), title.clone(), "--error".to_owned(), text.clone()]),
+                ]
+                .iter()
+                .any(|(program, args)| std::process::Command::new(program).args(args).status().is_ok_and(|s| s.success()));
+                if !shown {
+                    eprintln!("(no notify-send, zenity or kdialog here to show this on screen)");
+                }
             }
             std::process::exit(1);
         }

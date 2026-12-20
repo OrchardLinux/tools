@@ -6,6 +6,7 @@ pub mod gaster;
 pub mod host;
 use orchard_cache::inherit;
 pub mod keys;
+pub mod m1n1_board;
 pub use orchard_cache::lock;
 pub mod select;
 pub mod session;

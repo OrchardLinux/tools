@@ -183,7 +183,14 @@ pub fn is_locked(error: &Error) -> bool {
 /// with the pair record's ids, then TLS with its certificates.
 fn session(socket: &Path, udid: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, UnixStream>> {
     let wrong = |what: &str| Error::new(Code::Network, format!("the pair record's {what} can't be used"));
-    let record = usbmux::pair_record(socket, udid)?;
+    let record = match usbmux::pair_record(socket, udid) {
+        // Without usbmuxd nobody paired yet: orchard asks the device itself.
+        Err(e) if e.code == Code::Refused && usbmux::is_own(socket) => {
+            pair(socket, udid)?;
+            usbmux::pair_record(socket, udid)?
+        }
+        other => other?,
+    };
     let text = |key: &str| record.get(key).and_then(Value::as_string).map(str::to_owned).ok_or_else(|| wrong(key));
 
     let mut stream = usbmux::connect(socket, udid, PORT)?;
@@ -198,13 +205,79 @@ fn session(socket: &Path, udid: &str) -> Result<rustls::StreamOwned<rustls::Clie
     let reply = request(&mut stream, start)?;
     if let Some(error) = reply.get("Error").and_then(Value::as_string) {
         // PasswordProtected: locked since it started. InvalidHostID: the
-        // user took the trust back on the device.
+        // user took the trust back on the device; orchard's own usbmux
+        // forgets the record, so the next try pairs again (usbmuxd's
+        // preflight does that itself).
+        if error == "InvalidHostID" && usbmux::is_own(socket) {
+            let _ = usbmux::delete_pair_record(socket, udid);
+        }
         return Err(Error::new(Code::Refused, format!("the device refused the session ({error})")).hint("unlock the device and tap Trust"));
     }
     if reply.get("EnableSessionSSL").and_then(Value::as_boolean) != Some(true) {
         return Err(Error::new(Code::Network, "lockdown offered no secure session"));
     }
     Ok(rustls::StreamOwned::new(tls(&record)?, stream))
+}
+
+/// The records made for devices that haven't answered the Trust question
+/// yet, by UDID: asked again, a device gets the same certificates.
+static PENDING: std::sync::Mutex<Option<std::collections::HashMap<String, Dictionary>>> = std::sync::Mutex::new(None);
+
+/// Pairs this computer with the device (lockdown's Pair request): the
+/// device shows "Trust This Computer?" and answers once the user tapped
+/// Trust; the record goes to usbmux (SavePairRecord). Until then it is
+/// refused: PairingDialogResponsePending while the question is open,
+/// PasswordProtected while the device is locked ([`is_locked`]),
+/// UserDeniedPairing for Don't Trust. Asking again is safe.
+pub fn pair(socket: &Path, udid: &str) -> Result<()> {
+    let mut stream = usbmux::connect(socket, udid, PORT)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.get(udid).cloned());
+    let mut record = match pending {
+        Some(r) => r,
+        None => {
+            let key = get(&mut stream, "DevicePublicKey")?
+                .and_then(|v| v.as_data().map(<[u8]>::to_vec))
+                .ok_or_else(|| Error::new(Code::Network, "the device gave no public key to pair with"))?;
+            let buid = usbmux::buid(socket)?;
+            let host_id = orchard_usbmux_direct::store::uuid()?;
+            let r = crate::pairing::record(&key, &buid, &host_id, crate::pairing::BITS)?;
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(udid.to_owned(), r.clone());
+            r
+        }
+    };
+    let mut options = Dictionary::new();
+    options.insert("ExtendedPairingErrors".into(), true.into());
+    let mut body = Dictionary::new();
+    body.insert("Label".into(), "orchard-installer".into());
+    body.insert("ProtocolVersion".into(), "2".into());
+    body.insert("Request".into(), "Pair".into());
+    body.insert("PairRecord".into(), Value::Dictionary(crate::pairing::for_device(&record)));
+    body.insert("PairingOptions".into(), Value::Dictionary(options));
+    let reply = request(&mut stream, body)?;
+    if let Some(error) = reply.get("Error").and_then(Value::as_string) {
+        let (what, hint) = match error {
+            "PairingDialogResponsePending" => ("the device asks whether to trust this computer", "tap Trust on the device"),
+            "UserDeniedPairing" => ("the device was told not to trust this computer", "unplug the device, plug it back in and tap Trust"),
+            LOCKED => ("the device is locked", "unlock the device"),
+            _ => ("the device didn't pair", "unlock the device and tap Trust"),
+        };
+        if error == "UserDeniedPairing" {
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().remove(udid);
+        }
+        return Err(Error::new(Code::Refused, format!("{what} ({error})")).hint(hint));
+    }
+    if let Some(bag) = reply.get("EscrowBag") {
+        record.insert("EscrowBag".into(), bag.clone());
+    }
+    if let Some(mac) = get(&mut stream, "WiFiAddress").ok().flatten() {
+        record.insert("WiFiMACAddress".into(), mac);
+    }
+    usbmux::save_pair_record(socket, udid, &record)?;
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().remove(udid);
+    eprintln!("{} lockdown: paired with {udid}", crate::install::stamp());
+    Ok(())
 }
 
 /// A connection to one of the device's services (AFC, the crash reports),

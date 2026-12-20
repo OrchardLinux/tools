@@ -27,6 +27,12 @@ it goes wrong, iOS may need a restore.
 A failure before the split writes nothing; the device restarts into iOS, or
 needs a forced restart by its buttons.
 
+The shrink is one call to Apple's resize. While it runs, the program asks
+APFS how far it is (a percent, `APFSContainerGetResizeProgress`; where APFS
+gives none, the disk's own checkpoints say it) and the installer shows
+that. Nothing waits between steps, because there are none. `cancel` asks
+APFS to give the shrink up; APFS then puts the container back as it was.
+
 ## Running it
 
 The route's two programs are published with each release and fetched when
@@ -58,3 +64,24 @@ target/debug/orchard install --access ramdisk
 The tool's output, and its logs: `~/Library/Caches/orchard/logs/`, the
 newest run log and `companion-<udid>.log` (the ramdisk program's own log).
 A serial console's log, where there is one, says the most.
+
+## Ramdisks that take no files
+
+Apple's ramdisk of iOS 12 has no `mount_tmpfs`, and its kernel refuses to
+make the root writable (`mount -u -w /`: "Operation not permitted", iPhone 6
+Plus, iOS 12.5.8, 2026-12-18). So in an HFS+ ramdisk (iOS 12 to 15), which
+has free blocks, the computer puts the whole program in place of
+`PurpleReverseProxy`, not the starter: its hello says `"split": true`, and
+nothing is put beside it. Where no folder takes files, the program keeps its
+log and a split's state in POSIX shared memory by the files' names. A test
+build on the Mac does the same with `ORCHARD_TEST_NO_FOLDER=1`.
+
+## One sector at a time
+
+The program reads and writes the storage (`/dev/rdiskN`) one sector per
+call, through a buffer that starts on a page. A longer request is split by
+the kernel's block layer, which issues the second piece from where the first
+completes; the A8's storage driver (AppleStorageProcessor, iPhone 6 Plus,
+iOS 12.5.8) panics there: "ASP - Command issue is illegal in workloop
+context". The panic's backtrace: the request's completion, IOStorageFamily's
+next piece, `IONANDBlockDevice::doAsyncReadWrite`, `ASPStorage::ExecuteCommand`.

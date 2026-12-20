@@ -41,7 +41,17 @@ pub(crate) fn open(device: &Device, function: Function) -> Result<Tty, Fault> {
             ),
         )
     })?;
-    crate::error::denied_a_while(|| Tty::open(&path))
+    crate::error::denied_a_while(|| Tty::open(&path)).map_err(|mut fault| {
+        // Busy: another program has the port (on Linux often ModemManager).
+        if fault.kind == Kind::Busy {
+            let holders: Vec<String> = crate::holders::file_holders(&path).into_iter().map(|(pid, name)| format!("{name} (pid {pid})")).collect();
+            fault.detail = match holders.is_empty() {
+                false => format!("{}; open in {}", fault.detail, holders.join(", ")),
+                true => format!("{}; held by a program of another account (`sudo lsof {}` names it)", fault.detail, path.display()),
+            };
+        }
+        fault
+    })
 }
 
 /// How often `open` looks for the port.
@@ -86,7 +96,7 @@ pub fn serial_ports(devices: &[Device]) -> Vec<Option<PathBuf>> {
 /// Finds ports from one reading of the host's devices.
 #[cfg(target_os = "macos")]
 fn lookup() -> impl Fn(&str, Option<Function>) -> Option<PathBuf> {
-    let registry = registry::read().ok();
+    let registry = registry::read_or_say();
     move |location, function| find_in(registry.as_ref()?, location, function).ok().flatten()
 }
 
@@ -181,6 +191,13 @@ pub(crate) mod registry {
     const LIMIT: Duration = Duration::from_secs(10);
 
     /// All USB devices with everything below them, as a property list.
+    /// [`read`], with a failure said once into the log: a registry that
+    /// can't be read otherwise looks like "no port".
+    pub fn read_or_say() -> Option<Value> {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        read().map_err(|e| SAID.call_once(|| eprintln!("usb: the USB registry could not be read, so no serial port or network link can be found: {}", e.detail))).ok()
+    }
+
     pub fn read() -> Result<Value, Fault> {
         let failed = |why: String| Fault::new(Kind::Other, format!("ioreg: {why}"));
         let mut child = Command::new("/usr/sbin/ioreg")

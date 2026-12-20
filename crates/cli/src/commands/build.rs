@@ -133,16 +133,18 @@ impl Report for Built {
     }
 }
 
-/// The board of the one device attached in DFU or Pongo mode, if the data
-/// describes it. Only lists USB devices: nothing is opened.
+/// The board of the one device attached in DFU mode, Pongo or m1n1's
+/// proxy, if the data describes it. Only m1n1's proxy is talked to (its
+/// serial doesn't name the board; its device tree does).
 fn attached_board(global: &Global, root: &Path) -> Option<String> {
     let devices = select::matching(&mut Host, &global.device.selector(None)).ok()?;
     let mut waiting = devices
         .iter()
-        .filter(|d| matches!(d.mode, Mode::Dfu | Mode::Pongo));
+        .filter(|d| matches!(d.mode, Mode::Dfu | Mode::Pongo | Mode::M1n1));
     let (device, None) = (waiting.next()?, waiting.next()) else {
         return None;
     };
+    let device = &orchard_device::m1n1_board::with_board(device);
     let hex = |text: &Option<String>| {
         text.as_deref()
             .and_then(|t| u32::from_str_radix(t, 16).ok())

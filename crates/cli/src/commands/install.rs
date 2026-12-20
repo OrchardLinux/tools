@@ -358,6 +358,8 @@ fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orch
         // Running a command is no press for a restart into recovery mode:
         // each waits for Enter on the round's steps.
         wait_for_start: true,
+        // The program's, kept from the start's Options (SetOptions).
+        from_proxy: false,
     }))
 }
 
@@ -582,8 +584,8 @@ pub struct LaunchArgs {
     pub index: Option<String>,
     /// Start the system installed into a disk file on this computer
     /// (install --disk), and serve the file until it shuts down: FILE, else
-    /// the disks folder's one made with this device. The device must be in
-    /// DFU mode
+    /// the disks folder's one made with this device. The device is in DFU
+    /// mode, or waits in m1n1's proxy
     #[arg(long, num_args = 0..=1, value_name = "FILE", conflicts_with = "demo")]
     pub disk: Option<Option<PathBuf>>,
 }
@@ -1794,6 +1796,10 @@ struct Shared {
     stalled: bool,
     /// The program last said to be using the device.
     used: Option<String>,
+    /// The usbmuxd problem last said, so each change is said once.
+    usbmuxd: Option<orchard_flow::Usbmuxd>,
+    /// Its start's state last said.
+    usbmuxd_fix: Option<orchard_flow::UsbmuxdFix>,
     /// Its notice, as it stands on the terminal.
     used_notice: UsedNotice,
     /// The devices last listed for "More than one device connected".
@@ -1897,7 +1903,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1915,6 +1921,10 @@ impl Shared {
         // take (the device is off the cable) can be made again.
         if self.retry_key && typed.iter().any(|k| matches!(k, 'r' | 'R')) {
             events.push(Event::Retry);
+        }
+        // u starts usbmuxd while its notice stands.
+        if self.usbmuxd.is_some() && typed.iter().any(|k| matches!(k, 'u' | 'U')) {
+            events.push(Event::FixUsbmuxd);
         }
         events
     }
@@ -2379,6 +2389,34 @@ impl Shared {
             out.warn(orchard_flow::for_device(&format!("{name} is using your iPad")));
             out.sub(orchard_flow::for_device("Quit it if starting your iPad doesn't work: it can keep the installer from starting it."));
         }
+        // usbmuxd doesn't answer while the device runs iOS: said once per
+        // change, with the command that fixes it here.
+        if flow.usbmuxd != self.usbmuxd {
+            if let Some(problem) = &flow.usbmuxd {
+                let (head, body) = problem.text();
+                out.event(json!({"event": "needs", "action": "usbmuxd", "installed": problem.installed, "command": problem.command}));
+                out.warn(head);
+                out.sub(orchard_flow::for_device(&body));
+                if problem.command.is_some() {
+                    let what = if problem.installed { "start" } else { "install" };
+                    out.term.line(vec![s("  Press ", MUTED), s("u", BLUE), s(format!(" to {what} it now (asks for your password)"), MUTED)]);
+                }
+            } else if self.usbmuxd.is_some() {
+                out.event(json!({"event": "usbmuxd", "answers": true}));
+            }
+            self.usbmuxd = flow.usbmuxd.clone();
+        }
+        if flow.usbmuxd_fix != self.usbmuxd_fix {
+            match &flow.usbmuxd_fix {
+                Some(orchard_flow::UsbmuxdFix::Running) => out.sub("Starting usbmuxd…"),
+                Some(orchard_flow::UsbmuxdFix::Failed(why)) => {
+                    out.warn(format!("That didn't work: {why}"));
+                    out.term.line(vec![s("  Press ", MUTED), s("u", BLUE), s(" to try again", MUTED)]);
+                }
+                None => {}
+            }
+            self.usbmuxd_fix = flow.usbmuxd_fix.clone();
+        }
         // The guided run's phases, one event per change.
         match flow.state.recovery() {
             Some(run) if self.phase_said.as_ref() != Some(&run.phase) => {
@@ -2401,7 +2439,7 @@ impl Shared {
                     self.waiting = Waiting::new();
                     self.unresponsive_said = false;
                 }
-                if flow.unresponsive && !self.unresponsive_said {
+                if flow.unresponsive && flow.usbmuxd.is_none() && !self.unresponsive_said {
                     self.unresponsive_said = true;
                     out.event(json!({"event": "needs", "action": "replug"}));
                     out.warn(orchard_runtime::usbmux::unresponsive_text());
@@ -2543,7 +2581,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
     // The orchard given, from the start (Options sent later can't change it).
     let given = flow_options(args.access_route(), None, &args.tool, args.orchard.as_ref(), args.busy_cpu, true).ok().flatten().map(|o| o.orchard).filter(|_| args.orchard.is_some() || std::env::var_os("ORCHARD_VERSION").is_some());
-    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), wait_for_start: true, ..Default::default() };
+    // A device waiting in m1n1's proxy is installed from there.
+    let first = orchard_flow::Options { orchard: given.unwrap_or_default(), wait_for_start: true, from_proxy: true, ..Default::default() };
     // No system given: one of orchard's list, chosen once the terminal is
     // ours (below). Where it can't be asked (no terminal, --json, --yes,
     // which never chooses a system, or no list) the run ends at once,
@@ -2751,6 +2790,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // The ramdisk route's split: whether the run is on that route, and when
     // its first Ctrl-C was said.
     let mut ramdisk_route = false;
+    let mut ramdisk_device: Option<String> = None;
     let mut resize_warned: Option<Instant> = None;
     let mut disk_asked = false;
     let mut disk_said = false;
@@ -2785,7 +2825,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             match pressed {
                 ResizeInterrupt::Warn => {
                     resize_warned = Some(Instant::now());
-                    out.warn(orchard_flow::for_device(&format!("The storage is being resized. Ctrl-C again within {} seconds quits; the resize goes on on your iPad either way.", RESIZE_QUIT.as_secs())));
+                    out.warn(orchard_flow::for_device(&format!("iPadOS is being resized. Press Ctrl-C again within {} seconds to cancel the resize and end the installer: iPadOS is put back as it was, and your iPad restarts.", RESIZE_QUIT.as_secs())));
                 }
                 // A press that came just now stays: it is the second one.
                 ResizeInterrupt::Forget if INTERRUPTS.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => resize_warned = None,
@@ -2798,6 +2838,22 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.warn(orchard_flow::for_device("Wait until it's done: your iPad is working on it. Ctrl-C again quits anyway."));
                 }
             } else {
+                // The ramdisk route's resize: the second Ctrl-C cancels it.
+                // APFS puts iPadOS back as it was, and the device restarts.
+                if resizing {
+                    out.term.live(None);
+                    out.warn(orchard_flow::for_device("Cancelling the resize"));
+                    let cache = orchard_cache::store::Store::open(global.cache.as_deref()).map(|s| s.dir().to_owned());
+                    let cancelled = match (&ramdisk_device, cache) {
+                        (Some(ecid), Ok(cache)) => orchard_runtime::ramdisk_access::cancel(std::path::Path::new(orchard_runtime::usbmux::SOCKET), &cache, ecid, Duration::from_secs(90)),
+                        _ => Ok(false),
+                    };
+                    match cancelled {
+                        Ok(true) => out.muted(orchard_flow::for_device("The resize was cancelled. iPadOS is as it was; your iPad restarts.")),
+                        Ok(false) => out.fail(orchard_flow::for_device("Your iPad wasn't found to cancel the resize: it goes on by itself")),
+                        Err(e) => out.fail(format!("{}: {e}", orchard_flow::for_device("The resize couldn't be cancelled and goes on on your iPad"))),
+                    }
+                }
                 // Leaves a temporary iPadOS by restarting the iPad, as the window does.
                 send(Event::Quit);
                 std::thread::sleep(Duration::from_secs(2));
@@ -2866,6 +2922,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             Next::Go { first } => first,
         };
         ramdisk_route = flow.helper() == Some(orchard_flow::Helper::Ramdisk);
+        ramdisk_device = flow.state.device().map(|d| d.id.0.clone()).or(ramdisk_device);
         // Renamed: the iPad restarts without the snapshot (T.3j); the round
         // into DFU mode and the start follow as usual.
         if snapshot_busy == Some(false) && !matches!(flow.state, State::ChooseSplit { .. }) && !renamed_said {
@@ -3126,10 +3183,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     }
                     match (*mode, resize) {
                         _ if kdfu => send(Event::Continue),
-                        // In pwned DFU mode the install comes next; making
-                        // room needs iPadOS first.
-                        (UsbMode::PwnedDfu, true) => send(Event::MakeRoom),
-                        (UsbMode::PwnedDfu, false) | (_, true) => send(Event::Continue),
+                        // In pwned DFU mode or m1n1's proxy the install
+                        // comes next; making room needs iPadOS first.
+                        (UsbMode::PwnedDfu | UsbMode::M1n1, true) => send(Event::MakeRoom),
+                        (UsbMode::PwnedDfu | UsbMode::M1n1, false) | (_, true) => send(Event::Continue),
                         // Into the existing split (the window's Skip).
                         (_, false) => {
                             send(Event::Skip);

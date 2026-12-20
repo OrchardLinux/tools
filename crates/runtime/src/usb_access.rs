@@ -1,7 +1,7 @@
 //! Linux: lets the user's own account reach the device on USB, once per
 //! computer: a udev rule for every stage orchard and the windows talk to
-//! (DFU, recovery, Pongo, m1n1, and Orchard's own systems with their serial
-//! consoles), plus write access to the port's `disable` control of a device
+//! (DFU, recovery, Pongo, m1n1, Orchard's own systems with their serial
+//! consoles, and iOS itself for orchard's own usbmux), plus write access to the port's `disable` control of a device
 //! in DFU, for the USB port reset after checkm8 (replug.rs). ModemManager
 //! and libmtp's mtp-probe are told to leave all of them alone.
 //!
@@ -38,6 +38,10 @@ const WITH_CONSOLE: [u16; 4] = [0x4142, 0x4144, 0x4145, 0x4146];
 /// `launch --disk` can't claim the disk interface and the system waits for its
 /// disk.
 const INSTALLED: u16 = 0x1014;
+/// Devices running iOS (0x1290 to 0x12bf, as usbmuxd's rule matches them):
+/// without usbmuxd orchard opens their usbmux interface itself
+/// (orchard_usbmux_direct), and sets their configuration.
+const IOS: &str = "129[0-9a-f]|12[ab][0-9a-f]";
 /// m1n1's proxy, which is a serial port too.
 const M1N1: (u16, u16) = (0x1209, 0x316d);
 const DFU: u16 = 0x1227;
@@ -48,6 +52,11 @@ const FASTCHARGE: &str = "apple-mfi-fastcharge";
 /// `ORCHARD_FASTCHARGE_OFF=1`: the rule also takes that driver off a device
 /// in DFU or recovery mode.
 const FASTCHARGE_OFF: &str = "ORCHARD_FASTCHARGE_OFF";
+/// The rule's match for an Apple device arriving in recovery or DFU mode.
+const OLD_SCHEME_MATCH: &str = "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"1227|1281\"";
+/// What it runs: bit 0 of its port's quirks on, the other bits kept. udev
+/// reads `$$` as `$` and `%%` as `%`; `%p` is the device's path.
+const OLD_SCHEME_RUN: &str = "/bin/sh -c 'q=/sys%p/port/quirks; [ -w $$q ] && printf %%x $$(( 0x$$(cat $$q) | 1 )) > $$q'";
 /// What tells ModemManager to leave a device alone.
 const MM_IGNORE: &str = "ENV{ID_MM_DEVICE_IGNORE}=\"1\"";
 /// What tells libmtp's rule not to probe a device (mtp-probe).
@@ -74,21 +83,42 @@ fn fastcharge_off() -> bool {
     }
 }
 
-/// The rule file for this group.
+/// The rule file for this group: the device nodes' and the port switch's.
 pub fn rules(group: &str) -> Result<String> {
-    rules_with(group, fastcharge_off())
+    rules_for(Some(group), group, fastcharge_off())
+}
+
+/// The rule file for this user's groups (see [`groups`]).
+fn rules_here() -> Result<String> {
+    let (node, port) = groups()?;
+    rules_for(node.as_deref(), &port, fastcharge_off())
 }
 
 /// The rule file for this group, with or without the fast-charge line.
 fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
-    if group.is_empty() || !group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err(Error::new(Code::InvalidInput, format!("unsupported group name: {group}")));
+    rules_for(Some(group), group, fastcharge_off)
+}
+
+/// The rule file: the device nodes owned by `node` (a system group; none:
+/// the logged-in user's access alone, uaccess), the port's switch by `port`
+/// (a shell command's chgrp, where any group works).
+fn rules_for(node: Option<&str>, port: &str, fastcharge_off: bool) -> Result<String> {
+    let valid = |g: &str| !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    for g in node.into_iter().chain([port]) {
+        if !valid(g) {
+            return Err(Error::new(Code::InvalidInput, format!("unsupported group name: {g}")));
+        }
     }
+    let group = port;
     // ModemManager probes every new serial port as a modem: on Orchard's
     // consoles and m1n1's proxy that garbles logins and proxy commands.
     // mtp-probe holds up the access to a new node (see above), and talks to
     // a boot ROM in the middle of the exploit.
-    let access = format!("MODE=\"0660\", GROUP=\"{group}\", TAG+=\"uaccess\", {MM_IGNORE}, {MTP_NO_PROBE}");
+    // udev (systemd 256 and later) deprecates GROUP= with a group that
+    // isn't a system group: "Support for device node ownership by
+    // non-system accounts is deprecated and will be removed".
+    let owner = node.map_or_else(String::new, |g| format!("GROUP=\"{g}\", "));
+    let access = format!("MODE=\"0660\", {owner}TAG+=\"uaccess\", {MM_IGNORE}, {MTP_NO_PROBE}");
     let mut lines = vec!["# Orchard: the device's USB stages and m1n1, with their serial consoles, for the logged-in user.".to_owned()];
     let devices = PRODUCTS.iter().map(|product| (APPLE, *product, WITH_CONSOLE.contains(product))).chain([(M1N1.0, M1N1.1, true)]);
     for (vendor, product, console) in devices {
@@ -97,6 +127,7 @@ fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
             lines.push(format!("SUBSYSTEM==\"tty\", ATTRS{{idVendor}}==\"{vendor:04x}\", ATTRS{{idProduct}}==\"{product:04x}\", {access}"));
         }
     }
+    lines.push(format!("SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{APPLE:04x}\", ATTR{{idProduct}}==\"{IOS}\", {access}"));
     lines.push(format!(
         "SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{APPLE:04x}\", ATTR{{idProduct}}==\"{INSTALLED:04x}\", ATTR{{serial}}==\"*BOARD:*\", {access}"
     ));
@@ -108,6 +139,15 @@ fn rules_with(group: &str, fastcharge_off: bool) -> Result<String> {
         "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", ATTR{{idVendor}}==\"{APPLE:04x}\", \
          ATTR{{idProduct}}==\"{DFU:04x}\", RUN+=\"/bin/sh -c 'chgrp {group} /sys%p/port/disable && chmod g+w /sys%p/port/disable'\""
     ));
+    // A7 boot ROMs and Pongo come back from the exploit with a garbled
+    // descriptor (-71) or not at all (-110) under the kernel's new
+    // enumeration scheme on some computers; the old scheme on their port
+    // fixes it (orchard#934: 2 of 2 with it, every run without it failed;
+    // docs/bring-up/j85m.md). Bit 0 of the port's quirks
+    // (USB_PORT_QUIRK_OLD_SCHEME) is that port only, set as the device
+    // shows up in recovery or DFU mode, so its next stages enumerate so.
+    lines.push("# Enumerates the device's next stages (pwned DFU, Pongo, m1n1) with the old scheme on its port.".to_owned());
+    lines.push(format!("{OLD_SCHEME_MATCH}, RUN+=\"{OLD_SCHEME_RUN}\""));
     // Not by default: taking the driver off makes the kernel unconfigure
     // the device (SET_CONFIGURATION 0), and what that does to a boot ROM
     // mid-exploit is not known. For a computer where starts fail with the
@@ -129,6 +169,40 @@ fn group() -> Result<String> {
         return Err(Error::new(Code::NotFound, "cannot tell the user's group"));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The groups the rule names: a system group of the user's for the device
+/// nodes (where there is one), and the primary group for the port switch.
+fn groups() -> Result<(Option<String>, String)> {
+    let port = group()?;
+    let ask = |flag: &str| Command::new("id").arg(flag).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+    let (names, ids) = (ask("-Gn").unwrap_or_default(), ask("-G").unwrap_or_default());
+    let mine: Vec<(String, u32)> = names.into_iter().zip(ids).filter_map(|(n, id)| Some((n, id.parse().ok()?))).collect();
+    let defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
+    Ok((node_group(&mine, sys_gid_max(&defs)), port))
+}
+
+/// The highest system group number: SYS_GID_MAX, else below GID_MIN, else 999.
+fn sys_gid_max(login_defs: &str) -> u32 {
+    let value = |key: &str| {
+        login_defs.lines().find_map(|l| {
+            let mut words = l.split_whitespace();
+            (words.next() == Some(key)).then(|| words.next()?.parse::<u32>().ok()).flatten()
+        })
+    };
+    value("SYS_GID_MAX").or_else(|| value("GID_MIN").map(|m| m.saturating_sub(1))).unwrap_or(999)
+}
+
+/// Of the user's groups (`mine`: name and number), the one the device nodes
+/// go to: plugdev (Debian, Ubuntu: for removable devices), else users, else
+/// the first other system group but root; none without one.
+fn node_group(mine: &[(String, u32)], sys_max: u32) -> Option<String> {
+    let system = |&&(_, id): &&(String, u32)| id > 0 && id <= sys_max;
+    ["plugdev", "users"]
+        .iter()
+        .find_map(|want| mine.iter().filter(system).find(|(n, _)| n == want))
+        .or_else(|| mine.iter().filter(system).next())
+        .map(|(n, _)| n.clone())
 }
 
 #[cfg(target_os = "linux")]
@@ -156,7 +230,7 @@ pub fn needed() -> bool {
     if !current_user_uses_usb_rule() {
         return false;
     }
-    match (group().and_then(|g| rules(&g)), std::fs::read_to_string(RULES)) {
+    match (rules_here(), std::fs::read_to_string(RULES)) {
         (Ok(want), Ok(have)) => want != have || Path::new(OLD_RULES).exists(),
         _ => true,
     }
@@ -193,21 +267,36 @@ pub fn request() -> Result<()> {
     if cfg!(target_os = "linux") && !current_user_uses_usb_rule() {
         return Ok(());
     }
-    let text = rules(&group()?)?;
+    let text = rules_here()?;
+    as_root(&script(&text), "installing the USB rule", "usb access")
+}
+
+/// Runs the shell `script` as root, asking for the administrator password:
+/// pkexec in a desktop session, else sudo in the terminal; as root already,
+/// directly. `what` names it in the error, `tag` in the run log.
+pub fn as_root(script: &str, what: &str, tag: &str) -> Result<()> {
     let desktop = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has = |tool: &str| Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().is_ok_and(|o| o.status.success());
     // WSL sets DISPLAY (WSLg), but polkit has no session to authorise there:
     // pkexec refuses even the right password. sudo in the terminal works.
     let wsl = std::fs::read_to_string("/proc/version").is_ok_and(|v| is_wsl(&v));
+    #[cfg(unix)]
+    let root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let root = false;
     let mut tools: Vec<&str> = Vec::new();
-    if desktop && !wsl && has("pkexec") {
-        tools.push("pkexec");
-    }
-    if has("sudo") {
-        tools.push("sudo");
+    if root {
+        tools.push("");
+    } else {
+        if desktop && !wsl && has("pkexec") {
+            tools.push("pkexec");
+        }
+        if has("sudo") {
+            tools.push("sudo");
+        }
     }
     if tools.is_empty() {
-        return Err(Error::new(Code::NotFound, "USB access needs pkexec or sudo"));
+        return Err(Error::new(Code::NotFound, format!("{what} needs pkexec or sudo")));
     }
     // pkexec first in a desktop session; when it fails (no polkit agent,
     // authentication refused), sudo in the terminal gets its turn.
@@ -216,10 +305,12 @@ pub fn request() -> Result<()> {
     // desktop's own dialog.
     let mut status = None;
     for tool in tools {
-        let s = Command::new(tool).args(["/bin/sh", "-c", &script(&text)]).stdin(std::process::Stdio::inherit()).output();
+        let mut command = if tool.is_empty() { Command::new("/bin/sh") } else { let mut c = Command::new(tool); c.arg("/bin/sh"); c };
+        let s = command.args(["-c", script]).stdin(std::process::Stdio::inherit()).output();
+        let shown = if tool.is_empty() { "root" } else { tool };
         if let Ok(out) = &s {
             for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
-                eprintln!("usb access: {tool}: {line}");
+                eprintln!("{tag}: {shown}: {line}");
             }
         }
         let ok = s.as_ref().is_ok_and(|s| s.status.success());
@@ -233,7 +324,7 @@ pub fn request() -> Result<()> {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(|l| format!(": {}", l.trim())).unwrap_or_default();
-            Err(Error::new(Code::Usb, format!("installing the USB rule failed or was cancelled ({}){said}", out.status)))
+            Err(Error::new(Code::Usb, format!("{what} failed or was cancelled ({}){said}", out.status)))
         }
         Err(e) => Err(e.into()),
     }
@@ -247,6 +338,52 @@ fn is_wsl(version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_nodes_go_to_a_system_group_of_the_users() {
+        let g = |list: &[(&str, u32)]| list.iter().map(|(n, i)| ((*n).to_owned(), *i)).collect::<Vec<_>>();
+        // Ubuntu: henrik (1000) adm (4) sudo (27) plugdev (46).
+        assert_eq!(node_group(&g(&[("henrik", 1000), ("adm", 4), ("sudo", 27), ("plugdev", 46)]), 999).as_deref(), Some("plugdev"));
+        // openSUSE: users (100) as the primary group.
+        assert_eq!(node_group(&g(&[("users", 100)]), 499).as_deref(), Some("users"));
+        // Fedora: henrik (1000) wheel (10): wheel, a system group.
+        assert_eq!(node_group(&g(&[("henrik", 1000), ("wheel", 10)]), 999).as_deref(), Some("wheel"));
+        // Only a personal group, or root: none (uaccess alone).
+        assert_eq!(node_group(&g(&[("henrik", 1000)]), 999), None);
+        assert_eq!(node_group(&g(&[("root", 0)]), 999), None);
+        assert_eq!(sys_gid_max("GID_MIN 1000\nSYS_GID_MAX 499\n"), 499);
+        assert_eq!(sys_gid_max("# x\nGID_MIN 1000\n"), 999);
+        assert_eq!(sys_gid_max(""), 999);
+    }
+
+    #[test]
+    fn without_a_system_group_the_rule_names_none() {
+        let rule = rules_for(None, "henrik", false).unwrap();
+        assert!(!rule.contains("GROUP="), "{rule}");
+        assert!(rule.contains("TAG+=\"uaccess\""));
+        // The port switch still goes to the primary group, by chgrp.
+        assert!(rule.contains("chgrp henrik /sys%p/port/disable"), "{rule}");
+        let rule = rules_for(Some("plugdev"), "henrik", false).unwrap();
+        assert!(rule.contains("GROUP=\"plugdev\"") && rule.contains("chgrp henrik"), "{rule}");
+        assert!(rules_for(Some("bad\"g"), "henrik", false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_rule_turns_on_the_old_scheme_on_the_port_only() {
+        let rule = rules_with("staff", false).unwrap();
+        assert!(rule.contains(&format!("{OLD_SCHEME_MATCH}, RUN+=\"{OLD_SCHEME_RUN}\"")), "{rule}");
+        // What udev runs, with its substitutions, on a port that has the
+        // fast-enumeration quirk (bit 1) already: bit 0 joins it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("3-5/port")).unwrap();
+        std::fs::write(dir.path().join("3-5/port/quirks"), "00000002\n").unwrap();
+        let command = OLD_SCHEME_RUN.replace("$$", "$").replace("%%", "%").replace("/sys%p", &dir.path().join("3-5").display().to_string());
+        let script = command.strip_prefix("/bin/sh -c '").and_then(|c| c.strip_suffix('\'')).unwrap();
+        let ran = std::process::Command::new("/bin/sh").arg("-c").arg(script).status().unwrap();
+        assert!(ran.success());
+        assert_eq!(std::fs::read_to_string(dir.path().join("3-5/port/quirks")).unwrap(), "3");
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -274,6 +411,8 @@ mod tests {
             assert!(r.contains(&format!("ATTR{{idProduct}}==\"{product}\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\"")), "{product}");
         }
         assert!(r.contains("chgrp staff /sys%p/port/disable && chmod g+w /sys%p/port/disable"));
+        // iOS itself, for orchard's own usbmux: 0x1290 to 0x12bf.
+        assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"129[0-9a-f]|12[ab][0-9a-f]\", MODE=\"0660\", GROUP=\"staff\", TAG+=\"uaccess\""));
         // m1n1's proxy and the systems' consoles are serial ports as well.
         assert!(r.contains("SUBSYSTEM==\"usb\", ATTR{idVendor}==\"1209\", ATTR{idProduct}==\"316d\""));
         assert_eq!(r.matches("SUBSYSTEM==\"tty\"").count(), 6);
