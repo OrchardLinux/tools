@@ -861,7 +861,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         if let Some(t) = &target {
                             if let Some(text) = save_log(&mut s.client, &logs, &t.udid) {
                                 eprintln!("companion: the device's last lines:");
-                                for line in last_lines(&text, 12) {
+                                for line in last_lines(&text, 60) {
                                     eprintln!("  {line}");
                                 }
                             }

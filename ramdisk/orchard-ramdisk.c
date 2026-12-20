@@ -1305,11 +1305,33 @@ static const apfs_volume *volume_of(const apfs_volume *v, int n, const char *wha
     return NULL;
 }
 
+// What the kernel itself said last about APFS, into the log: its reason for
+// a refusal is there and nowhere else.
+int proc_kmsgbuf(void *buffer, uint32_t size);
+static void kernel_said(const char *after) {
+    static char buf[1 << 20];
+    int got = proc_kmsgbuf(buf, sizeof buf - 1);
+    if (got <= 0) { say("the kernel's log after %s: not readable (%d, %s)", after, got, strerror(errno)); return; }
+    buf[got] = 0;
+    char *lines[24];
+    int count = 0;
+    for (char *line = buf, *end; line && *line; line = end ? end + 1 : NULL) {
+        end = strchr(line, '\n');
+        if (end) *end = 0;
+        if (!strcasestr(line, "apfs") && !strcasestr(line, "nx_") && !strcasestr(line, "mount")) continue;
+        if (count == 24) memmove(lines, lines + 1, 23 * sizeof *lines), count = 23;
+        lines[count++] = line;
+    }
+    say("the kernel's log after %s: %d lines on APFS", after, count);
+    for (int i = 0; i < count; i++) say("  k| %.900s", lines[i]);
+}
+
 static int mount_at(const char *dev, const char *at, int read_only) {
     const char *ro[] = {"/sbin/mount_apfs", "-o", "ro", dev, at, NULL};
     const char *rw[] = {"/sbin/mount_apfs", dev, at, NULL};
     int status = run(read_only ? ro : rw, 90);
     say("mount %s on %s%s: %s", dev, at, read_only ? " read-only" : "", status ? "failed" : "mounted");
+    if (status) kernel_said("the refused mount");
     return status;
 }
 
@@ -1328,6 +1350,7 @@ static int ready(int part_index, char *why, size_t max) {
     size_t size = sizeof bootargs - 1;
     sysctlbyname("kern.bootargs", bootargs, &size, NULL, 0);
     int up = strstr(bootargs, "orchard-sep=up") != NULL;
+    say("the kernel's arguments: %s", bootargs);
     if (xart) {
         snprintf(at, sizeof at, "%s/mnt7", base);
         if (mount_at(xart->dev, at, 0)) { snprintf(why, max, "The Secure Enclave's storage volume did not mount."); return -1; }
@@ -1666,6 +1689,7 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
             // Nothing is half done: APFS either shrank the container or left it.
             if (!operation_remove("cancelled")) snprintf(why, sizeof why, "The resize was cancelled. iOS has its %lld bytes as before.", (long long)now.capacity);
             else {
+                kernel_said("the refused shrink");
                 // APFS's codes are the system's error numbers above 49152.
                 char meaning[96] = "";
                 if (status > 49152 && status < 49152 + 107) snprintf(meaning, sizeof meaning, ", system error %d: %s", status - 49152, strerror(status - 49152));
