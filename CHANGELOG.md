@@ -54,10 +54,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   started and reads the installed version from the system volume. Another
   version than the ramdisk's asks for DFU mode once more and goes on from
   that version's own ramdisk; nothing is written before.
-  On a device without the Secure Enclave's storage volume (an iPad Air 2
-  refused the shrink with status 49182) the volumes are mounted only to
-  load their keys and taken off again before the shrink, as Apple's own
-  update does.
+  On A7, A8 and A8X the kernel keeps its restore mode: without it an
+  iPad Air 2's storage was read-only and APFS refused the shrink (status
+  49182 or 49165). On a device without the Secure Enclave's storage volume
+  the volumes are mounted only to load their keys and taken off again
+  before the shrink, as Apple's own update does.
   A refused shrink names the system error behind APFS's status and shows
   the device's last log lines, and the device's log is kept on the computer
   at that moment. `orchard devices` lists a device in the restore ramdisk
