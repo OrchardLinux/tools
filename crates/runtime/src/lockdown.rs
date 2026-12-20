@@ -77,6 +77,21 @@ pub fn query_type(socket: &Path, udid: &str) -> Result<String> {
         .ok_or_else(|| Error::new(Code::Network, "the lockdown port gave no type"))
 }
 
+/// Whether the device with this UDID runs Apple's restore ramdisk: there the
+/// port answers as the restore service instead of lockdown.
+pub fn in_restore(socket: &Path, udid: &str) -> bool {
+    let kind = (|| -> Result<Dictionary> {
+        let mut stream = usbmux::connect(socket, udid, PORT)?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let mut query = Dictionary::new();
+        query.insert("Label".into(), "orchard-installer".into());
+        query.insert("Request".into(), "QueryType".into());
+        request(&mut stream, query)
+    })();
+    kind.is_ok_and(|k| k.get("Type").and_then(Value::as_string) == Some("com.apple.mobile.restored"))
+}
+
 /// Asks the device with this UDID, through usbmuxd at `socket`.
 pub fn ask(socket: &Path, udid: &str) -> Result<Answers> {
     let mut stream = usbmux::connect(socket, udid, PORT)?;

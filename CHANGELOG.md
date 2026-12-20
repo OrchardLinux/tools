@@ -49,6 +49,30 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The resize from Apple's restore ramdisk (experimental) works on an
+  iPhone 6s (A9, iOS 15.3.1): on A7 to A9 the phone's storage showed up
+  empty in the ramdisk, because the second boot stage still started the
+  kernel in restore mode. `orchard resize --ramdisk` also no longer ends
+  with a note about an app on the Home Screen; this route installs none.
+  It no longer needs the device to tell its iOS version while iOS runs
+  (a device already in DFU mode, one whose iOS doesn't start, or one that
+  doesn't answer on USB): Apple's newest restore ramdisk for the model is
+  started and reads the installed version from the system volume. Another
+  version than the ramdisk's asks for DFU mode once more and goes on from
+  that version's own ramdisk; nothing is written before.
+  On A7, A8 and A8X the kernel keeps its restore mode: without it an
+  iPad Air 2's storage was read-only and APFS refused the shrink (status
+  49182 or 49165). On a device without the Secure Enclave's storage volume
+  the volumes are mounted only to load their keys and taken off again
+  before the shrink, as Apple's own update does.
+  A refused shrink names the system error behind APFS's status and shows
+  the device's last log lines, and the device's log is kept on the computer
+  at that moment. `orchard devices` lists a device in the restore ramdisk
+  as `ramdisk`.
+  The small program that goes into the ramdisks of iOS 16 and later is
+  about 1 KiB smaller compressed: some versions' ramdisks had no room for
+  it ("the compressed probe takes 19512 bytes; the fork it goes into has
+  19325").
 - `orchard launch` (every route), `orchard install` and the installer and
   launcher windows start a device with orchard's newest dev build every
   time: they ask for it first (one small request; without a network they

@@ -15,10 +15,19 @@ out=${out:-$PWD/out}
 command -v ldid >/dev/null || { echo 'ldid is required for ad-hoc signing' >&2; exit 1; }
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 mkdir -p "$out"
-for build in "orchard-ramdisk-starter -DORCHARD_SLOT" "orchard-ramdisk"; do
+# The starter only ever runs in the ramdisks of iOS 16 and later (the older
+# ones take the whole program), and it has to fit a compressed slot there
+# that some versions leave under 19.4 KiB (iPhone 8, 2026-12-20: 187 bytes
+# over): built for iOS 14 it is linked in the newer, smaller form, and what
+# only a debugger reads is left out. That takes about 1 KiB off compressed.
+small="-Wl,-no_data_const -Wl,-no_function_starts -Wl,-no_data_in_code_info -fno-unwind-tables -fno-asynchronous-unwind-tables"
+for build in "orchard-ramdisk-starter 14.0 -DORCHARD_SLOT $small" "orchard-ramdisk 12.0"; do
   set -- $build
-  xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" -Oz -Wl,-dead_strip -Wall -Wno-unused-result -Wno-unused-function \
-    ${2:-} -framework IOKit -framework CoreFoundation orchard-ramdisk.c -o "$out/$1"
+  name=$1 target=$2
+  shift 2
+  xcrun --sdk iphoneos clang -target "arm64-apple-ios$target" -isysroot "$sdk" -Oz -Wl,-dead_strip -Wall -Wno-unused-result -Wno-unused-function \
+    "$@" -framework IOKit -framework CoreFoundation orchard-ramdisk.c -o "$out/$name"
+  set -- "$name"
   xcrun --sdk iphoneos strip -x "$out/$1"
   ldid -Sentitlements.plist "$out/$1"
   echo "Built $out/$1 ($(wc -c < "$out/$1" | tr -d ' ') bytes)"

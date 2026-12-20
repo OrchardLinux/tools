@@ -98,6 +98,15 @@ fn one(client: &mut Client, command: &str) -> Result<i32> {
             print!("{}", client.log()?);
             Ok(0)
         }
+        // The kernel's own log and a folder's entries; both read only.
+        ["kernel"] => {
+            print!("{}", client.call(json!({"kernel": {}}))?["text"].as_str().unwrap_or_default());
+            Ok(0)
+        }
+        ["list", path] => {
+            print!("{}", client.call(json!({"list": {"path": path}}))?["text"].as_str().unwrap_or_default());
+            Ok(0)
+        }
         ["snapshot"] => print_json(client.call(json!({"snapshot": {}}))?),
         ["prepare"] => print_json(client.call(json!({"prepare": {}}))?),
         ["spacemap"] => print_json(client.call(json!({"spacemap": {}}))?),

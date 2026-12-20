@@ -65,6 +65,20 @@ The tool's output, and its logs: `~/Library/Caches/orchard/logs/`, the
 newest run log and `companion-<udid>.log` (the ramdisk program's own log).
 A serial console's log, where there is one, says the most.
 
+## Which iOS is installed
+
+The resize runs from the installed iOS's own restore ramdisk. While iOS
+runs, the device tells its build and the computer fetches that ramdisk
+before DFU mode is asked for. Where it doesn't (already in DFU mode, an iOS
+that doesn't start, a device that doesn't answer on USB), the model's
+newest ramdisk is started and asked: `{"installed": {}}` mounts the system
+volume read-only, reads `System/Library/CoreServices/SystemVersion.plist`
+(Preboot's copy as a fallback) and unmounts it again. It needs no key, so
+neither the Secure Enclave nor the data volume is touched from a ramdisk of
+another version. The same build goes on; another one asks for DFU mode once
+more and starts that build's ramdisk. `--ios-build` names the build and
+skips the question. Not run on a device yet.
+
 ## Ramdisks that take no files
 
 Apple's ramdisk of iOS 12 has no `mount_tmpfs`, and its kernel refuses to

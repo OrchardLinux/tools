@@ -161,7 +161,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
                 // Where the chip loads only the iBSS, it goes again as the iBEC.
                 let ibec = match two_stage {
                     true => None,
-                    false => Some(orchard_formats::img4::wrap(b"ibec", &ramdisk_boot_args(pack::file(images, "ibss.raw")?), pack::file(images, "im4m.der")?).map_err(Error::from)?),
+                    false => Some(orchard_formats::img4::wrap(b"ibec", &ramdisk_boot_args(pack::file(images, "ibss.raw")?, false), pack::file(images, "im4m.der")?).map_err(Error::from)?),
                 };
                 Ok(Payload::AppleRamdisk(boot, loaded, ibec))
             }
@@ -285,12 +285,32 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
         }
         say("Sending the patched iBEC");
         let mut dfu = session.dfu()?;
-        dfu.send(pack::file(&images, "ibec.img4")?, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
+        // For Apple's ramdisk the iBEC builds the kernel's boot arguments:
+        // the same replacements as where the iBSS goes again as the iBEC.
+        let ibec = pack::file(&images, "ibec.img4")?;
+        let ibec = match apple.is_some() {
+            // The wrapper holds the iBEC as it is, and the replacements keep
+            // every length: they are made in place.
+            true => {
+                let restore_mode = RESTORE_MODE.contains(&chip.soc.as_str());
+                let with = ramdisk_boot_args(ibec, restore_mode);
+                if !restore_mode && !with.windows(9).any(|w| w == b" wdt=-1\0\0") {
+                    say("The iBEC's restore boot arguments were not found: the storage may show up empty");
+                }
+                with
+            }
+            false => ibec.to_vec(),
+        };
+        dfu.send(&ibec, session.timeout(Duration::from_secs(60))?).map_err(usb::error)?;
         drop(dfu);
     }
 
     send_kernel(session, &restore, &mut say)
 }
+
+/// The chips before A9, whose storage is writable only when the kernel is
+/// started with `-restore`.
+const RESTORE_MODE: [&str; 3] = ["s5l8960x", "t7000", "t7001"];
 
 /// iBoot builds the kernel's boot arguments for a ramdisk from fixed
 /// strings (`rd=md0`, ` -progress`, ` -restore`). For the experimental
@@ -300,10 +320,16 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
 /// starts in its restore mode and publishes the storage with 0 bytes
 /// ("disk0: media is not formatted", J71b, 2026-12-03), and the watchdog
 /// stays off as in Legacy iOS Kit's ramdisk boot, which leaves out
-/// `-restore` from A9 on.
-fn ramdisk_boot_args(iboot: &[u8]) -> Vec<u8> {
+/// `-restore` from A9 on. Before A9 (`restore_mode`) ` -restore` stays:
+/// without it the storage driver there publishes the storage read-only
+/// (IOMedia `Writable` false, every open for writing "Permission denied",
+/// APFS's resize status 49165: j81 on iOS 15.8.4, 2026-12-20).
+fn ramdisk_boot_args(iboot: &[u8], restore_mode: bool) -> Vec<u8> {
     let mut out = iboot.to_vec();
     for (from, to) in [(&b" -progress\0"[..], &b" serial=3\0\0"[..]), (b" -restore\0", b" wdt=-1\0\0\0")] {
+        if restore_mode && from.starts_with(b" -restore") {
+            continue;
+        }
         if let Some(at) = out.windows(from.len()).position(|w| w == from) {
             out[at..at + to.len()].copy_from_slice(to);
         }
@@ -810,6 +836,19 @@ pub(crate) fn into_ibec(session: &mut Session<Host>, images: &boot_firmware::Ima
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_ibecs_restore_boot_arguments_are_replaced_in_place() {
+        let im4m = orchard_formats::der::write(orchard_formats::der::SEQUENCE, &orchard_formats::der::write(orchard_formats::der::IA5_STRING, b"IM4M"));
+        let ibec = b"code rd=md0\0 -progress\0 -restore\0 more".to_vec();
+        let wrapped = orchard_formats::img4::wrap(b"ibec", &ibec, &im4m).unwrap();
+        let with = ramdisk_boot_args(&wrapped, false);
+        assert_eq!(with.len(), wrapped.len());
+        assert_eq!(with, orchard_formats::img4::wrap(b"ibec", b"code rd=md0\0 serial=3\0\0 wdt=-1\0\0\0 more", &im4m).unwrap());
+        // Before A9 the kernel keeps its restore mode: the storage is read-only without it.
+        let with = ramdisk_boot_args(&wrapped, true);
+        assert_eq!(with, orchard_formats::img4::wrap(b"ibec", b"code rd=md0\0 serial=3\0\0 -restore\0 more", &im4m).unwrap());
+    }
 
     fn images(names: &[&str]) -> boot_firmware::Images {
         names.iter().map(|name| ((*name).to_owned(), name.as_bytes().to_vec())).collect()

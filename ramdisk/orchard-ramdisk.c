@@ -622,11 +622,15 @@ static void list_media(void) {
         v = IORegistryEntryCreateCFProperty(m, CFSTR("Whole"), kCFAllocatorDefault, 0);
         if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) whole = CFBooleanGetValue(v);
         if (v) CFRelease(v);
+        int writable = -1;
+        v = IORegistryEntryCreateCFProperty(m, CFSTR("Writable"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) writable = CFBooleanGetValue(v);
+        if (v) CFRelease(v);
         io_name_t cls = "", parent_cls = "";
         IOObjectGetClass(m, cls);
         io_registry_entry_t parent = 0;
         if (!IORegistryEntryGetParentEntry(m, kIOServicePlane, &parent)) { IOObjectGetClass(parent, parent_cls); IOObjectRelease(parent); }
-        say("IOMedia %s: %s, %lld bytes, whole %d, content \"%s\", under %s", bsd, cls, size, whole, content, parent_cls);
+        say("IOMedia %s: %s, %lld bytes, whole %d, writable %d, content \"%s\", under %s", bsd, cls, size, whole, writable, content, parent_cls);
         IOObjectRelease(m);
         n++;
     }
@@ -837,6 +841,10 @@ static int spacemap(buf *b) {
         }
     }
     close(fd);
+    // Once in the log: where the used space ends says whether APFS's
+    // minimum follows what is used or where it lies.
+    static int said;
+    if (!said++) say("spacemap: the last used block ends at %llu bytes of the container's %llu", (unsigned long long)((highest + 1) * block), (unsigned long long)(count * block));
     putf(b, "{\"blockSize\":%u,\"blocks\":%llu,\"chunksRead\":%llu,\"chunks\":%llu,\"blocksPerChunk\":%llu,\"highestUsedBlock\":%llu,\"highestUsedBytes\":%llu,\"usedBlocksPerGB\":[",
          block, (unsigned long long)count, (unsigned long long)chunks, (unsigned long long)chunk_count, (unsigned long long)blocks_per_chunk,
          (unsigned long long)highest, (unsigned long long)((highest + 1) * block));
@@ -1090,7 +1098,9 @@ static void operation_json(buf *b) {
 // the container's list, its role and its name, from its superblock. Found
 // through the container's object map, as of the checkpoint inspect() took.
 // No part of it is encrypted, and none depends on what a kernel publishes.
-typedef struct { int index; unsigned role; char name[64]; } disk_volume;
+// `used`, `reserved` and `quota` in bytes (0: none), as the volume's
+// superblock has them; a snapshot's blocks count as the volume's.
+typedef struct { int index; unsigned role; char name[64]; uint64_t used, reserved, quota, snapshots, files; } disk_volume;
 
 static const char *role_name(unsigned role) {
     switch (role) {
@@ -1164,10 +1174,53 @@ static int disk_volumes(disk_volume *out, int max) {
             d->role = v[964] | v[965] << 8;
             memcpy(d->name, v + 704, sizeof d->name - 1);
             d->name[sizeof d->name - 1] = 0;
+            d->reserved = le64(v + 72) * block;
+            d->quota = le64(v + 80) * block;
+            d->used = le64(v + 88) * block;
+            d->files = le64(v + 184);
+            d->snapshots = le64(v + 216);
         }
     }
     close(fd);
+    // Once per connection: what fills the container, volume by volume.
+    static int told;
+    if (!told && n) {
+        told = 1;
+        uint64_t sum = 0;
+        for (int i = 0; i < n; i++) {
+            sum += out[i].used;
+            say("volume %d \"%s\" (%s): %llu bytes used, %llu snapshots, %llu files, reserve %llu, quota %llu", out[i].index, out[i].name, role_name(out[i].role),
+                (unsigned long long)out[i].used, (unsigned long long)out[i].snapshots, (unsigned long long)out[i].files, (unsigned long long)out[i].reserved, (unsigned long long)out[i].quota);
+        }
+        say("the volumes use %llu bytes together", (unsigned long long)sum);
+    }
     return n;
+}
+#endif
+
+#ifndef ORCHARD_SLOT
+// The iOS installed under `root`, as its SystemVersion.plist says (either
+// property list format). 0 with the build; the version where it is told.
+static int system_version(const char *root, char *build, size_t bmax, char *version, size_t vmax) {
+    char path[600];
+    static uint8_t bytes[65536];
+    snprintf(path, sizeof path, "%s/System/Library/CoreServices/SystemVersion.plist", root);
+    int f = open(path, O_RDONLY);
+    if (f < 0) return -1;
+    ssize_t n = read(f, bytes, sizeof bytes);
+    close(f);
+    if (n <= 0) return -1;
+    build[0] = version[0] = 0;
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, (CFIndex)n);
+    CFPropertyListRef list = data ? CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+    if (list && CFGetTypeID(list) == CFDictionaryGetTypeID()) {
+        CFTypeRef b = CFDictionaryGetValue(list, CFSTR("ProductBuildVersion")), v = CFDictionaryGetValue(list, CFSTR("ProductVersion"));
+        if (b && CFGetTypeID(b) == CFStringGetTypeID()) CFStringGetCString(b, build, (CFIndex)bmax, kCFStringEncodingUTF8);
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) CFStringGetCString(v, version, (CFIndex)vmax, kCFStringEncodingUTF8);
+    }
+    if (list) CFRelease(list);
+    if (data) CFRelease(data);
+    return build[0] ? 0 : -1;
 }
 #endif
 
@@ -1256,13 +1309,37 @@ static const apfs_volume *volume_of(const apfs_volume *v, int n, const char *wha
     return NULL;
 }
 
+// What the kernel itself said last about APFS, into the log: its reason for
+// a refusal is there and nowhere else.
+int proc_kmsgbuf(void *buffer, uint32_t size);
+static void kernel_said(const char *after) {
+    static char buf[1 << 20];
+    int got = proc_kmsgbuf(buf, sizeof buf - 1);
+    if (got <= 0) { say("the kernel's log after %s: not readable (%d, %s)", after, got, strerror(errno)); return; }
+    buf[got] = 0;
+    char *lines[40];
+    int count = 0;
+    for (char *line = buf, *end; line && *line; line = end ? end + 1 : NULL) {
+        end = strchr(line, '\n');
+        if (end) *end = 0;
+        if (!*line) continue;
+        if (count == 40) memmove(lines, lines + 1, 39 * sizeof *lines), count = 39;
+        lines[count++] = line;
+    }
+    say("the kernel's log after %s: its last %d lines", after, count);
+    for (int i = 0; i < count; i++) say("  k| %.900s", lines[i]);
+}
+
 static int mount_at(const char *dev, const char *at, int read_only) {
     const char *ro[] = {"/sbin/mount_apfs", "-o", "ro", dev, at, NULL};
     const char *rw[] = {"/sbin/mount_apfs", dev, at, NULL};
     int status = run(read_only ? ro : rw, 90);
     say("mount %s on %s%s: %s", dev, at, read_only ? " read-only" : "", status ? "failed" : "mounted");
+    if (status) kernel_said("the refused mount");
     return status;
 }
+
+static int mounted_read_only;
 
 // What Apple's restore does before it resizes: the Secure Enclave's storage
 // (xART) in place, the Secure Enclave running, and the encrypted volumes
@@ -1279,6 +1356,16 @@ static int ready(int part_index, char *why, size_t max) {
     size_t size = sizeof bootargs - 1;
     sysctlbyname("kern.bootargs", bootargs, &size, NULL, 0);
     int up = strstr(bootargs, "orchard-sep=up") != NULL;
+    say("the kernel's arguments: %s", bootargs);
+    // Whether the storage can be opened for writing at all (nothing is written).
+    const char *const kinds[] = {"/dev/r%s", "/dev/r%ss%d", "/dev/%ss%d"};
+    for (int i = 0; i < 3; i++) {
+        char path[48];
+        snprintf(path, sizeof path, kinds[i], disk, part_index);
+        int fd = open(path, O_RDWR);
+        say("open %s for writing: %s", path, fd >= 0 ? "ok" : strerror(errno));
+        if (fd >= 0) close(fd);
+    }
     if (xart) {
         snprintf(at, sizeof at, "%s/mnt7", base);
         if (mount_at(xart->dev, at, 0)) { snprintf(why, max, "The Secure Enclave's storage volume did not mount."); return -1; }
@@ -1289,6 +1376,14 @@ static int ready(int part_index, char *why, size_t max) {
         // volume's mount below says whether the Secure Enclave has what it needs.
         if (status) say("the Secure Enclave's storage was not started by seputil; going on");
     }
+    // Without an xART volume nothing here is mounted for writing, and APFS
+    // then refuses the resize as long as a volume is mounted at all: the
+    // read-only mount has the container open read-only (status 49182, j81 on
+    // iOS 15.8.4, 2026-12-20; a writable mount of the Update or the Preboot
+    // volume is refused there, "Permission denied", through the patched
+    // kernel too). So the mounts below only load the keys, as Apple's own
+    // update does, and are taken off again before the resize.
+    mounted_read_only = !xart;
     if (up) say("the Secure Enclave was started before the kernel; nothing loaded");
     else {
         snprintf(at, sizeof at, "%s/mnt6", base);
@@ -1326,6 +1421,46 @@ static int ready(int part_index, char *why, size_t max) {
     snprintf(at, sizeof at, "%s/mnt3", base);
     if (user && mount_at(user->dev, at, 1)) say("the user volume did not mount; going on");
     return 0;
+}
+
+// Which iOS is installed: the system volume says, mounted read-only for the
+// moment it is read. No key is needed for it, so neither the Secure Enclave
+// nor the data volume is touched: a ramdisk of another iOS version can ask.
+static int installed_ios(int part_index, char *build, size_t bmax, char *version, size_t vmax) {
+    static apfs_volume v[24];
+    int n = list_volumes(part_index, v, 24, 0);
+    const apfs_volume *system = volume_of(v, n, "System"), *preboot = volume_of(v, n, "Preboot");
+    char at[64];
+    snprintf(at, sizeof at, "%s/mnt1", base);
+    // Mounted there already (a split before this): read as it is.
+    if (!system_version(at, build, bmax, version, vmax)) return 0;
+    // The system volume first, then any other that needs no key.
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            if (!v[i].ours || (pass == 0) != (&v[i] == system)) continue;
+            if (!strcasecmp(v[i].role, "Data") || !strcasecmp(v[i].role, "User") || !strcasecmp(v[i].role, "xART") || &v[i] == preboot) continue;
+            if (mount_at(v[i].dev, at, 1)) continue;
+            int found = !system_version(at, build, bmax, version, vmax);
+            if (unmount(at, 0)) say("unmount %s: %s", at, strerror(errno));
+            if (found) { say("installed: iOS %s (%s), as %s says", version, build, v[i].dev); return 0; }
+        }
+    }
+    // Preboot keeps a copy under the boot's own folder.
+    snprintf(at, sizeof at, "%s/mnt6", base);
+    int mounted = preboot && !mount_at(preboot->dev, at, 1), found = 0;
+    DIR *d = preboot ? opendir(at) : NULL;
+    struct dirent *e;
+    while (d && !found && (e = readdir(d))) {
+        char root[512];
+        if (e->d_name[0] == '.') continue;
+        snprintf(root, sizeof root, "%s/%s", at, e->d_name);
+        found = !system_version(root, build, bmax, version, vmax);
+    }
+    if (d) closedir(d);
+    if (mounted && unmount(at, 0)) say("unmount %s: %s", at, strerror(errno));
+    if (found) say("installed: iOS %s (%s), as Preboot says", version, build);
+    else say("installed: no volume told which iOS it holds");
+    return found ? 0 : -1;
 }
 
 #endif
@@ -1551,6 +1686,15 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
                 operation_write("running", NULL, bytes, before, shown);
             }
         }
+        if (mounted_read_only) {
+            char at[64];
+            const int points[] = {1, 2, 3, 6};
+            for (int i = 0; i < 4; i++) {
+                snprintf(at, sizeof at, "%s/mnt%d", base, points[i]);
+                if (!unmount(at, 0)) say("unmount %s before the resize: done", at);
+                else if (errno != EINVAL && errno != ENOENT) say("unmount %s before the resize: %s", at, strerror(errno));
+            }
+        }
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
@@ -1564,7 +1708,13 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
         if (inspect(&now, 0) || now.capacity != bytes) {
             // Nothing is half done: APFS either shrank the container or left it.
             if (!operation_remove("cancelled")) snprintf(why, sizeof why, "The resize was cancelled. iOS has its %lld bytes as before.", (long long)now.capacity);
-            else snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
+            else {
+                kernel_said("the refused shrink");
+                // APFS's codes are the system's error numbers above 49152.
+                char meaning[96] = "";
+                if (status > 49152 && status < 49152 + 107) snprintf(meaning, sizeof meaning, ", system error %d: %s", status - 49152, strerror(status - 49152));
+                snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d%s); it is %lld bytes.", status, meaning, (long long)now.capacity);
+            }
             operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : before);
             return;
         }
@@ -1596,6 +1746,12 @@ static int split_start(const char *line, char *why, size_t max) {
     if (text(line, "revision", revision, sizeof revision) || strcmp(revision, l.revision)) { snprintf(why, max, "Storage changed."); return -1; }
     const part *a = &l.parts[l.apfs];
     int64_t floor = l.minimum > l.allocated ? l.minimum : l.allocated, room = (a->last - a->first + 1) * (int64_t)l.sector;
+    // A test: APFS itself is asked for less than the minimum it reports, and
+    // answers for itself.
+    if (boolean(line, "below_minimum")) {
+        say("split: below APFS's reported minimum (%lld) on request; what is in use is %lld", (long long)l.minimum, (long long)l.allocated);
+        floor = l.allocated;
+    }
     if (bytes <= 0 || bytes % 4096 || bytes % l.sector || bytes > l.capacity || bytes > room || bytes < floor) {
         snprintf(why, max, "iOS cannot be resized to %lld bytes (between %lld and %lld).", bytes, (long long)floor, (long long)l.capacity);
         return -1;
@@ -1761,9 +1917,51 @@ static void serve(int fd) {
             else putstr(&b, logbuf, loglen);
             puts_(&b, "}}");
             answer(fd, &b);
+#ifndef ORCHARD_SLOT
+#ifndef ORCHARD_TEST
+        } else if (!strcmp(name, "kernel")) {
+            // {"kernel": {}}: the kernel's own log, as it has it. Reads only.
+            static char k[1 << 20];
+            int got = proc_kmsgbuf(k, sizeof k);
+            if (got < 0) fail(fd, "the kernel's log is not readable");
+            else {
+                puts_(&b, "{\"ok\":{\"text\":");
+                putstr(&b, k, (size_t)got);
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+#endif
+        } else if (!strcmp(name, "list")) {
+            // {"list": {"path": "/mnt7"}}: a folder's entries with kind, size
+            // and time of change. Reads only.
+            char path[512] = "", listing[65536];
+            size_t n = 0;
+            listing[0] = 0;
+            DIR *d = text(line, "path", path, sizeof path) ? NULL : opendir(path);
+            if (!d) fail(fd, "no such folder");
+            else {
+                struct dirent *e;
+                while ((e = readdir(d)) && n + 700 < sizeof listing) {
+                    char full[1024];
+                    struct stat st = {0};
+                    snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+                    lstat(full, &st);
+                    n += (size_t)snprintf(listing + n, sizeof listing - n, "%c %12lld %lld %s\n", S_ISDIR(st.st_mode) ? 'd' : S_ISLNK(st.st_mode) ? 'l' : '-',
+                                          (long long)st.st_size, (long long)st.st_mtime, e->d_name);
+                }
+                closedir(d);
+                puts_(&b, "{\"ok\":{\"text\":");
+                putstr(&b, listing, n);
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+#endif
         } else if (!strcmp(name, "snapshot")) {
             static layout l;
-            inspect(&l, 1);
+            // APFS answers no question about the minimum while it resizes.
+            char current[256] = "";
+            operation_read("json", current, sizeof current);
+            inspect(&l, !strstr(current, "\"status\":\"running\""));
             if (l.issue[0]) {
                 say("layout: %s", l.issue);
                 fail(fd, l.issue);
@@ -1926,7 +2124,8 @@ static void serve(int fd) {
                 static disk_volume d[32];
                 int n = disk_volumes(d, 32);
                 for (int i = 0; i < n; i++) {
-                    putf(&b, "%s{\"index\":%d,\"role\":\"%s\",\"role_bits\":%u,\"name\":", i ? "," : "", d[i].index, role_name(d[i].role), d[i].role);
+                    putf(&b, "%s{\"index\":%d,\"role\":\"%s\",\"role_bits\":%u,\"used\":%llu,\"snapshots\":%llu,\"name\":", i ? "," : "", d[i].index, role_name(d[i].role), d[i].role,
+                         (unsigned long long)d[i].used, (unsigned long long)d[i].snapshots);
                     putstr(&b, d[i].name, strlen(d[i].name));
                     puts_(&b, "}");
                 }
@@ -1934,6 +2133,28 @@ static void serve(int fd) {
                 puts_(&b, "]}}");
                 answer(fd, &b);
             }
+#ifndef ORCHARD_SLOT
+        } else if (!strcmp(name, "installed")) {
+            // {"installed": {}}: the installed iOS's build and version, read
+            // from its system volume; mounts that read-only and nothing else.
+            char build[32] = "", version[32] = "";
+#ifdef ORCHARD_TEST
+            const char *root = getenv("ORCHARD_TEST_SYSTEM");
+            int found = root && !system_version(root, build, sizeof build, version, sizeof version);
+#else
+            static layout l;
+            int found = !inspect(&l, 0) && !installed_ios(l.parts[l.apfs].index, build, sizeof build, version, sizeof version);
+#endif
+            if (!found) fail(fd, "The installed iOS's version was not found on its volumes.");
+            else {
+                puts_(&b, "{\"ok\":{\"build\":");
+                putstr(&b, build, strlen(build));
+                puts_(&b, ",\"version\":");
+                putstr(&b, version, strlen(version));
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+#endif
         } else if (!strcmp(name, "spacemap")) {
             static layout l;
             buf map = {0};
