@@ -83,8 +83,10 @@ system runs and before the plan changes the disk (also before an install
 that erases iOS for the whole disk), it reads them out of iOS's APFS volumes
 (Preboot, Baseband Data, Hardware) over the install system's `Read`
 request, makes them by the recipe's steps and installs them with the board's
-firmware. It takes every file or none and keeps nothing of them on this
-computer. Where they can't be copied (an install system without `Read`,
+firmware, root's alone on the device (they identify the phone). It takes
+every file or none and keeps nothing of them on this computer, so an install
+onto a phone whose iOS is gone (erased by an earlier whole-disk install) has
+none to copy, and that system has no cellular. Where they can't be copied (an install system without `Read`,
 `--disk`, a phone without the files) the install goes on without them, and
 the run's log says why. `fw build` and RAM boots never have them.
 

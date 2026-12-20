@@ -602,8 +602,8 @@ impl Worker {
             .platform_for(&device.board)
             .ok_or_else(|| Error::new(Code::NotFound, format!("{} does not cover this board yet", release.name)))?
             .clone();
-        let firmware = self.firmware(&device)?;
-        let mixin = install_env::firmware_mixin(&device.board, &firmware)?;
+        let (firmware, private) = self.firmware(&device)?;
+        let mixin = install_env::firmware_mixin_private(&device.board, &firmware, &private)?;
         let mixin_sha = sha256(&mixin);
         let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
         let devicetree = self.executor.devicetree(&device.board)?;
@@ -679,8 +679,8 @@ impl Worker {
             timed("put platform layer", platform.layer.bytes, t);
         }
         if !has(FIRMWARE) {
-            let firmware = self.firmware(&device)?;
-            let mixin = install_env::firmware_mixin(&device.board, &firmware)?;
+            let (firmware, private) = self.firmware(&device)?;
+            let mixin = install_env::firmware_mixin_private(&device.board, &firmware, &private)?;
             let mixin_sha = sha256(&mixin);
             let t = std::time::Instant::now();
             self.session()?.put(FIRMWARE, mixin.len() as u64, &mixin_sha, &mut mixin.as_slice())?;
@@ -697,14 +697,16 @@ impl Worker {
     }
 
     /// The firmware the system gets: the board's, built from its recipe, and
-    /// the phone's own files where the recipe lists any.
-    fn firmware(&mut self, device: &Device) -> std::result::Result<Vec<(String, Vec<u8>)>, Fail> {
+    /// the phone's own files where the recipe lists any, which are also
+    /// named apart (the install system installs them root's alone).
+    fn firmware(&mut self, device: &Device) -> std::result::Result<(Vec<(String, Vec<u8>)>, Vec<String>), Fail> {
         let mut files = firmware_files(&self.executor.firmware_for(&device.board)?)?;
         let unit = self.unit_files(&device.id.0, &device.board);
-        files.retain(|(dest, _)| !unit.iter().any(|(own, _)| own == dest));
+        let private: Vec<String> = unit.iter().map(|(dest, _)| dest.clone()).collect();
+        files.retain(|(dest, _)| !private.contains(dest));
         files.extend(unit);
         files.sort();
-        Ok(files)
+        Ok((files, private))
     }
 
     /// The phone's own files, copied from iOS once per install. Whatever
