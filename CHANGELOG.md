@@ -52,6 +52,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   or a second start. Without a network, the copy that worked last is used,
   with one line naming its build; a download that breaks off keeps that
   copy whole.
+- An install into a disk file (`--disk`) goes only into that file: when the
+  install system reads the device's own storage instead (its install tools
+  predate installs into a disk file), the installer stops before planning
+  and says a newer release of the system is needed. Before, it asked for a
+  storage split that `--disk` doesn't need (#103).
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at
