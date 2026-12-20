@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Installing on an iPhone SE copies the phone's own modem files from iOS
+  (its baseband ticket, the modem images signed for its iOS, its EFS and
+  calibration) into the new system, before anything on the disk changes,
+  so mobile data works also after an install that erased iOS. Any board
+  whose firmware recipe lists such files (orchard's `unit` section) gets
+  the same; the installer and the command line alike.
 - `orchard run` boots the iPad 4 (A6X) from DFU: its iBEC cannot take the
   generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
   sends the iBEC with the signature patch and without the APTicket bypass when

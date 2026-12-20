@@ -470,6 +470,9 @@ here from the orchard checkout that `--data` or `ORCHARD_DATA` names:
   OrchardLinux/packages.
 - The board's peripheral firmware, built from Apple's firmware by its recipe
   ([data-and-firmware.md](data-and-firmware.md)).
+- The phone's own firmware files where the board's recipe lists them (the
+  iPhone SE's modem files): copied from iOS over the cable before the disk
+  changes ([data-and-firmware.md](data-and-firmware.md#fw)).
 
 The run's log is `--log FILE`, else `logs/DATE-TIME-cli.log` in the cache
 ([reference.md](reference.md#the-run-log)).

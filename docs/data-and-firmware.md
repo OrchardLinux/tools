@@ -75,6 +75,19 @@ and they are kept in the cache by their SHA-256.
 
 `install` builds a board's peripheral firmware by itself.
 
+A recipe may also list **the phone's own files** (its `unit` section): firmware
+made for one phone, such as the iPhone SE's baseband ticket, the modem images
+signed for its iOS version and its calibration, which no IPSW has and no hash
+can pin. Only `install` makes them, from the phone itself: while the install
+system runs and before the plan changes the disk (also before an install
+that erases iOS for the whole disk), it reads them out of iOS's APFS volumes
+(Preboot, Baseband Data, Hardware) over the install system's `Read`
+request, makes them by the recipe's steps and installs them with the board's
+firmware. It takes every file or none and keeps nothing of them on this
+computer. Where they can't be copied (an install system without `Read`,
+`--disk`, a phone without the files) the install goes on without them, and
+the run's log says why. `fw build` and RAM boots never have them.
+
 The `z2fw-from-mtprops@4` peripheral step takes `input`, `profile`,
 `packet = "Z2"` and `hbpp_version` (259 or 260). It checks each packet
 against that HBPP framing, writes configuration before upload, and inserts

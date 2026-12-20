@@ -140,6 +140,11 @@ fn fake_for(script: Script, arm32: bool) -> (Session, Arc<Mutex<Seen>>) {
                 match kind {
                     0x01 => reply(&dev_tx, 0x81, &json!({"protocol": script.protocol, "ecid": "1a2b", "board": "j71b",
                         "boot_id": "b", "phase": "ready", "staged": [], "stream": null, "record": null, "error": null})),
+                    0x07 => {
+                        let (offset, bytes) = (body["offset"].as_u64().unwrap(), body["bytes"].as_u64().unwrap());
+                        let data: String = (offset..offset + bytes).map(|i| format!("{:02x}", i as u8)).collect();
+                        reply(&dev_tx, 0x81, &json!({"partition": body["partition"], "offset": offset, "bytes": bytes, "data": data}));
+                    }
                     0x02 => reply(&dev_tx, 0x81, &json!({"disk": {"bytes": 128_000_000_000u64}, "partitions": [], "free": []})),
                     0x04 if script.refuse_plan => reply(&dev_tx, 0x82, &json!({"code": "layout-changed", "message": "the table changed"})),
                     0x04 => {
@@ -202,6 +207,16 @@ fn inspect_and_plan_round_trip() {
     let nodes = s.plan(&json!({"version": 2, "root": {"blocks": 1}})).unwrap();
     assert_eq!(nodes["root"], "/dev/nvme0n1p5");
     assert_eq!(seen.lock().unwrap().plan.as_ref().unwrap()["version"], 2);
+}
+
+#[test]
+fn read_returns_the_bytes_the_device_sends_as_hex() {
+    let (mut s, seen) = fake(ok());
+    assert_eq!(s.read(1, 250, 10).unwrap(), (250..260u32).map(|i| i as u8).collect::<Vec<_>>());
+    assert_eq!(seen.lock().unwrap().writes[0].0, 0x07);
+    assert_eq!(unhex("0aFf"), Some(vec![0x0a, 0xff]));
+    assert_eq!(unhex("0g"), None);
+    assert_eq!(unhex("0"), None);
 }
 
 #[test]

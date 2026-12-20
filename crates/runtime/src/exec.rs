@@ -765,6 +765,12 @@ impl Executor {
         b.dtb.ok_or_else(|| Error::new(Code::NotFound, format!("{board} names no device tree")))
     }
 
+    /// The phone's own files the board's recipe lists (its `unit` section),
+    /// which the install copies from the phone itself.
+    pub fn unit_firmware(&self, board: &str) -> Result<Option<orchard_boards::unit_firmware::Unit>> {
+        orchard_boards::catalog::Catalog::open(&self.data()?)?.board(board)?.unit_firmware()
+    }
+
     /// Where the board's firmware outputs are built.
     pub fn firmware_dir(&self, board: &str) -> PathBuf {
         self.cache.join("firmware").join(board)

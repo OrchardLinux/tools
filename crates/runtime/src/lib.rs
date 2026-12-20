@@ -57,6 +57,7 @@ pub mod restore_firmware;
 pub use orchard_boards::release;
 pub mod terminal;
 pub mod tools;
+mod unit_copy;
 
 use orchard_boards::catalog::{Board, Catalog};
 use orchard_flow::{Access, Device, DeviceId, Event, Helper, Model, OsVersion, Routes, Sequence, Start, Support, UsbMode, Version};

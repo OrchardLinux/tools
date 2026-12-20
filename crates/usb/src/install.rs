@@ -28,6 +28,10 @@ pub const VERSION: u64 = 1;
 pub const MAX_PAYLOAD: usize = 1 << 20;
 /// The largest bulk OUT transfer used to carry a framed message.
 pub const TRANSFER_MAX: usize = 128 << 10;
+/// The most one `Read` returns: its hex text then fills half a message.
+pub const READ_MAX: usize = 256 << 10;
+/// The receiver's feature for `Read` (orchard docs/install-protocol.md).
+pub const READ: &str = "read";
 /// The 32-bit boards' DWC2 endpoint loses framing with large FunctionFS
 /// requests. Keep each framed Data message below their receiver's 16 KiB read.
 const ARM32_DATA: usize = 8 << 10;
@@ -61,6 +65,7 @@ enum Type {
     Plan = 0x04,
     Stream = 0x05,
     Data = 0x06,
+    Read = 0x07,
     Ok = 0x81,
     Error = 0x82,
     Event = 0x83,
@@ -92,6 +97,14 @@ fn frame(kind: Type, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
     out
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |b: u8| (b as char).to_digit(16);
+    text.as_bytes().chunks(2).map(|p| Some((digit(p[0])? << 4 | digit(p[1])?) as u8)).collect()
 }
 
 /// What the device said no to, by its code. Hosts act on codes.
@@ -440,6 +453,22 @@ impl Session {
     /// The disk and its partitions, as `install_device.py inspect` reports them.
     pub fn inspect(&mut self) -> Result<Value, Failure> {
         self.request("inspect", Type::Inspect, &serde_json::json!({}))
+    }
+
+    /// `bytes` bytes (at most [`READ_MAX`]) at `offset` in partition
+    /// `partition` of the disk, as `Inspect` numbers them. The receiver reads
+    /// only its APFS partitions, and only before a plan: the phone's own
+    /// files are copied from iOS's volumes with it (receivers with the
+    /// [`READ`] feature).
+    pub fn read(&mut self, partition: u64, offset: u64, bytes: usize) -> Result<Vec<u8>, Failure> {
+        let body = serde_json::json!({"partition": partition, "offset": offset, "bytes": bytes});
+        let answer = self.request("read", Type::Read, &body)?;
+        let text = answer.get("data").and_then(Value::as_str).unwrap_or_default();
+        let data = unhex(text).ok_or_else(|| usb("read", Fault::unexpected("the data is not hex")))?;
+        if data.len() != bytes {
+            return Err(usb("read", Fault::unexpected("the device read another length")));
+        }
+        Ok(data)
     }
 
     /// Hands over the install plan; the device checks it against the live
