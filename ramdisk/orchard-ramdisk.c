@@ -1374,6 +1374,15 @@ static int ready(int part_index, char *why, size_t max) {
     if (mount_at(data->dev, at, 1)) { snprintf(why, max, "The Secure Enclave did not unlock the data volume, so it cannot be resized from here."); return -1; }
     snprintf(at, sizeof at, "%s/mnt3", base);
     if (user && mount_at(user->dev, at, 1)) say("the user volume did not mount; going on");
+    // APFS refuses to resize a container none of whose volumes is mounted
+    // for writing (status 49182, j81 on iOS 15.8.4, 2026-12-20: no xART
+    // volume there, so everything above was read-only). iOS's scratch volume
+    // for updates is the one that takes it; the data volume stays read-only.
+    const apfs_volume *update = volume_of(v, n, "Update");
+    if (!xart && update) {
+        snprintf(at, sizeof at, "%s/mnt7", base);
+        if (mount_at(update->dev, at, 0)) say("no volume is mounted for writing; going on");
+    } else if (!xart) say("no volume is mounted for writing and there is no Update volume; going on");
     return 0;
 }
 
@@ -1653,7 +1662,12 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
         if (inspect(&now, 0) || now.capacity != bytes) {
             // Nothing is half done: APFS either shrank the container or left it.
             if (!operation_remove("cancelled")) snprintf(why, sizeof why, "The resize was cancelled. iOS has its %lld bytes as before.", (long long)now.capacity);
-            else snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d); it is %lld bytes.", status, (long long)now.capacity);
+            else {
+                // APFS's codes are the system's error numbers above 49152.
+                char meaning[96] = "";
+                if (status > 49152 && status < 49152 + 107) snprintf(meaning, sizeof meaning, ", system error %d: %s", status - 49152, strerror(status - 49152));
+                snprintf(why, sizeof why, "iOS's APFS did not shrink the container (status %d%s); it is %lld bytes.", status, meaning, (long long)now.capacity);
+            }
             operation_write("stopped", why, bytes, before, now.capacity ? now.capacity : before);
             return;
         }

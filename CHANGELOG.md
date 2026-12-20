@@ -54,6 +54,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   started and reads the installed version from the system volume. Another
   version than the ramdisk's asks for DFU mode once more and goes on from
   that version's own ramdisk; nothing is written before.
+  On a device without the Secure Enclave's storage volume (an iPad Air 2
+  refused the shrink with status 49182) iOS's update scratch volume is
+  mounted for writing before the shrink; the data volume stays read-only.
+  A refused shrink names the system error behind APFS's status and shows
+  the device's last log lines, and the device's log is kept on the computer
+  at that moment. `orchard devices` lists a device in the restore ramdisk
+  as `ramdisk`.
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at

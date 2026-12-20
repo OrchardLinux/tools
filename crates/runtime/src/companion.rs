@@ -521,15 +521,25 @@ fn unknown_outcome(op: &Operation) -> Option<String> {
 }
 
 /// Copies the helper's log to `logs/companion-<udid>.log` (best effort).
-fn save_log(client: &mut Client, logs: &Path, udid: &str) {
+fn save_log(client: &mut Client, logs: &Path, udid: &str) -> Option<String> {
     match client.log() {
         Ok(text) => {
             let _ = std::fs::create_dir_all(logs);
             let short: String = udid.chars().take(12).collect();
-            let _ = std::fs::write(logs.join(format!("companion-{short}.log")), text);
+            let _ = std::fs::write(logs.join(format!("companion-{short}.log")), &text);
+            Some(text)
         }
-        Err(e) => eprintln!("companion: log: {e}"),
+        Err(e) => {
+            eprintln!("companion: log: {e}");
+            None
+        }
     }
+}
+
+/// The last `most` lines of a log.
+fn last_lines(text: &str, most: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(most)..].to_vec()
 }
 
 fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
@@ -752,7 +762,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             last_helper = helper.clone();
                         }
                         connected_at = Instant::now();
-                        save_log(&mut client, &logs, &t.udid);
+                        let _ = save_log(&mut client, &logs, &t.udid);
                         last_log = Instant::now();
                         let running = snapshot.operation.as_ref().filter(|o| o.status == "running");
                         let splitting = running.is_some() || split_pending;
@@ -824,7 +834,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             if last_log.elapsed() >= LOG_EVERY {
                 last_log = Instant::now();
                 if let Some(t) = &target {
-                    save_log(&mut s.client, &logs, &t.udid);
+                    let _ = save_log(&mut s.client, &logs, &t.udid);
                 }
             }
             if s.splitting && last_poll.elapsed() >= POLL {
@@ -849,7 +859,12 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         // What stopped it is in the helper's log, and the device may
                         // restart next: its copy is taken first.
                         if let Some(t) = &target {
-                            save_log(&mut s.client, &logs, &t.udid);
+                            if let Some(text) = save_log(&mut s.client, &logs, &t.udid) {
+                                eprintln!("companion: the device's last lines:");
+                                for line in last_lines(&text, 12) {
+                                    eprintln!("  {line}");
+                                }
+                            }
                             last_log = Instant::now();
                         }
                         let _ = events.send(Event::SplitRefused(why));
