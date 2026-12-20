@@ -1746,6 +1746,12 @@ static int split_start(const char *line, char *why, size_t max) {
     if (text(line, "revision", revision, sizeof revision) || strcmp(revision, l.revision)) { snprintf(why, max, "Storage changed."); return -1; }
     const part *a = &l.parts[l.apfs];
     int64_t floor = l.minimum > l.allocated ? l.minimum : l.allocated, room = (a->last - a->first + 1) * (int64_t)l.sector;
+    // A test: APFS itself is asked for less than the minimum it reports, and
+    // answers for itself.
+    if (boolean(line, "below_minimum")) {
+        say("split: below APFS's reported minimum (%lld) on request; what is in use is %lld", (long long)l.minimum, (long long)l.allocated);
+        floor = l.allocated;
+    }
     if (bytes <= 0 || bytes % 4096 || bytes % l.sector || bytes > l.capacity || bytes > room || bytes < floor) {
         snprintf(why, max, "iOS cannot be resized to %lld bytes (between %lld and %lld).", bytes, (long long)floor, (long long)l.capacity);
         return -1;
@@ -2414,6 +2420,22 @@ int main(int argc, char **argv) {
     if (mkdir(ram_bin, 0755) && errno != EEXIST) ram_refused = errno;
     else if (access(ram_bin, W_OK)) ram_refused = errno;
     say("%s: %s", ram_bin, ram_refused ? strerror(ram_refused) : "takes files");
+    // The kernel's log as it is now, and once more a little later: it is
+    // short and soon overwritten, and what the kernel says of the start
+    // (and of the start before it) is only in its first lines.
+    if (!ram_refused && fork() == 0) {
+        int proc_kmsgbuf(void *buffer, uint32_t size);
+        static char k[1 << 20];
+        const char *const names[] = {"kernel-start.log", "kernel-later.log"};
+        for (int i = 0; i < 2; i++) {
+            char path[96];
+            snprintf(path, sizeof path, "%s/%s", ram_dir, names[i]);
+            int got = proc_kmsgbuf(k, sizeof k), f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (f >= 0) { if (got > 0) write(f, k, (size_t)got); close(f); }
+            if (!i) sleep(12);
+        }
+        _exit(0);
+    }
 #ifndef ORCHARD_SLOT
     // From here on the log is kept in shared memory: with what was said so far.
     if (ram_refused) kept_write(log_path, logbuf, loglen, 0);

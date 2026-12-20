@@ -419,7 +419,16 @@ impl Client {
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
         let raw = self.request(json!({"snapshot": {}}))?;
-        Snapshot::parse(raw)
+        let mut snapshot = Snapshot::parse(raw)?;
+        // For a test of what APFS itself does when it is asked for less than
+        // the minimum it reports (n56 on iOS 12.5.8: 126.3 of 128 GB with
+        // 7 GB in use): the minimum is said and then left out.
+        if below_minimum() {
+            if let Some(minimum) = snapshot.layout.minimum_container_bytes.take() {
+                eprintln!("companion: APFS reports a minimum of {minimum} bytes; ORCHARD_RAMDISK_BELOW_MINIMUM leaves it out");
+            }
+        }
+        Ok(snapshot)
     }
 
     /// Removes the system snapshot `name` of the layout `revision` (the one
@@ -445,6 +454,9 @@ impl Client {
 
     pub fn split(&mut self, apfs_bytes: i64, revision: &str, replacing: &[String]) -> Result<()> {
         let mut body = json!({"apfs_bytes": apfs_bytes, "revision": revision});
+        if below_minimum() {
+            body["below_minimum"] = json!(true);
+        }
         if !replacing.is_empty() {
             body["replacing"] = json!(replacing);
         }
@@ -518,6 +530,11 @@ fn unknown_outcome(op: &Operation) -> Option<String> {
         let why = op.message.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("The split stopped.");
         format!("{why} Restart your iPad, then try again.")
     })
+}
+
+/// The test switch that asks APFS for sizes below the minimum it reports.
+fn below_minimum() -> bool {
+    std::env::var_os("ORCHARD_RAMDISK_BELOW_MINIMUM").is_some()
 }
 
 /// Copies the helper's log to `logs/companion-<udid>.log` (best effort).
