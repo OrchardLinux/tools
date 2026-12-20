@@ -55,8 +55,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   version than the ramdisk's asks for DFU mode once more and goes on from
   that version's own ramdisk; nothing is written before.
   On a device without the Secure Enclave's storage volume (an iPad Air 2
-  refused the shrink with status 49182) iOS's update scratch volume is
-  mounted for writing before the shrink; the data volume stays read-only.
+  refused the shrink with status 49182) the volumes are mounted only to
+  load their keys and taken off again before the shrink, as Apple's own
+  update does.
   A refused shrink names the system error behind APFS's status and shows
   the device's last log lines, and the device's log is kept on the computer
   at that moment. `orchard devices` lists a device in the restore ramdisk

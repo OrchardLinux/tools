@@ -1335,6 +1335,8 @@ static int mount_at(const char *dev, const char *at, int read_only) {
     return status;
 }
 
+static int mounted_read_only;
+
 // What Apple's restore does before it resizes: the Secure Enclave's storage
 // (xART) in place, the Secure Enclave running, and the encrypted volumes
 // mounted, which loads their keys. 0, or why not in `why`.
@@ -1361,31 +1363,18 @@ static int ready(int part_index, char *why, size_t max) {
         // volume's mount below says whether the Secure Enclave has what it needs.
         if (status) say("the Secure Enclave's storage was not started by seputil; going on");
     }
-    // APFS refuses to resize a container none of whose volumes is mounted
-    // for writing (status 49182, j81 on iOS 15.8.4, 2026-12-20: no xART
-    // volume there, so every mount was read-only). iOS's scratch volume for
-    // updates is the one that takes it; the data volume stays read-only. It
-    // comes before every read-only mount: after them it was refused
-    // ("Permission denied", same device), while the xART volume, which is
-    // mounted first where there is one, never was.
-    const apfs_volume *update = volume_of(v, n, "Update");
-    int writable = 0, preboot_up = 0;
-    if (!xart && update) {
-        snprintf(at, sizeof at, "%s/mnt7", base);
-        writable = !mount_at(update->dev, at, 0);
-    }
-    // Refused there (same device, "Permission denied", no line of APFS's in
-    // the kernel's log): the Preboot volume is asked the same, where the
-    // Secure Enclave's firmware is read from next anyway.
-    if (!xart && !writable && preboot) {
-        snprintf(at, sizeof at, "%s/mnt6", base);
-        writable = preboot_up = !mount_at(preboot->dev, at, 0);
-    }
-    if (!xart && !writable) say("no volume is mounted for writing; going on");
+    // Without an xART volume nothing here is mounted for writing, and APFS
+    // then refuses the resize as long as a volume is mounted at all: the
+    // read-only mount has the container open read-only (status 49182, j81 on
+    // iOS 15.8.4, 2026-12-20; a writable mount of the Update or the Preboot
+    // volume is refused there, "Permission denied", through the patched
+    // kernel too). So the mounts below only load the keys, as Apple's own
+    // update does, and are taken off again before the resize.
+    mounted_read_only = !xart;
     if (up) say("the Secure Enclave was started before the kernel; nothing loaded");
     else {
         snprintf(at, sizeof at, "%s/mnt6", base);
-        if (preboot && (preboot_up || !mount_at(preboot->dev, at, 1))) {
+        if (preboot && !mount_at(preboot->dev, at, 1)) {
             volume p = {"", "", 1};
             strlcpy(p.mnt, at, sizeof p.mnt);
             find_sep(&p);
@@ -1682,6 +1671,15 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
                 // The size itself is the call's to report, at its end.
                 if (shown <= bytes) shown = bytes + 4096;
                 operation_write("running", NULL, bytes, before, shown);
+            }
+        }
+        if (mounted_read_only) {
+            char at[64];
+            const int points[] = {1, 2, 3, 6};
+            for (int i = 0; i < 4; i++) {
+                snprintf(at, sizeof at, "%s/mnt%d", base, points[i]);
+                if (!unmount(at, 0)) say("unmount %s before the resize: done", at);
+                else if (errno != EINVAL && errno != ENOENT) say("unmount %s before the resize: %s", at, strerror(errno));
             }
         }
         struct timespec t0, t1;
