@@ -1911,6 +1911,45 @@ static void serve(int fd) {
             else putstr(&b, logbuf, loglen);
             puts_(&b, "}}");
             answer(fd, &b);
+#ifndef ORCHARD_SLOT
+#ifndef ORCHARD_TEST
+        } else if (!strcmp(name, "kernel")) {
+            // {"kernel": {}}: the kernel's own log, as it has it. Reads only.
+            static char k[1 << 20];
+            int got = proc_kmsgbuf(k, sizeof k);
+            if (got < 0) fail(fd, "the kernel's log is not readable");
+            else {
+                puts_(&b, "{\"ok\":{\"text\":");
+                putstr(&b, k, (size_t)got);
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+#endif
+        } else if (!strcmp(name, "list")) {
+            // {"list": {"path": "/mnt7"}}: a folder's entries with kind, size
+            // and time of change. Reads only.
+            char path[512] = "", listing[65536];
+            size_t n = 0;
+            listing[0] = 0;
+            DIR *d = text(line, "path", path, sizeof path) ? NULL : opendir(path);
+            if (!d) fail(fd, "no such folder");
+            else {
+                struct dirent *e;
+                while ((e = readdir(d)) && n + 700 < sizeof listing) {
+                    char full[1024];
+                    struct stat st = {0};
+                    snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+                    lstat(full, &st);
+                    n += (size_t)snprintf(listing + n, sizeof listing - n, "%c %12lld %lld %s\n", S_ISDIR(st.st_mode) ? 'd' : S_ISLNK(st.st_mode) ? 'l' : '-',
+                                          (long long)st.st_size, (long long)st.st_mtime, e->d_name);
+                }
+                closedir(d);
+                puts_(&b, "{\"ok\":{\"text\":");
+                putstr(&b, listing, n);
+                puts_(&b, "}}");
+                answer(fd, &b);
+            }
+#endif
         } else if (!strcmp(name, "snapshot")) {
             static layout l;
             // APFS answers no question about the minimum while it resizes.
