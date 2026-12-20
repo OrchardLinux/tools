@@ -50,8 +50,12 @@ pub struct Started {
 
 /// Whether the board's chip can take the route at all.
 pub fn fits(chip: &str) -> bool {
-    // A7 to A10. From the A11 on the Secure Enclave refuses a start from DFU
-    // mode and nothing brings it up for us.
+    // A7 to A10. From the A11 on the Secure Enclave does not come up after a
+    // start from DFU mode. On an iPhone 8 (d201, iOS 16.1.2, 2026-12-20) the
+    // ramdisk starts and the storage is writable, but `seputil --load` of
+    // the phone's own firmware ("SEP accepted IMG4", then no service of
+    // its) takes the phone off USB within seconds, and iOS did not start
+    // again afterwards: never let this route run on those chips.
     ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003", "t8010", "t8011"].contains(&chip)
 }
 
@@ -125,8 +129,7 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
     let chip = catalog.board_chip(&board)?;
-    // For a test on a chip the route is not known to work on.
-    if !fits(&chip.soc) && std::env::var_os("ORCHARD_RAMDISK_ANY_CHIP").is_none() {
+    if !fits(&chip.soc) {
         return Err(Error::new(Code::Unsupported, format!("the ramdisk route does not work on the {} chip", chip.name)));
     }
     let (restore, known) = firmware(&catalog, device, installed)?;

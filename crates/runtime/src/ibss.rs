@@ -326,11 +326,7 @@ const RESTORE_MODE: [&str; 3] = ["s5l8960x", "t7000", "t7001"];
 /// APFS's resize status 49165: j81 on iOS 15.8.4, 2026-12-20).
 fn ramdisk_boot_args(iboot: &[u8], restore_mode: bool) -> Vec<u8> {
     let mut out = iboot.to_vec();
-    // For a look at the kernel's whole log from the ramdisk
-    // (ORCHARD_RAMDISK_KERNEL_LOG): a 1 MiB log buffer in place of the
-    // serial console; the kernel's own keeps a few seconds only.
-    let first: &[u8] = if std::env::var_os("ORCHARD_RAMDISK_KERNEL_LOG").is_some() { b" msgbuf=1m\0" } else { b" serial=3\0\0" };
-    for (from, to) in [(&b" -progress\0"[..], first), (b" -restore\0", b" wdt=-1\0\0\0")] {
+    for (from, to) in [(&b" -progress\0"[..], &b" serial=3\0\0"[..]), (b" -restore\0", b" wdt=-1\0\0\0")] {
         if restore_mode && from.starts_with(b" -restore") {
             continue;
         }

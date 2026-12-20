@@ -63,6 +63,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   the device's last log lines, and the device's log is kept on the computer
   at that moment. `orchard devices` lists a device in the restore ramdisk
   as `ramdisk`.
+  The small program that goes into the ramdisks of iOS 16 and later is
+  about 1 KiB smaller compressed: some versions' ramdisks had no room for
+  it ("the compressed probe takes 19512 bytes; the fork it goes into has
+  19325").
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at

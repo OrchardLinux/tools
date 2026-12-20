@@ -2420,22 +2420,6 @@ int main(int argc, char **argv) {
     if (mkdir(ram_bin, 0755) && errno != EEXIST) ram_refused = errno;
     else if (access(ram_bin, W_OK)) ram_refused = errno;
     say("%s: %s", ram_bin, ram_refused ? strerror(ram_refused) : "takes files");
-    // The kernel's log as it is now, and once more a little later: it is
-    // short and soon overwritten, and what the kernel says of the start
-    // (and of the start before it) is only in its first lines.
-    if (!ram_refused && fork() == 0) {
-        int proc_kmsgbuf(void *buffer, uint32_t size);
-        static char k[1 << 20];
-        const char *const names[] = {"kernel-start.log", "kernel-later.log"};
-        for (int i = 0; i < 2; i++) {
-            char path[96];
-            snprintf(path, sizeof path, "%s/%s", ram_dir, names[i]);
-            int got = proc_kmsgbuf(k, sizeof k), f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (f >= 0) { if (got > 0) write(f, k, (size_t)got); close(f); }
-            if (!i) sleep(12);
-        }
-        _exit(0);
-    }
 #ifndef ORCHARD_SLOT
     // From here on the log is kept in shared memory: with what was said so far.
     if (ram_refused) kept_write(log_path, logbuf, loglen, 0);
