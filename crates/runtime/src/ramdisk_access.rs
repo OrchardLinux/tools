@@ -125,7 +125,8 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
     let chip = catalog.board_chip(&board)?;
-    if !fits(&chip.soc) {
+    // For a test on a chip the route is not known to work on.
+    if !fits(&chip.soc) && std::env::var_os("ORCHARD_RAMDISK_ANY_CHIP").is_none() {
         return Err(Error::new(Code::Unsupported, format!("the ramdisk route does not work on the {} chip", chip.name)));
     }
     let (restore, known) = firmware(&catalog, device, installed)?;
