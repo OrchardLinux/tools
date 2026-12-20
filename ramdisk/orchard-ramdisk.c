@@ -1338,6 +1338,18 @@ static int ready(int part_index, char *why, size_t max) {
         // volume's mount below says whether the Secure Enclave has what it needs.
         if (status) say("the Secure Enclave's storage was not started by seputil; going on");
     }
+    // APFS refuses to resize a container none of whose volumes is mounted
+    // for writing (status 49182, j81 on iOS 15.8.4, 2026-12-20: no xART
+    // volume there, so every mount was read-only). iOS's scratch volume for
+    // updates is the one that takes it; the data volume stays read-only. It
+    // comes before every read-only mount: after them it was refused
+    // ("Permission denied", same device), while the xART volume, which is
+    // mounted first where there is one, never was.
+    const apfs_volume *update = volume_of(v, n, "Update");
+    if (!xart && update) {
+        snprintf(at, sizeof at, "%s/mnt7", base);
+        if (mount_at(update->dev, at, 0)) say("no volume is mounted for writing; going on");
+    } else if (!xart) say("no volume is mounted for writing and there is no Update volume; going on");
     if (up) say("the Secure Enclave was started before the kernel; nothing loaded");
     else {
         snprintf(at, sizeof at, "%s/mnt6", base);
@@ -1374,15 +1386,6 @@ static int ready(int part_index, char *why, size_t max) {
     if (mount_at(data->dev, at, 1)) { snprintf(why, max, "The Secure Enclave did not unlock the data volume, so it cannot be resized from here."); return -1; }
     snprintf(at, sizeof at, "%s/mnt3", base);
     if (user && mount_at(user->dev, at, 1)) say("the user volume did not mount; going on");
-    // APFS refuses to resize a container none of whose volumes is mounted
-    // for writing (status 49182, j81 on iOS 15.8.4, 2026-12-20: no xART
-    // volume there, so everything above was read-only). iOS's scratch volume
-    // for updates is the one that takes it; the data volume stays read-only.
-    const apfs_volume *update = volume_of(v, n, "Update");
-    if (!xart && update) {
-        snprintf(at, sizeof at, "%s/mnt7", base);
-        if (mount_at(update->dev, at, 0)) say("no volume is mounted for writing; going on");
-    } else if (!xart) say("no volume is mounted for writing and there is no Update volume; going on");
     return 0;
 }
 
