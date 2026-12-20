@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Firmware recipes can now give the iPhone 6s Plus touch controller its Orb
+  (3D Touch) gap and force calibration: the step `z2fw-from-z2-packet@4`
+  adds the profile's static "Calibration Config" records.
 - `orchard run` boots the iPad 4 (A6X) from DFU: its iBEC cannot take the
   generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
   sends the iBEC with the signature patch and without the APTicket bypass when
