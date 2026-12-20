@@ -147,6 +147,28 @@ const ERASE: &str = "erase";
 /// Why a whole-disk install stops on an install system without `erase`.
 const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
 
+/// An install into a disk file (`--disk`) goes only into that file. The
+/// install system reports the disk it reads; the attached file is exactly
+/// the file's size (its Hello says so, `orchard_usb::disk`). Any other disk
+/// is the device's own storage, read by an install system that didn't
+/// attach the file (one from before installs into a disk file, tools#103):
+/// planning on it would ask for a split, or write into iPadOS's storage.
+fn check_disk_file(gpt: &Gpt, file: Option<&Path>) -> Result<()> {
+    let Some(file) = file else { return Ok(()) };
+    let bytes = std::fs::metadata(file).map_err(|e| Error::new(Code::Io, format!("{}: {e}", file.display())))?.len();
+    if gpt.disk.bytes == bytes {
+        return Ok(());
+    }
+    Err(Error::new(
+        Code::Unsupported,
+        format!(
+            "The install system read {} instead of the disk file {}: this system's install tools can't install into a disk file. Nothing was changed; a newer release of the system can.",
+            gpt.disk.path,
+            file.display()
+        ),
+    ))
+}
+
 /// A partition that is the installer's (Linux or its boot partition); every
 /// other one is iPadOS's.
 fn is_ours(p: &install_plan::Partition) -> bool {
@@ -411,8 +433,15 @@ impl Worker {
     /// The disk again, for a job that carries on (the flow already has it).
     fn inspect_quietly(&mut self) -> std::result::Result<(), Fail> {
         let value = self.session()?.inspect()?;
-        self.gpt = Some(Gpt::from_inspect(&value)?);
+        let gpt = Gpt::from_inspect(&value)?;
+        check_disk_file(&gpt, self.disk_file())?;
+        self.gpt = Some(gpt);
         Ok(())
+    }
+
+    /// The disk file being served (`--disk`), if any.
+    fn disk_file(&self) -> Option<&Path> {
+        self.disk.as_ref().map(|(path, _)| path.as_path())
     }
 
     /// A session on the install system that `usb` is, checked to be `device`'s.
@@ -563,6 +592,7 @@ impl Worker {
     fn inspect(&mut self) -> std::result::Result<(), Fail> {
         let value = self.session()?.inspect()?;
         let mut gpt = Gpt::from_inspect(&value)?;
+        check_disk_file(&gpt, self.disk_file())?;
         self.erase.clear();
         // iPadOS erased: the flow sees the whole disk as room, and the plan
         // names what goes. Only a receiver that can carry that out gets it;
@@ -1103,6 +1133,39 @@ mod tests {
         assert_eq!(orchard_flow::BOOT_BYTES, install_plan::BOOT_BYTES);
         assert_eq!(orchard_flow::Space::default().needed_bytes(), install_plan::DEFAULT_MINIMUM_BYTES + install_plan::BOOT_BYTES);
         assert_eq!(orchard_flow::Space::of(Some(6_000_000_000), None).minimum_bytes, install_plan::root_floor(Some(6_000_000_000)));
+    }
+
+    fn read_disk(path: &str, bytes: u64) -> Gpt {
+        Gpt::from_inspect(&json!({
+            "disk": {"path": path, "sector": 4096, "bytes": bytes, "table_sha256": "t"},
+            "partitions": [],
+            "free": [{"start": 6, "blocks": (bytes / 4096).saturating_sub(12)}]
+        }))
+        .unwrap()
+    }
+
+    /// `--disk` installs into the file only: the attached file is read, the
+    /// device's own storage (an install system that didn't attach the file,
+    /// tools#103) is refused before anything is planned.
+    #[test]
+    fn an_install_into_a_disk_file_reads_only_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("omarchy-a-n71m.img");
+        let size = 64 << 20;
+        crate::disk_file::create(&file, size).unwrap();
+        assert!(check_disk_file(&read_disk("/dev/nbd0", size), Some(&file)).is_ok());
+
+        let err = check_disk_file(&read_disk("/dev/nvme0n1", 32_000_000_000), Some(&file)).unwrap_err();
+        assert_eq!(err.code, Code::Unsupported);
+        let text = err.to_string();
+        assert!(text.contains("/dev/nvme0n1") && text.contains(&file.display().to_string()), "{text}");
+        // An install system that doesn't say how large its disk is can't show it read the file.
+        assert!(check_disk_file(&read_disk("/dev/nbd0", 0), Some(&file)).is_err());
+    }
+
+    #[test]
+    fn without_a_disk_file_any_disk_is_the_devices_own() {
+        assert!(check_disk_file(&read_disk("/dev/nvme0n1", 32_000_000_000), None).is_ok());
     }
 
     #[test]

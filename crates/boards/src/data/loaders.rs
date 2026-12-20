@@ -9,10 +9,15 @@
 //! as the Mach-O a patched iBoot starts, with the monitor stub.
 //!
 //! Which keys are current is a small record in the cache directory
-//! (`data/loaders.json`). Like the board data it is fetched when there is
-//! none and refreshed by `data update`; using a device never asks for a
-//! newer one. A loader's file is fetched when the record names a key that is
-//! not in the cache yet.
+//! (`data/loaders.json`). Using a device asks for the newest dev build
+//! first (one small request, [`super::newest`]) and, when it is newer than
+//! the record, reads its record and fetches the loader files this computer
+//! used for it before the record replaces the one here: the set in use is
+//! never left half replaced. Where orchard's releases can't be reached,
+//! the record here stands in, so what worked once works again offline.
+//! `data update` reads the newest record at once. A loader's file is
+//! fetched when the record names a key that is not in the cache yet.
+use super::newest::plain;
 use orchard_cache::http;
 use orchard_cache::store::{self, Key, Store};
 use orchard_cache::{Code, Context, Error, Result};
@@ -63,11 +68,6 @@ pub struct Record {
 }
 
 #[derive(Deserialize)]
-struct Pointer {
-    name: String,
-}
-
-#[derive(Deserialize)]
 struct KeysFile {
     schema: u32,
     #[serde(default)]
@@ -81,15 +81,6 @@ struct Component {
     /// All files of the key, where there are more than `asset`.
     #[serde(default)]
     files: Vec<String>,
-}
-
-/// A name that is safe as one part of a URL and of a path.
-fn plain(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// The record a build's `SHA256SUMS` and `component-keys.json` give. The
@@ -154,32 +145,99 @@ pub fn existing(store: &Store) -> Option<Record> {
     serde_json::from_str(&text).ok()
 }
 
-/// The record to use: the one that is here, however old, or the newest
-/// build's when there is none yet.
+/// The record to use: the newest dev build's, asked first
+/// ([`super::newest`]). A newer build's record replaces the one here only
+/// once the loader files this computer used are fetched for it, so the
+/// set in use stays whole. Where orchard's releases can't be reached, the
+/// record here, said in one line: what worked once works again offline.
 pub fn resolve(store: &Store) -> Result<Record> {
-    match existing(store) {
-        Some(record) => Ok(record),
-        None => update(store),
+    let newest = super::newest::dev_build(store.dir());
+    resolve_with(store, newest, &mut |url| get(url, 256 << 20), &|line| eprintln!("{line}"))
+}
+
+fn resolve_with(
+    store: &Store,
+    newest: Result<String>,
+    fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
+    say: &dyn Fn(&str),
+) -> Result<Record> {
+    let held = existing(store);
+    // Only where the network failed does the record here stand in.
+    let fallback = |held: Option<Record>, error: Error| match held {
+        Some(held) if error.code == Code::Network => {
+            say(&format!(
+                "orchard's loaders: {} can't be reached; using those of {}, fetched before",
+                error.message, held.release
+            ));
+            Ok(held)
+        }
+        _ => Err(error),
+    };
+    let name = match newest {
+        Ok(name) => name,
+        Err(error) => return fallback(held, error),
+    };
+    // The same build: nothing to fetch.
+    if let Some(held) = held.as_ref().filter(|h| h.release == name) {
+        return Ok(held.clone());
     }
+    let record = match read(&name, fetch) {
+        Ok(record) => record,
+        Err(error) => return fallback(held, error),
+    };
+    // The files used with the record here, fetched for the newer one first.
+    if let Some(old) = &held {
+        for (loader, held_loader) in &old.loaders {
+            for file in &held_loader.files {
+                let used = store
+                    .get(&Key::Origin(format!("loader {loader} {} {}", held_loader.key, file.asset)))
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let offered = record
+                    .loaders
+                    .get(loader)
+                    .is_some_and(|l| l.files.iter().any(|f| f.asset == file.asset));
+                if used && offered {
+                    if let Err(error) = file_with(store, &record, loader, &file.asset, &mut *fetch) {
+                        return fallback(held, error);
+                    }
+                }
+            }
+        }
+    }
+    write(store, &record)?;
+    Ok(record)
 }
 
 /// Reads the newest build's record now.
 pub fn update(store: &Store) -> Result<Record> {
-    let pointer = orchard_cache::http::pointer(|| get(&format!("{RELEASES}/{POINTER}/latest.json"), MAX_TEXT))?;
-    let pointer: Pointer = serde_json::from_slice(&pointer)
-        .map_err(|e| Error::new(Code::Format, e.to_string()))
-        .context("latest.json")?;
-    if !plain(&pointer.name) {
+    let name = super::newest::dev_build_with(store.dir(), || {
+        orchard_cache::http::pointer(|| get(&format!("{RELEASES}/{POINTER}/latest.json"), MAX_TEXT))
+    }, &|_| {})?;
+    let record = read(&name, &mut |url| get(url, MAX_TEXT))?;
+    write(store, &record)?;
+    Ok(record)
+}
+
+/// The record of the build `name`, read from its checksums and keys.
+fn read(name: &str, fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>>) -> Result<Record> {
+    if !plain(name) {
         return Err(Error::new(Code::Format, "latest.json names no build"));
     }
-    let base = format!("{RELEASES}/{}", pointer.name);
-    let sums = get(&format!("{base}/{SUMS}"), MAX_TEXT)?;
-    let keys = get(&format!("{base}/{KEYS}"), MAX_TEXT)?;
+    let base = format!("{RELEASES}/{name}");
+    let sums = fetch(&format!("{base}/{SUMS}"))?;
+    let keys = fetch(&format!("{base}/{KEYS}"))?;
+    if sums.len() as u64 > MAX_TEXT || keys.len() as u64 > MAX_TEXT {
+        return Err(Error::new(Code::TooLarge, format!("{name}'s {SUMS} or {KEYS} is too large")));
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let record = record(&pointer.name, &String::from_utf8_lossy(&sums), &keys, now)
-        .context(&pointer.name)?;
+    record(name, &String::from_utf8_lossy(&sums), &keys, now).context(name)
+}
+
+fn write(store: &Store, record: &Record) -> Result<()> {
     let path = path(store);
     let temp = path.with_extension(format!("json.{}", std::process::id()));
     fs::create_dir_all(path.parent().expect("the record has a directory"))
@@ -191,7 +249,7 @@ pub fn update(store: &Store) -> Result<Record> {
         })
         .and_then(|()| fs::rename(&temp, &path))
         .context(path.display())?;
-    Ok(record)
+    Ok(())
 }
 
 /// The file `asset` of the loader `name`: from the cache when it is there
@@ -551,5 +609,91 @@ mod tests {
             Ok(b"PONGO".to_vec())
         });
         assert_eq!(bytes.unwrap(), b"PONGO");
+    }
+
+    /// A published build `name` whose m1n1 is `m1n1` (under the key `key`),
+    /// served by URL.
+    fn build(name: &str, key: &str, m1n1: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        let keys = KEYS_FILE.replace("aa11", key);
+        let sums = sums(m1n1, b"PONGO", keys.as_bytes());
+        let base = format!("{RELEASES}/{name}");
+        BTreeMap::from([
+            (format!("{base}/{SUMS}"), sums.into_bytes()),
+            (format!("{base}/{KEYS}"), keys.into_bytes()),
+            (format!("{base}/m1n1.bin"), m1n1.to_vec()),
+        ])
+    }
+
+    fn offline() -> Error {
+        Error::new(Code::Network, "no route to host")
+    }
+
+    #[test]
+    fn a_device_takes_the_newest_build_and_offline_the_one_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        // Nothing here and offline: an error, nothing written.
+        let e = resolve_with(&store, Err(offline()), &mut |_| unreachable!(), &say).unwrap_err();
+        assert_eq!(e.code, Code::Network);
+        assert!(existing(&store).is_none());
+
+        // The first build, and its m1n1 used.
+        let one = build("dev-1", "aa11", b"M1N1");
+        let mut serve = |served: &BTreeMap<String, Vec<u8>>, url: &str| {
+            served.get(url).cloned().ok_or_else(offline)
+        };
+        let record = resolve_with(&store, Ok("dev-1".into()), &mut |u| serve(&one, u), &say).unwrap();
+        assert_eq!(record.release, "dev-1");
+        assert_eq!(file_with(&store, &record, "m1n1", "m1n1.bin", |u| serve(&one, u)).unwrap(), b"M1N1");
+
+        // The same build again: nothing is fetched.
+        let same = resolve_with(&store, Ok("dev-1".into()), &mut |_| unreachable!("same build"), &say).unwrap();
+        assert_eq!(same, record);
+
+        // A newer build: its record, and the m1n1 used before fetched for it
+        // before the record is swapped in.
+        let two = build("dev-2", "ee55", b"NEWER");
+        let mut asked = Vec::new();
+        let newer = resolve_with(&store, Ok("dev-2".into()), &mut |u| {
+            asked.push(u.rsplit('/').next().unwrap().to_owned());
+            serve(&two, u)
+        }, &say)
+        .unwrap();
+        assert_eq!(newer.release, "dev-2");
+        assert_eq!(asked, [SUMS, KEYS, "m1n1.bin"]);
+        assert_eq!(existing(&store).unwrap().release, "dev-2");
+        assert_eq!(file_with(&store, &newer, "m1n1", "m1n1.bin", |_| unreachable!("fetched")).unwrap(), b"NEWER");
+
+        // Offline: the record here, said once, its file from the cache.
+        assert!(said.borrow().is_empty());
+        let held = resolve_with(&store, Err(offline()), &mut |_| unreachable!(), &say).unwrap();
+        assert_eq!(held.release, "dev-2");
+        assert_eq!(said.borrow().len(), 1);
+        assert!(said.borrow()[0].contains("dev-2"));
+        // Not a network failure: an error.
+        let e = resolve_with(&store, Err(Error::new(Code::Format, "bad")), &mut |_| unreachable!(), &say);
+        assert_eq!(e.unwrap_err().code, Code::Format);
+    }
+
+    #[test]
+    fn a_newer_build_fetched_in_part_leaves_the_set_here_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        let one = build("dev-1", "aa11", b"M1N1");
+        let serve = |served: &BTreeMap<String, Vec<u8>>, url: &str| served.get(url).cloned().ok_or_else(offline);
+        let record = resolve_with(&store, Ok("dev-1".into()), &mut |u| serve(&one, u), &|_| {}).unwrap();
+        file_with(&store, &record, "m1n1", "m1n1.bin", |u| serve(&one, u)).unwrap();
+
+        // The newer build's record comes, its m1n1 does not.
+        let mut two = build("dev-2", "ee55", b"NEWER");
+        two.retain(|url, _| !url.ends_with("m1n1.bin"));
+        let got = resolve_with(&store, Ok("dev-2".into()), &mut |u| serve(&two, u), &|_| {}).unwrap();
+        assert_eq!(got.release, "dev-1");
+        assert_eq!(existing(&store).unwrap().release, "dev-1");
+        // Offline next time: the old set still starts the device.
+        let held = resolve_with(&store, Err(offline()), &mut |_| unreachable!(), &|_| {}).unwrap();
+        assert_eq!(file_with(&store, &held, "m1n1", "m1n1.bin", |_| unreachable!()).unwrap(), b"M1N1");
     }
 }

@@ -168,7 +168,7 @@ fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device)
     initramfs.extend_from_slice(&add_on);
     let loader = match rel.cascadia.get(&device.board) {
         Some(loader) => executor.download(loader)?,
-        None => executor.download(&crate::orchard_tools::published(&format!("cascadia-{}.bin", device.board))?)?,
+        None => executor.download(&crate::orchard_tools::published(executor.cache(), &format!("cascadia-{}.bin", device.board))?)?,
     };
     let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
     let profile = catalog.board(&device.board)?.cascadia()?;
