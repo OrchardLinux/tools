@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Installing on an iPhone SE copies the phone's own modem files from iOS
+  (its baseband ticket, the modem images signed for its iOS, its EFS and
+  calibration) into the new system, before anything on the disk changes,
+  so mobile data works also after an install that erased iOS. Any board
+  whose firmware recipe lists such files (orchard's `unit` section) gets
+  the same; the installer and the command line alike.
 - `orchard run` boots the iPad 4 (A6X) from DFU: its iBEC cannot take the
   generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
   sends the iBEC with the signature patch and without the APTicket bypass when
@@ -67,6 +73,20 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   about 1 KiB smaller compressed: some versions' ramdisks had no room for
   it ("the compressed probe takes 19512 bytes; the fork it goes into has
   19325").
+- `orchard launch` (every route), `orchard install` and the installer and
+  launcher windows start a device with orchard's newest dev build every
+  time: they ask for it first (one small request; without a network they
+  go on after about a second) and, when it is newer than the copy kept,
+  download its Pongo, m1n1 and board data before using them. A fix published since the
+  last start (such as a new m1n1) no longer waits for `orchard data update`
+  or a second start. Without a network, the copy that worked last is used,
+  with one line naming its build; a download that breaks off keeps that
+  copy whole.
+- An install into a disk file (`--disk`) goes only into that file: when the
+  install system reads the device's own storage instead (its install tools
+  predate installs into a disk file), the installer stops before planning
+  and says a newer release of the system is needed. Before, it asked for a
+  storage split that `--disk` doesn't need (#103).
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at

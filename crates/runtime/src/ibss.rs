@@ -725,22 +725,16 @@ pub fn arm_m1n1_ready(executor: &Executor, board: &str, ecid: Option<&str>, purp
 }
 
 /// Orchard's published 32-bit m1n1 for `board`: the board's own build,
-/// from the newest build's record where the one kept here predates it; the
+/// from the newest build's record (the one kept here offline); the
 /// generic build where none is published for the board, and on a chip that
 /// needs the board's own build (`board`, the A6), only a generic build that
 /// arms the chip's watchdog itself.
 fn published_arm_m1n1(store: &Store, board: &Board, chip: &Chip) -> Result<Vec<u8>> {
     let names = arm_m1n1_files(&board.name);
     let own = |record: &loaders::Record| loaders::file(store, record, "m1n1", &names[0]).ok();
-    let mut record = loaders::resolve(store).ok();
-    let mut found = record.as_ref().and_then(own);
-    if found.is_none() {
-        if let Ok(newer) = loaders::update(store) {
-            found = own(&newer);
-            record = Some(newer);
-        }
-    }
-    if let Some(m1n1) = found {
+    // The newest build's record (or, offline, the one here).
+    let record = loaders::resolve(store).ok();
+    if let Some(m1n1) = record.as_ref().and_then(own) {
         return Ok(m1n1);
     }
     if chip.m1n1 == "board" {

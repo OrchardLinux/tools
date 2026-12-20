@@ -164,6 +164,7 @@ pub(crate) struct Fixture {
     sealed: bool,
     next_id: u64,
     next_block: usize,
+    name: &'static str,
 }
 
 impl Fixture {
@@ -179,7 +180,14 @@ impl Fixture {
             sealed: false,
             next_id: 20,
             next_block: 64,
+            name: "Test",
         }
+    }
+
+    /// The volume's name, `Test` unless named.
+    pub(crate) fn named(mut self, name: &'static str) -> Fixture {
+        self.name = name;
+        self
     }
 
     fn data(&mut self, bytes: &[u8]) -> u64 {
@@ -316,7 +324,7 @@ impl Fixture {
         put64(&mut volume, 128, 5);
         put64(&mut volume, 136, root);
         put64(&mut volume, 264, 1);
-        volume[704..708].copy_from_slice(b"Test");
+        volume[704..704 + self.name.len()].copy_from_slice(self.name.as_bytes());
         if self.sealed {
             put64(&mut volume, 1032, 60);
             self.blocks.insert(60, node(60, true, 0, true, &fext));

@@ -12,4 +12,5 @@ pub mod pack;
 pub mod ramdisk;
 pub mod peripheral;
 pub mod release;
+pub mod unit_firmware;
 pub mod routes;

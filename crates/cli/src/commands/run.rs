@@ -548,7 +548,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
                 Some(path) => read(path)?,
                 None => {
                     say("Getting Cascadia's loader");
-                    let published = orchard_runtime::orchard_tools::published(&format!("cascadia-{}.bin", board.name))?;
+                    let published = orchard_runtime::orchard_tools::published(executor.cache(), &format!("cascadia-{}.bin", board.name))?;
                     std::fs::read(executor.download(&published)?)?
                 }
             };

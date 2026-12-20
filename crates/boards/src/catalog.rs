@@ -599,6 +599,15 @@ impl Board {
             }
         }
     }
+
+    /// The phone's own files its peripheral recipe lists (`unit`), which
+    /// only an install copies, from the phone itself; None without any.
+    pub fn unit_firmware(&self) -> Result<Option<crate::unit_firmware::Unit>> {
+        let Some(file) = self.peripheral_recipe.clone() else { return Ok(None) };
+        let path = self.dir.join(&file);
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        crate::unit_firmware::parse(&text).context(path.display())
+    }
 }
 
 #[derive(Deserialize)]
