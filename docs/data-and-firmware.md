@@ -86,6 +86,19 @@ validity mask bit 11 selects zero-based word 10, which holds 0x103 (full
 payload word count) or 0x104 (word count minus one). The D21 backend keeps
 its existing minus-one behavior when that bit is absent.
 
+The `z2fw-from-z2-packet@4` peripheral step takes the parameters of `@3`
+(`input`, `profile`, `calibration_address`, `calibration_size`,
+`prox_address`, `prox_size`) and builds the same container with one more
+`LOAD_COMMAND_SEND_CALIBRATION_V2` record per static entry of the
+profile's "Calibration Config" list, after the unit's calibration and
+before the packets. Static means no `MessageType`: on the iPhone 6s Plus
+(C1F5C,1) the Orb's `orb-gap-cal` (0x400800) and `orb-force-cal`
+(0x4009fc), providers 1 and 2. Each maximum is the entry's `Length`
+rounded up to whole words (506 to 508, 1762 to 1764). Entries with a
+`MessageType` (dynamic accel calibration, in-pocket proximity baseline,
+default algorithms) are iOS runtime messages and stay out. `@3` output is
+unchanged.
+
 The `z2fw-from-mtfw@1` and `z2fw-from-mtfw@2` steps keep the `Z2FW` header
 version at `1` and encode MTFW `Poll` items as command `7`
 (`LOAD_COMMAND_POLL`, five little-endian `u32` words: `address`, `mask`,

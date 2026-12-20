@@ -128,6 +128,8 @@ enum Touch {
     /// The N1 controller's one packet, or its list of packets.
     Z2PacketN1(N1),
     Z2PacketsN1(N1),
+    /// The list of packets with the profile's static calibrations.
+    Z2PacketsN1CalibrationConfig(N1),
     Packets {
         packet: String,
     },
@@ -547,6 +549,9 @@ fn touch(data: &[u8], profile: &str, kind: &Touch) -> Result<Vec<u8>> {
         } => z2fw::from_z2_packet(&mtprops()?, *calibration_address, *calibration_size)?,
         Touch::Z2PacketN1(board) => z2fw::from_z2_packet_n1(&mtprops()?, board)?,
         Touch::Z2PacketsN1(board) => z2fw::from_z2_packets_n1(&mtprops()?, board)?,
+        Touch::Z2PacketsN1CalibrationConfig(board) => {
+            z2fw::from_z2_packets_n1_calibration_config(&mtprops()?, board)?
+        }
         Touch::Packets { packet } => z2fw::from_packets(&mtprops()?, packet)?,
         Touch::PacketsRequested {
             packet,
@@ -679,16 +684,17 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             })?,
             &["calibration_address", "calibration_size", "profile"],
         ),
-        "z2fw-from-z2-packet@2" | "z2fw-from-z2-packet@3" => {
+        "z2fw-from-z2-packet@2" | "z2fw-from-z2-packet@3" | "z2fw-from-z2-packet@4" => {
             let board = N1 {
                 calibration_address: int("calibration_address")?,
                 calibration_size: int("calibration_size")?,
                 prox_address: int("prox_address")?,
                 prox_size: int("prox_size")?,
             };
-            let kind = match raw.name.ends_with("@2") {
-                true => Touch::Z2PacketN1(board),
-                false => Touch::Z2PacketsN1(board),
+            let kind = match &raw.name[raw.name.len() - 2..] {
+                "@2" => Touch::Z2PacketN1(board),
+                "@3" => Touch::Z2PacketsN1(board),
+                _ => Touch::Z2PacketsN1CalibrationConfig(board),
             };
             (
                 touch(kind)?,
@@ -1257,6 +1263,52 @@ mod tests {
         );
         assert!(with("z2fw-from-mtfw@1", &[("blob_size", 0x3f0)]).is_err());
         assert!(with("z2fw-from-mtfw@2", &[("hbpp_version", 0x104)]).is_err());
+    }
+
+    #[test]
+    fn z2fw_n1_step_versions_take_their_parameters() {
+        let recipe = recipe(&[("mtprops", b"x")], vec![]);
+        let numbers = [
+            ("calibration_address", 0x1000_9000),
+            ("calibration_size", 1024),
+            ("prox_address", 0x1000_9600),
+            ("prox_size", 128),
+        ];
+        let with = |name: &str, numbers: &[(&str, u64)]| {
+            let mut step = step(name, Some("mtprops"), &[("profile", "P,1")]);
+            for (key, value) in numbers {
+                step.params.insert(key.to_string(), (*value).into());
+            }
+            parse(&step, &recipe)
+        };
+        let board = N1 {
+            calibration_address: 0x1000_9000,
+            calibration_size: 1024,
+            prox_address: 0x1000_9600,
+            prox_size: 128,
+        };
+        let touch = |kind| {
+            Some(Step::Touch {
+                profile: "P,1".into(),
+                kind,
+            })
+        };
+        assert_eq!(
+            with("z2fw-from-z2-packet@2", &numbers).unwrap(),
+            touch(Touch::Z2PacketN1(board))
+        );
+        assert_eq!(
+            with("z2fw-from-z2-packet@3", &numbers).unwrap(),
+            touch(Touch::Z2PacketsN1(board))
+        );
+        assert_eq!(
+            with("z2fw-from-z2-packet@4", &numbers).unwrap(),
+            touch(Touch::Z2PacketsN1CalibrationConfig(board))
+        );
+        assert!(with("z2fw-from-z2-packet@4", &numbers[1..]).is_err());
+        let mut extra = numbers.to_vec();
+        extra.push(("orb_address", 0x40_0800));
+        assert!(with("z2fw-from-z2-packet@4", &extra).is_err());
     }
 
     #[test]
