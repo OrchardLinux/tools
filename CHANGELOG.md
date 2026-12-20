@@ -43,6 +43,15 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- `orchard launch` (every route), `orchard install` and the installer and
+  launcher windows start a device with orchard's newest dev build every
+  time: they ask for it first (one small request; without a network they
+  go on after about a second) and, when it is newer than the copy kept,
+  download its Pongo, m1n1 and board data before using them. A fix published since the
+  last start (such as a new m1n1) no longer waits for `orchard data update`
+  or a second start. Without a network, the copy that worked last is used,
+  with one line naming its build; a download that breaks off keeps that
+  copy whole.
 - The resize from Apple's restore ramdisk (experimental) no longer makes an
   iPhone 6 Plus on iOS 12 restart while it looks at the storage: the phone's
   storage driver panics when one read of the disk is longer than it takes at

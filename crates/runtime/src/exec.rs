@@ -570,7 +570,7 @@ impl Executor {
     /// checked against the build's SHA256SUMS.
     pub fn orchard_file(&self, name: &str) -> Result<PathBuf> {
         let orchard = self.orchard.lock().expect("orchard lock").clone();
-        self.download(&crate::channel::published(&orchard, name)?)
+        self.download(&crate::channel::published(&self.cache, &orchard, name)?)
     }
 
     /// The chosen Orchard's build for the boards of one architecture, read once.
@@ -579,27 +579,23 @@ impl Executor {
             return Ok(b.clone());
         }
         let orchard = self.orchard.lock().expect("orchard lock").clone();
-        let b = crate::channel::build(&orchard, arm)?;
+        let b = crate::channel::build(&self.cache, &orchard, arm)?;
         eprintln!("orchard: {} from {}", orchard.name(), b.base);
         self.builds.lock().expect("builds lock").insert(arm, b.clone());
         Ok(b)
     }
 
     /// Orchard's tools (Pongo, m1n1, board data) from the chosen Orchard:
-    /// the installer's from its build, the launcher's the last set fetched
-    /// for it (refreshed in the background); looked up once per run.
+    /// the installer's from its build, the launcher's the newest build's
+    /// (downloaded first; offline, the set kept); looked up once per run.
     pub fn orchard_tools(&self) -> Result<crate::orchard_tools::Tools> {
         let mut slot = self.tools.lock().expect("tools lock");
         if let Some(t) = slot.as_ref() {
             return Ok(t.clone());
         }
-        // The launcher starts with what it has and refreshes in the background.
         let t = if self.index().is_empty() {
-            let me = self.clone();
             let orchard = self.orchard.lock().expect("orchard lock").clone();
-            crate::orchard_tools::latest(&self.cache, &orchard, move |r| {
-                let _ = me.download(r);
-            })?
+            crate::orchard_tools::latest(&self.cache, &orchard, |r| self.download(r))?
         } else {
             let b = self.orchard_build(false)?;
             let missing = |what: &str| Error::new(Code::NotFound, format!("Orchard {} has no {what}", b.name));
@@ -607,6 +603,7 @@ impl Executor {
                 pongo: b.pongo.clone().ok_or_else(|| missing("Pongo"))?,
                 m1n1: b.m1n1.clone().ok_or_else(|| missing("m1n1"))?,
                 board_data: b.board_data.clone(),
+                build: b.name.clone(),
             }
         };
         *slot = Some(t.clone());
@@ -1277,7 +1274,7 @@ mod tests {
                 Some(m) => e.with_local_release(m).unwrap(),
                 None => e,
             };
-            *e.tools.lock().unwrap() = Some(crate::orchard_tools::Tools { pongo: data("newest"), m1n1: data("newest"), board_data: data("newest") });
+            *e.tools.lock().unwrap() = Some(crate::orchard_tools::Tools { build: "newest".into(), pongo: data("newest"), m1n1: data("newest"), board_data: data("newest") });
             e
         };
         let read = |e: &Executor| std::fs::read_to_string(e.data().unwrap().join("devices/aa1/device.toml")).unwrap();
