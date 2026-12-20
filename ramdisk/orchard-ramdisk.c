@@ -837,6 +837,10 @@ static int spacemap(buf *b) {
         }
     }
     close(fd);
+    // Once in the log: where the used space ends says whether APFS's
+    // minimum follows what is used or where it lies.
+    static int said;
+    if (!said++) say("spacemap: the last used block ends at %llu bytes of the container's %llu", (unsigned long long)((highest + 1) * block), (unsigned long long)(count * block));
     putf(b, "{\"blockSize\":%u,\"blocks\":%llu,\"chunksRead\":%llu,\"chunks\":%llu,\"blocksPerChunk\":%llu,\"highestUsedBlock\":%llu,\"highestUsedBytes\":%llu,\"usedBlocksPerGB\":[",
          block, (unsigned long long)count, (unsigned long long)chunks, (unsigned long long)chunk_count, (unsigned long long)blocks_per_chunk,
          (unsigned long long)highest, (unsigned long long)((highest + 1) * block));
