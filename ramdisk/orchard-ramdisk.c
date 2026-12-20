@@ -1313,16 +1313,16 @@ static void kernel_said(const char *after) {
     int got = proc_kmsgbuf(buf, sizeof buf - 1);
     if (got <= 0) { say("the kernel's log after %s: not readable (%d, %s)", after, got, strerror(errno)); return; }
     buf[got] = 0;
-    char *lines[24];
+    char *lines[40];
     int count = 0;
     for (char *line = buf, *end; line && *line; line = end ? end + 1 : NULL) {
         end = strchr(line, '\n');
         if (end) *end = 0;
-        if (!strcasestr(line, "apfs") && !strcasestr(line, "nx_") && !strcasestr(line, "mount")) continue;
-        if (count == 24) memmove(lines, lines + 1, 23 * sizeof *lines), count = 23;
+        if (!*line) continue;
+        if (count == 40) memmove(lines, lines + 1, 39 * sizeof *lines), count = 39;
         lines[count++] = line;
     }
-    say("the kernel's log after %s: %d lines on APFS", after, count);
+    say("the kernel's log after %s: its last %d lines", after, count);
     for (int i = 0; i < count; i++) say("  k| %.900s", lines[i]);
 }
 
@@ -1369,14 +1369,23 @@ static int ready(int part_index, char *why, size_t max) {
     // ("Permission denied", same device), while the xART volume, which is
     // mounted first where there is one, never was.
     const apfs_volume *update = volume_of(v, n, "Update");
+    int writable = 0, preboot_up = 0;
     if (!xart && update) {
         snprintf(at, sizeof at, "%s/mnt7", base);
-        if (mount_at(update->dev, at, 0)) say("no volume is mounted for writing; going on");
-    } else if (!xart) say("no volume is mounted for writing and there is no Update volume; going on");
+        writable = !mount_at(update->dev, at, 0);
+    }
+    // Refused there (same device, "Permission denied", no line of APFS's in
+    // the kernel's log): the Preboot volume is asked the same, where the
+    // Secure Enclave's firmware is read from next anyway.
+    if (!xart && !writable && preboot) {
+        snprintf(at, sizeof at, "%s/mnt6", base);
+        writable = preboot_up = !mount_at(preboot->dev, at, 0);
+    }
+    if (!xart && !writable) say("no volume is mounted for writing; going on");
     if (up) say("the Secure Enclave was started before the kernel; nothing loaded");
     else {
         snprintf(at, sizeof at, "%s/mnt6", base);
-        if (preboot && !mount_at(preboot->dev, at, 1)) {
+        if (preboot && (preboot_up || !mount_at(preboot->dev, at, 1))) {
             volume p = {"", "", 1};
             strlcpy(p.mnt, at, sizeof p.mnt);
             find_sep(&p);
