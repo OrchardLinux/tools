@@ -1,0 +1,207 @@
+use super::*;
+use crate::data::apfs::tests::Fixture;
+use std::collections::HashMap;
+
+/// Volumes held in memory: (volume, path) to bytes; directories are what
+/// the paths imply.
+#[derive(Default)]
+struct Fake(HashMap<(String, String), Vec<u8>>, Vec<String>);
+
+impl Fake {
+    fn with(mut self, volume: &str, path: &str, data: &[u8]) -> Fake {
+        self.0.insert((volume.into(), path.into()), data.to_vec());
+        self
+    }
+}
+
+impl Volumes for Fake {
+    fn list(&mut self, volume: &str, path: &str) -> Result<Vec<DirEntry>> {
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        let mut out: Vec<DirEntry> = self
+            .0
+            .keys()
+            .filter(|(v, p)| v == volume && p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
+            .map(|(_, p)| DirEntry { name: p[prefix.len()..].to_owned(), inode: 0, kind: EntryKind::File })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    fn read(&mut self, volume: &str, path: &str, _limit: u64) -> Result<Vec<u8>> {
+        self.1.push(format!("{volume}:{path}"));
+        self.0
+            .get(&(volume.to_owned(), path.to_owned()))
+            .cloned()
+            .ok_or_else(|| Error::new(Code::NotFound, format!("no {path} in {volume}")))
+    }
+}
+
+const RECIPE: &str = r#"{"schema": 2, "ipsw": {}, "inputs": {}, "outputs": [],
+  "unit": {
+    "inputs": {
+      "bbticket.der": {"volume": "Preboot", "active": true,
+                       "path": "usr/local/standalone/firmware/Baseband/Mav10/bbticket.der"},
+      "efs1.bin": {"volume": "Baseband Data", "path": "bbfs/efs1.bin"},
+      "bbpv": {"volume": "Hardware", "path": "FactoryData/System/Library/Caches/com.apple.factorydata/bbpv-*"},
+      "bbcl": {"volume": "Hardware", "path": "FactoryData/System/Library/Caches/com.apple.factorydata/bbcl-*"}
+    },
+    "outputs": [
+      {"destination": "lib/firmware/apple/mav10/bbticket.der", "steps": [{"step": "copy@1", "input": "bbticket.der"}]},
+      {"destination": "lib/firmware/apple/mav10/efs1.bin", "steps": [{"step": "copy@1", "input": "efs1.bin"}]},
+      {"destination": "lib/firmware/apple/mav10/bbpv.mbn", "steps": [
+        {"step": "img4-payload@1", "input": "bbpv", "kind": "bbpv"},
+        {"step": "mav10-image@1", "magic": "50524f56", "load": "01190000"}]},
+      {"destination": "lib/firmware/apple/mav10/bbcl.mbn", "steps": [
+        {"step": "mav10-image@1", "input": "bbcl", "magic": "43414c00", "load": "00500000"}]}
+    ]
+  }}"#;
+
+const FACTORY: &str = "/FactoryData/System/Library/Caches/com.apple.factorydata";
+
+/// DER: a tag, a length, the body.
+fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match body.len() {
+        n if n < 0x80 => out.push(n as u8),
+        n if n < 0x100 => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn im4p(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let body = [
+        tlv(der::IA5_STRING, b"IM4P"),
+        tlv(der::IA5_STRING, kind),
+        tlv(der::IA5_STRING, b"1.0"),
+        tlv(der::OCTET_STRING, payload),
+    ]
+    .concat();
+    tlv(der::SEQUENCE, &body)
+}
+
+fn img4(inner: &[u8]) -> Vec<u8> {
+    let manifest = tlv(0xa1, &tlv(der::SEQUENCE, &tlv(der::IA5_STRING, b"IM4M")));
+    tlv(der::SEQUENCE, &[tlv(der::IA5_STRING, b"IMG4"), inner.to_vec(), manifest].concat())
+}
+
+fn phone() -> Fake {
+    Fake::default()
+        .with("Preboot", "/active", b"ABCD1234\n")
+        .with("Preboot", "/ABCD1234/usr/local/standalone/firmware/Baseband/Mav10/bbticket.der", b"ticket")
+        .with("Preboot", "/OLDER/usr/local/standalone/firmware/Baseband/Mav10/bbticket.der", b"old ticket")
+        .with("Baseband Data", "/bbfs/efs1.bin", b"efs")
+        .with("Hardware", &format!("{FACTORY}/bbpv-0123abcd"), &img4(&im4p(b"bbpv", &[7; 801])))
+        .with("Hardware", &format!("{FACTORY}/bbcl-4567ef01"), b"calibration")
+        .with("Hardware", &format!("{FACTORY}/other-1"), b"x")
+}
+
+fn header(magic: u32, load: u32, size: u32) -> Vec<u8> {
+    [magic, 3, 0, load, size, size, 0, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[test]
+fn copies_the_phones_files_and_makes_the_loaders_images() {
+    let unit = parse(RECIPE).unwrap().unwrap();
+    let mut volumes = phone();
+    let files = build(&unit, &read_inputs(&unit, &mut volumes).unwrap()).unwrap();
+    let files: BTreeMap<_, _> = files.into_iter().collect();
+    assert_eq!(files["lib/firmware/apple/mav10/bbticket.der"], b"ticket");
+    assert_eq!(files["lib/firmware/apple/mav10/efs1.bin"], b"efs");
+    assert_eq!(
+        files["lib/firmware/apple/mav10/bbpv.mbn"],
+        [header(0x5052_4f56, 0x0119_0000, 801), vec![7; 801]].concat()
+    );
+    assert_eq!(
+        files["lib/firmware/apple/mav10/bbcl.mbn"],
+        [header(0x4341_4c00, 0x0050_0000, 11), b"calibration".to_vec()].concat()
+    );
+    // The active directory's ticket, read once.
+    assert_eq!(volumes.1.iter().filter(|r| r.as_str() == "Preboot:/active").count(), 1);
+}
+
+#[test]
+fn a_bare_im4p_works_too_and_its_type_is_checked() {
+    let bare = im4p(b"bbpv", b"payload");
+    assert_eq!(run(&Step::Img4Payload { kind: *b"bbpv" }, &bare).unwrap(), b"payload");
+    assert!(run(&Step::Img4Payload { kind: *b"bbcl" }, &img4(&bare)).is_err());
+    assert!(run(&Step::Img4Payload { kind: *b"bbpv" }, b"not der").is_err());
+}
+
+#[test]
+fn every_file_or_none() {
+    let unit = parse(RECIPE).unwrap().unwrap();
+    // Two files match bbpv-*.
+    let mut two = phone().with("Hardware", &format!("{FACTORY}/bbpv-ffff"), b"y");
+    let error = read_inputs(&unit, &mut two).unwrap_err().to_string();
+    assert!(error.contains("2 files match"), "{error}");
+    // No efs.
+    let mut volumes = phone();
+    volumes.0.remove(&("Baseband Data".to_owned(), "/bbfs/efs1.bin".to_owned()));
+    assert!(read_inputs(&unit, &mut volumes).is_err());
+    // An active file that names no directory.
+    for active in [&b""[..], b"../x", b"a/b"] {
+        let mut volumes = phone().with("Preboot", "/active", active);
+        assert!(read_inputs(&unit, &mut volumes).is_err());
+    }
+}
+
+#[test]
+fn a_recipe_without_a_unit_section_has_none() {
+    assert_eq!(parse(r#"{"schema": 2, "inputs": {}}"#).unwrap(), None);
+}
+
+#[test]
+fn recipe_mistakes_are_refused() {
+    let with = |inputs: &str, outputs: &str| {
+        parse(&format!(r#"{{"unit": {{"inputs": {inputs}, "outputs": {outputs}}}}}"#))
+    };
+    let input = r#"{"a": {"volume": "Hardware", "path": "dir/a-*"}}"#;
+    let copy = |dest: &str| format!(r#"[{{"destination": "{dest}", "steps": [{{"step": "copy@1", "input": "a"}}]}}]"#);
+    assert!(with(input, &copy("lib/firmware/a")).is_ok());
+    // Destinations outside lib/firmware or with dots.
+    assert!(with(input, &copy("etc/a")).is_err());
+    assert!(with(input, &copy("lib/firmware/../a")).is_err());
+    // Paths: absolute, dotted, a star outside the last part, two stars, a bare star.
+    for path in ["/dir/a", "dir/../a", "d*r/a", "dir/a*b*", "dir/*"] {
+        let input = format!(r#"{{"a": {{"volume": "Hardware", "path": "{path}"}}}}"#);
+        assert!(with(&input, &copy("lib/firmware/a")).is_err(), "{path}");
+    }
+    // Unknown fields, inputs, steps and parameters; a later step with an input.
+    assert!(with(r#"{"a": {"volume": "V", "path": "a", "sha256": "00"}}"#, &copy("lib/firmware/a")).is_err());
+    let steps = |steps: &str| with(input, &format!(r#"[{{"destination": "lib/firmware/a", "steps": {steps}}}]"#));
+    assert!(steps(r#"[{"step": "copy@1", "input": "b"}]"#).is_err());
+    assert!(steps(r#"[{"step": "gunzip@1", "input": "a"}]"#).is_err());
+    assert!(steps(r#"[{"step": "copy@1", "input": "a", "level": 1}]"#).is_err());
+    assert!(steps(r#"[{"step": "copy@1", "input": "a"}, {"step": "copy@1", "input": "a"}]"#).is_err());
+    assert!(steps(r#"[{"step": "mav10-image@1", "input": "a", "magic": "4341", "load": "00500000"}]"#).is_err());
+    assert!(steps(r#"[{"step": "img4-payload@1", "input": "a", "kind": "bbpvx"}]"#).is_err());
+    assert!(steps(r#"[]"#).is_err());
+    assert!(with(input, "[]").is_err());
+}
+
+/// The same reads through the APFS reader, on a container built in memory.
+#[test]
+fn reads_through_a_real_container() {
+    let mut fixture = Fixture::new().named("Hardware");
+    fixture.file("bbcl-1234", b"calibration");
+    fixture.file("bbpv-1234", b"other");
+    let mut container = Container::open(fixture.build()).unwrap();
+    let unit = parse(
+        r#"{"unit": {"inputs": {"bbcl": {"volume": "Hardware", "path": "dir/bbcl-*"}},
+            "outputs": [{"destination": "lib/firmware/apple/mav10/bbcl.mbn",
+                         "steps": [{"step": "copy@1", "input": "bbcl"}]}]}}"#,
+    )
+    .unwrap()
+    .unwrap();
+    let inputs = read_inputs(&unit, &mut container).unwrap();
+    assert_eq!(inputs["bbcl"], b"calibration");
+    let missing = parse(
+        r#"{"unit": {"inputs": {"t": {"volume": "Preboot", "active": true, "path": "t"}},
+            "outputs": [{"destination": "lib/firmware/t", "steps": [{"step": "copy@1", "input": "t"}]}]}}"#,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(read_inputs(&missing, &mut container).is_err());
+}

@@ -175,7 +175,18 @@ pub fn disk_add_on(install_tools: &[u8], ecid: u64) -> Result<Vec<u8>> {
 /// size and SHA-256. `files` are (destination, bytes); destinations must be
 /// plain paths below `lib/firmware/`.
 pub fn firmware_mixin(profile: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    firmware_mixin_private(profile, files, &[])
+}
+
+/// [`firmware_mixin`], where `private` names the files that are the phone's
+/// own (a recipe's `unit` section): `mixin.json` lists them as `private`,
+/// and the install system installs them root's alone (orchard's
+/// `install_device.install_firmware`). With none the mixin is as before.
+pub fn firmware_mixin_private(profile: &str, files: &[(String, Vec<u8>)], private: &[String]) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
+    if let Some(stray) = private.iter().find(|p| !files.iter().any(|(dest, _)| dest == *p)) {
+        return Err(Error::new(Code::Format, format!("a private firmware file is not in the mixin: {stray}")));
+    }
     let mut listed = serde_json::Map::new();
     for (dest, data) in files {
         let plain = dest.starts_with("lib/firmware/")
@@ -188,7 +199,13 @@ pub fn firmware_mixin(profile: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<
         listed.insert(dest.clone(), serde_json::json!({"bytes": data.len(), "sha256": sha}));
     }
     // Sorted keys, as Python's json.dumps(sort_keys=True).
-    let metadata = serde_json::json!({"files": listed, "profile": profile, "schema": 1}).to_string();
+    let mut metadata = serde_json::json!({"files": listed, "profile": profile, "schema": 1});
+    if !private.is_empty() {
+        let mut private = private.to_vec();
+        private.sort();
+        metadata["private"] = serde_json::json!(private);
+    }
+    let metadata = metadata.to_string();
     let mut entries: Vec<(&str, &[u8])> = files.iter().map(|(d, b)| (d.as_str(), b.as_slice())).collect();
     entries.push(("mixin.json", metadata.as_bytes()));
     entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -377,6 +394,22 @@ mod tests {
         assert_eq!(meta["profile"], "j71b");
         assert!(firmware_mixin("j71b", &[("etc/passwd".into(), vec![])]).is_err());
         assert!(firmware_mixin("j71b", &[("lib/firmware/../x".into(), vec![])]).is_err());
+        assert!(meta.get("private").is_none());
+    }
+
+    #[test]
+    fn firmware_mixin_lists_the_phones_own_files_as_private() {
+        let own = "lib/firmware/apple/mav10/bbticket.der".to_string();
+        let files = vec![("lib/firmware/brcm/a.bin".to_string(), b"AA".to_vec()), (own.clone(), b"T".to_vec())];
+        let gz = firmware_mixin_private("n69u", &files, std::slice::from_ref(&own)).unwrap();
+        let tar = gunzip(&gz, "mixin").unwrap();
+        let archive = tar::read(&tar).unwrap();
+        let meta = archive.files.iter().find(|f| f.path == "mixin.json").unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(meta.data).unwrap();
+        assert_eq!(meta["private"], serde_json::json!([own]));
+        // The same files without private ones: the mixin of before, byte for byte.
+        assert_eq!(firmware_mixin_private("n69u", &files, &[]).unwrap(), firmware_mixin("n69u", &files).unwrap());
+        assert!(firmware_mixin_private("n69u", &files, &["lib/firmware/x".to_string()]).is_err());
     }
 
     #[test]

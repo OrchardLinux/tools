@@ -92,7 +92,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default() }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default(), unit_files: None }.run(rx));
     tx
 }
 
@@ -130,6 +130,10 @@ struct Worker {
     /// The session's install system said done (set from its events): the
     /// device leaving after that is the restart, not a failure.
     done: Arc<AtomicBool>,
+    /// The phone's own firmware files (its recipe's `unit` section), copied
+    /// from its iOS volumes once per install, by the device's ECID: the
+    /// firmware staged and the plan's hash of it both carry them.
+    unit_files: Option<(String, Vec<(String, Vec<u8>)>)>,
 }
 
 #[derive(Clone)]
@@ -628,8 +632,8 @@ impl Worker {
             .platform_for(&device.board)
             .ok_or_else(|| Error::new(Code::NotFound, format!("{} does not cover this board yet", release.name)))?
             .clone();
-        let firmware = firmware_files(&self.executor.firmware_for(&device.board)?)?;
-        let mixin = install_env::firmware_mixin(&device.board, &firmware)?;
+        let (firmware, private) = self.firmware(&device)?;
+        let mixin = install_env::firmware_mixin_private(&device.board, &firmware, &private)?;
         let mixin_sha = sha256(&mixin);
         let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
         let devicetree = self.executor.devicetree(&device.board)?;
@@ -705,8 +709,8 @@ impl Worker {
             timed("put platform layer", platform.layer.bytes, t);
         }
         if !has(FIRMWARE) {
-            let firmware = firmware_files(&self.executor.firmware_for(&device.board)?)?;
-            let mixin = install_env::firmware_mixin(&device.board, &firmware)?;
+            let (firmware, private) = self.firmware(&device)?;
+            let mixin = install_env::firmware_mixin_private(&device.board, &firmware, &private)?;
             let mixin_sha = sha256(&mixin);
             let t = std::time::Instant::now();
             self.session()?.put(FIRMWARE, mixin.len() as u64, &mixin_sha, &mut mixin.as_slice())?;
@@ -720,6 +724,67 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// The firmware the system gets: the board's, built from its recipe, and
+    /// the phone's own files where the recipe lists any, which are also
+    /// named apart (the install system installs them root's alone).
+    fn firmware(&mut self, device: &Device) -> std::result::Result<(Vec<(String, Vec<u8>)>, Vec<String>), Fail> {
+        let mut files = firmware_files(&self.executor.firmware_for(&device.board)?)?;
+        let unit = self.unit_files(&device.id.0, &device.board);
+        let private: Vec<String> = unit.iter().map(|(dest, _)| dest.clone()).collect();
+        files.retain(|(dest, _)| !private.contains(dest));
+        files.extend(unit);
+        files.sort();
+        Ok((files, private))
+    }
+
+    /// The phone's own files, copied from iOS once per install. Whatever
+    /// keeps them from being copied is logged, and the install goes on
+    /// without them: the system then reads them from iOS when it starts,
+    /// for as long as iOS is there.
+    fn unit_files(&mut self, ecid: &str, board: &str) -> Vec<(String, Vec<u8>)> {
+        if let Some((cached, files)) = &self.unit_files {
+            if ecid == cached {
+                return files.clone();
+            }
+        }
+        let files = match self.copy_unit_files(board) {
+            Ok(None) => Vec::new(),
+            Ok(Some(files)) => {
+                let bytes: usize = files.iter().map(|(_, data)| data.len()).sum();
+                eprintln!("{} install: copied this phone's own firmware from iOS: {} files, {bytes} bytes", stamp(), files.len());
+                files
+            }
+            Err(e) => {
+                eprintln!("{} install: this phone's own firmware was not copied from iOS: {e}", stamp());
+                Vec::new()
+            }
+        };
+        self.unit_files = Some((ecid.to_owned(), files.clone()));
+        files
+    }
+
+    fn copy_unit_files(&mut self, board: &str) -> std::result::Result<Option<Vec<(String, Vec<u8>)>>, Fail> {
+        let Some(unit) = self.executor.unit_firmware(board)? else { return Ok(None) };
+        if self.disk.is_some() {
+            // The install system's disk is the file; iOS stays as it is.
+            return Ok(None);
+        }
+        let info = self.session()?.info()?;
+        if info.phase != Phase::Ready {
+            return Err(Fail::Other(Error::new(Code::InvalidInput, "the plan is written already, and iOS may be erased")));
+        }
+        if !info.features.iter().any(|f| f == proto::READ) {
+            return Err(Fail::Other(Error::new(Code::Unsupported, "this system's install tools can't read iOS's volumes")));
+        }
+        // The disk as it is, iOS included, also when the plan will erase it.
+        let layout = Gpt::from_inspect(&self.session()?.inspect()?)?;
+        let session = self.session()?;
+        let mut read = |number: u64, offset: u64, bytes: usize| {
+            session.read(number, offset, bytes).map_err(|e| Error::new(Code::Io, e.to_string()))
+        };
+        Ok(Some(crate::unit_copy::copy(&layout, &unit, &mut read)?))
     }
 
     fn start(&mut self, account: &Account) -> std::result::Result<(), Fail> {
@@ -964,8 +1029,26 @@ mod tests {
             current: None,
             disk: None,
             done: Arc::new(AtomicBool::new(done)),
+            unit_files: None,
         };
         (worker, rx, cache)
+    }
+
+    /// The phone's own files are copied once per phone: the staged
+    /// firmware and the plan's hash of it carry the same ones, and another
+    /// phone gets its own.
+    #[test]
+    fn the_phones_own_files_are_copied_once_per_phone() {
+        let (mut worker, _rx, cache) = worker(false);
+        // Board data that has no such board: nothing is fetched.
+        worker.executor = Executor::new(Some(cache.path()), cache.path(), worker.events.clone());
+        let ticket = vec![("lib/firmware/apple/mav10/bbticket.der".to_owned(), b"ticket".to_vec())];
+        worker.unit_files = Some(("1a2b".into(), ticket.clone()));
+        assert_eq!(worker.unit_files("1a2b", "n69u"), ticket);
+        // Another phone: nothing to read it with here (no such board, no
+        // install system), so it goes on without, and says why in the log.
+        assert!(worker.unit_files("3c4d", "n69u").is_empty());
+        assert_eq!(worker.unit_files.as_ref().map(|(ecid, files)| (ecid.as_str(), files.len())), Some(("3c4d", 0)));
     }
 
     /// The iPhone 5's keep-alive after done, as the device restarted into
