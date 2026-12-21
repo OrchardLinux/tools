@@ -38,7 +38,8 @@ fn whitebox(tables: &[u8], input: &[u8; 16]) -> Result<[u8; 16]> {
     if tables.len() < HEADER || &tables[..4] != b"SEAW" {
         return Err(Error("not Samsung's white-box tables"));
     }
-    let word = |at: usize| u32::from_le_bytes(tables[at..at + 4].try_into().expect("4 bytes")) as usize;
+    let word =
+        |at: usize| u32::from_le_bytes(tables[at..at + 4].try_into().expect("4 bytes")) as usize;
     let (size1, size2, size3) = (word(12), word(20), word(44));
     let stream = &tables[HEADER..];
     let get = |at: usize| stream.get(at).copied().ok_or(SHORT);
@@ -64,7 +65,11 @@ fn whitebox(tables: &[u8], input: &[u8; 16]) -> Result<[u8; 16]> {
                     for bit in 0..8 {
                         let sel = usize::from(get(selector + (out << 3) + bit)?);
                         let index = (sel >> 3) & 0x1f;
-                        let byte = if index < 16 { usize::from(get(base + index)?) } else { 0 };
+                        let byte = if index < 16 {
+                            usize::from(get(base + index)?)
+                        } else {
+                            0
+                        };
                         acc |= ((byte >> (7 - (sel & 7))) & 1) << (7 - bit);
                     }
                     mixed[c16 + (k << 2) + out] = acc;
@@ -77,7 +82,9 @@ fn whitebox(tables: &[u8], input: &[u8; 16]) -> Result<[u8; 16]> {
                 let xor = |hi_at: usize, lo_at: usize, x: usize, y: usize| -> Result<usize> {
                     let hi = (x & 0xf0) | (y >> 4);
                     let lo = ((x & 0x0f) << 4) | (y & 0x0f);
-                    Ok(((16 * usize::from(get(t + hi_at + hi)?)) ^ usize::from(get(t + lo_at + lo)?)) & 0xff)
+                    Ok(((16 * usize::from(get(t + hi_at + hi)?))
+                        ^ usize::from(get(t + lo_at + lo)?))
+                        & 0xff)
                 };
                 let v6 = xor(0, 256, a[0], a[1])?;
                 let v7 = xor(512, 768, a[2], a[3])?;
@@ -106,7 +113,11 @@ pub fn logic_check(value: &str, nonce: &str) -> String {
     let value = value.as_bytes();
     nonce
         .bytes()
-        .map(|c| value.get(usize::from(c & 0xf)).map_or('.', |&b| char::from(b)))
+        .map(|c| {
+            value
+                .get(usize::from(c & 0xf))
+                .map_or('.', |&b| char::from(b))
+        })
         .collect()
 }
 
@@ -303,7 +314,12 @@ mod tests {
 
     #[test]
     fn requests_carry_their_fields() {
-        let body = binary_inform("SM-G900F", "DBT", "G900FXXU1CRA2/G900FDBT1CRB1/G900FXXU1CQK3/G900FXXU1CRA2", "0123456789abcdef");
+        let body = binary_inform(
+            "SM-G900F",
+            "DBT",
+            "G900FXXU1CRA2/G900FDBT1CRB1/G900FXXU1CQK3/G900FXXU1CRA2",
+            "0123456789abcdef",
+        );
         assert!(body.contains("<BINARY_MODEL_NAME><Data>SM-G900F</Data></BINARY_MODEL_NAME>"));
         assert!(body.contains("<LOGIC_CHECK><Data>G900FXXU1C900FXX</Data>"));
         let init = binary_init(&parse_inform(ANSWER).unwrap(), "0123456789abcdef");

@@ -119,7 +119,13 @@ pub fn header(block: &[u8]) -> Result<Option<Header>> {
     let checksum: u32 = header
         .iter()
         .enumerate()
-        .map(|(i, &b)| if (148..156).contains(&i) { 32 } else { u32::from(b) })
+        .map(|(i, &b)| {
+            if (148..156).contains(&i) {
+                32
+            } else {
+                u32::from(b)
+            }
+        })
         .sum();
     if octal(&header[148..156])? != u64::from(checksum) {
         return Err(Error("tar header checksum mismatch"));
@@ -236,12 +242,23 @@ mod tests {
     #[test]
     fn stream_headers() {
         let bytes = super::write(&[
-            super::Entry { path: "a.img", mode: 0o644, data: &[1; 700] },
-            super::Entry { path: "b", mode: 0o644, data: b"x" },
+            super::Entry {
+                path: "a.img",
+                mode: 0o644,
+                data: &[1; 700],
+            },
+            super::Entry {
+                path: "b",
+                mode: 0o644,
+                data: b"x",
+            },
         ])
         .unwrap();
         let first = super::header(&bytes[..512]).unwrap().unwrap();
-        assert_eq!((first.path.as_str(), first.size, first.kind), ("a.img", 700, b'0'));
+        assert_eq!(
+            (first.path.as_str(), first.size, first.kind),
+            ("a.img", 700, b'0')
+        );
         assert_eq!(first.padded(), 1024);
         let second = super::header(&bytes[1536..2048]).unwrap().unwrap();
         assert_eq!(second.path, "b");

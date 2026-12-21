@@ -314,7 +314,12 @@ pub enum Kind {
 /// recipes, the files it makes from them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recipe {
+    /// The restore image. A Samsung recipe has none: this then holds its
+    /// firmware's version (`version`), file name (`build`) and size, no URL
+    /// and no hash, and `samsung` the pin.
     pub ipsw: Ipsw,
+    /// The pinned firmware on Samsung's server, for a Samsung recipe.
+    pub samsung: Option<crate::data::samsung::Pin>,
     pub inputs: BTreeMap<String, Input>,
     pub outputs: Vec<Output>,
     /// Published keys of the firmware's encrypted members, by member: the
@@ -397,6 +402,14 @@ pub enum Location {
     /// written for (the A12's GPU firmware from 17.1.1 for an iBoot from
     /// 18.7.10).
     MemberOf { member: String, restore: Ipsw },
+    /// A file of a Samsung firmware: in the system image of one of its
+    /// archive's deflated members, decoded from the pinned place.
+    Samsung {
+        member: String,
+        /// Its path in the system image, which the place stands for.
+        path: String,
+        place: crate::data::samsung_member::Place,
+    },
 }
 
 impl std::fmt::Display for Location {
@@ -418,6 +431,9 @@ impl std::fmt::Display for Location {
                     Some(ipsw) => write!(f, " in {} {}", ipsw.version, ipsw.build),
                     None => Ok(()),
                 }
+            }
+            Location::Samsung { member, path, .. } => {
+                write!(f, "system file {path} of {member}")
             }
             Location::Kernelcache { board, restore } => {
                 write!(f, "kernelcache")?;
@@ -596,6 +612,7 @@ impl BootData {
             inputs: firmware.inputs.clone(),
             outputs: Vec::new(),
             keys: firmware.keys.clone(),
+            samsung: None,
         })
     }
 }
@@ -826,7 +843,7 @@ impl Board {
                 let data = self.boot_data()?;
                 // Data that names the firmware and no chains: that firmware.
                 if let (true, Some(firmware)) = (data.chains.is_empty(), data.firmware.values().next()) {
-                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new(), keys: firmware.keys.clone() });
+                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new(), keys: firmware.keys.clone(), samsung: None });
                 }
                 let (_, chain) = data.sole_chain().or_else(|_| {
                     // For a plain look at the firmware, any chain's recipe does.
@@ -1127,7 +1144,9 @@ struct RecipeFile {
     /// Absent in a file means 0, which no version reads.
     #[serde(default)]
     schema: u32,
-    ipsw: Ipsw,
+    ipsw: Option<Ipsw>,
+    /// In place of `ipsw`: a firmware on Samsung's server.
+    samsung: Option<crate::data::samsung::Pin>,
     inputs: BTreeMap<String, InputFile>,
     #[serde(default)]
     outputs: Vec<OutputFile>,
@@ -1189,8 +1208,21 @@ impl OutputFile {
 
 #[derive(Deserialize)]
 struct InputFile {
-    ipsw: InputLocation,
+    ipsw: Option<InputLocation>,
+    samsung: Option<SamsungInputFile>,
     sha256: Option<String>,
+}
+
+/// Where a Samsung recipe's input is: a file of the system image in an
+/// archive member, and the place its bytes are decoded from.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SamsungInputFile {
+    member: String,
+    system: String,
+    bit: u64,
+    out: u64,
+    ranges: Vec<(u64, u64)>,
 }
 
 #[derive(Deserialize)]
@@ -1220,13 +1252,48 @@ fn peripheral_recipe(text: &str) -> Result<Recipe> {
 
 /// Turns one firmware input into its `(name, Input)`, used by both recipe kinds.
 fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> {
+    let ipsw = match (input.ipsw, input.samsung) {
+        (Some(ipsw), None) => ipsw,
+        (None, Some(samsung)) => {
+            // Its bytes are only known by their hash.
+            if input.sha256.is_none() || samsung.ranges.is_empty() {
+                return Err(Error::new(
+                    Code::Format,
+                    "a Samsung input needs its sha256 and its ranges",
+                )
+                .context(format!("input {name}")));
+            }
+            let location = Location::Samsung {
+                member: samsung.member,
+                path: samsung.system,
+                place: crate::data::samsung_member::Place {
+                    bit: samsung.bit,
+                    out: samsung.out,
+                    ranges: samsung.ranges,
+                },
+            };
+            return Ok((
+                name,
+                Input {
+                    location,
+                    sha256: input.sha256,
+                },
+            ));
+        }
+        _ => {
+            return Err(
+                Error::new(Code::Format, "needs exactly one of ipsw and samsung")
+                    .context(format!("input {name}")),
+            )
+        }
+    };
     let InputLocation {
         zip,
         rootfs,
         range,
         kernelcache,
         restore,
-    } = input.ipsw;
+    } = ipsw;
     let kernelcache = match kernelcache {
         None | Some(KernelcacheFile::Own(false)) => None,
         Some(KernelcacheFile::Own(true)) => Some(None),
@@ -1286,7 +1353,7 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
 
 impl RecipeFile {
     fn into_recipe(self) -> Result<Recipe> {
-        let inputs = self
+        let inputs: BTreeMap<String, Input> = self
             .inputs
             .into_iter()
             .map(convert_input)
@@ -1296,11 +1363,43 @@ impl RecipeFile {
             .into_iter()
             .map(OutputFile::into_output)
             .collect::<Result<_>>()?;
+        let ipsw = match (self.ipsw, &self.samsung) {
+            (Some(ipsw), None) => ipsw,
+            (None, Some(pin)) => Ipsw {
+                version: pin.version.clone(),
+                build: pin.file.clone(),
+                url: String::new(),
+                size: pin.bytes,
+                sha256: String::new(),
+            },
+            _ => {
+                return Err(Error::new(
+                    Code::Format,
+                    "a recipe names exactly one of ipsw and samsung",
+                ))
+            }
+        };
+        let samsung_inputs = inputs
+            .values()
+            .filter(|i| matches!(i.location, Location::Samsung { .. }))
+            .count();
+        let all = if self.samsung.is_some() {
+            inputs.len()
+        } else {
+            0
+        };
+        if samsung_inputs != all {
+            return Err(Error::new(
+                Code::Format,
+                "a Samsung recipe's inputs, and only its, are Samsung files",
+            ));
+        }
         Ok(Recipe {
-            ipsw: self.ipsw,
+            ipsw,
             inputs,
             outputs,
             keys: self.keys,
+            samsung: self.samsung,
         })
     }
 }
@@ -1795,5 +1894,60 @@ dtb = "mt8127-amazon-tank-tz"
         let catalog = Catalog::open(dir.path()).unwrap();
         assert!(catalog.board("x").unwrap().whole_device);
         assert!(!catalog.board("y").unwrap().whole_device);
+    }
+
+    /// A Samsung recipe: the firmware on Samsung's server, and inputs placed
+    /// in one of its members, each pinned.
+    #[test]
+    fn reads_a_samsung_recipe() {
+        const SAMSUNG: &str = r#""samsung": {"model": "SM-X1", "region": "DBT", "version": "A/B/C/A",
+            "file": "SM-X1_1_fac.zip.enc4", "bytes": 1000}"#;
+        let input = |extra: &str| {
+            format!(
+                r#"{{"samsung": {{"member": "AP.tar.md5", "system": "etc/a.txt", "bit": 9, "out": 2,
+                   "ranges": [[4, 3]]}}, "device": "/system/etc/a.txt"{extra}}}"#
+            )
+        };
+        let recipe = |head: &str, input: &str| {
+            format!(
+                r#"{{"schema": 2, "device": "SM-X1", {head}, "inputs": {{"a.txt": {input}}},
+                   "outputs": [{{"destination": "lib/firmware/a.txt", "sha256": "aa",
+                   "steps": [{{"step": "copy@1", "input": "a.txt"}}]}}]}}"#
+            )
+        };
+        let pinned = input(r#", "sha256": "aa""#);
+        let r = peripheral_recipe(&recipe(SAMSUNG, &pinned)).unwrap();
+        let pin = r.samsung.as_ref().unwrap();
+        assert_eq!((pin.model.as_str(), pin.bytes), ("SM-X1", 1000));
+        assert_eq!(
+            (r.ipsw.build.as_str(), r.ipsw.size),
+            ("SM-X1_1_fac.zip.enc4", 1000)
+        );
+        match &r.inputs["a.txt"].location {
+            Location::Samsung {
+                member,
+                path,
+                place,
+            } => {
+                assert_eq!(
+                    (member.as_str(), path.as_str()),
+                    ("AP.tar.md5", "etc/a.txt")
+                );
+                assert_eq!(
+                    (place.bit, place.out, place.ranges.clone()),
+                    (9, 2, vec![(4, 3)])
+                );
+            }
+            other => panic!("{other}"),
+        }
+        // Unpinned, without a Samsung firmware, or beside an IPSW: refused.
+        assert!(peripheral_recipe(&recipe(SAMSUNG, &input(""))).is_err());
+        assert!(peripheral_recipe(&recipe(IPSW, &pinned)).is_err());
+        assert!(peripheral_recipe(&recipe(&format!("{SAMSUNG}, {IPSW}"), &pinned)).is_err());
+        assert!(peripheral_recipe(&recipe(
+            SAMSUNG,
+            r#"{"ipsw": {"zip": "a"}, "sha256": "aa"}"#
+        ))
+        .is_err());
     }
 }

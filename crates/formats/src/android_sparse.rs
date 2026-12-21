@@ -149,7 +149,11 @@ mod tests {
         raw.extend_from_slice(&(12u32 + 4096).to_le_bytes());
         assert_eq!(
             chunk(&h, &raw).unwrap(),
-            Chunk { kind: Kind::Raw, blocks: 1, data: 4096 }
+            Chunk {
+                kind: Kind::Raw,
+                blocks: 1,
+                data: 4096
+            }
         );
         let mut fill = vec![0xc2, 0xca, 0, 0];
         fill.extend_from_slice(&2u32.to_le_bytes());

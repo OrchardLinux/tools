@@ -33,7 +33,9 @@ const DIST_EXTRA: [u8; 30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
     13,
 ];
-const CODE_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+const CODE_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
 
 /// What the output before the start is.
 pub enum Window {
@@ -571,14 +573,27 @@ mod tests {
 
         // With its window: exact.
         let mut known = collect();
-        let end = inflate(&z[from..], block.bit, block.out, Window::Known(window), &mut known)
-            .unwrap();
+        let end = inflate(
+            &z[from..],
+            block.bit,
+            block.out,
+            Window::Known(window),
+            &mut known,
+        )
+        .unwrap();
         assert!(end.finished);
         assert_eq!(known.bytes, &data[block.out as usize..]);
 
         // Without: every byte it marks known is right, and some are.
         let mut unknown = collect();
-        inflate(&z[from..], block.bit, block.out, Window::Unknown, &mut unknown).unwrap();
+        inflate(
+            &z[from..],
+            block.bit,
+            block.out,
+            Window::Unknown,
+            &mut unknown,
+        )
+        .unwrap();
         assert_eq!(unknown.bytes.len(), data.len() - block.out as usize);
         let mut right = 0;
         for (i, (&b, &k)) in unknown.bytes.iter().zip(&unknown.known).enumerate() {

@@ -169,7 +169,8 @@ impl Session {
             let pair = value.to_str().unwrap_or_default().split(';').next();
             if let Some((name, value)) = pair.and_then(|p| p.split_once('=')) {
                 self.cookies.retain(|(k, _)| k != name.trim());
-                self.cookies.push((name.trim().to_owned(), value.trim().to_owned()));
+                self.cookies
+                    .push((name.trim().to_owned(), value.trim().to_owned()));
             }
         }
         let status = response.status().as_u16();
@@ -206,6 +207,10 @@ pub struct FusFile {
     /// The decrypted bytes' size, without the last block's padding.
     size: u64,
     timeout: Duration,
+    /// Model, region and version, to open a new session when the server
+    /// ends this one (it does after some minutes: HTTP 401).
+    firmware: (String, String, String),
+    expired: std::cell::Cell<bool>,
 }
 
 impl FusFile {
@@ -223,7 +228,12 @@ impl FusFile {
                 ),
             ));
         }
-        let file = FusFile::start(session, &inform, timeout)?;
+        let file = FusFile::start(
+            session,
+            &inform,
+            (pin.model.clone(), pin.region.clone(), pin.version.clone()),
+            timeout,
+        )?;
         if file.size != pin.bytes {
             return Err(Error::new(
                 Code::Format,
@@ -247,10 +257,16 @@ impl FusFile {
     ) -> Result<FusFile> {
         let mut session = Session::open(tables(store)?, timeout)?;
         let inform = session.inform(model, region, version)?;
-        FusFile::start(session, &inform, timeout)
+        let firmware = (model.to_owned(), region.to_owned(), version.to_owned());
+        FusFile::start(session, &inform, firmware, timeout)
     }
 
-    fn start(mut session: Session, inform: &fus::Inform, timeout: Duration) -> Result<FusFile> {
+    fn start(
+        mut session: Session,
+        inform: &fus::Inform,
+        firmware: (String, String, String),
+        timeout: Duration,
+    ) -> Result<FusFile> {
         let body = fus::binary_init(inform, &session.nonce);
         fus::status(&session.post(INIT, body)?).map_err(format)?;
         let encrypted = inform.size;
@@ -267,6 +283,8 @@ impl FusFile {
             encrypted,
             size: encrypted,
             timeout,
+            firmware,
+            expired: std::cell::Cell::new(false),
         };
         let last = file.blocks(encrypted - 16, 16)?;
         let pad = fus::padding(&last[..].try_into().expect("16 bytes")).map_err(format)?;
@@ -286,9 +304,13 @@ impl FusFile {
             let at = offset + out.len() as u64;
             match self.get(at, offset + len, &mut out) {
                 Ok(()) => {}
-                Err(e) if attempt + 1 < ATTEMPTS => {
+                Err(_) if self.expired.replace(false) && attempt + 1 < ATTEMPTS => {
                     attempt += 1;
-                    let _ = e;
+                    self.renew()?;
+                    out.truncate(out.len() / 16 * 16);
+                }
+                Err(_) if attempt + 1 < ATTEMPTS => {
+                    attempt += 1;
                     std::thread::sleep(Duration::from_millis(500 << attempt));
                     // A partial block is fetched again.
                     out.truncate(out.len() / 16 * 16);
@@ -298,6 +320,26 @@ impl FusFile {
         }
         fus::decrypt_blocks(&self.key, &mut out).map_err(format)?;
         Ok(out)
+    }
+
+    /// A new session for the same file, when the server ended the last.
+    fn renew(&mut self) -> Result<()> {
+        let tables = std::mem::take(&mut self.session.tables);
+        let mut session = Session::open(tables, self.timeout)?;
+        let (model, region, version) = &self.firmware;
+        let inform = session.inform(model, region, version)?;
+        if format!("{DOWNLOAD}?file={}{}", inform.path, inform.name) != self.url
+            || inform.key != self.key
+        {
+            return Err(Error::new(
+                Code::Format,
+                "FUS names another file for the version in a new session",
+            ));
+        }
+        let body = fus::binary_init(&inform, &session.nonce);
+        fus::status(&session.post(INIT, body)?).map_err(format)?;
+        self.session = session;
+        Ok(())
     }
 
     fn get(&mut self, at: u64, end: u64, out: &mut Vec<u8>) -> Result<()> {
@@ -331,13 +373,16 @@ impl FusFile {
             .header("Range", range)
             .header("Accept-Encoding", "identity")
             .config()
-            .timeout_per_call(end.map(|end| {
-                self.timeout + Duration::from_secs((end - at).div_ceil(64 << 10))
-            }))
+            .timeout_per_call(
+                end.map(|end| self.timeout + Duration::from_secs((end - at).div_ceil(64 << 10))),
+            )
             .build()
             .call()
             .map_err(|e| Error::new(Code::Network, e.to_string()))?;
         let status = response.status().as_u16();
+        if status == 401 {
+            self.expired.set(true);
+        }
         if status != 206 {
             return Err(Error::new(
                 Code::Network,

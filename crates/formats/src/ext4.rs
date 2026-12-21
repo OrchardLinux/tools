@@ -167,7 +167,9 @@ impl<'a> Filesystem<'a> {
         let size = u64::from(u32_at(&b, 4)) | u64::from(u32_at(&b, 108)) << 32;
         let flags = u32_at(&b, 32);
         if flags & EXTENTS_FLAG == 0 {
-            return Err(Error("ext4 inode without extents (block maps are not read)"));
+            return Err(Error(
+                "ext4 inode without extents (block maps are not read)",
+            ));
         }
         let mut extents = Vec::new();
         self.extents(&b[40..100], 0, &mut extents)?;
@@ -372,13 +374,25 @@ mod tests {
             mode: 0x8000,
             size: 5000,
             extents: vec![
-                Extent { logical: 1, physical: 11, blocks: 1 },
-                Extent { logical: 0, physical: 10, blocks: 1 },
+                Extent {
+                    logical: 1,
+                    physical: 11,
+                    blocks: 1,
+                },
+                Extent {
+                    logical: 0,
+                    physical: 10,
+                    blocks: 1,
+                },
             ],
         };
         assert_eq!(inode.ranges(4096).unwrap(), vec![(40960, 5000)]);
         let hole = Inode {
-            extents: vec![Extent { logical: 1, physical: 11, blocks: 1 }],
+            extents: vec![Extent {
+                logical: 1,
+                physical: 11,
+                blocks: 1,
+            }],
             ..inode
         };
         assert!(hole.ranges(4096).is_err());

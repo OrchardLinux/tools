@@ -3938,6 +3938,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "hmac",
+ "md-5",
  "plist",
  "serde_json",
  "sha1",

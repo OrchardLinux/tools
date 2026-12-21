@@ -11,4 +11,5 @@ pub mod hfs;
 pub mod loaders;
 pub mod newest;
 pub mod samsung;
+pub mod samsung_member;
 pub mod stored_deflate;
