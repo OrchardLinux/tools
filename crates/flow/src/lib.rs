@@ -54,6 +54,9 @@ pub enum Model {
     /// Amazon's Fire TV Stick: no screen and no buttons of its own; it is
     /// started from its boot ROM's download mode.
     FireTvStick,
+    /// A Samsung Galaxy phone with lk2nd in its boot partition: started from
+    /// lk2nd's fastboot; Android no longer starts.
+    Galaxy,
 }
 
 impl Model {
@@ -455,8 +458,8 @@ pub fn whole_ipad_alert_title(layout: &Layout) -> String {
     for_device(&format!("iPadOS ({} GB) will be erased", layout.ipados_gb)).to_owned()
 }
 
-/// The device's own word: "iPad", "iPhone", "iPod touch", "Apple TV" or
-/// "Fire TV Stick".
+/// The device's own word: "iPad", "iPhone", "iPod touch", "Apple TV",
+/// "Fire TV Stick" or "Galaxy".
 pub fn model_word(model: Model) -> &'static str {
     match model {
         Model::IpadHome | Model::IpadNoHome => "iPad",
@@ -464,16 +467,18 @@ pub fn model_word(model: Model) -> &'static str {
         Model::Ipod => "iPod touch",
         Model::AppleTvRemote | Model::AppleTvCable => "Apple TV",
         Model::FireTvStick => "Fire TV Stick",
+        Model::Galaxy => "Galaxy",
     }
 }
 
-/// The device's own system: "iPadOS", "iOS", "tvOS" or "Fire OS".
+/// The device's own system: "iPadOS", "iOS", "tvOS", "Fire OS" or "Android".
 pub fn model_os(model: Model) -> &'static str {
     match model {
         Model::IpadHome | Model::IpadNoHome => "iPadOS",
         Model::IphoneHome | Model::IphoneNoHome | Model::Ipod => "iOS",
         Model::AppleTvRemote | Model::AppleTvCable => "tvOS",
         Model::FireTvStick => "Fire OS",
+        Model::Galaxy => "Android",
     }
 }
 
@@ -1987,6 +1992,7 @@ pub fn set_device_model(model: Model) {
         Model::Ipod => 3,
         Model::AppleTvRemote | Model::AppleTvCable => 4,
         Model::FireTvStick => 5,
+        Model::Galaxy => 6,
         Model::IpadHome | Model::IpadNoHome => 0,
     };
     DEVICE_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
@@ -1999,6 +2005,7 @@ pub fn device_word() -> &'static str {
         3 => "iPod touch",
         4 => "Apple TV",
         5 => "Fire TV Stick",
+        6 => "Galaxy",
         _ => "iPad",
     }
 }
@@ -2009,6 +2016,7 @@ pub fn device_os() -> &'static str {
         1 | 3 => "iOS",
         4 => "tvOS",
         5 => "Fire OS",
+        6 => "Android",
         _ => "iPadOS",
     }
 }
@@ -2016,7 +2024,7 @@ pub fn device_os() -> &'static str {
 /// Whether the device on the cable has a Lock Screen to unlock (an Apple TV
 /// and a Fire TV Stick have none).
 pub fn device_locks() -> bool {
-    !matches!(DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed), 4 | 5)
+    !matches!(DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed), 4 | 5 | 6)
 }
 
 /// What an Apple TV, which has no Lock Screen, leaves out of the sentences
@@ -2036,11 +2044,12 @@ fn words_for(kind: u8, text: &str) -> String {
         3 => ("iPod touch", "iOS"),
         4 => ("Apple TV", "tvOS"),
         5 => ("Fire TV Stick", "Fire OS"),
+        6 => ("Galaxy", "Android"),
         2 => ("device", "iOS"),
         _ => ("iPad", "iPadOS"),
     };
     let mut text = text.to_owned();
-    if matches!(kind, 4 | 5) {
+    if matches!(kind, 4 | 5 | 6) {
         for (locked, plain) in WITHOUT_LOCK_SCREEN {
             text = text.replace(locked, plain);
         }
@@ -2049,6 +2058,10 @@ fn words_for(kind: u8, text: &str) -> String {
     // the way checkm8 enters Apple's.
     if kind == 5 {
         text = text.replace("pwned DFU mode", "download mode").replace("DFU mode", "download mode");
+    }
+    // lk2nd's fastboot is where a Galaxy waits to be started.
+    if kind == 6 {
+        text = text.replace("pwned DFU mode", "fastboot mode").replace("DFU mode", "fastboot mode");
     }
     text.replace("iPadOS", "\u{0}").replace("iPad", word).replace('\u{0}', os)
 }
@@ -4113,6 +4126,10 @@ mod device_words {
         assert_eq!(words_for(5, "Your iPad is getting ready in the meantime."), "Your Fire TV Stick is getting ready in the meantime.");
         assert_eq!(words_for(5, "Put your iPad in pwned DFU mode with your board."), "Put your Fire TV Stick in download mode with your board.");
         assert_eq!(words_for(5, "in DFU mode"), "in download mode");
+        // A Galaxy with lk2nd: fastboot mode, Android, and no Lock Screen step.
+        assert_eq!(words_for(6, "Put your iPad in pwned DFU mode with your board."), "Put your Galaxy in fastboot mode with your board.");
+        assert_eq!(words_for(6, "Leave it connected and unlock your iPad when the Lock Screen appears."), "Leave it connected.");
+        assert_eq!(words_for(6, "iPadOS stays as it is."), "Android stays as it is.");
         assert_eq!(words_for(5, "Leave it connected and unlock your iPad when the Lock Screen appears."), "Leave it connected.");
         assert_eq!(
             words_for(0, "Your iPad hasn't answered yet. If it shows the Lock Screen or Home Screen and nothing happens, start over."),

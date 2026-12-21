@@ -45,18 +45,30 @@ impl BootImage {
     pub fn build(&self) -> Result<Vec<u8>> {
         let page = self.layout.page_size as usize;
         if !page.is_power_of_two() || page < HEADER.next_power_of_two() {
-            return Err(Error("boot image page size must be a power of two of at least 2048"));
+            return Err(Error(
+                "boot image page size must be a power of two of at least 2048",
+            ));
         }
         if self.name.len() >= NAME || !self.name.is_ascii() {
-            return Err(Error("boot image name is longer than 15 bytes or not ASCII"));
+            return Err(Error(
+                "boot image name is longer than 15 bytes or not ASCII",
+            ));
         }
         let cmdline = self.cmdline.as_bytes();
         // Both fields end in a NUL, as mkbootimg keeps them.
         if cmdline.len() > CMDLINE + EXTRA_CMDLINE - 2 || cmdline.contains(&0) {
-            return Err(Error("boot image command line is longer than 1534 bytes or has a NUL"));
+            return Err(Error(
+                "boot image command line is longer than 1534 bytes or has a NUL",
+            ));
         }
-        let size = |part: &[u8]| u32::try_from(part.len()).map_err(|_| Error("boot image part over 4 GiB"));
-        let (kernel_size, ramdisk_size, second_size) = (size(&self.kernel)?, size(&self.ramdisk)?, size(&self.second)?);
+        let size = |part: &[u8]| {
+            u32::try_from(part.len()).map_err(|_| Error("boot image part over 4 GiB"))
+        };
+        let (kernel_size, ramdisk_size, second_size) = (
+            size(&self.kernel)?,
+            size(&self.ramdisk)?,
+            size(&self.second)?,
+        );
         let at = |offset: u32| self.layout.base.wrapping_add(offset);
 
         let mut header = Vec::with_capacity(page);
@@ -100,7 +112,8 @@ impl BootImage {
         if word(8) != 0 {
             return Err(Error("Android boot image of a header version other than 0"));
         }
-        let (kernel_size, kernel_addr, ramdisk_size, ramdisk_addr) = (word(0), word(1), word(2), word(3));
+        let (kernel_size, kernel_addr, ramdisk_size, ramdisk_addr) =
+            (word(0), word(1), word(2), word(3));
         let (second_size, second_addr, tags_addr, page_size) = (word(4), word(5), word(6), word(7));
         let page = page_size as usize;
         if !page.is_power_of_two() || page < HEADER.next_power_of_two() {
@@ -110,20 +123,25 @@ impl BootImage {
             let field = &image[from..from + len];
             field[..field.iter().position(|&b| b == 0).unwrap_or(len)].to_vec()
         };
-        let name = String::from_utf8(text(48, NAME)).map_err(|_| Error("boot image name is not UTF-8"))?;
+        let name =
+            String::from_utf8(text(48, NAME)).map_err(|_| Error("boot image name is not UTF-8"))?;
         let mut cmdline = text(48 + NAME, CMDLINE);
         cmdline.extend(text(48 + NAME + CMDLINE + 32, EXTRA_CMDLINE));
-        let cmdline = String::from_utf8(cmdline).map_err(|_| Error("boot image command line is not UTF-8"))?;
+        let cmdline = String::from_utf8(cmdline)
+            .map_err(|_| Error("boot image command line is not UTF-8"))?;
 
         let mut offset = page;
         let mut part = |size: u32| -> Result<Vec<u8>> {
-            let end = offset.checked_add(size as usize).filter(|&end| end <= image.len());
+            let end = offset
+                .checked_add(size as usize)
+                .filter(|&end| end <= image.len());
             let end = end.ok_or(Error("truncated Android boot image"))?;
             let bytes = image[offset..end].to_vec();
             offset = end.div_ceil(page) * page;
             Ok(bytes)
         };
-        let (kernel, ramdisk, second) = (part(kernel_size)?, part(ramdisk_size)?, part(second_size)?);
+        let (kernel, ramdisk, second) =
+            (part(kernel_size)?, part(ramdisk_size)?, part(second_size)?);
         // The header holds absolute addresses, not mkbootimg's base and
         // offsets: read back, they are offsets from base 0.
         let layout = Layout {
@@ -134,7 +152,14 @@ impl BootImage {
             tags_offset: tags_addr,
             page_size,
         };
-        Ok(BootImage { layout, kernel, ramdisk, second, cmdline, name })
+        Ok(BootImage {
+            layout,
+            kernel,
+            ramdisk,
+            second,
+            cmdline,
+            name,
+        })
     }
 }
 
@@ -190,7 +215,10 @@ mod tests {
         assert_eq!(&bytes[..8], b"ANDROID!");
         assert_eq!((word(0), word(1)), (5000, 0x8000));
         assert_eq!((word(2), word(3)), (3000, 0x0200_0000));
-        assert_eq!((word(4), word(5), word(6), word(7)), (0, 0x00f0_0000, 0x01e0_0000, 2048));
+        assert_eq!(
+            (word(4), word(5), word(6), word(7)),
+            (0, 0x00f0_0000, 0x01e0_0000, 2048)
+        );
         // Header page, three kernel pages, two RAM disk pages.
         assert_eq!(bytes.len(), 2048 * 6);
         assert_eq!(bytes[2048], 0x11);
@@ -234,7 +262,12 @@ mod tests {
         let mut bad = image("");
         bad.layout.page_size = 1000;
         assert!(bad.build().is_err());
-        assert!(BootImage { name: "x".repeat(16), ..image("") }.build().is_err());
+        assert!(BootImage {
+            name: "x".repeat(16),
+            ..image("")
+        }
+        .build()
+        .is_err());
         assert!(BootImage::parse(b"ANDROID?").is_err());
         let mut truncated = image("").build().unwrap();
         truncated.truncate(2048 * 2);

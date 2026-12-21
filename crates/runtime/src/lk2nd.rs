@@ -17,9 +17,18 @@ use std::time::Duration;
 
 /// Starts `linux` on the session's device, a `board` waiting in lk2nd's
 /// fastboot.
-pub fn boot(catalog: &Catalog, board: &str, session: &mut Session<Host>, linux: &Linux, say: &mut dyn FnMut(&str)) -> Result<()> {
+pub fn boot(
+    catalog: &Catalog,
+    board: &str,
+    session: &mut Session<Host>,
+    linux: &Linux,
+    say: &mut dyn FnMut(&str),
+) -> Result<()> {
     if linux.kernel.get(0x24..0x28) != Some(&0x016f_2818u32.to_le_bytes()[..]) {
-        return Err(Error::new(Code::Format, "the kernel is no 32-bit ARM zImage"));
+        return Err(Error::new(
+            Code::Format,
+            "the kernel is no 32-bit ARM zImage",
+        ));
     }
     let board = catalog.board(board)?;
     let data = board.android_boot()?;
@@ -27,18 +36,38 @@ pub fn boot(catalog: &Catalog, board: &str, session: &mut Session<Host>, linux: 
 
     let device = session.check()?.clone();
     if device.mode != Mode::Fastboot {
-        return Err(Error::new(Code::Unsupported, format!("the device is in {} mode, not lk2nd's fastboot", device.mode.as_str())));
+        return Err(Error::new(
+            Code::Unsupported,
+            format!(
+                "the device is in {} mode, not lk2nd's fastboot",
+                device.mode.as_str()
+            ),
+        ));
     }
     let mut fastboot = Fastboot::open(&device).map_err(usb::error)?;
     // lk2nd names the board it found itself on; the image is for that one.
-    let found = fastboot.getvar("lk2nd:compatible", session.timeout(Duration::from_secs(5))?).map_err(usb::error)?;
+    let found = fastboot
+        .getvar("lk2nd:compatible", session.timeout(Duration::from_secs(5))?)
+        .map_err(usb::error)?;
     if !board.dt_compatible.iter().any(|c| *c == found) {
-        return Err(Error::new(Code::Unsupported, format!("lk2nd reports {found}, not {}", board.display_name)));
+        return Err(Error::new(
+            Code::Unsupported,
+            format!("lk2nd reports {found}, not {}", board.display_name),
+        ));
     }
-    say(&format!("Sending Linux to lk2nd ({} MB)", image.len().div_ceil(1 << 20)));
-    fastboot.download(&image, session.timeout(Duration::from_secs(120))?).map_err(usb::error)?;
+    say(&format!(
+        "Sending Linux to lk2nd ({} MB)",
+        image.len().div_ceil(1 << 20)
+    ));
+    fastboot
+        .download(&image, session.timeout(Duration::from_secs(120))?)
+        .map_err(usb::error)?;
     say("Starting Linux from RAM");
-    if fastboot.boot(session.timeout(Duration::from_secs(10))?).map_err(usb::error)? == orchard_usb::Sent::Unconfirmed {
+    if fastboot
+        .boot(session.timeout(Duration::from_secs(10))?)
+        .map_err(usb::error)?
+        == orchard_usb::Sent::Unconfirmed
+    {
         say("lk2nd's answer to the start was lost; only Linux showing up confirms it");
     }
     Ok(())
@@ -49,7 +78,12 @@ pub fn boot(catalog: &Catalog, board: &str, session: &mut Session<Host>, linux: 
 pub fn image(linux: &Linux, data: &orchard_boards::catalog::AndroidBoot) -> Result<Vec<u8>> {
     let mut kernel = linux.kernel.to_vec();
     kernel.extend_from_slice(linux.tree);
-    let cmdline = [linux.bootargs.unwrap_or(""), &data.cmdline].iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let cmdline = [linux.bootargs.unwrap_or(""), &data.cmdline]
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let image = BootImage {
         layout: Layout {
             base: data.base,
@@ -87,13 +121,21 @@ pub fn unit(device: &orchard_usb::Device) -> Option<Unit> {
         return None;
     }
     let mut units = UNITS.lock().expect("units lock");
-    if let Some((_, _, unit)) = units.iter().find(|(location, address, _)| *location == device.location && *address == device.address) {
+    if let Some((_, _, unit)) = units
+        .iter()
+        .find(|(location, address, _)| *location == device.location && *address == device.address)
+    {
         return Some(unit.clone());
     }
     let mut fastboot = Fastboot::open(device).ok()?;
-    let compatible = fastboot.getvar("lk2nd:compatible", Duration::from_secs(2)).ok()?;
+    let compatible = fastboot
+        .getvar("lk2nd:compatible", Duration::from_secs(2))
+        .ok()?;
     let serial = fastboot.getvar("serialno", Duration::from_secs(2)).ok()?;
-    let unit = Unit { compatible, id: id_of(&serial) };
+    let unit = Unit {
+        compatible,
+        id: id_of(&serial),
+    };
     units.retain(|(location, _, _)| *location != device.location);
     units.push((device.location.clone(), device.address, unit.clone()));
     Some(unit)
@@ -130,13 +172,25 @@ mod tests {
     fn the_image_carries_kernel_and_tree_then_initramfs_and_both_argument_lists() {
         let mut kernel = vec![0u8; 0x40];
         kernel[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
-        let linux = Linux { kernel: &kernel, tree: b"\xd0\x0d\xfe\xed tree", initramfs: b"cpio", bootargs: Some("rdinit=/init") };
+        let linux = Linux {
+            kernel: &kernel,
+            tree: b"\xd0\x0d\xfe\xed tree",
+            initramfs: b"cpio",
+            bootargs: Some("rdinit=/init"),
+        };
         let image = BootImage::parse(&image(&linux, &klte()).unwrap()).unwrap();
         assert_eq!(image.kernel.len(), 0x40 + 9);
         assert_eq!(&image.kernel[0x40..], b"\xd0\x0d\xfe\xed tree");
         assert_eq!(image.ramdisk, b"cpio");
         assert_eq!(image.cmdline, "rdinit=/init msm.allow_vram_carveout=1");
-        assert_eq!((image.layout.kernel_offset, image.layout.ramdisk_offset, image.layout.tags_offset), (0x8000, 0x0500_0000, 0x04e0_0000));
+        assert_eq!(
+            (
+                image.layout.kernel_offset,
+                image.layout.ramdisk_offset,
+                image.layout.tags_offset
+            ),
+            (0x8000, 0x0500_0000, 0x04e0_0000)
+        );
     }
 
     #[test]

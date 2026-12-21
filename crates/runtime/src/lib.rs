@@ -76,6 +76,8 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
     let (model, sequence) = match board.maker.as_str() {
         // No buttons: it is started from download mode (Sequence::Cable).
         "amazon" if board.display_name.starts_with("Fire TV Stick") => (Model::FireTvStick, Sequence::Cable),
+        // Started from lk2nd's fastboot, which it reaches by itself.
+        "samsung" if board.display_name.starts_with("Galaxy") => (Model::Galaxy, Sequence::Cable),
         _ => layout(product),
     };
     Device {
@@ -286,7 +288,10 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
             Ok(board) => describe(catalog, &board, &unit.id),
             Err(_) => unknown(&unit.id, &format!("Unknown phone ({})", unit.compatible)),
         };
-        return Some(Seen { device, mode: UsbMode::PwnedDfu });
+        return Some(Seen {
+            device,
+            mode: UsbMode::PwnedDfu,
+        });
     }
     let id = &usb.identity;
     let ecid = &ecid_key(id.ecid.as_deref()?);

@@ -774,12 +774,22 @@ impl Board {
     pub fn android_boot(&self) -> Result<AndroidBoot> {
         let path = self.dir.join("android-boot.toml");
         if !path.is_file() {
-            return Err(Error::new(Code::NotFound, "the board's data has no android-boot.toml for a fastboot route").context(&self.name));
+            return Err(Error::new(
+                Code::NotFound,
+                "the board's data has no android-boot.toml for a fastboot route",
+            )
+            .context(&self.name));
         }
         let text = std::fs::read_to_string(&path).context(path.display())?;
-        let data: AndroidBoot = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+        let data: AndroidBoot = toml::from_str(&text)
+            .map_err(|e| Error::new(Code::Format, e.message().to_owned()))
+            .context(path.display())?;
         if data.schema != 1 {
-            return Err(Error::new(Code::Format, format!("schema {} is newer than this orchard reads", data.schema)).context(path.display()));
+            return Err(Error::new(
+                Code::Format,
+                format!("schema {} is newer than this orchard reads", data.schema),
+            )
+            .context(path.display()));
         }
         Ok(data)
     }

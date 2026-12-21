@@ -374,6 +374,7 @@ fn kind_of(device: &orchard_flow::Device) -> &'static str {
         Model::Ipod => "iPod touch",
         Model::AppleTvRemote | Model::AppleTvCable => "Apple TV",
         Model::FireTvStick => "Fire TV Stick",
+        Model::Galaxy => "Galaxy",
     }
 }
 

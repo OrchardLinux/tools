@@ -34,7 +34,13 @@ impl Fastboot {
     pub fn open(device: &Device) -> Result<Fastboot, Error> {
         let open = || -> Result<Fastboot, Fault> {
             if device.mode != Mode::Fastboot {
-                return Err(Fault::new(Kind::WrongMode, format!("the device is in {} mode, not fastboot", device.mode.as_str())));
+                return Err(Fault::new(
+                    Kind::WrongMode,
+                    format!(
+                        "the device is in {} mode, not fastboot",
+                        device.mode.as_str()
+                    ),
+                ));
             }
             Ok(Fastboot::over(Box::new(bulk::open(device)?)))
         };
@@ -42,29 +48,42 @@ impl Fastboot {
     }
 
     pub(crate) fn over(link: Box<dyn Link>) -> Fastboot {
-        Fastboot { link, info: Vec::new() }
+        Fastboot {
+            link,
+            info: Vec::new(),
+        }
     }
 
     /// A bootloader variable (`getvar:NAME`), such as `product`, `serialno`
     /// or lk2nd's `lk2nd:compatible`.
     pub fn getvar(&mut self, name: &str, timeout: Duration) -> Result<String, Error> {
         let deadline = Deadline::after(timeout);
-        self.command(&format!("getvar:{name}"), &deadline).and_then(|reply| match reply {
-            Reply::Okay(value) => Ok(value),
-            Reply::Data(_) => Err(Fault::unexpected("getvar answered with DATA")),
-        })
-        .during("read a fastboot variable")
+        self.command(&format!("getvar:{name}"), &deadline)
+            .and_then(|reply| match reply {
+                Reply::Okay(value) => Ok(value),
+                Reply::Data(_) => Err(Fault::unexpected("getvar answered with DATA")),
+            })
+            .during("read a fastboot variable")
     }
 
     /// Sends `data` into the bootloader's download buffer (`download:`).
     pub fn download(&mut self, data: &[u8], timeout: Duration) -> Result<(), Error> {
         let deadline = Deadline::after(timeout);
         let mut send = || -> Result<(), Fault> {
-            let size = u32::try_from(data.len()).map_err(|_| Fault::invalid("a fastboot download is at most 4 GiB"))?;
+            let size = u32::try_from(data.len())
+                .map_err(|_| Fault::invalid("a fastboot download is at most 4 GiB"))?;
             match self.command(&format!("download:{size:08x}"), &deadline)? {
                 Reply::Data(taken) if taken == size => {}
-                Reply::Data(taken) => return Err(Fault::unexpected(format!("the bootloader takes {taken} of {size} bytes"))),
-                Reply::Okay(_) => return Err(Fault::unexpected("download answered with OKAY before the data")),
+                Reply::Data(taken) => {
+                    return Err(Fault::unexpected(format!(
+                        "the bootloader takes {taken} of {size} bytes"
+                    )))
+                }
+                Reply::Okay(_) => {
+                    return Err(Fault::unexpected(
+                        "download answered with OKAY before the data",
+                    ))
+                }
             }
             for chunk in data.chunks(CHUNK) {
                 self.link.write(chunk, deadline.left()?)?;
@@ -84,15 +103,22 @@ impl Fastboot {
         let deadline = Deadline::after(timeout);
         match self.command("boot", &deadline) {
             Ok(Reply::Okay(_)) => Ok(Sent::Acknowledged),
-            Ok(Reply::Data(_)) => Err(Fault::unexpected("boot answered with DATA")).during("start a boot image over fastboot"),
-            Err(fault) if matches!(fault.kind, Kind::Disconnected | Kind::Fault | Kind::Timeout) => Ok(Sent::Unconfirmed),
+            Ok(Reply::Data(_)) => Err(Fault::unexpected("boot answered with DATA"))
+                .during("start a boot image over fastboot"),
+            Err(fault)
+                if matches!(fault.kind, Kind::Disconnected | Kind::Fault | Kind::Timeout) =>
+            {
+                Ok(Sent::Unconfirmed)
+            }
             Err(fault) => Err(fault).during("start a boot image over fastboot"),
         }
     }
 
     fn command(&mut self, command: &str, deadline: &Deadline) -> Result<Reply, Fault> {
         if command.len() > COMMAND || !command.is_ascii() {
-            return Err(Fault::invalid(format!("the fastboot command {command:?} is not ASCII of at most 64 bytes")));
+            return Err(Fault::invalid(format!(
+                "the fastboot command {command:?} is not ASCII of at most 64 bytes"
+            )));
         }
         self.info.clear();
         self.link.write(command.as_bytes(), deadline.left()?)?;
@@ -103,18 +129,34 @@ impl Fastboot {
         loop {
             let packet = self.link.read(deadline.left()?)?;
             if packet.len() < 4 || packet.len() > REPLY {
-                return Err(Fault::unexpected(format!("a fastboot reply of {} bytes", packet.len())));
+                return Err(Fault::unexpected(format!(
+                    "a fastboot reply of {} bytes",
+                    packet.len()
+                )));
             }
-            let text = String::from_utf8_lossy(&packet[4..]).trim_end_matches('\0').to_string();
+            let text = String::from_utf8_lossy(&packet[4..])
+                .trim_end_matches('\0')
+                .to_string();
             match &packet[..4] {
                 b"INFO" | b"TEXT" => self.info.push(text),
                 b"OKAY" => return Ok(Reply::Okay(text)),
                 b"DATA" => {
-                    let size = u32::from_str_radix(&text, 16).map_err(|_| Fault::unexpected(format!("DATA with size {text:?}")))?;
+                    let size = u32::from_str_radix(&text, 16)
+                        .map_err(|_| Fault::unexpected(format!("DATA with size {text:?}")))?;
                     return Ok(Reply::Data(size));
                 }
-                b"FAIL" => return Err(Fault::new(Kind::Stall, format!("the bootloader refused: {text}"))),
-                other => return Err(Fault::unexpected(format!("a fastboot reply starting {:?}", String::from_utf8_lossy(other)))),
+                b"FAIL" => {
+                    return Err(Fault::new(
+                        Kind::Stall,
+                        format!("the bootloader refused: {text}"),
+                    ))
+                }
+                other => {
+                    return Err(Fault::unexpected(format!(
+                        "a fastboot reply starting {:?}",
+                        String::from_utf8_lossy(other)
+                    )))
+                }
             }
         }
     }
@@ -131,7 +173,7 @@ mod bulk {
     use crate::error::{Fault, Kind};
     use crate::Device;
     use nusb::descriptors::TransferType;
-    use nusb::transfer::{Bulk, Buffer, In, Out};
+    use nusb::transfer::{Buffer, Bulk, In, Out};
     use nusb::MaybeFuture;
     use std::time::Duration;
 
@@ -147,8 +189,16 @@ mod bulk {
     pub(super) fn open(device: &Device) -> Result<Stream, Fault> {
         let info = nusb::list_devices()
             .wait()?
-            .find(|info| crate::Mode::from_ids(info.vendor_id(), info.product_id()) == Some(device.mode) && location(info) == device.location)
-            .ok_or_else(|| Fault::new(Kind::Disconnected, format!("nothing in fastboot mode at {}", device.location)))?;
+            .find(|info| {
+                crate::Mode::from_ids(info.vendor_id(), info.product_id()) == Some(device.mode)
+                    && location(info) == device.location
+            })
+            .ok_or_else(|| {
+                Fault::new(
+                    Kind::Disconnected,
+                    format!("nothing in fastboot mode at {}", device.location),
+                )
+            })?;
         let number = info
             .interfaces()
             .find(|i| (i.class(), i.subclass(), i.protocol()) == CLASS)
@@ -159,12 +209,23 @@ mod bulk {
         let endpoint = |input: bool| {
             interface
                 .descriptor()
-                .and_then(|d| d.endpoints().find(|e| e.transfer_type() == TransferType::Bulk && (e.address() & 0x80 != 0) == input).map(|e| e.address()))
+                .and_then(|d| {
+                    d.endpoints()
+                        .find(|e| {
+                            e.transfer_type() == TransferType::Bulk
+                                && (e.address() & 0x80 != 0) == input
+                        })
+                        .map(|e| e.address())
+                })
                 .ok_or_else(|| Fault::unexpected("the fastboot interface has no bulk endpoints"))
         };
         let input = interface.endpoint::<Bulk, In>(endpoint(true)?)?;
         let output = interface.endpoint::<Bulk, Out>(endpoint(false)?)?;
-        Ok(Stream { _interface: interface, input, output })
+        Ok(Stream {
+            _interface: interface,
+            input,
+            output,
+        })
     }
 
     impl Link for Stream {
@@ -172,7 +233,11 @@ mod bulk {
             let done = self.output.transfer_blocking(data.to_vec().into(), timeout);
             done.status?;
             if done.actual_len != data.len() {
-                return Err(Fault::unexpected(format!("the bootloader took {} of {} bytes", done.actual_len, data.len())));
+                return Err(Fault::unexpected(format!(
+                    "the bootloader took {} of {} bytes",
+                    done.actual_len,
+                    data.len()
+                )));
             }
             Ok(())
         }
@@ -203,13 +268,18 @@ mod tests {
             Ok(())
         }
         fn read(&mut self, _: Duration) -> Result<Vec<u8>, Fault> {
-            self.replies.pop_front().unwrap_or_else(|| Err(Fault::new(Kind::Timeout, "no more replies")))
+            self.replies
+                .pop_front()
+                .unwrap_or_else(|| Err(Fault::new(Kind::Timeout, "no more replies")))
         }
     }
 
     fn fastboot(replies: Vec<Result<&[u8], Fault>>) -> (Fastboot, Arc<Mutex<Vec<Vec<u8>>>>) {
         let written = Arc::new(Mutex::new(Vec::new()));
-        let link = Scripted { replies: replies.into_iter().map(|r| r.map(<[u8]>::to_vec)).collect(), written: written.clone() };
+        let link = Scripted {
+            replies: replies.into_iter().map(|r| r.map(<[u8]>::to_vec)).collect(),
+            written: written.clone(),
+        };
         (Fastboot::over(Box::new(link)), written)
     }
 
@@ -258,7 +328,10 @@ mod tests {
     #[test]
     fn long_commands_are_refused_before_sending() {
         let (mut fb, written) = fastboot(vec![]);
-        assert_eq!(fb.getvar(&"x".repeat(60), T).unwrap_err().kind, Kind::Invalid);
+        assert_eq!(
+            fb.getvar(&"x".repeat(60), T).unwrap_err().kind,
+            Kind::Invalid
+        );
         assert!(written.lock().unwrap().is_empty());
     }
 }

@@ -309,7 +309,12 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         None => mediatek_rom_within(global, Duration::from_secs(args.wait))?,
     };
     let route = match (&rom, &phone) {
-        (Some(_), Some(_)) => match args.build.board()?.map(|name| catalog.board(&name)).transpose()? {
+        (Some(_), Some(_)) => match args
+            .build
+            .board()?
+            .map(|name| catalog.board(&name))
+            .transpose()?
+        {
             Some(board) if catalog.board_chip(&board)?.brom.is_some() => Some("mediatek-brom"),
             Some(board) if board.android_boot().is_ok() => Some("lk2nd"),
             _ => {
@@ -327,11 +332,22 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     match route {
         Some("lk2nd") => {
             let phone = phone.expect("a phone");
-            return run_zimage(args, &catalog, &store, phone, "lk2nd", file_at, started, &say);
+            return run_zimage(
+                args, &catalog, &store, phone, "lk2nd", file_at, started, &say,
+            );
         }
         Some(_) => {
             let rom = rom.expect("a boot ROM");
-            return run_zimage(args, &catalog, &store, rom, "mediatek-brom", file_at, started, &say);
+            return run_zimage(
+                args,
+                &catalog,
+                &store,
+                rom,
+                "mediatek-brom",
+                file_at,
+                started,
+                &say,
+            );
         }
         None => {}
     }
@@ -871,7 +887,10 @@ fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route:
             let found = catalog.board_reported(&unit.compatible)?;
             if let Some(named) = args.build.board()? {
                 if named != found.name {
-                    return Err(invalid(&format!("lk2nd reports {}, not {named}", found.name)));
+                    return Err(invalid(&format!(
+                        "lk2nd reports {}, not {named}",
+                        found.name
+                    )));
                 }
             }
             say(&format!("{} at {}, in lk2nd's fastboot", found.display_name, rom.location));

@@ -462,6 +462,7 @@ pub(crate) fn kind(device: &Device) -> (&'static str, &'static str) {
         Model::Ipod => ("iPod touch", "iOS"),
         Model::AppleTvRemote | Model::AppleTvCable => ("Apple TV", "tvOS"),
         Model::FireTvStick => ("Fire TV Stick", "Fire OS"),
+        Model::Galaxy => ("Galaxy", "Android"),
     }
 }
 
