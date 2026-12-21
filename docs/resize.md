@@ -152,6 +152,15 @@ The resize removes the Linux partitions after iOS, as the installer's split
 does. Where there are some, the command asks first; `--erase-linux` answers
 that.
 
+iOS 12 to 14: a restore leaves a snapshot of the system volume, and iOS
+can't shrink past it, even with nearly all of the storage free (an iPhone 6
+Plus with 7 of 128 GB used could give up 2 GB). The command says so and
+offers to remove the snapshot before it asks for the size;
+`--remove-snapshot` answers that. iOS isn't running, so it goes at once,
+without the restart the app routes need. It takes about half a minute, and
+it can't be brought back. iOS then starts without it. `orchard install
+--ramdisk` offers the same on its split screen.
+
 The resize is one call to Apple's own resize, and the command shows APFS's
 progress while it runs. It runs on the device by itself: a lost cable or a
 closed terminal doesn't stop it. Run again, the command finds the device

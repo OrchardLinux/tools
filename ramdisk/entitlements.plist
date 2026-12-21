@@ -24,6 +24,7 @@
     <key>com.apple.private.security.system-mount-authority</key><true/>
     <key>com.apple.private.spawn-subsystem-root</key><true/>
     <key>com.apple.private.vfs.allow-low-space-writes</key><true/>
+    <key>com.apple.private.vfs.snapshot</key><true/>
     <key>com.apple.private.vfs.graftdmg</key><true/>
     <key>com.apple.private.vfs.pivot-root</key><true/>
     <key>com.apple.rootless.restricted-block-devices</key><true/>

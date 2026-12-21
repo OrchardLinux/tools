@@ -36,6 +36,8 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/select.h>
+#include <sys/attr.h>
+#include <sys/snapshot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -398,8 +400,10 @@ static int run_into(const char *const argv[], int seconds, buf *capture) {
         // Reaped already (SIGCHLD is ignored where the kernel does it): ended, status unknown.
         if (ended < 0 && errno == ECHILD) { status = 0; break; }
         if (ticks > seconds * 10) {
+            // A mount stuck in the kernel does not end when killed (the data
+            // volume before the Secure Enclave runs, iOS 12): it is left.
             kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            for (int i = 0; i < 50 && waitpid(pid, &status, WNOHANG) == 0; i++) usleep(100000);
             killed = 1;
             break;
         }
@@ -854,6 +858,9 @@ static int spacemap(buf *b) {
     return 0;
 }
 
+// The system snapshot as the layout reports it (system_snapshot), or empty.
+static char snapshot_json[400];
+
 static void layout_json(buf *b, const layout *l, const char *dev) {
     putf(b, "{\"revision\":\"%s\",\"diskID\":\"%s\",\"diskName\":\"%s\",\"deviceName\":", l->revision, l->disk_id, disk);
     putstr(b, dev, strlen(dev));
@@ -873,7 +880,12 @@ static void layout_json(buf *b, const layout *l, const char *dev) {
          l->container_id, l->parts[l->apfs].id, (long long)l->capacity, (long long)l->allocated);
     if (l->minimum > 0) putf(b, "%lld", (long long)l->minimum);
     else puts_(b, "null");
-    puts_(b, ",\"growthSupported\":false,\"issue\":null}");
+    puts_(b, ",\"growthSupported\":false,\"issue\":null");
+    if (snapshot_json[0]) {
+        puts_(b, ",\"systemSnapshot\":");
+        puts_(b, snapshot_json);
+    }
+    puts_(b, "}");
 }
 
 // ---- preparing the environment -------------------------------------------
@@ -913,6 +925,14 @@ static int mount_ro(volume *v) {
 static void find_sep(const volume *v) {
     DIR *d = opendir(v->mnt);
     struct dirent *e;
+    char own[512];
+    struct stat own_st;
+    // Before iOS 13: on the system volume itself.
+    snprintf(own, sizeof own, "%s/usr/standalone/firmware/sep-firmware.img4", v->mnt);
+    if (!stat(own, &own_st)) {
+        say("Secure Enclave firmware: %s (%lld bytes)", own, (long long)own_st.st_size);
+        if (!sep_firmware[0]) strlcpy(sep_firmware, own, sizeof sep_firmware);
+    }
     while (d && (e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
         char path[512];
@@ -1222,6 +1242,35 @@ static int system_version(const char *root, char *build, size_t bmax, char *vers
     if (data) CFRelease(data);
     return build[0] ? 0 : -1;
 }
+
+// The names of the snapshots of the volume mounted at `path`, one a line.
+// 0, or the system's error number.
+static int snapshots_of(const char *path, char *names, size_t max) {
+    int fdir = open(path, O_RDONLY | O_DIRECTORY), count, err = 0;
+    size_t n = 0;
+    names[0] = 0;
+    if (fdir < 0) return errno;
+    struct attrlist al = {0};
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME;
+    static char raw[16384];
+    while ((count = fs_snapshot_list(fdir, &al, raw, sizeof raw, 0)) > 0) {
+        const char *p = raw;
+        for (int i = 0; i < count; i++) {
+            uint32_t len;
+            memcpy(&len, p, 4);
+            const char *ref = p + 4 + sizeof(attribute_set_t);
+            attrreference_t ar;
+            memcpy(&ar, ref, sizeof ar);
+            const char *nm = ref + ar.attr_dataoffset;
+            if (n + 300 < max) n += (size_t)snprintf(names + n, max - n, "%s\n", nm);
+            p += len;
+        }
+    }
+    if (count < 0) err = errno;
+    close(fdir);
+    return err;
+}
 #endif
 
 #if !defined(ORCHARD_TEST) && !defined(ORCHARD_SLOT)
@@ -1461,6 +1510,134 @@ static int installed_ios(int part_index, char *build, size_t bmax, char *version
     if (found) say("installed: iOS %s (%s), as Preboot says", version, build);
     else say("installed: no volume told which iOS it holds");
     return found ? 0 : -1;
+}
+
+// ---- the system snapshot --------------------------------------------------
+//
+// A restore of iOS 12 to 14 leaves a snapshot of the system volume
+// (com.apple.os.update-<hash>; checkra1n renames it orig-fs). Its blocks
+// stay where the restore wrote them, the volumes' first metadata at the
+// container's end among them, and APFS shrinks past no block a snapshot
+// owns: its minimum is then nearly the whole container (126.3 of 128 GB on
+// an iPhone 6 Plus with 7 GB used, iOS 12.5.8, 2026-12-21, tools#399).
+// Under a running iOS the kernel refuses to remove the snapshot iOS runs
+// from; here the system volume is only a disk. iOS then starts from the
+// volume itself, as it does once checkra1n renamed the snapshot. From iOS
+// 15 on the system volume is sealed and iOS starts from its snapshot
+// alone: there it is never offered.
+
+static struct {
+    int asked, present, index;
+    uint64_t count;
+    char dev[32], name[256];
+} held;
+
+// How many snapshots the container's volume `index` has, as the disk says
+// now; -1 where it can't be read.
+static long long snapshots_on_disk(int index) {
+    static layout l;
+    static disk_volume d[32];
+    if (inspect(&l, 0)) return -1;
+    int nd = disk_volumes(d, 32);
+    for (int i = 0; i < nd; i++) if (d[i].index == index) return (long long)d[i].snapshots;
+    return -1;
+}
+
+// Finds the system volume's snapshot, once a connection (again after a
+// removal), and writes what the layout reports of it. The system volume is
+// mounted read-only for the moment it is read; no key is needed for it.
+static void system_snapshot(int part_index) {
+    if (held.asked) return;
+    memset(&held, 0, sizeof held);
+    held.asked = 1;
+    snapshot_json[0] = 0;
+    static apfs_volume v[24];
+    static disk_volume d[32];
+    int n = list_volumes(part_index, v, 24, 0), nd = disk_volumes(d, 32);
+    const apfs_volume *xart = volume_of(v, n, "xART"), *data = volume_of(v, n, "Data"), *user = volume_of(v, n, "User"),
+                      *preboot = volume_of(v, n, "Preboot");
+    char at[64], build[32] = "", version[32] = "";
+    snprintf(at, sizeof at, "%s/mnt1", base);
+    // What a stopped split left mounted there.
+    unmount(at, 0);
+    for (int i = 0; i < n; i++) {
+        // Never a volume that needs a key: its mount waits for the Secure Enclave.
+        if (!v[i].ours || v[i].index < 0 || &v[i] == data || &v[i] == user || &v[i] == xart || &v[i] == preboot) continue;
+        if (v[i].role[0] && strcasecmp(v[i].role, "System")) continue;
+        uint64_t count = 0;
+        for (int j = 0; j < nd; j++) if (d[j].index == v[i].index) count = d[j].snapshots;
+        if (!count || mount_at(v[i].dev, at, 1)) continue;
+        static char names[4096];
+        int is_system = !system_version(at, build, sizeof build, version, sizeof version);
+        int err = is_system ? snapshots_of(at, names, sizeof names) : 0;
+        if (unmount(at, 0)) say("unmount %s: %s", at, strerror(errno));
+        if (!is_system) continue;
+        if (err) { say("the system volume %s has %llu snapshots; their names: %s", v[i].dev, (unsigned long long)count, strerror(err)); return; }
+        int major = atoi(version);
+        if (major < 12 || major > 14) {
+            say("the system volume %s has %llu snapshots; iOS %s starts from its snapshot, so nothing is offered", v[i].dev, (unsigned long long)count, version);
+            return;
+        }
+        for (char *name = strtok(names, "\n"); name; name = strtok(NULL, "\n")) {
+            say("the system volume %s (iOS %s) has the snapshot %s", v[i].dev, version, name);
+            if (!held.present && (!strncmp(name, "com.apple.os.update-", 20) || !strcmp(name, "orig-fs"))) {
+                held.present = 1;
+                held.index = v[i].index;
+                held.count = count;
+                strlcpy(held.dev, v[i].dev, sizeof held.dev);
+                strlcpy(held.name, name, sizeof held.name);
+            }
+        }
+        if (held.present) {
+            buf j = {0};
+            puts_(&j, "{\"name\":");
+            putstr(&j, held.name, strlen(held.name));
+            puts_(&j, ",\"present\":true,\"removable\":true,\"mountedAsSystem\":false}");
+            if (j.n < sizeof snapshot_json) {
+                memcpy(snapshot_json, j.p, j.n);
+                snapshot_json[j.n] = 0;
+            }
+            free(j.p);
+        }
+        return;
+    }
+}
+
+// Removes the system snapshot `name`: the system volume mounted for
+// writing, the snapshot deleted, and the volume kept mounted until the disk
+// no longer counts it. The delete only sets the snapshot aside; APFS lets
+// its blocks go in the background, and only while the volume is mounted
+// (about 30 s on the iPhone 6 Plus; unmounted at once, the next shrink was
+// refused as before). 0, or why not in `why`. It can't be undone.
+static int remove_system_snapshot(const char *name, char *why, size_t max) {
+    if (!held.present || strcmp(name, held.name)) { snprintf(why, max, "Storage changed."); return -1; }
+    char at[64];
+    snprintf(at, sizeof at, "%s/mnt1", base);
+    unmount(at, 0);
+    if (mount_at(held.dev, at, 0)) { snprintf(why, max, "The system volume did not mount for writing, so its snapshot stays."); return -1; }
+    int fdir = open(at, O_RDONLY | O_DIRECTORY);
+    int status = fdir < 0 ? errno : fs_snapshot_delete(fdir, name, 0) ? errno : 0;
+    if (fdir >= 0) close(fdir);
+    say("fs_snapshot_delete(%s, %s): %d (%s)", at, name, status, status ? strerror(status) : "ok");
+    if (status) {
+        if (unmount(at, 0)) say("unmount %s: %s", at, strerror(errno));
+        snprintf(why, max, "iOS's APFS did not remove the system snapshot (system error %d: %s).", status, strerror(status));
+        return -1;
+    }
+    long long left = -1;
+    int waited = 0;
+    for (; waited < 90; waited += 2) {
+        sleep(2);
+        sync();
+        left = snapshots_on_disk(held.index);
+        if (left >= 0 && (uint64_t)left < held.count) break;
+    }
+    if (left >= 0 && (uint64_t)left < held.count) say("the disk counts %lld snapshots of the system volume after %d s (%llu before)", left, waited + 2, (unsigned long long)held.count);
+    else say("the disk still counts %lld snapshots of the system volume after %d s; going on", left, waited);
+    if (unmount(at, 0)) say("unmount %s: %s", at, strerror(errno));
+    sync();
+    held.asked = 0;
+    return 0;
 }
 
 #endif
@@ -1956,13 +2133,38 @@ static void serve(int fd) {
                 answer(fd, &b);
             }
 #endif
-        } else if (!strcmp(name, "snapshot")) {
+        } else if (!strcmp(name, "snapshot") || !strcmp(name, "remove_snapshot")) {
             static layout l;
             // APFS answers no question about the minimum while it resizes.
             char current[256] = "";
             operation_read("json", current, sizeof current);
-            inspect(&l, !strstr(current, "\"status\":\"running\""));
-            if (l.issue[0]) {
+            int running = strstr(current, "\"status\":\"running\"") != NULL, removed = 0;
+            inspect(&l, !running);
+#if !defined(ORCHARD_TEST) && !defined(ORCHARD_SLOT)
+            // Nothing is mounted while APFS resizes.
+            if (!l.issue[0] && !running) system_snapshot(l.parts[l.apfs].index);
+            // {"remove_snapshot": {"name": "…", "revision": "…"}}: removes
+            // the system snapshot the layout reported, then answers the
+            // storage as it is without it.
+            if (!strcmp(name, "remove_snapshot") && !l.issue[0]) {
+                char snap[256] = "", revision[96] = "", why[256] = "";
+                if (running) fail(fd, "The storage is being resized.");
+                else if (text(line, "name", snap, sizeof snap) || text(line, "revision", revision, sizeof revision) || strcmp(revision, l.revision)) fail(fd, "Storage changed.");
+                else if (remove_system_snapshot(snap, why, sizeof why)) fail(fd, why);
+                else {
+                    removed = 1;
+                    inspect(&l, 1);
+                    if (!l.issue[0]) system_snapshot(l.parts[l.apfs].index);
+                    say("APFS minimum without the snapshot: %lld bytes", (long long)l.minimum);
+                }
+            }
+#endif
+            if (!strcmp(name, "remove_snapshot") && !removed) {
+                if (l.issue[0]) fail(fd, l.issue);
+#if defined(ORCHARD_TEST) || defined(ORCHARD_SLOT)
+                else fail(fd, "This program removes no snapshot.");
+#endif
+            } else if (l.issue[0]) {
                 say("layout: %s", l.issue);
                 fail(fd, l.issue);
             } else {
@@ -2175,7 +2377,7 @@ static void serve(int fd) {
             long long bytes = number(line, "bytes", -1);
             if (inspect(&l, 1)) fail(fd, l.issue);
             else if (bytes <= 0 || bytes % 4096 || bytes > l.capacity) fail(fd, "resize takes bytes: a multiple of 4096, at most the container's size");
-            else if (l.minimum > 0 && bytes < l.minimum) fail(fd, "below APFS's minimum size");
+            else if (l.minimum > 0 && bytes < l.minimum && !number(line, "below_minimum", 0)) fail(fd, "below APFS's minimum size");
             else {
                 char bsd[32];
                 snprintf(bsd, sizeof bsd, "%ss%d", disk, l.parts[l.apfs].index);
@@ -2189,6 +2391,38 @@ static void serve(int fd) {
                 inspect(&after, 0);
                 putf(&b, "{\"ok\":{\"status\":%d,\"before\":%lld,\"after\":%lld,\"allocated\":%lld}}", status, (long long)l.capacity,
                      (long long)after.capacity, (long long)after.allocated);
+                answer(fd, &b);
+            }
+        } else if (!strcmp(name, "snapshots")) {
+            // {"snapshots": {"path": "/mnt4"}}: the snapshots of the volume
+            // mounted there (fs_snapshot_list), one name a line. Reads only.
+            char path[512] = "";
+            static char names[16384];
+            if (text(line, "path", path, sizeof path)) fail(fd, "no such mounted volume");
+            else {
+                int err = snapshots_of(path, names, sizeof names);
+                say("snapshots of %s: %s", path, err ? strerror(err) : "listed");
+                if (err) fail(fd, strerror(err));
+                else {
+                    puts_(&b, "{\"ok\":{\"text\":");
+                    putstr(&b, names, strlen(names));
+                    puts_(&b, "}}");
+                    answer(fd, &b);
+                }
+            }
+        } else if (!strcmp(name, "snapshot_delete")) {
+            // {"snapshot_delete": {"path": "/mnt4", "name": "..."}}: removes
+            // one snapshot of the volume mounted (read-write) there. Can't be
+            // undone. The test build for OrchardLinux/tools#399 (iOS 12).
+            char path[512] = "", snap[256] = "";
+            int fdir = (text(line, "path", path, sizeof path) || text(line, "name", snap, sizeof snap) || !snap[0] || strchr(snap, '/'))
+                           ? -1 : open(path, O_RDONLY | O_DIRECTORY);
+            if (fdir < 0) fail(fd, "snapshot_delete takes the path of a mounted volume and a snapshot name");
+            else {
+                int status = fs_snapshot_delete(fdir, snap, 0) ? errno : 0;
+                close(fdir);
+                say("fs_snapshot_delete(%s, %s): %d (%s)", path, snap, status, status ? strerror(status) : "ok");
+                putf(&b, "{\"ok\":{\"status\":%d}}", status);
                 answer(fd, &b);
             }
 #endif

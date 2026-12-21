@@ -13,6 +13,17 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- The resize from Apple's restore ramdisk (experimental) removes the
+  system snapshot a restore of iOS 12 to 14 leaves, where you agree to it.
+  iOS can't shrink past that snapshot: a freshly restored iPhone 6 Plus
+  with 7 of 128 GB used could give up only 2 GB. `orchard resize
+  --ramdisk` and the installer's split screen now show the snapshot and
+  offer its removal (`--remove-snapshot` answers it); it goes at once,
+  with no restart, and iOS starts without it afterwards. Found and worked
+  out by ricktav on that iPhone. `orchard resize --ramdisk` can also use
+  a ramdisk that `orchard run --apple-ramdisk` started, and the ramdisk
+  shell's `prepare` no longer hangs on iOS 12.
+
 - Installing on an iPhone SE copies the phone's own modem files from iOS
   (its baseband ticket, the modem images signed for its iOS, its EFS and
   calibration) into the new system, before anything on the disk changes,

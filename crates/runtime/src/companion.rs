@@ -1074,6 +1074,29 @@ mod tests {
         assert_eq!(orchard_flow::snapshot_title(&l), "A system snapshot holds at least 2 GB");
     }
 
+    /// The ramdisk program's report (ricktav's iPhone 6 Plus, 128 GB, iOS
+    /// 12.5.8, 21 December 2026, tools#399): the restore's snapshot holds
+    /// APFS's minimum at nearly the whole container. iOS isn't running, so
+    /// it goes at once; the program counts no blocks, so no number is named.
+    #[test]
+    fn the_ramdisk_reports_the_restores_snapshot_as_removable() {
+        let mut raw = snapshot();
+        let layout = &mut raw["layout"];
+        layout["lastUsableLBA"] = json!(31_249_994);
+        layout["partitions"] = json!([
+            {"id": "B", "name": "Container", "bsdName": "disk0s1", "kind": "apfs", "firstLBA": 6, "lastLBA": 31_249_994, "typeGUID": "x", "contents": "APFS"}
+        ]);
+        layout["containerBytes"] = json!(127_999_954_944u64);
+        layout["allocatedBytes"] = json!(7_652_753_408u64);
+        layout["minimumContainerBytes"] = json!(126_324_047_872u64);
+        layout["systemSnapshot"] = json!({"name": "com.apple.os.update-0123", "present": true, "removable": true, "mountedAsSystem": false});
+        let l = parse(raw).layout.flow_layout();
+        let snap = l.snapshot.clone().expect("reported");
+        assert_eq!((snap.name.as_str(), snap.removable, snap.runs_from, snap.frees_gb), ("com.apple.os.update-0123", true, false, None));
+        assert_eq!(l.snapshot_offer().map(|(_, o)| o), Some(orchard_flow::SnapshotOffer::Remove));
+        assert_eq!(orchard_flow::snapshot_title(&l), "A system snapshot holds space");
+    }
+
     #[test]
     fn after_removal_the_split_uses_the_newly_reported_minimum() {
         // The engine rescans after the removal: the snapshot is gone and APFS
