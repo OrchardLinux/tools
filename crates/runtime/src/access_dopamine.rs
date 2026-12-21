@@ -608,10 +608,12 @@ pub fn device() -> Result<String> {
     }
 }
 
-/// xtool 2.0.0-beta.2, which signs with an Apple ID and installs: the
-/// sizes and checksums resize-apfs's `scripts/tools.py` pins. The beta has
-/// the fixes that signing again every 7 days runs into.
-const XTOOL: &str = "https://github.com/xtool-org/xtool/releases/download/2.0.0-beta.2";
+/// xtool 2.0.0-beta.5, which signs with an Apple ID and installs, with
+/// the sizes and checksums of its release files. The beta has the fixes
+/// that signing again every 7 days runs into. Before this one, the sign-in
+/// stopped at the device token (`xtool ds anisette`: "Key 'X-Apple-I-MD-M'
+/// not found", 2.0.0-beta.2 on 2026-12-21; this one fetches it).
+const XTOOL: &str = "https://github.com/xtool-org/xtool/releases/download/2.0.0-beta.5";
 
 struct Xtool {
     asset: &'static str,
@@ -624,13 +626,13 @@ struct Xtool {
 
 fn xtool_pin() -> Option<Xtool> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "aarch64") => Some(Xtool { asset: "xtool-aarch64.AppImage", bytes: 65_292_808, sha256: "954da46b983f87596bf8500365b2b5458b27d5394f95c6ec579423bb690ec910", member: None }),
-        ("linux", "x86_64") => Some(Xtool { asset: "xtool-x86_64.AppImage", bytes: 67_795_448, sha256: "512fce299d48b0c59e7bd32787a07ecd018d61a529ed17757b9019d709a667fd", member: None }),
+        ("linux", "aarch64") => Some(Xtool { asset: "xtool-aarch64.AppImage", bytes: 97_360_392, sha256: "7078c51d8e55fc42df406609608a69cd7f6099c485adfd1d6292122d331bca11", member: None }),
+        ("linux", "x86_64") => Some(Xtool { asset: "xtool-x86_64.AppImage", bytes: 101_804_536, sha256: "40f3e09574912254486c3f27456618409e7cb305b1997e59ddbe09b4f42f14b9", member: None }),
         ("macos", _) => Some(Xtool {
             asset: "xtool.app.zip",
-            bytes: 46_999_993,
-            sha256: "93e780e4b4f96ba6d48b365bdfe9ae501f111f5dbb751a0d34b9e1317f5428db",
-            member: Some(("xtool.app/Contents/MacOS/xtool", "ebc400c1479accdd33da9f1905e11d0caaf400d0c087160ce916e4f243b06020")),
+            bytes: 55_738_916,
+            sha256: "f3397d46080faf83c4b034e41ce271775c8de60162cc7f7c45ec7f7b71db231e",
+            member: Some(("xtool.app/Contents/MacOS/xtool", "ef0eaaf8e5e87c92140594cad6521e17286212ffa5729300d8f958c10ef1a07d")),
         }),
         _ => None,
     }
@@ -1353,7 +1355,7 @@ mod tests {
     }
 
     /// The pinned xtool app, unpacked as Orchard does, is the one its
-    /// developer signed and notarized. Needs the 47 MB package: run with
+    /// developer signed and notarized. Needs the 56 MB package: run with
     /// ORCHARD_XTOOL_ZIP=<path to xtool.app.zip>.
     #[test]
     #[cfg(target_os = "macos")]

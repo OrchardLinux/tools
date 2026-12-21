@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Signing in with an Apple ID works again where Orchard signs with xtool
+  (`--access dopamine` on Linux, with `--xtool`, and `--access amethyst`):
+  it stopped with "Key 'X-Apple-I-MD-M' not found" before asking Apple.
+  Orchard now uses xtool 2.0.0-beta.5.
 - Logs say which device they are about. A run's log takes the device's
   board into its file name (`…-resize-d201.log`, `…-cli-j71b.log`) and
   names the device, its mode and its USB port in its first lines, and the
