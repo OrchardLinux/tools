@@ -326,10 +326,32 @@ impl Executor {
                 let board = need_board()?;
                 let out = self.firmware_dir(board);
                 // Recipes read Apple's IPSWs: another maker's board without
-                // one has no firmware files to install.
+                // one has the firmware its mediatek.toml names from its
+                // maker's update, or none.
                 let described = orchard_boards::catalog::Catalog::open(&self.data()?)?.board(board)?;
                 if described.maker != "apple" && described.recipe(orchard_boards::catalog::Kind::Peripheral).is_err() {
-                    return std::fs::create_dir_all(&out).map_err(Error::from);
+                    let update = match described.mediatek() {
+                        Ok(data) => data.firmware,
+                        Err(e) if e.code == Code::NotFound => None,
+                        Err(e) => return Err(e),
+                    };
+                    let files = match update {
+                        Some(update) => {
+                            let store = orchard_cache::store::Store::open(Some(&self.cache))?;
+                            let mut say = |step: &str| eprintln!("fetch firmware: {step}");
+                            crate::mediatek::firmware(&store, &update, &mut say)?
+                        }
+                        None => Vec::new(),
+                    };
+                    std::fs::create_dir_all(&out)?;
+                    for (destination, bytes) in files {
+                        let path = out.join(destination);
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&path, bytes)?;
+                    }
+                    return Ok(());
                 }
                 // Every file the board's recipe names, or none: a step this
                 // version lacks ends the install with what is missing,

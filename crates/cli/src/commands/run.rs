@@ -858,16 +858,24 @@ fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file
         None => wanted(args, None)?,
     }
     .ok_or_else(|| invalid("this route boots a Linux: give --kernel, --dtb and --initramfs, or a built project"))?;
-    if wanted.firmware {
-        return Err(invalid("--firmware packs Apple peripheral firmware; this board has none"));
-    }
     let kernel = read(&wanted.kernel)?;
     let named = wanted.dtbs.iter().find(|path| path.file_stem().and_then(|s| s.to_str()) == board.dtb.as_deref());
     let dtb = match (named, wanted.dtbs.as_slice()) {
         (Some(path), _) | (None, [path]) => read(path)?,
         _ => return Err(invalid("none of the device trees is named as the board's; give its --dtb alone")),
     };
-    let initramfs = read(&wanted.initramfs)?;
+    let mut initramfs = read(&wanted.initramfs)?;
+    // The board's firmware from its maker's update, as a second initramfs
+    // archive, as for Apple's boards.
+    if wanted.firmware {
+        let update = board.mediatek()?.firmware.ok_or_else(|| invalid("--firmware: the board's data names no firmware in its maker's update"))?;
+        say("Preparing the board's peripheral firmware");
+        let mut said = |line: &str| say(line);
+        let files = orchard_runtime::mediatek::firmware(store, &update, &mut said)?;
+        let files: Vec<_> = files.iter().map(|(path, data)| cpio::File { path, data }).collect();
+        initramfs.resize(initramfs.len().next_multiple_of(4), 0);
+        initramfs.extend_from_slice(&cpio::write(&files)?);
+    }
 
     let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode) };
     let mut session = Session::start(Host, &selector, None)?;

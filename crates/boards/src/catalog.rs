@@ -122,6 +122,35 @@ pub struct Mediatek {
     pub preloader: Preloader,
     #[serde(default, rename = "patch")]
     pub patches: Vec<Patch>,
+    /// Firmware for the board's peripherals, from the maker's update too.
+    #[serde(default)]
+    pub firmware: Option<UpdateFirmware>,
+}
+
+/// Firmware for the board's peripherals in its maker's update file: files
+/// at known places in one member, as that member inflates (an Android
+/// update's system image, whose files lie whole in it).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateFirmware {
+    pub url: String,
+    pub size: u64,
+    pub member: String,
+    #[serde(rename = "file")]
+    pub files: Vec<UpdateFile>,
+}
+
+/// One firmware file: `bytes` bytes at `offset` in the inflated member,
+/// installed at `destination` below the firmware root (`lib/firmware/…`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateFile {
+    pub destination: String,
+    /// Where the maker's own system keeps the file; for people.
+    pub from: String,
+    pub offset: u64,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 /// The board's own preloader: a member of its maker's update file, read
@@ -620,6 +649,12 @@ impl Board {
         let data: Mediatek = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
         if data.schema != 1 {
             return Err(Error::new(Code::Format, format!("schema {} is newer than this orchard reads", data.schema)).context(path.display()));
+        }
+        for file in data.firmware.iter().flat_map(|f| &f.files) {
+            let safe = file.destination.strip_prefix("lib/firmware/").is_some_and(|rest| !rest.is_empty() && rest.split('/').all(|p| !p.is_empty() && p != "." && p != ".."));
+            if !safe || file.bytes == 0 || file.offset.checked_add(file.bytes).is_none() {
+                return Err(Error::new(Code::Format, format!("firmware file {} is no file below lib/firmware", file.destination)).context(path.display()));
+            }
         }
         Ok(data)
     }

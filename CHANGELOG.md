@@ -18,7 +18,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   root: the boot ROM is unlocked, Amazon's own preloader (read from Amazon's
   update, checked and cached) is started from RAM and takes the kernel, its
   device tree and initramfs (the `mediatek-brom` route). A stick that waits
-  in its preloader from an earlier start goes on from there.
+  in its preloader from an earlier start goes on from there. Its Wi-Fi and
+  Bluetooth firmware comes from Amazon's update too (the board data's
+  `[firmware]`, read once and cached): an install puts it into the system,
+  and `orchard run --device tank --firmware` adds it to a RAM boot.
 - `orchard install --disk` and `orchard launch --disk` take the Fire TV
   Stick (2nd generation) too: the install makes a disk file with Linux
   installed for this stick, and the launch starts it with that disk served

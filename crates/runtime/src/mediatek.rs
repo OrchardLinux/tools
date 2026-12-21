@@ -11,9 +11,10 @@
 //!
 //! The preloader is the board maker's, read from their update file with
 //! ranges (`mediatek.toml` beside the board's `device.toml`); orchard ships
-//! none. Linux follows as one package at [`PACKAGE`]: a stub that puts the
+//! none. The board's peripheral firmware comes from the same update
+//! ([`firmware`]). Linux follows as one package at [`PACKAGE`]: a stub that puts the
 //! device tree and the initramfs in place and enters the zImage.
-use orchard_boards::catalog::{Brom, Mediatek, Preloader};
+use orchard_boards::catalog::{Brom, Mediatek, Preloader, UpdateFirmware};
 use orchard_boards::data::archive::Archive;
 use orchard_cache::http::Http;
 use orchard_cache::store::{sha256, Key, Store};
@@ -139,6 +140,79 @@ pub fn preloader(store: &Store, p: &Preloader) -> Result<Vec<u8>> {
     }
     store.put(&key, &member)?;
     Ok(member)
+}
+
+/// The board's peripheral firmware from its maker's update, as
+/// (destination, bytes): each file from the cache by its SHA-256, the
+/// missing ones read in one pass over their member, inflated only as far
+/// as the last of them needs. Nothing of the member is kept but the files.
+pub fn firmware(store: &Store, update: &UpdateFirmware, say: &mut dyn FnMut(&str)) -> Result<Vec<(String, Vec<u8>)>> {
+    let key = |sha: &str| Key::Sha256(sha.to_ascii_lowercase());
+    let mut found = update.files.iter().map(|file| store.get(&key(&file.sha256))).collect::<Result<Vec<_>>>()?;
+    let missing: Vec<usize> = (0..found.len()).filter(|&i| found[i].is_none()).collect();
+    if !missing.is_empty() {
+        say("Getting the board's peripheral firmware from its maker's update");
+        let mut pick = Pick::new(missing.iter().map(|&i| (update.files[i].offset, update.files[i].bytes)));
+        let read = Http::new(&update.url, update.size, Duration::from_secs(60)).and_then(Archive::open).and_then(|mut archive| archive.copy(&update.member, &mut pick));
+        // Stopped by `pick` once it has every file: the rest of the
+        // member is neither fetched nor checked; the files' hashes are.
+        let picked = pick.done().ok_or_else(|| match read {
+            Err(e) => e,
+            Ok(_) => Error::new(Code::Format, "the member ends before the firmware files"),
+        });
+        for (&i, bytes) in missing.iter().zip(picked.context(&update.url)?) {
+            let file = &update.files[i];
+            if sha256(&bytes) != file.sha256.to_ascii_lowercase() {
+                return Err(Error::new(Code::Format, format!("{} in the update file is not the one the board data names", file.from)).context(&update.url));
+            }
+            store.put(&key(&file.sha256), &bytes)?;
+            found[i] = Some(bytes);
+        }
+    }
+    Ok(update.files.iter().zip(found).map(|(file, bytes)| (file.destination.clone(), bytes.expect("every file found"))).collect())
+}
+
+/// A writer that keeps byte ranges of what is written through it, and
+/// stops the writing once it has them all.
+struct Pick {
+    at: u64,
+    wanted: Vec<(u64, u64, Vec<u8>)>,
+}
+
+impl Pick {
+    fn new(ranges: impl Iterator<Item = (u64, u64)>) -> Pick {
+        Pick { at: 0, wanted: ranges.map(|(offset, bytes)| (offset, bytes, Vec::new())).collect() }
+    }
+
+    fn complete(&self) -> bool {
+        self.wanted.iter().all(|(_, bytes, data)| data.len() as u64 == *bytes)
+    }
+
+    /// The ranges' bytes, in their order, once every one is whole.
+    fn done(self) -> Option<Vec<Vec<u8>>> {
+        self.complete().then(|| self.wanted.into_iter().map(|(_, _, data)| data).collect())
+    }
+}
+
+impl std::io::Write for Pick {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.complete() {
+            return Err(std::io::Error::other("every firmware file is read"));
+        }
+        let (start, stop) = (self.at, self.at + buf.len() as u64);
+        for (offset, bytes, data) in &mut self.wanted {
+            let (from, to) = ((*offset).max(start), (*offset + *bytes).min(stop));
+            if from < to {
+                data.extend_from_slice(&buf[(from - start) as usize..(to - start) as usize]);
+            }
+        }
+        self.at = stop;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Linux as the preloader is sent it: the stub, its header, the zImage, the
@@ -369,7 +443,7 @@ mod tests {
 
     fn data(patches: Vec<Patch>) -> Mediatek {
         let preloader = Preloader { url: String::new(), size: 0, member: String::new(), sha256: String::new(), offset: 0x10, length: 0x400, load: 0x200d00, entry: 0x201000 };
-        Mediatek { schema: 1, preloader, patches }
+        Mediatek { schema: 1, preloader, patches, firmware: None }
     }
 
     #[test]
@@ -435,5 +509,19 @@ mod tests {
         assert_eq!(property("bootargs"), b"console=ttyS0\0");
         assert_eq!(&package[word(0x10c)..word(0x10c) + 0x10], &initramfs[..]);
         assert_eq!(word(0x110), 0x10);
+    }
+
+    #[test]
+    fn pick_keeps_the_ranges_and_stops_once_it_has_them() {
+        use std::io::Write;
+        let mut pick = Pick::new([(3u64, 4u64), (9, 2)].into_iter());
+        pick.write_all(b"0123").unwrap();
+        pick.write_all(b"456789").unwrap();
+        pick.write_all(b"ab").unwrap();
+        assert!(pick.write_all(b"cd").is_err(), "stops once complete");
+        assert_eq!(pick.done().unwrap(), vec![b"3456".to_vec(), b"9a".to_vec()]);
+        let mut short = Pick::new([(3u64, 4u64)].into_iter());
+        short.write_all(b"0123").unwrap();
+        assert!(short.done().is_none());
     }
 }
