@@ -251,6 +251,106 @@ fn send_linux(session: &mut Session<Host>, package: &[u8], say: &mut dyn FnMut(&
     Ok(())
 }
 
+/// Linux to boot: the kernel (a zImage), the board's device tree, the
+/// initramfs and the command line.
+pub struct Linux<'a> {
+    pub kernel: &'a [u8],
+    pub tree: &'a [u8],
+    pub initramfs: &'a [u8],
+    pub bootargs: Option<&'a str>,
+}
+
+/// Starts `linux` on the session's device, a `board` in MediaTek's download
+/// mode: everything a start needs from the board data and the cache.
+pub fn boot(catalog: &orchard_boards::catalog::Catalog, store: &Store, board: &str, session: &mut Session<Host>, linux: &Linux, say: &mut dyn FnMut(&str)) -> Result<()> {
+    if linux.kernel.get(0x24..0x28) != Some(&0x016f_2818u32.to_le_bytes()[..]) {
+        return Err(Error::new(Code::Format, "the kernel is no 32-bit ARM zImage"));
+    }
+    let board = catalog.board(board)?;
+    let chip = catalog.board_chip(&board)?;
+    let brom = chip.brom.as_ref().ok_or_else(|| Error::new(Code::Unsupported, format!("{} is no MediaTek board the mediatek-brom route knows", board.name)))?;
+    let package = package(linux.kernel, linux.tree, linux.initramfs, linux.bootargs)?;
+    let data = board.mediatek()?;
+    say("Getting the board's preloader from its maker's update");
+    let member = preloader(store, &data.preloader)?;
+    let (base, blob) = blob(brom, &data, &member)?;
+    start(session, board.chip, brom, (base, &blob), &package, say)
+}
+
+/// What a device in MediaTek's download mode says of itself when asked: its
+/// chip's hardware code and the id of the unit, made from its ME_ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    pub chip: u32,
+    pub id: String,
+}
+
+/// The units asked this run, by USB port and address: a boot ROM is asked
+/// once each time it enumerates; the preloader it starts keeps its id.
+static UNITS: std::sync::Mutex<Vec<(String, u8, Unit)>> = std::sync::Mutex::new(Vec::new());
+
+/// The unit of a device in the boot ROM's download mode or its preloader.
+/// The boot ROM shows nothing of itself on USB: it is asked (a handshake,
+/// GET_HW_CODE and GET_ME_ID, which it answers locked as unlocked). None for
+/// a device that can't be asked (another program has it) or other modes.
+pub fn unit(device: &orchard_usb::Device) -> Option<Unit> {
+    let mut units = UNITS.lock().expect("units lock");
+    let known = |l: &str, a: Option<u8>| units.iter().find(|(location, address, _)| location == l && a.is_none_or(|a| a == *address)).map(|(_, _, unit)| unit.clone());
+    match device.mode {
+        Mode::Brom => {
+            if let Some(unit) = known(&device.location, Some(device.address)) {
+                return Some(unit);
+            }
+            let unit = ask(device).ok()?;
+            units.retain(|(location, _, _)| *location != device.location);
+            units.push((device.location.clone(), device.address, unit.clone()));
+            Some(unit)
+        }
+        // Started from the boot ROM at that port.
+        Mode::Preloader => known(&device.location, None),
+        _ => None,
+    }
+}
+
+fn ask(device: &orchard_usb::Device) -> std::result::Result<Unit, orchard_usb::Error> {
+    let mut rom = Download::open(device)?;
+    rom.handshake(Duration::from_secs(3))?;
+    let chip = u32::from(rom.hw_code(Duration::from_secs(2))?);
+    let me_id = rom.me_id(Duration::from_secs(2))?;
+    Ok(Unit { chip, id: id_of(&me_id) })
+}
+
+/// The id a unit goes by in place of an ECID (hexadecimal, as the install
+/// system reports it back): made from its ME_ID, which itself is never
+/// shown, as an Orchard system's id is made from a serial number.
+pub fn id_of(me_id: &[u8]) -> String {
+    let text: String = me_id.iter().map(|b| format!("{b:02x}")).collect();
+    let digest = sha256(format!("orchard-mediatek-{text}").as_bytes());
+    let value = u64::from_str_radix(&digest[..12], 16).expect("hexadecimal") | 1 << 47;
+    format!("{value:x}")
+}
+
+/// The boards of the data on the chip with hardware code `chip` whose chip
+/// has a boot ROM route: a boot ROM tells chips apart, not boards.
+pub fn boards(catalog: &orchard_boards::catalog::Catalog, chip: u32) -> Vec<orchard_boards::catalog::Board> {
+    let names = catalog.boards().unwrap_or_default();
+    names
+        .into_iter()
+        .filter_map(|name| catalog.board(&name).ok())
+        .filter(|board| board.chip == chip && catalog.board_chip(board).is_ok_and(|c| c.brom.is_some()))
+        .collect()
+}
+
+/// A session on the device in MediaTek's download mode that goes by `id`.
+pub fn session_for(id: &str) -> Result<Option<Session<Host>>> {
+    let listed = orchard_usb::list().map_err(usb::error)?;
+    let Some(device) = listed.into_iter().find(|d| matches!(d.mode, Mode::Brom | Mode::Preloader) && unit(d).is_some_and(|u| u.id == id)) else {
+        return Ok(None);
+    };
+    let selector = orchard_device::select::Selector { ecid: None, location: Some(device.location), mode: None };
+    Session::start(Host, &selector, None).map(Some)
+}
+
 fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
@@ -270,6 +370,18 @@ mod tests {
     fn data(patches: Vec<Patch>) -> Mediatek {
         let preloader = Preloader { url: String::new(), size: 0, member: String::new(), sha256: String::new(), offset: 0x10, length: 0x400, load: 0x200d00, entry: 0x201000 };
         Mediatek { schema: 1, preloader, patches }
+    }
+
+    #[test]
+    fn the_id_is_hex_without_leading_zeros_and_hides_the_me_id() {
+        let me_id = [0x12u8; 16];
+        let one = id_of(&me_id);
+        assert_eq!(one.len(), 12);
+        assert!(u64::from_str_radix(&one, 16).is_ok());
+        assert_eq!(orchard_usb::ecid_key(&one), one);
+        assert_eq!(one, id_of(&me_id));
+        assert_ne!(one, id_of(&[0x13u8; 16]));
+        assert!(!one.contains("1212"));
     }
 
     #[test]

@@ -11,6 +11,12 @@ use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, Out, Recipient};
 use nusb::MaybeFuture;
 use std::time::{Duration, Instant};
 
+/// How long a device gets to set a function up again after the reset that
+/// starts a session (SET_INTERFACE) before the first message: on MediaTek's
+/// MUSB a message sent within 20 ms of it was lost every time, one 50 ms
+/// later never (Fire TV Stick, 2026-12-21). Five times that.
+pub(crate) const AFTER_RESET: Duration = Duration::from_millis(250);
+
 /// Who a control request is addressed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {

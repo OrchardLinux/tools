@@ -644,6 +644,7 @@ mod usb_link {
         // Selecting alternate setting 0 starts a fresh session on the device:
         // anything half-sent before is dropped (install-protocol.md, Sessions).
         interface.set_alt_setting(0).wait()?;
+        std::thread::sleep(crate::wire::AFTER_RESET);
         let input = interface.endpoint::<Bulk, In>(ep_in)?;
         let output = interface.endpoint::<Bulk, Out>(ep_out)?;
         Ok((UsbOut(output, opened), UsbIn(input)))

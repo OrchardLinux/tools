@@ -25,12 +25,13 @@ pub fn said(bytes: &[u8]) -> bool {
 
 /// The started system on USB: an Orchard Linux system for `board`, the unit
 /// `unit` where it is known.
-fn system(board: &str, unit: Option<&str>) -> Option<orchard_usb::Device> {
+/// `names` are the board's: its own and its device tree's compatible strings.
+fn system(names: &[String], unit: Option<&str>) -> Option<orchard_usb::Device> {
     orchard_usb::list().ok()?.into_iter().find(|d| {
         d.mode == orchard_usb::Mode::Linux
             && d.system != Some(orchard_usb::System::Install)
             // The device tree's name can carry "ap" (`n42ap`); the catalog's doesn't.
-            && d.identity.board.as_deref().is_some_and(|b| b == board || b.strip_suffix("ap") == Some(board))
+            && d.identity.board.as_deref().is_some_and(|b| names.iter().any(|n| b == n || b.strip_suffix("ap") == Some(n.as_str())))
             && unit.is_none_or(|u| d.identity.unit.as_deref() == Some(u))
     })
 }
@@ -38,7 +39,7 @@ fn system(board: &str, unit: Option<&str>) -> Option<orchard_usb::Device> {
 /// Listens on the started system's serial console, in the background, and
 /// sends `SystemReady` once it says it is ready. Gives up quietly after
 /// [`listen`]: then the end screen just stays as it is.
-pub fn watch(board: String, unit: Option<String>, events: Sender<Event>) {
+pub fn watch(names: Vec<String>, unit: Option<String>, events: Sender<Event>) {
     let listen = listen();
     if listen.is_zero() {
         return;
@@ -46,7 +47,7 @@ pub fn watch(board: String, unit: Option<String>, events: Sender<Event>) {
     std::thread::spawn(move || {
         let until = Instant::now() + listen;
         while Instant::now() < until {
-            let Some(device) = system(&board, unit.as_deref()) else {
+            let Some(device) = system(&names, unit.as_deref()) else {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             };

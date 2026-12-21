@@ -510,6 +510,7 @@ mod usb_link {
         // A fresh session on the device: what was half-sent is dropped, and
         // the device sends again what it still owes.
         interface.set_alt_setting(0).wait()?;
+        std::thread::sleep(crate::wire::AFTER_RESET);
         let mut input = interface.endpoint::<Bulk, In>(ep_in)?;
         let output = interface.endpoint::<Bulk, Out>(ep_out)?;
         // The device halts its IN endpoint to end a stuck session, and

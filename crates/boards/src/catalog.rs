@@ -26,6 +26,12 @@ pub struct Board {
     /// chip file's (`[device] chip_name`): `A12Z` on the 2020 iPad Pros,
     /// whose chip is the A12X's. [`Catalog::board_chip`] applies it.
     pub chip_name: Option<String>,
+    /// The device tree's compatible strings for the board (`[device]
+    /// dt_compatible`), such as `amzn,amazon-tank`.
+    pub dt_compatible: Vec<String>,
+    /// Who made the device (`[device] maker`, `apple` when not given): the
+    /// Apple-only data (IPSW firmware recipes) is asked of Apple's devices.
+    pub maker: String,
     /// Support status: `supported` for a board Orchard builds for.
     pub status: String,
     /// Kernel platform and DTB name.
@@ -482,6 +488,24 @@ impl Catalog {
         Ok(names)
     }
 
+    /// The board a running system names: the board's own name, Apple's
+    /// target name (`n42ap`), or one of its device tree's compatible strings
+    /// (`amzn,amazon-tank`), as an install system takes it from its tree.
+    pub fn board_reported(&self, reported: &str) -> Result<Board> {
+        let name = reported.strip_prefix("apple,").unwrap_or(reported);
+        if let Ok(board) = self.board(name) {
+            return Ok(board);
+        }
+        if let Some(board) = name.strip_suffix("ap").and_then(|n| self.board(n).ok()) {
+            return Ok(board);
+        }
+        self.boards()?
+            .into_iter()
+            .filter_map(|n| self.board(&n).ok())
+            .find(|b| b.dt_compatible.iter().any(|c| c == reported))
+            .ok_or_else(|| Error::new(Code::NotFound, format!("no board of the data is named {reported}")))
+    }
+
     pub fn board(&self, name: &str) -> Result<Board> {
         let dir = self.devices.join(name);
         if name.contains(['/', '\\']) || !dir.join("device.toml").is_file() {
@@ -734,6 +758,9 @@ struct DeviceSection {
     #[serde(default)]
     apple_products: Vec<String>,
     chip_name: Option<String>,
+    #[serde(default)]
+    dt_compatible: Vec<String>,
+    maker: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -763,6 +790,8 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
         chip: file.matching.dfu.chip,
         board: file.matching.dfu.board,
         chip_name: file.device.chip_name,
+        dt_compatible: file.device.dt_compatible,
+        maker: file.device.maker.unwrap_or_else(|| "apple".into()),
         status: file.support.status,
         platform: file.kernel.platform,
         dtb: file.kernel.dtb,

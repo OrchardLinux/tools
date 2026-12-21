@@ -471,7 +471,11 @@ impl Worker {
         // A release that names a ready file: once installed and started, the
         // system says when it is ready (not a disk file: that system doesn't start).
         let ready_from = match (self.disk.is_none(), self.executor.release_for(&device.board).ok().and_then(|r| r.ready)) {
-            (true, Some(_)) => Some((device.board.clone(), usb.identity.unit.clone(), self.events.clone())),
+            (true, Some(_)) => {
+                let compatible = orchard_boards::catalog::Catalog::open(&self.executor.data()?).and_then(|c| c.board(&device.board)).map(|b| b.dt_compatible).unwrap_or_default();
+                let names = std::iter::once(device.board.clone()).chain(compatible).collect::<Vec<_>>();
+                Some((names, usb.identity.unit.clone(), self.events.clone()))
+            }
             _ => None,
         };
         session.on_event(move |e| {
@@ -504,7 +508,8 @@ impl Worker {
             let _ = events.send(event);
         });
         let info = session.info()?;
-        if !same_install_system(&info, usb, &device.id.0, &device.board) {
+        let compatible = orchard_boards::catalog::Catalog::open(&self.executor.data()?).and_then(|c| c.board(&device.board)).map(|b| b.dt_compatible).unwrap_or_default();
+        if !same_install_system(&info, usb, &device.id.0, &device.board, &compatible) {
             return Err(Fail::Other(Error::new(
                 Code::Format,
                 format!(
@@ -1179,9 +1184,10 @@ mod tests {
 
 /// The install system names its board from the device tree's first
 /// compatible string; the 32-bit boards' trees keep Apple's target name
-/// (`apple,n42ap`), the catalog the board's (`n42`).
-fn same_board(reported: &str, board: &str) -> bool {
-    reported == board || reported.strip_suffix("ap") == Some(board)
+/// (`apple,n42ap`), the catalog the board's (`n42`). Other makers' trees
+/// keep their own (`amzn,amazon-tank`), which the board's data lists.
+fn same_board(reported: &str, board: &str, compatible: &[String]) -> bool {
+    reported == board || reported.strip_suffix("ap") == Some(board) || compatible.iter().any(|c| c == reported)
 }
 
 /// New install systems name the device in the protocol. Older systems omit
@@ -1198,8 +1204,8 @@ fn same_ecid(protocol: Option<&str>, usb: Option<&str>, expected: &str) -> bool 
     }
 }
 
-fn same_install_system(info: &proto::Info, usb: &orchard_usb::Device, ecid: &str, board: &str) -> bool {
-    same_ecid(info.ecid.as_deref(), usb.identity.ecid.as_deref(), ecid) && same_board(&info.board, board)
+fn same_install_system(info: &proto::Info, usb: &orchard_usb::Device, ecid: &str, board: &str, compatible: &[String]) -> bool {
+    same_ecid(info.ecid.as_deref(), usb.identity.ecid.as_deref(), ecid) && same_board(&info.board, board, compatible)
 }
 
 #[cfg(test)]
@@ -1235,14 +1241,16 @@ mod install_system_tests {
 
     #[test]
     fn apple_target_names_are_the_board() {
-        assert!(super::same_board("n42ap", "n42"));
-        assert!(super::same_board("j71b", "j71b"));
-        assert!(!super::same_board("n41ap", "n42"));
+        assert!(super::same_board("n42ap", "n42", &[]));
+        assert!(super::same_board("j71b", "j71b", &[]));
+        assert!(!super::same_board("n41ap", "n42", &[]));
+        assert!(super::same_board("amzn,amazon-tank", "tank", &["amzn,amazon-tank".to_owned()]));
+        assert!(!super::same_board("amzn,amazon-tank", "tank", &[]));
     }
 
     #[test]
     fn protocol_ecid_names_the_device() {
-        assert!(same_install_system(&info(Some("aaaabbbbccc"), "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105"));
+        assert!(same_install_system(&info(Some("aaaabbbbccc"), "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105", &[]));
     }
 
     #[test]
@@ -1251,7 +1259,8 @@ mod install_system_tests {
             &info(None, "p105ap"),
             &usb("port-1", Some("00000AAAABBBBCCC")),
             "aaaabbbbccc",
-            "p105"
+            "p105",
+            &[]
         ));
     }
 
@@ -1261,19 +1270,21 @@ mod install_system_tests {
             &info(Some("aaaabbbbccc"), "p105ap"),
             &usb("port-1", Some("1234")),
             "aaaabbbbccc",
-            "p105"
+            "p105",
+            &[]
         ));
         assert!(!same_install_system(
             &info(Some("1234"), "p105ap"),
             &usb("port-1", Some("aaaabbbbccc")),
             "aaaabbbbccc",
-            "p105"
+            "p105",
+            &[]
         ));
     }
 
     #[test]
     fn an_install_system_without_either_ecid_fails_closed() {
-        assert!(!same_install_system(&info(None, "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105"));
+        assert!(!same_install_system(&info(None, "p105ap"), &usb("port-1", None), "aaaabbbbccc", "p105", &[]));
     }
 
     #[test]
@@ -1281,8 +1292,8 @@ mod install_system_tests {
         let old = usb("port-1", Some("aaaabbbbccc"));
         let reconnected = usb("port-2", Some("00000aaaabbbbccc"));
         let reply = info(None, "p105ap");
-        assert!(same_install_system(&reply, &old, "aaaabbbbccc", "p105"));
-        assert!(same_install_system(&reply, &reconnected, "aaaabbbbccc", "p105"));
+        assert!(same_install_system(&reply, &old, "aaaabbbbccc", "p105", &[]));
+        assert!(same_install_system(&reply, &reconnected, "aaaabbbbccc", "p105", &[]));
     }
 
     #[test]
@@ -1291,10 +1302,10 @@ mod install_system_tests {
         // only one there (Pongo may report no ECID); nothing is claimed on
         // that: the install system it starts must still name this device.
         let followed = |ecid| usb("0x120000", ecid);
-        assert!(same_install_system(&info(Some("aaaabbbbccc"), "j71"), &followed(Some("aaaabbbbccc")), "aaaabbbbccc", "j71"));
-        assert!(!same_install_system(&info(Some("1234"), "j71"), &followed(None), "aaaabbbbccc", "j71"));
-        assert!(!same_install_system(&info(None, "j71"), &followed(Some("1234")), "aaaabbbbccc", "j71"));
-        assert!(!same_install_system(&info(None, "j71"), &followed(None), "aaaabbbbccc", "j71"));
+        assert!(same_install_system(&info(Some("aaaabbbbccc"), "j71"), &followed(Some("aaaabbbbccc")), "aaaabbbbccc", "j71", &[]));
+        assert!(!same_install_system(&info(Some("1234"), "j71"), &followed(None), "aaaabbbbccc", "j71", &[]));
+        assert!(!same_install_system(&info(None, "j71"), &followed(Some("1234")), "aaaabbbbccc", "j71", &[]));
+        assert!(!same_install_system(&info(None, "j71"), &followed(None), "aaaabbbbccc", "j71", &[]));
     }
 
     #[test]
@@ -1303,13 +1314,15 @@ mod install_system_tests {
             &info(Some("11223344556677"), "j71b"),
             &usb("port-3", Some("0011223344556677")),
             "11223344556677",
-            "j71b"
+            "j71b",
+            &[]
         ));
         assert!(!same_install_system(
             &info(Some("11223344556677"), "j274ap"),
             &usb("port-3", Some("11223344556677")),
             "11223344556677",
-            "j71b"
+            "j71b",
+            &[]
         ));
     }
 }

@@ -306,6 +306,12 @@ impl Executor {
             Asset::Firmware => {
                 let board = need_board()?;
                 let out = self.firmware_dir(board);
+                // Recipes read Apple's IPSWs: another maker's board without
+                // one has no firmware files to install.
+                let described = orchard_boards::catalog::Catalog::open(&self.data()?)?.board(board)?;
+                if described.maker != "apple" && described.recipe(orchard_boards::catalog::Kind::Peripheral).is_err() {
+                    return std::fs::create_dir_all(&out).map_err(Error::from);
+                }
                 // Every file the board's recipe names, or none: a step this
                 // version lacks ends the install with what is missing,
                 // instead of leaving the device without that firmware.
