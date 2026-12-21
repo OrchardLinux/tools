@@ -789,8 +789,13 @@ const XTOOL_ANSWERS: &[crate::chain::Answer<'static>] = &[crate::chain::Answer {
 }];
 
 /// xtool's environment: the macOS app starts its window without XTL_CLI;
-/// the AppImage runs without FUSE when it unpacks itself.
+/// the AppImage runs without FUSE when it unpacks itself. Its device
+/// tokens come through the stand-in on this computer, which is what makes
+/// Apple take the sign-in ([`crate::xtool_tokens`]).
 fn xtool_env(command: &mut Command) -> &mut Command {
+    if let Some(address) = crate::xtool_tokens::address() {
+        command.env("XTL_OMNISETTE_URL", address);
+    }
     command.env("XTL_CLI", "1").env("APPIMAGE_EXTRACT_AND_RUN", "1")
 }
 

@@ -56,6 +56,7 @@ pub mod resize_app;
 pub mod restore_firmware;
 pub use orchard_boards::release;
 pub mod terminal;
+mod xtool_tokens;
 pub mod tools;
 mod unit_copy;
 
