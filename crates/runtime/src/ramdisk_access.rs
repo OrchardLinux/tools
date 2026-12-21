@@ -22,7 +22,20 @@ use std::time::{Duration, Instant};
 
 /// The chips whose Secure Enclave refuses a start from DFU mode: their
 /// ramdisk boot goes through Pongo, which brings the Secure Enclave up first.
-const THROUGH_PONGO: [&str; 2] = ["t8010", "t8011"];
+const THROUGH_PONGO: [&str; 3] = ["t8010", "t8011", A11];
+
+/// The A11: taken only once its owner has answered for the passcode
+/// ([`confirm_a11`]), and only through Pongo.
+const A11: &str = "t8015";
+static A11_CONFIRMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The owner said that no passcode was set since the phone's last restore:
+/// what the A11's Secure Enclave needs to unlock the data volume in a boot
+/// like this one (palera1n names the same condition). It can't be read off
+/// the phone; a caller that didn't ask is refused the A11.
+pub fn confirm_a11() {
+    A11_CONFIRMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Where the starter looks for the full program (ramdisk/orchard-ramdisk.c).
 const FULL: &str = "/mnt10/bin/orchard-ramdisk";
@@ -50,13 +63,26 @@ pub struct Started {
 
 /// Whether the board's chip can take the route at all.
 pub fn fits(chip: &str) -> bool {
-    // A7 to A10. From the A11 on the Secure Enclave does not come up after a
-    // start from DFU mode. On an iPhone 8 (d201, iOS 16.1.2, 2026-12-20) the
-    // ramdisk starts and the storage is writable, but `seputil --load` of
-    // the phone's own firmware ("SEP accepted IMG4", then no service of
-    // its) takes the phone off USB within seconds, and iOS did not start
-    // again afterwards: never let this route run on those chips.
+    // A7 to A10, and the A11 once its owner answered for the passcode.
+    //
+    // The A11, all on one iPhone 8 (d201):
+    // - Started from DFU mode by the patched iBSS, the Secure Enclave is
+    //   not running; `seputil --load` of the phone's own firmware succeeds
+    //   and the phone leaves USB right after, every time. On 2026-12-20
+    //   (iOS 16.1.2, years with a passcode, fingers and an Apple ID, the
+    //   passcode switched off before the run) iOS did not start again and
+    //   Apple's own update left the phone at factory settings, its data
+    //   lost. On 2026-12-21 (restored to iOS 16.7.16) iOS came back each
+    //   time, with no passcode ever set, with one set and removed, and with
+    //   a finger enrolled besides. What made the difference is not known.
+    //   So the A11 is never started that way.
+    // - Through Pongo, which starts the Secure Enclave before the kernel
+    //   (nothing is loaded from the ramdisk), the resize ran with no
+    //   passcode ever set since the restore. With one set once and removed,
+    //   the phone left USB where the data volume is mounted, and iOS came
+    //   back by itself.
     ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003", "t8010", "t8011"].contains(&chip)
+        || (chip == A11 && A11_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// The restore firmware of the device's installed iOS and true; where
@@ -130,7 +156,12 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     let board = catalog.board(&device.board)?;
     let chip = catalog.board_chip(&board)?;
     if !fits(&chip.soc) {
-        return Err(Error::new(Code::Unsupported, format!("the ramdisk route does not work on the {} chip", chip.name)));
+        let refused = Error::new(Code::Unsupported, format!("the ramdisk route does not work on the {} chip", chip.name));
+        return Err(match chip.soc == A11 {
+            // It does from `orchard resize --ramdisk`, which asks first.
+            true => Error::new(Code::Unsupported, format!("on the {} chip the ramdisk route starts only from orchard resize --ramdisk, which asks about the passcode first", chip.name)),
+            false => refused,
+        });
     }
     let (restore, known) = firmware(&catalog, device, installed)?;
     match known {
@@ -149,7 +180,8 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     // through Pongo (as the A10's), =ibss through the patched iBSS.
     let through_pongo = match std::env::var("ORCHARD_RAMDISK_THROUGH").as_deref() {
         Ok("pongo") => true,
-        Ok("ibss") => false,
+        // Never the A11: started that way, an iPhone 8's iOS was lost (fits()).
+        Ok("ibss") if chip.soc != A11 => false,
         _ => THROUGH_PONGO.contains(&chip.soc.as_str()),
     // A device that already runs Pongo starts from there, whatever the chip.
     } || chain::in_pongo(&mut session);
@@ -375,6 +407,12 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Nothing in the tests answers the A11's question.
+    #[test]
+    fn the_a11_is_refused_until_its_owner_answered_for_the_passcode() {
+        assert!(super::fits("t8010") && !super::fits("t8015") && !super::fits("t8020"));
+    }
+
     #[test]
     fn a_logs_last_lines_are_shown() {
         assert_eq!(super::tail("a\nb\nc\n", 2), ["b", "c"]);

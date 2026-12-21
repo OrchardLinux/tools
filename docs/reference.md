@@ -88,11 +88,16 @@ and with `--json` these events, one object per line with an `event` field:
 
 ## The run log
 
-`install`, `launch`, `run` and Orchard's window keep one log per run in the
-cache's `logs/`, named by when the run started and what ran
-(`2026-11-28-114812-run.log`; `-cli` for `install` and `launch`, `-app` for the
-window): what orchard did and what the
-tools it ran printed, in the order it happened.
+`install`, `launch`, `run`, `resize --ramdisk` and Orchard's window keep one
+log per run in the cache's `logs/`, named by when the run started, what ran
+and, once it is known, the device's board
+(`2026-11-28-114812-run-j71b.log`; `-cli` for `install` and `launch`, `-app`
+for the window, `-resize` for `resize --ramdisk`): what orchard did and what
+the tools it ran printed, in the order it happened. Its first lines name the
+device, its mode and its USB port. While a device is in DFU mode, recovery
+mode or Pongo, the lines about USB also list the programs that have it open.
+The copy of a device's own log (the companion's, the ramdisk program's) is
+`companion-BOARD-….log` there.
 
 ```text
 [000.0] [orchard] Run log, 2026-11-28 11:48:12, orchard 0.2.0, linux x86_64

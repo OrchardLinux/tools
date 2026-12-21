@@ -12,7 +12,8 @@ Taken only when named. Not released; expect it to fail in new ways.
 | --- | --- | --- |
 | A10, A10X | through Pongo | The parts ran by hand on an iPad 6 (iPadOS 17.7.11), with a shrink. This code as a whole has not run on a device. |
 | A7 to A9 | patched iBSS and iBEC | Never run. Two things are open: the two-stage start with a ramdisk, and whether the Secure Enclave unlocks the data volume after a start from DFU mode. |
-| A11 and later | | Not offered: the Secure Enclave refuses. |
+| A11 | through Pongo | An iPhone 8 (iOS 16.7.16) was resized, with no passcode ever set since its restore. With one set once and removed, the data volume stays locked and iOS comes back unchanged. `orchard resize --ramdisk` asks first. Never started by the patched iBSS: that way one iPhone 8 lost its iOS. |
+| A12 and later | | Not offered. |
 
 Only iOS 16 and later: older restore ramdisks are HFS+, which the tool
 can't put the program into yet. It says so before the device is touched.
@@ -82,7 +83,7 @@ target/debug/orchard install --access ramdisk
 ## What to send back
 
 The tool's output, and its logs: `~/Library/Caches/orchard/logs/`, the
-newest run log and `companion-<udid>.log` (the ramdisk program's own log).
+newest run log and `companion-<board>-<udid>.log` (the ramdisk program's own log).
 A serial console's log, where there is one, says the most.
 
 ## Which iOS is installed

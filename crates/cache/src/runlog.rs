@@ -19,7 +19,8 @@ use std::time::Instant;
 struct Log {
     file: Mutex<std::fs::File>,
     started: Instant,
-    path: PathBuf,
+    /// Where the file is now: [`device`] renames it once.
+    path: Mutex<&'static Path>,
 }
 
 static LOG: OnceLock<Log> = OnceLock::new();
@@ -35,7 +36,7 @@ pub fn start_at(path: &Path, title: &str) -> Option<&'static Path> {
             std::fs::create_dir_all(dir).ok()?;
         }
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-        if LOG.set(Log { file: Mutex::new(file), started: Instant::now(), path: path.to_owned() }).is_ok() {
+        if LOG.set(Log { file: Mutex::new(file), started: Instant::now(), path: Mutex::new(Box::leak(path.to_owned().into_boxed_path())) }).is_ok() {
             line("orchard", &format!("Run log, {}, {title}", date_time()));
         }
     }
@@ -60,7 +61,45 @@ pub fn default_path(name: &str) -> Option<PathBuf> {
 
 /// The run log's file, once started.
 pub fn path() -> Option<&'static Path> {
-    LOG.get().map(|l| l.path.as_path())
+    LOG.get().and_then(|l| l.path.lock().ok().map(|p| *p))
+}
+
+/// Names the device this run works on, once per process: `what` (its
+/// board, mode and USB port) as a line of the log, and `board` in the
+/// file's name (`DATE-TIME-NAME-BOARD.log`), so that the logs of runs on
+/// several devices at once can be told apart without opening them. Only a
+/// log in the default folder is renamed: a file someone named stays theirs.
+/// Never the ECID: the name is pasted where the log is.
+pub fn device(board: &str, what: &str) {
+    static NAMED: std::sync::Once = std::sync::Once::new();
+    let Some(log) = LOG.get() else { return };
+    NAMED.call_once(|| {
+        line("orchard", &format!("Device: {what}"));
+        let Ok(mut path) = log.path.lock() else { return };
+        if let Some(renamed) = with_board(*path, board) {
+            if std::fs::rename(*path, &renamed).is_ok() {
+                *path = Box::leak(renamed.into_boxed_path());
+            }
+        }
+    });
+}
+
+/// `logs/DATE-TIME-NAME.log` of the default cache as
+/// `logs/DATE-TIME-NAME-BOARD.log`; None for any other file, and for a
+/// board that is not a plain name.
+fn with_board(path: &Path, board: &str) -> Option<PathBuf> {
+    let logs = crate::store::default_dir().ok()?.join("logs");
+    let plain = !board.is_empty() && board.len() <= 24 && board.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let stem = path.file_stem()?.to_str()?;
+    (plain && path.parent()? == logs && path.extension()? == "log").then(|| logs.join(format!("{stem}-{board}.log")))
+}
+
+/// As [`line`], for what the caller also prints to stderr: written only
+/// while stderr is not captured into the log, where it would be there twice.
+pub fn shown(source: &str, text: &str) {
+    if CAPTURED.lock().is_ok_and(|captured| captured.is_none()) {
+        line(source, text);
+    }
 }
 
 /// Never writes `value` (an ECID) from here on, in any hex spelling.
@@ -242,6 +281,17 @@ pub(crate) fn date_time() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_default_log_takes_the_board_into_its_name_and_no_other_file_does() {
+        let logs = crate::store::default_dir().unwrap().join("logs");
+        assert_eq!(super::with_board(&logs.join("2026-12-21-142808-resize.log"), "d201"), Some(logs.join("2026-12-21-142808-resize-d201.log")));
+        // A file someone named, a name that is no board's, something else than a log.
+        assert_eq!(super::with_board(std::path::Path::new("/tmp/mine.log"), "d201"), None);
+        assert_eq!(super::with_board(&logs.join("a.log"), "../x"), None);
+        assert_eq!(super::with_board(&logs.join("a.log"), ""), None);
+        assert_eq!(super::with_board(&logs.join("a.txt"), "d201"), None);
+    }
+
     use super::*;
 
     #[test]

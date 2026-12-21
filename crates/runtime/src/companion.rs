@@ -537,13 +537,23 @@ fn below_minimum() -> bool {
     std::env::var_os("ORCHARD_RAMDISK_BELOW_MINIMUM").is_some()
 }
 
-/// Copies the helper's log to `logs/companion-<udid>.log` (best effort).
-fn save_log(client: &mut Client, logs: &Path, udid: &str) -> Option<String> {
+/// Where the helper's log of the device goes: `companion-<board>-<udid>.log`
+/// in `logs`, the board first, so the logs of several devices are told
+/// apart by name; `companion-<udid>.log` where the board is not known.
+pub fn log_file(logs: &Path, board: &str, udid: &str) -> std::path::PathBuf {
+    let short: String = udid.chars().take(12).collect();
+    match board.is_empty() {
+        true => logs.join(format!("companion-{short}.log")),
+        false => logs.join(format!("companion-{board}-{short}.log")),
+    }
+}
+
+/// Copies the helper's log to [`log_file`] (best effort).
+fn save_log(client: &mut Client, logs: &Path, board: &str, udid: &str) -> Option<String> {
     match client.log() {
         Ok(text) => {
             let _ = std::fs::create_dir_all(logs);
-            let short: String = udid.chars().take(12).collect();
-            let _ = std::fs::write(logs.join(format!("companion-{short}.log")), &text);
+            let _ = std::fs::write(log_file(logs, board, udid), &text);
             Some(text)
         }
         Err(e) => {
@@ -779,7 +789,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             last_helper = helper.clone();
                         }
                         connected_at = Instant::now();
-                        let _ = save_log(&mut client, &logs, &t.udid);
+                        let _ = save_log(&mut client, &logs, &t.device.board, &t.udid);
                         last_log = Instant::now();
                         let running = snapshot.operation.as_ref().filter(|o| o.status == "running");
                         let splitting = running.is_some() || split_pending;
@@ -848,10 +858,14 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 s.client.ping()?;
                 last_ping = Instant::now();
             }
-            if last_log.elapsed() >= LOG_EVERY {
+            // While the storage is resized the log is copied every second:
+            // a device that drops off USB then leaves its last lines here,
+            // not only what it said up to 30 s before (an iPhone 8 was gone
+            // 6 s into a resize, 2026-12-21, and the copy held nothing of it).
+            if last_log.elapsed() >= if s.splitting { Duration::from_secs(1) } else { LOG_EVERY } {
                 last_log = Instant::now();
                 if let Some(t) = &target {
-                    let _ = save_log(&mut s.client, &logs, &t.udid);
+                    let _ = save_log(&mut s.client, &logs, &t.device.board, &t.udid);
                 }
             }
             if s.splitting && last_poll.elapsed() >= POLL {
@@ -876,7 +890,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         // What stopped it is in the helper's log, and the device may
                         // restart next: its copy is taken first.
                         if let Some(t) = &target {
-                            if let Some(text) = save_log(&mut s.client, &logs, &t.udid) {
+                            if let Some(text) = save_log(&mut s.client, &logs, &t.device.board, &t.udid) {
                                 eprintln!("companion: the device's last lines:");
                                 for line in last_lines(&text, 60) {
                                     eprintln!("  {line}");

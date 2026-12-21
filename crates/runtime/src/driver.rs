@@ -1029,6 +1029,10 @@ impl<O: Observer> Driver<O> {
                         // Refusing the whole flow instead stopped runs that were safe:
                         // a second phone in iOS held up a launch by the ibss route.
                         let target_named = self.only.is_some();
+                        // The named device is on USB, whether or not the flow
+                        // has heard who it is yet (a device in iOS at a named
+                        // port answers a moment after it shows up).
+                        let named_there = !named.is_empty();
                         let mut unnamed: Vec<_> = unnamed
                             .into_iter()
                             .filter(|d| orchard_usb::apple_device(d) && !asked(d))
@@ -1102,7 +1106,18 @@ impl<O: Observer> Driver<O> {
                         // stop it.
                         {
                             let target = flow.state.device().map(|d| d.id.clone());
-                            let mut others = if self.only.is_some() && (target.is_some() || unidentified) {
+                            // The run log names the device the flow works on,
+                            // in its first lines and its file's name: the
+                            // installers', the launcher's and `orchard dfu`'s.
+                            if let Some(d) = flow.state.device().filter(|d| !d.board.is_empty()) {
+                                let port = watcher.location(&d.id).map(|at| format!(" at {at}")).unwrap_or_default();
+                                orchard_cache::runlog::device(&d.board, &format!("{}, {}{port}", d.board, d.name));
+                            }
+                            // With the named device on USB the others are never
+                            // "all there is": `--location` warned "not among
+                            // these" for a moment before the iPhone at that port
+                            // had said who it is (2026-12-21).
+                            let mut others = if self.only.is_some() && (target.is_some() || unidentified || named_there) {
                                 Vec::new()
                             } else if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.

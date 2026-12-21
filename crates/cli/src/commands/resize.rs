@@ -40,7 +40,7 @@ pub struct Args {
     /// The access route, the way the app gets into iPadOS (palera1n, ...);
     /// palera1n when none is named. ramdisk (experimental) puts no app on
     /// the device: iOS is resized from Apple's restore system, without
-    /// starting it (A7 to A10, iOS 12 or later)
+    /// starting it (A7 to A11, iOS 12 or later)
     #[arg(long, value_name = "ROUTE")]
     access: Option<String>,
     #[command(flatten)]
@@ -84,7 +84,10 @@ pub struct Args {
 
 pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let started = Instant::now();
-    let say = |message: &str| output::progress(global, &format!("[{:.3}s] {message}", started.elapsed().as_secs_f64()));
+    let say = |message: &str| {
+        output::progress(global, &format!("[{:.3}s] {message}", started.elapsed().as_secs_f64()));
+        orchard_cache::runlog::shown("shown", message);
+    };
     let short = [(args.short.palera1n, "palera1n"), (args.short.checkra1n, "checkra1n"), (args.short.dopamine, "dopamine"), (args.short.amethyst, "amethyst"), (args.short.ramdisk, "ramdisk")];
     let route = args.access.as_deref().or(short.into_iter().find_map(|(set, name)| set.then_some(name))).unwrap_or("palera1n");
 
@@ -145,6 +148,10 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let chip = catalog.board_chip(&board)?;
     if !routes.reaches(Kind::Access, route, &chip)? {
         return Err(Error::new(Code::Unsupported, format!("{route} does not work on the {} chip", chip.name)));
+    }
+    // palera1n on the A11: the same condition as the ramdisk route's.
+    if route == "palera1n" && chip.soc == "t8015" {
+        a11_passcode_question(None)?;
     }
     say(&format!("{} at {}", seen.device.name, session.device().location));
 
@@ -340,6 +347,11 @@ pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
 fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
     use orchard_flow::Event;
     use orchard_runtime::companion::{self, Job};
+    // The run log: this command's lines, the start's steps and what USB
+    // shows meanwhile. stderr stays the terminal's, for the size's bar.
+    if orchard_cache::runlog::start("resize", &super::run_title()).is_some() {
+        orchard_runtime::session_log::computer();
+    }
     let files = args.ramdisk_files.as_deref();
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
     let (quiet, _log) = std::sync::mpsc::channel();
@@ -386,10 +398,23 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         let running = orchard_runtime::usbmux::devices(socket)
             .ok()
             .and_then(|all| all.into_iter().find(|d| d.usb))
-            .and_then(|d| orchard_runtime::lockdown::ask(socket, &d.udid).ok())
-            .filter(|a| a.product.is_some() && (a.build.is_some() || a.version.is_some()));
+            .and_then(|d| orchard_runtime::lockdown::ask(socket, &d.udid).ok().map(|a| (d.udid, a)))
+            .filter(|(_, a)| a.product.is_some() && (a.build.is_some() || a.version.is_some()));
+        let running_udid = running.as_ref().map(|(udid, _)| udid.clone());
+        let running = running.map(|(_, a)| a);
+        // Enter restarts the device into recovery mode; a device put into
+        // DFU mode by hand meanwhile ends the wait for Enter.
+        let mut recovery: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> = None;
+        // The A11's question is asked once, as early as the chip is known.
+        let mut a11_asked = false;
         if let Some(a) = &running {
             say(&format!("{} runs iOS {} ({})", a.product.as_deref().unwrap_or_default(), a.version.as_deref().unwrap_or("?"), a.build.as_deref().unwrap_or("build not told")));
+            let a11 = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| catalog.board_chip(&board).ok()).is_some_and(|chip| chip.soc == "t8015");
+            if a11 {
+                a11_passcode_question(a.password_protected)?;
+                orchard_runtime::ramdisk_access::confirm_a11();
+                a11_asked = true;
+            }
             // Its download runs while iOS is still up, before the device is asked for.
             let early = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| {
                 let found = orchard_runtime::restore_firmware::find(a.product.as_deref()?, a.build.as_deref(), a.version.as_deref()).ok()?;
@@ -400,7 +425,18 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             if let Some(Err(e)) = early {
                 return Err(e);
             }
-            say("Put it into DFU mode now");
+            // DFU mode is entered from recovery mode: entered by hand from
+            // iOS, the start is lost more often (an iPhone 8 restarted into
+            // iOS right after the first stage, 6 of 6 times, and started
+            // from recovery mode, 2026-12-21). The restart follows a key
+            // press, never by itself, and DFU mode by hand stays possible.
+            match running_udid.clone().filter(|_| std::io::stdin().is_terminal()) {
+                Some(udid) => {
+                    say("Press Enter to restart it into recovery mode, then put it into DFU mode from there. Or put it into DFU mode now");
+                    recovery = Some(enter_recovery_on_enter(udid, socket.to_owned()));
+                }
+                None => say("Put it into DFU mode now"),
+            }
         } else if args.ios_build.is_none() {
             // Not seen running iOS, or it does not answer there: our program
             // reads which iOS it has, in Apple's restore ramdisk.
@@ -410,7 +446,12 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         let wait = if (running.is_some() || args.ios_build.is_none()) && args.wait == 0 { 600 } else { args.wait };
         // A device that already runs Pongo (put there by another loader) is
         // taken as it is: the ramdisk starts from that Pongo.
-        let found = super::run::find_in(global, Duration::from_secs(wait), true)?;
+        let found = super::run::find_in(global, Duration::from_secs(wait), true);
+        if let Some((stop, waiting)) = recovery.take() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = waiting.join();
+        }
+        let found = found?;
         if let (Some(asked), Some(dfu)) = (running.as_ref().and_then(|a| a.ecid.as_deref()), found.identity.ecid.as_deref()) {
             if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
                 return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));
@@ -420,6 +461,16 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             .filter(|seen| !seen.device.board.is_empty())
             .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
         say(&format!("{} ({})", seen.device.name, seen.device.board));
+        let a11 = catalog.board(&seen.device.board).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| chip.soc == "t8015");
+        if a11 && !a11_asked {
+            a11_passcode_question(None)?;
+            orchard_runtime::ramdisk_access::confirm_a11();
+        }
+        // The log takes the board into its name here: said once it has it.
+        orchard_cache::runlog::device(&seen.device.board, &format!("{}, {:?} at {}", seen.device.board, found.mode, found.location));
+        if let Some(log) = orchard_cache::runlog::path() {
+            say(&format!("Log: {}", log.display()));
+        }
         let mut installed = running.as_ref().map(orchard_runtime::ramdisk_access::Installed::from).unwrap_or_default();
         if args.ios_build.is_some() {
             installed.build = args.ios_build.clone();
@@ -444,8 +495,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
     let jobs = companion::spawn(events, logs.clone());
     let send = |job: Job| jobs.send(job).map_err(|_| Error::new(Code::Io, "the split's worker stopped"));
     send(Job::Attach { udid: udid.clone(), device: device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT })?;
-    let short: String = udid.chars().take(12).collect();
-    let log = logs.join(format!("companion-{short}.log"));
+    let log = companion::log_file(&logs, &device.board, &udid);
     let restart = |why: Error| -> Error {
         let (done, answered) = std::sync::mpsc::channel();
         // Time for the worker to save the program's log first.
@@ -604,6 +654,58 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
 
 /// Ctrl-C presses since [`guard_interrupt`]: the split's loop reads them.
 static INTERRUPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The A11 (iPhone 8, 8 Plus, X): its Secure Enclave unlocks the data volume
+/// in a boot of ours only when no passcode was set since the last restore.
+/// One set right now is read off the phone (`now`, while iOS runs) and
+/// refused; the history can't be read, so the owner is asked. The same goes
+/// for palera1n there. An iPhone 8 with a passcode set once and removed
+/// came back unharmed from both (2026-12-21); one with years of passcode
+/// use lost its iOS on the ramdisk's earlier direct start (2026-12-20).
+fn a11_passcode_question(now: Option<bool>) -> Result<()> {
+    if now == Some(true) {
+        return Err(Error::new(Code::Refused, "this can't start on this iPhone while a passcode or Face ID / Touch ID is set").hint("turn it off in Settings (Face ID / Touch ID & Passcode); nothing was changed"));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(Error::new(Code::InvalidInput, "on this iPhone the command asks about the passcode first, which needs a terminal: nothing was changed"));
+    }
+    eprintln!("On this iPhone this works only if no passcode was set since it was last restored. If one was, it may still work, but iOS may also stop starting and need a restore, which erases it.");
+    eprint!("Type yes if no passcode was set since the last restore: ");
+    let mut typed = String::new();
+    std::io::stdin().read_line(&mut typed)?;
+    match matches!(typed.trim(), "yes" | "y" | "Y" | "YES" | "Yes") {
+        true => Ok(()),
+        false => Err(Error::new(Code::Refused, "nothing was changed")),
+    }
+}
+
+/// Waits for Enter on the terminal and then restarts the device running
+/// iOS into recovery mode. Ends without reading anything once the flag is
+/// set (the device is in DFU mode): a later question finds its answer.
+fn enter_recovery_on_enter(udid: String, socket: std::path::PathBuf) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    let waiting = std::thread::spawn(move || {
+        while !flag.load(Ordering::SeqCst) {
+            let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd, for the time given.
+            if unsafe { libc::poll(&mut fd, 1, 200) } <= 0 || fd.revents & libc::POLLIN == 0 {
+                continue;
+            }
+            let mut typed = String::new();
+            if std::io::stdin().read_line(&mut typed).is_err() {
+                return;
+            }
+            match orchard_runtime::lockdown::enter_recovery(&socket, &udid) {
+                Ok(()) => eprintln!("It restarts into recovery mode. Put it into DFU mode when its screen shows the cable"),
+                Err(e) => eprintln!("It couldn't be restarted into recovery mode ({e}). Put it into DFU mode now"),
+            }
+            return;
+        }
+    });
+    (stop, waiting)
+}
 
 extern "C" fn on_interrupt(_signal: libc::c_int) {
     INTERRUPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

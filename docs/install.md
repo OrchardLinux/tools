@@ -474,7 +474,8 @@ here from the orchard checkout that `--data` or `ORCHARD_DATA` names:
   iPhone SE's modem files): copied from iOS over the cable before the disk
   changes ([data-and-firmware.md](data-and-firmware.md#fw)).
 
-The run's log is `--log FILE`, else `logs/DATE-TIME-cli.log` in the cache
+The run's log is `--log FILE`, else `logs/DATE-TIME-cli-BOARD.log` in the cache (the board's name
+is added once the device is known)
 ([reference.md](reference.md#the-run-log)).
 
 ## Ctrl-C
