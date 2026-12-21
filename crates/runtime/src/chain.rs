@@ -450,9 +450,21 @@ pub(crate) fn run_followed(command: crate::terminal::Terminal, log: (std::fs::Fi
 fn usb_now() -> String {
     match orchard_usb::list() {
         Ok(devices) if devices.is_empty() => "no Apple device".to_owned(),
-        Ok(devices) => devices.iter().map(|d| format!("{:?} at {}", d.mode, d.location)).collect::<Vec<_>>().join(", "),
+        Ok(devices) => devices.iter().map(|d| format!("{:?} at {}{}", d.mode, d.location, open_in(d))).collect::<Vec<_>>().join(", "),
         Err(e) => format!("not readable ({e})"),
     }
+}
+
+/// The programs that have a device open while a start can lose it to them
+/// (DFU, recovery, Pongo), this one included: " [open in: NAME PID, …]".
+/// Another program holding the device then shows in the log by name, as
+/// does that none did. Looking sends nothing to the device.
+fn open_in(device: &orchard_usb::Device) -> String {
+    if !matches!(device.mode, Mode::Dfu | Mode::Recovery | Mode::Pongo) {
+        return String::new();
+    }
+    let held: Vec<String> = orchard_usb::all_holders(&device.location).into_iter().map(|(pid, name)| format!("{name} {pid}")).collect();
+    format!(" [open in: {}]", if held.is_empty() { "nothing".to_owned() } else { held.join(", ") })
 }
 
 /// Writes what USB shows into the run log whenever it changes, from a
@@ -986,6 +998,7 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
 /// answer may not come (Pongo is gone once the image runs), so only what
 /// shows up next confirms it.
 pub fn start_image(executor: &Executor, session: &mut Session<Host>, board: &str, image: &[u8]) -> Result<()> {
+    crate::bench::say_device(board, session.device());
     // In Pongo already (an earlier start ended there): it goes on from there.
     if in_pongo(session) {
         return start_in_pongo(session, image);
@@ -1092,7 +1105,11 @@ pub fn start_ramdisk(
     kpf: &[u8],
     ramdisk: Ramdisk,
 ) -> Result<()> {
-    let say = |message: &str| eprintln!("{} pongo: {message}", crate::install::stamp());
+    crate::bench::say_device(board, session.device());
+    let say = |message: &str| {
+        eprintln!("{} pongo: {message}", crate::install::stamp());
+        orchard_cache::runlog::shown("orchard", &format!("pongo: {message}"));
+    };
     let route = executor.boot_route(board)?;
     let with = match route.name.as_str() {
         "palera1n" => Tool::Palera1n,

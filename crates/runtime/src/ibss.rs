@@ -80,9 +80,11 @@ enum Payload {
 }
 
 fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, keys: Option<&Path>, kernel: Kernel<'_>, im4m: Option<&Path>) -> Result<()> {
+    crate::bench::say_device(board, session.device());
     let mut lines: Vec<String> = Vec::new();
     let mut say = |message: &str| {
         eprintln!("{} ibss: {message}", crate::install::stamp());
+        orchard_cache::runlog::shown("orchard", &format!("ibss: {message}"));
         lines.push(message.to_owned());
         let _ = executor.events().send(Event::StartLog("gaster and the patched iBSS".into(), lines.clone()));
     };

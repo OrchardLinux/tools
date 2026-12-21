@@ -1572,7 +1572,8 @@ fn finish(out: &mut Out, exit: Exit, code: &str, message: &str) -> ExitCode {
     out.term.live(None);
     out.term.keys(false);
     if !matches!(exit, Exit::Done) {
-        let log = out.term.log_path.as_ref().map(|p| p.display().to_string());
+        // As it is named now: the run log takes the device's board into its name.
+        let log = orchard_cache::runlog::path().map(|p| p.display().to_string()).or_else(|| out.term.log_path.as_ref().map(|p| p.display().to_string()));
         out.event(json!({"event": "error", "code": code, "message": message, "exit": exit as u8, "log": log}));
         if let Some(log) = log {
             out.muted(format!("Log: {log}"));

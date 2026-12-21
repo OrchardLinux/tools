@@ -13,6 +13,25 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Logs say which device they are about. A run's log takes the device's
+  board into its file name (`…-resize-d201.log`, `…-cli-j71b.log`) and
+  names the device, its mode and its USB port in its first lines, and the
+  copy of a device's own log is `companion-<board>-….log`: with several
+  devices plugged in, or several runs at once, the right log is found
+  without opening them. While a device is in DFU mode, recovery mode or
+  Pongo, the log also lists the programs that have it open, so another
+  program taking the device shows by name. `orchard resize --ramdisk` now
+  keeps such a log and prints its path, and copies the device's log every
+  second while it resizes: a device that drops off USB leaves its last
+  lines on the computer.
+- `orchard resize --ramdisk` offers to restart the device into recovery
+  mode before DFU mode (press Enter), as the other routes do: DFU mode
+  entered by hand from a running iOS lost the start on an iPhone 8 every
+  time, and from recovery mode it started. DFU mode by hand still works.
+- With `--location`, the installer no longer says for a moment that the
+  named device "is not among these" before the device at that port has
+  said who it is.
+
 - The resize from Apple's restore ramdisk (experimental) removes the
   system snapshot a restore of iOS 12 to 14 leaves, where you agree to it.
   iOS can't shrink past that snapshot: a freshly restored iPhone 6 Plus

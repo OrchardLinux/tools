@@ -1128,6 +1128,12 @@ fn usb_path_macos(tree: &str, location: &str) -> Vec<String> {
     lines
 }
 
+/// The device a start works on into the run log and the log's name
+/// (`orchard_cache::runlog::device`): its board, mode and USB port.
+pub fn say_device(board: &str, usb: &orchard_usb::Device) {
+    runlog::device(board, &format!("{board}, {:?} at {}", usb.mode, usb.location));
+}
+
 /// [`usb_path`] into the run log, once for each location in a process: where
 /// a start first knows which port its device is on.
 pub fn say_usb_path(location: &str) {

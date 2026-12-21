@@ -143,7 +143,10 @@ later; the route is taken only when named.
 
 1. Connect the device running iOS, unlocked: the command reads which iOS it
    has, and fetches that version's restore ramdisk and kernel from Apple.
-2. Put it into DFU mode when asked.
+2. Press Enter when asked: the device restarts into recovery mode. Put it
+   into DFU mode from there (entered by hand from a running iOS, the start
+   is lost more often). Putting it into DFU mode by hand right away works
+   too.
 3. The command shows the storage and asks for the GB for Linux after iOS,
    on a bar moved with the arrow keys (as the installer does); `--size GB`
    answers it. It then shrinks iOS and restarts into it.

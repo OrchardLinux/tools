@@ -55,7 +55,11 @@ pub fn fits(chip: &str) -> bool {
     // ramdisk starts and the storage is writable, but `seputil --load` of
     // the phone's own firmware ("SEP accepted IMG4", then no service of
     // its) takes the phone off USB within seconds, and iOS did not start
-    // again afterwards: never let this route run on those chips.
+    // again afterwards; Apple's own update then left the phone at factory
+    // settings, its data lost: never let this route run on those chips as
+    // it is. (Through Pongo, which starts the Secure Enclave before the
+    // kernel, the same phone restored to iOS 16.7.16, its passcode never
+    // set, was resized on 2026-12-21: not offered until that is understood.)
     ["s5l8960x", "t7000", "t7001", "s8000", "s8001", "s8003", "t8010", "t8011"].contains(&chip)
 }
 

@@ -82,7 +82,7 @@ target/debug/orchard install --access ramdisk
 ## What to send back
 
 The tool's output, and its logs: `~/Library/Caches/orchard/logs/`, the
-newest run log and `companion-<udid>.log` (the ramdisk program's own log).
+newest run log and `companion-<board>-<udid>.log` (the ramdisk program's own log).
 A serial console's log, where there is one, says the most.
 
 ## Which iOS is installed
