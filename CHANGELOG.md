@@ -24,6 +24,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   keeps such a log and prints its path, and copies the device's log every
   second while it resizes: a device that drops off USB leaves its last
   lines on the computer.
+- The resize from Apple's restore ramdisk (experimental) takes the A11
+  (iPhone 8, 8 Plus, X), started through Pongo. It works only if no
+  passcode was set since the phone was last restored: one set right now is
+  refused, and `orchard resize` asks about the time before, for
+  `--ramdisk` and `--palera1n` alike, since that can't be read off the
+  phone.
 - `orchard resize --ramdisk` offers to restart the device into recovery
   mode before DFU mode (press Enter), as the other routes do: DFU mode
   entered by hand from a running iOS lost the start on an iPhone 8 every

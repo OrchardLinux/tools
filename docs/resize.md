@@ -138,8 +138,15 @@ the installer app ([install.md](install.md)).
 Experimental. `orchard resize --ramdisk` (or `--access ramdisk`) puts no app on the device: it starts
 Apple's own restore system from DFU mode with a program of ours in it, and
 the computer does the resize, as `install --split` does. Nothing is restored
-or updated, and no jailbreak is used. For A7 to A10 devices with iOS 12 or
+or updated, and no jailbreak is used. For A7 to A11 devices with iOS 12 or
 later; the route is taken only when named.
+
+A11 (iPhone 8, 8 Plus, X): it works only if no passcode was set since the
+phone was last restored, the condition palera1n has there too. A passcode
+set right now is refused; whether one was set before can't be read off the
+phone, so the command asks, for this route and for `--palera1n` alike. With
+one set before, it may still work, but iOS may also stop starting and need a
+restore, which erases it.
 
 1. Connect the device running iOS, unlocked: the command reads which iOS it
    has, and fetches that version's restore ramdisk and kernel from Apple.

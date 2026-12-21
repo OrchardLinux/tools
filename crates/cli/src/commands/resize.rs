@@ -40,7 +40,7 @@ pub struct Args {
     /// The access route, the way the app gets into iPadOS (palera1n, ...);
     /// palera1n when none is named. ramdisk (experimental) puts no app on
     /// the device: iOS is resized from Apple's restore system, without
-    /// starting it (A7 to A10, iOS 12 or later)
+    /// starting it (A7 to A11, iOS 12 or later)
     #[arg(long, value_name = "ROUTE")]
     access: Option<String>,
     #[command(flatten)]
@@ -148,6 +148,10 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let chip = catalog.board_chip(&board)?;
     if !routes.reaches(Kind::Access, route, &chip)? {
         return Err(Error::new(Code::Unsupported, format!("{route} does not work on the {} chip", chip.name)));
+    }
+    // palera1n on the A11: the same condition as the ramdisk route's.
+    if route == "palera1n" && chip.soc == "t8015" {
+        a11_passcode_question(None)?;
     }
     say(&format!("{} at {}", seen.device.name, session.device().location));
 
@@ -401,8 +405,16 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         // Enter restarts the device into recovery mode; a device put into
         // DFU mode by hand meanwhile ends the wait for Enter.
         let mut recovery: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> = None;
+        // The A11's question is asked once, as early as the chip is known.
+        let mut a11_asked = false;
         if let Some(a) = &running {
             say(&format!("{} runs iOS {} ({})", a.product.as_deref().unwrap_or_default(), a.version.as_deref().unwrap_or("?"), a.build.as_deref().unwrap_or("build not told")));
+            let a11 = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| catalog.board_chip(&board).ok()).is_some_and(|chip| chip.soc == "t8015");
+            if a11 {
+                a11_passcode_question(a.password_protected)?;
+                orchard_runtime::ramdisk_access::confirm_a11();
+                a11_asked = true;
+            }
             // Its download runs while iOS is still up, before the device is asked for.
             let early = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| {
                 let found = orchard_runtime::restore_firmware::find(a.product.as_deref()?, a.build.as_deref(), a.version.as_deref()).ok()?;
@@ -449,6 +461,11 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             .filter(|seen| !seen.device.board.is_empty())
             .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
         say(&format!("{} ({})", seen.device.name, seen.device.board));
+        let a11 = catalog.board(&seen.device.board).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| chip.soc == "t8015");
+        if a11 && !a11_asked {
+            a11_passcode_question(None)?;
+            orchard_runtime::ramdisk_access::confirm_a11();
+        }
         // The log takes the board into its name here: said once it has it.
         orchard_cache::runlog::device(&seen.device.board, &format!("{}, {:?} at {}", seen.device.board, found.mode, found.location));
         if let Some(log) = orchard_cache::runlog::path() {
@@ -637,6 +654,30 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
 
 /// Ctrl-C presses since [`guard_interrupt`]: the split's loop reads them.
 static INTERRUPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The A11 (iPhone 8, 8 Plus, X): its Secure Enclave unlocks the data volume
+/// in a boot of ours only when no passcode was set since the last restore.
+/// One set right now is read off the phone (`now`, while iOS runs) and
+/// refused; the history can't be read, so the owner is asked. The same goes
+/// for palera1n there. An iPhone 8 with a passcode set once and removed
+/// came back unharmed from both (2026-12-21); one with years of passcode
+/// use lost its iOS on the ramdisk's earlier direct start (2026-12-20).
+fn a11_passcode_question(now: Option<bool>) -> Result<()> {
+    if now == Some(true) {
+        return Err(Error::new(Code::Refused, "this can't start on this iPhone while a passcode or Face ID / Touch ID is set").hint("turn it off in Settings (Face ID / Touch ID & Passcode); nothing was changed"));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(Error::new(Code::InvalidInput, "on this iPhone the command asks about the passcode first, which needs a terminal: nothing was changed"));
+    }
+    eprintln!("On this iPhone this works only if no passcode was set since it was last restored. If one was, it may still work, but iOS may also stop starting and need a restore, which erases it.");
+    eprint!("Type yes if no passcode was set since the last restore: ");
+    let mut typed = String::new();
+    std::io::stdin().read_line(&mut typed)?;
+    match matches!(typed.trim(), "yes" | "y" | "Y" | "YES" | "Yes") {
+        true => Ok(()),
+        false => Err(Error::new(Code::Refused, "nothing was changed")),
+    }
+}
 
 /// Waits for Enter on the terminal and then restarts the device running
 /// iOS into recovery mode. Ends without reading anything once the flag is
