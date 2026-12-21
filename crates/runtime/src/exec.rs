@@ -257,7 +257,11 @@ impl Executor {
         let need_board = || board.ok_or_else(|| Error::new(Code::NotFound, "no board known yet"));
         match asset {
             Asset::RootImage => {
-                let rel = match board {
+                // Before a device is known: the board a local platform is
+                // built for (install --kernel --device) says its root's
+                // architecture, else the 64-bit root is the likely one.
+                let local = self.platform.as_ref().and_then(|p| p.boards.first());
+                let rel = match board.or(local.map(String::as_str)) {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };

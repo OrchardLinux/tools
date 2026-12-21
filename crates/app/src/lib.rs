@@ -944,6 +944,7 @@ fn model_order(model: orchard_flow::Model) -> u8 {
         orchard_flow::Model::Ipod => 4,
         orchard_flow::Model::AppleTvRemote => 5,
         orchard_flow::Model::AppleTvCable => 6,
+        orchard_flow::Model::FireTvStick => 7,
     }
 }
 

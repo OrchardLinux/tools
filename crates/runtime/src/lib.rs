@@ -72,7 +72,11 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
     // one without a route is told so when the start is asked for.
     let reachable = catalog.board_chip(board).is_ok();
     let product = board.products.first().map(String::as_str).unwrap_or("");
-    let (model, sequence) = layout(product);
+    let (model, sequence) = match board.maker.as_str() {
+        // No buttons: it is started from download mode (Sequence::Cable).
+        "amazon" if board.display_name.starts_with("Fire TV Stick") => (Model::FireTvStick, Sequence::Cable),
+        _ => layout(product),
+    };
     Device {
         id: DeviceId(ecid.to_owned()),
         board: board.name.clone(),
