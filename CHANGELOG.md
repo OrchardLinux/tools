@@ -29,7 +29,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   passcode was set since the phone was last restored: one set right now is
   refused, and `orchard resize` asks about the time before, for
   `--ramdisk` and `--palera1n` alike, since that can't be read off the
-  phone.
+  phone. With one set before, even once and removed again, it fails, and
+  iOS may stop starting.
 - `orchard resize --ramdisk` offers to restart the device into recovery
   mode before DFU mode (press Enter), as the other routes do: DFU mode
   entered by hand from a running iOS lost the start on an iPhone 8 every
