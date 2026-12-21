@@ -45,6 +45,10 @@ pub(crate) fn session(device: &Device) -> Result<Session<Host>> {
     if let Some(session) = crate::mediatek::session_for(&device.id.0)? {
         return Ok(session);
     }
+    // Nor has a phone in lk2nd's fastboot.
+    if let Some(session) = crate::lk2nd::session_for(&device.id.0)? {
+        return Ok(session);
+    }
     let selector = Selector { ecid: Some(device.id.0.clone()), location: None, mode: None, ..Default::default() };
     Session::start(Host, &selector, None)
 }

@@ -127,11 +127,28 @@ pub fn unit(device: &orchard_usb::Device) -> Option<Unit> {
     {
         return Some(unit.clone());
     }
-    let mut fastboot = Fastboot::open(device).ok()?;
+    let trace = std::env::var_os("ORCHARD_TRACE_FASTBOOT").is_some();
+    let note = |what: &str| {
+        if trace {
+            eprintln!(
+                "[lk2nd unit {} @{}] {what}",
+                device.location, device.address
+            )
+        }
+    };
+    note("open");
+    let mut fastboot = Fastboot::open(device)
+        .map_err(|e| note(&format!("open failed: {e}")))
+        .ok()?;
     let compatible = fastboot
         .getvar("lk2nd:compatible", Duration::from_secs(2))
+        .map_err(|e| note(&format!("getvar compatible failed: {e}")))
         .ok()?;
-    let serial = fastboot.getvar("serialno", Duration::from_secs(2)).ok()?;
+    let serial = fastboot
+        .getvar("serialno", Duration::from_secs(2))
+        .map_err(|e| note(&format!("getvar serialno failed: {e}")))
+        .ok()?;
+    note(&format!("found {compatible}"));
     let unit = Unit {
         compatible,
         id: id_of(&serial),
@@ -139,6 +156,19 @@ pub fn unit(device: &orchard_usb::Device) -> Option<Unit> {
     units.retain(|(location, _, _)| *location != device.location);
     units.push((device.location.clone(), device.address, unit.clone()));
     Some(unit)
+}
+
+/// A session on the phone in lk2nd's fastboot that goes by `id`.
+pub fn session_for(id: &str) -> Result<Option<Session<Host>>> {
+    let listed = orchard_usb::list().map_err(usb::error)?;
+    let Some(device) = listed
+        .into_iter()
+        .find(|d| d.mode == Mode::Fastboot && unit(d).is_some_and(|u| u.id == id))
+    else {
+        return Ok(None);
+    };
+    let selector = orchard_device::select::Selector { ecid: None, location: Some(device.location), mode: None, ..Default::default() };
+    Session::start(Host, &selector, None).map(Some)
 }
 
 /// The id a unit goes by in place of an ECID, made from the bootloader's
