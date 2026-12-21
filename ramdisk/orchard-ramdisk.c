@@ -36,6 +36,8 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/select.h>
+#include <sys/attr.h>
+#include <sys/snapshot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -2175,7 +2177,7 @@ static void serve(int fd) {
             long long bytes = number(line, "bytes", -1);
             if (inspect(&l, 1)) fail(fd, l.issue);
             else if (bytes <= 0 || bytes % 4096 || bytes > l.capacity) fail(fd, "resize takes bytes: a multiple of 4096, at most the container's size");
-            else if (l.minimum > 0 && bytes < l.minimum) fail(fd, "below APFS's minimum size");
+            else if (l.minimum > 0 && bytes < l.minimum && !number(line, "below_minimum", 0)) fail(fd, "below APFS's minimum size");
             else {
                 char bsd[32];
                 snprintf(bsd, sizeof bsd, "%ss%d", disk, l.parts[l.apfs].index);
@@ -2189,6 +2191,58 @@ static void serve(int fd) {
                 inspect(&after, 0);
                 putf(&b, "{\"ok\":{\"status\":%d,\"before\":%lld,\"after\":%lld,\"allocated\":%lld}}", status, (long long)l.capacity,
                      (long long)after.capacity, (long long)after.allocated);
+                answer(fd, &b);
+            }
+        } else if (!strcmp(name, "snapshots")) {
+            // {"snapshots": {"path": "/mnt4"}}: the snapshots of the volume
+            // mounted there (fs_snapshot_list), one name a line. Reads only.
+            char path[512] = "", names[16384] = "";
+            size_t n = 0;
+            int fdir = text(line, "path", path, sizeof path) ? -1 : open(path, O_RDONLY | O_DIRECTORY);
+            if (fdir < 0) fail(fd, "no such mounted volume");
+            else {
+                struct attrlist al = {0};
+                al.bitmapcount = ATTR_BIT_MAP_COUNT;
+                al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME;
+                char raw[16384];
+                int count, err = 0;
+                while ((count = fs_snapshot_list(fdir, &al, raw, sizeof raw, 0)) > 0) {
+                    const char *p = raw;
+                    for (int i = 0; i < count; i++) {
+                        uint32_t len;
+                        memcpy(&len, p, 4);
+                        const char *ref = p + 4 + sizeof(attribute_set_t);
+                        attrreference_t ar;
+                        memcpy(&ar, ref, sizeof ar);
+                        const char *nm = ref + ar.attr_dataoffset;
+                        if (n + 300 < sizeof names) n += (size_t)snprintf(names + n, sizeof names - n, "%s\n", nm);
+                        p += len;
+                    }
+                }
+                if (count < 0) err = errno;
+                close(fdir);
+                say("snapshots of %s: %s", path, err ? strerror(err) : "listed");
+                if (err) fail(fd, strerror(err));
+                else {
+                    puts_(&b, "{\"ok\":{\"text\":");
+                    putstr(&b, names, n);
+                    puts_(&b, "}}");
+                    answer(fd, &b);
+                }
+            }
+        } else if (!strcmp(name, "snapshot_delete")) {
+            // {"snapshot_delete": {"path": "/mnt4", "name": "..."}}: removes
+            // one snapshot of the volume mounted (read-write) there. Can't be
+            // undone. The test build for OrchardLinux/tools#399 (iOS 12).
+            char path[512] = "", snap[256] = "";
+            int fdir = (text(line, "path", path, sizeof path) || text(line, "name", snap, sizeof snap) || !snap[0] || strchr(snap, '/'))
+                           ? -1 : open(path, O_RDONLY | O_DIRECTORY);
+            if (fdir < 0) fail(fd, "snapshot_delete takes the path of a mounted volume and a snapshot name");
+            else {
+                int status = fs_snapshot_delete(fdir, snap, 0) ? errno : 0;
+                close(fdir);
+                say("fs_snapshot_delete(%s, %s): %d (%s)", path, snap, status, status ? strerror(status) : "ok");
+                putf(&b, "{\"ok\":{\"status\":%d}}", status);
                 answer(fd, &b);
             }
 #endif
