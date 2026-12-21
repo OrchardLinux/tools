@@ -17,6 +17,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   (`--access dopamine` on Linux, with `--xtool`, and `--access amethyst`):
   it stopped with "Key 'X-Apple-I-MD-M' not found" before asking Apple.
   Orchard now uses xtool 2.0.0-beta.5.
+- Signing in with an Apple ID through xtool no longer ends with Apple's
+  "503 Service Temporarily Unavailable". The server xtool gets its device
+  tokens from describes xtool's made-up Mac as running macOS 10.12, and
+  Apple refuses that; Orchard now puts a current macOS version into that
+  description, on this computer, on the way from that server to xtool.
+  The Apple ID, its password and the code go from xtool to Apple as
+  before.
 - Logs say which device they are about. A run's log takes the device's
   board into its file name (`…-resize-d201.log`, `…-cli-j71b.log`) and
   names the device, its mode and its USB port in its first lines, and the
