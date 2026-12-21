@@ -177,6 +177,32 @@ pub struct AndroidBoot {
     pub source: String,
 }
 
+/// Where `orchard install` puts a system on a board whose partition table
+/// stays as its maker made it (a phone: Samsung's bootloader follows its
+/// PIT): `install.toml` beside its device.toml. The system takes partitions
+/// that are there, by their GPT names; nothing else of the table changes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallData {
+    pub schema: u32,
+    /// The partition the root goes into (ext4 from the release's image).
+    pub root: String,
+    /// The partition the boot files go into, formatted `boot_fs`; without
+    /// one they stay in the root's /boot.
+    #[serde(default)]
+    pub boot: Option<String>,
+    /// The boot partition's filesystem, as the board's bootloader reads it:
+    /// `ext2` (lk2nd).
+    #[serde(default)]
+    pub boot_fs: Option<String>,
+    /// What the board's bootloader reads besides the BLS entries:
+    /// `extlinux` (lk2nd), which boot-entries writes from them.
+    #[serde(default)]
+    pub loader: Option<String>,
+    /// Where the values come from.
+    pub source: String,
+}
+
 /// The board's own preloader: a member of its maker's update file, read
 /// with ranges, and the part of it the boot ROM loads.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -785,6 +811,39 @@ impl Board {
             }
         }
         Ok(data)
+    }
+
+    /// Where an install goes on a board whose table stays (`install.toml`),
+    /// or None for a board whose installer plans its own partitions.
+    pub fn install_data(&self) -> Result<Option<InstallData>> {
+        let path = self.dir.join("install.toml");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let data: InstallData = toml::from_str(&text)
+            .map_err(|e| Error::new(Code::Format, e.message().to_owned()))
+            .context(path.display())?;
+        if data.schema != 1 {
+            return Err(Error::new(
+                Code::Format,
+                format!("schema {} is newer than this orchard reads", data.schema),
+            )
+            .context(path.display()));
+        }
+        let bad = |what: String| Err(Error::new(Code::Format, what).context(path.display()));
+        match (data.boot.as_deref(), data.boot_fs.as_deref()) {
+            (Some(_), Some("ext2")) | (None, None) => {}
+            (Some(_), other) => return bad(format!("boot_fs {other:?} is not ext2")),
+            (None, Some(_)) => return bad("boot_fs without a boot partition".into()),
+        }
+        if !matches!(data.loader.as_deref(), None | Some("extlinux")) {
+            return bad(format!("loader {:?} is not extlinux", data.loader));
+        }
+        if data.boot.as_deref() == Some(data.root.as_str()) {
+            return bad("root and boot are the same partition".into());
+        }
+        Ok(Some(data))
     }
 
     /// The board's Android boot image data (`android-boot.toml`).
@@ -1508,6 +1567,48 @@ mod tests {
         let plain = catalog.board("x1").unwrap();
         assert_eq!(plain.chip_name, None);
         assert_eq!(catalog.board_chip(&plain).unwrap().name, "A10");
+    }
+
+    #[test]
+    fn install_data_names_the_partitions_a_system_takes_where_the_table_stays() {
+        let (root, catalog) = sample();
+        assert_eq!(catalog.board("x1").unwrap().install_data().unwrap(), None);
+        let file = root.path().join("devices/x1/install.toml");
+        fs::write(
+            &file,
+            "schema = 1\nroot = \"userdata\"\nboot = \"cache\"\nboot_fs = \"ext2\"\nloader = \"extlinux\"\nsource = \"test\"\n",
+        )
+        .unwrap();
+        let data = catalog
+            .board("x1")
+            .unwrap()
+            .install_data()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                data.root.as_str(),
+                data.boot.as_deref(),
+                data.boot_fs.as_deref(),
+                data.loader.as_deref()
+            ),
+            ("userdata", Some("cache"), Some("ext2"), Some("extlinux"))
+        );
+        for bad in [
+            "schema = 1\nroot = \"userdata\"\nboot = \"cache\"\nboot_fs = \"vfat\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nboot = \"cache\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nboot = \"userdata\"\nboot_fs = \"ext2\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nloader = \"grub\"\nsource = \"t\"\n",
+            "schema = 2\nroot = \"userdata\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nsize = 3\nsource = \"t\"\n",
+        ] {
+            fs::write(&file, bad).unwrap();
+            assert_eq!(
+                catalog.board("x1").unwrap().install_data().unwrap_err().code,
+                Code::Format,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

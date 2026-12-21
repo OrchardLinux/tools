@@ -8,6 +8,7 @@
 //! then names every partition it erases). A target is a free range or one existing Linux partition to
 //! replace. The disk has at most one XBOOTLDR boot partition: an existing one
 //! is reused, a missing one is made at the start of the target.
+use crate::catalog::InstallData;
 use orchard_cache::{Code, Error, Result};
 use serde::Deserialize;
 use orchard_formats::lwvm;
@@ -708,6 +709,136 @@ pub fn plan(
     }))
 }
 
+/// The least boot partition lk2nd looks into: it skips smaller ones unless
+/// their name starts with `boot` (lk2nd 23.1, `lk2nd/boot/boot.c:16-47`).
+pub const LK2ND_BOOT_MIN_BYTES: u64 = 16 * MIB;
+
+/// The partitions a system takes on a disk whose table stays
+/// ([`InstallData`]): the root's and the boot partition's, each the one
+/// partition of its GPT name (ASCII case ignored).
+pub fn in_place_parts(
+    layout: &Layout,
+    data: &InstallData,
+) -> Result<(Partition, Option<Partition>)> {
+    if layout.lwvm() {
+        return Err(Error::new(
+            Code::Format,
+            "partitions that stay are named on GPT disks only",
+        ));
+    }
+    let named = |name: &str| -> Result<Partition> {
+        let found: Vec<&Partition> = layout
+            .partitions
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case(name))
+            .collect();
+        match found.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(Error::new(
+                Code::NotFound,
+                format!("the disk has no partition named {name}"),
+            )),
+            _ => Err(Error::new(
+                Code::Format,
+                format!("the disk has more than one partition named {name}"),
+            )),
+        }
+    };
+    let root = named(&data.root)?;
+    let boot = data.boot.as_deref().map(named).transpose()?;
+    Ok((root, boot))
+}
+
+/// The plan for a system in partitions that stay (`install.toml`): the
+/// root and the boot partition named exactly as inspected, with `create`
+/// false; the device writes no table (docs/install-protocol.md, Plan,
+/// feature `in-place`). The entry carries the board's `loader`.
+#[allow(clippy::too_many_arguments)]
+pub fn in_place_plan(
+    layout: &Layout,
+    data: &InstallData,
+    sizes: Sizes,
+    image: Value,
+    layer: Value,
+    mut entry: Value,
+    firmware: Option<Value>,
+    account: Option<Value>,
+    uuid: &mut dyn FnMut() -> String,
+) -> Result<Value> {
+    let (root, boot) = in_place_parts(layout, data)?;
+    let block = layout.disk.sector;
+    let bytes = root.blocks * block;
+    if bytes < sizes.minimum_bytes {
+        return Err(Error::new(
+            Code::Format,
+            format!(
+                "the {} partition ({:.1} GB) is smaller than the {:.1} GB this system needs",
+                root.name,
+                bytes as f64 / 1e9,
+                sizes.minimum_bytes as f64 / 1e9
+            ),
+        ));
+    }
+    let needed = (sizes.image_expanded + sizes.layer_expanded) as f64 * 1.25;
+    if (bytes as f64) < needed {
+        return Err(Error::new(
+            Code::Format,
+            format!("the {} partition is too small for this system", root.name),
+        ));
+    }
+    let keep = |p: &Partition| {
+        json!({"create": false, "number": p.number, "name": p.name, "start": p.start,
+               "blocks": p.blocks, "partuuid": p.partuuid})
+    };
+    let boot_plan = match &boot {
+        Some(p) => {
+            if data.loader.as_deref() == Some("extlinux")
+                && p.blocks * block < LK2ND_BOOT_MIN_BYTES
+                && !p.name.to_ascii_lowercase().starts_with("boot")
+            {
+                return Err(Error::new(
+                    Code::Format,
+                    format!(
+                        "the {} partition is smaller than the 16 MiB lk2nd looks into",
+                        p.name
+                    ),
+                ));
+            }
+            let mut made = keep(p);
+            made["fs"] = json!(data.boot_fs.as_deref().unwrap_or("ext2"));
+            made["fs_uuid"] = json!(uuid());
+            made
+        }
+        None => Value::Null,
+    };
+    let label: String = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("linux")
+        .chars()
+        .take(16)
+        .collect();
+    let mut root_plan = keep(&root);
+    root_plan["fs_uuid"] = json!(uuid());
+    root_plan["fs"] = json!("ext4");
+    root_plan["label"] = json!(label);
+    if let Some(loader) = &data.loader {
+        entry["loader"] = json!(loader);
+    }
+    Ok(json!({
+        "version": PLAN_VERSION,
+        "disk": {"path": layout.disk.path, "sector": block, "table_sha256": layout.disk.table_sha256},
+        "remove": Value::Null,
+        "boot": boot_plan,
+        "root": root_plan,
+        "image": image,
+        "layer": layer,
+        "entry": entry,
+        "firmware": firmware,
+        "account": account,
+    }))
+}
+
 /// The boot entry of a release (`service.entry_for`).
 pub fn entry(name: &str, cmdline: Option<&str>, devicetree: &str) -> Value {
     let mut id = String::new();
@@ -1303,5 +1434,138 @@ mod tests {
         assert_eq!(entry("Omarchy A", None, "d")["id"], "omarchy-a");
         assert_eq!(entry("!!!", Some("quiet"), "d")["options"], "quiet fbcon=map:9 vt.global_cursor_default=0");
         assert_eq!(entry("!!!", None, "d")["id"], "linux");
+    }
+
+    /// The Galaxy S5's eMMC as it reads it (512-byte sectors): Samsung's
+    /// firmware partitions, boot with lk2nd, cache and userdata.
+    fn galaxy() -> Layout {
+        const BASIC: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+        let mut parts = vec![
+            part(1, 8192, 131072, BASIC),
+            part(15, 2_000_000, 26624, BASIC),
+            part(24, 7_000_000, 409_600, BASIC),
+            part(26, 7_500_000, 24_727_520, BASIC),
+        ];
+        for (p, name) in parts
+            .iter_mut()
+            .zip(["apnhlos", "boot", "CACHE", "userdata"])
+        {
+            p.name = name.into();
+        }
+        Layout {
+            disk: Disk {
+                path: "/dev/mmcblk0".into(),
+                sector: 512,
+                bytes: 15_758_000_128,
+                table_sha256: "t".into(),
+                table: None,
+                entries: None,
+                chunk_bytes: None,
+                header: None,
+            },
+            partitions: parts,
+            free: Vec::new(),
+            unusable: Vec::new(),
+        }
+    }
+
+    fn klte() -> InstallData {
+        InstallData {
+            schema: 1,
+            root: "userdata".into(),
+            boot: Some("cache".into()),
+            boot_fs: Some("ext2".into()),
+            loader: Some("extlinux".into()),
+            source: "test".into(),
+        }
+    }
+
+    fn in_place(layout: &Layout, data: &InstallData, minimum_bytes: u64) -> Result<Value> {
+        let mut n = 0;
+        let mut uuid = || {
+            n += 1;
+            format!("00000000-0000-4000-8000-{n:012}")
+        };
+        let sizes = Sizes {
+            image_expanded: 3_000_000_000,
+            layer_expanded: 300_000_000,
+            minimum_bytes,
+        };
+        let entry = entry(
+            "Omarchy A",
+            Some("rootwait"),
+            "qcom-msm8974pro-samsung-klte.dtb",
+        );
+        in_place_plan(
+            layout,
+            data,
+            sizes,
+            json!({}),
+            json!({}),
+            entry,
+            None,
+            None,
+            &mut uuid,
+        )
+    }
+
+    #[test]
+    fn a_system_in_partitions_that_stay_names_them_as_inspected() {
+        let layout = galaxy();
+        let plan = in_place(&layout, &klte(), 8_000_000_000).unwrap();
+        assert_eq!(plan["remove"], Value::Null);
+        assert_eq!(
+            plan["root"],
+            json!({"create": false, "number": 26, "name": "userdata", "start": 7_500_000,
+                   "blocks": 24_727_520, "partuuid": "p26", "fs_uuid": "00000000-0000-4000-8000-000000000002",
+                   "fs": "ext4", "label": "omarchy-a"})
+        );
+        // The name as the table has it, whatever case the board data uses.
+        assert_eq!(
+            plan["boot"],
+            json!({"create": false, "number": 24, "name": "CACHE", "start": 7_000_000,
+                   "blocks": 409_600, "partuuid": "p24", "fs": "ext2",
+                   "fs_uuid": "00000000-0000-4000-8000-000000000001"})
+        );
+        assert_eq!(plan["entry"]["loader"], "extlinux");
+        assert_eq!(plan["disk"]["sector"], 512);
+        assert!(plan.get("erase").is_none());
+        // Without a boot partition the boot files stay in the root.
+        let bare = InstallData {
+            boot: None,
+            boot_fs: None,
+            loader: None,
+            ..klte()
+        };
+        let plan = in_place(&layout, &bare, 8_000_000_000).unwrap();
+        assert_eq!(plan["boot"], Value::Null);
+        assert!(plan["entry"].get("loader").is_none());
+    }
+
+    #[test]
+    fn partitions_that_stay_must_be_there_once_large_enough() {
+        let layout = galaxy();
+        // 12.7 GB of userdata is less than a 13 GB minimum.
+        let error = in_place(&layout, &klte(), 13_000_000_000).unwrap_err();
+        assert!(error.message.contains("smaller than"), "{}", error.message);
+        let missing = InstallData {
+            root: "data".into(),
+            ..klte()
+        };
+        assert_eq!(
+            in_place(&layout, &missing, 1).unwrap_err().code,
+            Code::NotFound
+        );
+        let mut twice = galaxy();
+        twice.partitions[0].name = "userdata".into();
+        assert_eq!(in_place(&twice, &klte(), 1).unwrap_err().code, Code::Format);
+        // lk2nd looks into no partition under 16 MiB but one named boot*.
+        let mut small = galaxy();
+        small.partitions[2].blocks = 30_000;
+        let error = in_place(&small, &klte(), 1).unwrap_err();
+        assert!(error.message.contains("16 MiB"), "{}", error.message);
+        let mut lwvm = galaxy();
+        lwvm.disk.table = Some("lwvm".into());
+        assert!(in_place(&lwvm, &klte(), 1).is_err());
     }
 }
