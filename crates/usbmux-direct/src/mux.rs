@@ -382,13 +382,18 @@ pub(crate) mod tests {
         listening: Vec<u16>,
         version: u32,
         seq: u16,
+        /// What it puts in its version 2 headers' magic field.
+        magic: u32,
         /// Per host port: next seq of the device, bytes acknowledged by the host.
         conns: HashMap<u16, u32>,
     }
 
     impl FakeDevice {
         fn reply(&mut self, protocol: u32, body: &[u8]) {
-            let p = wire::encode(if protocol == wire::VERSION { 0 } else { self.version }, protocol, (self.seq, 0), body);
+            let mut p = wire::encode(if protocol == wire::VERSION { 0 } else { self.version }, protocol, (self.seq, 0), body);
+            if protocol != wire::VERSION && self.version >= 2 {
+                p[8..12].copy_from_slice(&self.magic.to_be_bytes());
+            }
             self.seq = self.seq.wrapping_add(1);
             // Split as USB would: at most 16 KiB per transfer.
             for chunk in p.chunks(wire::MRU) {
@@ -411,9 +416,15 @@ pub(crate) mod tests {
             let (out, to_host) = mpsc::channel();
             Fake {
                 to_host: Mutex::new(to_host),
-                device: Mutex::new(FakeDevice { out, listening: listening.to_vec(), version: 0, seq: 0, conns: HashMap::new() }),
+                device: Mutex::new(FakeDevice { out, listening: listening.to_vec(), version: 0, seq: 0, magic: wire::MAGIC, conns: HashMap::new() }),
                 sent: Arc::default(),
             }
+        }
+
+        /// A device whose version 2 headers carry `magic` instead of 0xfeedface.
+        pub fn with_magic(self, magic: u32) -> Fake {
+            self.device.lock().unwrap().magic = magic;
+            self
         }
     }
 
@@ -492,6 +503,18 @@ pub(crate) mod tests {
         s.read_exact(&mut back).unwrap();
         w.join().unwrap();
         assert!(back == message);
+    }
+
+    #[test]
+    fn a_device_with_another_magic_is_understood() {
+        // iOS 13.3 on an iPhone 7 Plus answers with 0xfaceface (#395).
+        let mux = Mux::start(Fake::new(&[62078]).with_magic(0xface_face), Duration::from_secs(5)).unwrap();
+        let mut s = mux.connect(62078, Duration::from_secs(5)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5)));
+        s.write_all(b"hello").unwrap();
+        let mut back = [0u8; 5];
+        s.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"hello");
     }
 
     #[test]
