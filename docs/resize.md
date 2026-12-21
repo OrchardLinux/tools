@@ -145,8 +145,8 @@ A11 (iPhone 8, 8 Plus, X): it works only if no passcode was set since the
 phone was last restored, the condition palera1n has there too. A passcode
 set right now is refused; whether one was set before can't be read off the
 phone, so the command asks, for this route and for `--palera1n` alike. With
-one set before, it may still work, but iOS may also stop starting and need a
-restore, which erases it.
+one set before, even once and removed again, it fails, and iOS may stop
+starting and need a restore, which erases it.
 
 1. Connect the device running iOS, unlocked: the command reads which iOS it
    has, and fetches that version's restore ramdisk and kernel from Apple.

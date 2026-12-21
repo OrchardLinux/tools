@@ -669,7 +669,7 @@ fn a11_passcode_question(now: Option<bool>) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         return Err(Error::new(Code::InvalidInput, "on this iPhone the command asks about the passcode first, which needs a terminal: nothing was changed"));
     }
-    eprintln!("On this iPhone this works only if no passcode was set since it was last restored. If one was, it may still work, but iOS may also stop starting and need a restore, which erases it.");
+    eprintln!("On this iPhone this works only if no passcode was set since it was last restored. If one was set, even once and removed again, it fails, and iOS may stop starting and need a restore, which erases it.");
     eprint!("Type yes if no passcode was set since the last restore: ");
     let mut typed = String::new();
     std::io::stdin().read_line(&mut typed)?;
