@@ -285,7 +285,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     // MediaTek's boot ROM in download mode: the mediatek-brom route, which
     // starts Linux with the board's own preloader, no DFU round.
-    if let Some(rom) = mediatek_rom(global)? {
+    if let Some(rom) = mediatek_rom_within(global, Duration::from_secs(args.wait))? {
         return run_mediatek(args, &catalog, &store, rom, file_at, started, &say);
     }
 
@@ -800,9 +800,27 @@ fn from_dfu(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str))
     Ok((session, original, seen.device))
 }
 
+/// As [`mediatek_rom_now`], waiting up to `wait` while no device of either kind
+/// is there yet: a MediaTek boot ROM that gets no handshake soon gives up
+/// download mode, so it is taken the moment it shows up. An Apple device in
+/// DFU mode or m1n1 ends the wait (None: the Apple routes take it).
+pub(crate) fn mediatek_rom_within(global: &Global, wait: Duration) -> Result<Option<Device>> {
+    let until = Instant::now() + wait;
+    loop {
+        if let Some(rom) = mediatek_rom_now(global)? {
+            return Ok(Some(rom));
+        }
+        let apple = orchard_usb::list().map_err(usb::error)?.into_iter().any(|d| matches!(d.mode, Mode::Dfu | Mode::M1n1) && global.device.location.as_ref().is_none_or(|p| p == &d.location));
+        if apple || Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The one device in MediaTek's boot ROM download mode, or waiting in its
 /// preloader (of those --location leaves), if there is one.
-pub(crate) fn mediatek_rom(global: &Global) -> Result<Option<Device>> {
+fn mediatek_rom_now(global: &Global) -> Result<Option<Device>> {
     let devices = orchard_usb::list().map_err(usb::error)?;
     let mut roms = devices.into_iter().filter(|d| matches!(d.mode, Mode::Brom | Mode::Preloader) && global.device.location.as_ref().is_none_or(|p| p == &d.location));
     match (roms.next(), roms.next()) {

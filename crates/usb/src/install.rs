@@ -66,6 +66,7 @@ enum Type {
     Stream = 0x05,
     Data = 0x06,
     Read = 0x07,
+    Prewritten = 0x08,
     Ok = 0x81,
     Error = 0x82,
     Event = 0x83,
@@ -476,6 +477,13 @@ impl Session {
     /// (`{"root", "boot"}`).
     pub fn plan(&mut self, plan: &Value) -> Result<Value, Failure> {
         self.request("plan", Type::Plan, plan)
+    }
+
+    /// Says that the computer wrote the plan's root image into the disk
+    /// file itself (`install --disk`): the device finishes as after a
+    /// verified stream. Only where `Info` lists the `prewritten` feature.
+    pub fn prewritten(&mut self, bytes: u64, sha256: &str) -> Result<Value, Failure> {
+        self.request("prewritten", Type::Prewritten, &serde_json::json!({"bytes": bytes, "sha256": sha256}))
     }
 
     /// Stages a file under `name`; `sha256` is what the device checks.

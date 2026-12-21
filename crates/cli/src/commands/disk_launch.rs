@@ -136,7 +136,14 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
     // MediaTek's download mode: the device is known by its port.
-    let rom = super::run::mediatek_rom(global)?;
+    let wait = match args.wait {
+        0 => Duration::from_secs(u64::MAX / 4),
+        s => Duration::from_secs(s),
+    };
+    let rom = match args.m1n1 {
+        Some(_) => None,
+        None => super::run::mediatek_rom_within(global, wait)?,
+    };
     let parked = match (&args.m1n1, &rom) {
         (None, None) => super::run::parked(global),
         _ => None,

@@ -92,7 +92,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default(), unit_files: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default(), unit_files: None }.run(rx));
     tx
 }
 
@@ -109,6 +109,9 @@ struct Worker {
     /// smaller messages and keep-alives.
     arm32: bool,
     gpt: Option<Gpt>,
+    /// For `install --disk`: where in the disk file the plan put the root
+    /// partition (byte offset and length), which the computer writes itself.
+    file_root: Option<(u64, u64)>,
     /// The user approved erasing iPadOS (8.21, T.16): every partition goes,
     /// and the system gets the whole disk.
     whole_disk: bool,
@@ -689,6 +692,11 @@ impl Worker {
         if let Some(zone) = crate::timezone::here() {
             plan["timezone"] = json!(zone);
         }
+        if self.disk.is_some() {
+            let sector = gpt.disk.sector;
+            let at = |k: &str| plan["root"][k].as_u64();
+            self.file_root = at("start").zip(at("blocks")).map(|(start, blocks)| (start * sector, blocks * sector));
+        }
         let t = std::time::Instant::now();
         let nodes = self.session()?.plan(&plan)?;
         eprintln!("{} timing: plan written in {:.1} s; partitions {nodes}", stamp(), t.elapsed().as_secs_f64());
@@ -805,7 +813,44 @@ impl Worker {
             let sha = sha256(&secrets);
             self.session()?.put(SECRETS, secrets.len() as u64, &sha, &mut secrets.as_slice())?;
         }
-        self.stream()
+        // Into a disk file: the root goes into the file from here, not
+        // through the device and back over the cable (docs/install-protocol.md, Prewritten).
+        let prewrite = self.disk.is_some() && self.file_root.is_some() && self.session()?.info()?.features.iter().any(|f| f == "prewritten");
+        match prewrite {
+            true => self.prewrite(),
+            false => self.stream(),
+        }
+    }
+
+    /// Writes the release's root image into the disk file, at the root
+    /// partition the plan made, checking it against the release as it goes;
+    /// then the device finishes the install.
+    fn prewrite(&mut self) -> std::result::Result<(), Fail> {
+        use orchard_inapp::image::{restore, FileRegion, Map};
+        let board = self.device.as_ref().map(|d| d.board.clone()).unwrap_or_default();
+        let release = self.executor.release_for(&board)?;
+        let root = self.executor.download(&release.root)?;
+        let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
+        let map = Map::parse(&map)?;
+        let (path, _) = self.disk.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no disk file")))?;
+        let (offset, length) = self.file_root.ok_or(Fail::Other(Error::new(Code::NotFound, "no root partition planned")))?;
+        let region = FileRegion::open(&path, offset, length)?;
+        let t = std::time::Instant::now();
+        eprintln!("{} timing: root written into the disk file from here", stamp());
+        let total = map.restored_bytes().max(1);
+        let events = self.events.clone();
+        let last = std::cell::Cell::new(0u8);
+        restore(&root, release.root.bytes, &release.root.sha256, &map, &region, &|done| {
+            let percent = (done * 100 / total) as u8;
+            if percent != last.get() {
+                last.set(percent);
+                let _ = events.send(Event::InstallProgress(percent));
+            }
+        })?;
+        timed("write root image into the disk file", release.root.bytes, t);
+        self.session()?.prewritten(release.root.bytes, &release.root.sha256)?;
+        self.send(Event::Streamed);
+        Ok(())
     }
 
     fn stream(&mut self) -> std::result::Result<(), Fail> {
@@ -1026,6 +1071,7 @@ mod tests {
             device: None,
             arm32: true,
             gpt: None,
+            file_root: None,
             whole_disk: false,
             erase: Vec::new(),
             protocol_retried: false,
