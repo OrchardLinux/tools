@@ -91,6 +91,51 @@ pub fn read(bytes: &[u8]) -> Result<Archive<'_>> {
     Ok(archive)
 }
 
+/// One header of an archive read as a stream: what the next `size` bytes
+/// (padded to 512) are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    /// The name field (with the ustar prefix); pax long names are not read.
+    pub path: String,
+    pub size: u64,
+    /// The type flag: `b'0'` or 0 for a regular file.
+    pub kind: u8,
+}
+
+impl Header {
+    /// The bytes the member takes after its header.
+    pub fn padded(&self) -> u64 {
+        self.size.div_ceil(BLOCK as u64) * BLOCK as u64
+    }
+}
+
+/// The header in one 512-byte block, or `None` for the zero block that
+/// ends an archive.
+pub fn header(block: &[u8]) -> Result<Option<Header>> {
+    let header = block.get(..BLOCK).ok_or(Error("truncated tar header"))?;
+    if header.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
+    let checksum: u32 = header
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| if (148..156).contains(&i) { 32 } else { u32::from(b) })
+        .sum();
+    if octal(&header[148..156])? != u64::from(checksum) {
+        return Err(Error("tar header checksum mismatch"));
+    }
+    let name = text(&header[0..100])?;
+    let path = match text(&header[345..500])? {
+        prefix if !prefix.is_empty() && &header[257..262] == b"ustar" => format!("{prefix}/{name}"),
+        _ => name,
+    };
+    Ok(Some(Header {
+        path,
+        size: octal(&header[124..136])?,
+        kind: header[156],
+    }))
+}
+
 /// A regular file to write, with its permission bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry<'a> {
@@ -188,6 +233,24 @@ fn text(field: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stream_headers() {
+        let bytes = super::write(&[
+            super::Entry { path: "a.img", mode: 0o644, data: &[1; 700] },
+            super::Entry { path: "b", mode: 0o644, data: b"x" },
+        ])
+        .unwrap();
+        let first = super::header(&bytes[..512]).unwrap().unwrap();
+        assert_eq!((first.path.as_str(), first.size, first.kind), ("a.img", 700, b'0'));
+        assert_eq!(first.padded(), 1024);
+        let second = super::header(&bytes[1536..2048]).unwrap().unwrap();
+        assert_eq!(second.path, "b");
+        assert_eq!(super::header(&[0; 512]).unwrap(), None);
+        let mut bad = bytes[..512].to_vec();
+        bad[0] ^= 1;
+        assert!(super::header(&bad).is_err());
+    }
+
     use super::*;
 
     fn header(name: &str, kind: u8, size: usize, prefix: &str) -> Vec<u8> {

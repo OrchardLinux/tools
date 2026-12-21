@@ -54,6 +54,11 @@ pub fn downloaded() -> u64 {
     DOWNLOADED.load(Ordering::Relaxed)
 }
 
+/// Adds bytes another client of this process downloaded to [`downloaded`].
+pub fn count(bytes: usize) {
+    DOWNLOADED.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
 /// A remote file. The caller knows its size from the catalog, so the
 /// server's idea of the size is checked, not trusted.
 pub struct Http {
