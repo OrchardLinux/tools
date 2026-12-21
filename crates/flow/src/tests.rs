@@ -2427,14 +2427,15 @@ fn install_chooses_a_system_then_makes_room_with_its_release() {
     for asset in assets::FROM_SYSTEM {
         assert!(fetches(&e).contains(&asset), "{asset:?} ahead of the choice");
     }
-    // The switch only shows the choice; Continue takes it, and fetches
-    // what differs: the dev build's root. The kernel package, still on its
-    // way, again: the runtime stopped the stable channel's downloads.
+    // The switch fetches ahead what differs: the dev build's root. The
+    // kernel package, still on its way, again: the runtime stopped the stable
+    // channel's downloads. Continue takes what was fetched ahead.
     let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
-    assert!(e.is_empty());
-    let (flow, e) = step(App::Installer, flow, Event::Continue);
     assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
     assert_eq!(fetches(&e), [Asset::RootImage, Asset::KernelPackage]);
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(fetches(&e).is_empty());
+    assert_eq!(flow.system, Some(Chosen { id: "omarchy-a".into(), channel: Channel::Dev }));
     // Found as the installer's: making room comes next, the device lit
     // without the check (that confirmed Found only).
     let (device, kind) = view_flow(App::Installer, &flow);
@@ -2453,15 +2454,66 @@ fn install_chooses_a_system_then_makes_room_with_its_release() {
 fn another_channel_fetches_a_kernel_package_still_on_its_way_again() {
     let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
     assert_eq!(*flow.assets.get(Asset::KernelPackage), AssetState::Fetching);
-    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
-    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    let (_, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     assert_eq!(fetches(&e), [Asset::RootImage, Asset::KernelPackage]);
 
     let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::AssetReady(Asset::KernelPackage)]);
-    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
-    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     assert_eq!(fetches(&e), [Asset::RootImage]);
     assert_eq!(*flow.assets.get(Asset::KernelPackage), AssetState::Ready);
+}
+
+/// Omarchy A lists edge first: "Choose a system" fetches edge ahead. When
+/// edge's newest build can't be read, the error doesn't cover the list:
+/// Stable can still be chosen, and is fetched with its own release, and
+/// Continue goes on with it (tools#402).
+#[test]
+fn a_failed_prefetch_of_the_first_channel_leaves_the_other_one_to_choose() {
+    let edge_first = vec![System {
+        id: "omarchy-a".into(),
+        name: "Omarchy A".into(),
+        channels: vec![offer(Channel::Dev, Orchard::Dev), offer(Channel::Stable, Orchard::Dev)],
+        formerly: Vec::new(),
+        unavailable: Default::default(),
+    }];
+    let mut flow = Flow { one_app: true, ..Flow::new() };
+    let mut e = Vec::new();
+    for event in [Event::Started, Event::Systems(edge_first), seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install] {
+        let (next, mut more) = step(App::Installer, flow, event);
+        flow = next;
+        e.append(&mut more);
+    }
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Dev, .. }));
+    assert!(e.contains(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
+    // Edge's pointer is missing: its root and kernel package fail.
+    let why = "https://github.com/OrchardLinux/omarchy-a/releases/download/dev/latest.json: not found";
+    let (flow, _) = step(App::Installer, flow, Event::AssetFailed(Asset::RootImage, Cause::Other, why.into()));
+    let (flow, _) = step(App::Installer, flow, Event::AssetFailed(Asset::KernelPackage, Cause::Other, why.into()));
+    assert!(flow.assets.failed().is_some());
+    assert_eq!(flow.failed_asset(), None, "no error over the list while the choice is open");
+    // Stable: its release from now on, and what failed fetched again with it.
+    let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Stable));
+    assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Stable })));
+    assert_eq!(fetches(&e), [Asset::RootImage, Asset::KernelPackage]);
+    assert_eq!(flow.assets.failed(), None);
+    // Continue takes it as it was fetched: nothing again, on to making room.
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(fetches(&e).is_empty());
+    assert_eq!(flow.system, Some(Chosen { id: "omarchy-a".into(), channel: Channel::Stable }));
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::Found);
+}
+
+/// Continue with the choice whose fetch failed: the error shows then, and
+/// Try again fetches it again.
+#[test]
+fn continue_with_a_failed_choice_shows_the_error() {
+    let (flow, _) = one_app(vec![seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install]);
+    let (flow, _) = step(App::Installer, flow, Event::AssetFailed(Asset::RootImage, Cause::Network, "offline".into()));
+    assert_eq!(flow.failed_asset(), None);
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
+    assert_eq!(flow.failed_asset(), Some((Asset::RootImage, Cause::Network, "offline")));
+    let (_, e) = step(App::Installer, flow, Event::RetryAssets);
+    assert_eq!(fetches(&e), [Asset::RootImage]);
 }
 
 #[test]
@@ -2510,10 +2562,10 @@ fn a_links_found_continues_into_its_system_then_making_room() {
     // "Choose a system" with its system alone; the version can change.
     let (flow, _) = step(App::Installer, flow, Event::Install);
     assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ChooseSystem);
-    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
-    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Dev));
     assert_eq!(e.first(), Some(&Effect::UseSystem(Chosen { id: "omarchy-a".into(), channel: Channel::Dev })));
     assert_eq!(fetches(&e), [Asset::RootImage, Asset::KernelPackage], "the dev build's root anew, and the kernel package still on its way, whose download the channel stopped");
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
     // Then making room.
     let (device, kind) = view_flow(App::Installer, &flow);
     assert_eq!(kind, ScreenKind::Found);
@@ -2686,8 +2738,8 @@ fn the_first_channel_is_the_default_and_a_channel_brings_its_orchard() {
     assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Dev, .. }));
     assert_eq!(flow.options.orchard, Orchard::Dev);
     // Stable brings orchard's releases: orchard's parts are fetched again for it.
-    let (flow, _) = step(App::Installer, flow, Event::SetChannel(Channel::Stable));
-    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    let (flow, e) = step(App::Installer, flow, Event::SetChannel(Channel::Stable));
+    let (flow, _) = step(App::Installer, flow, Event::Continue);
     assert_eq!(flow.options.orchard, Orchard::Latest);
     let fetched = fetches(&e);
     for asset in [Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::KernelPackage] {

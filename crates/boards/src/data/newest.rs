@@ -61,7 +61,9 @@ pub fn dev_build_with(cache: &Path, fetch: impl FnOnce() -> Result<Vec<u8>>, say
             let _ = remember(cache, &name);
             Ok(name)
         }
-        Err(error) if error.code == Code::Network => match last(cache) {
+        // Offline, or the pointer missing (between two builds, or a release
+        // that lost it): the build named last, as offline.
+        Err(error) if matches!(error.code, Code::Network | Code::NotFound) => match last(cache) {
             Some(name) => {
                 say(&format!(
                     "orchard's newest dev build can't be reached ({}); using {name}, the newest fetched before",
@@ -157,6 +159,21 @@ mod tests {
         assert_eq!(dev_build_with(dir.path(), offline, &say).unwrap(), "dev-20261219.1526");
         assert_eq!(said.borrow().len(), 1);
         assert!(said.borrow()[0].contains("using dev-20261219.1526"), "{:?}", said.borrow());
+    }
+
+    #[test]
+    fn a_missing_pointer_takes_the_kept_build_as_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let missing = || Err(Error::new(Code::NotFound, "latest.json: not found"));
+        // Nothing kept: still an error.
+        assert_eq!(dev_build_with(dir.path(), missing, &say).unwrap_err().code, Code::NotFound);
+        assert!(said.borrow().is_empty());
+        remember(dir.path(), "dev-20261219.1526").unwrap();
+        assert_eq!(dev_build_with(dir.path(), missing, &say).unwrap(), "dev-20261219.1526");
+        assert_eq!(said.borrow().len(), 1);
+        assert!(said.borrow()[0].contains("can't be reached (latest.json: not found); using dev-20261219.1526"), "{:?}", said.borrow());
     }
 
     #[test]
