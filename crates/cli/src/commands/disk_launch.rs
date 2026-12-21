@@ -281,7 +281,13 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     };
     // Read: the cache's lock goes, as the disk is served for hours.
     drop(local);
-    let add_on = install_env::disk_add_on(&tools, ecid)?;
+    // m1n1 paints the splash itself; a route that starts the kernel as it is
+    // leaves it to the hook, which paints it once the display is up.
+    let splash = match route.ends.as_deref() {
+        Some("zimage") => disk_file::entry_splash(&path, &entry)?,
+        _ => None,
+    };
+    let add_on = install_env::disk_add_on(&tools, ecid, splash.as_deref())?;
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(&add_on);
     let local_m1n1 = args.m1n1.as_deref().map(std::fs::read).transpose()?;
