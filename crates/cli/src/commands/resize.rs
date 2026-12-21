@@ -59,6 +59,10 @@ pub struct Args {
     /// ramdisk: the partitions after iOS (an installed Linux) may be erased
     #[arg(long)]
     erase_linux: bool,
+    /// ramdisk, iOS 12 to 14: remove its system snapshot without asking,
+    /// where it holds space. It can't be brought back
+    #[arg(long)]
+    remove_snapshot: bool,
     /// --ramdisk: a folder with the route's programs in place of the
     /// published ones (ramdisk/build.sh), and optionally kpf.bin
     #[arg(long, hide = true, value_name = "DIR")]
@@ -451,6 +455,9 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         why.hint(format!("{}; the ramdisk's log is {}", named("your iPad restarts into iPadOS"), log.display()))
     };
     let mut asked = false;
+    // The system snapshot: its removal was offered, and is under way.
+    let mut snapshot_offered = false;
+    let mut removing = false;
     let mut warned = false;
     let mut last = 0u64;
     let until = Instant::now() + Duration::from_secs(3600);
@@ -482,6 +489,31 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         };
         match event {
             Event::IpadosReady { layout } if !asked => {
+                if std::mem::take(&mut removing) {
+                    say("Removed the system snapshot");
+                }
+                // The system snapshot of iOS 12 to 14, as on the installers'
+                // split screen: asked once, before the size; --remove-snapshot
+                // answers it for scripts; without a terminal or it, it stays.
+                if let Some((snapshot, orchard_flow::SnapshotOffer::Remove)) = layout.snapshot_offer().filter(|_| !snapshot_offered) {
+                    snapshot_offered = true;
+                    eprintln!();
+                    say(&orchard_flow::snapshot_title(&layout));
+                    say(&format!("{} It can't be brought back.", orchard_flow::snapshot_body(&layout, orchard_flow::SnapshotOffer::Remove)));
+                    let approved = args.remove_snapshot
+                        || (std::io::stdin().is_terminal() && {
+                            eprint!("Remove the snapshot? Type yes to remove it, or press Enter to keep it: ");
+                            let mut typed = String::new();
+                            std::io::stdin().read_line(&mut typed)?;
+                            matches!(typed.trim(), "yes" | "y" | "Y" | "YES" | "Yes")
+                        });
+                    if approved {
+                        removing = true;
+                        say("Removing the system snapshot");
+                        send(Job::RemoveSnapshot { name: snapshot.name.clone() })?;
+                        continue;
+                    }
+                }
                 asked = true;
                 let most = layout.total_gb.saturating_sub(layout.ipados_kept_gb());
                 say(named(&format!("Storage {} GB. iPadOS has {} GB and needs at least {} GB: up to {} GB can go to Linux.", layout.total_gb, layout.ipados_gb, layout.ipados_kept_gb(), most)));
@@ -555,6 +587,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
                 say(named(&format!("iPadOS is being resized to leave {omarchy_gb} GB for Linux")));
                 guard_interrupt();
             }
+            Event::SnapshotRefused(why) => return Err(restart(Error::new(Code::Refused, format!("{}: {why}", named("your iPad didn't remove the snapshot"))))),
             Event::SplitRefused(why) => return Err(restart(Error::new(Code::Refused, why))),
             Event::SplitFinished { ok: false } => return Err(restart(Error::new(Code::Refused, "the split stopped"))),
             Event::SplitFinished { ok: true } => break args.size,

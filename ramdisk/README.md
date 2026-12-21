@@ -33,6 +33,26 @@ gives none, the disk's own checkpoints say it) and the installer shows
 that. Nothing waits between steps, because there are none. `cancel` asks
 APFS to give the shrink up; APFS then puts the container back as it was.
 
+## The system snapshot (iOS 12 to 14)
+
+A restore leaves a snapshot of the system volume
+(`com.apple.os.update-<hash>`). APFS shrinks past no block a snapshot owns,
+and the restore's first metadata lies at the container's end: the minimum
+APFS reports is then nearly the whole container (126.3 of 128 GB on an
+iPhone 6 Plus with iOS 12.5.8, tools#399). The program reports the snapshot
+in the layout (`systemSnapshot`, as the companion does) and takes
+`remove_snapshot` as the companion does: it mounts the system volume for
+writing, deletes the snapshot, keeps the volume mounted until the disk no
+longer counts it (the delete only sets it aside; APFS lets its blocks go
+in the background, and only while the volume is mounted), and answers the
+storage with APFS's new minimum. Run on that iPhone 6 Plus by hand; the
+request as a whole, iOS 13 and 14, and iPads have not run on a device.
+From iOS 15 on iOS starts from its sealed snapshot alone: nothing is
+reported there.
+
+`snapshots` and `snapshot_delete` are the two steps alone, for the shell
+(`orchard ramdisk-shell request '{"snapshots":{"path":"/mnt1"}}'`).
+
 ## Running it
 
 The route's two programs are published with each release and fetched when

@@ -569,9 +569,14 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         say(&format!("Starting Apple's update ramdisk by the {} route; nothing is restored", route.name));
         let device_started = Instant::now();
         let program = ramdisk_program.as_deref().map(|binary| orchard_boards::ramdisk::Program { binary, token: &ramdisk_token, trusted: &ramdisk_trusted, whole: None });
-        // orchard ramdisk-shell finds this boot's token there.
+        // orchard ramdisk-shell finds this boot's token there, and orchard
+        // resize --ramdisk under the device's own name: it can then use the
+        // ramdisk this run started.
         if ramdisk_program.is_some() {
             std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk_token)?;
+            if let Some(ecid) = original.identity.ecid.as_deref() {
+                orchard_runtime::ramdisk_access::save_token(executor.cache(), ecid, &ramdisk_token)?;
+            }
         }
         match &kpf {
             Some(kpf) => {
