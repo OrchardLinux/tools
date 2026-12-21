@@ -76,7 +76,8 @@ const KEPT: &str = "orchard-builds";
 const KEEP_BUILDS: usize = 3;
 
 /// The build's small file `file`: fetched now, and kept; where orchard's
-/// releases can't be reached, the copy kept from before.
+/// releases can't be reached or the file is missing there, the copy kept
+/// from before.
 fn kept(cache: &Path, build: &str, file: &str, fetch: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
     let dir = cache.join(KEPT).join(build);
     let path = dir.join(file);
@@ -89,7 +90,7 @@ fn kept(cache: &Path, build: &str, file: &str, fetch: impl FnOnce() -> Result<Ve
             }
             Ok(bytes)
         }
-        Err(error) if error.code == Code::Network => match std::fs::read(&path) {
+        Err(error) if matches!(error.code, Code::Network | Code::NotFound) => match std::fs::read(&path) {
             Ok(bytes) => {
                 // The newest dev build's line said which build is used.
                 if build == "latest" {
@@ -253,9 +254,13 @@ mod tests {
         assert_eq!(kept(cache.path(), "dev-1", "platforms.toml", offline).unwrap_err().code, Code::Network);
         assert_eq!(kept(cache.path(), "dev-1", "platforms.toml", || Ok(b"one".to_vec())).unwrap(), b"one");
         assert_eq!(kept(cache.path(), "dev-1", "platforms.toml", offline).unwrap(), b"one");
+        // Missing there: the copy too, as offline; nothing kept, still the error.
+        let missing = || Err(Error::new(Code::NotFound, "gone"));
+        assert_eq!(kept(cache.path(), "dev-1", "platforms.toml", missing).unwrap(), b"one");
+        assert_eq!(kept(cache.path(), "dev-0", "platforms.toml", missing).unwrap_err().code, Code::NotFound);
         // Another failure is not covered by the copy.
-        let e = kept(cache.path(), "dev-1", "platforms.toml", || Err(Error::new(Code::NotFound, "gone"))).unwrap_err();
-        assert_eq!(e.code, Code::NotFound);
+        let e = kept(cache.path(), "dev-1", "platforms.toml", || Err(Error::new(Code::Format, "garbled"))).unwrap_err();
+        assert_eq!(e.code, Code::Format);
         // Only the newest few builds' files stay.
         for n in 2..=5 {
             std::thread::sleep(std::time::Duration::from_millis(20));

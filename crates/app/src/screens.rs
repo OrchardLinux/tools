@@ -1506,7 +1506,7 @@ fn quit_dialog(state: &State, focus: &gpui::FocusHandle, cx: &mut Context<Instal
 
 /// The first asset that failed for good: why, and the reason.
 pub fn failed_download(installer: &Installer) -> Option<(orchard_flow::assets::Asset, orchard_flow::Cause, String)> {
-    installer.flow.assets.failed().map(|(a, cause, why)| (a, cause, why.to_owned()))
+    installer.flow.failed_asset().map(|(a, cause, why)| (a, cause, why.to_owned()))
 }
 
 /// An asset failed for good (draft copy): what, why, and try again. Only a

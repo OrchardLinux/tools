@@ -85,6 +85,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- Picking Stable on "Choose a system" works even when Edge's newest build
+  can't be fetched: switching the channel fetches that channel's system
+  right away, and a failed download of a choice not taken yet no longer
+  covers the list (Continue with that choice shows it, with Try again).
+  A missing pointer to orchard's newest build falls back to the build
+  used before, as offline does.
 - The resize from Apple's restore ramdisk (experimental) works on an
   iPhone 6s (A9, iOS 15.3.1): on A7 to A9 the phone's storage showed up
   empty in the ramdisk, because the second boot stage still started the

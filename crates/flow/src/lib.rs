@@ -1441,6 +1441,18 @@ impl Flow {
         (at, self.channel_of(at, wanted))
     }
 
+    /// The first asset that failed for good, for the error the app shows
+    /// with Try again. Not while "Choose a system" is up: what failed there
+    /// was fetched ahead for a choice not made yet, and the error over the
+    /// list would keep the user from choosing another channel or system.
+    /// Continue with that choice shows it.
+    pub fn failed_asset(&self) -> Option<(assets::Asset, Cause, &str)> {
+        if matches!(self.state, State::ChooseSystem { .. }) {
+            return None;
+        }
+        self.assets.failed()
+    }
+
     /// The first system of the list `device` can install.
     fn first_available(&self, device: &Device) -> Option<usize> {
         self.systems.iter().position(|s| s.unavailable_on(device).is_none())
@@ -2065,12 +2077,15 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 State::ChooseSystem { selected, .. } => *selected,
                 _ => return (flow, out),
             };
-            if flow.systems.get(at).is_some_and(|s| s.has(wanted)) {
-                if let State::ChooseSystem { channel, .. } = &mut flow.state {
-                    *channel = wanted;
-                }
+            if !flow.systems.get(at).is_some_and(|s| s.has(wanted)) {
+                return (flow, out);
             }
-            return (flow, out);
+            if let State::ChooseSystem { channel, .. } = &mut flow.state {
+                *channel = wanted;
+            }
+            // Fetched ahead from now on is the new channel's (a failed fetch
+            // of the other one is started again with it).
+            return ahead_with(flow, at, Some(wanted));
         }
         // The system is chosen: its release from now on, then Found as the
         // installer's ("Make room").
@@ -3451,11 +3466,18 @@ fn carried(before: &Device, now: Device) -> Device {
 /// takes the choice (the runtime stops what it no longer needs).
 fn ahead(flow: Flow, at: usize) -> (Flow, Vec<Effect>) {
     let Some(system) = flow.systems.get(at) else { return (flow, Vec::new()) };
+    let wanted = flow.system.as_ref().filter(|c| c.id == system.id).map(|c| c.channel).or(flow.channel);
+    ahead_with(flow, at, wanted)
+}
+
+/// [`ahead`] with the channel the user picked: its release fetched ahead
+/// instead of the one before.
+fn ahead_with(flow: Flow, at: usize, wanted: Option<Channel>) -> (Flow, Vec<Effect>) {
+    let Some(system) = flow.systems.get(at) else { return (flow, Vec::new()) };
     // Nothing of a system the device can't install.
     if flow.state.device().is_some_and(|d| system.unavailable_on(d).is_some()) {
         return (flow, Vec::new());
     }
-    let wanted = flow.system.as_ref().filter(|c| c.id == system.id).map(|c| c.channel).or(flow.channel);
     let chosen = Chosen { id: system.id.clone(), channel: system.pick(wanted) };
     if flow.system.as_ref() == Some(&chosen) {
         return (flow, Vec::new());
@@ -3482,10 +3504,12 @@ fn use_system(mut flow: Flow, chosen: Chosen) -> (Flow, Vec<Effect>) {
     // the system's packages; the kernel follows orchard's channel). A kernel
     // package still on its way is fetched again too: the runtime stops every
     // download of the system before, and the account step waited for it
-    // for good ("Still downloading", with nothing downloading).
+    // for good ("Still downloading", with nothing downloading). One that
+    // failed reading the other channel's release is tried again with this one.
+    let kernel_again = matches!(flow.assets.get(Asset::KernelPackage), AssetState::Fetching | AssetState::Failed(..));
     let again: &[Asset] = match &flow.system {
         Some(c) if c.id != chosen.id => &assets::FROM_SYSTEM,
-        Some(c) if c.channel != chosen.channel && *flow.assets.get(Asset::KernelPackage) == AssetState::Fetching => &assets::FROM_SYSTEM,
+        Some(c) if c.channel != chosen.channel && kernel_again => &assets::FROM_SYSTEM,
         Some(c) if c.channel != chosen.channel => &[Asset::RootImage],
         _ => &[],
     };
