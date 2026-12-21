@@ -157,6 +157,26 @@ pub struct UpdateFile {
     pub sha256: String,
 }
 
+/// The board's Android boot image data, for routes that start Linux as one
+/// (lk2nd's fastboot): `android-boot.toml` beside its device.toml.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AndroidBoot {
+    pub schema: u32,
+    /// Where the board's bootloader loads each part, as mkbootimg's base and offsets.
+    pub base: u32,
+    pub kernel_offset: u32,
+    pub ramdisk_offset: u32,
+    pub second_offset: u32,
+    pub tags_offset: u32,
+    pub page_size: u32,
+    /// Kernel arguments the board needs on every start, after the payload's own.
+    #[serde(default)]
+    pub cmdline: String,
+    /// Where the values come from.
+    pub source: String,
+}
+
 /// The board's own preloader: a member of its maker's update file, read
 /// with ranges, and the part of it the boot ROM loads.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -746,6 +766,20 @@ impl Board {
             if !safe || file.bytes == 0 || file.offset.checked_add(file.bytes).is_none() {
                 return Err(Error::new(Code::Format, format!("firmware file {} is no file below lib/firmware", file.destination)).context(path.display()));
             }
+        }
+        Ok(data)
+    }
+
+    /// The board's Android boot image data (`android-boot.toml`).
+    pub fn android_boot(&self) -> Result<AndroidBoot> {
+        let path = self.dir.join("android-boot.toml");
+        if !path.is_file() {
+            return Err(Error::new(Code::NotFound, "the board's data has no android-boot.toml for a fastboot route").context(&self.name));
+        }
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let data: AndroidBoot = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+        if data.schema != 1 {
+            return Err(Error::new(Code::Format, format!("schema {} is newer than this orchard reads", data.schema)).context(path.display()));
         }
         Ok(data)
     }

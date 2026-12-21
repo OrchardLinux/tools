@@ -55,6 +55,7 @@ pub fn mode_label(device: &Device) -> String {
         Mode::Linux => "Orchard Linux".to_owned(),
         Mode::Brom => "MediaTek boot ROM".to_owned(),
         Mode::Preloader => "MediaTek preloader".to_owned(),
+        Mode::Fastboot => "fastboot".to_owned(),
     }
 }
 

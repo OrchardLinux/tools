@@ -10,6 +10,7 @@ pub mod access_dopamine;
 pub mod mediatek;
 pub mod mediatek_emmc;
 pub mod zimage;
+pub mod lk2nd;
 pub mod bench;
 pub mod busy;
 pub mod chain;
@@ -274,6 +275,16 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
                 [] => format!("Unknown device (MediaTek chip {:#x})", unit.chip),
                 _ => format!("A device with MediaTek's {:#x}: {}", unit.chip, several.iter().map(|b| b.display_name.as_str()).collect::<Vec<_>>().join(" or ")),
             }),
+        };
+        return Some(Seen { device, mode: UsbMode::PwnedDfu });
+    }
+    // A phone in lk2nd's fastboot names its board by device tree compatible
+    // and its unit by serial number, when asked.
+    if usb.mode == orchard_usb::Mode::Fastboot {
+        let unit = lk2nd::unit(usb)?;
+        let device = match catalog.board_reported(&unit.compatible) {
+            Ok(board) => describe(catalog, &board, &unit.id),
+            Err(_) => unknown(&unit.id, &format!("Unknown phone ({})", unit.compatible)),
         };
         return Some(Seen { device, mode: UsbMode::PwnedDfu });
     }

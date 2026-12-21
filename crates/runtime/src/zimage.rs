@@ -14,6 +14,7 @@ pub use crate::mediatek::Linux;
 pub fn boot(route: &str, catalog: &Catalog, store: &Store, board: &str, session: &mut Session<Host>, linux: &Linux, say: &mut dyn FnMut(&str)) -> Result<()> {
     match route {
         "mediatek-brom" => crate::mediatek::boot(catalog, store, board, session, linux, say),
+        "lk2nd" => crate::lk2nd::boot(catalog, board, session, linux, say),
         other => Err(Error::new(Code::Unsupported, format!("the {other} route has no start of a zImage yet"))),
     }
 }

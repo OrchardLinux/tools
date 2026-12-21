@@ -5,6 +5,7 @@
 //! value that borrows from its input.
 pub mod adt;
 pub mod android_boot;
+pub mod android_bootimg;
 pub mod aop;
 pub mod apple_nvram;
 pub mod apfs;

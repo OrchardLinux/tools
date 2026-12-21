@@ -1,0 +1,150 @@
+//! The lk2nd route: a Qualcomm phone whose boot partition holds lk2nd, a
+//! second-stage bootloader that offers fastboot where the maker's bootloader
+//! has none (Samsung). Linux goes to it as an Android boot image, sent with
+//! fastboot and started from RAM: the kernel with its device tree after it
+//! (lk2nd picks that tree, fills in memory, command line and RAM disk) and
+//! the initramfs. Nothing is written to the phone.
+use crate::mediatek::Linux;
+use orchard_boards::catalog::Catalog;
+use orchard_cache::store::sha256;
+use orchard_cache::{Code, Error, Result};
+use orchard_device::session::Session;
+use orchard_device::usb;
+use orchard_formats::android_bootimg::{BootImage, Layout};
+use orchard_usb::fastboot::Fastboot;
+use orchard_usb::{Host, Mode};
+use std::time::Duration;
+
+/// Starts `linux` on the session's device, a `board` waiting in lk2nd's
+/// fastboot.
+pub fn boot(catalog: &Catalog, board: &str, session: &mut Session<Host>, linux: &Linux, say: &mut dyn FnMut(&str)) -> Result<()> {
+    if linux.kernel.get(0x24..0x28) != Some(&0x016f_2818u32.to_le_bytes()[..]) {
+        return Err(Error::new(Code::Format, "the kernel is no 32-bit ARM zImage"));
+    }
+    let board = catalog.board(board)?;
+    let data = board.android_boot()?;
+    let image = image(linux, &data)?;
+
+    let device = session.check()?.clone();
+    if device.mode != Mode::Fastboot {
+        return Err(Error::new(Code::Unsupported, format!("the device is in {} mode, not lk2nd's fastboot", device.mode.as_str())));
+    }
+    let mut fastboot = Fastboot::open(&device).map_err(usb::error)?;
+    // lk2nd names the board it found itself on; the image is for that one.
+    let found = fastboot.getvar("lk2nd:compatible", session.timeout(Duration::from_secs(5))?).map_err(usb::error)?;
+    if !board.dt_compatible.iter().any(|c| *c == found) {
+        return Err(Error::new(Code::Unsupported, format!("lk2nd reports {found}, not {}", board.display_name)));
+    }
+    say(&format!("Sending Linux to lk2nd ({} MB)", image.len().div_ceil(1 << 20)));
+    fastboot.download(&image, session.timeout(Duration::from_secs(120))?).map_err(usb::error)?;
+    say("Starting Linux from RAM");
+    if fastboot.boot(session.timeout(Duration::from_secs(10))?).map_err(usb::error)? == orchard_usb::Sent::Unconfirmed {
+        say("lk2nd's answer to the start was lost; only Linux showing up confirms it");
+    }
+    Ok(())
+}
+
+/// The Android boot image for `linux` on a board with `data`: the payload's
+/// kernel arguments, then the board's.
+pub fn image(linux: &Linux, data: &orchard_boards::catalog::AndroidBoot) -> Result<Vec<u8>> {
+    let mut kernel = linux.kernel.to_vec();
+    kernel.extend_from_slice(linux.tree);
+    let cmdline = [linux.bootargs.unwrap_or(""), &data.cmdline].iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let image = BootImage {
+        layout: Layout {
+            base: data.base,
+            kernel_offset: data.kernel_offset,
+            ramdisk_offset: data.ramdisk_offset,
+            second_offset: data.second_offset,
+            tags_offset: data.tags_offset,
+            page_size: data.page_size,
+        },
+        kernel,
+        ramdisk: linux.initramfs.to_vec(),
+        second: Vec::new(),
+        cmdline,
+        name: "orchard".to_string(),
+    };
+    image.build().map_err(|e| Error::new(Code::Format, e.0))
+}
+
+/// What lk2nd says of a phone: the board it found (its device tree
+/// compatible) and the id the unit goes by in place of an ECID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    pub compatible: String,
+    pub id: String,
+}
+
+/// The units asked this run, by USB port and address.
+static UNITS: std::sync::Mutex<Vec<(String, u8, Unit)>> = std::sync::Mutex::new(Vec::new());
+
+/// The unit of a phone in lk2nd's fastboot, asked once each time it
+/// enumerates. None for a device that can't be asked or a bootloader other
+/// than lk2nd (no `lk2nd:compatible`).
+pub fn unit(device: &orchard_usb::Device) -> Option<Unit> {
+    if device.mode != Mode::Fastboot {
+        return None;
+    }
+    let mut units = UNITS.lock().expect("units lock");
+    if let Some((_, _, unit)) = units.iter().find(|(location, address, _)| *location == device.location && *address == device.address) {
+        return Some(unit.clone());
+    }
+    let mut fastboot = Fastboot::open(device).ok()?;
+    let compatible = fastboot.getvar("lk2nd:compatible", Duration::from_secs(2)).ok()?;
+    let serial = fastboot.getvar("serialno", Duration::from_secs(2)).ok()?;
+    let unit = Unit { compatible, id: id_of(&serial) };
+    units.retain(|(location, _, _)| *location != device.location);
+    units.push((device.location.clone(), device.address, unit.clone()));
+    Some(unit)
+}
+
+/// The id a unit goes by in place of an ECID, made from the bootloader's
+/// serial number, which itself is never shown (as mediatek::id_of).
+pub fn id_of(serial: &str) -> String {
+    let digest = sha256(format!("orchard-fastboot-{serial}").as_bytes());
+    let value = u64::from_str_radix(&digest[..12], 16).expect("hexadecimal") | 1 << 47;
+    format!("{value:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchard_boards::catalog::AndroidBoot;
+
+    fn klte() -> AndroidBoot {
+        AndroidBoot {
+            schema: 1,
+            base: 0,
+            kernel_offset: 0x8000,
+            ramdisk_offset: 0x0500_0000,
+            second_offset: 0x00f0_0000,
+            tags_offset: 0x04e0_0000,
+            page_size: 2048,
+            cmdline: "msm.allow_vram_carveout=1".to_string(),
+            source: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_image_carries_kernel_and_tree_then_initramfs_and_both_argument_lists() {
+        let mut kernel = vec![0u8; 0x40];
+        kernel[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+        let linux = Linux { kernel: &kernel, tree: b"\xd0\x0d\xfe\xed tree", initramfs: b"cpio", bootargs: Some("rdinit=/init") };
+        let image = BootImage::parse(&image(&linux, &klte()).unwrap()).unwrap();
+        assert_eq!(image.kernel.len(), 0x40 + 9);
+        assert_eq!(&image.kernel[0x40..], b"\xd0\x0d\xfe\xed tree");
+        assert_eq!(image.ramdisk, b"cpio");
+        assert_eq!(image.cmdline, "rdinit=/init msm.allow_vram_carveout=1");
+        assert_eq!((image.layout.kernel_offset, image.layout.ramdisk_offset, image.layout.tags_offset), (0x8000, 0x0500_0000, 0x04e0_0000));
+    }
+
+    #[test]
+    fn ids_look_like_ecids_and_hide_the_serial() {
+        let id = id_of("8a9bd7b3");
+        assert_eq!(id.len(), 12);
+        assert!(!id.contains("8a9bd7b3"));
+        assert_eq!(id, id_of("8a9bd7b3"));
+        assert_ne!(id, id_of("8a9bd7b4"));
+    }
+}

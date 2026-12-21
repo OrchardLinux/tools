@@ -22,6 +22,8 @@ pub enum Mode {
     Brom,
     /// A MediaTek preloader waiting for a download tool.
     Preloader,
+    /// A phone's bootloader in fastboot mode (lk2nd on Qualcomm phones).
+    Fastboot,
 }
 
 impl Mode {
@@ -36,6 +38,7 @@ impl Mode {
             Mode::Linux => "linux",
             Mode::Brom => "brom",
             Mode::Preloader => "preloader",
+            Mode::Fastboot => "fastboot",
         }
     }
 
@@ -112,6 +115,8 @@ pub fn classify(vendor: u16, product: u16) -> Option<(Mode, Option<System>)> {
         (M1N1_VID, M1N1_PID) => Some((Mode::M1n1, None)),
         (MEDIATEK_VID, 0x0003) => Some((Mode::Brom, None)),
         (MEDIATEK_VID, 0x2000) => Some((Mode::Preloader, None)),
+        // Google's id, which CAF lk and lk2nd keep for fastboot.
+        (0x18d1, 0xd00d) => Some((Mode::Fastboot, None)),
         (APPLE_VID, 0x4142) => orchard(System::Recovery),
         (APPLE_VID, 0x4144) => orchard(System::Ram),
         (APPLE_VID, 0x4145) => orchard(System::Installed),
