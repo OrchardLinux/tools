@@ -22,6 +22,7 @@ pub mod dfu;
 pub mod disk;
 pub mod install;
 pub mod m1n1;
+pub mod mediatek;
 pub mod pongo;
 pub mod recovery;
 pub mod wsl;

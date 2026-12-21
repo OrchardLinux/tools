@@ -8,6 +8,7 @@ pub mod afc;
 pub mod split_check;
 pub mod access_dopamine;
 pub mod autogo;
+pub mod mediatek;
 pub mod bench;
 pub mod busy;
 pub mod chain;

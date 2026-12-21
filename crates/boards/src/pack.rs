@@ -170,6 +170,7 @@ mod tests {
             patcher: String::new(),
             entry: String::new(),
             m1n1: String::new(),
+            brom: None,
         }
     }
 

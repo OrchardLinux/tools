@@ -159,6 +159,15 @@ fn attached_board(global: &Global, root: &Path) -> Option<String> {
 }
 
 impl BuildArgs {
+    /// The board named with --device, else in the project's
+    /// orchard.local.toml.
+    pub fn board(&self) -> Result<Option<String>> {
+        match &self.device {
+            Some(device) => Ok(Some(device.clone())),
+            None => Ok(project::local(&self.directory)?.device),
+        }
+    }
+
     /// The loader given to use as it is.
     pub fn loader(&self) -> Option<&Path> {
         self.loader.as_deref()

@@ -53,6 +53,8 @@ pub fn mode_label(device: &Device) -> String {
         Mode::Pongo => "Pongo".to_owned(),
         Mode::M1n1 => "m1n1".to_owned(),
         Mode::Linux => "Orchard Linux".to_owned(),
+        Mode::Brom => "MediaTek boot ROM".to_owned(),
+        Mode::Preloader => "MediaTek preloader".to_owned(),
     }
 }
 

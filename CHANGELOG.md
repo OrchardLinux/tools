@@ -61,6 +61,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   a ramdisk that `orchard run --apple-ramdisk` started, and the ramdisk
   shell's `prepare` no longer hangs on iOS 12.
 
+- `orchard run --device tank` starts Linux on a Fire TV Stick (2nd
+  generation) from its boot ROM's download mode, in about 15 s and without
+  root: the boot ROM is unlocked, Amazon's own preloader (read from Amazon's
+  update, checked and cached) is started from RAM and takes the kernel, its
+  device tree and initramfs (the `mediatek-brom` route). A stick that waits
+  in its preloader from an earlier start goes on from there.
 - Installing on an iPhone SE copies the phone's own modem files from iOS
   (its baseband ticket, the modem images signed for its iOS, its EFS and
   calibration) into the new system, before anything on the disk changes,

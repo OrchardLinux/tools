@@ -76,6 +76,74 @@ pub struct Chip {
     /// has none.
     #[serde(default)]
     pub m1n1: String,
+    /// A MediaTek chip's boot ROM, for the `mediatek-brom` route.
+    #[serde(default)]
+    pub brom: Option<Brom>,
+}
+
+/// Addresses in a MediaTek chip's boot ROM and its RAM, from the ROM image
+/// (`[brom]` in the chip file): what the `mediatek-brom` route starts the
+/// preloader with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Brom {
+    /// Where the ROM keeps the pointer its register-access command's base
+    /// is made from.
+    pub register_access: u32,
+    /// The watchdog block.
+    pub watchdog: u32,
+    /// The table of regions SEND_DA loaded, which JUMP_DA starts only
+    /// inside of: a count, then entries of start, length, end and
+    /// signature length.
+    pub da_regions: u32,
+    /// The byte that says the loaded code's signature checked out.
+    pub da_verified: u32,
+    /// The pointer to the configuration that may ask for a region count.
+    pub da_config: u32,
+    /// The ROM's hand-off routine (Thumb, odd), which fills the boot
+    /// argument block it starts a preloader with.
+    pub handoff: u32,
+    /// That block, which the preloader takes in r4.
+    pub boot_arguments: u32,
+}
+
+/// How the `mediatek-brom` route starts a board's preloader, from
+/// `mediatek.toml` beside its `device.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mediatek {
+    pub schema: u32,
+    pub preloader: Preloader,
+    #[serde(default, rename = "patch")]
+    pub patches: Vec<Patch>,
+}
+
+/// The board's own preloader: a member of its maker's update file, read
+/// with ranges, and the part of it the boot ROM loads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preloader {
+    pub url: String,
+    pub size: u64,
+    pub member: String,
+    pub sha256: String,
+    /// The image the boot ROM loads: `length` bytes from `offset` in the
+    /// member, placed at `load`, entered at `entry`.
+    pub offset: u32,
+    pub length: u32,
+    pub load: u32,
+    pub entry: u32,
+}
+
+/// A change to the preloader: the bytes at `address` (hexadecimal text)
+/// must read `old`, and become `new`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    pub address: u32,
+    pub old: String,
+    pub new: String,
+    pub why: String,
 }
 
 /// A feature from `features.toml`: its key and its label.
@@ -515,6 +583,21 @@ impl Board {
         let path = self.dir.join("boot.json");
         let text = std::fs::read_to_string(&path).context(path.display())?;
         boot_data(&text).context(path.display())
+    }
+
+    /// How the `mediatek-brom` route starts the board's preloader, from
+    /// `mediatek.toml`.
+    pub fn mediatek(&self) -> Result<Mediatek> {
+        let path = self.dir.join("mediatek.toml");
+        if !path.is_file() {
+            return Err(Error::new(Code::NotFound, "the board's data has no mediatek.toml for the mediatek-brom route").context(&self.name));
+        }
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let data: Mediatek = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+        if data.schema != 1 {
+            return Err(Error::new(Code::Format, format!("schema {} is newer than this orchard reads", data.schema)).context(path.display()));
+        }
+        Ok(data)
     }
 
     /// The board's addresses for Cascadia's loader, from `loaders.cascadia`

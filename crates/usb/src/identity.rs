@@ -5,6 +5,7 @@ const M1N1_VID: u16 = 0x1209;
 const M1N1_PID: u16 = 0x316d;
 const LINUX_FOUNDATION_VID: u16 = 0x1d6b;
 const NETCHIP_VID: u16 = 0x0525;
+const MEDIATEK_VID: u16 = 0x0e8d;
 
 /// What a device is running, as told by its USB ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -17,6 +18,10 @@ pub enum Mode {
     Pongo,
     M1n1,
     Linux,
+    /// MediaTek's boot ROM in USB download mode.
+    Brom,
+    /// A MediaTek preloader waiting for a download tool.
+    Preloader,
 }
 
 impl Mode {
@@ -29,6 +34,8 @@ impl Mode {
             Mode::Pongo => "pongo",
             Mode::M1n1 => "m1n1",
             Mode::Linux => "linux",
+            Mode::Brom => "brom",
+            Mode::Preloader => "preloader",
         }
     }
 
@@ -103,6 +110,8 @@ pub fn classify(vendor: u16, product: u16) -> Option<(Mode, Option<System>)> {
         (APPLE_VID, 0x1290..=0x12af) => Some((Mode::Normal, None)),
         (APPLE_VID, 0x4141) => Some((Mode::Pongo, None)),
         (M1N1_VID, M1N1_PID) => Some((Mode::M1n1, None)),
+        (MEDIATEK_VID, 0x0003) => Some((Mode::Brom, None)),
+        (MEDIATEK_VID, 0x2000) => Some((Mode::Preloader, None)),
         (APPLE_VID, 0x4142) => orchard(System::Recovery),
         (APPLE_VID, 0x4144) => orchard(System::Ram),
         (APPLE_VID, 0x4145) => orchard(System::Installed),
