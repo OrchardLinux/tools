@@ -33,6 +33,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   instead of sending it to the device and back over the cable: on the Fire
   TV Stick an install takes about 1 minute instead of 12. Devices whose
   install program can't take it yet keep the old way.
+- Firmware recipes can extract the SGX554MP4 microkernel from an iOS 10
+  prelinked kernel with `sgx554-from-kernelcache@1` (`SGXDriver554`), for
+  the iPad 4's `apple/sgx554-s5l8955x.fw`.
 - Signing in with an Apple ID works again where Orchard signs with xtool
   (`--access dopamine` on Linux, with `--xtool`, and `--access amethyst`):
   it stopped with "Key 'X-Apple-I-MD-M' not found" before asking Apple.
