@@ -56,6 +56,7 @@ pub fn mode_label(device: &Device) -> String {
         Mode::Brom => "MediaTek boot ROM".to_owned(),
         Mode::Preloader => "MediaTek preloader".to_owned(),
         Mode::Fastboot => "fastboot".to_owned(),
+        Mode::SamsungDownload => "Samsung download mode".to_owned(),
     }
 }
 

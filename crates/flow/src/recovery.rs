@@ -260,6 +260,19 @@ pub fn download_rows(model: crate::Model) -> Vec<(Vec<Part>, Option<&'static str
     }
 }
 
+/// Into Samsung's download mode, where a Galaxy without lk2nd gets it: the
+/// phone off and connected, three buttons held as it starts, then Volume Up
+/// on the warning it shows.
+pub fn download_mode_rows() -> Vec<(Vec<Part>, Option<&'static str>)> {
+    use Part::*;
+    vec![
+        (vec![Text("Connect your iPad to this computer and turn it off")], None),
+        (vec![Text("Hold "), Button("Volume Down"), Text(", "), Button("Home"), Text(" and "), Button("Power"), Text(" together")], Some("~5 s")),
+        (vec![Text("Let go when the warning shows, then press "), Button("Volume Up")], None),
+        (vec![Text("Wait until this window changes")], None),
+    ]
+}
+
 /// The lit step's countdown, `seconds` into the phase: how many seconds are
 /// left and how far it is (0 to 1). The Buttons' step 3 runs through two
 /// phases (the restart goes out in its middle). The cable's step counts
@@ -342,5 +355,28 @@ pub fn next(phase: Phase, device: &Device, event: &Event) -> Next {
         }
         // Everything else, DFU mode and other modes included, is the state's.
         _ => Next::Pass,
+    }
+}
+
+#[cfg(test)]
+mod download_mode_tests {
+    use super::*;
+
+    #[test]
+    fn download_mode_holds_three_buttons_then_confirms_with_volume_up() {
+        let rows = download_mode_rows();
+        let buttons: Vec<&str> = rows
+            .iter()
+            .flat_map(|(parts, _)| parts)
+            .filter_map(|p| match p {
+                Part::Button(b) => Some(*b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons, ["Volume Down", "Home", "Power", "Volume Up"]);
+        assert_eq!(
+            crate::words_for(6, "Connect your iPad to this computer and turn it off"),
+            "Connect your Galaxy to this computer and turn it off"
+        );
     }
 }

@@ -11,6 +11,8 @@ use crate::wire::Deadline;
 use crate::{Device, Error, Mode, Sent};
 use std::time::Duration;
 
+/// The fastboot interface: vendor class 0xff, subclass 0x42, protocol 3.
+const CLASS: (u8, u8, u8) = (0xff, 0x42, 0x03);
 const COMMAND: usize = 64;
 const REPLY: usize = 256;
 /// How much one bulk write of a download carries.
@@ -42,7 +44,11 @@ impl Fastboot {
                     ),
                 ));
             }
-            Ok(Fastboot::over(Box::new(bulk::open(device)?)))
+            let fastboot =
+                |i: &nusb::InterfaceInfo| (i.class(), i.subclass(), i.protocol()) == CLASS;
+            Ok(Fastboot::over(Box::new(bulk::open(
+                device, "fastboot", fastboot,
+            )?)))
         };
         crate::error::denied_a_while(open).during("open fastboot")
     }
@@ -167,7 +173,9 @@ enum Reply {
     Data(u32),
 }
 
-mod bulk {
+/// A bulk interface's pair of endpoints, for the protocols that talk over
+/// one (fastboot, Samsung's download mode).
+pub(crate) mod bulk {
     use super::Link;
     use crate::discovery::location;
     use crate::error::{Fault, Kind};
@@ -177,16 +185,19 @@ mod bulk {
     use nusb::MaybeFuture;
     use std::time::Duration;
 
-    /// The fastboot interface: vendor class 0xff, subclass 0x42, protocol 3.
-    const CLASS: (u8, u8, u8) = (0xff, 0x42, 0x03);
-
-    pub(super) struct Stream {
+    pub(crate) struct Stream {
         _interface: nusb::Interface,
         input: nusb::Endpoint<Bulk, In>,
         output: nusb::Endpoint<Bulk, Out>,
     }
 
-    pub(super) fn open(device: &Device) -> Result<Stream, Fault> {
+    /// The first interface of `device` that `wanted` takes, claimed, with
+    /// its bulk IN and OUT endpoints; `what` names the mode in errors.
+    pub(crate) fn open(
+        device: &Device,
+        what: &str,
+        wanted: impl Fn(&nusb::InterfaceInfo) -> bool,
+    ) -> Result<Stream, Fault> {
         let info = nusb::list_devices()
             .wait()?
             .find(|info| {
@@ -196,14 +207,14 @@ mod bulk {
             .ok_or_else(|| {
                 Fault::new(
                     Kind::Disconnected,
-                    format!("nothing in fastboot mode at {}", device.location),
+                    format!("nothing in {what} mode at {}", device.location),
                 )
             })?;
         let number = info
             .interfaces()
-            .find(|i| (i.class(), i.subclass(), i.protocol()) == CLASS)
+            .find(|i| wanted(i))
             .map(|i| i.interface_number())
-            .ok_or_else(|| Fault::unexpected("the device has no fastboot interface"))?;
+            .ok_or_else(|| Fault::unexpected(format!("the device has no {what} interface")))?;
         let opened = crate::error::open_device(&info)?;
         let interface = opened.detach_and_claim_interface(number).wait()?;
         let endpoint = |input: bool| {
@@ -217,7 +228,9 @@ mod bulk {
                         })
                         .map(|e| e.address())
                 })
-                .ok_or_else(|| Fault::unexpected("the fastboot interface has no bulk endpoints"))
+                .ok_or_else(|| {
+                    Fault::unexpected(format!("the {what} interface has no bulk endpoints"))
+                })
         };
         let input = interface.endpoint::<Bulk, In>(endpoint(true)?)?;
         let output = interface.endpoint::<Bulk, Out>(endpoint(false)?)?;

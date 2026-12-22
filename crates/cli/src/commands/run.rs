@@ -123,9 +123,13 @@ pub struct Args {
     /// to be in pwned DFU mode first and is not ends the run at once (status 5)
     #[arg(long)]
     no_wait: bool,
-    /// Seconds to wait for the device in DFU mode
+    /// Seconds to wait for the device in DFU mode (or a Galaxy in download mode)
     #[arg(long, default_value = "0")]
     wait: u64,
+    /// Approve putting lk2nd into a Galaxy's boot partition from Samsung's
+    /// download mode without asking (Android no longer starts)
+    #[arg(long)]
+    yes: bool,
     /// Total seconds for device work, after the files have been prepared
     #[arg(long, default_value = "300", value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -303,7 +307,17 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // there already when it is, so the boot ROM's wait is only for no phone.
     // With both on USB, the board --device names says which: a MediaTek
     // chip's boot ROM data, or the board's Android boot image data.
-    let phone = fastboot_phone(global)?;
+    // A Galaxy in Samsung's download mode gets lk2nd first (approved), and
+    // one the named board says needs it is waited for there.
+    let phone = super::samsung::fastboot_or_put(
+        global,
+        &catalog,
+        &store,
+        args.build.board().ok().flatten().as_deref(),
+        args.yes,
+        Duration::from_secs(args.wait),
+        &say,
+    )?;
     let rom = match phone {
         Some(_) => mediatek_rom_now(global)?,
         None => mediatek_rom_within(global, Duration::from_secs(args.wait))?,

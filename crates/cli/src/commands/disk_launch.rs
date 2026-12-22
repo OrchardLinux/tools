@@ -144,7 +144,16 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     };
     let rom = match args.m1n1 {
         Some(_) => None,
-        None => match super::run::fastboot_phone(global)? {
+        // A Galaxy in Samsung's download mode gets lk2nd first (approved).
+        None => match super::samsung::fastboot_or_put(
+            global,
+            &catalog,
+            &orchard_cache::store::Store::open(global.cache.as_deref())?,
+            global.device.board.as_deref(),
+            args.yes,
+            wait,
+            &say,
+        )? {
             Some(phone) => Some(phone),
             None => super::run::mediatek_rom_within(global, wait)?,
         },

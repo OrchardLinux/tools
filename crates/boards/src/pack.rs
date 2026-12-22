@@ -139,6 +139,7 @@ mod tests {
             entry: String::new(),
             m1n1: String::new(),
             brom: None,
+            lk2nd: None,
         }
     }
 

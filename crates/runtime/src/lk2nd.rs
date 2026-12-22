@@ -3,15 +3,22 @@
 //! has none (Samsung). Linux goes to it as an Android boot image, sent with
 //! fastboot and started from RAM: the kernel with its device tree after it
 //! (lk2nd picks that tree, fills in memory, command line and RAM disk) and
-//! the initramfs. Nothing is written to the phone.
+//! the initramfs. Nothing is written to the phone for that.
+//!
+//! A Samsung phone without lk2nd gets it in Samsung's download mode
+//! ([`put`]): the chip's pinned lk2nd build goes into the partition download
+//! mode names `BOOT`, in place of Android's kernel, and the phone restarts
+//! into lk2nd's fastboot.
 use crate::mediatek::Linux;
-use orchard_boards::catalog::Catalog;
-use orchard_cache::store::sha256;
+use orchard_boards::catalog::{Board, Catalog, Lk2nd};
+use orchard_cache::store::{sha256, Store};
 use orchard_cache::{Code, Error, Result};
 use orchard_device::session::Session;
 use orchard_device::usb;
 use orchard_formats::android_bootimg::{BootImage, Layout};
+use orchard_formats::samsung_pit::{self, Pit};
 use orchard_usb::fastboot::Fastboot;
+use orchard_usb::odin::Odin;
 use orchard_usb::{Host, Mode};
 use std::time::Duration;
 
@@ -71,6 +78,138 @@ pub fn boot(
         say("lk2nd's answer to the start was lost; only Linux showing up confirms it");
     }
     Ok(())
+}
+
+/// The partition Samsung's download mode keeps the Android boot image in,
+/// where lk2nd goes (lk2nd's README, "Installation": `heimdall flash --BOOT
+/// lk2nd.img`).
+pub const SAMSUNG_BOOT: &str = "BOOT";
+
+/// The boards of the data that lk2nd is put on in Samsung's download mode:
+/// Samsung's, on a chip with a pinned lk2nd, started by the lk2nd route
+/// (an Android boot image's data).
+pub fn samsung_boards(catalog: &Catalog) -> Vec<Board> {
+    catalog
+        .boards()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| catalog.board(&name).ok())
+        .filter(|board| needs_samsung_lk2nd(catalog, board))
+        .collect()
+}
+
+/// Whether `board` is a Samsung phone the lk2nd route starts, whose lk2nd
+/// orchard can put on it.
+pub fn needs_samsung_lk2nd(catalog: &Catalog, board: &Board) -> bool {
+    board.maker == "samsung"
+        && board.android_boot().is_ok()
+        && catalog
+            .board_chip(board)
+            .is_ok_and(|chip| chip.lk2nd.is_some())
+}
+
+/// The chip's pinned lk2nd image: from the cache, else downloaded and
+/// checked against its hash.
+pub fn lk2nd_image(store: &Store, pinned: &Lk2nd) -> Result<Vec<u8>> {
+    let path = store.fetch(&pinned.url, &pinned.sha256, pinned.size)?;
+    let image = std::fs::read(&path)?;
+    if image.len() as u64 != pinned.size || !image.starts_with(b"ANDROID!") {
+        return Err(Error::new(
+            Code::Format,
+            format!(
+                "lk2nd {} is not the Android boot image the chip data names",
+                pinned.version
+            ),
+        ));
+    }
+    Ok(image)
+}
+
+/// Writes the chip's lk2nd into the `BOOT` partition of the session's
+/// device, a `board` in Samsung's download mode, and restarts it; lk2nd's
+/// fastboot is what it starts into then (lk2nd 23.1 `app/aboot/aboot.c`:
+/// Volume Down held, or nothing else to start). Android's kernel is
+/// replaced: approval for that is the caller's to have.
+pub fn put(
+    catalog: &Catalog,
+    store: &Store,
+    board: &Board,
+    session: &mut Session<Host>,
+    say: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let chip = catalog.board_chip(board)?;
+    let pinned = chip.lk2nd.as_ref().ok_or_else(|| {
+        Error::new(
+            Code::Unsupported,
+            format!("the data has no lk2nd for {}", chip.name),
+        )
+    })?;
+    say(&format!("Getting lk2nd {}", pinned.version));
+    let image = lk2nd_image(store, pinned)?;
+    let device = session.check()?.clone();
+    if device.mode != Mode::SamsungDownload {
+        return Err(Error::new(
+            Code::Unsupported,
+            format!(
+                "the device is in {} mode, not Samsung's download mode",
+                device.mode.as_str()
+            ),
+        ));
+    }
+    let mut odin = Odin::open(&device).map_err(usb::error)?;
+    let t = |s| session.timeout(Duration::from_secs(s));
+    odin.handshake(t(5)?).map_err(usb::error)?;
+    odin.begin_session(t(10)?).map_err(usb::error)?;
+    odin.total_bytes(image.len() as u64, t(10)?)
+        .map_err(usb::error)?;
+    let pit = odin.pit(t(30)?).map_err(usb::error)?;
+    let entry = boot_entry(&pit, image.len())?;
+    say(&format!(
+        "Writing lk2nd into {SAMSUNG_BOOT} ({} KB)",
+        image.len().div_ceil(1000)
+    ));
+    odin.flash(
+        entry.identifier,
+        entry.device_type,
+        &image,
+        t(180)?,
+        &mut |_| {},
+    )
+    .map_err(usb::error)?;
+    odin.end_session(t(10)?).map_err(usb::error)?;
+    if odin.reboot(t(10)?).map_err(usb::error)? == orchard_usb::Sent::Unconfirmed {
+        say("The phone's answer to the restart was lost; only lk2nd showing up confirms it");
+    }
+    Ok(())
+}
+
+/// The PIT's `BOOT` entry, where `bytes` of lk2nd go: one the application
+/// processor writes, large enough.
+fn boot_entry(pit: &[u8], bytes: usize) -> Result<samsung_pit::Entry> {
+    let pit = Pit::parse(pit).map_err(|e| Error::new(Code::Format, e.0))?;
+    let entry = pit.find(SAMSUNG_BOOT).ok_or_else(|| {
+        Error::new(
+            Code::Unsupported,
+            format!("the phone's partition table has no {SAMSUNG_BOOT}"),
+        )
+    })?;
+    if entry.binary_type != samsung_pit::BINARY_APPLICATION {
+        return Err(Error::new(
+            Code::Unsupported,
+            format!("{SAMSUNG_BOOT} is the modem's, not written this way"),
+        ));
+    }
+    match entry.bytes() {
+        Some(size) if size >= bytes as u64 => Ok(entry.clone()),
+        Some(size) => Err(Error::new(
+            Code::TooLarge,
+            format!("lk2nd ({bytes} bytes) is larger than {SAMSUNG_BOOT} ({size} bytes)"),
+        )),
+        None => Err(Error::new(
+            Code::Unsupported,
+            format!("{SAMSUNG_BOOT} is on storage of kind {}", entry.device_type),
+        )),
+    }
 }
 
 /// The Android boot image for `linux` on a board with `data`: the payload's
@@ -221,6 +360,32 @@ mod tests {
             ),
             (0x8000, 0x0500_0000, 0x04e0_0000)
         );
+    }
+
+    /// A PIT with one entry, as Samsung's download mode sends it.
+    fn pit(name: &str, binary: u32, device: u32, blocks: u32) -> Vec<u8> {
+        let mut pit = vec![0u8; samsung_pit::HEADER + samsung_pit::ENTRY];
+        pit[0..4].copy_from_slice(&samsung_pit::MAGIC.to_le_bytes());
+        pit[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let e = &mut pit[samsung_pit::HEADER..];
+        e[0..4].copy_from_slice(&binary.to_le_bytes());
+        e[4..8].copy_from_slice(&device.to_le_bytes());
+        e[8..12].copy_from_slice(&20u32.to_le_bytes());
+        e[24..28].copy_from_slice(&blocks.to_le_bytes());
+        e[36..36 + name.len()].copy_from_slice(name.as_bytes());
+        pit
+    }
+
+    #[test]
+    fn lk2nd_goes_into_an_application_processors_boot_it_fits() {
+        let entry = boot_entry(&pit("BOOT", 0, samsung_pit::DEVICE_MMC, 0x5000), 329744).unwrap();
+        assert_eq!(entry.identifier, 20);
+        let refused = |pit: Vec<u8>| boot_entry(&pit, 329744).unwrap_err().code;
+        assert_eq!(refused(pit("RECOVERY", 0, 2, 0x5000)), Code::Unsupported);
+        assert_eq!(refused(pit("BOOT", 1, 2, 0x5000)), Code::Unsupported);
+        assert_eq!(refused(pit("BOOT", 0, 2, 600)), Code::TooLarge);
+        assert_eq!(refused(pit("BOOT", 0, 0, 0x5000)), Code::Unsupported);
+        assert_eq!(refused(vec![0; 64]), Code::Format);
     }
 
     #[test]

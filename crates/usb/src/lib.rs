@@ -1,7 +1,7 @@
 //! Talking to a device over USB.
 //!
 //! Finding devices and reading their identity, and one module per protocol:
-//! [`dfu`], [`recovery`], [`pongo`] and [`m1n1`]. Each opens a [`Device`]
+//! [`dfu`], [`recovery`], [`pongo`], [`m1n1`], [`fastboot`] and [`odin`]. Each opens a [`Device`]
 //! from discovery, offers one method per protocol action with an explicit
 //! timeout, and releases the device when the handle is dropped. Retries,
 //! waiting for a device to come back and decisions belong to the layers
@@ -24,6 +24,7 @@ pub mod fastboot;
 pub mod install;
 pub mod m1n1;
 pub mod mediatek;
+pub mod odin;
 pub mod pongo;
 pub mod recovery;
 pub mod wsl;

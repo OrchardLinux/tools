@@ -89,6 +89,25 @@ pub struct Chip {
     /// A MediaTek chip's boot ROM, for the `mediatek-brom` route.
     #[serde(default)]
     pub brom: Option<Brom>,
+    /// lk2nd's build for the chip, for the `lk2nd` route: what goes into a
+    /// phone's boot partition where none is there yet.
+    #[serde(default)]
+    pub lk2nd: Option<Lk2nd>,
+}
+
+/// A pinned release of lk2nd for a chip (`[lk2nd]` in the chip file): one
+/// Android boot image every board on the chip takes, downloaded and checked
+/// against its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lk2nd {
+    /// lk2nd's release, such as `23.1`.
+    pub version: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Where the values come from.
+    pub source: String,
 }
 
 /// Addresses in a MediaTek chip's boot ROM and its RAM, from the ROM image
@@ -1633,6 +1652,28 @@ mod tests {
                 ("touch".to_owned(), "missing".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn a_chip_names_its_pinned_lk2nd() {
+        let (root, catalog) = sample();
+        assert_eq!(catalog.chip(0x8010).unwrap().lk2nd, None);
+        let lk2nd = "[lk2nd]\nversion = \"23.1\"\nurl = \"https://example.org/lk2nd-msm8974.img\"\nsize = 329744\nsha256 = \"dee885042b96a774889ca1498d20802bd6abd51684a7bbaaedde39d104b6c80c\"\nsource = \"test\"\n";
+        fs::write(
+            root.path().join("chips/q1.toml"),
+            format!("cpid = 194\nname = \"MSM8974 Pro\"\nsoc = \"msm8974pro\"\n{lk2nd}"),
+        )
+        .unwrap();
+        let chip = Catalog::open(root.path()).unwrap().chip(194).unwrap();
+        let pinned = chip.lk2nd.unwrap();
+        assert_eq!((pinned.version.as_str(), pinned.size), ("23.1", 329744));
+        // A field it doesn't know is refused, not ignored.
+        fs::write(
+            root.path().join("chips/q1.toml"),
+            format!("cpid = 194\nname = \"MSM8974 Pro\"\nsoc = \"msm8974pro\"\n{lk2nd}partition = \"BOOT\"\n"),
+        )
+        .unwrap();
+        assert!(Catalog::open(root.path()).unwrap().chip(194).is_err());
     }
 
     #[test]

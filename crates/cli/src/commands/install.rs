@@ -555,6 +555,10 @@ pub struct LaunchArgs {
     /// Seconds to wait for DFU mode; 0 waits for ever
     #[arg(long, default_value = "0")]
     pub wait: u64,
+    /// With --disk: approve putting lk2nd into a Galaxy's boot partition
+    /// from Samsung's download mode without asking (Android no longer starts)
+    #[arg(long)]
+    pub yes: bool,
     /// End at once (status 5) where the device has to be in pwned DFU mode
     /// first and is not, instead of waiting for it (ORCHARD_PWNED_DFU_SECONDS)
     #[arg(long)]
@@ -1352,6 +1356,105 @@ fn erase_consent(out: &mut Out, layout: &Layout, yes: bool, title: &str, intro: 
             out.fail("Erasing needs approval: run again with --yes");
             false
         }
+    }
+}
+
+/// A Galaxy waiting in Samsung's download mode: lk2nd goes into its boot
+/// partition (approved: --yes, else "yes" typed, as [`erase_consent`]), and
+/// the phone restarts into lk2nd's fastboot, where the install finds it.
+/// None: no such phone, or lk2nd is on it now; else how the run ended.
+fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<ExitCode> {
+    let failed = |out: &mut Out, e: orchard_cache::Error| {
+        out.fail(e.to_string());
+        if let Some(hint) = &e.hint {
+            out.sub(hint);
+        }
+        let exit = match e.code {
+            orchard_cache::Code::NeedsInput => Exit::NeedsInput,
+            orchard_cache::Code::Unsupported => Exit::Unsupported,
+            orchard_cache::Code::Network => Exit::Network,
+            _ => Exit::Failed,
+        };
+        Some(finish(out, exit, "lk2nd", &e.to_string()))
+    };
+    let phone = match super::samsung::download_phone(global) {
+        Ok(Some(phone)) => phone,
+        Ok(None) => return None,
+        Err(e) => return failed(out, e),
+    };
+    let ready = || -> orchard_cache::Result<_> {
+        let data = list_executor(global)
+            .ok_or_else(|| {
+                orchard_cache::Error::new(orchard_cache::Code::NotFound, "no board data")
+            })?
+            .data()?;
+        let catalog = orchard_boards::catalog::Catalog::open(&data)?;
+        let board = super::samsung::board_for(&catalog, global.device.board.as_deref())?;
+        let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+        Ok((catalog, board, store))
+    };
+    let (catalog, board, store) = match ready() {
+        Ok(ready) => ready,
+        Err(e) => return failed(out, e),
+    };
+    orchard_flow::set_device_model(orchard_flow::Model::Galaxy);
+    out.term.live(None);
+    out.ok(format!(
+        "{} at {}, in Samsung's download mode",
+        board.display_name, phone.location
+    ));
+    let (title, body) = super::samsung::changes(&board);
+    out.term.blank();
+    out.heading(title, None);
+    out.sub(body);
+    let approved = if args.yes {
+        out.event(json!({"event": "approved", "by": "--yes", "what": "lk2nd"}));
+        out.muted("Approved with --yes.");
+        true
+    } else {
+        match out.term.ask(
+            vec![
+                s("  I approve this change. Type ", FG),
+                s("yes", BLUE),
+                s(": ", FG),
+            ],
+            false,
+        ) {
+            Some(t) if t.trim() == "yes" => {
+                out.event(json!({"event": "approved", "by": "typed", "what": "lk2nd"}));
+                true
+            }
+            Some(_) => {
+                out.fail("Not approved; nothing was changed");
+                return Some(finish(
+                    out,
+                    Exit::NeedsInput,
+                    "not-approved",
+                    "lk2nd not approved",
+                ));
+            }
+            None => {
+                out.event(json!({"event": "needs", "action": "input", "flag": "--yes"}));
+                out.fail("Putting lk2nd on the phone needs approval: run again with --yes");
+                false
+            }
+        }
+    };
+    if !approved {
+        return Some(finish(out, Exit::NeedsInput, "needs-input", "--yes"));
+    }
+    // The runtime's steps are shown as they come.
+    let result = {
+        let cell = std::cell::RefCell::new(&mut *out);
+        let shown = |m: &str| cell.borrow_mut().sub(m);
+        super::samsung::put(&catalog, &store, &board, &phone, &shown)
+    };
+    match result {
+        Ok(_) => {
+            out.ok("lk2nd is on the phone");
+            None
+        }
+        Err(e) => failed(out, e),
     }
 }
 
@@ -2818,6 +2921,13 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         },
         None => None,
     };
+    // A Galaxy in Samsung's download mode: lk2nd goes onto it first,
+    // approved as erasing is, and the install starts it from lk2nd.
+    if args.disk.is_none() && !args.demo {
+        if let Some(code) = galaxy_lk2nd(global, args, &mut out) {
+            return code;
+        }
+    }
     out.term.live_restart(vec![s("Reading the release", SUB)]);
     // --disk: the file, and how a taken name is settled (asked here when neither flag says).
     let (disk_answers, answers) = mpsc::channel();

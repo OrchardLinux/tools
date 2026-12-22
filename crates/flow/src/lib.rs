@@ -1987,15 +1987,24 @@ pub fn start_stage(lines: &[String]) -> Option<&'static str> {
 static DEVICE_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 pub fn set_device_model(model: Model) {
-    let kind = match model {
+    DEVICE_KIND.store(kind_of(model), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// TEXT, written for an iPad, for a device of `model`, whatever device the
+/// flow knows (as [`for_device`] for the device on the cable).
+pub fn for_model(model: Model, text: &str) -> String {
+    words_for(kind_of(model), text)
+}
+
+fn kind_of(model: Model) -> u8 {
+    match model {
         Model::IphoneHome | Model::IphoneNoHome => 1,
         Model::Ipod => 3,
         Model::AppleTvRemote | Model::AppleTvCable => 4,
         Model::FireTvStick => 5,
         Model::Galaxy => 6,
         Model::IpadHome | Model::IpadNoHome => 0,
-    };
-    DEVICE_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// "iPad", "iPhone", "iPod touch", "Apple TV" or "Fire TV Stick".

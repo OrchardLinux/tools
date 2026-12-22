@@ -47,6 +47,7 @@ pub mod osserialize;
 pub mod rpmb;
 pub mod sej;
 pub mod samsung_fus;
+pub mod samsung_pit;
 pub mod sgx;
 pub mod tar;
 pub mod trustcache;
