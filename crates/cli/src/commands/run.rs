@@ -283,6 +283,20 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
 
+    // A MediaTek board's firmware comes out of its maker's update; fetch it
+    // into the cache before the boot ROM answers, which waits only seconds
+    // for its host.
+    if args.firmware {
+        if let Some(name) = args.build.board()? {
+            let board = catalog.board(&name)?;
+            if let Some(update) = board.mediatek().ok().and_then(|m| m.firmware) {
+                say("Preparing the board's peripheral firmware");
+                let mut said = |line: &str| say(line);
+                orchard_runtime::mediatek::firmware(&store, &update, &mut said)?;
+            }
+        }
+    }
+
     // MediaTek's boot ROM in download mode: the mediatek-brom route, which
     // starts Linux with the board's own preloader, no DFU round.
     if let Some(rom) = mediatek_rom_within(global, Duration::from_secs(args.wait))? {
