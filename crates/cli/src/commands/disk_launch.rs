@@ -135,11 +135,29 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     args.kdfu.apply().map_err(|e| Error::new(Code::InvalidInput, e))?;
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
-    let parked = match args.m1n1 {
+    // MediaTek's download mode: the device is known by its port.
+    let wait = match args.wait {
+        0 => Duration::from_secs(u64::MAX / 4),
+        s => Duration::from_secs(s),
+    };
+    let rom = match args.m1n1 {
         Some(_) => None,
-        None => super::run::parked(global),
+        None => super::run::mediatek_rom_within(global, wait)?,
+    };
+    let parked = match (&args.m1n1, &rom) {
+        (None, None) => super::run::parked(global),
+        _ => None,
     };
     let (mut session, found, device) = match &parked {
+        _ if rom.is_some() => {
+            let rom = rom.clone().expect("checked");
+            let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode) };
+            let session = Session::start(Host, &selector, None)?;
+            let seen = orchard_runtime::identify(&catalog, &rom)
+                .ok_or_else(|| Error::new(Code::Unsupported, "the device in MediaTek's download mode is no board the data knows"))?;
+            say(&format!("{} in MediaTek's download mode", seen.device.name));
+            (session, rom, seen.device)
+        }
         Some(found) => {
             let (session, device) = super::run::parked_session(&catalog, found)?;
             say(&format!("{} waiting in m1n1: it starts from there", device.name));
@@ -163,7 +181,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
         }
     };
     let board = catalog.board(&device.board)?;
-    let ecid = ecid_of(found.identity.ecid.as_deref()).ok_or_else(|| Error::new(Code::Format, "the device's ECID is not hex"))?;
+    let ecid = ecid_of(found.identity.ecid.as_deref().or(rom.as_ref().map(|_| device.id.0.as_str()))).ok_or_else(|| Error::new(Code::Format, "the device's ECID is not hex"))?;
 
     // The disk file: the one given, else the disks folder's one made for this device.
     let path = match file {
@@ -226,7 +244,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     let executor = options.executor(events)?;
     executor.check_boot()?;
     let route = executor.boot_route(&device.board)?;
-    if parked.is_none() && route.ends.as_deref() != Some("m1n1") {
+    if parked.is_none() && !matches!(route.ends.as_deref(), Some("m1n1" | "zimage")) {
         return Err(Error::new(Code::Unsupported, format!("starting from a disk file goes through m1n1; the {} route ends elsewhere", route.name)));
     }
     if let Some(orchard) = std::env::var("ORCHARD_VERSION").ok().as_deref().and_then(orchard_flow::Orchard::parse) {
@@ -245,7 +263,13 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
         let linux = pack::Linux { kernel: &kernel, dtbs: &dtbs, initramfs: Some(&initramfs), bootargs: Some(&bootargs), logo: None };
         Ok(pack::m1n1(m1n1, Some(&linux))?)
     };
-    if parked.is_some() {
+    if route.ends.as_deref() == Some("zimage") {
+        // A route that takes them as they are (zimage::boot).
+        let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+        let linux = orchard_runtime::zimage::Linux { kernel: &kernel, tree: &tree, initramfs: &initramfs, bootargs: Some(&bootargs) };
+        let mut said = |line: &str| say(line);
+        orchard_runtime::zimage::boot(&route.name, &catalog, &store, &device.board, &mut session, &linux, &mut said)?;
+    } else if parked.is_some() {
         // The entry's kernel, tree and initrd through the proxy.
         let deadline = orchard_device::deadline::Deadline::after(Duration::from_secs(300));
         let compressed = kernel.starts_with(&[0x1f, 0x8b]);

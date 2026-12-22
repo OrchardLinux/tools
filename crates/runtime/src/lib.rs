@@ -8,6 +8,8 @@ pub mod afc;
 pub mod split_check;
 pub mod access_dopamine;
 pub mod autogo;
+pub mod mediatek;
+pub mod zimage;
 pub mod bench;
 pub mod busy;
 pub mod chain;
@@ -70,7 +72,11 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
     // one without a route is told so when the start is asked for.
     let reachable = catalog.board_chip(board).is_ok();
     let product = board.products.first().map(String::as_str).unwrap_or("");
-    let (model, sequence) = layout(product);
+    let (model, sequence) = match board.maker.as_str() {
+        // No buttons: it is started from download mode (Sequence::Cable).
+        "amazon" if board.display_name.starts_with("Fire TV Stick") => (Model::FireTvStick, Sequence::Cable),
+        _ => layout(product),
+    };
     Device {
         id: DeviceId(ecid.to_owned()),
         board: board.name.clone(),
@@ -249,6 +255,19 @@ pub struct Seen {
 /// numbers name (DFU, recovery mode and Pongo say them). Modes the flow does
 /// not track yet, and devices without an ECID, are left out.
 pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
+    // MediaTek's boot ROM names its chip and unit only when asked; the board
+    // follows from the chip where the data has one board on it.
+    if matches!(usb.mode, orchard_usb::Mode::Brom | orchard_usb::Mode::Preloader) {
+        let unit = mediatek::unit(usb)?;
+        let device = match mediatek::boards(catalog, unit.chip).as_slice() {
+            [board] => describe(catalog, board, &unit.id),
+            several => unknown(&unit.id, &match several {
+                [] => format!("Unknown device (MediaTek chip {:#x})", unit.chip),
+                _ => format!("A device with MediaTek's {:#x}: {}", unit.chip, several.iter().map(|b| b.display_name.as_str()).collect::<Vec<_>>().join(" or ")),
+            }),
+        };
+        return Some(Seen { device, mode: UsbMode::PwnedDfu });
+    }
     let id = &usb.identity;
     let ecid = &ecid_key(id.ecid.as_deref()?);
     let chip = u32::from_str_radix(id.chip.as_deref()?, 16).ok()?;
@@ -273,21 +292,26 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
     };
     let device = match found {
         Ok(b) => describe(catalog, &b, ecid),
-        Err(_) => Device {
-            id: DeviceId(ecid.to_owned()),
-            board: String::new(),
-            name: format!("Unknown device (chip {chip:#x}, board {board:#x})"),
-            model: Model::IpadHome,
-            sequence: Sequence::HomePower,
-            support: Support::Unsupported,
-            os: OsVersion::Unknown,
-            routes: Routes::default(),
-            arm: false,
-            a11: false,
-            passcode: None,
-        },
+        Err(_) => unknown(ecid, &format!("Unknown device (chip {chip:#x}, board {board:#x})")),
     };
     Some(Seen { device, mode })
+}
+
+/// A device no board of the data is known for: shown, never installed on.
+fn unknown(id: &str, name: &str) -> Device {
+    Device {
+        id: DeviceId(id.to_owned()),
+        board: String::new(),
+        name: name.to_owned(),
+        model: Model::IpadHome,
+        sequence: Sequence::HomePower,
+        support: Support::Unsupported,
+        os: OsVersion::Unknown,
+        routes: Routes::default(),
+        arm: false,
+        a11: false,
+        passcode: None,
+    }
 }
 
 /// The ECID as the device's id: lower-case hex without leading zeros, so the
@@ -482,10 +506,11 @@ impl Watcher {
                 // that board if there is one (the one that was just installing),
                 // else a device of that board, enough to show it and its DFU
                 // steps; in DFU the boot ROM names the device.
-                let mut of_board = self.known.values().filter(|d| d.board.eq_ignore_ascii_case(board));
+                let named = catalog.board_reported(board).map(|b| b.name).unwrap_or_else(|_| board.to_owned());
+                let mut of_board = self.known.values().filter(|d| d.board.eq_ignore_ascii_case(&named));
                 let device = match (of_board.next(), of_board.next()) {
                     (Some(device), None) => Some(device.clone()),
-                    _ => catalog.board(board).ok().map(|b| describe(catalog, &b, &format!("board-{board}"))),
+                    _ => catalog.board_reported(board).ok().map(|b| describe(catalog, &b, &format!("board-{}", b.name))),
                 };
                 if let Some(device) = device {
                     self.locations.insert(device.id.clone(), usb.location.clone());
@@ -496,7 +521,7 @@ impl Watcher {
                 // system's serial names its board.
                 let id = DeviceId(ecid_key(ecid));
                 if !self.known.contains_key(&id) {
-                    if let Some(board) = usb.identity.board.as_deref().and_then(|b| catalog.board(b).ok()) {
+                    if let Some(board) = usb.identity.board.as_deref().and_then(|b| catalog.board_reported(b).ok()) {
                         self.known.insert(id.clone(), describe(catalog, &board, &id.0));
                     }
                 }

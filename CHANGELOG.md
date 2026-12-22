@@ -13,6 +13,26 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard run --device tank` starts Linux on a Fire TV Stick (2nd
+  generation) from its boot ROM's download mode, in about 15 s and without
+  root: the boot ROM is unlocked, Amazon's own preloader (read from Amazon's
+  update, checked and cached) is started from RAM and takes the kernel, its
+  device tree and initramfs (the `mediatek-brom` route). A stick that waits
+  in its preloader from an earlier start goes on from there. Its Wi-Fi and
+  Bluetooth firmware comes from Amazon's update too (the board data's
+  `[firmware]`, read once and cached): an install puts it into the system,
+  and `orchard run --device tank --firmware` adds it to a RAM boot.
+- `orchard install --disk` and `orchard launch --disk` take the Fire TV
+  Stick (2nd generation) too: the install makes a disk file with Linux
+  installed for this stick, and the launch starts it with that disk served
+  from the computer. Each stick is told apart by its chip's own ID. The
+  launch waits for the stick's download mode and takes it the moment it
+  shows up (the boot ROM gives up after a few seconds without an answer);
+  `orchard run --wait` does the same.
+- `orchard install --disk` writes the system into the disk file itself
+  instead of sending it to the device and back over the cable: on the Fire
+  TV Stick an install takes about 1 minute instead of 12. Devices whose
+  install program can't take it yet keep the old way.
 - Signing in with an Apple ID works again where Orchard signs with xtool
   (`--access dopamine` on Linux, with `--xtool`, and `--access amethyst`):
   it stopped with "Key 'X-Apple-I-MD-M' not found" before asking Apple.

@@ -113,6 +113,10 @@ pub struct Executor {
     /// How often the system (with its channel) and the orchard have changed:
     /// a download started for an earlier one is no longer needed.
     epochs: Arc<Epochs>,
+    /// The root architecture the device on the cable takes, once its board
+    /// is known: 0 not yet, 1 64-bit, 2 32-bit. A root fetched on a guess
+    /// before stops when the device turns out to take the other one.
+    root_arch: Arc<std::sync::atomic::AtomicU8>,
     /// A companion built into a directory, in place of the pinned one.
     companion: Option<PathBuf>,
     /// The built overlay and the token in it.
@@ -162,7 +166,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), root_arch: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -199,6 +203,16 @@ impl Executor {
         }
         let Effect::Fetch(asset) = effect else { return };
         let (me, asset, board) = (self.clone(), *asset, device.map(|d| d.board.clone()));
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Some(board) = &board {
+            self.root_arch.store(if self.is_arm(board) { 2 } else { 1 }, SeqCst);
+        }
+        // The root of a guess: the architecture it is for.
+        let guessed = match (asset, &board, self.platform.as_ref().and_then(|p| p.boards.first())) {
+            (Asset::RootImage, None, None) => Some(1u8),
+            _ => None,
+        };
+        let root_arch = self.root_arch.clone();
         // What the asset is for: the system and channel (its root), the
         // orchard (the board's layer, firmware, Pongo and m1n1), both (the
         // kernel package), or neither (the tools, the overlay).
@@ -212,7 +226,8 @@ impl Executor {
         let started = epochs.now();
         let stale = move || {
             let now = epochs.now();
-            (system && now.0 != started.0) || (orchard && now.1 != started.1)
+            let wanted = root_arch.load(std::sync::atomic::Ordering::SeqCst);
+            (system && now.0 != started.0) || (orchard && now.1 != started.1) || guessed.is_some_and(|g| wanted != 0 && wanted != g)
         };
         std::thread::spawn(move || {
             // A newer choice stops it: its download ends between two chunks,
@@ -257,7 +272,11 @@ impl Executor {
         let need_board = || board.ok_or_else(|| Error::new(Code::NotFound, "no board known yet"));
         match asset {
             Asset::RootImage => {
-                let rel = match board {
+                // Before a device is known: the board a local platform is
+                // built for (install --kernel --device) says its root's
+                // architecture, else the 64-bit root is the likely one.
+                let local = self.platform.as_ref().and_then(|p| p.boards.first());
+                let rel = match board.or(local.map(String::as_str)) {
                     Some(board) => self.release_for(board)?,
                     None => self.release()?,
                 };
@@ -306,6 +325,34 @@ impl Executor {
             Asset::Firmware => {
                 let board = need_board()?;
                 let out = self.firmware_dir(board);
+                // Recipes read Apple's IPSWs: another maker's board without
+                // one has the firmware its mediatek.toml names from its
+                // maker's update, or none.
+                let described = orchard_boards::catalog::Catalog::open(&self.data()?)?.board(board)?;
+                if described.maker != "apple" && described.recipe(orchard_boards::catalog::Kind::Peripheral).is_err() {
+                    let update = match described.mediatek() {
+                        Ok(data) => data.firmware,
+                        Err(e) if e.code == Code::NotFound => None,
+                        Err(e) => return Err(e),
+                    };
+                    let files = match update {
+                        Some(update) => {
+                            let store = orchard_cache::store::Store::open(Some(&self.cache))?;
+                            let mut say = |step: &str| eprintln!("fetch firmware: {step}");
+                            crate::mediatek::firmware(&store, &update, &mut say)?
+                        }
+                        None => Vec::new(),
+                    };
+                    std::fs::create_dir_all(&out)?;
+                    for (destination, bytes) in files {
+                        let path = out.join(destination);
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&path, bytes)?;
+                    }
+                    return Ok(());
+                }
                 // Every file the board's recipe names, or none: a step this
                 // version lacks ends the install with what is missing,
                 // instead of leaving the device without that firmware.

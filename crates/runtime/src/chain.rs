@@ -41,6 +41,10 @@ pub const ANOTHER: &str = "another device is connected";
 /// device through its modes at the port it is on, and continues the lock
 /// the window holds.
 pub(crate) fn session(device: &Device) -> Result<Session<Host>> {
+    // MediaTek's download mode has no ECID: the device is known by its port.
+    if let Some(session) = crate::mediatek::session_for(&device.id.0)? {
+        return Ok(session);
+    }
     let selector = Selector { ecid: Some(device.id.0.clone()), location: None, mode: None };
     Session::start(Host, &selector, None)
 }
@@ -981,6 +985,19 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
         };
         let _handoff = crate::handoff::begin();
         return crate::ibss::start(executor, session, &device.board, None, |m1n1| payload_behind(executor, device, given.as_deref().unwrap_or(m1n1)));
+    }
+    // MediaTek's boot ROM: the board's preloader takes the layer's kernel,
+    // device tree and initrd with the add-on behind it.
+    if route.ends.as_deref() == Some("zimage") {
+        let (boot, add_on) = install_files(executor, device)?;
+        let (initramfs, bootargs) = install_env::install_parts(&boot, &add_on);
+        let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
+        let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
+        let linux = crate::zimage::Linux { kernel: &boot.kernel, tree: &boot.tree, initramfs: &initramfs, bootargs: Some(&bootargs) };
+        let name = route.name.clone();
+        let mut say = |step: &str| eprintln!("{} {name}: {step}", crate::install::stamp());
+        let _handoff = crate::handoff::begin();
+        return crate::zimage::boot(&route.name, &catalog, &store, &device.board, session, &linux, &mut say);
     }
     if route.ends.as_deref() == Some("cascadia") {
         let bundle = install_bundle(executor, session, device)?;

@@ -11,6 +11,12 @@ use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, Out, Recipient};
 use nusb::MaybeFuture;
 use std::time::{Duration, Instant};
 
+/// How long a device gets to set a function up again after the reset that
+/// starts a session (SET_INTERFACE) before the first message: on MediaTek's
+/// MUSB a message sent within 20 ms of it was lost every time, one 50 ms
+/// later never (Fire TV Stick, 2026-12-21). Five times that.
+pub(crate) const AFTER_RESET: Duration = Duration::from_millis(250);
+
 /// Who a control request is addressed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -20,6 +26,8 @@ pub(crate) enum Target {
     VendorDevice,
     /// 0x41 out.
     VendorInterface,
+    /// 0x80 in: GET_DESCRIPTOR and its kin.
+    StandardDevice,
 }
 
 /// A control request. `wIndex` is zero in every protocol here.
@@ -149,6 +157,29 @@ impl Port {
     }
 }
 
+impl Port {
+    /// Opens the device for control requests alone, with no configuration
+    /// set and no interface claimed: the host's own CDC driver keeps the
+    /// serial function the stream goes through. macOS sends a class
+    /// request to an interface it has not handed over; Linux does not.
+    #[cfg(not(target_os = "linux"))]
+    pub fn open_unclaimed(device: &Device, mode: Mode) -> Result<Port, Fault> {
+        expect_mode(device, mode)?;
+        let info = nusb::list_devices()
+            .wait()?
+            .find(|info| Mode::from_ids(info.vendor_id(), info.product_id()) == Some(mode) && location(info) == device.location)
+            .ok_or_else(|| Fault::new(Kind::Disconnected, format!("no {} device at {}", mode.as_str(), device.location)))?;
+        let opened = crate::error::open_device(&info).map_err(|refused| held(refused, &device.location))?;
+        Ok(Port { device: opened, bulk: None, _interface: None })
+    }
+
+    /// A device opened and its interface claimed by the caller.
+    #[cfg(target_os = "linux")]
+    pub fn claimed(device: nusb::Device, interface: nusb::Interface) -> Port {
+        Port { device, bulk: None, _interface: Some(interface) }
+    }
+}
+
 /// A USB reset of the device at `device.location`, in whatever mode it is:
 /// only the reset, with no configuration set and no interface claimed first.
 /// The device enumerates again afterwards.
@@ -175,6 +206,7 @@ fn split(target: Target) -> (ControlType, Recipient) {
         Target::ClassInterface => (ControlType::Class, Recipient::Interface),
         Target::VendorDevice => (ControlType::Vendor, Recipient::Device),
         Target::VendorInterface => (ControlType::Vendor, Recipient::Interface),
+        Target::StandardDevice => (ControlType::Standard, Recipient::Device),
     }
 }
 

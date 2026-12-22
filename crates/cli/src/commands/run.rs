@@ -283,6 +283,26 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
 
+    // A MediaTek board's firmware comes out of its maker's update; fetch it
+    // into the cache before the boot ROM answers, which waits only seconds
+    // for its host.
+    if args.firmware {
+        if let Some(name) = args.build.board()? {
+            let board = catalog.board(&name)?;
+            if let Some(update) = board.mediatek().ok().and_then(|m| m.firmware) {
+                say("Preparing the board's peripheral firmware");
+                let mut said = |line: &str| say(line);
+                orchard_runtime::mediatek::firmware(&store, &update, &mut said)?;
+            }
+        }
+    }
+
+    // MediaTek's boot ROM in download mode: the mediatek-brom route, which
+    // starts Linux with the board's own preloader, no DFU round.
+    if let Some(rom) = mediatek_rom_within(global, Duration::from_secs(args.wait))? {
+        return run_mediatek(args, &catalog, &store, rom, file_at, started, &say);
+    }
+
     // A device waiting in m1n1's proxy already: what is to boot goes
     // through it, with no DFU round. Not where m1n1 itself is what is to
     // start (--bare, --m1n1) or Apple's ramdisk.
@@ -792,6 +812,109 @@ fn from_dfu(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str))
         .filter(|seen| !seen.device.board.is_empty())
         .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
     Ok((session, original, seen.device))
+}
+
+/// As [`mediatek_rom_now`], waiting up to `wait` while no device of either kind
+/// is there yet: a MediaTek boot ROM that gets no handshake soon gives up
+/// download mode, so it is taken the moment it shows up. An Apple device in
+/// DFU mode or m1n1 ends the wait (None: the Apple routes take it).
+pub(crate) fn mediatek_rom_within(global: &Global, wait: Duration) -> Result<Option<Device>> {
+    let until = Instant::now() + wait;
+    loop {
+        if let Some(rom) = mediatek_rom_now(global)? {
+            return Ok(Some(rom));
+        }
+        let apple = orchard_usb::list().map_err(usb::error)?.into_iter().any(|d| matches!(d.mode, Mode::Dfu | Mode::M1n1) && global.device.location.as_ref().is_none_or(|p| p == &d.location));
+        if apple || Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The one device in MediaTek's boot ROM download mode, or waiting in its
+/// preloader (of those --location leaves), if there is one.
+fn mediatek_rom_now(global: &Global) -> Result<Option<Device>> {
+    let devices = orchard_usb::list().map_err(usb::error)?;
+    let mut roms = devices.into_iter().filter(|d| matches!(d.mode, Mode::Brom | Mode::Preloader) && global.device.location.as_ref().is_none_or(|p| p == &d.location));
+    match (roms.next(), roms.next()) {
+        (one, None) => Ok(one),
+        (Some(_), Some(_)) => Err(Error::new(Code::Ambiguous, "more than one device is in MediaTek's download mode").hint("choose one with --location")),
+        (None, Some(_)) => unreachable!("a second without a first"),
+    }
+}
+
+/// `orchard run` by the mediatek-brom route: the board named with
+/// --device (its boot ROM does not tell boards with one chip apart), its
+/// preloader from the maker's update file, then the kernel, its device
+/// tree and the initramfs.
+#[allow(clippy::too_many_arguments)]
+fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file_at: Option<PathBuf>, started: Instant, say: &dyn Fn(&str)) -> Result<Output> {
+    let name = args.build.board()?.ok_or_else(|| invalid("a MediaTek boot ROM doesn't tell which board it is on: name it with --device BOARD"))?;
+    let board = catalog.board(&name)?;
+    if catalog.board_chip(&board)?.brom.is_none() {
+        return Err(Error::new(Code::Unsupported, format!("{} is no MediaTek board the mediatek-brom route knows", board.name)));
+    }
+    say(&format!("{} at {}, {}", board.display_name, rom.location, match rom.mode { Mode::Preloader => "waiting in its preloader", _ => "in MediaTek's boot ROM" }));
+    if args.bare || args.apple_ramdisk || args.m1n1.is_some() || args.proxy {
+        return Err(invalid("the mediatek-brom route starts a kernel: --bare, --apple-ramdisk, --m1n1 and --proxy are for Apple's routes"));
+    }
+    let file = match file_at {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).context(path.display())?;
+            let file: Shortcut = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+            Some((file, path))
+        }
+        None => None,
+    };
+    let wanted = match file {
+        Some((file, path)) => wanted(args, Some((file, &path)))?,
+        None => wanted(args, None)?,
+    }
+    .ok_or_else(|| invalid("this route boots a Linux: give --kernel, --dtb and --initramfs, or a built project"))?;
+    let kernel = read(&wanted.kernel)?;
+    let named = wanted.dtbs.iter().find(|path| path.file_stem().and_then(|s| s.to_str()) == board.dtb.as_deref());
+    let dtb = match (named, wanted.dtbs.as_slice()) {
+        (Some(path), _) | (None, [path]) => read(path)?,
+        _ => return Err(invalid("none of the device trees is named as the board's; give its --dtb alone")),
+    };
+    let mut initramfs = read(&wanted.initramfs)?;
+    // The board's firmware from its maker's update, as a second initramfs
+    // archive, as for Apple's boards.
+    if wanted.firmware {
+        let update = board.mediatek()?.firmware.ok_or_else(|| invalid("--firmware: the board's data names no firmware in its maker's update"))?;
+        say("Preparing the board's peripheral firmware");
+        let mut said = |line: &str| say(line);
+        let files = orchard_runtime::mediatek::firmware(store, &update, &mut said)?;
+        let files: Vec<_> = files.iter().map(|(path, data)| cpio::File { path, data }).collect();
+        initramfs.resize(initramfs.len().next_multiple_of(4), 0);
+        initramfs.extend_from_slice(&cpio::write(&files)?);
+    }
+
+    let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode) };
+    let mut session = Session::start(Host, &selector, None)?;
+    let device_started = Instant::now();
+    let mut said = |line: &str| say(line);
+    let linux = orchard_runtime::mediatek::Linux { kernel: &kernel, tree: &dtb, initramfs: &initramfs, bootargs: wanted.bootargs.as_deref() };
+    orchard_runtime::mediatek::boot(catalog, store, &board.name, &mut session, &linux, &mut said)?;
+    let reached = match args.no_wait {
+        true => "The start has gone out; not waited for",
+        false => {
+            say("Waiting for Linux");
+            session.wait_for(Mode::Linux, Duration::from_secs(args.timeout))?;
+            "Linux is running in RAM"
+        }
+    };
+    Ok(Booted {
+        reached,
+        board: board.name,
+        location: rom.location,
+        route: "mediatek-brom".to_owned(),
+        through_proxy: false,
+        total_seconds: started.elapsed().as_secs_f64(),
+        device_seconds: device_started.elapsed().as_secs_f64(),
+    }
+    .into())
 }
 
 /// The one device (of those --ecid and --location leave) waiting in m1n1's

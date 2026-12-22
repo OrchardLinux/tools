@@ -377,6 +377,7 @@ fn kind_of(device: &orchard_flow::Device) -> &'static str {
         Model::IphoneHome | Model::IphoneNoHome => "iPhone",
         Model::Ipod => "iPod touch",
         Model::AppleTvRemote | Model::AppleTvCable => "Apple TV",
+        Model::FireTvStick => "Fire TV Stick",
     }
 }
 
@@ -1706,8 +1707,8 @@ impl Waiting {
 /// How a found device is: "in DFU mode", "running iPadOS".
 fn found_in(mode: UsbMode) -> &'static str {
     match mode {
-        UsbMode::Dfu => "in DFU mode",
-        UsbMode::PwnedDfu => "in pwned DFU mode",
+        UsbMode::Dfu => orchard_flow::for_device("in DFU mode"),
+        UsbMode::PwnedDfu => orchard_flow::for_device("in pwned DFU mode"),
         UsbMode::Recovery => "in recovery mode",
         UsbMode::Install | UsbMode::Installed => "running Linux",
         UsbMode::Pongo | UsbMode::M1n1 => "in a loader",

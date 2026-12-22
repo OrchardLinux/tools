@@ -26,6 +26,12 @@ pub struct Board {
     /// chip file's (`[device] chip_name`): `A12Z` on the 2020 iPad Pros,
     /// whose chip is the A12X's. [`Catalog::board_chip`] applies it.
     pub chip_name: Option<String>,
+    /// The device tree's compatible strings for the board (`[device]
+    /// dt_compatible`), such as `amzn,amazon-tank`.
+    pub dt_compatible: Vec<String>,
+    /// Who made the device (`[device] maker`, `apple` when not given): the
+    /// Apple-only data (IPSW firmware recipes) is asked of Apple's devices.
+    pub maker: String,
     /// Support status: `supported` for a board Orchard builds for.
     pub status: String,
     /// Kernel platform and DTB name.
@@ -76,6 +82,103 @@ pub struct Chip {
     /// has none.
     #[serde(default)]
     pub m1n1: String,
+    /// A MediaTek chip's boot ROM, for the `mediatek-brom` route.
+    #[serde(default)]
+    pub brom: Option<Brom>,
+}
+
+/// Addresses in a MediaTek chip's boot ROM and its RAM, from the ROM image
+/// (`[brom]` in the chip file): what the `mediatek-brom` route starts the
+/// preloader with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Brom {
+    /// Where the ROM keeps the pointer its register-access command's base
+    /// is made from.
+    pub register_access: u32,
+    /// The watchdog block.
+    pub watchdog: u32,
+    /// The table of regions SEND_DA loaded, which JUMP_DA starts only
+    /// inside of: a count, then entries of start, length, end and
+    /// signature length.
+    pub da_regions: u32,
+    /// The byte that says the loaded code's signature checked out.
+    pub da_verified: u32,
+    /// The pointer to the configuration that may ask for a region count.
+    pub da_config: u32,
+    /// The ROM's hand-off routine (Thumb, odd), which fills the boot
+    /// argument block it starts a preloader with.
+    pub handoff: u32,
+    /// That block, which the preloader takes in r4.
+    pub boot_arguments: u32,
+}
+
+/// How the `mediatek-brom` route starts a board's preloader, from
+/// `mediatek.toml` beside its `device.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mediatek {
+    pub schema: u32,
+    pub preloader: Preloader,
+    #[serde(default, rename = "patch")]
+    pub patches: Vec<Patch>,
+    /// Firmware for the board's peripherals, from the maker's update too.
+    #[serde(default)]
+    pub firmware: Option<UpdateFirmware>,
+}
+
+/// Firmware for the board's peripherals in its maker's update file: files
+/// at known places in one member, as that member inflates (an Android
+/// update's system image, whose files lie whole in it).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateFirmware {
+    pub url: String,
+    pub size: u64,
+    pub member: String,
+    #[serde(rename = "file")]
+    pub files: Vec<UpdateFile>,
+}
+
+/// One firmware file: `bytes` bytes at `offset` in the inflated member,
+/// installed at `destination` below the firmware root (`lib/firmware/…`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateFile {
+    pub destination: String,
+    /// Where the maker's own system keeps the file; for people.
+    pub from: String,
+    pub offset: u64,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// The board's own preloader: a member of its maker's update file, read
+/// with ranges, and the part of it the boot ROM loads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preloader {
+    pub url: String,
+    pub size: u64,
+    pub member: String,
+    pub sha256: String,
+    /// The image the boot ROM loads: `length` bytes from `offset` in the
+    /// member, placed at `load`, entered at `entry`.
+    pub offset: u32,
+    pub length: u32,
+    pub load: u32,
+    pub entry: u32,
+}
+
+/// A change to the preloader: the bytes at `address` (hexadecimal text)
+/// must read `old`, and become `new`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    pub address: u32,
+    pub old: String,
+    pub new: String,
+    pub why: String,
 }
 
 /// A feature from `features.toml`: its key and its label.
@@ -414,6 +517,24 @@ impl Catalog {
         Ok(names)
     }
 
+    /// The board a running system names: the board's own name, Apple's
+    /// target name (`n42ap`), or one of its device tree's compatible strings
+    /// (`amzn,amazon-tank`), as an install system takes it from its tree.
+    pub fn board_reported(&self, reported: &str) -> Result<Board> {
+        let name = reported.strip_prefix("apple,").unwrap_or(reported);
+        if let Ok(board) = self.board(name) {
+            return Ok(board);
+        }
+        if let Some(board) = name.strip_suffix("ap").and_then(|n| self.board(n).ok()) {
+            return Ok(board);
+        }
+        self.boards()?
+            .into_iter()
+            .filter_map(|n| self.board(&n).ok())
+            .find(|b| b.dt_compatible.iter().any(|c| c == reported))
+            .ok_or_else(|| Error::new(Code::NotFound, format!("no board of the data is named {reported}")))
+    }
+
     pub fn board(&self, name: &str) -> Result<Board> {
         let dir = self.devices.join(name);
         if name.contains(['/', '\\']) || !dir.join("device.toml").is_file() {
@@ -515,6 +636,27 @@ impl Board {
         let path = self.dir.join("boot.json");
         let text = std::fs::read_to_string(&path).context(path.display())?;
         boot_data(&text).context(path.display())
+    }
+
+    /// How the `mediatek-brom` route starts the board's preloader, from
+    /// `mediatek.toml`.
+    pub fn mediatek(&self) -> Result<Mediatek> {
+        let path = self.dir.join("mediatek.toml");
+        if !path.is_file() {
+            return Err(Error::new(Code::NotFound, "the board's data has no mediatek.toml for the mediatek-brom route").context(&self.name));
+        }
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let data: Mediatek = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+        if data.schema != 1 {
+            return Err(Error::new(Code::Format, format!("schema {} is newer than this orchard reads", data.schema)).context(path.display()));
+        }
+        for file in data.firmware.iter().flat_map(|f| &f.files) {
+            let safe = file.destination.strip_prefix("lib/firmware/").is_some_and(|rest| !rest.is_empty() && rest.split('/').all(|p| !p.is_empty() && p != "." && p != ".."));
+            if !safe || file.bytes == 0 || file.offset.checked_add(file.bytes).is_none() {
+                return Err(Error::new(Code::Format, format!("firmware file {} is no file below lib/firmware", file.destination)).context(path.display()));
+            }
+        }
+        Ok(data)
     }
 
     /// The board's addresses for Cascadia's loader, from `loaders.cascadia`
@@ -651,6 +793,9 @@ struct DeviceSection {
     #[serde(default)]
     apple_products: Vec<String>,
     chip_name: Option<String>,
+    #[serde(default)]
+    dt_compatible: Vec<String>,
+    maker: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -680,6 +825,8 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
         chip: file.matching.dfu.chip,
         board: file.matching.dfu.board,
         chip_name: file.device.chip_name,
+        dt_compatible: file.device.dt_compatible,
+        maker: file.device.maker.unwrap_or_else(|| "apple".into()),
         status: file.support.status,
         platform: file.kernel.platform,
         dtb: file.kernel.dtb,

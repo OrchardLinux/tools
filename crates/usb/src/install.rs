@@ -66,6 +66,7 @@ enum Type {
     Stream = 0x05,
     Data = 0x06,
     Read = 0x07,
+    Prewritten = 0x08,
     Ok = 0x81,
     Error = 0x82,
     Event = 0x83,
@@ -478,6 +479,13 @@ impl Session {
         self.request("plan", Type::Plan, plan)
     }
 
+    /// Says that the computer wrote the plan's root image into the disk
+    /// file itself (`install --disk`): the device finishes as after a
+    /// verified stream. Only where `Info` lists the `prewritten` feature.
+    pub fn prewritten(&mut self, bytes: u64, sha256: &str) -> Result<Value, Failure> {
+        self.request("prewritten", Type::Prewritten, &serde_json::json!({"bytes": bytes, "sha256": sha256}))
+    }
+
     /// Stages a file under `name`; `sha256` is what the device checks.
     pub fn put(&mut self, name: &str, bytes: u64, sha256: &str, data: &mut dyn Read) -> Result<(), Failure> {
         let body = serde_json::json!({"name": name, "bytes": bytes, "sha256": sha256});
@@ -644,6 +652,7 @@ mod usb_link {
         // Selecting alternate setting 0 starts a fresh session on the device:
         // anything half-sent before is dropped (install-protocol.md, Sessions).
         interface.set_alt_setting(0).wait()?;
+        std::thread::sleep(crate::wire::AFTER_RESET);
         let input = interface.endpoint::<Bulk, In>(ep_in)?;
         let output = interface.endpoint::<Bulk, Out>(ep_out)?;
         Ok((UsbOut(output, opened), UsbIn(input)))

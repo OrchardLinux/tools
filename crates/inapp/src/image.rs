@@ -14,6 +14,57 @@ use std::sync::mpsc;
 const BLOCK: u64 = 4096;
 const PIECE: usize = 4 << 20;
 
+/// Where a root image is restored: a partition, at offsets within it.
+pub trait Region {
+    /// Its size in bytes.
+    fn bytes(&self) -> u64;
+    fn write_at(&self, data: &[u8], offset: u64) -> Result<()>;
+    fn sync(&self) -> Result<()>;
+}
+
+impl Region for Part {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    fn write_at(&self, data: &[u8], offset: u64) -> Result<()> {
+        Part::write_at(self, data, offset)
+    }
+    fn sync(&self) -> Result<()> {
+        Part::sync(self)
+    }
+}
+
+/// A partition inside a whole-disk image file: `bytes` long from `offset`
+/// (`install --disk`, where the computer writes the root into the file).
+pub struct FileRegion {
+    file: std::fs::File,
+    offset: u64,
+    bytes: u64,
+}
+
+impl FileRegion {
+    pub fn open(path: &Path, offset: u64, bytes: u64) -> Result<FileRegion> {
+        let file = std::fs::OpenOptions::new().write(true).open(path).map_err(|e| Error::from(e).context(path.display()))?;
+        Ok(FileRegion { file, offset, bytes })
+    }
+}
+
+impl Region for FileRegion {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    fn write_at(&self, data: &[u8], offset: u64) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        if offset + data.len() as u64 > self.bytes {
+            return Err(Error::new(Code::TooLarge, "a write reaches past the partition"));
+        }
+        self.file.write_all_at(data, self.offset + offset).map_err(Error::from)
+    }
+    fn sync(&self) -> Result<()> {
+        self.file.sync_all().map_err(Error::from)
+    }
+}
+
 /// The release's `root.map.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Map {
@@ -58,8 +109,8 @@ impl<R: Read> Read for Hashing<R> {
 
 /// Writes the image at `stream` (`bytes` long, with this SHA-256) onto
 /// `part` as `map` says. `wrote` hears the restored bytes so far.
-pub fn restore(stream: &Path, bytes: u64, sha256: &str, map: &Map, part: &Part, wrote: &dyn Fn(u64)) -> Result<()> {
-    if map.reach() > part.bytes {
+pub fn restore(stream: &Path, bytes: u64, sha256: &str, map: &Map, part: &dyn Region, wrote: &dyn Fn(u64)) -> Result<()> {
+    if map.reach() > part.bytes() {
         return Err(Error::new(Code::TooLarge, "the root image does not fit on its partition"));
     }
     let file = std::fs::File::open(stream).map_err(|e| Error::from(e).context(stream.display()))?;
