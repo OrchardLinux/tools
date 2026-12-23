@@ -119,6 +119,20 @@ fn payload_behind(executor: &Executor, device: &Device, m1n1: &[u8]) -> Result<V
     install_env::payload(m1n1, logo.as_deref(), &boot, &add_on)
 }
 
+/// The system's picture for the install system to paint (orchard's
+/// splash), from the release's logo: the board's release's, else the
+/// other architecture's of the same system and channel (Omarchy A's 32-bit
+/// release publishes none; the artwork is the system's, not an
+/// architecture's). None where neither has one: the start goes on without.
+pub(crate) fn splash(executor: &Executor, board: &str) -> Option<Vec<u8>> {
+    let logo = |arm: bool| -> Option<Vec<u8>> {
+        let receipt = executor.release_of(arm).ok()?.logo?;
+        std::fs::read(executor.download(&receipt).ok()?).ok()
+    };
+    let arm = executor.is_arm(board);
+    logo(arm).or_else(|| logo(!arm)).and_then(|l| install_env::splash_of(&l))
+}
+
 /// The install system's files for this device: the layer's kernel, initrd
 /// and device tree, and the add-on with the install tools and its ECID.
 fn install_files(executor: &Executor, device: &Device) -> Result<(install_env::BootFiles, Vec<u8>)> {
@@ -133,7 +147,7 @@ fn install_files(executor: &Executor, device: &Device) -> Result<(install_env::B
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
     executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
-    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some(), whole_emmc: crate::mediatek_emmc::add_on_keys(executor, device)? })?;
+    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some(), whole_emmc: crate::mediatek_emmc::add_on_keys(executor, device)?, splash: splash(executor, &device.board) })?;
     Ok((boot, add_on))
 }
 
