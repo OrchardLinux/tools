@@ -2,8 +2,9 @@
 //!
 //! Enough to set a property and keep everything else: every node, property
 //! and memory reservation of the input is in the output, in its order. The
-//! output is laid out as orchard's `image/cascadia.py` writes a tree, so a
-//! tree changed here is the same bytes as one changed there.
+//! output is laid out as orchard's `image/cascadia.py` wrote a tree (Project
+//! Cascadia's), so a tree changed here was the same bytes as one changed
+//! there.
 use crate::{Error, Result};
 
 const MAGIC: u32 = 0xd00d_feed;

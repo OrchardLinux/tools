@@ -414,17 +414,16 @@ impl std::fmt::Display for Location {
 }
 
 /// A board's boot data, from `boot.json` (schema 2): the firmware builds it
-/// names, per chain the recipes that build that chain's images, and what a
-/// loader needs to know about the board.
+/// names and per chain the recipes that build that chain's images. Older
+/// files also hold what Project Cascadia's loader needed (`loaders`, and in
+/// schema 1 the `recovery-autogo` method): no route starts it any more, and
+/// it is left out.
 #[derive(Debug, Clone)]
 pub struct BootData {
     /// Firmware archives by build, such as `12H321`.
     pub firmware: BTreeMap<String, Firmware>,
     /// Chain recipes by chain name, such as `iboot`; each in order of preference.
     pub chains: BTreeMap<String, Vec<ChainRecipe>>,
-    /// By loader name, as the file writes it. The code that runs a loader
-    /// checks its keys.
-    pub loaders: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 /// One firmware archive and the files a chain takes from it.
@@ -777,61 +776,6 @@ impl Board {
         Ok(data)
     }
 
-    /// The board's addresses for Cascadia's loader, from `loaders.cascadia`
-    /// in its `boot.json`: eight hexadecimal addresses and where they come
-    /// from.
-    pub fn cascadia(&self) -> Result<orchard_formats::cascadia::Profile> {
-        // orchard's main keeps them in a file of their own beside boot.json.
-        let own = self.dir.join("cascadia.toml");
-        let from_boot = self.boot_data()?.loaders.remove("cascadia");
-        let mut data = match (from_boot, own.is_file()) {
-            (Some(data), _) => data,
-            (None, true) => {
-                let text = std::fs::read_to_string(&own).context(own.display())?;
-                let table: toml::Table = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(own.display())?;
-                let mut data = serde_json::Map::new();
-                for (key, value) in table {
-                    match value {
-                        // Addresses are numbers there, hexadecimal text here.
-                        toml::Value::Integer(n) if key != "schema" => {
-                            data.insert(key, format!("{n:#x}").into());
-                        }
-                        _ => {}
-                    }
-                }
-                data
-            }
-            (None, false) => {
-                return Err(Error::new(Code::NotFound, "the board's data has nothing for Cascadia's loader").context(&self.name));
-            }
-        };
-        let what = format!("{}: loaders.cascadia in boot.json", self.name);
-        data.remove("source");
-        let mut address = |key: &str| -> Result<u32> {
-            let value = data.remove(key);
-            let text = value.as_ref().and_then(|v| v.as_str());
-            text.and_then(|s| u32::from_str_radix(s.strip_prefix("0x")?, 16).ok())
-                .ok_or_else(|| {
-                    Error::new(Code::Format, format!("{key} is not a hexadecimal address"))
-                })
-        };
-        let profile = orchard_formats::cascadia::Profile {
-            load_address: address("load_address").context(&what)?,
-            kernel_offset: address("kernel_offset").context(&what)?,
-            watchdog_address: address("watchdog_address").context(&what)?,
-            l2_address: address("l2_address").context(&what)?,
-            ram_start: address("ram_start").context(&what)?,
-            ram_end: address("ram_end").context(&what)?,
-            initrd_address: address("initrd_address").context(&what)?,
-            initrd_limit: address("initrd_limit").context(&what)?,
-        };
-        if let Some(unknown) = data.keys().next() {
-            return Err(Error::new(Code::Format, format!("unknown key {unknown}")).context(&what));
-        }
-        profile.check().context(&what)?;
-        Ok(profile)
-    }
-
     pub fn recipe(&self, kind: Kind) -> Result<Recipe> {
         match kind {
             Kind::Boot => {
@@ -992,8 +936,6 @@ struct BootFile {
     firmware: BTreeMap<String, FirmwareFile>,
     #[serde(default)]
     chains: BTreeMap<String, Vec<ChainRecipeFile>>,
-    #[serde(default)]
-    loaders: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -1025,9 +967,6 @@ struct ChainRecipeFile {
 #[derive(Deserialize)]
 struct PlainBootFile {
     firmware: Vec<PlainFirmware>,
-    /// What a boot method cannot derive itself, by method name.
-    #[serde(default)]
-    methods: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -1050,26 +989,7 @@ fn plain_boot_data(text: &str) -> Result<BootData> {
         let inputs = f.inputs.into_iter().map(convert_input).collect::<Result<_>>()?;
         firmware.insert(f.ipsw.build.clone(), Firmware { ipsw: f.ipsw, inputs, keys: f.keys, loaded_by_iboot: f.loaded_by_iboot });
     }
-    // `recovery-autogo` holds the addresses of the 32-bit autogo iBEC: the
-    // `iboot-autogo` chain, iBoot32Patcher on both stages and the autogo
-    // hook on the iBEC.
-    let mut chains = BTreeMap::new();
-    if let Some(method) = file.methods.get("recovery-autogo") {
-        let text = |key: &str| method.get(key).and_then(|v| v.as_str()).ok_or_else(|| Error::new(Code::Format, format!("recovery-autogo has no {key}")));
-        let patcher = BootStep { name: "iboot32patcher".into(), params: Default::default() };
-        let mut hook = serde_json::Map::new();
-        for (ours, theirs) in [("hook", "autogo_hook"), ("original", "autogo_hook_original"), ("trampoline", "autogo_trampoline"), ("cache_flush", "cache_flush"), ("done_flag", "done_flag"), ("usb_continue", "usb_continue")] {
-            hook.insert(ours.into(), text(theirs)?.into());
-        }
-        let recipe = ChainRecipe {
-            firmware: text("build")?.to_owned(),
-            patch: [("iBSS".to_owned(), vec![patcher.clone()]), ("iBEC".to_owned(), vec![patcher, BootStep { name: "autogo".into(), params: hook }])].into(),
-            outputs: BTreeMap::new(),
-            source: text("source").unwrap_or_default().to_owned(),
-        };
-        chains.insert("iboot-autogo".to_owned(), vec![recipe]);
-    }
-    Ok(BootData { firmware, chains, loaders: BTreeMap::new() })
+    Ok(BootData { firmware, chains: BTreeMap::new() })
 }
 
 /// Parses `boot.json` into a board's boot data: schema 1 names the firmware
@@ -1125,11 +1045,7 @@ fn boot_data(text: &str) -> Result<BootData> {
             Ok((name, recipes))
         })
         .collect::<Result<_>>()?;
-    Ok(BootData {
-        firmware,
-        chains,
-        loaders: file.loaders,
-    })
+    Ok(BootData { firmware, chains })
 }
 
 impl ChainRecipeFile {
@@ -1350,62 +1266,21 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const CASCADIA: &str = r#""loaders":{"cascadia":{"load_address":"0x80000000","kernel_offset":"0x8000",
-        "watchdog_address":"0x0f103020","l2_address":"0x3e000000","ram_start":"0x80000000",
-        "ram_end":"0xa0000000","initrd_address":"0x88000000","initrd_limit":"0x90000000","source":"test"}}"#;
-
+    /// An older boot.json with Project Cascadia's loader's addresses
+    /// (`loaders.cascadia`) reads as one without them.
     #[test]
-    fn reads_a_boards_addresses_for_cascadias_loader() {
+    fn an_older_boot_files_cascadia_loader_is_left_out() {
         let dir = tempfile::tempdir().unwrap();
         board(dir.path(), "x", 0x8942, 0x0a, false);
-        board(dir.path(), "y", 0x8940, 0x04, false);
-        let file = dir.path().join("devices/x/boot.json");
-        let with = |loaders: &str| {
-            let text = boot_json("Test1,10");
-            let text = format!("{},{loaders}}}", text.trim_end().strip_suffix('}').unwrap());
-            fs::write(&file, text).unwrap();
-        };
-        with(CASCADIA);
-        let catalog = Catalog::open(dir.path()).unwrap();
-
-        let board = catalog.board("x").unwrap();
-        let profile = board.cascadia().unwrap();
-        assert_eq!(profile.load_address, 0x8000_0000);
-        assert_eq!(profile.initrd_address, 0x8800_0000);
-        assert_eq!(profile.watchdog_address, 0x0f10_3020);
-        // The chains are read as before.
-        assert!(board.boot_data().unwrap().chains.contains_key("iboot"));
-        // A board whose boot data names no loader has no such loader.
-        let other = catalog.board("y").unwrap();
-        assert!(other.boot_data().unwrap().loaders.is_empty());
-        assert_eq!(other.cascadia().unwrap_err().code, Code::NotFound);
-
-        // An address that is a number or lacks its prefix, a key this version
-        // does not know, a missing address and addresses that overlap are
-        // refused.
-        let refused = |loaders: String| {
-            with(&loaders);
-            catalog.board("x").unwrap().cascadia().unwrap_err()
-        };
-        let number = refused(CASCADIA.replace(r#""0x8000""#, "32768"));
-        assert_eq!(
-            number.message,
-            "x: loaders.cascadia in boot.json: kernel_offset is not a hexadecimal address"
+        let text = boot_json("Test1,10");
+        let older = format!(
+            "{},{}}}",
+            text.trim_end().strip_suffix('}').unwrap(),
+            r#""loaders":{"cascadia":{"load_address":"0x80000000","kernel_offset":"0x8000","source":"test"}}"#
         );
-        assert_eq!(
-            refused(CASCADIA.replace("0x8000\"", "8000\"")).code,
-            Code::Format
-        );
-        let unknown = refused(CASCADIA.replace(r#""source""#, r#""stack":"0x1","source""#));
-        assert!(unknown.message.ends_with("unknown key stack"));
-        let missing = refused(CASCADIA.replace(r#""l2_address":"0x3e000000","#, ""));
-        assert!(missing
-            .message
-            .ends_with("l2_address is not a hexadecimal address"));
-        let overlap = refused(CASCADIA.replace("0x88000000", "0x80000000"));
-        assert!(overlap
-            .message
-            .ends_with("handoff memory ranges overlap or have invalid alignment"));
+        fs::write(dir.path().join("devices/x/boot.json"), older).unwrap();
+        let data = Catalog::open(dir.path()).unwrap().board("x").unwrap().boot_data().unwrap();
+        assert_eq!(data.chains.keys().collect::<Vec<_>>(), ["iboot"]);
     }
 
     /// A peripheral firmware entry (`firmware.json`), which keeps `build` inline.
@@ -1773,7 +1648,7 @@ dtb = "mt8127-amazon-tank-tz"
             board.join("boot.json"),
             r#"{"schema":2,"device":"Test1,1","firmware":{"1A1":{"version":"1.0","url":"https://e/x.ipsw","bytes":1,"sha256":"00","inputs":{"iBSS":{"ipsw":{"zip":"a"}}}}},
                "chains":{"iboot":[{"firmware":"1A1","patch":{"iBSS":[{"step":"hbootpatcher"}]},"source":"s"}],
-                         "iboot-autogo":[{"firmware":"1A1","patch":{"iBSS":[{"step":"iboot32patcher"}]},"source":"s"}]}}"#,
+                         "iboot-other":[{"firmware":"1A1","patch":{"iBSS":[{"step":"iboot32patcher"}]},"source":"s"}]}}"#,
         )
         .unwrap();
         let data = Catalog::open(dir.path())
@@ -1784,8 +1659,8 @@ dtb = "mt8127-amazon-tank-tz"
             .unwrap();
         let e = data.sole_chain().unwrap_err();
         assert_eq!(e.code, Code::Ambiguous);
-        assert!(e.hint.unwrap().contains("iboot, iboot-autogo"));
-        assert_eq!(data.chain("iboot-autogo").unwrap().0, "iboot-autogo");
+        assert!(e.hint.unwrap().contains("iboot, iboot-other"));
+        assert_eq!(data.chain("iboot-other").unwrap().0, "iboot-other");
         assert_eq!(data.chain("nope").unwrap_err().code, Code::NotFound);
     }
 
@@ -1826,6 +1701,26 @@ dtb = "mt8127-amazon-tank-tz"
         assert_eq!(data.firmware["1A1"].ipsw.version, "1.0");
         assert!(data.firmware["1A1"].inputs.contains_key("iBSS"));
         assert!(data.firmware["1A1"].loaded_by_iboot.is_empty());
+    }
+
+    /// Before Project Cascadia's route was removed, `methods` held its
+    /// iBEC's addresses (`recovery-autogo`); after, it is empty or gone.
+    /// Every form reads, and makes no chain.
+    #[test]
+    fn a_plain_boot_files_methods_are_left_out() {
+        let (root, catalog) = sample();
+        let firmware = r#""firmware":[{"ipsw":{"version":"1.0","build":"1A1","url":"https://e/x.ipsw","bytes":1,"sha256":"00"},
+               "selected_by":"x","inputs":{"iBSS":{"ipsw":{"zip":"a"},"sha256":"11"}}}]"#;
+        for methods in [
+            r#","methods":{"recovery-autogo":{"build":"1A1","autogo_hook":"0x1000","source":"s"}}"#,
+            r#","methods":{}"#,
+            "",
+        ] {
+            fs::write(root.path().join("devices/x1/boot.json"), format!(r#"{{"schema":1,"device":"Test1,1",{firmware}{methods}}}"#)).unwrap();
+            let data = catalog.board("x1").unwrap().boot_data().unwrap();
+            assert!(data.chains.is_empty(), "{methods}");
+            assert!(data.firmware.contains_key("1A1"), "{methods}");
+        }
     }
 
     /// The inputs iBoot loads as firmware, in the order the file lists them.

@@ -11,7 +11,6 @@ use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
 use orchard_flow::Orchard;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -30,8 +29,6 @@ pub struct Build {
     pub board_data: Receipt,
     pub pongo: Option<Receipt>,
     pub m1n1: Option<Receipt>,
-    /// The 32-bit boards' Cascadia loaders, by board.
-    pub cascadia: BTreeMap<String, Receipt>,
 }
 
 fn get(url: &str, limit: usize) -> Result<Vec<u8>> {
@@ -144,13 +141,8 @@ pub fn parse(text: &str, base: &str, name: &str) -> Result<Build> {
     }
     let loaders = table(&doc, "loaders").unwrap_or_default();
     let loader = |key: &str| loaders.get(key).and_then(toml::Value::as_table).map(|row| receipt_in(row, base)).transpose();
-    let cascadia = match loaders.get("cascadia").and_then(toml::Value::as_table) {
-        Some(boards) => boards
-            .iter()
-            .filter_map(|(board, row)| row.as_table().map(|row| receipt_in(row, base).map(|r| (board.clone(), r))))
-            .collect::<Result<_>>()?,
-        None => BTreeMap::new(),
-    };
+    // Any other loader (older builds' `loaders.cascadia`, Project
+    // Cascadia's per board) is not one these tools start: left out.
     Ok(Build {
         base: base.to_owned(),
         name: name.to_owned(),
@@ -159,7 +151,6 @@ pub fn parse(text: &str, base: &str, name: &str) -> Result<Build> {
         board_data: receipt_in(&required("board_data")?, base)?,
         pongo: loader("pongo")?,
         m1n1: loader("m1n1")?,
-        cascadia,
     })
 }
 
@@ -227,7 +218,13 @@ mod tests {
         assert_eq!(b.install_tools.url, format!("{base}install-tools.tar.gz"));
         assert_eq!(b.board_data.bytes, 6);
         assert_eq!(b.m1n1.unwrap().url, format!("{base}m1n1.bin"));
-        assert!(b.cascadia.is_empty());
+    }
+
+    #[test]
+    fn an_older_builds_cascadia_loaders_are_left_out() {
+        let old = format!("{INDEX}[\"loaders\".\"cascadia\".\"n94\"]\n\"file\" = \"cascadia-n94.bin\"\n\"bytes\" = 8\n\"sha256\" = \"{}\"\n", "0".repeat(64));
+        let b = parse(&old, "x/", "x").unwrap();
+        assert_eq!(b, parse(INDEX, "x/", "x").unwrap());
     }
 
     #[test]

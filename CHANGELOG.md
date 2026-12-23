@@ -117,6 +117,15 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   has local edits or commits" on a kernel tree made before the cache moved
   from `orchard2` to `orchard`: the tree is pointed at the current cache and
   moved on as usual. Its edits, if it has any, are kept.
+- The `autogo` boot route (`--autogo`, `--boot autogo`) and Project
+  Cascadia's loader are gone: the A5 boards start through m1n1 by the
+  `ibss` route, like every other 32-bit board. `orchard build` packs a
+  32-bit board's payload behind m1n1's 32-bit build, and `orchard inputs`
+  no longer takes `--loader BOARD=FILE`. Board data, dev builds and
+  releases that still name the route or the loader keep working: what
+  belongs to it is left out. `orchard fw build BOARD` without `--chain`
+  builds the patched iBoot the `ibss` route starts on every board, instead
+  of stopping with "the board offers no boot chain".
 
 ### Installer and launcher
 

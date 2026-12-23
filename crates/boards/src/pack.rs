@@ -1,9 +1,9 @@
 //! Packing what a loader is sent: work that needs no device, from the
 //! board, the device's serial number and the files a chain was built into.
 use crate::boot_firmware::Images;
-use crate::catalog::{Board, Chip};
+use crate::catalog::Chip;
 use orchard_cache::{Code, Context, Error, Result};
-use orchard_formats::{cascadia, kernelcache, m1n1};
+use orchard_formats::{kernelcache, m1n1};
 
 /// What a file given to `load` is, which decides the loader it goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,15 +12,11 @@ pub enum Form {
     Image,
     /// m1n1's Mach-O build, which a patched iBoot starts as a restore kernel.
     MachO,
-    /// Cascadia's loader, which starts the Linux it is bundled with.
-    Cascadia,
 }
 
 impl Form {
     pub fn of(file: &[u8]) -> Form {
-        if cascadia::is_loader(file) {
-            Form::Cascadia
-        } else if m1n1::is_macho(file) {
+        if m1n1::is_macho(file) {
             Form::MachO
         } else {
             Form::Image
@@ -32,7 +28,6 @@ impl Form {
         match self {
             Form::Image => "a plain image",
             Form::MachO => "a Mach-O m1n1",
-            Form::Cascadia => "Cascadia's loader",
         }
     }
 }
@@ -111,33 +106,6 @@ pub fn restore(chip: &Chip, images: &Images, macho: &[u8], stub: &[u8]) -> Resul
         kernelcache: kernelcache::restore(macho, stub, file(images, "im4m.der")?)
             .context("wrapping m1n1 as a kernelcache")?,
     })
-}
-
-/// The bundle Cascadia's loader starts Linux from on `board`: `loader` as
-/// built, the zImage, the board's one device tree and the initramfs, at the
-/// addresses the board's boot data gives, with the device's serial number
-/// in the tree where it is known.
-pub fn bundle(
-    board: &Board,
-    loader: &[u8],
-    linux: &Linux,
-    serial: Option<&str>,
-) -> Result<cascadia::Bundle> {
-    let invalid = |message: &str| Err(Error::new(Code::InvalidInput, message));
-    let [dtb] = linux.dtbs else {
-        return invalid("Cascadia's loader takes one device tree, the board's");
-    };
-    let Some(initramfs) = linux.initramfs else {
-        return invalid("Cascadia's loader takes an initramfs: give --initramfs");
-    };
-    if linux.bootargs.is_some() || linux.logo.is_some() {
-        return invalid(
-            "Cascadia's loader takes no --bootargs or --logo: the kernel's arguments are the device tree's",
-        );
-    }
-    let profile = board.cascadia()?;
-    cascadia::bundle(loader, linux.kernel, dtb, initramfs, &profile, serial)
-        .context("packing the bundle")
 }
 
 /// The digest of a chain's built files, by which a device prepared with

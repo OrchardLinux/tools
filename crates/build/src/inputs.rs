@@ -5,11 +5,11 @@
 //! point into the cache and stay valid for the build.
 //!
 //! With 32-bit platforms the document is that root's: `"architecture":
-//! "arm"`, ARMv7 tools, and per platform the Cascadia loader of each board
-//! that has one. Its m1n1 and Pongo are not for its boards: a release's
-//! installer carries them for every device, and takes them from here
-//! instead of building its own. One document is one root architecture.
-use crate::components::{self, cascadia_loader, cascadia_profile, TOOLS};
+//! "arm"`, ARMv7 tools and m1n1's 32-bit builds. Its Pongo and m1n1 are
+//! not for its boards: a release's installer carries them for every device,
+//! and takes them from here instead of building its own. One document is one
+//! root architecture.
+use crate::components::{self, TOOLS};
 use crate::{invalid, kernel, platform, published, snapshot, sources, Build};
 use orchard_cache::{Code, Context, Error, Result};
 use serde_json::{json, Map, Value};
@@ -29,8 +29,6 @@ pub struct Request {
     pub pongo: Option<PathBuf>,
     /// A directory with the static tools.
     pub tools: Option<PathBuf>,
-    /// ARMv7: a board's Cascadia loader.
-    pub loaders: BTreeMap<String, PathBuf>,
     /// A developer's kernel tree to build every selected kernel from.
     pub kernel_tree: Option<PathBuf>,
     /// The parts to get (a release's `inputs`); None: every part.
@@ -131,9 +129,6 @@ pub fn resolve(build: &Build, request: &Request) -> Result<Value> {
             "one document is one root architecture: choose arm64 or ARMv7 platforms, not both",
         ));
     }
-    if !request.loaders.is_empty() {
-        return Err(invalid("Cascadia loaders are for ARMv7 platforms"));
-    }
     let mut unknown: Vec<&String> = selected
         .iter()
         .filter(|name| !known.contains(name))
@@ -203,8 +198,8 @@ pub fn resolve(build: &Build, request: &Request) -> Result<Value> {
     }))
 }
 
-/// The ARMv7 root's document: its kernels, its static tools and its
-/// boards' Cascadia loaders.
+/// The ARMv7 root's document: its kernels, its static tools and m1n1's
+/// 32-bit builds.
 fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Result<Value> {
     let root = &build.root;
     if let Some(stray) = request.kernels.keys().find(|name| !selected.contains(name)) {
@@ -213,13 +208,6 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
     let mut boards = BTreeMap::new();
     for name in selected {
         boards.insert(name.clone(), platform::boards(root, name)?);
-    }
-    let covered = |board: &String| boards.values().any(|rows| rows.contains_key(board));
-    if let Some(stray) = request.loaders.keys().find(|board| !covered(board)) {
-        return Err(invalid(format!(
-            "{stray}: not a board of {}",
-            selected.join(", ")
-        )));
     }
     let mut shared = Map::new();
     if request.wants("tools") {
@@ -264,8 +252,8 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
                 (_, beside) => beside?,
             };
             shared.insert("m1n1_armv7".to_owned(), json!(absolute(&armv7)?));
-            // Each board whose boot route ends in m1n1 gets its own build
-            // where the producer has one, else the generic one.
+            // Each board gets its own build where the producer has one,
+            // else the generic one.
             let mut board_loaders = Map::new();
             for name in selected {
                 let platform = platform::descriptor(root, name)?;
@@ -273,9 +261,6 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
                     continue;
                 }
                 for board in boards[name].keys() {
-                    if components::takes_cascadia(root, &platform, board)? {
-                        continue;
-                    }
                     let loader = match published_armv7 {
                         true => match published::m1n1_armv7_for(build, board)? {
                             Some(found) => found,
@@ -303,22 +288,9 @@ fn resolve_armv7(build: &Build, selected: &[String], request: &Request) -> Resul
     }
     let mut platforms = Map::new();
     for name in selected {
-        let mut loaders = Map::new();
-        for board in boards[name].keys().filter(|_| request.wants("cascadia")) {
-            let loader = match request.loaders.get(board) {
-                Some(given) => given.clone(),
-                None if cascadia_profile(root, board).is_ok() => cascadia_loader(build, board)?,
-                None => continue,
-            };
-            if !loader.is_file() {
-                return Err(Error::new(
-                    Code::NotFound,
-                    format!("missing component {}", loader.display()),
-                ));
-            }
-            loaders.insert(board.clone(), json!(absolute(&loader)?));
-        }
-        let mut row = json!({"boards": boards[name], "loaders": loaders});
+        // `loaders` stays, empty: orchard's producers before Project
+        // Cascadia's loader was removed read it (platforms_index.py).
+        let mut row = json!({"boards": boards[name], "loaders": {}});
         if request.wants("kernel") {
             row["kernel"] = json!(bundle(build, name, request)?);
         }

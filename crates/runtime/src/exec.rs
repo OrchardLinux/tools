@@ -946,9 +946,6 @@ impl Executor {
             rel.board_data = Some(build.board_data);
             rel.pongo = build.pongo.or(rel.pongo);
             rel.m1n1 = build.m1n1.or(rel.m1n1);
-            if !build.cascadia.is_empty() {
-                rel.cascadia = build.cascadia;
-            }
         }
         if let Some(platform) = &self.platform {
             rel.set_platform(platform.clone());

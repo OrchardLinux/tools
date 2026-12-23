@@ -151,36 +151,6 @@ fn install_env_from_proxy(executor: &Executor, session: &mut Session<Host>, devi
     crate::proxy_linux::start(session, &deadline, &say, &boot.kernel, compressed, &boot.tree, &initramfs, Some(&bootargs))
 }
 
-/// The install system for Cascadia's loader, on the 32-bit boards: the
-/// release's loader for the board (else Orchard's published one), the
-/// layer's kernel and device tree, and its initrd with the add-on behind it.
-fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device) -> Result<orchard_formats::cascadia::Bundle> {
-    let rel = executor.release_for(&device.board)?;
-    let layer = &rel
-        .platform_for(&device.board)
-        .ok_or_else(|| fail(format!("{} does not cover {} yet", rel.name, device.board)))?
-        .layer;
-    let layer = std::fs::read(executor.download(layer)?)?;
-    let tree = executor.devicetree(&device.board)?;
-    let boot = install_env::boot_files(&layer, &format!("{tree}.dtb"))?;
-    let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
-    executor.check_install_tools(&device.board)?;
-    let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
-    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some(), whole_emmc: crate::mediatek_emmc::add_on_keys(executor, device)? })?;
-    let mut initramfs = boot.initrd.clone();
-    initramfs.resize(initramfs.len().next_multiple_of(4), 0);
-    initramfs.extend_from_slice(&add_on);
-    let loader = match rel.cascadia.get(&device.board) {
-        Some(loader) => executor.download(loader)?,
-        None => executor.download(&crate::orchard_tools::published(executor.cache(), &format!("cascadia-{}.bin", device.board))?)?,
-    };
-    let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
-    let profile = catalog.board(&device.board)?.cascadia()?;
-    let serial = session.device().identity.serial_number.clone();
-    orchard_formats::cascadia::bundle(&std::fs::read(loader)?, &boot.kernel, &boot.tree, &initramfs, &profile, serial.as_deref())
-        .map_err(|e| Error::new(Code::Format, e.to_string()))
-}
-
 /// Runs palera1n on the device in DFU: checks it is the user's device
 /// first, resets its USB port on Linux if it doesn't come back after
 /// checkm8, and logs palera1n's output in the cache.
@@ -998,11 +968,6 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
         let mut say = |step: &str| eprintln!("{} {name}: {step}", crate::install::stamp());
         let _handoff = crate::handoff::begin();
         return crate::zimage::boot(&route.name, &catalog, &store, &device.board, session, &linux, &mut say);
-    }
-    if route.ends.as_deref() == Some("cascadia") {
-        let bundle = install_bundle(executor, session, device)?;
-        let _handoff = crate::handoff::begin();
-        return crate::autogo::start(executor, session, &device.board, None, &bundle);
     }
     let payload = payload(executor, device)?;
     let _handoff = crate::handoff::begin();

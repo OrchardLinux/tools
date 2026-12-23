@@ -41,7 +41,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).context(path.display())
 }
 
-/// The files of what m1n1 or Cascadia's loader is to start, as read.
+/// The files of what m1n1 is to start, as read.
 pub struct LinuxFiles {
     kernel: Vec<u8>,
     dtbs: Vec<Vec<u8>>,

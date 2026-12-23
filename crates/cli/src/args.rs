@@ -314,7 +314,7 @@ pub struct FirmwareArgs {
     pub im4m: Option<std::path::PathBuf>,
 }
 
-/// What m1n1 or Cascadia's loader is to boot, packed behind it.
+/// What m1n1 is to boot, packed behind it.
 #[derive(Args)]
 pub struct PayloadArgs {
     /// Kernel image

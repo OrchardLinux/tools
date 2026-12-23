@@ -1,5 +1,4 @@
-//! orchard's loaders (m1n1, Pongo and Cascadia's) as its builds publish
-//! them.
+//! orchard's loaders (m1n1 and Pongo) as its builds publish them.
 //!
 //! Every orchard build publishes the loaders with a key each: a hash of the
 //! files the loader is built from. The key is the loader's version. A new
@@ -53,8 +52,10 @@ pub struct File {
     pub sha256: String,
 }
 
-/// The loaders taken from the orchard repository's builds.
-const LOADERS: [&str; 3] = ["m1n1", "pongo", "cascadia"];
+/// The loaders taken from the orchard repository's builds. Older builds
+/// also name Project Cascadia's (`cascadia`), which no route starts: left
+/// out.
+const LOADERS: [&str; 2] = ["m1n1", "pongo"];
 
 /// Which loaders are current, and the build that names them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +64,7 @@ pub struct Record {
     pub release: String,
     /// When the record was last fetched, in Unix seconds.
     pub checked: u64,
-    /// By name: `m1n1`, `pongo`, `cascadia`.
+    /// By name: `m1n1`, `pongo`.
     pub loaders: BTreeMap<String, Loader>,
 }
 
@@ -471,7 +472,8 @@ mod tests {
         let record = sample();
         assert_eq!(record.release, "dev-1");
         let names: Vec<&str> = record.loaders.keys().map(String::as_str).collect();
-        assert_eq!(names, ["cascadia", "m1n1", "pongo"]);
+        // An older build's Cascadia loader is not one of them.
+        assert_eq!(names, ["m1n1", "pongo"]);
         // m1n1 is three files under one key.
         let m1n1 = &record.loaders["m1n1"];
         assert_eq!(m1n1.key, "aa11");
@@ -486,7 +488,6 @@ mod tests {
         let pongo = &record.loaders["pongo"];
         assert_eq!(pongo.files.len(), 1);
         assert_eq!(pongo.files[0].sha256, store::sha256(b"PONGO"));
-        assert_eq!(record.loaders["cascadia"].files[0].asset, "cascadia-x1.bin");
     }
 
     #[test]

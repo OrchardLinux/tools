@@ -5,7 +5,10 @@
 //! device has follows from its chip, and for access routes from the iOS
 //! version it runs. The order of the file is the preference. A route with
 //! `named = true`, or one whose every fit for a chip says `named = true`,
-//! is taken (there) only when asked for by name.
+//! is taken (there) only when asked for by name. A boot route that ends
+//! in a loader these tools don't start is left out, as if the file didn't
+//! have it: board data older than the tools (with Project Cascadia's
+//! `autogo`, which ended in its own loader) still reads.
 use crate::catalog::{check_schema, Board, Catalog, Chip};
 use orchard_cache::{Code, Context, Error, Result};
 use serde::Deserialize;
@@ -90,7 +93,7 @@ pub struct Fit {
 pub struct Route {
     pub name: String,
     pub kind: Kind,
-    /// Boot routes: the loader the device is left in, `m1n1` or `cascadia`.
+    /// Boot routes: the loader the device is left in, one of [`ENDS`].
     pub ends: Option<String>,
     /// Taken only when asked for by name.
     pub named: bool,
@@ -137,6 +140,10 @@ struct FitData {
     #[serde(default)]
     named: bool,
 }
+
+/// The loaders a boot route can end in that these tools start: m1n1, and
+/// the kernel a MediaTek preloader takes (`zimage`).
+pub const ENDS: [&str; 2] = ["m1n1", "zimage"];
 
 /// Whether the catalog has a `routes.toml`. Board data older than the file
 /// is still in use on computers that fetched it before.
@@ -194,6 +201,9 @@ pub fn parse(text: &str) -> Result<Routes> {
                 return Err(invalid(format!(
                     "the boot route {name} does not say where it ends"
                 )));
+            }
+            if kind == Kind::Boot && !data.ends.as_deref().is_some_and(|ends| ENDS.contains(&ends)) {
+                continue;
             }
             routes.push(Route {
                 name,
@@ -401,7 +411,7 @@ ends = "m1n1"
 fits = [{ chips = ["c1", "c2"] }]
 source = "s"
 [boot.special]
-ends = "cascadia"
+ends = "m1n1"
 named = true
 fits = [{ chips = ["c3"] }]
 source = "s"
@@ -565,7 +575,33 @@ source = "s"
         let route = routes
             .pick(Kind::Boot, &chip("c3"), None, Some("special"))
             .unwrap();
-        assert_eq!(route.ends.as_deref(), Some("cascadia"));
+        assert_eq!(route.name, "special");
+    }
+
+    #[test]
+    fn a_boot_route_into_a_loader_the_tools_dont_start_is_left_out() {
+        // As routes.toml had it before autogo was removed: the A5 boards'
+        // Project Cascadia route, then ibss, the one they take.
+        let routes = parse(
+            r#"
+schema = 1
+[boot.autogo]
+ends = "cascadia"
+named = true
+fits = [{ chips = ["s5l8940x"] }]
+source = "s"
+[boot.ibss]
+ends = "m1n1"
+fits = [{ chips = ["s5l8940x"] }]
+source = "s"
+"#,
+        )
+        .unwrap();
+        let a5 = chip("s5l8940x");
+        assert_eq!(routes.pick(Kind::Boot, &a5, None, None).unwrap().name, "ibss");
+        assert_eq!(routes.offers(Kind::Boot, &a5, None).len(), 1);
+        let asked = routes.pick(Kind::Boot, &a5, None, Some("autogo")).unwrap_err();
+        assert_eq!(asked.to_string(), "no boot route is called autogo\n--boot takes one of: ibss");
     }
 
     #[test]

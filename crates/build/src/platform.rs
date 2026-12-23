@@ -1,8 +1,8 @@
 //! Kernel platforms: one kernel build shared by every board that names the
 //! platform in its `device.toml`. A platform is described by
 //! `platforms/<name>.toml`: its architecture, image, upstream base and
-//! defconfig. Which loader a payload is for follows from the boot route
-//! (`routes.toml`), not from the platform.
+//! defconfig. A payload is for m1n1, or on the 32-bit platforms for its
+//! 32-bit build, whatever loader the platform file names.
 use crate::{invalid, plain_name, read_text};
 use orchard_boards::catalog::Catalog;
 use orchard_cache::{Code, Error, Result};
@@ -240,8 +240,7 @@ pub(crate) mod tests {
         write(
             crate::contract::NAME,
             "schema = 1\nkernel-producer = 3\n[inputs]\nm1n1 = [\"producers/buildenv.py\"]\n\
-             tools = [\"producers/buildenv.py\"]\npongo = [\"producers/buildenv.py\"]\n\
-             cascadia = [\"producers/buildenv.py\", \"{profile}\"]\n",
+             tools = [\"producers/buildenv.py\"]\npongo = [\"producers/buildenv.py\"]\n",
         );
         for (board, platform, chip) in [
             ("aa1", "wide", 0x8010),
@@ -263,7 +262,7 @@ pub(crate) mod tests {
         );
         for (platform, arch, loader, image) in [
             ("wide", "arm64", "m1n1", "Image.gz"),
-            ("small", "arm", "cascadia", "zImage"),
+            ("small", "arm", "m1n1", "zImage"),
         ] {
             write(
                 &format!("platforms/{platform}.toml"),

@@ -1,11 +1,9 @@
 //! The components a payload is made of besides the kernel: orchard's m1n1,
-//! Pongo, the static recovery tools and a 32-bit board's Cascadia loader.
+//! Pongo and the static recovery tools.
 //! Each is taken finished where orchard publishes it for this state, and
 //! otherwise built by its recipe and kept in the cache.
 use crate::platform::descriptor;
 use crate::{invalid, json, kernel, published, recipes, Build, RELEASES};
-use orchard_boards::catalog::Catalog;
-use orchard_boards::routes::{self, Kind};
 use orchard_cache::component::Key;
 use orchard_cache::{Code, Context, Error, Result};
 use std::ffi::OsStr;
@@ -367,64 +365,6 @@ pub fn build_m1n1(build: &Build) -> Result<PathBuf> {
     Ok(entry.join("m1n1.bin"))
 }
 
-/// Whether a payload for `board` is Cascadia's: the boot route the board
-/// takes by default (orchard's `routes.toml`) ends in Cascadia's loader. On
-/// the 32-bit boards that route is the patched iBSS, which ends in m1n1's
-/// 32-bit build, as `run` starts them; Cascadia's `autogo` is taken only by
-/// name. Board data older than `routes.toml` keeps the older rule: a board
-/// with a Cascadia profile.
-pub fn takes_cascadia(root: &Path, described: &crate::platform::Descriptor, board: &str) -> Result<bool> {
-    if described.arch != "arm" {
-        return Ok(false);
-    }
-    let catalog = Catalog::open(root)?;
-    if !routes::present(&catalog) {
-        return Ok(cascadia_profile(root, board).is_ok());
-    }
-    let chip = catalog.board_chip(&catalog.board(board)?)?;
-    let routes = routes::read(&catalog)?;
-    let route = routes.pick(Kind::Boot, &chip, None, None)?;
-    Ok(route.ends.as_deref() == Some("cascadia"))
-}
-
-/// A board's profile for Cascadia's loader.
-pub fn cascadia_profile(root: &Path, board: &str) -> Result<PathBuf> {
-    let path = root.join("devices").join(board).join("cascadia.toml");
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => Ok(path),
-        _ => Err(invalid(format!("{board} has no cascadia handoff profile"))),
-    }
-}
-
-/// A 32-bit board's Cascadia loader, built for its profile: `loader.bin`.
-pub fn cascadia_loader(build: &Build, board: &str) -> Result<PathBuf> {
-    let root = &build.root;
-    let profile = cascadia_profile(root, board)?;
-    let inputs = build.contract.cascadia(
-        &profile
-            .strip_prefix(root)
-            .unwrap_or(&profile)
-            .to_string_lossy(),
-    );
-    let entry = build.component(
-        &format!("loader-cascadia-{board}"),
-        &mut || Ok(Key::plain(key_of(build, &inputs)?)),
-        &mut |stage| {
-            // Not by its first line: the system's python3 can be too old for it.
-            build.python(
-                &root.join("boot/cascadia/build"),
-                &[
-                    OsStr::new("--profile"),
-                    profile.as_os_str(),
-                    "--output".as_ref(),
-                    stage.as_os_str(),
-                ],
-            )
-        },
-    )?;
-    Ok(entry.join("loader.bin"))
-}
-
 /// m1n1's 32-bit build, which the m1n1 producer writes beside `m1n1.bin`.
 pub fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
     let path = m1n1.with_file_name("m1n1-armv7.macho");
@@ -476,7 +416,6 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
             "give a staged kernel (--kernel-dir) or a kernel tree (--kernel), not both",
         ));
     }
-    let cascadia = takes_cascadia(&build.root, &described, device)?;
     let arm = described.arch == "arm";
     if given.pongo.is_some() && arm {
         return Err(invalid(
@@ -511,15 +450,14 @@ pub fn prepare(build: &Build, device: &str, given: &Given) -> Result<Components>
         Some(busybox) => absolute(busybox)?,
         None => build_tools(build, &described.arch)?.join("busybox"),
     };
-    let loader = match (&given.loader, cascadia) {
-        (Some(loader), _) => absolute(loader)?,
-        (None, true) => cascadia_loader(build, device)?,
+    let loader = match &given.loader {
+        Some(loader) => absolute(loader)?,
         // The dev build's when it was built from these recipes.
-        (None, false) if arm => match published::m1n1_armv7_for(build, device)? {
+        None if arm => match published::m1n1_armv7_for(build, device)? {
             Some(loader) => loader,
             None => m1n1_armv7_for(&build_m1n1(build)?, device)?,
         },
-        (None, false) => match published::m1n1(build)? {
+        None => match published::m1n1(build)? {
             Some(loader) => loader,
             None => build_m1n1(build)?,
         },
