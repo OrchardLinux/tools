@@ -553,38 +553,6 @@ pub fn download_notice(model: Model) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The "Having trouble?" dialog's lead and tips, by the way the device gets
-/// into the mode the install starts from: DFU mode for Apple's devices
-/// (1.5), the boot ROM's download mode for the Fire TV Stick (5.23).
-pub fn trouble_tips(model: Model) -> (&'static str, &'static [(&'static str, &'static str)]) {
-    match model {
-        // From the tank unlock thread (k4y0z, XDA, "[UNLOCK][ROOT][TWRP]
-        // [UNBRICK] Fire TV Stick 2nd gen (tank)"): "Short CLK to GND (The
-        // metal shielding is also GND)", with the labelled photo the board
-        // drawing follows; and "a change that disables brom DL-mode …
-        // devices that where manufactured in December 2019 or later … not
-        // showing up as a USB device when shorted".
-        Model::FireTvStick => (
-            "If the stick doesn't show up, check these:",
-            &[
-                ("Use a cable that carries data", "Many micro-USB cables only charge: with one, this computer never sees the stick."),
-                ("Check the two points", "CLK is the 4th part from the right under the MT8127, GND the bottom pad of the serial header; the metal shielding is GND too. Keep both touching until this window changes."),
-                ("Sticks made from December 2019 on", "Amazon switched download mode off on them: shorted, they don't show up over USB."),
-                ("Try another computer", "A Mac instead of Linux, or the other way round, can behave differently over USB."),
-            ],
-        ),
-        _ => (
-            "Getting into DFU mode can be tricky, and what gets in the way differs from setup to setup. These have fixed it for some people:",
-            &[
-                ("Don't use Apple's USB-C to Lightning cable", "It isn't supported: starting the device fails with it. Any other USB-C to Lightning cable works, and so does a USB-A to Lightning cable."),
-                ("Quit other apps that use USB", "Browsers such as Chrome, Brave and Edge, and apps such as ChatGPT, access USB devices in the background, even with WebUSB turned off."),
-                ("Try another computer", "A Mac instead of Linux, or the other way round, can behave differently over USB."),
-                ("Vary the timing", "If the Apple logo appears or nothing changes, hold each step a little shorter or longer."),
-            ],
-        ),
-    }
-}
-
 /// 3.9's text under "… couldn't be installed", by what the failed install
 /// did to the device. A device whose own system the install erases
 /// ([`Device::whole_device`]): `untouched`, nothing was written; else its

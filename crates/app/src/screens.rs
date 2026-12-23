@@ -868,7 +868,7 @@ pub fn overlay(installer: &Installer, cx: &mut Context<Installer>) -> Option<Any
     let root = installer.dialog_root.clone();
     let focus = installer.dialog_focus.clone();
     let dialog = match kind {
-        crate::DialogKind::Trouble => crate::install_screens::trouble_dialog(installer, &focus, cx),
+        crate::DialogKind::Trouble => crate::install_screens::trouble_dialog(&focus, cx),
         crate::DialogKind::SshInfo => crate::install_screens::ssh_dialog(installer, &focus, cx),
         crate::DialogKind::Details => crate::details::dialog(installer, &focus, cx),
         crate::DialogKind::Skip => {
