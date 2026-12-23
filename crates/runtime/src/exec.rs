@@ -978,45 +978,30 @@ impl Executor {
             return Ok(checked);
         }
         let dir = self.cache.join("files");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(&receipt.sha256);
         let gate = self.downloads.lock().expect("downloads lock").entry(receipt.sha256.clone()).or_default().clone();
         let _one_at_a_time = gate.lock().expect("download lock");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() == receipt.bytes) {
-            return Ok(path);
-        }
-        let partial = dir.join(format!("{}.partial", receipt.sha256));
-        // What an earlier run got of it is kept and added to; the SHA-256
-        // over the whole file decides at the end, as for a fresh download.
-        let mut hash = Sha256::new();
-        let offset = resume(&partial, receipt.bytes, &mut hash);
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(offset == 0).open(&partial)?;
-        let kept = offset;
-        let started = std::time::Instant::now();
-        let http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
         // A newer choice no longer needs it: what came so far stays.
         let needed = || !STALE.with(|s| s.borrow().as_ref().is_some_and(|stale| stale()));
+        // What an earlier run got of it is kept and added to; the SHA-256
+        // over the whole file decides at the end, as for a fresh download.
+        // One that does not match is fetched once more before it counts as
+        // a file that can't be used (orchard_cache::pinned).
+        let pin = orchard_cache::pinned::Pin { url: &receipt.url, bytes: receipt.bytes, sha256: &receipt.sha256 };
         // Several ranges at once; the system image's percent counts them all.
-        let finished = http.download(&file, offset, &mut hash, &mut |done| {
+        let got = orchard_cache::pinned::fetch(&pin, &dir, TIMEOUT, &mut |done| {
             if let Some((sha, now, _)) = ROOT_IMAGE.lock().expect("root image lock").as_mut() {
                 if *sha == receipt.sha256 {
                     *now = done;
                 }
             }
-        }, &needed)?;
-        if !finished {
+        }, &needed, &|line| eprintln!("{line}"))?;
+        let Some(got) = got else {
             return Err(Error::new(Code::Io, "stopped: no longer needed"));
+        };
+        if got.fetched > 0 {
+            eprintln!("{}", download_timing(&receipt.url, got.fetched, got.kept, got.took));
         }
-        file.sync_all()?;
-        let actual = hex(&hash.finalize());
-        if actual != receipt.sha256 {
-            let _ = std::fs::remove_file(&partial);
-            return Err(Error::new(Code::Format, format!("SHA-256 is {actual}, the release expects {}", receipt.sha256))
-                .context(&receipt.url));
-        }
-        std::fs::rename(&partial, &path)?;
-        eprintln!("{}", download_timing(&receipt.url, receipt.bytes - kept, kept, started.elapsed()));
-        Ok(path)
+        Ok(got.path)
     }
 }
 
@@ -1027,34 +1012,6 @@ fn download_timing(url: &str, fetched: u64, kept: u64, took: Duration) -> String
     let (mb, secs) = (fetched as f64 / 1e6, took.as_secs_f64());
     let kept = if kept > 0 { format!(", {:.1} MB kept from before", kept as f64 / 1e6) } else { String::new() };
     format!("timing: download {name}: {mb:.1} MB in {secs:.1} s ({:.1} MB/s){kept}", mb / secs.max(0.001))
-}
-
-/// The bytes of an unfinished download that are kept: all of `partial`
-/// while it is shorter than the file, hashed into `hash`. Zero where there
-/// is none or it can't be read; the download then starts over. One as long
-/// as the file was cut off mid-download (it is sized first and its ranges
-/// come in any order) and may have holes, so it starts over too.
-fn resume(partial: &Path, bytes: u64, hash: &mut Sha256) -> u64 {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(partial) else { return 0 };
-    if !file.metadata().is_ok_and(|m| m.len() > 0 && m.len() < bytes) {
-        return 0;
-    }
-    let mut read = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut kept = 0u64;
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                read.update(&buffer[..n]);
-                kept += n as u64;
-            }
-            Err(_) => return 0,
-        }
-    }
-    *hash = read;
-    kept
 }
 
 /// The system image being downloaded: its SHA-256, the bytes that are in,
@@ -1339,25 +1296,6 @@ mod tests {
         // --data (ORCHARD_DATA) is used as given.
         let given = dir.join("given");
         assert_eq!(executor(Some(&given), Some(&on_older)).data().unwrap(), given);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An unfinished download is added to: its bytes count and are part
-    /// of the hash. One that is as long as the file, or gone, starts over.
-    #[test]
-    fn an_unfinished_download_is_continued() {
-        let dir = std::env::temp_dir().join(format!("resume-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let partial = dir.join("file.partial");
-        let mut hash = Sha256::new();
-        assert_eq!(resume(&partial, 6, &mut hash), 0);
-        std::fs::write(&partial, b"abc").unwrap();
-        assert_eq!(resume(&partial, 6, &mut hash), 3);
-        hash.update(b"def");
-        assert_eq!(hex(&hash.finalize()), hex(&Sha256::digest(b"abcdef")));
-        std::fs::write(&partial, b"abcdef").unwrap();
-        assert_eq!(resume(&partial, 6, &mut Sha256::new()), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
