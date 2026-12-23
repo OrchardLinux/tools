@@ -130,13 +130,7 @@ pub(crate) fn splash(executor: &Executor, board: &str) -> Option<Vec<u8>> {
         std::fs::read(executor.download(&receipt).ok()?).ok()
     };
     let arm = executor.is_arm(board);
-    let splash = logo(arm).or_else(|| logo(!arm)).and_then(|l| install_env::splash_of(&l));
-    // The run log says which picture the install system got, or that it got none.
-    match &splash {
-        Some(s) => eprintln!("{} install system: the splash, {}x{}", crate::install::stamp(), u32::from_le_bytes(s[4..8].try_into().unwrap()), u32::from_le_bytes(s[8..12].try_into().unwrap())),
-        None => eprintln!("{} install system: no splash (neither release has a logo)", crate::install::stamp()),
-    }
-    splash
+    logo(arm).or_else(|| logo(!arm)).and_then(|l| install_env::splash_of(&l))
 }
 
 /// The install system's files for this device: the layer's kernel, initrd
