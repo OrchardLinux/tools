@@ -19,14 +19,19 @@
 //! 7. our boot image to `boot`, the install system to `recovery`, each
 //!    behind the fake header;
 //! 8. the root into `userdata` as an install writes it (orchard-write, then
-//!    the finishing program), and MISC cleared;
+//!    the finishing program), and MISC cleared; the root gets
+//!    /etc/orchard/android-boot first ([`boot_config`]), so its
+//!    `boot-entries sync` makes the boot image again on the stick (orchard's
+//!    android-boot, with the splash), at the install and on every kernel
+//!    update after it;
 //! 9. the preloader back, and the stick restarted.
 //!
 //! Every pure part takes a [`Stick`], so the order and the refusals are
 //! tested against a fake one; [`Ssh`] is the stick over its USB network.
 //!
-//! The flow's entry is [`run`]: everything from a running install system to
-//! the stick restarting into the installed system.
+//! The flow's entries are [`size`] (step 1, for 11.8f's size) and [`run`]:
+//! everything from a running install system to the stick restarting into
+//! the installed system, its [`Progress`] as 12.1's events ([`flow_event`]).
 use crate::exec::Executor;
 use orchard_boards::catalog::{Catalog, Chain, Emmc, Window};
 use orchard_boards::data::archive::Archive;
@@ -38,7 +43,7 @@ use orchard_flow::Device;
 use orchard_formats::{android_boot, fdt, gpt, idme, rpmb, sej};
 use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -68,6 +73,36 @@ impl Area {
     }
 }
 
+/// How far the install has got, for the flow's Installing screen (12.1):
+/// the backup first, then the writing, then the finishing program's steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    /// A step, for the run log.
+    Said(String),
+    /// The backup to this computer, in percent. Nothing is written yet.
+    Backup(u8),
+    /// The writing onto the eMMC, in percent (the root's image, the most of
+    /// it). From the first of these on, the stick is no longer as it was.
+    Writing(u8),
+    /// The root's image is written; the finishing program runs.
+    Written,
+    /// One of the finishing program's steps is done (its name).
+    Step(String),
+}
+
+/// The flow's event for a [`Progress`]; None for a line of the log only.
+/// The writing starts at 1 %: 0 % is still the backup's (12.1).
+pub fn flow_event(progress: &Progress) -> Option<orchard_flow::Event> {
+    use orchard_flow::Event;
+    match progress {
+        Progress::Said(_) => None,
+        Progress::Backup(p) => Some(Event::BackupProgress((*p).min(100))),
+        Progress::Writing(p) => Some(Event::InstallProgress((*p).clamp(1, 100))),
+        Progress::Written => Some(Event::Streamed),
+        Progress::Step(step) => Some(Event::InstallStep(step.clone())),
+    }
+}
+
 /// What the install does on the stick. Offsets and lengths are bytes, whole
 /// sectors; a write is read back and compared before it returns.
 pub trait Stick {
@@ -83,8 +118,9 @@ pub trait Stick {
     fn rpmb(&mut self, frames: &[u8], read: Option<u32>) -> Result<Vec<u8>>;
     /// The root image into the partition and the finishing program run on
     /// it, as the install receiver does (orchard docs/install-protocol.md,
-    /// Stream and the finishing steps).
-    fn root(&mut self, job: &RootJob) -> Result<()>;
+    /// Stream and the finishing steps). `progress` hears how much of the
+    /// image is written, then the finishing program's steps.
+    fn root(&mut self, job: &RootJob, progress: &mut dyn FnMut(Progress)) -> Result<()>;
     /// Restarts the stick, from its eMMC.
     fn restart(&mut self) -> Result<()>;
 }
@@ -202,7 +238,7 @@ fn backup_list(survey: &Survey, boot0: u64, boot1: u64, user: u64) -> Result<Vec
 /// Step 2: the stick's boot areas, the partitions the install changes and
 /// RPMB block 0, into `folder` with a manifest of their SHA-256s, each file
 /// read again and checked. Returns the manifest.
-pub fn backup(stick: &mut dyn Stick, survey: &Survey, folder: &Path, say: &mut dyn FnMut(&str)) -> Result<Value> {
+pub fn backup(stick: &mut dyn Stick, survey: &Survey, folder: &Path, progress: &mut dyn FnMut(Progress)) -> Result<Value> {
     std::fs::create_dir_all(folder).context(folder.display())?;
     let (boot0, boot1) = (stick.size(Area::Boot0)?, stick.size(Area::Boot1)?);
     let mut files = serde_json::Map::new();
@@ -216,12 +252,19 @@ pub fn backup(stick: &mut dyn Stick, survey: &Survey, folder: &Path, say: &mut d
         files.insert(name.to_owned(), json!({"bytes": data.len(), "sha256": sha}));
         Ok(())
     };
-    for (name, area, offset, bytes) in backup_list(survey, boot0, boot1, survey.emmc_bytes)? {
-        say(&format!("Backing up {name}"));
+    let list = backup_list(survey, boot0, boot1, survey.emmc_bytes)?;
+    // By bytes: boot0 and boot1 are most of it. RPMB's block counts as one sector.
+    let total = list.iter().map(|(_, _, _, bytes)| bytes).sum::<u64>() + SECTOR;
+    let mut done = 0;
+    for (name, area, offset, bytes) in list {
+        progress(Progress::Said(format!("Backing up {name}")));
         keep(&name, &stick.read(area, offset, bytes)?)?;
+        done += bytes;
+        progress(Progress::Backup((done * 100 / total) as u8));
     }
     let block = rpmb_block0(stick, &survey.rpmb_key)?;
     keep("rpmb-block0.bin", &block.data)?;
+    progress(Progress::Backup(100));
     let manifest = json!({"schema": 1, "files": files, "rpmb_counter": block.counter, "emmc_bytes": survey.emmc_bytes});
     let path = folder.join("backup.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&manifest).expect("JSON")).context(path.display())?;
@@ -267,8 +310,12 @@ fn write_checked(stick: &mut dyn Stick, area: Area, offset: u64, data: &[u8], ro
     stick.write(area, offset, &padded)
 }
 
+fn say(progress: &mut dyn FnMut(Progress), what: &str) {
+    progress(Progress::Said(what.to_owned()));
+}
+
 /// Steps 3 to 9, in amonet's order, after [`check`] and [`backup`].
-pub fn install(stick: &mut dyn Stick, emmc: &Emmc, survey: &Survey, pieces: &Pieces, root: &RootJob, say: &mut dyn FnMut(&str)) -> Result<()> {
+pub fn install(stick: &mut dyn Stick, emmc: &Emmc, survey: &Survey, pieces: &Pieces, root: &RootJob, progress: &mut dyn FnMut(Progress)) -> Result<()> {
     if pieces.preloader_head.len() as u64 != PRELOADER_HEAD || !pieces.preloader_head.starts_with(emmc.check.boot0.as_bytes()) {
         return Err(refused("the backup's preloader head is not boot0's"));
     }
@@ -290,12 +337,14 @@ pub fn install(stick: &mut dyn Stick, emmc: &Emmc, survey: &Survey, pieces: &Pie
         return Err(refused("the LK payload does not fit its place in boot0"));
     }
 
-    say("Removing the preloader's header from boot0");
+    // From here on the stick is no longer as it was.
+    progress(Progress::Writing(1));
+    say(progress, "Removing the preloader's header from boot0");
     let mut wiped = emmc.check.boot0.as_bytes().to_vec();
     wiped.resize(PRELOADER_HEAD as usize, 0);
     stick.write(Area::Boot0, 0, &wiped)?;
 
-    say("Resetting the anti-rollback data in RPMB");
+    say(progress, "Resetting the anti-rollback data in RPMB");
     let counter = rpmb_counter(stick, &survey.rpmb_key)?;
     let answer = stick.rpmb(&rpmb::write_data(&survey.rpmb_key, 0, counter, [0; 256]), None)?;
     rpmb::check(&answer, rpmb::WRITE_DATA, None, Some(&survey.rpmb_key)).map_err(|e| Error::new(Code::Io, format!("RPMB write: {}", e.0)))?;
@@ -303,29 +352,29 @@ pub fn install(stick: &mut dyn Stick, emmc: &Emmc, survey: &Survey, pieces: &Pie
         return Err(Error::new(Code::Io, "RPMB block 0 is not zero after its reset"));
     }
 
-    say("Writing the LK payload");
+    say(progress, "Writing the LK payload");
     let mut payload = pieces.lk_payload.clone();
     // The whole region: nothing of what was there reads as the payload's data.
     payload.resize(emmc.payload.size as usize, 0);
     stick.write(Area::Boot0, emmc.payload.offset, &payload)?;
 
-    say("Writing Amazon's TZ and LK");
+    say(progress, "Writing Amazon's TZ and LK");
     write_checked(stick, Area::User, tee1.0, &pieces.tz, tee1.1, "TZ")?;
     write_checked(stick, Area::User, tee2.0, &pieces.tz, tee2.1, "TZ")?;
     write_checked(stick, Area::User, uboot.0, &pieces.lk, uboot.1, "LK")?;
 
-    say("Writing the boot image and the install system");
+    say(progress, "Writing the boot image and the install system");
     write_checked(stick, Area::User, boot.0, &pieces.boot, boot.1, "the boot image")?;
     write_checked(stick, Area::User, recovery.0, &pieces.recovery, recovery.1, "the install system")?;
 
-    say("Writing the system");
-    stick.root(root)?;
-    say("Clearing MISC");
+    say(progress, "Writing the system");
+    stick.root(root, progress)?;
+    say(progress, "Clearing MISC");
     stick.write(Area::User, misc.0, &vec![0; misc.1 as usize])?;
 
-    say("Putting the preloader back");
+    say(progress, "Putting the preloader back");
     stick.write(Area::Boot0, 0, &pieces.preloader_head)?;
-    say("Restarting the stick");
+    say(progress, "Restarting the stick");
     stick.restart()
 }
 
@@ -463,14 +512,16 @@ fn identity(cache: &Path) -> Result<PathBuf> {
     Ok(crate::ssh_keys::directory(cache)?.join("id_ed25519"))
 }
 
+/// Why nothing is installed while the board data knows no Amazon update
+/// whose LK the LK payload is for (`chain` in emmc.toml).
+pub const NO_AMAZON_UPDATE: &str = "No known Amazon update matches this Fire TV Stick yet.";
+
 /// Amazon's old LK and TZ from the first update of the data whose members
 /// have the SHA-256s it names; the cache keeps them by hash. With no such
 /// update known, nothing is installed.
 pub fn amazon_chain(store: &Store, chain: &[Chain]) -> Result<(Vec<u8>, Vec<u8>)> {
     let Some(update) = chain.first() else {
-        return Err(refused(
-            "no Amazon update is known yet whose LK the LK payload is for: the Fire TV Stick can't be installed onto its eMMC yet",
-        ));
+        return Err(refused(NO_AMAZON_UPDATE));
     };
     let member = |name: &str, sha: &str| -> Result<Vec<u8>> {
         let key = Key::Sha256(sha.to_ascii_lowercase());
@@ -522,7 +573,20 @@ impl Ssh {
 
     /// Runs `command` with `input` on standard input; its output, or the
     /// error it printed.
-    fn run(&self, command: &str, mut input: Box<dyn Read + Send>, limit: Duration) -> Result<Vec<u8>> {
+    fn run(&self, command: &str, input: Box<dyn Read + Send>, limit: Duration) -> Result<Vec<u8>> {
+        self.run_watched(command, input, limit, &mut |_| {}, &mut |_| {})
+    }
+
+    /// [`Ssh::run`], telling `fed` how many bytes of `input` went out so
+    /// far and `line` each line of output as it comes.
+    fn run_watched(
+        &self,
+        command: &str,
+        input: Box<dyn Read + Send>,
+        limit: Duration,
+        fed: &mut dyn FnMut(u64),
+        line: &mut dyn FnMut(&str),
+    ) -> Result<Vec<u8>> {
         let mut child = Command::new(&self.argv[0])
             .args(&self.argv[1..])
             .arg(format!("export PATH=/install:/bin:/sbin:/usr/bin:/usr/sbin; {command}"))
@@ -533,12 +597,20 @@ impl Ssh {
             .context("ssh")?;
         let mut stdin = child.stdin.take().expect("piped");
         // Streamed: the root image is gigabytes.
-        let feeder = std::thread::spawn(move || std::io::copy(&mut input, &mut stdin));
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut counted = Counted { inner: input, count: count.clone() };
+        let feeder = std::thread::spawn(move || std::io::copy(&mut counted, &mut stdin));
         let deadline = std::time::Instant::now() + limit;
         let mut stdout = child.stdout.take().expect("piped");
-        let reader = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            stdout.read_to_end(&mut out).map(|_| out)
+        let (chunks, arrived) = std::sync::mpsc::channel::<Vec<u8>>();
+        let reader = std::thread::spawn(move || -> std::io::Result<()> {
+            let mut buffer = vec![0u8; 64 << 10];
+            loop {
+                let n = stdout.read(&mut buffer)?;
+                if n == 0 || chunks.send(buffer[..n].to_vec()).is_err() {
+                    return Ok(());
+                }
+            }
         });
         let mut stderr = child.stderr.take().expect("piped");
         let errors = std::thread::spawn(move || {
@@ -546,10 +618,29 @@ impl Ssh {
             let _ = stderr.read_to_string(&mut text);
             text
         });
+        let (mut out, mut seen, mut told) = (Vec::new(), 0usize, 0u64);
+        let mut take = |out: &mut Vec<u8>, seen: &mut usize, chunk: Vec<u8>| {
+            out.extend_from_slice(&chunk);
+            while let Some(end) = out[*seen..].iter().position(|&b| b == b'\n') {
+                line(&String::from_utf8_lossy(&out[*seen..*seen + end]));
+                *seen += end + 1;
+            }
+        };
         loop {
+            while let Ok(chunk) = arrived.try_recv() {
+                take(&mut out, &mut seen, chunk);
+            }
+            let now = count.load(std::sync::atomic::Ordering::Relaxed);
+            if now != told {
+                told = now;
+                fed(now);
+            }
             if let Some(status) = child.try_wait()? {
                 let _ = feeder.join();
-                let out = reader.join().expect("reader")?;
+                reader.join().expect("reader")?;
+                for chunk in arrived.try_iter() {
+                    take(&mut out, &mut seen, chunk);
+                }
                 let err = errors.join().unwrap_or_default();
                 if !status.success() {
                     return Err(Error::new(Code::Io, format!("on the stick: {}", err.trim())).context(command.split_whitespace().next().unwrap_or("")));
@@ -576,6 +667,20 @@ impl Ssh {
             bytes / SECTOR
         ))?;
         Ok(out.split_whitespace().next().unwrap_or("").to_owned())
+    }
+}
+
+/// A reader that counts what was read from it.
+struct Counted {
+    inner: Box<dyn Read + Send>,
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        self.count.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
     }
 }
 
@@ -653,7 +758,7 @@ impl Stick for Ssh {
         )
     }
 
-    fn root(&mut self, job: &RootJob) -> Result<()> {
+    fn root(&mut self, job: &RootJob, progress: &mut dyn FnMut(Progress)) -> Result<()> {
         let run = "/run/orchard";
         self.run(
             &format!("mkdir -p {run} && cat > {run}/root.map"),
@@ -681,7 +786,22 @@ impl Stick for Ssh {
             quote(&job.image_sha256)
         );
         // A few MiB/s over USB and eMMC: up to an hour for the root.
-        self.run(&write, Box::new(image), Duration::from_secs(3600))?;
+        let bytes = job.image_bytes.max(1);
+        let mut last = 0;
+        self.run_watched(
+            &write,
+            Box::new(image),
+            Duration::from_secs(3600),
+            &mut |fed| {
+                let percent = (fed.min(bytes) * 100 / bytes) as u8;
+                if percent != last {
+                    last = percent;
+                    progress(Progress::Writing(percent));
+                }
+            },
+            &mut |_| {},
+        )?;
+        progress(Progress::Written);
         let (fs_uuid, label) = (
             job.plan["root"]["fs_uuid"].as_str().unwrap_or(""),
             job.plan["root"]["label"].as_str().unwrap_or("linux"),
@@ -695,12 +815,21 @@ impl Stick for Ssh {
              mount -t sysfs sysfs /newroot/sys; mount -t devtmpfs dev /newroot/dev; \
              mount -t tmpfs -o mode=0755 tmpfs /newroot/run; mkdir -p /newroot/run/orchard /newroot/boot; \
              mount --bind {run} /newroot/run/orchard; cp /install/install_device.py /install/boot-entries {run}/; \
+             mkdir -p /newroot/etc/orchard; cp {run}/{BOOT_CONFIG} /newroot/etc/orchard/{BOOT_CONFIG}; \
              chroot /newroot python3 /run/orchard/install_device.py finish /run/orchard/plan.json; status=$?; \
              rm -f {run}/secrets.json; sync; for point in run/orchard run dev sys proc ''; do umount /newroot/$point; done; sync; exit $status",
             fs = quote(fs_uuid),
             label = quote(label),
         );
-        let events = String::from_utf8_lossy(&self.run(&finish, Box::new(std::io::empty()), Duration::from_secs(1800))?).into_owned();
+        // Its events as they come: each step done is a step of 12.1's Finishing up.
+        let out = self.run_watched(&finish, Box::new(std::io::empty()), Duration::from_secs(1800), &mut |_| {}, &mut |line| {
+            if let Ok(event) = serde_json::from_str::<Value>(line) {
+                if let (Some("step"), Some(step), Some("done")) = (event["event"].as_str(), event["step"].as_str(), event["state"].as_str()) {
+                    progress(Progress::Step(step.to_owned()));
+                }
+            }
+        })?;
+        let events = String::from_utf8_lossy(&out).into_owned();
         if !events.lines().any(|l| serde_json::from_str::<Value>(l).is_ok_and(|e| e["event"] == "finished")) {
             let last = events.lines().rev().find(|l| l.contains("\"error\"")).unwrap_or("it stopped without finishing");
             return Err(Error::new(Code::Io, format!("the finishing program: {last}")));
@@ -748,18 +877,88 @@ pub fn finish_plan(
     })
 }
 
+/// Whether the install of `device` writes its whole eMMC from here (a
+/// board whose system takes the whole device and whose data has
+/// `emmc.toml`, not into a disk file): then [`size`] and [`run`] stand in
+/// for the receiver's inspect, plan and stream.
+pub fn applies(executor: &Executor, device: &Device) -> Result<bool> {
+    if !device.whole_device {
+        return Ok(false);
+    }
+    Ok(add_on_keys(executor, device)?.is_some())
+}
+
+/// The size of the stick's eMMC user area, for 11.8f: step 1, the check
+/// that it is a stick this install knows ([`check`]), over its USB
+/// network. Nothing is written.
+pub fn size(executor: &Executor, device: &Device) -> Result<u64> {
+    let emmc = Catalog::open(&executor.data()?)?.board(&device.board)?.emmc()?;
+    let mut stick = Ssh::connect(executor.cache())?;
+    Ok(check(&mut stick, &emmc)?.emmc_bytes)
+}
+
+/// Where the root keeps what its boot image is made with (read by
+/// orchard's /usr/lib/orchard/android-boot on every kernel change): in
+/// the root's /etc/orchard.
+pub const BOOT_CONFIG: &str = "android-boot";
+/// The layer's program that makes the boot image again from the newest
+/// kernel's boot entry and writes it to `boot` (orchard
+/// boot/initramfs/install/android-boot).
+const BOOT_PROGRAM: &str = "usr/lib/orchard/android-boot";
+
+/// /etc/orchard/android-boot: the `boot` partition, the image's layout,
+/// and the stick's addresses with where they go in the device tree. Its
+/// addresses stay on the stick: every kernel change writes them again
+/// from here, nothing on a computer holds them.
+pub fn boot_config(partition: &str, emmc: &Emmc, bluetooth: [u8; 6], wifi: [u8; 6]) -> Result<String> {
+    let hex = |a: [u8; 6]| a.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let l = android_boot::TANK;
+    let fields = [
+        ("partition", partition.to_owned()),
+        ("partition_name", "boot".to_owned()),
+        ("page", l.page.to_string()),
+        ("kernel", format!("{:#x}", l.kernel)),
+        ("ramdisk", format!("{:#x}", l.ramdisk)),
+        ("second", format!("{:#x}", l.second)),
+        ("tags", format!("{:#x}", l.tags)),
+        ("bluetooth_node", emmc.identity.bluetooth.clone()),
+        ("bluetooth_address", hex(bluetooth)),
+        ("wifi_port", emmc.identity.wifi_port.clone()),
+        ("wifi_compatible", emmc.identity.wifi_compatible.clone()),
+        ("wifi_address", hex(wifi)),
+    ];
+    if let Some((key, _)) = fields.iter().find(|(_, v)| v.is_empty() || v.contains(['\n', '\r'])) {
+        return Err(Error::new(Code::Format, format!("the boot image's {key} is empty or spans lines")));
+    }
+    let mut text = "# The stick's boot image: read by /usr/lib/orchard/android-boot on every kernel change.\n".to_owned();
+    for (key, value) in fields {
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    Ok(text)
+}
+
 /// The flow's entry: with the install system of `device` (a board with
 /// `emmc.toml`) up on USB, the whole install of the release onto its eMMC.
-/// `account` is the plan's account and `secrets` its secrets.json (both as
-/// the receiver install takes them, or None); `say` hears each step. Ends
-/// with the stick restarting from its eMMC.
-pub fn run(executor: &Executor, device: &Device, account: Option<Value>, secrets: Option<Vec<u8>>, say: &mut dyn FnMut(&str)) -> Result<()> {
+/// `account` makes the plan's account from the release, once the stick is
+/// checked and backed up (None: the release's own); `secrets` is its
+/// secrets.json, as the receiver's install takes them. `progress` hears
+/// each step ([`flow_event`] makes 12.1's of them). Ends with the stick
+/// restarting from its eMMC.
+pub fn run(
+    executor: &Executor,
+    device: &Device,
+    account: &mut dyn FnMut(&crate::release::Release) -> Result<Option<Value>>,
+    secrets: Option<Vec<u8>>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<()> {
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
     let emmc = board.emmc()?;
     let store = Store::open(Some(executor.cache()))?;
+    // 12.1 shows the backup from the start: it is the first thing done to the stick.
+    progress(Progress::Backup(0));
     // What can be refused without the stick, first.
-    say("Getting Amazon's TZ and LK from Amazon's update");
+    say(progress, "Getting Amazon's TZ and LK from Amazon's update");
     let (lk, tz) = amazon_chain(&store, &emmc.chain)?;
     let release = executor.release_for(&device.board)?;
     let platform = release
@@ -770,19 +969,26 @@ pub fn run(executor: &Executor, device: &Device, account: Option<Value>, secrets
     let tools = std::fs::read(executor.download(release.install_tools()?)?)?;
     let (lk_payload, fake) = tank_pieces(&tools)?;
     let layer = std::fs::read(executor.download(&platform.layer)?)?;
-    let devicetree = executor.devicetree(&device.board)?;
-    let files = install_env::boot_files(&layer, &format!("{devicetree}.dtb"))?;
+    // Behind Amazon's TZ: the installed boot's own device tree.
+    let devicetree = format!("{}.dtb", emmc.boot.dtb);
+    let files = install_env::boot_files(&layer, &devicetree)?;
+    if !install_env::layer_has(&layer, BOOT_PROGRAM)? {
+        return Err(refused(format!(
+            "{} {} can't make the stick's boot image again when its kernel changes (its platform layer lacks {BOOT_PROGRAM}): a newer release can",
+            release.name, release.version
+        )));
+    }
 
-    say("Connecting to the stick over its USB network");
+    say(progress, "Connecting to the stick over its USB network");
     let mut stick = Ssh::connect(executor.cache())?;
-    say("Checking the stick");
+    say(progress, "Checking the stick");
     let survey = check(&mut stick, &emmc)?;
     let root = survey.partition(&emmc.root.partition)?.clone();
     // One folder per backup, by its time (seconds since 1970): a later install keeps the earlier ones.
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let folder = folder(&device.id.0).join(format!("backup-{when}"));
-    say("Backing up the stick to this computer");
-    backup(&mut stick, &survey, &folder, say)?;
+    say(progress, "Backing up the stick to this computer");
+    backup(&mut stick, &survey, &folder, progress)?;
     let preloader_head = std::fs::read(folder.join("boot0.bin"))?
         .get(..PRELOADER_HEAD as usize)
         .map(<[u8]>::to_vec)
@@ -790,7 +996,7 @@ pub fn run(executor: &Executor, device: &Device, account: Option<Value>, secrets
 
     let (bluetooth, wifi) = addresses(&survey.idme, &device.id.0);
     let tree = with_addresses(&files.tree, &emmc, bluetooth, wifi)?;
-    let entry = orchard_boards::install_plan::entry(&release.name, release.cmdline.as_deref(), &format!("{devicetree}.dtb"));
+    let entry = orchard_boards::install_plan::entry(&release.name, release.cmdline.as_deref(), &devicetree);
     let partuuid = gpt::guid_text(&root.guid);
     let options = entry["options"].as_str().unwrap_or("");
     let boot = boot_image(&fake, &files.kernel, &tree, &files.initrd, &format!("root=PARTUUID={partuuid} rw {options}"))?;
@@ -810,7 +1016,13 @@ pub fn run(executor: &Executor, device: &Device, account: Option<Value>, secrets
     let mixin = install_env::firmware_mixin(&device.board, &firmware)?;
     let map = std::fs::read(executor.download(&release.root_map)?)?;
     let image_path = executor.download(&release.root)?;
-    let mut job_files = vec![("platform.tar.gz".to_owned(), layer.clone()), ("firmware.tar.gz".to_owned(), mixin.clone())];
+    let boot_part = survey.partition("boot")?.number;
+    let config = boot_config(&format!("mmcblk0p{boot_part}"), &emmc, bluetooth, wifi)?;
+    let mut job_files = vec![
+        ("platform.tar.gz".to_owned(), layer.clone()),
+        ("firmware.tar.gz".to_owned(), mixin.clone()),
+        (BOOT_CONFIG.to_owned(), config.into_bytes()),
+    ];
     if let Some(secrets) = secrets {
         job_files.push(("secrets.json".to_owned(), secrets));
     }
@@ -818,15 +1030,19 @@ pub fn run(executor: &Executor, device: &Device, account: Option<Value>, secrets
                        "map": serde_json::from_slice::<Value>(&map).map_err(|_| Error::new(Code::Format, "the root map is not JSON"))?});
     let layer_json = json!({"path": "/run/orchard/platform.tar.gz", "bytes": platform.layer.bytes, "sha256": platform.layer.sha256, "expanded_bytes": platform.layer.expanded_bytes});
     let firmware_json = json!({"path": "/run/orchard/firmware.tar.gz", "bytes": mixin.len(), "sha256": sha256(&mixin)});
-    let plan = finish_plan(
+    let mut plan = finish_plan(
         &survey.table,
         &root,
         entry,
         layer_json,
         Some(firmware_json),
-        account.or_else(|| release.account.clone()),
+        account(&release)?.or_else(|| release.account.clone()),
         image,
     );
+    // This computer's time zone, as any install's plan has it.
+    if let Some(zone) = crate::timezone::here() {
+        plan["timezone"] = json!(zone);
+    }
     let job = RootJob {
         node: format!("/dev/mmcblk0p{}", root.number),
         image: image_path,
@@ -844,7 +1060,7 @@ pub fn run(executor: &Executor, device: &Device, account: Option<Value>, secrets
         boot,
         recovery,
     };
-    install(&mut stick, &emmc, &survey, &pieces, &job, say)
+    install(&mut stick, &emmc, &survey, &pieces, &job, progress)
 }
 
 /// The LK payload and the fake header from the release's install tools
@@ -880,6 +1096,7 @@ pub fn tank_pieces(install_tools: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::io::Write;
 
     const KEY: [u8; 32] = [0x5a; 32];
 
@@ -903,6 +1120,8 @@ wifi_port = "/soc/usb@11270000"
 wifi_compatible = "usb a5c,bd27"
 [root]
 partition = "userdata"
+[boot]
+dtb = "mt8127-amazon-tank-tz"
 "#,
         )
         .unwrap()
@@ -1089,8 +1308,11 @@ partition = "userdata"
             }
         }
 
-        fn root(&mut self, job: &RootJob) -> Result<()> {
+        fn root(&mut self, job: &RootJob, progress: &mut dyn FnMut(Progress)) -> Result<()> {
             self.log.push(format!("root {}", job.node));
+            progress(Progress::Writing(50));
+            progress(Progress::Written);
+            progress(Progress::Step("firmware".into()));
             match self.fail_root {
                 true => Err(Error::new(Code::Io, "the finishing program failed")),
                 false => Ok(()),
@@ -1174,7 +1396,7 @@ partition = "userdata"
         let survey = check(&mut stick, &emmc()).unwrap();
         let pieces = pieces(&mut stick);
         let mut said = Vec::new();
-        install(&mut stick, &emmc(), &survey, &pieces, &job(), &mut |s| said.push(s.to_owned())).unwrap();
+        install(&mut stick, &emmc(), &survey, &pieces, &job(), &mut |p| said.push(p)).unwrap();
         let mib = |n: u64| n << 20;
         assert_eq!(
             stick.log,
@@ -1201,7 +1423,19 @@ partition = "userdata"
             "the payload's region is zero behind it"
         );
         assert!(stick.areas["user"][mib(6) as usize..mib(7) as usize].iter().all(|&b| b == 0), "MISC cleared");
-        assert_eq!(said.last().unwrap(), "Restarting the stick");
+        assert_eq!(said.last().unwrap(), &Progress::Said("Restarting the stick".into()));
+        // 12.1: the writing from before the first write, the image, then the finishing steps.
+        let events: Vec<_> = said.iter().filter_map(flow_event).collect();
+        assert_eq!(
+            events,
+            [
+                orchard_flow::Event::InstallProgress(1),
+                orchard_flow::Event::InstallProgress(50),
+                orchard_flow::Event::Streamed,
+                orchard_flow::Event::InstallStep("firmware".into()),
+            ]
+        );
+        assert_eq!(said.iter().position(|p| p == &Progress::Writing(1)), Some(0), "nothing written before it says so");
     }
 
     #[test]
@@ -1237,7 +1471,15 @@ partition = "userdata"
         let mut stick = Fake::new();
         let survey = check(&mut stick, &emmc()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let manifest = backup(&mut stick, &survey, dir.path(), &mut |_| {}).unwrap();
+        let mut percents = Vec::new();
+        let manifest = backup(&mut stick, &survey, dir.path(), &mut |p| {
+            if let Progress::Backup(n) = p {
+                percents.push(n);
+            }
+        })
+        .unwrap();
+        assert!(percents.windows(2).all(|w| w[0] <= w[1]), "{percents:?}");
+        assert_eq!(percents.last(), Some(&100));
         let files = manifest["files"].as_object().unwrap();
         for name in [
             "gpt.bin",
@@ -1267,7 +1509,7 @@ partition = "userdata"
         let store = Store::open(Some(dir.path())).unwrap();
         let error = amazon_chain(&store, &[]).unwrap_err();
         assert_eq!(error.code, Code::Unsupported);
-        assert!(error.to_string().contains("no Amazon update"), "{error}");
+        assert_eq!(error.message, NO_AMAZON_UPDATE);
     }
 
     #[test]
