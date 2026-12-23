@@ -126,6 +126,16 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   belongs to it is left out. `orchard fw build BOARD` without `--chain`
   builds the patched iBoot the `ibss` route starts on every board, instead
   of stopping with "the board offers no boot chain".
+- `orchard install --device BOARD` alone limits the run to the attached
+  device of that board (`orchard install --disk --device tank`: the Fire TV
+  Stick, whatever else is connected); before, `--device` was refused
+  without `--kernel` or `--install-tools`. `orchard devices` names the
+  Fire TV Stick ("Fire TV Stick (2nd generation)") in its boot ROM's
+  download mode and running Linux, by the board data the last install
+  used; it no longer shows the stick's hub ("USB2.0 Hub") as the stick's
+  product, and leaves out the CPID, BDID and ECID columns where no listed
+  device has them. Ctrl-C at one of `orchard install`'s questions says
+  "Stopped by Ctrl-C." instead of ending without a word.
 
 ### Installer and launcher
 
