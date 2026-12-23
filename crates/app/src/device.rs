@@ -300,8 +300,17 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     };
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x, y, w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (body_left, body_width) = match view.model {
-        // No drawing of it yet: the frame stays empty.
-        Model::FireTvStick => return frame,
+        // Opened for its way into download mode (5.23): the board.
+        Model::FireTvStick if view.open => return board(frame, board_seconds()),
+        Model::FireTvStick => {
+            let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {
+                if shade <= 0.001 {
+                    return d;
+                }
+                parts.iter().fold(d, |d, &(name, x, y, w, h)| d.child(shadow_of(name, x, y, w, h).opacity(shade)))
+            };
+            return fire_tv(&p, frame, shadows);
+        }
         Model::AppleTvRemote | Model::AppleTvCable => {
             let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {
                 if shade <= 0.001 {
@@ -368,6 +377,94 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
         frame = frame.child(g);
     }
     frame
+}
+
+/// When the open board's drawing (5.23) began, for its transition.
+static BOARD_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// The open board's drawing begins now (`true`), or is gone (`false`).
+pub fn board_opened(open: bool) {
+    *BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = open.then(std::time::Instant::now);
+}
+
+/// Seconds into the board's transition; past its end where none runs.
+fn board_seconds() -> f32 {
+    BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()).map_or(f32::MAX, |at| at.elapsed().as_secs_f32())
+}
+
+/// How long the board's transition takes (OfxmA: 0, 320 and 560 ms).
+const OPENING: f32 = 0.32;
+const POINTS: f32 = 0.56;
+
+/// Whether the board's transition still moves (frames are drawn for it).
+pub fn board_animating() -> bool {
+    board_seconds() < POINTS
+}
+
+/// The board drawing's place in the 290×400 frame: its SVG (TS5pC, 431×400)
+/// sits as the design's 360 px column has it.
+const BOARD_X: f32 = -45.5;
+
+/// The Fire TV Stick opened (5.23, TS5pC): its board with the CLK and GND
+/// points and their magnifiers, the dashed wire between them. As the screen
+/// opens (OfxmA): at 0 ms the closed stick (no cable, no remote); to 320 ms
+/// it grows to the board's size while its case lifts off and fades; to
+/// 560 ms the points, their magnifiers and the wire light up. Then it stays.
+fn board(frame: Div, seconds: f32) -> Div {
+    let ease = |t: f32| 1. - (1. - t.clamp(0., 1.)).powi(3);
+    let opening = ease(seconds / OPENING);
+    let points = ease((seconds - OPENING) / (POINTS - OPENING));
+    let lerp = |a: f32, b: f32| a + (b - a) * opening;
+    let mut frame = frame;
+    // The board comes out from under the case in the second half.
+    let shown = ((opening - 0.4) / 0.6).clamp(0., 1.);
+    if shown > 0.001 {
+        frame = frame.child(at(BOARD_X, 0., 431., 400.).opacity(shown).child(img("device/firetv-board.svg").size_full()));
+    }
+    if points > 0.001 {
+        frame = frame.child(at(BOARD_X, 0., 431., 400.).opacity(points).child(img("device/firetv-points.svg").size_full()));
+    }
+    // The case: from the closed stick (its plug and body, as plugged in) to
+    // the board's outline, fading as it lifts off.
+    let case = 1. - opening;
+    if case > 0.001 {
+        // Closed (OfxmA's first frame) and the board's own (TS5pC), in the frame.
+        let (plug, body) = ((65., 188., 17., 24.), (81.5, 175., 143., 50.));
+        let (board_plug, board_body) = ((10.634 + BOARD_X, 107.44, 66.49, 62.33), (60.5 + BOARD_X, 85., 310., 103.));
+        let part = |from: (f32, f32, f32, f32), to: (f32, f32, f32, f32), radius: f32| {
+            at(lerp(from.0, to.0), lerp(from.1, to.1), lerp(from.2, to.2), lerp(from.3, to.3)).bg(c(0x1f2230)).rounded(px(radius)).border_1().border_color(c(0x414868)).opacity(case)
+        };
+        frame = frame.child(part(plug, board_plug, 2.)).child(part(body, board_body, lerp(12., 20.)));
+    }
+    frame
+}
+
+/// The Fire TV Stick ("Device · Fire TV Stick", H1Bic): the stick with its
+/// cable going down, and the remote beside it. No screen and no glyph: its
+/// states are its outlines (`p`: red for an error) and the waves while
+/// waiting (Device states · Fire TV Stick, TEMnv).
+fn fire_tv(p: &Paint, frame: Div, shadows: impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
+    let line = p.body_line;
+    // The cable and the plug in the stick's port, then the stick over them.
+    let mut frame = frame
+        .child(at(0., 0., 290., 422.).child(svg().path("device/firetv-cable.svg").size_full().text_color(p.idle_button)))
+        .child(at(18.5, 188., 17., 24.).bg(c(0x1f2230)).rounded(px(2.)).border_1().border_color(line));
+    frame = shadows(frame, &[("firetv-stick", 34.5, 175., 143., 50.)]).child(at(34.5, 175., 143., 50.).bg(c(0x1f2230)).rounded(px(12.)).border_1().border_color(line));
+    frame = frame.child(at(173.5, 194., 2., 12.).rounded(px(1.)).bg(p.idle_button)).child(at(177.5, 194., 8., 12.).rounded(px(2.)).bg(p.idle_button));
+    // The remote: its buttons are 1.5 px rings.
+    frame = shadows(frame, &[("firetv-remote", 208.5, 82., 64., 236.)]);
+    // At their places in the frame; children sit inside the remote's 1 px border.
+    let ring = |x: f32, y: f32, d: f32| border_w(at(x - 208.5 - 1., y - 82. - 1., d, d).rounded_full(), 1.5).border_color(p.idle_button);
+    let mut remote = at(208.5, 82., 64., 236.).bg(c(0x1f2230)).rounded(px(32.)).border_1().border_color(line);
+    for (x, y, d) in [(232.5, 102., 16.), (217.5, 132., 46.), (230.5, 145., 20.)] {
+        remote = remote.child(ring(x, y, d));
+    }
+    for y in [202., 228.] {
+        for x in [216.5, 233.5, 250.5] {
+            remote = remote.child(ring(x, y, 14.));
+        }
+    }
+    frame.child(remote)
 }
 
 /// A border of `width` (fractional, as the design's 1.5 px button strokes).

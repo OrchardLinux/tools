@@ -41,7 +41,8 @@ pub const BUTTON_OTHER: u32 = BLUE;
 /// The colour of a button named in the steps.
 pub fn button_color(name: &str) -> u32 {
     match name {
-        "Power" | "Play/Pause" | "power cord" => BUTTON_POWER,
+        // The Fire TV Stick's GND point, as Power's (5.23).
+        "Power" | "Play/Pause" | "power cord" | "GND" => BUTTON_POWER,
         "Volume Up" => BUTTON_VOLUME_UP,
         _ => BUTTON_OTHER,
     }

@@ -283,15 +283,20 @@ impl Tone {
 /// The designs' Link: a 15 px icon and mono text in its tone, on a link
 /// frame (`link`, made pressable by the caller). Every link looks like this.
 pub fn link_look(frame: gpui::Stateful<Div>, icon_name: &str, label: impl Into<SharedString>, tone: Tone) -> gpui::Stateful<Div> {
-    let color = tone.color();
-    frame
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .py(px(4.))
-        .child(icon(icon_name, 15., color))
-        .child(div().font_family(MONO).text_size(px(12.)).text_color(color).child(label.into()))
+    link_frame(frame).child(icon(icon_name, 15., tone.color())).child(link_text(label, tone))
+}
+
+/// The Link with its icon hidden (1.2's "Installing on a Fire TV Stick?").
+pub fn link_look_plain(frame: gpui::Stateful<Div>, label: impl Into<SharedString>, tone: Tone) -> gpui::Stateful<Div> {
+    link_frame(frame).child(link_text(label, tone))
+}
+
+fn link_frame(frame: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
+    frame.flex().flex_row().items_center().gap(px(6.)).py(px(4.))
+}
+
+fn link_text(label: impl Into<SharedString>, tone: Tone) -> Div {
+    div().font_family(MONO).text_size(px(12.)).text_color(tone.color()).child(label.into())
 }
 
 /// A Link that sends a flow event.
@@ -564,7 +569,9 @@ fn beside_art(rgb: u32, seconds: f32, text: Div) -> Div {
 }
 
 /// 1.2 (1.6 with a device that doesn't answer): nothing is connected yet.
-fn connect(unresponsive: bool, usbmuxd: Option<Div>, seconds: f32) -> Div {
+/// `download`: the boards USB shows only in download mode, each with its
+/// muted link to its steps (5.23).
+fn connect(unresponsive: bool, usbmuxd: Option<Div>, download: &[Device], seconds: f32, cx: &mut Context<Installer>) -> Div {
     // From the flow's state (the driver asks usbmux once a second), not
     // asked here: this runs every frame.
     let usbmux_problem = usbmuxd.is_some();
@@ -582,7 +589,14 @@ fn connect(unresponsive: bool, usbmuxd: Option<Div>, seconds: f32) -> Div {
     }
     // usbmuxd doesn't answer for the device running iPadOS.
     head = head.children(usbmuxd);
-    beside_art(BLUE, seconds, column().child(head).child(waiting_line("Looking for a device…", seconds)))
+    let mut text = column().child(head).child(waiting_line("Looking for a device…", seconds));
+    // In a row, so the link is as wide as its text.
+    for device in download {
+        let board = device.board.clone();
+        let frame = pressable(link("download-steps"), link_ring, cx, move |this, _, _| this.send(Event::DownloadSteps(board.clone())));
+        text = text.child(div().flex().flex_row().child(link_look_plain(frame, orchard_flow::download_link(device), Tone::Muted)));
+    }
+    beside_art(BLUE, seconds, text)
 }
 
 /// "Which iPadOS is on it?": asked where the device can't say.
@@ -881,7 +895,10 @@ pub fn overlay(installer: &Installer, cx: &mut Context<Installer>) -> Option<Any
         }
         crate::DialogKind::Erase => {
             let (layout, approved) = installer.erase_shown.clone()?;
-            crate::install_screens::erase_dialog(&layout, approved, &focus, cx)
+            match installer.erase_whole.clone() {
+                Some(device) => crate::install_screens::whole_device_dialog(&device, &layout, approved, &focus, cx),
+                None => crate::install_screens::erase_dialog(&layout, approved, &focus, cx),
+            }
         }
         crate::DialogKind::Quit => quit_dialog(&installer.flow.state, &focus, cx),
         crate::DialogKind::QuitBlocked => quit_blocked_dialog(&installer.flow.state, &focus, cx),
@@ -1293,7 +1310,11 @@ fn screen_column(installer: &mut Installer, kind: ScreenKind, cx: &mut Context<I
     match (&installer.flow.state, kind) {
         (State::Connect, _) => {
             let muxd = crate::install_screens::usbmuxd_notice(installer, cx);
-            connect(installer.flow.unresponsive && muxd.is_none(), muxd, installer.started.elapsed().as_secs_f32()).into_any_element()
+            let download = match installer.app {
+                orchard_flow::App::Installer => installer.flow.download_boards.clone(),
+                orchard_flow::App::Launcher => Vec::new(),
+            };
+            connect(installer.flow.unresponsive && muxd.is_none(), muxd, &download, installer.started.elapsed().as_secs_f32(), cx).into_any_element()
         }
         (State::Found { device, mode, restart, .. }, _) => {
             let view = orchard_flow::rules::found(installer.app, &installer.flow.options, device, *mode, *restart);
