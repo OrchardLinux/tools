@@ -183,6 +183,21 @@ pub fn line_urgent(source: &str, text: &str) -> bool {
     false
 }
 
+/// The log file's descriptor, for a signal handler that may only write():
+/// None before the log is started.
+pub fn raw_fd() -> Option<std::os::fd::RawFd> {
+    use std::os::fd::AsRawFd;
+    let log = LOG.get()?;
+    // The lock is never held across a call out: try it, else it is a write
+    // under way, whose descriptor is the same.
+    let fd = match log.file.try_lock() {
+        Ok(file) => file.as_raw_fd(),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().as_raw_fd(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(fd)
+}
+
 /// The log's last `n` lines.
 pub fn tail(n: usize) -> Vec<String> {
     let Some(text) = path().and_then(|p| std::fs::read(p).ok()) else {

@@ -748,22 +748,37 @@ fn last_build() -> Option<String> {
 
 /// Ctrl-C presses since the run started.
 static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+/// The run log's descriptor, for the handler ([`orchard_cache::runlog::raw_fd`]).
+static LOG_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// What a run ended by Ctrl-C says, on the terminal and in its log: it
+/// never ends without a word.
+const INTERRUPTED_SAID: &[u8] = b"\x1b[0m\n  Stopped by Ctrl-C.\n";
+const INTERRUPTED_LOGGED: &[u8] = b"[ctrl-c] [shown]   Stopped by Ctrl-C.\n";
 
 /// Ctrl-C at a question (reading stdin, which Rust restarts after a signal)
-/// or a third Ctrl-C anywhere ends the run at once, terminal restored.
+/// or a third Ctrl-C anywhere ends the run at once, terminal restored, and
+/// says so.
 extern "C" fn on_interrupt(_: libc::c_int) {
     let n = INTERRUPTS.fetch_add(1, Ordering::SeqCst) + 1;
     if super::term::ASKING.load(Ordering::SeqCst) || n >= 3 {
         super::term::restore_on_signal();
         // SAFETY: write and _exit are async-signal-safe.
         unsafe {
-            libc::write(super::term::TTY_FD.load(Ordering::SeqCst), b"\x1b[0m\n".as_ptr().cast(), 5);
+            libc::write(super::term::TTY_FD.load(Ordering::SeqCst), INTERRUPTED_SAID.as_ptr().cast(), INTERRUPTED_SAID.len());
+            let log = LOG_FD.load(Ordering::SeqCst);
+            if log >= 0 {
+                libc::write(log, INTERRUPTED_LOGGED.as_ptr().cast(), INTERRUPTED_LOGGED.len());
+            }
             libc::_exit(Exit::Interrupted as i32);
         }
     }
 }
 
 fn catch_interrupts() {
+    if let Some(fd) = orchard_cache::runlog::raw_fd() {
+        LOG_FD.store(fd, Ordering::SeqCst);
+    }
     // SAFETY: installs a handler that only uses async-signal-safe calls.
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
