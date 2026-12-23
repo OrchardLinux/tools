@@ -7,11 +7,9 @@ use orchard_cache::http::Http;
 use orchard_cache::source::Source;
 use orchard_cache::{Code, Error, Result};
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const PIECE: usize = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -55,49 +53,17 @@ pub fn fetch(cache: &Path, receipt: &Receipt, go: &dyn Fn() -> bool, got: &dyn F
     if let Some(path) = receipt.url.strip_prefix("file://") {
         return local(Path::new(path), receipt).map(Some);
     }
-    let done = place(cache, receipt);
-    if std::fs::metadata(&done).is_ok_and(|m| m.len() == receipt.bytes) {
-        return Ok(Some(done));
-    }
-    std::fs::create_dir_all(cache.join("files"))?;
-    let part = partial(cache, receipt);
-    let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part)?;
-    // What is there already counts once it has been hashed again. A file
-    // that is sized but not complete was cut off mid-download (its ranges
-    // come in any order) and may have holes, so it starts over.
-    let mut hash = Sha256::new();
-    let mut offset = 0u64;
-    let mut buffer = vec![0u8; PIECE];
-    let kept = file.metadata()?.len();
-    let kept = if kept < receipt.bytes { kept } else { 0 };
-    while offset < kept {
-        let n = file.read(&mut buffer[..PIECE.min((kept - offset) as usize)])?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        offset += n as u64;
-    }
-    file.set_len(offset)?;
-    let http = Http::new(&receipt.url, receipt.bytes, TIMEOUT)?;
-    let mut reported = offset;
-    let finished = http.download(&file, offset, &mut hash, &mut |done| {
-        got(done - reported);
+    // What is there already counts once it has been hashed again; a
+    // download that does not match its checksum is fetched once more before
+    // it is refused (orchard_cache::pinned, the tethered installer's too).
+    let pin = orchard_cache::pinned::Pin { url: &receipt.url, bytes: receipt.bytes, sha256: &receipt.sha256 };
+    let mut reported = have(cache, receipt);
+    let fetched = orchard_cache::pinned::fetch(&pin, &cache.join("files"), TIMEOUT, &mut |done| {
+        // A second fetch counts from zero again: only what is new is told.
+        got(done.saturating_sub(reported));
         reported = done;
-    }, go)?;
-    if !finished {
-        file.sync_all()?;
-        return Ok(None);
-    }
-    file.sync_all()?;
-    drop(file);
-    let actual = hex(&hash.finalize());
-    if actual != receipt.sha256 {
-        let _ = std::fs::remove_file(&part);
-        return Err(Error::new(Code::Format, format!("SHA-256 is {actual}, the release expects {}", receipt.sha256)).context(&receipt.url));
-    }
-    std::fs::rename(&part, &done)?;
-    Ok(Some(done))
+    }, go, &|line| eprintln!("{line}"))?;
+    Ok(fetched.map(|f| f.path))
 }
 
 /// A small file into memory (an index, a package database).

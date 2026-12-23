@@ -72,7 +72,20 @@ pub struct Http {
     /// Whether the server answers several ranges in one response: unknown
     /// until the first such request.
     multipart: Option<bool>,
+    /// What went wrong on the way and was tried again, for the run log.
+    notes: Mutex<Notes>,
 }
+
+/// The ranges of a download that were asked for again, and why: the first
+/// few in words, the rest counted.
+#[derive(Default)]
+struct Notes {
+    said: Vec<String>,
+    more: usize,
+}
+
+/// How many of a download's retried ranges the run log names.
+const NOTES: usize = 8;
 
 impl Http {
     /// `timeout` bounds connecting, the response headers and each body read.
@@ -85,6 +98,7 @@ impl Http {
             timeout,
             version: Mutex::new(None),
             multipart: None,
+            notes: Mutex::default(),
         })
     }
 
@@ -101,6 +115,7 @@ impl Http {
             timeout,
             version: Mutex::new(None),
             multipart: None,
+            notes: Mutex::default(),
         })
     }
 
@@ -120,12 +135,60 @@ impl Http {
         progress: &mut dyn FnMut(u64),
         go: &dyn Fn() -> bool,
     ) -> Result<bool> {
+        self.fill(file, from, hash, progress, go, false)
+    }
+
+    /// The same from the start of the file, as one request over one
+    /// connection: what a download that did not match its checksum is
+    /// fetched with the second time. Nothing of the file is kept when it
+    /// stops or fails.
+    pub fn download_in_one(
+        &self,
+        file: &File,
+        hash: &mut Sha256,
+        progress: &mut dyn FnMut(u64),
+        go: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        self.fill(file, 0, hash, progress, go, true)
+    }
+
+    /// The ranges that were asked for again since this was last read, for
+    /// the run log: where each was, and why.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = self.notes.lock().expect("notes lock");
+        let mut said = std::mem::take(&mut notes.said);
+        if notes.more > 0 {
+            said.push(format!("and {} more", notes.more));
+        }
+        notes.more = 0;
+        said
+    }
+
+    fn note(&self, start: u64, end: u64, at: u64, what: &str) {
+        let mut notes = self.notes.lock().expect("notes lock");
+        if notes.said.len() < NOTES {
+            notes.said.push(format!("range {start}+{} asked again from {at}: {what}", end - start));
+        } else {
+            notes.more += 1;
+        }
+    }
+
+    fn fill(
+        &self,
+        file: &File,
+        from: u64,
+        hash: &mut Sha256,
+        progress: &mut dyn FnMut(u64),
+        go: &dyn Fn() -> bool,
+        one: bool,
+    ) -> Result<bool> {
         file.set_len(self.size)?;
         let mut buffer = vec![0u8; 1 << 20];
         let mut hashed = from;
         let result = self.ranges(
             from,
             self.size,
+            one,
             file,
             &mut |start, end| {
                 let mut at = start;
@@ -149,11 +212,13 @@ impl Http {
 
     /// Reads `[start, end)` into `sink`: one request for a short stretch,
     /// else `CONNECTIONS` threads taking evenly cut ranges in turn. `ready`
-    /// hears each range once it and all before it are in, in order.
+    /// hears each range once it and all before it are in, in order. `one`
+    /// asks for the whole stretch in one request whatever its length.
     fn ranges(
         &self,
         start: u64,
         end: u64,
+        one: bool,
         sink: &dyn Sink,
         ready: &mut dyn FnMut(u64, u64) -> Result<()>,
         progress: &mut dyn FnMut(u64),
@@ -163,7 +228,7 @@ impl Http {
         if len == 0 {
             return Ok(true);
         }
-        let (step, parts) = cut(len);
+        let (step, parts) = if one { (len, 1) } else { cut(len) };
         let part = |i: u64| (start + i * step, (start + (i + 1) * step).min(end));
         if parts > 1 {
             // Resolved once here, so the ranges don't each follow the redirect.
@@ -260,8 +325,9 @@ impl Http {
             match self.stream(&url, &mut at, end, sink, received, stop) {
                 Ok(()) => return Ok(true),
                 Err(Failure::Stopped) => return Ok(false),
-                Err(Failure::Expired(_)) if renewals < ATTEMPTS => {
+                Err(Failure::Expired(message)) if renewals < ATTEMPTS => {
                     renewals += 1;
+                    self.note(start, end, at, &message);
                     self.renew(&url)?;
                 }
                 Err(Failure::Expired(message)) => return Err(Error::new(Code::Network, message)),
@@ -272,6 +338,8 @@ impl Http {
                     if failures >= ATTEMPTS {
                         return Err(Error::new(Code::Network, message));
                     }
+                    // The address may be a signed one: only what follows it.
+                    self.note(start, end, at, message.strip_prefix(&format!("{url}: ")).unwrap_or(&message));
                     let backoff = Duration::from_millis(500 << failures.saturating_sub(1).min(4));
                     std::thread::sleep(after.unwrap_or(backoff).min(RETRY_AFTER_MAX));
                 }
@@ -366,6 +434,11 @@ impl Http {
         }
         Ok(())
     }
+}
+
+/// How many ranges a download of `len` bytes is cut into.
+pub fn ranges_of(len: u64) -> u64 {
+    cut(len).1
 }
 
 /// How a stretch of `len` bytes is cut: the range size and the number of
@@ -650,7 +723,7 @@ impl Source for Http {
             base: offset,
             bytes: Mutex::new(vec![0; len]),
         };
-        self.ranges(offset, offset + len as u64, &memory, &mut |_, _| Ok(()), &mut |_| {}, &|| true)?;
+        self.ranges(offset, offset + len as u64, false, &memory, &mut |_, _| Ok(()), &mut |_| {}, &|| true)?;
         Ok(memory.bytes.into_inner().expect("memory lock"))
     }
 
@@ -664,6 +737,7 @@ impl Source for Http {
             timeout: self.timeout,
             version: Mutex::new(self.version.lock().expect("version lock").clone()),
             multipart: self.multipart,
+            notes: Mutex::default(),
         }))
     }
 
@@ -1127,6 +1201,175 @@ mod tests {
         let mut hash = Sha256::new();
         assert!(http.download(&out, 0, &mut hash, &mut |_| {}, &|| true).unwrap());
         assert_eq!(hex(&hash.finalize()), sha(&file));
+    }
+
+    use crate::pinned::{self, Pin};
+
+    /// A pinned download of `file` from `base` into `dir`; what it said.
+    fn pinned_fetch(
+        base: &str,
+        file: &[u8],
+        dir: &std::path::Path,
+        go: &dyn Fn(&[String]) -> bool,
+    ) -> (Result<Option<pinned::Fetched>>, Vec<String>, Vec<u64>) {
+        let said = Mutex::new(Vec::new());
+        let mut heard = vec![];
+        let (url, sha) = (format!("{base}/root"), sha(file));
+        let pin = Pin { url: &url, bytes: file.len() as u64, sha256: &sha };
+        let got = pinned::fetch(&pin, dir, QUICK, &mut |n| heard.push(n), &|| go(&said.lock().unwrap()), &|line| {
+            said.lock().unwrap().push(line.to_owned())
+        });
+        (got, said.into_inner().unwrap(), heard)
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A server whose ranges of the file are wrong in one place while the
+    /// file asked for whole is right (`whole_is_right`) or wrong too.
+    fn serve_broken_ranges(file: &Arc<Vec<u8>>, whole_is_right: bool, whole_delay: Duration) -> String {
+        let good = file.clone();
+        let mut bad = file.to_vec();
+        bad[5 << 20..6 << 20].fill(0);
+        let last = file.len() as u64 - 1;
+        serve(move |_, range| match range {
+            (0, l) if l == last && whole_is_right => {
+                let mut a = Answer::range(&good, range);
+                a.delay = whole_delay;
+                a
+            }
+            _ => Answer::range(&bad, range),
+        })
+    }
+
+    #[test]
+    fn a_download_that_does_not_match_is_fetched_again_in_one_request() {
+        let file = Arc::new(data(9 << 20));
+        let base = serve_broken_ranges(&file, true, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let (got, said, heard) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        let got = got.unwrap().unwrap();
+        assert_eq!(fs_read(&got.path), *file);
+        // Both copies came over the network, and the bytes in end at the file's size.
+        assert_eq!((got.fetched, got.kept), (2 * file.len() as u64, 0));
+        assert_eq!(heard.last(), Some(&(file.len() as u64)));
+        // Only the file is left: no partial one, none set aside, no lock.
+        assert_eq!(names(dir.path()), [sha(&file)]);
+        let said = said.join("\n");
+        assert!(said.contains("the release expects") && said.contains("fetching it again in one request"), "{said}");
+        assert!(said.contains("differed in 1 stretch") && said.contains(&format!("{}+{}: ", 5 << 20, 1 << 20)), "{said}");
+        assert!(said.contains("zeros"), "{said}");
+        // There now: taken as it is, nothing fetched.
+        let (again, said, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        assert_eq!((again.unwrap().unwrap().fetched, said.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_download_that_does_not_match_twice_is_refused_and_nothing_is_kept() {
+        let file = Arc::new(data(9 << 20));
+        let base = serve_broken_ranges(&file, false, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let (got, said, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        let e = got.err().unwrap();
+        assert_eq!(e.code, Code::Format);
+        assert!(e.message.contains("SHA-256 is ") && e.message.contains(&format!("the release expects {}", sha(&file))), "{}", e.message);
+        assert_eq!(names(dir.path()), [String::new(); 0]);
+        assert!(said.iter().any(|l| l.contains("fetching it again")), "{said:?}");
+    }
+
+    #[test]
+    fn a_broken_partial_file_does_not_spoil_the_download() {
+        let file = Arc::new(data(9 << 20));
+        let served = file.clone();
+        let base = serve(move |_, range| Answer::range(&served, range));
+        let dir = tempfile::tempdir().unwrap();
+        // An earlier run left the first 3 MiB, one byte of them wrong.
+        let mut left = file[..3 << 20].to_vec();
+        left[1 << 20] ^= 0xff;
+        std::fs::write(dir.path().join(format!("{}.partial", sha(&file))), &left).unwrap();
+        let (got, said, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        let got = got.unwrap().unwrap();
+        assert_eq!(fs_read(&got.path), *file);
+        assert_eq!((got.fetched, got.kept), ((6 << 20) + file.len() as u64, 3 << 20));
+        assert_eq!(names(dir.path()), [sha(&file)]);
+        let said = said.join("\n");
+        assert!(said.contains(&format!("{} bytes kept from before", 3 << 20)), "{said}");
+        assert!(said.contains(&format!("{}+{}: 1 bytes differ, other content", 1 << 20, 1 << 20)), "{said}");
+    }
+
+    #[test]
+    fn the_second_fetch_can_be_stopped() {
+        let file = Arc::new(data(9 << 20));
+        let base = serve_broken_ranges(&file, true, Duration::from_millis(600));
+        let dir = tempfile::tempdir().unwrap();
+        // Told to stop once the second fetch has begun.
+        let go = |said: &[String]| !said.iter().any(|l| l.contains("fetching it again"));
+        let (got, _, _) = pinned_fetch(&base, &file, dir.path(), &go);
+        assert!(got.unwrap().is_none());
+        assert_eq!(names(dir.path()), [String::new(); 0]);
+        // Asked again later, it is fetched.
+        let (got, _, _) = pinned_fetch(&base, &file, dir.path(), &|_| true);
+        assert_eq!(fs_read(&got.unwrap().unwrap().path), *file);
+    }
+
+    #[test]
+    fn two_downloads_of_one_file_do_not_share_its_partial_file() {
+        // Two orchards at once (two processes; here two threads, whose locks
+        // exclude each other the same way): the second waits and takes the
+        // first's file. Before, it emptied the partial file the first was
+        // writing and both failed their checksum.
+        let file = Arc::new(data(13 << 20));
+        let served = file.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let base = serve(move |_, range| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut a = Answer::range(&served, range);
+            a.delay = Duration::from_millis(150);
+            a
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let started: Vec<_> = (0..2)
+            .map(|_| {
+                let (base, file, dir) = (base.clone(), file.clone(), dir.path().to_owned());
+                std::thread::spawn(move || {
+                    let (got, said, _) = pinned_fetch(&base, &file, &dir, &|_| true);
+                    (got.unwrap().unwrap(), said)
+                })
+            })
+            .collect();
+        let both: Vec<_> = started.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(fs_read(&both[0].0.path), *file);
+        // One of them fetched it, the other waited and fetched nothing.
+        let fetched: Vec<u64> = both.iter().map(|(got, _)| got.fetched).collect();
+        assert!(fetched == [file.len() as u64, 0] || fetched == [0, file.len() as u64], "{fetched:?}");
+        assert!(both.iter().any(|(_, said)| said.iter().any(|l| l.contains("another orchard is downloading it"))));
+        // The address resolved once and each range asked for once.
+        assert_eq!(requests.load(Ordering::SeqCst) as u64, 1 + ranges_of(file.len() as u64));
+        assert_eq!(names(dir.path()), [sha(&file)]);
+    }
+
+    #[test]
+    fn retried_ranges_are_noted_for_the_run_log() {
+        let file = Arc::new(data(13 << 20));
+        let served = file.clone();
+        let failed = AtomicBool::new(false);
+        let base = serve(move |_, range| match range.0 {
+            o if o > (5 << 20) && !failed.swap(true, Ordering::SeqCst) => Answer::status(503),
+            _ => Answer::range(&served, range),
+        });
+        let http = Http::new(&format!("{base}/root"), file.len() as u64, QUICK).unwrap();
+        let out = tempfile::tempfile().unwrap();
+        assert!(http.download(&out, 0, &mut Sha256::new(), &mut |_| {}, &|| true).unwrap());
+        let notes = http.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        // Where the range is and why, without the address it was asked at.
+        assert!(notes[0].starts_with("range ") && notes[0].ends_with("HTTP 503") && !notes[0].contains("127.0.0.1"), "{notes:?}");
+        assert!(http.notes().is_empty());
     }
 
     #[test]

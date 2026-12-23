@@ -143,6 +143,17 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- Two installs at the same time no longer break each other's download.
+  Started while another orchard was downloading the same system, an
+  install emptied the file that one was writing, and the first then
+  stopped with "SHA-256 is …, the release expects …" although the
+  published file was right (seen with an iPad and a Fire TV Stick installed
+  side by side). Now the second waits and takes the first's file.
+- A download whose checksum doesn't match is fetched once more, in one
+  request, before the install stops for it. When the second copy is right
+  the install goes on, and the run log says where the first copy differed
+  and what it held there (zeros, the file's bytes from another place, or
+  other content), with the ranges that had to be asked for again.
 - The installer takes the Fire TV Stick (2nd generation), in the window and
   in `orchard install`: "Installing on a Fire TV Stick?" under "Looking for
   a device…" (`f` in the terminal) shows how to put the stick in download
