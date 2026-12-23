@@ -426,7 +426,7 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
     let points = smooth((seconds - OPENING) / (POINTS - OPENING));
     // The stick's body as `fire_tv` draws it, and the board's body: in the
     // board drawing's own space (TS5pC) and where it ends up in the frame.
-    let (sx, sy, sw, sh) = (34.5, 175., 143., 50.);
+    let (sx, sy, sw, sh): (f32, f32, f32, f32) = (34.5, 175., 143., 50.);
     let (bx, by, bw, bh) = (60.5, 85., 310., 103.);
     let (fx, fy) = (BOARD_X + bx, by);
     let s0 = sw / bw;
