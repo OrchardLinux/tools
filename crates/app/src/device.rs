@@ -312,6 +312,9 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
             if view.open {
                 return board(&p, frame, board_seconds(), shadows);
             }
+            if let Some(seconds) = board_closing() {
+                return board(&p, frame, seconds, shadows);
+            }
             return fire_tv(&p, frame, &shadows);
         }
         Model::AppleTvRemote | Model::AppleTvCable => {
@@ -382,17 +385,36 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     frame
 }
 
-/// When the open board's drawing (5.23) began, for its transition.
-static BOARD_SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// When the board (5.23) last opened (`true`) or closed (`false`), for its
+/// transitions: the zoom in as it opens, the same zoom backwards as it closes.
+static BOARD_SINCE: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
 
-/// The open board's drawing begins now (`true`), or is gone (`false`).
+/// The board opens now (`true`), or closes (`false`): a close only plays
+/// back after an open (no zoom out where the board never showed).
 pub fn board_opened(open: bool) {
-    *BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = open.then(std::time::Instant::now);
+    let mut since = BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let was_open = since.is_some_and(|(_, o)| o);
+    *since = (open || was_open).then(|| (std::time::Instant::now(), open));
 }
 
-/// Seconds into the board's transition; past its end where none runs.
+/// Seconds into the board's opening; past its end where none runs.
 fn board_seconds() -> f32 {
-    BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()).map_or(f32::MAX, |at| at.elapsed().as_secs_f32())
+    match *BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((at, true)) => at.elapsed().as_secs_f32(),
+        _ => f32::MAX,
+    }
+}
+
+/// While the board closes: where its opening is, played backwards (the
+/// points go out, then the zoom out to the stick).
+fn board_closing() -> Option<f32> {
+    match *BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((at, false)) => {
+            let t = at.elapsed().as_secs_f32();
+            (t < POINTS).then_some(POINTS - t)
+        }
+        _ => None,
+    }
 }
 
 /// How long the board's transition takes: the zoom as long as the app's
@@ -402,7 +424,7 @@ const POINTS: f32 = 0.66;
 
 /// Whether the board's transition still moves (frames are drawn for it).
 pub fn board_animating() -> bool {
-    board_seconds() < POINTS
+    board_seconds() < POINTS || board_closing().is_some()
 }
 
 /// The board drawing's place in the 290×400 frame: its SVG (TS5pC, 431×400)
@@ -416,7 +438,13 @@ const BOARD_X: f32 = -45.5;
 /// remote and the cable leave the picture as the zoom passes them, and the
 /// board's parts come up inside the outline as one image (no shape fades on
 /// its own, so nothing blinks). Then the points, their magnifiers and the
-/// wire light up, and it stays.
+/// wire light up, and it stays. Closing plays it backwards.
+///
+/// The board, its points and the cable are pictures at 3x, made from their
+/// SVGs next to them (`rsvg-convert -w 1293 -h 1200 firetv-board.svg -o
+/// firetv-board.png`, the same for firetv-points; the cable tinted #414868 at
+/// 870x1266): scaled every frame without being drawn again, so the zoom runs
+/// at the display's rate.
 fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
     let smooth = |t: f32| {
         let t = t.clamp(0., 1.);
@@ -442,7 +470,9 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
     let mut frame = frame;
     if z < 0.999 {
         // The cable and the remote, zoomed with the stick: they leave the picture.
-        frame = frame.child(stick_at(0., 0., 290., 422.).child(svg().path("device/firetv-cable.svg").size_full().text_color(p.idle_button)));
+        // As a picture (the cable in its idle colour, 3x): scaled each frame
+        // without being drawn again, as the board's layers.
+        frame = frame.child(stick_at(0., 0., 290., 422.).child(img("device/firetv-cable-zoom.png").size_full()));
         frame = frame.child(stick_at(177.5, 194., 8., 12.).rounded(px(2. * zoom)).bg(p.idle_button));
         frame = shadows(frame, &[("firetv-remote", cx + (208.5 - cx0) * zoom, cy + (82. - cy0) * zoom, 64. * zoom, 236. * zoom)]);
         let mut remote = stick_at(208.5, 82., 64., 236.).bg(c(0x1f2230)).rounded(px(32. * zoom)).border_1().border_color(line);
@@ -472,10 +502,10 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
     // The board's parts inside, as one image over the solid outline.
     let parts = smooth((z - 0.35) / 0.65);
     if parts > 0.001 {
-        frame = frame.child(board_at(0., 0., 431., 400.).opacity(parts).child(img("device/firetv-board.svg").size_full()));
+        frame = frame.child(board_at(0., 0., 431., 400.).opacity(parts).child(img("device/firetv-board.png").size_full()));
     }
     if points > 0.001 {
-        frame = frame.child(at(BOARD_X, 0., 431., 400.).opacity(points).child(img("device/firetv-points.svg").size_full()));
+        frame = frame.child(at(BOARD_X, 0., 431., 400.).opacity(points).child(img("device/firetv-points.png").size_full()));
     }
     frame
 }

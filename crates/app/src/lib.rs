@@ -781,11 +781,9 @@ impl Installer {
             device::board_opened(device.open);
         }
         if shown.device != device {
-            // Opening the board is its own transition (the board grows out
-            // of the stick): no cross-fade from the closed stick over it,
-            // which stayed in place while the board grew. Closing it fades
-            // as every device change does.
-            shown.previous = (!(opened && device.open)).then_some((shown.device, now));
+            // Opening and closing the board are their own transitions (the
+            // zoom into the stick and back out): no cross-fade over them.
+            shown.previous = (!opened).then_some((shown.device, now));
             shown.device = device;
         }
         if shown.content != content {
@@ -915,7 +913,7 @@ impl Installer {
             || self.note.progress() < 1.
             || self.guide.is_some()
             || self.guide_fade.progress() < 1.
-            || (device.open && device::board_animating())
+            || (device.model == orchard_flow::Model::FireTvStick && device::board_animating())
             || self.flow.state.recovery().is_some_and(|r| r.phase.running())
             || self.progress.progress() < 1.
             || self.dialog_fade.progress() < 1.
