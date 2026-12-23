@@ -862,6 +862,8 @@ impl<O: Observer> Driver<O> {
         // The iPad's copy of a split's record is read whenever it is found
         // running iPadOS (split_check); the launcher's flow ignores it.
         start.split_checks = true;
+        // An install into a disk file: nothing on the device is written.
+        start.disk_install = self.executor.disk_file().is_some();
         let mut flow = self.feed(start, Event::Started);
         // Linux: the user's account can't reach the device until the udev rule is in.
         if usb_access::needed() {
@@ -997,7 +999,7 @@ impl<O: Observer> Driver<O> {
                         // A device that does not tell its ECID (the installed
                         // system, Pongo) is the named one at the port it was at.
                         if let Some(only) = &self.only {
-                            let told = devices.iter().find(|d| watcher.ecid(d).is_some_and(|ecid| only.is(d, Some(&ecid))));
+                            let told = devices.iter().find(|d| watcher.ecid(d).is_some_and(|ecid| only.is(d, Some(&ecid))) && only.board_is(crate::board_of(&catalog, d).as_deref()));
                             if let Some(device) = told {
                                 named_at = Some(device.location.clone());
                             }
@@ -1011,7 +1013,8 @@ impl<O: Observer> Driver<O> {
                         let (named, unnamed): (Vec<_>, Vec<_>) = devices.iter().cloned().partition(|d| {
                             self.only.as_ref().is_none_or(|only| {
                                 let ecid = watcher.ecid(d);
-                                only.is(d, ecid.as_deref()) || (ecid.is_none() && named_at.as_deref() == Some(d.location.as_str()))
+                                // --device: of that board too, as far as it tells.
+                                (only.is(d, ecid.as_deref()) && only.board_is(crate::board_of(&catalog, d).as_deref())) || (ecid.is_none() && named_at.as_deref() == Some(d.location.as_str()))
                             })
                         });
                         // Who else has the run's device open, where there is exactly one.

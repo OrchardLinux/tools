@@ -168,6 +168,15 @@ pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
     Ok(cpio::write_nodes(&nodes)?)
 }
 
+/// One program of `install-tools.tar.gz` (`orchard-disk-usb`), for an
+/// install system that is running already and lacks it.
+pub fn tool(install_tools: &[u8], name: &str) -> Result<Vec<u8>> {
+    let tar = gunzip(install_tools, "install-tools.tar.gz")?;
+    let archive = tar::read(&tar).context("install-tools.tar.gz")?;
+    let found = archive.files.iter().find(|f| f.path.trim_start_matches("./") == name).map(|f| f.data.to_vec());
+    found.ok_or_else(|| Error::new(Code::NotFound, format!("install-tools.tar.gz lacks {name}")))
+}
+
 /// The add-on that starts a system from a disk file on the computer
 /// (`launch --disk`), appended to the entry's own initrd (orchard's stage
 /// 1): its hook `disk/run` (install-tools' `disk-root`), `orchard-disk-usb`
@@ -405,6 +414,13 @@ mod tests {
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &b"X"[..])).collect();
         let text = String::from_utf8_lossy(&add_on(&targz(&files), &disk).unwrap()).into_owned();
         assert!(text.contains("install/orchard-disk-usb") && text.contains("install/disk"), "{text}");
+    }
+
+    #[test]
+    fn one_program_comes_out_of_the_install_tools() {
+        let tools = targz(&[("run", &b"hook"[..]), ("orchard-disk-usb", &b"ELF"[..])]);
+        assert_eq!(tool(&tools, "orchard-disk-usb").unwrap(), b"ELF");
+        assert!(tool(&tools, "orchard-emmc").unwrap_err().to_string().contains("lacks orchard-emmc"));
     }
 
     #[test]

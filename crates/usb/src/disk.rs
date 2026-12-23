@@ -361,6 +361,13 @@ fn session(disk: &Disk, mut out: impl Outbound, rx: mpsc::Receiver<Result<Incomi
     }
 }
 
+/// Whether the device at `device`'s place on USB has the disk program's
+/// interface, read off its descriptors without opening it. An install
+/// system started for an install into the device's own storage has none.
+pub fn has_interface(device: &Device) -> Result<bool, Error> {
+    usb_link::has_interface(device).map_err(|f| Error { action: "look for the device's disk interface", kind: f.kind, detail: f.detail })
+}
+
 /// One session with the device's disk program over USB.
 pub fn serve(device: &Device, disk: &Disk) -> End {
     match usb_link::open(device) {
@@ -464,6 +471,15 @@ mod usb_link {
             let done = self.0.transfer_blocking(Buffer::new(len), timeout);
             received(done.status, &done.buffer[..done.actual_len])
         }
+    }
+
+    pub fn has_interface(device: &Device) -> Result<bool, Fault> {
+        let info = nusb::list_devices()
+            .wait()?
+            .find(|i| location(i) == device.location)
+            .ok_or_else(|| Fault::new(Kind::Disconnected, "the device is gone"))?;
+        let has = info.interfaces().any(|i| (i.class(), i.subclass(), i.protocol()) == (CLASS, SUBCLASS, PROTOCOL));
+        Ok(has)
     }
 
     pub fn open(device: &Device) -> Result<(UsbOut, UsbIn), Fault> {

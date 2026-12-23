@@ -686,7 +686,7 @@ fn found(app: orchard_flow::App, one_app: bool, device: &Device, mode: UsbMode, 
         }
         Next::StartSystem => ("Next, start the installed system".into(), format!("Your {name} restarts and Orchard walks you through the next steps. If more than one system is installed, you choose.")),
         Next::RestartNormally => ("Next, restart it normally".into(), restart()),
-        Next::LinuxRunning => ("Linux is running".into(), format!("To install again, shut down Linux and start your {name} normally.")),
+        Next::LinuxRunning => ("Linux is running".into(), orchard_flow::linux_running_text(device.model)),
         Next::LinuxSteps => ("Put it in DFU mode".into(), format!("Linux is running, so use the buttons: it cannot enter DFU mode by itself.")),
         Next::PasscodeBlocksPalera1n => ("Turn off the passcode to use palera1n".into(), orchard_flow::rules::passcode_message(device)),
         Next::VersionUnsupported => unreachable!("shown above"),

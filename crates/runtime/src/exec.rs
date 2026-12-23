@@ -117,6 +117,9 @@ pub struct Executor {
     /// is known: 0 not yet, 1 64-bit, 2 32-bit. A root fetched on a guess
     /// before stops when the device turns out to take the other one.
     root_arch: Arc<std::sync::atomic::AtomicU8>,
+    /// The board that set `root_arch`: a guessed root that stops for the
+    /// other architecture is fetched again for it.
+    root_board: Arc<Mutex<Option<String>>>,
     /// A companion built into a directory, in place of the pinned one.
     companion: Option<PathBuf>,
     /// The built overlay and the token in it.
@@ -166,7 +169,7 @@ impl Executor {
     }
 
     pub fn new(data: Option<&Path>, cache: &Path, events: Sender<Event>) -> Executor {
-        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), root_arch: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
+        Executor { explicit_data: data.map(Path::to_owned), data: Arc::default(), cache: cache.to_owned(), events, release: Arc::default(), release_arm: Arc::default(), kernel: Arc::default(), index: Arc::default(), epochs: Arc::default(), root_arch: Arc::default(), root_board: Arc::default(), companion: None, overlay: Arc::default(), verified: Arc::default(), pongo: None, disk_file: None, boot: crate::flags::boot(), m1n1: None, platform: None, install_tools: None, downloads: Arc::default(), tools: Arc::default(), wanted: Arc::default(), serials: Arc::default(), orchard: Arc::default(), builds: Arc::default() }
     }
 
     /// The tools the next `Fetch(Asset::Palera1n)` brings.
@@ -206,13 +209,15 @@ impl Executor {
         use std::sync::atomic::Ordering::SeqCst;
         if let Some(board) = &board {
             self.root_arch.store(if self.is_arm(board) { 2 } else { 1 }, SeqCst);
+            *self.root_board.lock().expect("root board lock") = Some(board.clone());
         }
-        // The root of a guess: the architecture it is for.
-        let guessed = match (asset, &board, self.platform.as_ref().and_then(|p| p.boards.first())) {
-            (Asset::RootImage, None, None) => Some(1u8),
-            _ => None,
-        };
+        // The root of a guess: the architecture it is for (0: none).
+        let guessed = Arc::new(std::sync::atomic::AtomicU8::new(match (asset, &board, self.platform.as_ref().and_then(|p| p.boards.first())) {
+            (Asset::RootImage, None, None) => 1,
+            _ => 0,
+        }));
         let root_arch = self.root_arch.clone();
+        let root_board = self.root_board.clone();
         // What the asset is for: the system and channel (its root), the
         // orchard (the board's layer, firmware, Pongo and m1n1), both (the
         // kernel package), or neither (the tools, the overlay).
@@ -224,12 +229,23 @@ impl Executor {
         };
         let epochs = self.epochs.clone();
         let started = epochs.now();
-        let stale = move || {
-            let now = epochs.now();
-            let wanted = root_arch.load(std::sync::atomic::Ordering::SeqCst);
-            (system && now.0 != started.0) || (orchard && now.1 != started.1) || guessed.is_some_and(|g| wanted != 0 && wanted != g)
+        let (chosen, guess) = (epochs.clone(), guessed.clone());
+        // Another system, channel or orchard: nobody needs it any more.
+        let replaced = move || {
+            let now = chosen.now();
+            (system && now.0 != started.0) || (orchard && now.1 != started.1)
+        };
+        // A root guessed before the device was known, which takes the other one.
+        let other_arch = move || {
+            let (wanted, g) = (root_arch.load(SeqCst), guess.load(SeqCst));
+            g != 0 && wanted != 0 && wanted != g
+        };
+        let stale = {
+            let (replaced, other_arch) = (replaced.clone(), other_arch.clone());
+            move || replaced() || other_arch()
         };
         std::thread::spawn(move || {
+            let mut board = board;
             // A newer choice stops it: its download ends between two chunks,
             // keeping what it got (it resumes if that choice comes back), and
             // nothing is reported for it.
@@ -240,16 +256,28 @@ impl Executor {
             // gone for minutes reaches the user.
             const WAITS: [u64; 9] = [2, 3, 5, 10, 15, 30, 30, 60, 60];
             let mut waits = WAITS.iter();
+            // The root for the device's architecture in its place: the flow
+            // waits for this asset, and hears of it only from here.
+            let for_device = |board: &mut Option<String>| {
+                let known = root_board.lock().expect("root board lock").clone();
+                guessed.store(0, SeqCst);
+                eprintln!("fetch {asset:?}: the device takes the other architecture's root; fetching that one");
+                *board = known;
+            };
             let event = loop {
-                if stale() {
+                if replaced() {
                     eprintln!("fetch {asset:?}: no longer needed (another system, channel or orchard)");
                     return;
                 }
+                if other_arch() {
+                    for_device(&mut board);
+                }
                 match me.fetch(asset, board.as_deref()) {
-                    _ if stale() => {
+                    _ if replaced() => {
                         eprintln!("fetch {asset:?}: stopped, no longer needed");
                         return;
                     }
+                    _ if other_arch() => for_device(&mut board),
                     Ok(()) => break Event::AssetReady(asset),
                     Err(e) if matches!(e.code, Code::Network | Code::Io | Code::Timeout) => match waits.next() {
                         Some(&secs) => {
@@ -1074,6 +1102,18 @@ const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml
 /// a copy from before `routes.toml` was kept is unpacked again.
 pub const BOARD_DATA_COMPLETE: &str = ".complete-2";
 
+/// The board data an install or start unpacked last into `cache`, with no
+/// network: what a listing names devices by (`orchard devices`).
+pub fn newest_board_data(cache: &Path) -> Option<PathBuf> {
+    let complete = |dir: &Path| std::fs::metadata(dir.join(BOARD_DATA_COMPLETE)).and_then(|m| m.modified()).ok();
+    std::fs::read_dir(cache.join("board-data"))
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter_map(|dir| complete(&dir).map(|at| (at, dir)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, dir)| dir)
+}
+
 /// Unpacks a board data archive (tar.gz) into `dir`: only board data, only
 /// plain relative paths.
 pub fn unpack_board_data(archive: &[u8], dir: &Path) -> Result<()> {
@@ -1279,6 +1319,60 @@ mod tests {
         let wrong = index("aarch64.toml", format!("[release]\n{wide}"));
         assert_eq!(wrong.load_release(true).unwrap_err().to_string(), release::NO_ARMV7);
         assert_eq!(wrong.load_release(false).unwrap().version, "aarch64");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The root fetched on a guess before the device was known (the 64-bit
+    /// one) while the device turns out to take the other: the Fire TV
+    /// Stick found running its install system right after the start
+    /// (2026-12-23-165326-cli-tank.log: Fetch(RootImage), then the stick,
+    /// "fetch RootImage: stopped, no longer needed", and the install waited
+    /// for it for good). The device's root is fetched in its place and
+    /// reported; nothing is left that the flow waits for in vain.
+    #[test]
+    fn a_root_guessed_for_the_other_architecture_is_fetched_again_for_the_device() {
+        let Ok(data) = std::env::var("ORCHARD_TEST_DATA") else {
+            eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("root-arch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, body: &[u8]| {
+            std::fs::write(dir.join(name), body).unwrap();
+            format!("url = \"file://{}\"\nbytes = {}\nsha256 = \"{}\"\n", dir.join(name).display(), body.len(), hex(&Sha256::digest(body)))
+        };
+        let dummy = |name: &str| format!("url = \"https://example.invalid/{name}\"\nbytes = 10\nsha256 = \"{}\"\n", "0".repeat(64));
+        let manifest = |name: &str, architecture: &str| -> String {
+            let text = format!(
+                "schema = 2\nkind = \"orchard.install\"\nname = \"Distro\"\nversion = \"{architecture}\"\narchitecture = \"{architecture}\"\n\
+                 [root]\n{}[root.map]\n{}[install_tools]\n{}[platforms.p]\nboards = [\"tank\"]\n[platforms.p.layer]\n{}",
+                file(&format!("root-{architecture}"), architecture.as_bytes()),
+                file(&format!("map-{architecture}"), b"{}"),
+                dummy("tools"),
+                dummy("layer")
+            );
+            std::fs::write(dir.join(name), &text).unwrap();
+            format!("file = \"{name}\"\nbytes = {}\nsha256 = \"{}\"\n", text.len(), hex(&Sha256::digest(text.as_bytes())))
+        };
+        let (wide, narrow) = (manifest("release.toml", "aarch64"), manifest("release-armv7.toml", "armv7"));
+        std::fs::write(dir.join("index.toml"), format!("schema = 2\nkind = \"orchard.index\"\n[release]\n{wide}[releases.armv7]\n{narrow}")).unwrap();
+        let (events, heard) = std::sync::mpsc::channel();
+        let me = Executor::new(Some(Path::new(&data)), &dir.join("cache"), events).with_local_release(&dir.join("index.toml")).unwrap();
+        assert!(me.is_arm("tank"), "the Fire TV Stick takes the 32-bit root");
+        // The stick came while the guess (no board) was on its way.
+        me.root_arch.store(2, std::sync::atomic::Ordering::SeqCst);
+        *me.root_board.lock().unwrap() = Some("tank".into());
+        me.run(&Effect::Fetch(Asset::RootImage), None);
+        let ready = loop {
+            match heard.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(Event::Space(_)) => continue,
+                other => break other,
+            }
+        };
+        assert!(matches!(ready, Ok(Event::AssetReady(Asset::RootImage))), "{ready:?}");
+        let armv7 = hex(&Sha256::digest(b"armv7"));
+        assert_eq!(ROOT_IMAGE.lock().unwrap().as_ref().map(|(sha, _, _)| sha.clone()), Some(armv7), "the 32-bit root");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

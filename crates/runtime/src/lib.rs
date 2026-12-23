@@ -221,14 +221,22 @@ pub fn layout(product: &str) -> (Model, Sequence) {
 }
 
 /// The one device a run is for, named by the person: its ECID, the USB port
-/// it is at, or both. Other connected devices are outside this run.
+/// it is at, its board (`--device`), or more of them. Other connected
+/// devices are outside this run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Only {
     pub ecid: Option<String>,
     pub location: Option<String>,
+    pub board: Option<String>,
 }
 
 impl Only {
+    /// Whether a device of `board` (None: not known yet) may be the named
+    /// one: any where no board is named.
+    pub fn board_is(&self, board: Option<&str>) -> bool {
+        self.board.as_deref().is_none_or(|wanted| board.is_some_and(|b| b.eq_ignore_ascii_case(wanted)))
+    }
+
     pub(crate) fn at_requested_port(&self, usb: &orchard_usb::Device) -> bool {
         self.location.as_deref().is_none_or(|location| usb.location == location)
     }
@@ -296,6 +304,18 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
         Err(_) => unknown(ecid, &format!("Unknown device (chip {chip:#x}, board {board:#x})")),
     };
     Some(Seen { device, mode })
+}
+
+/// The board a listed device is of, where it tells: what the boot ROM,
+/// iBoot, Pongo or MediaTek's boot ROM names ([`identify`]), or the board
+/// an Orchard system's serial names (`BOARD:`). None for a device running
+/// iOS, which says it only when asked.
+pub fn board_of(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<String> {
+    if let Some(seen) = identify(catalog, usb).filter(|s| !s.device.board.is_empty()) {
+        return Some(seen.device.board);
+    }
+    let reported = usb.identity.board.as_deref()?;
+    Some(catalog.board_reported(reported).map(|b| b.name).unwrap_or_else(|_| reported.to_owned()))
 }
 
 /// The boards USB shows only in their boot ROM's download mode (a chip
@@ -614,7 +634,7 @@ mod tests {
     fn a_named_device_is_told_by_its_ecid_or_its_port() {
         let device = usb_at(orchard_usb::Mode::Dfu, "CPID:8010 BDID:0C ECID:00000000000000AB", "0x1100000");
         let ecid = device.identity.ecid.clone();
-        let only = |ecid: Option<&str>, location: Option<&str>| Only { ecid: ecid.map(str::to_owned), location: location.map(str::to_owned) };
+        let only = |ecid: Option<&str>, location: Option<&str>| Only { ecid: ecid.map(str::to_owned), location: location.map(str::to_owned), board: None };
         assert!(only(Some("0xab"), None).is(&device, ecid.as_deref()));
         assert!(!only(Some("ac"), None).is(&device, ecid.as_deref()));
         // Running iOS before it said who it is: not it yet.
@@ -781,9 +801,18 @@ mod tests {
     }
 
     #[test]
+    fn a_named_board_takes_only_devices_of_it() {
+        let only = Only { board: Some("tank".into()), ..Only::default() };
+        assert!(only.board_is(Some("tank")) && only.board_is(Some("TANK")));
+        assert!(!only.board_is(Some("j71b")));
+        assert!(!only.board_is(None), "a device that has not told its board is not it yet");
+        assert!(Only::default().board_is(None), "no board named: any");
+    }
+
+    #[test]
     fn a_named_ecid_may_be_typed_in_decimal() {
         // Made up: 0x5f6e7d8c9b, as ideviceinfo prints it.
-        let only = Only { ecid: Some("409875614875".into()), location: None };
+        let only = Only { ecid: Some("409875614875".into()), location: None, board: None };
         let phone = usb(orchard_usb::Mode::Normal, "2222222222222222222222222222222222222222");
         assert!(only.is(&phone, Some("0000005f6e7d8c9b")));
         assert!(!only.is(&phone, Some("0000005f6e7d8c9c")));

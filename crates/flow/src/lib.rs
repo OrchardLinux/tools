@@ -537,6 +537,19 @@ pub fn download_link(device: &Device) -> String {
     format!("Installing on a {}?", model_word(device.model))
 }
 
+/// The Found screen's text under "Linux is running": how a device running
+/// Linux gets back to where an install starts. A board started from its
+/// boot ROM's download mode has no normal start: it is unplugged and
+/// plugged back in.
+pub fn linux_running_text(model: Model) -> String {
+    let word = model_word(model);
+    if model.download_mode() {
+        format!("To install again, unplug your {word} and plug it back in.")
+    } else {
+        format!("To install again, shut down Linux and start your {word} normally.")
+    }
+}
+
 /// 5.23's title: "Put your Fire TV Stick in download mode".
 pub fn download_title(device: &Device) -> String {
     format!("Put your {} in download mode", model_word(device.model))
@@ -553,19 +566,44 @@ pub fn download_notice(model: Model) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Where an install writes: the one thing about storage the pipeline asks,
+/// for every device alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Next to the device's own system, in room a split made (iPads, iPhones).
+    Split,
+    /// All of the device's storage, its own system erased after a backup
+    /// (board data `[install] whole_device`: the Fire TV Stick).
+    WholeDevice,
+    /// A disk file on this computer (`--disk`): nothing of the device's is written.
+    DiskFile,
+}
+
+/// The target of an install on `device`; `disk`: into a disk file.
+pub fn target(device: &Device, disk: bool) -> Target {
+    match (disk, device.whole_device) {
+        (true, _) => Target::DiskFile,
+        (false, true) => Target::WholeDevice,
+        (false, false) => Target::Split,
+    }
+}
+
 /// 3.9's text under "… couldn't be installed", by what the failed install
 /// did to the device. A device whose own system the install erases
-/// ([`Device::whole_device`]): `untouched`, nothing was written; else its
-/// backup is on this computer. Every other device: its own system and data
-/// weren't touched (the install writes only outside them).
-pub fn install_failed_text(device: Option<&Device>, untouched: bool) -> String {
-    match device.filter(|d| d.whole_device) {
-        Some(d) if untouched => format!("Nothing was written to the {}.", model_word(d.model)),
-        Some(d) => format!(
+/// ([`Device::whole_device`]): installing into a disk file (`disk`), which
+/// makes no backup and writes nothing to it, nothing on it was changed;
+/// `untouched`, nothing was written; else its backup is on this computer.
+/// Every other device: its own system and data weren't touched (the
+/// install writes only outside them).
+pub fn install_failed_text(device: Option<&Device>, untouched: bool, disk: bool) -> String {
+    match device.map(|d| (d, target(d, disk))) {
+        Some((d, Target::DiskFile)) if d.whole_device => format!("Nothing on the {} was changed.", model_word(d.model)),
+        Some((d, Target::WholeDevice)) if untouched => format!("Nothing was written to the {}.", model_word(d.model)),
+        Some((d, Target::WholeDevice)) => format!(
             "Something went wrong while writing it. The backup of the {} is on this computer.",
             whole_word(d.model)
         ),
-        None => for_device("Something went wrong while writing it. iPadOS and your data weren't touched.").to_owned(),
+        _ => for_device("Something went wrong while writing it. iPadOS and your data weren't touched.").to_owned(),
     }
 }
 
@@ -931,6 +969,9 @@ pub enum Event {
     DiskExists(String),
     /// An install into a disk file goes into this file.
     DiskFile(String),
+    /// The runtime restarts the device's running install system (it can't
+    /// serve this install); the device leaves and comes back.
+    Restarting(DeviceId),
     /// The device's name for plain ssh (`ssh ipad`), written for the
     /// install that lets this computer sign in.
     SshName(String),
@@ -1203,6 +1244,12 @@ pub struct Flow {
     pub disk_exists: Option<String>,
     /// An install into a disk file: the file it goes into.
     pub disk_file: Option<String>,
+    /// This run installs into a disk file (`--disk`), from its start (3.9's
+    /// text: nothing on the device is written).
+    pub disk_install: bool,
+    /// The run restarts this device ([`Event::Restarting`]) until it is back
+    /// in another mode: Connect says so instead of asking to plug it in.
+    pub restarting: Option<Device>,
     /// The installed system said it is ready (the end screen's title).
     pub system_ready: bool,
     /// The device's name for plain ssh, once the install wrote it; the
@@ -1308,9 +1355,11 @@ pub struct Flow {
 /// build and stand in for each other where a system has only one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Channel {
-    #[default]
     Stable,
     Dev,
+    /// Where nothing else was asked for: the newest build. A system that
+    /// has only its latest release still gets that ([`System::pick`]).
+    #[default]
     Edge,
 }
 
@@ -1703,7 +1752,7 @@ impl Flow {
             (Some((_, mode)), None) => Some(*mode),
             _ => None,
         };
-        Ctx { options: self.options.clone(), at, space: self.space }
+        Ctx { options: self.options.clone(), at, space: self.space, disk: self.disk_install }
     }
 
     /// On the split screen: the split chosen against the space the system
@@ -1742,7 +1791,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2182,6 +2231,9 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             return (flow, out);
         }
         Event::Systems(list) => {
+            // "Choose a system" can open before the list is in (1.2's link):
+            // its channel is then only Channel's default, no choice at all.
+            let listed_before = !flow.systems.is_empty();
             let only = flow.only_system.clone();
             flow.systems = list.into_iter().filter(|s| only.as_ref().is_none_or(|id| s.is(id))).collect();
             flow.systems_problem = None;
@@ -2196,7 +2248,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 if flow.unavailable_at(at, device) {
                     at = flow.first_available(device).unwrap_or(at);
                 }
-                let picked = flow.channel_of(at, Some(*channel));
+                // The channel picked on the screen, once it had a list; else the
+                // one asked for (a link, --channel), else the system's first
+                // (orchard's list: Omarchy A's edge), never that placeholder.
+                let wanted = if listed_before { Some(*channel) } else { flow.system.as_ref().map(|c| c.channel).or(flow.channel) };
+                let picked = flow.channel_of(at, wanted);
                 if let State::ChooseSystem { selected, channel, .. } = &mut flow.state {
                     *selected = at;
                     *channel = picked;
@@ -2568,6 +2624,14 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Event::SshName(name) => {
             flow.ssh_name = Some(name);
             return (flow, out);
+        }
+        Event::Restarting(ref id) => {
+            flow.restarting = flow.state.device().filter(|d| d.id == *id).cloned();
+            return (flow, out);
+        }
+        Event::Attached { mode, .. } if flow.restarting.is_some() && !matches!(mode, UsbMode::Install | UsbMode::Installed) => {
+            flow.restarting = None;
+            return step_inner(app, flow, event);
         }
         Event::DiskFile(path) => {
             flow.disk_exists = None;
@@ -3117,6 +3181,9 @@ pub struct Ctx {
     pub at: Option<UsbMode>,
     /// The space the chosen system needs (its release).
     pub space: Space,
+    /// An install into a disk file ([`Flow::disk_install`]): nothing of the
+    /// device's own is erased.
+    pub disk: bool,
 }
 
 /// [`update_with`] with the Options as they start and the device off USB.
@@ -3277,7 +3344,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // Nothing planned yet: the account form, as after a boot.
         // The whole device: no split to have room in, and nothing written
         // before 11.8f is approved.
-        (S::Found { device, mode: UsbMode::Install, .. }, E::EnvReady { layout }) if device.whole_device => {
+        (S::Found { device, mode: UsbMode::Install, .. }, E::EnvReady { layout }) if target(&device, ctx.disk) == Target::WholeDevice => {
             (S::CreateAccount { device, account: Account::default(), env: Some(layout), erase_approved: false, slow: false }, none())
         }
         (S::Found { device, mode: UsbMode::Install, .. }, E::EnvReady { layout }) => {
@@ -3553,7 +3620,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::CreateAccount { device, env, erase_approved, slow, .. }, E::EditAccount(account)) => {
             (S::CreateAccount { device, account, env, erase_approved, slow }, none())
         }
-        (S::CreateAccount { device, account, erase_approved, .. }, E::EnvReady { layout }) if device.whole_device => {
+        (S::CreateAccount { device, account, erase_approved, .. }, E::EnvReady { layout }) if target(&device, ctx.disk) == Target::WholeDevice => {
             (S::CreateAccount { device, account, env: Some(layout), erase_approved, slow: false }, none())
         }
         (S::CreateAccount { device, account, erase_approved, .. }, E::EnvReady { layout }) => {
@@ -3580,7 +3647,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // Install with partitions to erase: confirm first (a dialog over the form).
         // The whole device: its own system goes too, always asked (11.8f).
         (S::CreateAccount { device, account, env: Some(layout), erase_approved: false, .. }, E::Continue)
-            if account.valid() && (!layout.outside.is_empty() || device.whole_device) =>
+            if account.valid() && (!layout.outside.is_empty() || target(&device, ctx.disk) == Target::WholeDevice) =>
         {
             (S::ConfirmErase { device, account, layout, approved: false }, none())
         }

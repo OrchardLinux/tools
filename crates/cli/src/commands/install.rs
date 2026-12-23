@@ -34,7 +34,6 @@ enum Exit {
 }
 
 #[derive(clap::Args)]
-#[command(group(clap::ArgGroup::new("local").args(["kernel", "install_tools"]).multiple(true)))]
 pub struct InstallArgs {
     /// The distribution: its name on OrchardLinux, the URL of its release index or
     /// of one release's manifest, or such a file; in a distribution checkout
@@ -154,9 +153,11 @@ pub struct InstallArgs {
     /// build --kernel builds it, instead of the release's own
     #[arg(long, value_name = "DIR", conflicts_with = "demo")]
     pub kernel: Option<PathBuf>,
-    /// With --kernel or --install-tools: the board the kernel and install
-    /// tools are built for (default: the device attached in DFU mode)
-    #[arg(long, value_name = "BOARD", requires = "local")]
+    /// Only the attached device of this board (as `orchard devices` names
+    /// it, e.g. tank): other connected devices are left alone. With
+    /// --kernel or --install-tools also the board they are built for
+    /// (without it: the device attached in DFU mode)
+    #[arg(long, value_name = "BOARD")]
     pub device: Option<String>,
     /// Where the install system's tools (its boot hook, the USB receiver,
     /// install_device.py) come from: published, the chosen Orchard's build;
@@ -440,7 +441,7 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
         Then::LinuxRunning => {
             out.event(json!({"event": "needs", "action": "shut-down-linux", "device": device.name}));
             out.heading("Linux is running", None);
-            out.sub(orchard_flow::for_device("To install again, shut down Linux and start your iPad normally."));
+            out.sub(orchard_flow::linux_running_text(device.model));
         }
         _ => {
             let steps = orchard_flow::restart_steps(device.sequence);
@@ -748,22 +749,37 @@ fn last_build() -> Option<String> {
 
 /// Ctrl-C presses since the run started.
 static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+/// The run log's descriptor, for the handler ([`orchard_cache::runlog::raw_fd`]).
+static LOG_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// What a run ended by Ctrl-C says, on the terminal and in its log: it
+/// never ends without a word.
+const INTERRUPTED_SAID: &[u8] = b"\x1b[0m\n  Stopped by Ctrl-C.\n";
+const INTERRUPTED_LOGGED: &[u8] = b"[ctrl-c] [shown]   Stopped by Ctrl-C.\n";
 
 /// Ctrl-C at a question (reading stdin, which Rust restarts after a signal)
-/// or a third Ctrl-C anywhere ends the run at once, terminal restored.
+/// or a third Ctrl-C anywhere ends the run at once, terminal restored, and
+/// says so.
 extern "C" fn on_interrupt(_: libc::c_int) {
     let n = INTERRUPTS.fetch_add(1, Ordering::SeqCst) + 1;
     if super::term::ASKING.load(Ordering::SeqCst) || n >= 3 {
         super::term::restore_on_signal();
         // SAFETY: write and _exit are async-signal-safe.
         unsafe {
-            libc::write(super::term::TTY_FD.load(Ordering::SeqCst), b"\x1b[0m\n".as_ptr().cast(), 5);
+            libc::write(super::term::TTY_FD.load(Ordering::SeqCst), INTERRUPTED_SAID.as_ptr().cast(), INTERRUPTED_SAID.len());
+            let log = LOG_FD.load(Ordering::SeqCst);
+            if log >= 0 {
+                libc::write(log, INTERRUPTED_LOGGED.as_ptr().cast(), INTERRUPTED_LOGGED.len());
+            }
             libc::_exit(Exit::Interrupted as i32);
         }
     }
 }
 
 fn catch_interrupts() {
+    if let Some(fd) = orchard_cache::runlog::raw_fd() {
+        LOG_FD.store(fd, Ordering::SeqCst);
+    }
     // SAFETY: installs a handler that only uses async-signal-safe calls.
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
@@ -1586,10 +1602,23 @@ impl Observer for Relay {
         let _ = writeln!(std::io::stderr(), "problem: {message}");
     }
     fn quit(&mut self) {}
+    // What the driver does and sees on USB, in the run log as the window
+    // app's has it: a start of the install system shows there.
+    fn effect(&mut self, effect: &orchard_flow::Effect) {
+        let said = match effect {
+            // Not the account (it holds the password).
+            orchard_flow::Effect::StartInstall(_) => "StartInstall".to_owned(),
+            effect => format!("{effect:?}"),
+        };
+        let _ = writeln!(std::io::stderr(), "{} effect: {said}", orchard_runtime::install::stamp());
+    }
+    fn usb(&mut self, event: &Event) {
+        let _ = writeln!(std::io::stderr(), "{} usb: {event:?}", orchard_runtime::install::stamp());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options, board: Option<&str>) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -1614,10 +1643,10 @@ fn start(app: App, global: &Global, index: Option<String>, system: Option<(Strin
     if let Some(cache) = &global.cache {
         options.cache = cache.clone();
     }
-    // --ecid, --location: the one device this run is for.
+    // --ecid, --location, --device: the one device this run is for.
     let device = &global.device;
-    if device.ecid.is_some() || device.location.is_some() {
-        options.only = Some(orchard_runtime::Only { ecid: device.ecid.clone(), location: device.location.clone() });
+    if device.ecid.is_some() || device.location.is_some() || board.is_some() {
+        options.only = Some(orchard_runtime::Only { ecid: device.ecid.clone(), location: device.location.clone(), board: board.map(str::to_owned) });
     }
     options.live = true;
     let started = if demo { driver::start_demo(options, Relay(tx)) } else { driver::start(options, Relay(tx)) };
@@ -1815,7 +1844,22 @@ fn waiting_keys(out: &mut Out, waiting: &mut Waiting, wait: u64, typed: &[char],
 }
 
 /// While nothing changes: the steps after a moment, the --wait limit.
-fn idle(out: &mut Out, last: &str, waiting: &mut Waiting, wait: u64, download: Option<&str>) -> Option<ExitCode> {
+fn idle(out: &mut Out, last: &str, waiting: &mut Waiting, wait: u64, download: Option<&str>, restarting: Option<&orchard_flow::Device>) -> Option<ExitCode> {
+    // The run restarts the device itself: it comes back by itself (a stick
+    // whose eMMC doesn't start, in its download mode), or by its steps.
+    if let Some(device) = restarting.filter(|_| last == "connect" && !waiting.shown) {
+        waiting.shown = true;
+        out.term.live(None);
+        out.event(json!({"event": "restarting", "device": device.name}));
+        out.term.blank();
+        out.heading(format!("Restarting your {}", orchard_flow::model_word(device.model)), None);
+        if let Some(question) = download.filter(|_| out.term.tty) {
+            out.term.line(vec![s(format!("  {question} Press "), MUTED), s("f", BLUE), s(" for its steps", MUTED)]);
+            out.term.keys(true);
+        }
+        let waiting_for = if device.model.download_mode() { "Waiting for it in download mode" } else { "Waiting for the device" };
+        out.term.live_restart(vec![s(waiting_for, SUB)]);
+    }
     // Nothing connected: "Connect your device", once USB has had a moment.
     if last == "connect" && !waiting.shown && waiting.since.elapsed() > Duration::from_millis(1500) {
         waiting.shown = true;
@@ -1875,6 +1919,8 @@ struct Shared {
     wait: u64,
     /// The run is for one named device: how it was named ("--ecid 5f6e…").
     named: Option<String>,
+    /// The device the run restarts itself (Flow::restarting), for Connect.
+    restarting: Option<orchard_flow::Device>,
     /// The guided run from recovery mode, while it shows.
     guided: Option<Guided>,
     /// The guided run went away with this flow: the DFU steps show again.
@@ -1971,7 +2017,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new(), download: None }
+        Shared { named, restarting: None, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new(), download: None }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -2415,6 +2461,9 @@ impl Shared {
                 if let Some(said) = &in_use {
                     out.sub(said.hint.clone());
                     out.term.live_restart(vec![s("Waiting for it to be free", SUB)]);
+                } else if absent && self.named.as_deref().is_some_and(|n| n.starts_with("--device")) {
+                    out.sub("Connect it, or check the board: orchard devices lists each device's.");
+                    out.term.live_restart(vec![s("Waiting for the named device", SUB)]);
                 } else if absent {
                     out.sub("Connect it, or check the number: orchard devices lists the ECIDs (hex; ideviceinfo's decimal UniqueChipID works too).");
                     out.term.live_restart(vec![s("Waiting for the named device", SUB)]);
@@ -2509,6 +2558,7 @@ impl Shared {
         self.guide_ended = run.is_none() && self.guided.take().is_some();
         match &flow.state {
             State::Connect => {
+                self.restarting = flow.restarting.clone();
                 if first || self.guide_ended {
                     self.waiting = Waiting::new();
                     self.unresponsive_said = false;
@@ -2535,6 +2585,12 @@ impl Shared {
                 // `orchard dfu enter` then, not only when the mode changes.
                 let view = orchard_flow::rules::found(self.app, &flow.options, device, *mode, *restart);
                 let steps = view.next == orchard_flow::rules::Next::LinuxSteps;
+                // An install system running already: the installer goes on
+                // with it (its worker opens it), so there is nothing to do.
+                let goes_on = self.app == App::Installer && *mode == UsbMode::Install && view.next == orchard_flow::rules::Next::LinuxRunning;
+                if goes_on {
+                    self.waiting.seen = Some(now.clone());
+                }
                 if self.waiting.seen.as_ref() != Some(&now) || (steps && !self.waiting.dfu) {
                     self.waiting.seen = Some(now);
                     self.waiting.shown = true;
@@ -2773,7 +2829,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first, args.device.as_deref()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2828,6 +2884,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
     }
     let mut shared = Shared::new(App::Installer, args.wait, global);
+    if shared.named.is_none() {
+        shared.named = args.device.as_ref().map(|board| format!("--device {board}"));
+    }
     shared.yes = args.yes;
     let mut found: Option<UsbMode> = None;
     let mut resize_chosen: Option<bool> = None;
@@ -2955,7 +3014,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             continue;
         }
         let Some(flow) = flow else {
-            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait, shared.download.as_ref().map(|d| d.1.as_str())) {
+            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait, shared.download.as_ref().map(|d| d.1.as_str()), shared.restarting.as_ref()) {
                 return code;
             }
             // The download the install waits for, as it goes on.
@@ -3734,7 +3793,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     let limit = (args.wait != 0).then(|| Duration::from_secs(args.wait));
                     wait_for_ios(&rx, &phone.id, limit).say(&mut out);
                 } else {
-                    out.sub(orchard_flow::install_failed_text(flow.state.device(), flow.install_untouched));
+                    out.sub(orchard_flow::install_failed_text(flow.state.device(), flow.install_untouched, flow.disk_install));
                     out.muted(&why);
                 }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
@@ -3755,17 +3814,6 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.term.line(write_line(100, "Written and checked", None, false, room));
                 }
                 out.term.blank();
-                if let Some(path) = &flow.disk_file {
-                    out.term.line(vec![s("✓ ", GREEN), s(format!("{name} is installed in the disk file"), TITLE)]);
-                    out.term.line(vec![s(format!("  {path}"), BLUE)]);
-                    if let Some(t) = took {
-                        let mut l = vec![s("  ", FG)];
-                        l.extend(gradient(&format!("Installed in {t:.1}s")));
-                        out.term.line(l);
-                    }
-                    out.sub(orchard_flow::for_device("Your iPad restarts into iPadOS; nothing on it was changed."));
-                    return finish(&mut out, Exit::Done, "done", "");
-                }
                 out.term.line(vec![s("✓ ", GREEN), s(format!("{name} is starting"), TITLE)]);
                 if let Some(t) = took {
                     let mut l = vec![s("  ", FG)];
@@ -3773,6 +3821,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.term.line(l);
                 }
                 out.term.blank();
+                // Its storage is a disk file here: served on, as `launch --disk` serves it.
+                if let Some(path) = &flow.disk_file {
+                    return serve_started(&mut out, path);
+                }
                 // 12.3f: a device that starts by itself where it belongs: that
                 // is all there is to say.
                 if let Some(line) = orchard_flow::after_install(device.model) {
@@ -3807,6 +3859,37 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. } => {}
         }
     }
+}
+
+/// 12.3 for a system installed into a disk file: it started from the file,
+/// which this run serves until the system shuts down and lets it go (as
+/// `orchard launch --disk` does, in its words).
+fn serve_started(out: &mut Out, path: &str) -> ExitCode {
+    out.sub("Its disk is this file: keep this running until the system shuts down.");
+    out.term.line(vec![s(format!("  {path}"), BLUE)]);
+    out.term.blank();
+    out.heading("Starting it again later", None);
+    out.term.line(vec![s("  run ", SUB), s("orchard launch --disk", BLUE)]);
+    let awake = orchard_runtime::disk_file::Awake::hold("Serving a running system's disk (orchard install --disk)");
+    out.term.blank();
+    out.muted(if awake.held() { "This computer stays awake while it serves the disk" } else { "This computer may still go to sleep, which pauses the system until it wakes" });
+    out.event(json!({"event": "disk-served"}));
+    out.term.live_restart(vec![s("Serving its disk", SUB)]);
+    let mut warned = false;
+    while orchard_runtime::disk_file::serving() {
+        // The third Ctrl-C ends the run (on_interrupt), like pulling the power.
+        if INTERRUPTS.load(Ordering::SeqCst) >= 1 && !warned {
+            warned = true;
+            out.term.live(None);
+            out.warn("The system's disk is served from here: shut the system down first. Ctrl-C twice more stops anyway, like pulling the power.");
+            out.term.live_restart(vec![s("Serving its disk", SUB)]);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drop(awake);
+    out.term.live(None);
+    out.muted("The system shut down and let its disk go.");
+    finish(out, Exit::Done, "done", "")
 }
 
 /// Why the account's questions ended without an account.
@@ -4498,7 +4581,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     // the device as an install's does (its target, by its ECID across USB
     // ports), so a device that comes back elsewhere is not left behind.
     let global = named;
-    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, wait_for_start: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, wait_for_start: true, ..Default::default() }, None) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -4541,7 +4624,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             return not_pwned(&mut out);
         }
         let Some(flow) = flow else {
-            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait, None) {
+            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait, None, None) {
                 return code;
             }
             continue;
@@ -4689,7 +4772,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, ..Default::default() }, None) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -4716,7 +4799,7 @@ pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, 
             return (false, finish(&mut out, Exit::Interrupted, "interrupted", "Ctrl-C"));
         }
         let Some(flow) = flow else {
-            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, wait, None) {
+            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, wait, None, None) {
                 return (false, code);
             }
             continue;
@@ -4954,8 +5037,9 @@ mod tests {
         let args = install_args(&["omarchy-a", "--kernel", "linux"]).unwrap();
         assert_eq!((args.kernel.is_some(), args.device), (true, None));
         assert!(install_args(&["omarchy-a"]).unwrap().kernel.is_none());
-        // The board is the kernel's; a scripted device installs no kernel.
-        assert!(install_args(&["omarchy-a", "--device", "n841"]).is_none());
+        // Alone, the board is the one device the run is for.
+        assert_eq!(install_args(&["omarchy-a", "--disk", "--device", "tank"]).unwrap().device.as_deref(), Some("tank"));
+        // A scripted device installs no kernel.
         assert!(install_args(&["omarchy-a", "--kernel", "linux", "--demo"]).is_none());
         // Install tools from a checkout, for a named board, without a kernel.
         let args = install_args(&["omarchy-a", "--install-tools", "checkout", "--device", "n42"]).unwrap();
@@ -5521,7 +5605,7 @@ channels = [{ name = "stable" }]
             seen: None,
             dfu: true,
         };
-        assert!(idle(&mut out, "found", &mut waiting, 30, None).is_some());
+        assert!(idle(&mut out, "found", &mut waiting, 30, None, None).is_some());
         let shown = screen.take();
         assert!(shown.contains("No device showed up in DFU mode in time"), "{shown:?}");
     }

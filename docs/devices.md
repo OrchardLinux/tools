@@ -25,10 +25,16 @@ or `installed`.
 The columns are the mode, the system, the USB **location**, the chip
 (CPID), board number (BDID) and ECID where the device reports them, the
 tool that pwned a boot ROM, the board's name from the orchard data, the
-serial port (a Linux system's console, or m1n1's proxy) and the product
-string. A column shows only when a listed device has something in it.
-`--json` gives `{"devices": […]}` with the same as fields. The board name
-comes from data already on disk: `devices` downloads nothing.
+serial port (a Linux system's console, or m1n1's proxy) and the **device**:
+what it is called where its board is known ("Fire TV Stick (2nd
+generation)"), else the product string USB gives. A column shows only when
+a listed device has something in it. `--json` gives `{"devices": […]}`
+with the same as fields. The board is told by the chip and board numbers,
+the model iOS says, the board an Orchard system names in its serial, or,
+for MediaTek's boot ROM, which names nothing unless asked, the one board of
+the data that starts from it. The names come from data already on disk
+(the board data the last install or start used): `devices` downloads
+nothing.
 
 A device that runs iOS or iPadOS says only "iPhone" or "iPad" on USB. The
 listing asks each one what it is and for its ECID, all at once, and waits

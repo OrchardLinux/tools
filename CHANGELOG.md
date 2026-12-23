@@ -126,6 +126,16 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   belongs to it is left out. `orchard fw build BOARD` without `--chain`
   builds the patched iBoot the `ibss` route starts on every board, instead
   of stopping with "the board offers no boot chain".
+- `orchard install --device BOARD` alone limits the run to the attached
+  device of that board (`orchard install --disk --device tank`: the Fire TV
+  Stick, whatever else is connected); before, `--device` was refused
+  without `--kernel` or `--install-tools`. `orchard devices` names the
+  Fire TV Stick ("Fire TV Stick (2nd generation)") in its boot ROM's
+  download mode and running Linux, by the board data the last install
+  used; it no longer shows the stick's hub ("USB2.0 Hub") as the stick's
+  product, and leaves out the CPID, BDID and ECID columns where no listed
+  device has them. Ctrl-C at one of `orchard install`'s questions says
+  "Stopped by Ctrl-C." instead of ending without a word.
 
 ### Installer and launcher
 
@@ -258,6 +268,30 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   iPadOS's watchdog: in Apple's restore system there is none. A second
   Ctrl-C during it cancels the resize: iPadOS is put back at the size it
   had, and the device restarts.
+- Edge is what the installer picks wherever nothing else was asked for
+  (Stable only for a system that has nothing newer), and "Choose a system"
+  has Omarchy A's Edge selected even when the list of systems comes in
+  after the screen opened. On the Fire TV Stick: a stick whose eMMC Linux
+  can't see stops with "The stick's storage doesn't answer: Linux finds no
+  eMMC on it." instead of a bare read error. `orchard install --disk` on a
+  stick that still runs the install system of an earlier attempt goes on
+  with it (the disk is added there) instead of failing after 30 s, and the
+  terminal no longer says "Linux is running" for it. "Linux is running" on
+  the stick says to unplug it and plug it back in. A disk install that fails
+  says "Nothing on the Fire TV Stick was changed." instead of naming a
+  backup it never made. An install whose device turned out to take the 32-bit
+  system (the Fire TV Stick) while the 64-bit one was already downloading
+  no longer waits at "Still downloading" for good: the 32-bit one is
+  downloaded in its place. A stick whose install system already took an
+  earlier disk install's file is started again by the installer and the
+  install goes on, instead of stopping without a word. An install into a disk
+  file, on every device, ends as every install does: the installed system
+  starts at once from the file, which `orchard install` serves on until the
+  system shuts down (as `orchard launch --disk` does), instead of the device
+  restarting into iPadOS or Fire OS; it asks no consent to erase the
+  device's own system, which it doesn't touch. While the run restarts the
+  stick itself, the terminal says "Restarting your Fire TV Stick" instead
+  of asking to plug in an iPad.
 
 ## [0.4.21] - 2026-12-18
 

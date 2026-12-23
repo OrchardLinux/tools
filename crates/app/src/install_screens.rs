@@ -1681,7 +1681,7 @@ fn not_prepared(cx: &mut Context<Installer>) -> Div {
 fn install_failed(device: &orchard_flow::Device, untouched: bool, reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
     // A device whose own system the install erases says what was written; the others keep theirs.
     let text = match device.whole_device {
-        true => orchard_flow::install_failed_text(Some(device), untouched),
+        true => orchard_flow::install_failed_text(Some(device), untouched, false),
         false => orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched. To retry, your iPad restarts and the installer walks you through the next steps again.").to_owned(),
     };
     column()
