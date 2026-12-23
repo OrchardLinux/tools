@@ -1572,6 +1572,7 @@ mod tests {
             arm: false,
             a11: false,
             passcode: None,
+            whole_device: false,
         }
     }
 
@@ -1642,6 +1643,7 @@ mod tests {
             arm: false,
             a11: false,
             passcode: None,
+            whole_device: false,
         };
         let installing = |percent| State::Installing { device: device.clone(), percent, link: Link::Up, streamed: false, step: None };
         let starting = State::Starting { device: device.clone(), title: "System".into() };

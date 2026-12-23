@@ -45,6 +45,7 @@ fn ipad6() -> Device {
         arm: false,
         a11: false,
         passcode: None,
+        whole_device: false,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },

@@ -840,6 +840,8 @@ impl<O: Observer> Driver<O> {
             start.systems = crate::distributions::find(&list, id).map(|d| vec![d.system.clone()]).unwrap_or_default();
         }
         start.channel = self.channel;
+        // The boards USB shows only in download mode: Connect offers their steps.
+        start.download_boards = crate::download_boards(&catalog);
         // The iPad's copy of a split's record is read whenever it is found
         // running iPadOS (split_check); the launcher's flow ignores it.
         start.split_checks = true;

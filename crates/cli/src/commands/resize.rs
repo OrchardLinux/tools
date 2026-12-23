@@ -82,6 +82,25 @@ pub struct Args {
     timeout: u64,
 }
 
+/// Why `orchard resize` does nothing on these devices, where every one of
+/// them is one whose system takes all of its storage (board data `[install]
+/// whole_device`): "Nothing on the Fire TV Stick to resize: Omarchy A takes
+/// the whole stick." None where any of them has something to resize.
+/// `system`: the system's name ([`system`]).
+fn whole_device_refusal(devices: &[orchard_flow::Device], system: &str) -> Option<String> {
+    let first = devices.first()?;
+    if !devices.iter().all(|d| d.whole_device) {
+        return None;
+    }
+    Some(orchard_flow::resize_refusal(first.model, system))
+}
+
+/// No system is chosen for a resize: the one that takes such a device
+/// whole is orchard's own Omarchy A.
+fn system() -> &'static str {
+    orchard_flow::system_named().unwrap_or("Omarchy A")
+}
+
 pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let started = Instant::now();
     let say = |message: &str| {
@@ -93,6 +112,15 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
+    // A device whose system takes all of its storage has nothing to give
+    // up: refused before anything is touched. USB is only listed (a boot
+    // ROM in download mode isn't asked who it is).
+    let listed = orchard_usb::list().unwrap_or_default();
+    if listed.iter().any(|d| matches!(d.mode, Mode::Brom | Mode::Preloader)) {
+        if let Some(said) = whole_device_refusal(&orchard_runtime::download_boards(&catalog), system()) {
+            return Err(Error::new(Code::Unsupported, said));
+        }
+    }
     if route == "ramdisk" {
         return ramdisk(global, args, &catalog, &say, started);
     }
@@ -139,6 +167,11 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         return amethyst(&executor, &app, args, &say, started);
     }
     let found = super::run::find(global, Duration::from_secs(args.wait))?;
+    // DFU mode names its board: one whose system takes all of it is refused
+    // before the session starts.
+    if let Some(said) = orchard_runtime::identify(&catalog, &found).and_then(|seen| whole_device_refusal(std::slice::from_ref(&seen.device), system())) {
+        return Err(Error::new(Code::Unsupported, said));
+    }
     let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
     let mut session = Session::start(Host, &selector, None)?;
     let seen = orchard_runtime::identify(&catalog, session.device())
@@ -718,5 +751,27 @@ fn guard_interrupt() {
     INTERRUPTS.store(0, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+    }
+}
+
+#[cfg(test)]
+mod whole_device_tests {
+    use super::whole_device_refusal;
+    use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Sequence, Support};
+
+    fn device(model: Model, whole_device: bool) -> Device {
+        Device { id: DeviceId("e".into()), board: "x".into(), name: "X".into(), model, sequence: Sequence::Cable, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: true, a11: false, passcode: None, whole_device }
+    }
+
+    #[test]
+    fn a_device_its_system_takes_whole_has_nothing_to_resize() {
+        assert_eq!(
+            whole_device_refusal(&[device(Model::FireTvStick, true)], "Omarchy A").as_deref(),
+            Some("Nothing on the Fire TV Stick to resize: Omarchy A takes the whole stick.")
+        );
+        // Every other device resizes as before.
+        assert_eq!(whole_device_refusal(&[device(Model::IpadHome, false)], "Omarchy A"), None);
+        assert_eq!(whole_device_refusal(&[device(Model::FireTvStick, true), device(Model::IpadHome, false)], "Omarchy A"), None);
+        assert_eq!(whole_device_refusal(&[], "Omarchy A"), None);
     }
 }
