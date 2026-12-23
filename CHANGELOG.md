@@ -13,6 +13,17 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Installing onto the Fire TV Stick's (2nd generation) own eMMC, best effort
+  and untested on a stick: once its install system is up, the computer checks
+  the stick (its partitions, boot areas and the RPMB key made from its eMMC),
+  backs its boot areas, the partitions it changes and RPMB up into the
+  stick's folder under Orchard's data, and then writes Amazon's old boot
+  chain from Amazon's own update, Orchard's LK payload, the boot image (with
+  the stick's own Bluetooth and Wi-Fi addresses from its IDME) and the
+  install system behind their fake headers, and the system into `userdata`;
+  Fire OS is not kept. Until a healthy stick confirms which Amazon update
+  carries the boot loader this needs, the install stops at its check and
+  writes nothing. The installer's screens for it come separately.
 - `orchard run --device tank` starts Linux on a Fire TV Stick (2nd
   generation) from its boot ROM's download mode, in about 15 s and without
   root: the boot ROM is unlocked, Amazon's own preloader (read from Amazon's

@@ -28,7 +28,9 @@ pub const TOOLS: [&str; 10] = [
 /// Static tools a tools directory may hold besides: payloads take them
 /// where they are there. Tools with a RAM tools list also bring every tool
 /// it names; this list is for published tools from before it.
-pub const OPTIONAL_TOOLS: [&str; 3] = ["sfdisk", "orchard-disk-usb", "orchard-warm-restart"];
+/// `orchard-emmc` and the Fire TV Stick's LK payload and fake boot header
+/// (orchard's boot/mediatek/tank) are in the armv7 tools only.
+pub const OPTIONAL_TOOLS: [&str; 6] = ["sfdisk", "orchard-disk-usb", "orchard-warm-restart", "orchard-emmc", "tank-lk-payload.bin", "tank-microloader.bin"];
 
 /// orchard's list of the static tools a RAM payload carries, where each
 /// goes in its root and with which mode, published beside the tools

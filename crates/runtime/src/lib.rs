@@ -9,6 +9,7 @@ pub mod split_check;
 pub mod access_dopamine;
 pub mod autogo;
 pub mod mediatek;
+pub mod mediatek_emmc;
 pub mod zimage;
 pub mod bench;
 pub mod busy;

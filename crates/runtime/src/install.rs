@@ -916,6 +916,10 @@ fn put_file(session: &mut Session, name: &str, path: &Path, bytes: u64, sha: &st
 }
 
 /// The built firmware outputs below `dir`, as (destination, bytes).
+pub(crate) fn firmware_files_of(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    firmware_files(dir)
+}
+
 fn firmware_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let root = dir.join("lib/firmware");
@@ -941,7 +945,7 @@ fn sha256(data: &[u8]) -> String {
 }
 
 /// A random version-4 UUID.
-fn uuid4() -> String {
+pub(crate) fn uuid4() -> String {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).expect("system randomness");
     b[6] = (b[6] & 0x0f) | 0x40;
