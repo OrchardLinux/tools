@@ -1586,6 +1586,19 @@ impl Observer for Relay {
         let _ = writeln!(std::io::stderr(), "problem: {message}");
     }
     fn quit(&mut self) {}
+    // What the driver does and sees on USB, in the run log as the window
+    // app's has it: a start of the install system shows there.
+    fn effect(&mut self, effect: &orchard_flow::Effect) {
+        let said = match effect {
+            // Not the account (it holds the password).
+            orchard_flow::Effect::StartInstall(_) => "StartInstall".to_owned(),
+            effect => format!("{effect:?}"),
+        };
+        let _ = writeln!(std::io::stderr(), "{} effect: {said}", orchard_runtime::install::stamp());
+    }
+    fn usb(&mut self, event: &Event) {
+        let _ = writeln!(std::io::stderr(), "{} usb: {event:?}", orchard_runtime::install::stamp());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
