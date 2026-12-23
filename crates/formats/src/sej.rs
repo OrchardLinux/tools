@@ -10,8 +10,13 @@
 //! at 0x40, then the mode in 0x04 and 0x0c = 0), the run at 0x2156f8 (each
 //! 16 bytes into 0x10..0x1c as little-endian words, 0x08 = 1, wait for bit
 //! 15 of 0x08, the result from 0x50..0x5c), and the end at 0x215778
-//! (0x08 = 2, the key registers cleared). amonet's brom-payload drives the
-//! engine the same way with the mode 3 for the RPMB key.
+//! (0x08 = 2, the key registers cleared).
+//!
+//! Provenance: this sequence and its table are written from Amazon's own
+//! 5.2.9.5 preloader (the code at 0x2155e0, 0x2156f8 and 0x215778, the
+//! table at 0x21aaf0). amonet's brom-payload (GPLv2) only pointed to the
+//! method of the RPMB key ([`crate::rpmb::key_input`]: the CID twice,
+//! encrypted, byte order reversed); none of its code is used.
 const INIT_WORDS: [u32; 4] = [0x9ed4_0400, 0x00e8_84a1, 0xe3f0_83bd, 0x2f4e_6d8a];
 /// The preloader's table at 0x21aaf0 (file offset 0x1a5f0).
 const TABLE: [u32; 12] = [

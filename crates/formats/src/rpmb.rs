@@ -1,10 +1,11 @@
 //! eMMC RPMB frames (JEDEC JESD84-B51, 6.6.22): 512 bytes, big-endian
 //! fields, authenticated by HMAC-SHA256 over bytes 228..512 with the
 //! device's key; and the key a MediaTek SoC makes for its eMMC from the
-//! eMMC's CID, as amonet derives it (brom-payload mmc.c, derive_rpmb_key; a
-//! description of the method, no code of it): the 16 CID bytes repeated to
-//! 32, encrypted by the SoC's SEJ engine ([`crate::sej`]), byte order
-//! reversed.
+//! eMMC's CID: the 16 CID bytes repeated to 32, encrypted by the SoC's SEJ
+//! engine ([`crate::sej`]), byte order reversed. amonet's brom-payload
+//! (GPLv2; mmc.c, derive_rpmb_key) only pointed to this method; none of its
+//! code is used. The engine's sequence is Amazon's own 5.2.9.5 preloader's
+//! (see [`crate::sej`]).
 use crate::{Error, Result};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
