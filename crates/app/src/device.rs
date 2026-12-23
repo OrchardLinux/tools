@@ -446,10 +446,8 @@ const BOARD_X: f32 = -45.5;
 /// 870x1266): scaled every frame without being drawn again, so the zoom runs
 /// at the display's rate.
 fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
-    let smooth = |t: f32| {
-        let t = t.clamp(0., 1.);
-        t * t * (3. - 2. * t)
-    };
+    // Snappy: an ease-out (quartic) that starts fast and settles softly.
+    let smooth = |t: f32| 1. - (1. - t.clamp(0., 1.)).powi(4);
     let z = smooth(seconds / OPENING);
     let points = smooth((seconds - OPENING) / (POINTS - OPENING));
     // The stick's body as `fire_tv` draws it, and the board's body: in the
@@ -468,13 +466,16 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
     let board_at = |x: f32, y: f32, w: f32, h: f32| at(cx + (x - bx - bw / 2.) * scale, cy + (y - by - bh / 2.) * scale, w * scale, h * scale);
     let line = p.body_line;
     let mut frame = frame;
-    if z < 0.999 {
+    // Remote and cable fade as the zoom passes them: gone by 60 % of it.
+    let rest = 1. - (z / 0.6).clamp(0., 1.);
+    if rest > 0.001 {
+        let mut around = at(0., 0., WIDTH, HEIGHT).opacity(rest);
         // The cable and the remote, zoomed with the stick: they leave the picture.
         // As a picture (the cable in its idle colour, 3x): scaled each frame
         // without being drawn again, as the board's layers.
-        frame = frame.child(stick_at(0., 0., 290., 422.).child(img("device/firetv-cable-zoom.png").size_full()));
-        frame = frame.child(stick_at(177.5, 194., 8., 12.).rounded(px(2. * zoom)).bg(p.idle_button));
-        frame = shadows(frame, &[("firetv-remote", cx + (208.5 - cx0) * zoom, cy + (82. - cy0) * zoom, 64. * zoom, 236. * zoom)]);
+        around = around.child(stick_at(0., 0., 290., 422.).child(img("device/firetv-cable-zoom.png").size_full()));
+        around = around.child(stick_at(177.5, 194., 8., 12.).rounded(px(2. * zoom)).bg(p.idle_button));
+        around = shadows(around, &[("firetv-remote", cx + (208.5 - cx0) * zoom, cy + (82. - cy0) * zoom, 64. * zoom, 236. * zoom)]);
         let mut remote = stick_at(208.5, 82., 64., 236.).bg(c(0x1f2230)).rounded(px(32. * zoom)).border_1().border_color(line);
         let ring = |x: f32, y: f32, d: f32| border_w(at((x - 208.5 - 1.) * zoom, (y - 82. - 1.) * zoom, d * zoom, d * zoom).rounded_full(), 1.5).border_color(p.idle_button);
         for (x, y, d) in [(232.5, 102., 16.), (217.5, 132., 46.), (230.5, 145., 20.)] {
@@ -485,7 +486,7 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
                 remote = remote.child(ring(x, y, 14.));
             }
         }
-        frame = frame.child(remote);
+        frame = frame.child(around.child(remote));
     }
     // The outline: the stick's plug and body becoming the board's, solid.
     let lerp = |a: f32, b: f32| a + (b - a) * z;
