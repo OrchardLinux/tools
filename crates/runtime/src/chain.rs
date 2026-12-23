@@ -133,7 +133,7 @@ fn install_files(executor: &Executor, device: &Device) -> Result<(install_env::B
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
     executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
-    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
+    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some(), whole_emmc: crate::mediatek_emmc::add_on_keys(executor, device)? })?;
     Ok((boot, add_on))
 }
 
@@ -166,7 +166,7 @@ fn install_bundle(executor: &Executor, session: &Session<Host>, device: &Device)
     let ecid = u64::from_str_radix(&device.id.0, 16).map_err(|_| fail("the device's ECID is not hex"))?;
     executor.check_install_tools(&device.board)?;
     let tools = std::fs::read(executor.download(rel.install_tools()?)?)?;
-    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some() })?;
+    let add_on = install_env::add_on(&tools, &install_env::Device { ecid, disk_file: executor.disk_file().is_some(), whole_emmc: crate::mediatek_emmc::add_on_keys(executor, device)? })?;
     let mut initramfs = boot.initrd.clone();
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(&add_on);
