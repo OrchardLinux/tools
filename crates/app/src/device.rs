@@ -301,7 +301,6 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x, y, w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (body_left, body_width) = match view.model {
         // Opened for its way into download mode (5.23): the board.
-        Model::FireTvStick if view.open => return board(frame, board_seconds()),
         Model::FireTvStick => {
             let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {
                 if shade <= 0.001 {
@@ -309,7 +308,11 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
                 }
                 parts.iter().fold(d, |d, &(name, x, y, w, h)| d.child(shadow_of(name, x, y, w, h).opacity(shade)))
             };
-            return fire_tv(&p, frame, shadows);
+            // Opened for its way into download mode (5.23): the board.
+            if view.open {
+                return board(&p, frame, board_seconds(), shadows);
+            }
+            return fire_tv(&p, frame, &shadows);
         }
         Model::AppleTvRemote | Model::AppleTvCable => {
             let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {
@@ -407,34 +410,45 @@ const BOARD_X: f32 = -45.5;
 
 /// The Fire TV Stick opened (5.23, TS5pC): its board with the CLK and GND
 /// points and their magnifiers, the dashed wire between them. As the screen
-/// opens (OfxmA): at 0 ms the closed stick (no cable, no remote); to 320 ms
-/// it grows to the board's size while its case lifts off and fades; to
-/// 560 ms the points, their magnifiers and the wire light up. Then it stays.
-fn board(frame: Div, seconds: f32) -> Div {
-    let ease = |t: f32| 1. - (1. - t.clamp(0., 1.)).powi(3);
+/// opens (OfxmA) it comes out of the very stick the screen before showed
+/// (`fire_tv`, same frame): to 320 ms the board and the stick's case grow
+/// together at one scale from the stick's body to the board's, the remote and
+/// the cable fade away and the case dissolves over the board; to 560 ms the
+/// points, their magnifiers and the wire light up. Then it stays.
+fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
+    let ease = |t: f32| {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
     let opening = ease(seconds / OPENING);
     let points = ease((seconds - OPENING) / (POINTS - OPENING));
     let lerp = |a: f32, b: f32| a + (b - a) * opening;
+    // The board's body in the drawing's own space (TS5pC) and the stick's
+    // body as `fire_tv` draws it: one scale maps the first onto the second.
+    let (bx, by, bw, bh) = (60.5, 85., 310., 103.);
+    let (sx, sy, sw, sh) = (34.5, 175., 143., 50.);
+    let s0 = sw / bw;
+    let scale = lerp(s0, 1.);
+    let ox = lerp(sx - bx * s0, BOARD_X);
+    let oy = lerp(sy - by * s0 + (sh - bh * s0) / 2., 0.);
+    let map = |x: f32, y: f32, w: f32, h: f32| at(ox + x * scale, oy + y * scale, w * scale, h * scale);
     let mut frame = frame;
-    // The board comes out from under the case in the second half.
-    let shown = ((opening - 0.4) / 0.6).clamp(0., 1.);
-    if shown > 0.001 {
-        frame = frame.child(at(BOARD_X, 0., 431., 400.).opacity(shown).child(img("device/firetv-board.svg").size_full()));
+    // The stick as the screen before had it, its remote and cable fading.
+    if opening < 0.999 {
+        frame = frame.child(at(0., 0., WIDTH, HEIGHT).opacity(1. - opening).child(fire_tv(p, div().relative().w(px(WIDTH)).h(px(HEIGHT)), &shadows)));
     }
+    frame = frame.child(map(0., 0., 431., 400.).opacity(ease(opening * 1.6)).child(img("device/firetv-board.svg").size_full()));
     if points > 0.001 {
         frame = frame.child(at(BOARD_X, 0., 431., 400.).opacity(points).child(img("device/firetv-points.svg").size_full()));
     }
-    // The case: from the closed stick (its plug and body, as plugged in) to
-    // the board's outline, fading as it lifts off.
-    let case = 1. - opening;
+    // The case over the board, dissolving as it grows.
+    let case = 1. - ease(opening * 1.25);
     if case > 0.001 {
-        // Closed (OfxmA's first frame) and the board's own (TS5pC), in the frame.
-        let (plug, body) = ((65., 188., 17., 24.), (81.5, 175., 143., 50.));
-        let (board_plug, board_body) = ((10.634 + BOARD_X, 107.44, 66.49, 62.33), (60.5 + BOARD_X, 85., 310., 103.));
-        let part = |from: (f32, f32, f32, f32), to: (f32, f32, f32, f32), radius: f32| {
-            at(lerp(from.0, to.0), lerp(from.1, to.1), lerp(from.2, to.2), lerp(from.3, to.3)).bg(c(0x1f2230)).rounded(px(radius)).border_1().border_color(c(0x414868)).opacity(case)
-        };
-        frame = frame.child(part(plug, board_plug, 2.)).child(part(body, board_body, lerp(12., 20.)));
+        let line = p.body_line;
+        let radius = 12. / s0 + (6. - 12. / s0) * opening;
+        frame = frame
+            .child(map(10.634, 107.44, 66.49, 62.33).bg(c(0x1f2230)).rounded(px(2. * scale / s0)).border_1().border_color(line).opacity(case))
+            .child(map(bx, by, bw, bh).bg(c(0x1f2230)).rounded(px(radius * scale)).border_1().border_color(line).opacity(case));
     }
     frame
 }
@@ -443,7 +457,7 @@ fn board(frame: Div, seconds: f32) -> Div {
 /// cable going down, and the remote beside it. No screen and no glyph: its
 /// states are its outlines (`p`: red for an error) and the waves while
 /// waiting (Device states · Fire TV Stick, TEMnv).
-fn fire_tv(p: &Paint, frame: Div, shadows: impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
+fn fire_tv(p: &Paint, frame: Div, shadows: &impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
     let line = p.body_line;
     // The cable and the plug in the stick's port, then the stick over them.
     let mut frame = frame

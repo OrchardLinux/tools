@@ -176,37 +176,62 @@ fn env_layout(omarchy_gb: u32) -> Layout {
 /// orchard's list as the demo has it: Omarchy A and Minimal Alpine;
 /// ORCHARD_DEMO_SYSTEMS=N: the first N of fifteen, to see the list scroll.
 /// Fedora Remix has no 32-bit version, as orchard's list says.
+/// orchard's list of systems as the demo has it, offline: a copy of
+/// orchard's distributions.toml (its systems, their order, channels and
+/// architectures; edge is Omarchy A's first channel, so the one it starts
+/// with). Keep it in step with that file. ORCHARD_DEMO_SYSTEMS=N above its
+/// length adds made-up systems after it, for a long list.
+const DEMO_LIST: &str = r#"schema = 1
+
+[[distribution]]
+id = "omarchy-a"
+name = "Omarchy A"
+repository = "OrchardLinux/omarchy-a"
+channels = [{ name = "edge", orchard = "dev" }, { name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "alpine"
+formerly = ["minimal-linux"]
+name = "Minimal Alpine"
+repository = "OrchardLinux/alpine"
+channels = [{ name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "debian"
+name = "Debian"
+repository = "OrchardLinux/debian"
+channels = [{ name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "archlinuxarm"
+name = "Arch Linux ARM"
+repository = "OrchardLinux/archlinuxarm"
+channels = [{ name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "fedora"
+name = "Fedora Remix"
+repository = "OrchardLinux/fedora"
+channels = [{ name = "stable", orchard = "dev" }]
+architectures = ["aarch64"]
+unavailable = { armv7 = "Fedora has no 32-bit ARM version." }
+"#;
+
 fn demo_systems() -> Vec<crate::distributions::Distribution> {
-    let names = [
-        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Alpine"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora Remix"), ("debian", "Debian"),
-        ("nixos", "NixOS"), ("archlinuxarm", "Arch Linux ARM"), ("alpine", "Alpine Linux"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"),
-        ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro"), ("omaphone", "Omaphone"), ("omdroid", "Omdroid"),
-    ];
-    let n: usize = std::env::var("ORCHARD_DEMO_SYSTEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, names.len());
+    let mut list = crate::distributions::parse(DEMO_LIST).expect("the demo's copy of orchard's list parses");
     let wordmark = include_str!("../../../packaging/omarchy-a-wordmark.svg");
-    names[..n]
-        .iter()
-        .enumerate()
-        .map(|(i, (id, name))| crate::distributions::Distribution {
-            system: orchard_flow::System {
-                id: (*id).into(),
-                name: (*name).into(),
-                channels: {
-                    let offer = |channel| orchard_flow::Offer { channel, orchard: orchard_flow::Orchard::Dev };
-                    // As orchard's distributions.toml lists Omarchy A: edge first (the default), then stable.
-                    if i == 0 { vec![offer(orchard_flow::Channel::Edge), offer(orchard_flow::Channel::Stable)] } else { vec![offer(orchard_flow::Channel::Stable)] }
-                },
-                formerly: Vec::new(),
-                unavailable: orchard_flow::Unavailable {
-                    aarch64: None,
-                    armv7: (*id == "fedora").then(|| "Fedora has no 32-bit ARM version.".to_owned()),
-                },
-            },
-            repository: format!("OrchardLinux/{id}"),
-            tags: None,
-            wordmark: (i == 0).then(|| wordmark.trim().to_owned()),
-        })
-        .collect()
+    list[0].wordmark = Some(wordmark.trim().to_owned());
+    let made_up = [("postmarketos", "postmarketOS"), ("nixos", "NixOS"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"), ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro")];
+    let n: usize = std::env::var("ORCHARD_DEMO_SYSTEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(list.len()).clamp(1, list.len() + made_up.len());
+    for (id, name) in made_up.iter().take(n.saturating_sub(list.len())) {
+        let mut extra = list[2].clone();
+        extra.system.id = (*id).into();
+        extra.system.name = (*name).into();
+        extra.repository = format!("OrchardLinux/{id}");
+        list.push(extra);
+    }
+    list.truncate(n);
+    list
 }
 
 /// Runs the flow against the script until the receiver closes.
@@ -501,3 +526,23 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
     }
 }
 
+
+#[cfg(test)]
+mod list_tests {
+    /// The demo's offline list is orchard's: the same systems in the same
+    /// order, with the same channels (Omarchy A starting on edge) and the
+    /// same architectures. Read from the orchard checkout ORCHARD_TEST_DATA
+    /// names, as the other data tests do.
+    #[test]
+    fn the_demo_lists_what_orchard_lists() {
+        let Ok(data) = std::env::var("ORCHARD_TEST_DATA") else {
+            eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+            return;
+        };
+        let real = crate::distributions::parse(&std::fs::read_to_string(std::path::Path::new(&data).join("distributions.toml")).unwrap()).unwrap();
+        let demo = crate::distributions::parse(super::DEMO_LIST).unwrap();
+        let shape = |l: &[crate::distributions::Distribution]| l.iter().map(|d| (d.system.clone(), d.repository.clone(), d.tags.clone())).collect::<Vec<_>>();
+        assert_eq!(shape(&demo), shape(&real));
+        assert_eq!(super::demo_systems()[0].system.pick(None), orchard_flow::Channel::Edge);
+    }
+}
