@@ -1111,7 +1111,6 @@ pub fn run(
             ecid: u64::from_str_radix(&device.id.0, 16).unwrap_or(0),
             disk_file: false,
             whole_emmc: add_on_keys(executor, device)?,
-            splash: crate::chain::splash(executor, &device.board),
         },
     )?;
     let (initramfs, bootargs) = install_env::install_parts(&files, &add_on);

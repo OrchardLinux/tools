@@ -62,29 +62,6 @@ pub struct Device {
     /// which the add-on lets in as root (`install/authorized_keys`), and
     /// `orchard-emmc`, which carries the eMMC's boot areas and RPMB.
     pub whole_emmc: Option<String>,
-    /// The system's picture as orchard's splash (`OSPL`, [`splash_of`]):
-    /// `etc/orchard/splash`, which orchard's initrd paints on a screen no
-    /// boot loader painted (docs/boot-contract.md, Splash), as on the
-    /// installed system's boots. A board whose loader painted one (m1n1)
-    /// keeps that.
-    pub splash: Option<Vec<u8>>,
-}
-
-/// A release's logo as orchard's splash: an `OSPL` splash as it is, the
-/// 256 px picture of an m1n1 logo (`m1n1_logo_256128`: its pixels are the
-/// splash's b, g, r, 0) behind the splash's header. None for anything else.
-pub fn splash_of(logo: &[u8]) -> Option<Vec<u8>> {
-    const M1N1: &[u8] = b"m1n1_logo_256128";
-    if logo.starts_with(b"OSPL") && logo.len() >= 12 {
-        let dim = |at: usize| u32::from_le_bytes(logo[at..at + 4].try_into().unwrap()) as usize;
-        return (logo.len() == 12 + dim(4) * dim(8) * 4).then(|| logo.to_vec());
-    }
-    let picture = logo.strip_prefix(M1N1).filter(|rest| rest.len() == 4 * (256 * 256 + 128 * 128))?;
-    let mut splash = b"OSPL".to_vec();
-    splash.extend(256u32.to_le_bytes());
-    splash.extend(256u32.to_le_bytes());
-    splash.extend(&picture[..4 * 256 * 256]);
-    Some(splash)
 }
 
 fn gunzip(gz: &[u8], what: &str) -> Result<Vec<u8>> {
@@ -187,10 +164,6 @@ pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
     }
     if let Some(keys) = &device.whole_emmc {
         nodes.push(Node::File { path: "install/authorized_keys", mode: 0o600, data: keys.as_bytes() });
-    }
-    if let Some(splash) = &device.splash {
-        nodes.push(Node::Directory { path: "etc/orchard", mode: 0o755 });
-        nodes.push(Node::File { path: "etc/orchard/splash", mode: 0o644, data: splash });
     }
     Ok(cpio::write_nodes(&nodes)?)
 }
@@ -354,7 +327,7 @@ mod tests {
     }
 
     fn device() -> Device {
-        Device { ecid: 0x0011_2233_4455_6677, disk_file: false, whole_emmc: None, splash: None }
+        Device { ecid: 0x0011_2233_4455_6677, disk_file: false, whole_emmc: None }
     }
 
     #[test]
@@ -441,24 +414,6 @@ mod tests {
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &b"X"[..])).collect();
         let text = String::from_utf8_lossy(&add_on(&targz(&files), &disk).unwrap()).into_owned();
         assert!(text.contains("install/orchard-disk-usb") && text.contains("install/disk"), "{text}");
-    }
-
-    #[test]
-    fn the_systems_picture_goes_in_as_orchards_splash() {
-        let mut logo = b"m1n1_logo_256128".to_vec();
-        logo.extend((0..4 * (256 * 256 + 128 * 128)).map(|i| (i % 251) as u8));
-        let splash = splash_of(&logo).unwrap();
-        assert_eq!(&splash[..12], &[b"OSPL".as_slice(), &256u32.to_le_bytes(), &256u32.to_le_bytes()].concat()[..]);
-        assert_eq!(&splash[12..], &logo[16..16 + 4 * 256 * 256]);
-        assert_eq!(splash_of(&splash).as_deref(), Some(&splash[..]), "a splash as it is");
-        assert_eq!(splash_of(b"PNG..."), None);
-        assert_eq!(splash_of(&splash[..100]), None, "short");
-        let names = ["run", "udhcpd.conf", "orchard-write", "dropbear", "resize2fs", "tune2fs", "orchard-install-usb", "install_device.py", "boot-entries"];
-        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &b"X"[..])).collect();
-        let with = String::from_utf8_lossy(&add_on(&targz(&files), &Device { splash: Some(splash.clone()), ..device() }).unwrap()).into_owned();
-        assert!(with.contains("etc/orchard/splash") && with.contains("OSPL"), "in the add-on");
-        let without = String::from_utf8_lossy(&add_on(&targz(&files), &device()).unwrap()).into_owned();
-        assert!(!without.contains("etc/orchard/splash"));
     }
 
     #[test]

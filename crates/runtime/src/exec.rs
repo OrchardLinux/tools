@@ -923,11 +923,6 @@ impl Executor {
         read().unwrap_or(false)
     }
 
-    /// The release of one architecture (`arm`: the 32-bit one).
-    pub fn release_of(&self, arm: bool) -> Result<Release> {
-        self.load_release(arm)
-    }
-
     fn load_release(&self, arm: bool) -> Result<Release> {
         let mut slot = if arm { &self.release_arm } else { &self.release }.lock().expect("release lock");
         if let Some(rel) = slot.as_ref() {
