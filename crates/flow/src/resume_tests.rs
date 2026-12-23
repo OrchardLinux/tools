@@ -20,10 +20,10 @@ fn ipad(version: &str) -> Device {
         whole_device: false,
         routes: Routes {
             access: vec![
-                Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
-                Access { helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] },
-                Access { helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
-                Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
+                Access { named: false, helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+                Access { named: false, helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] },
+                Access { named: false, helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
+                Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
             ],
             boot: vec![Start::Palera1n, Start::Checkra1n, Start::Ibss],
             kdfu: false,
@@ -37,7 +37,7 @@ fn a12() -> Device {
     Device {
         id: DeviceId("0x9C9C".into()),
         board: "j171".into(),
-        routes: Routes { access: vec![Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] }], boot: vec![Start::Ibss], kdfu: false },
+        routes: Routes { access: vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] }], boot: vec![Start::Ibss], kdfu: false },
         ..ipad("16.5")
     }
 }

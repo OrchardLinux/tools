@@ -37,10 +37,12 @@ pub struct AccessFlags {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The access route, the way the app gets into iPadOS (palera1n, ...);
-    /// palera1n when none is named. ramdisk (experimental) puts no app on
-    /// the device: iOS is resized from Apple's restore system, without
-    /// starting it (A7 to A11, iOS 12 or later)
+    /// The access route (ramdisk, palera1n, checkra1n, dopamine, amethyst).
+    /// With none named, the connected device's own: ramdisk on A7 to A10X
+    /// with iOS 12 or later, which puts no app on the device (iOS is resized
+    /// from Apple's restore system, without starting it); in a terminal the
+    /// routes that fit are offered. The others put the Resize APFS app into
+    /// iOS
     #[arg(long, value_name = "ROUTE")]
     access: Option<String>,
     #[command(flatten)]
@@ -108,7 +110,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         orchard_cache::runlog::shown("shown", message);
     };
     let short = [(args.short.palera1n, "palera1n"), (args.short.checkra1n, "checkra1n"), (args.short.dopamine, "dopamine"), (args.short.amethyst, "amethyst"), (args.short.ramdisk, "ramdisk")];
-    let route = args.access.as_deref().or(short.into_iter().find_map(|(set, name)| set.then_some(name))).unwrap_or("palera1n");
+    let named = args.access.as_deref().or(short.into_iter().find_map(|(set, name)| set.then_some(name)));
 
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
@@ -121,6 +123,11 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             return Err(Error::new(Code::Unsupported, said));
         }
     }
+    // No route named: the connected device's own, asked for where several fit.
+    let route = match named {
+        Some(route) => route,
+        None => choose_route(&catalog, &say)?,
+    };
     if route == "ramdisk" {
         return ramdisk(global, args, &catalog, &say, started);
     }
@@ -151,7 +158,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let app = orchard_runtime::resize_app::latest(&executor)?;
     let overlay = match route {
         "palera1n" => {
-            say(&format!("Resize APFS {}: preparing iPadOS", app.version));
+            say(&format!("Resize APFS {}: {}", app.version, orchard_flow::for_device("preparing iPadOS")));
             Some(app.overlay(&executor)?)
         }
         _ => None,
@@ -166,7 +173,16 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if route == "amethyst" {
         return amethyst(&executor, &app, args, &global.selector(None), &say, started);
     }
-    let found = super::run::find(global, Duration::from_secs(args.wait))?;
+    // Chosen here for a device that may still run iOS: the person gets the
+    // time to put it into DFU mode, as on the ramdisk route.
+    let wait = match named {
+        None if args.wait == 0 && !listed.iter().any(|d| d.mode == Mode::Dfu) => {
+            say("Put it into DFU mode now");
+            600
+        }
+        _ => args.wait,
+    };
+    let found = super::run::find(global, Duration::from_secs(wait))?;
     // DFU mode names its board: one whose system takes all of it is refused
     // before the session starts.
     if let Some(said) = orchard_runtime::identify(&catalog, &found).and_then(|seen| whole_device_refusal(std::slice::from_ref(&seen.device), system())) {
@@ -187,9 +203,11 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         a11_passcode_question(None)?;
     }
     say(&format!("{} at {}", seen.device.name, session.device().location));
+    // From here on the lines name the device's own system (iOS on an iPhone).
+    orchard_flow::set_device_model(seen.device.model);
 
     if let Some(overlay) = &overlay {
-        say("Starting iPadOS with Resize APFS");
+        say(orchard_flow::for_device("Starting iPadOS with Resize APFS"));
         orchard_runtime::chain::boot_ipados_with(&executor, &mut session, overlay)?;
         session.wait_for(Mode::Normal, Duration::from_secs(args.timeout))?;
         return Ok(Started { board: board.name, route: route.to_owned(), version: app.version, seconds: started.elapsed().as_secs_f64(), removed: false }.into());
@@ -236,6 +254,105 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     Ok(Started { board: board.name, route: route.to_owned(), version: app.version, seconds: started.elapsed().as_secs_f64(), removed: true }.into())
 }
 
+/// The device a resize with no route named works on, as far as it tells:
+/// the one running iOS, with its version and whether a passcode is set, else
+/// the one in DFU or recovery mode, whose iOS is not known.
+fn connected(catalog: &Catalog) -> Option<orchard_flow::Device> {
+    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
+    let running = orchard_runtime::usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).find_map(|d| {
+        let told = orchard_runtime::lockdown::ask(socket, &d.udid).ok()?;
+        let board = catalog.board_for_product(told.product.as_deref()?).ok()?;
+        let mut device = orchard_runtime::describe(catalog, &board, told.ecid.as_deref().unwrap_or_default());
+        if let Some(version) = told.version.as_deref().and_then(orchard_flow::Version::parse) {
+            device.os = orchard_flow::OsVersion::Exact(version);
+        }
+        device.passcode = told.password_protected;
+        Some(device)
+    });
+    running.or_else(|| {
+        orchard_usb::list()
+            .unwrap_or_default()
+            .iter()
+            .filter(|d| matches!(d.mode, Mode::Dfu | Mode::Recovery))
+            .find_map(|d| orchard_runtime::identify(catalog, d))
+            .map(|seen| seen.device)
+            .filter(|device| !device.board.is_empty())
+    })
+}
+
+/// A route's name in the question, and what `--access` takes.
+fn route_names(helper: orchard_flow::Helper) -> (&'static str, &'static str) {
+    use orchard_flow::Helper;
+    match helper {
+        Helper::Ramdisk => ("Ramdisk", "ramdisk"),
+        Helper::Palera1n => ("palera1n", "palera1n"),
+        Helper::Checkra1n => ("checkra1n", "checkra1n"),
+        Helper::Dopamine => ("Dopamine", "dopamine"),
+        Helper::Amethyst => ("Amethyst", "amethyst"),
+    }
+}
+
+/// The routes that can resize `device`, the one taken by default first
+/// (the installer's own rule, `rules::default_helper`), the others in the
+/// data's order. On the A11 the ramdisk route is among them though the data
+/// doesn't list it there: it asks about the passcode before it starts.
+fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
+    use orchard_flow::rules::{self, Fit};
+    use orchard_flow::Helper;
+    let mut fitting: Vec<Helper> = device.routes.access.iter().map(|a| a.helper).filter(|h| rules::helper_fit(device, *h) != Fit::No).collect();
+    if device.a11 && !fitting.contains(&Helper::Ramdisk) {
+        fitting.push(Helper::Ramdisk);
+    }
+    if let Some(default) = rules::default_helper(device).filter(|d| fitting.contains(d)) {
+        fitting.retain(|h| *h != default);
+        fitting.insert(0, default);
+    }
+    fitting
+}
+
+/// The access route for a resize that names none: the connected device's
+/// default, or in a terminal the one chosen among those that fit it.
+fn choose_route(catalog: &Catalog, say: &dyn Fn(&str)) -> Result<&'static str> {
+    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
+    // A ramdisk of ours still running from an earlier run: that run goes on.
+    if orchard_runtime::usbmux::devices(socket).unwrap_or_default().iter().any(|d| d.usb && orchard_runtime::ramdisk_access::status(socket, &d.udid).is_ok()) {
+        return Ok("ramdisk");
+    }
+    let device = connected(catalog).ok_or_else(|| {
+        Error::new(Code::NotFound, "no iPhone or iPad is connected").hint("connect it by USB, running iOS or in DFU mode, and run this again")
+    })?;
+    orchard_flow::set_device_model(device.model);
+    let choices = route_choices(&device);
+    let Some(first) = choices.first() else {
+        return Err(Error::new(Code::Unsupported, format!("nothing resizes this {} with the iOS it runs", device.name)));
+    };
+    if choices.len() == 1 || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        say(&format!("{}: access by {}", device.name, route_names(*first).0));
+        return Ok(route_names(*first).1);
+    }
+    use super::term::{s, Term, FG, MUTED, TITLE};
+    let mut term = Term::new(None);
+    term.line(vec![s(format!("How should Resize APFS get access to this {}?", device.name), TITLE)]);
+    let rows: Vec<Vec<super::term::Span>> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let mut row = vec![s(route_names(*h).0, FG)];
+            if i == 0 {
+                row.push(s(" (recommended)", MUTED));
+            }
+            row
+        })
+        .collect();
+    match term.pick(&rows, 0, "↑ ↓ choose · Enter continue · Esc leave") {
+        Some(index) => {
+            orchard_cache::runlog::shown("shown", &format!("{}: access by {}", device.name, route_names(choices[index]).0));
+            Ok(route_names(choices[index]).1)
+        }
+        None => Err(Error::new(Code::Refused, "nothing was changed")),
+    }
+}
+
 #[derive(Serialize)]
 struct Started {
     board: String,
@@ -256,8 +373,8 @@ impl Report for Started {
             return format!("iOS on {} was resized from Apple's restore ramdisk ({:.0} s) and is starting again.\n", self.board, self.seconds).into_bytes();
         }
         format!(
-            "iPadOS is starting on {} with Resize APFS {} ({}, {:.0} s)\nUnlock the device: Resize APFS appears on the Home Screen within a minute.\n",
-            self.board, self.version, self.route, self.seconds
+            "{} is starting on {} with Resize APFS {} ({}, {:.0} s)\nUnlock the device: Resize APFS appears on the Home Screen within a minute.\n",
+            orchard_flow::device_os(), self.board, self.version, self.route, self.seconds
         )
         .into_bytes()
     }
@@ -751,6 +868,50 @@ fn guard_interrupt() {
     INTERRUPTS.store(0, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+    }
+}
+
+#[cfg(test)]
+mod route_choice_tests {
+    use super::{route_choices, route_names};
+    use orchard_flow::{Access, Device, DeviceId, Helper, Model, OsVersion, Routes, Sequence, Start, Support, Version};
+
+    fn v(text: &str) -> Version {
+        Version::parse(text).unwrap()
+    }
+
+    /// The access routes as routes.toml gives them to a chip that has them
+    /// all but the ramdisk, which `ramdisk` adds first.
+    fn device(os: &str, a11: bool, ramdisk: bool) -> Device {
+        let mut access = vec![
+            Access { named: false, helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+            Access { named: false, helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] },
+            Access { named: false, helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
+            Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
+        ];
+        if ramdisk {
+            access.insert(0, Access { named: false, helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] });
+        }
+        Device { id: DeviceId("e".into()), board: "x".into(), name: "X".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Exact(v(os)), routes: Routes { access, boot: vec![Start::Ibss], kdfu: false }, arm: false, a11, passcode: None, whole_device: false }
+    }
+
+    fn names(device: &Device) -> Vec<&'static str> {
+        route_choices(device).into_iter().map(|h| route_names(h).1).collect()
+    }
+
+    #[test]
+    fn the_ramdisk_route_is_offered_first_where_the_data_puts_it_first() {
+        assert_eq!(names(&device("17.7.11", false, true)), ["ramdisk", "palera1n", "dopamine"]);
+        assert_eq!(names(&device("12.5.8", false, true)), ["ramdisk", "amethyst", "checkra1n"]);
+        // Board data from before: the routes it has, its default first.
+        assert_eq!(names(&device("17.7.11", false, false)), ["palera1n", "dopamine"]);
+    }
+
+    #[test]
+    fn on_the_a11_dopamine_goes_first_and_the_ramdisk_route_is_offered_last() {
+        assert_eq!(names(&device("16.7.16", true, false)), ["dopamine", "palera1n", "ramdisk"]);
+        // Where Dopamine doesn't take the version.
+        assert_eq!(names(&device("26.2", true, false)), ["palera1n", "ramdisk"]);
     }
 }
 

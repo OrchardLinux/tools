@@ -213,15 +213,16 @@ pub fn helper_fit(device: &Device, helper: Helper) -> Fit {
 }
 
 /// The helper taken when none is chosen: the first that fits, in the data's
-/// order; else the first that may. On A11 with a passcode set, Dopamine is
-/// preferred over palera1n when it fits, because Dopamine keeps the passcode
-/// while palera1n has no SEP exploit on A11 (tools#129).
+/// order; else the first that may. A route the data marks as taken only by
+/// name (routes.toml: `named`) is never among them. On the A11, Dopamine goes
+/// first where it fits: it works whatever the phone's passcode history, while
+/// palera1n and the ramdisk route work there only if no passcode was set
+/// since the last restore, which the phone doesn't tell (tools#129).
 pub fn default_helper(device: &Device) -> Option<Helper> {
-    if device.a11 && device.passcode == Some(true) && helper_fit(device, Helper::Dopamine) == Fit::Yes {
+    if device.a11 && helper_fit(device, Helper::Dopamine) == Fit::Yes {
         return Some(Helper::Dopamine);
     }
-    // The ramdisk route is taken only when named (routes.toml: `named`).
-    let fits = |want: Fit| device.routes.access.iter().find(|a| a.helper != Helper::Ramdisk && a.fit(device.os) == want).map(|a| a.helper);
+    let fits = |want: Fit| device.routes.access.iter().find(|a| !a.named && a.fit(device.os) == want).map(|a| a.helper);
     fits(Fit::Yes).or_else(|| fits(Fit::Later))
 }
 

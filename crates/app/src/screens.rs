@@ -1089,7 +1089,7 @@ fn options_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
                 Some(Helper::Dopamine) => format!("Jailbreaks your {name} without a restart."),
                 // tools#115: the device restarts once on Amethyst's first run.
                 Some(Helper::Amethyst) => format!("Jailbreaks your {name} without DFU mode. Your {name} restarts once."),
-                Some(Helper::Ramdisk) => format!("Restarts your {name} via DFU mode into Apple's restore system, without a jailbreak. Experimental."),
+                Some(Helper::Ramdisk) => format!("Restarts your {name} via DFU mode into Apple's restore system, without a jailbreak."),
                 Some(_) => format!("Restarts your {name} via DFU mode into a temporary jailbreak."),
                 None => String::new(),
             };

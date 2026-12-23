@@ -98,9 +98,10 @@ pub struct InstallArgs {
     /// ORCHARD_BUSY_CPU=1)
     #[arg(long)]
     pub busy_cpu: bool,
-    /// How iPadOS is entered to resize it (palera1n, checkra1n, dopamine,
-    /// amethyst), or ramdisk: resized from Apple's restore system without
-    /// starting it (experimental); otherwise the first that fits the device
+    /// How iPadOS is resized: ramdisk (from Apple's restore system, without
+    /// starting it), or entered by palera1n, checkra1n, dopamine or
+    /// amethyst; with none named, the first that fits the device (ramdisk
+    /// on A7 to A10X with iOS 12 or later)
     #[arg(long, value_name = "ROUTE", value_parser = ACCESS_ROUTES)]
     pub access: Option<String>,
     #[command(flatten)]
@@ -3311,7 +3312,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         }
                         // --access names a helper this device doesn't take.
                         if let Some(wanted) = flow.options.helper.filter(|h| orchard_flow::rules::helper_fit(device, *h) == orchard_flow::rules::Fit::No) {
-                            // The ramdisk route is only ever taken by name: never replaced by another.
+                            // Named, the ramdisk route is never replaced by another.
                             if wanted == orchard_flow::Helper::Ramdisk {
                                 out.fail(format!("The ramdisk route isn't available for this {}.", kind_of(device)));
                                 return ExitCode::FAILURE;
@@ -5573,8 +5574,8 @@ channels = [{ name = "stable" }]
             os: OsVersion::Exact(v("16.7.10")),
             routes: Routes {
                 access: vec![
-                    Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
-                    Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
+                    Access { named: false, helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+                    Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1")))] },
                 ],
                 boot: vec![Start::Ibss, Start::Palera1n],
                 kdfu: false,

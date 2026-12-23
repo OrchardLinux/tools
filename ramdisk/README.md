@@ -1,10 +1,11 @@
-# The ramdisk route (experimental)
+# The ramdisk route
 
 Shrinks iOS without starting it: Apple's restore ramdisk of the installed
 iOS is started from DFU mode with a program of ours in it, which answers
 the installer's split requests there. Nothing is restored or updated.
 
-Taken only when named. Not released; expect it to fail in new ways.
+The route taken when none is named on A7 to A10X with iOS 12 or later
+(orchard's `routes.toml`); on the A11 only when named.
 
 ## Where it stands
 

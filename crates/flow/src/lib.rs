@@ -170,6 +170,8 @@ pub enum Start {
 /// ends included; an open end is None.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Access {
+    /// Taken on this chip only when asked for by name (routes.toml: `named`).
+    pub named: bool,
     pub helper: Helper,
     pub versions: Vec<(Version, Option<Version>)>,
 }

@@ -4,11 +4,26 @@
 orchard resize
 ```
 
-gets **Resize APFS** onto the iPad or iPhone in DFU mode and running. Resize
-APFS is the app that shrinks iPadOS to make room for Linux, and grows it
-back; it shows the storage and asks before it changes anything. The person
-does the rest in the app, on the device. Nothing is installed for good: the
-app is gone after the next restart.
+shrinks iOS or iPadOS on the connected iPad or iPhone to make room for
+Linux, by the access route that fits the device. In a terminal it asks which,
+where several fit:
+
+```
+How should Resize APFS get access to this iPad 6?
+> Ramdisk (recommended)
+  palera1n
+  Dopamine
+```
+
+On A7 to A10X devices with iOS 12 or later the first is the
+[ramdisk route](#without-starting-ios-ramdisk): the computer does the resize
+from Apple's restore system, and no app is put on the device.
+
+By the other routes it gets **Resize APFS** onto the device and running.
+Resize APFS is the app that shrinks iPadOS and grows it back; it shows the
+storage and asks before it changes anything. The person does the rest in the
+app, on the device. Nothing is installed for good: the app is gone after the
+next restart.
 
 1. The newest release of
    [OrchardLinux/resize-apfs](https://github.com/OrchardLinux/resize-apfs)
@@ -35,8 +50,13 @@ and the iOS version it runs, by `routes.toml` in the board data.
 | `amethyst` | the same without DFU mode, for iOS 12 and 13 | every device, iOS 12.0 to 13.7 |
 
 `--access ROUTE` names one; `--palera1n`, `--checkra1n`, `--dopamine`,
-`--amethyst` and `--ramdisk` are its short forms. palera1n is taken when
-none is named.
+`--amethyst` and `--ramdisk` are its short forms. With none named, the
+command looks at the connected device (running iOS, or in DFU or recovery
+mode) and offers the routes that fit it, the installer's own choice first;
+Enter takes that one, and without a terminal it is taken without asking.
+That choice is the [ramdisk route](#without-starting-ios-ramdisk) on A7 to
+A10X with iOS 12 or later, Dopamine on the A11 where it takes the iOS
+version, and otherwise the first route of the table that fits.
 
 A device that is **jailbroken already** needs none of them, and no computer:
 its package manager installs Resize APFS ([Already jailbroken](#already-jailbroken)).
@@ -135,11 +155,12 @@ the installer app ([install.md](install.md)).
 
 ## Without starting iOS: ramdisk
 
-Experimental. `orchard resize --ramdisk` (or `--access ramdisk`) puts no app on the device: it starts
+`orchard resize --ramdisk` (or `--access ramdisk`) puts no app on the device: it starts
 Apple's own restore system from DFU mode with a program of ours in it, and
 the computer does the resize, as `install --split` does. Nothing is restored
 or updated, and no jailbreak is used. For A7 to A11 devices with iOS 12 or
-later; the route is taken only when named.
+later. On A7 to A10X it is the route taken when none is named; on the A11
+only when named.
 
 A7 (iPad Air, iPad mini 2 and 3, iPhone 5s): checkra1n starts Apple's restore
 system there, through Pongo, also where the device's own boot route is

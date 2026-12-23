@@ -82,10 +82,10 @@ fn ipad6() -> Device {
         whole_device: false,
         routes: Routes {
             access: vec![
-                Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },
-                Access { helper: Helper::Amethyst, versions: vec![(Version(12, 0, 0), Some(Version(13, 7, 0)))] },
-                Access { helper: Helper::Checkra1n, versions: vec![(Version(12, 0, 0), Some(Version(14, 8, 1)))] },
-                Access { helper: Helper::Dopamine, versions: vec![(Version(15, 0, 0), Some(Version(18, 7, 1))), (Version(26, 0, 0), Some(Version(26, 0, 1)))] },
+                Access { named: false, helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },
+                Access { named: false, helper: Helper::Amethyst, versions: vec![(Version(12, 0, 0), Some(Version(13, 7, 0)))] },
+                Access { named: false, helper: Helper::Checkra1n, versions: vec![(Version(12, 0, 0), Some(Version(14, 8, 1)))] },
+                Access { named: false, helper: Helper::Dopamine, versions: vec![(Version(15, 0, 0), Some(Version(18, 7, 1))), (Version(26, 0, 0), Some(Version(26, 0, 1)))] },
             ],
             boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
             kdfu: false,
