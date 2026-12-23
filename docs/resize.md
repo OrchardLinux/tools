@@ -141,6 +141,10 @@ the computer does the resize, as `install --split` does. Nothing is restored
 or updated, and no jailbreak is used. For A7 to A11 devices with iOS 12 or
 later; the route is taken only when named.
 
+A7 (iPad Air, iPad mini 2 and 3, iPhone 5s): checkra1n starts Apple's restore
+system there, through Pongo, also where the device's own boot route is
+another. Run on one iPad Air from a Mac; not from Linux yet.
+
 A11 (iPhone 8, 8 Plus, X): it works only if no passcode was set since the
 phone was last restored, the condition palera1n has there too. A passcode
 set right now is refused; whether one was set before can't be read off the
