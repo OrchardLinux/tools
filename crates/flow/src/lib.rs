@@ -1308,9 +1308,11 @@ pub struct Flow {
 /// build and stand in for each other where a system has only one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Channel {
-    #[default]
     Stable,
     Dev,
+    /// Where nothing else was asked for: the newest build. A system that
+    /// has only its latest release still gets that ([`System::pick`]).
+    #[default]
     Edge,
 }
 
