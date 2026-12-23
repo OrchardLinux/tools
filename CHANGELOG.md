@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard resize --ramdisk` and `orchard install --split --ramdisk` go
+  through Pongo on the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s), started
+  by checkra1n: Apple's restore system crashed there before it could resize
+  anything.
 - `orchard run --device tank` starts Linux on a Fire TV Stick (2nd
   generation) from its boot ROM's download mode, in about 15 s and without
   root: the boot ROM is unlocked, Amazon's own preloader (read from Amazon's

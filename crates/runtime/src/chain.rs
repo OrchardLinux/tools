@@ -1057,6 +1057,16 @@ fn start_in_pongo<D: orchard_device::host::Connect>(session: &mut Session<D>, im
 /// Pongo started the Secure Enclave, so the program loads no firmware into it.
 const RAMDISK_BOOT_ARGS: &str = "rd=md0 serial=3 wdt=-1 orchard-sep=up";
 
+/// The A7's, in place of [`RAMDISK_BOOT_ARGS`]:
+///
+/// - `nand-enable-reformat=1`, as Apple's iBoot passes it with a ramdisk:
+///   with the ramdisk as the root, iOS 12's storage driver enables writing
+///   only with it, and otherwise publishes the storage read-only (IOMedia
+///   `Writable` false, j71 on iOS 12.5.8, 2026-12-23).
+/// - No `orchard-sep=up`: Pongo's `sep auto` does nothing on the A7, so the
+///   program loads the device's own Secure Enclave firmware.
+const RAMDISK_BOOT_ARGS_A7: &str = "rd=md0 nand-enable-reformat=1 serial=3 wdt=-1";
+
 /// The boot arguments with the program alone: no `rd=`, so the kernel
 /// patcher keeps palera1n's layout (the installed system volume as the root,
 /// the ramdisk at /cores, /cores/ploosh as the first process). No launchd
@@ -1071,6 +1081,25 @@ const RAMDISK_BOOT_ARGS: &str = "rd=md0 serial=3 wdt=-1 orchard-sep=up";
 /// system's container md0 and the loader finds no Preboot volume (J71b,
 /// 2026-12-05).
 const PROGRAM_BOOT_ARGS: &str = "orchusb=md0 serial=3 wdt=-1 orchard-sep=up";
+
+/// The kernel's boot arguments with Apple's ramdisk as the root.
+fn ramdisk_boot_args(soc: &str) -> &'static str {
+    match soc {
+        "s5l8960x" => RAMDISK_BOOT_ARGS_A7,
+        _ => RAMDISK_BOOT_ARGS,
+    }
+}
+
+/// What starts Pongo for a ramdisk boot: the board's own boot route where it
+/// goes through Pongo, else palera1n, which the A7 is too old for.
+fn pongo_tool(route: &str, soc: &str) -> Tool {
+    match (route, soc) {
+        ("checkra1n", _) => Tool::Checkra1n,
+        ("palera1n", _) => Tool::Palera1n,
+        (_, "s5l8960x") => Tool::Checkra1n,
+        _ => Tool::Palera1n,
+    }
+}
 
 /// What Pongo hands the kernel as its ramdisk.
 pub enum Ramdisk<'a> {
@@ -1128,17 +1157,11 @@ pub fn start_ramdisk(
         orchard_cache::runlog::shown("orchard", &format!("pongo: {message}"));
     };
     let route = executor.boot_route(board)?;
-    let with = match route.name.as_str() {
-        "palera1n" => Tool::Palera1n,
-        "checkra1n" => Tool::Checkra1n,
-        // The board's own start is another (the patched iBSS, the default
-        // where it fits): this boot needs Pongo all the same, and palera1n
-        // is what gets there.
-        _ => Tool::Palera1n,
-    };
     // Everything is made before the device is touched.
     let catalog = orchard_boards::catalog::Catalog::open(&executor.data()?)?;
     let entry = catalog.board(board)?;
+    let soc = catalog.board_chip(&entry)?.soc;
+    let with = pongo_tool(&route.name, &soc);
     let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
     let (ramdisk, boot_args) = match ramdisk {
         Ramdisk::Apple(program, ipsw) => {
@@ -1150,7 +1173,7 @@ pub fn start_ramdisk(
                     orchard_boards::ramdisk::fetch(&store, &entry, plan.firmware())?
                 }
             };
-            (orchard_boards::ramdisk::raw(&fetched, program)?, RAMDISK_BOOT_ARGS)
+            (orchard_boards::ramdisk::raw(&fetched, program)?, ramdisk_boot_args(&soc))
         }
         Ramdisk::Program(program) => (program_image(program)?, PROGRAM_BOOT_ARGS),
     };
@@ -1234,6 +1257,30 @@ mod program_image {
         if let Ok(path) = std::env::var("ORCHARD_WRITE_PROGRAM_IMAGE") {
             std::fs::write(path, &image).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod ramdisk_boot {
+    use super::*;
+
+    #[test]
+    fn the_a7_gets_writable_storage_and_loads_its_own_secure_enclave() {
+        let a7 = ramdisk_boot_args("s5l8960x");
+        assert!(a7.split(' ').any(|arg| arg == "nand-enable-reformat=1"));
+        assert!(!a7.contains("orchard-sep"));
+        assert!(a7.split(' ').any(|arg| arg == "rd=md0"), "the kernel patcher looks for it");
+        for soc in ["t8010", "t8011", "t8015"] {
+            assert_eq!(ramdisk_boot_args(soc), RAMDISK_BOOT_ARGS);
+        }
+    }
+
+    #[test]
+    fn checkra1n_starts_pongo_on_the_a7_and_palera1n_on_the_rest() {
+        assert!(pongo_tool("ibss", "s5l8960x") == Tool::Checkra1n);
+        assert!(pongo_tool("ibss", "t8010") == Tool::Palera1n);
+        assert!(pongo_tool("checkra1n", "t8010") == Tool::Checkra1n);
+        assert!(pongo_tool("palera1n", "t8015") == Tool::Palera1n);
     }
 }
 

@@ -11,7 +11,8 @@ Taken only when named. Not released; expect it to fail in new ways.
 | Chips | Start | State |
 | --- | --- | --- |
 | A10, A10X | through Pongo | The parts ran by hand on an iPad 6 (iPadOS 17.7.11), with a shrink. This code as a whole has not run on a device. |
-| A7 to A9 | patched iBSS and iBEC | Never run. Two things are open: the two-stage start with a ramdisk, and whether the Secure Enclave unlocks the data volume after a start from DFU mode. |
+| A7 | through Pongo (checkra1n) | An iPad Air (iPad4,1, iOS 12.5.8) was resized this way by a test build. Through the patched iBSS and iBEC, Apple's restore kernel panics at launchd (#393). |
+| A8, A9 | patched iBSS and iBEC | Never run. Two things are open: the two-stage start with a ramdisk, and whether the Secure Enclave unlocks the data volume after a start from DFU mode. |
 | A11 | through Pongo | An iPhone 8 (iOS 16.7.16) was resized, with no passcode ever set since its restore. With one set once and removed, the data volume stays locked and iOS comes back unchanged. `orchard resize --ramdisk` asks first. Never started by the patched iBSS: that way one iPhone 8 lost its iOS. |
 | A12 and later | | Not offered. |
 
