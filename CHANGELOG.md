@@ -49,6 +49,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   through Pongo on the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s), started
   by checkra1n: Apple's restore system crashed there before it could resize
   anything.
+- The iPhone 5 GSM (N41) can free the space for an install as the iPhone 5
+  (N42) does: once iOS's Data is shrunk to 3 GiB, the partition ends 3 GiB
+  after its own start. Before, the end was a fixed address that only fits
+  the N42, and on the N41, whose Data starts 240 KiB earlier, it left the
+  partition larger than its filesystem.
 - A Galaxy S5 no longer needs Heimdall: with the phone in Samsung's
   download mode (Volume Down, Home and Power, then Volume Up),
   `orchard install`, `orchard run` and `orchard launch --disk` put lk2nd

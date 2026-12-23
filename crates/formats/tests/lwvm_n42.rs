@@ -171,7 +171,7 @@ fn releasing_datas_tail_frees_the_install_windows() {
     runs.sort();
     assert_eq!(runs, vec![(144, 36), (372, 581)]);
     let data = s.partitions.iter().find(|p| p.number == 2).unwrap();
-    assert_eq!(data.bytes, lwvm::N42_DATA_RELEASED_END - DATA.0);
+    assert_eq!(data.bytes, lwvm::N42_DATA_RELEASED_BYTES);
     // Already released, or any other table: nothing to release.
     assert!(lwvm::n42_released(&released).is_none());
     // Only Data's end, its freed chunks and the CRC change.

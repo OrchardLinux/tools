@@ -127,10 +127,11 @@ pub fn checksum(header: &[u8]) -> u32 {
     crc32fast::hash(&checked)
 }
 
-/// The iPhone 5's (N42) Data end as the 12H321 restore leaves it, and after
-/// iOS's own release of its tail for a Data filesystem shrunk to 3 GiB.
+/// The iPhone 5's (N41, N42) Data end as the 12H321 restore leaves it, and
+/// its size after iOS's own release of its tail for a Data filesystem shrunk
+/// to 3 GiB. Where Data begins differs: the N41's System is 240 KiB smaller.
 pub const N42_DATA_ORIGINAL_END: u64 = 15_854_493_696;
-pub const N42_DATA_RELEASED_END: u64 = 5_605_498_880;
+pub const N42_DATA_RELEASED_BYTES: u64 = 3 << 30;
 
 /// iOS's own LwVM tail release, byte for byte (resize-hfs-n42
 /// `n42_release_header`, Shayne Legault, MIT; what AppleLwVM writes): the
@@ -180,7 +181,7 @@ pub fn n42_released(header: &[u8]) -> Option<Vec<u8>> {
     let s = parse(header, header, None).ok()?;
     let at = DESCRIPTORS + DESCRIPTOR;
     (s.partitions.len() == 2 && le64(header, at + 40) == N42_DATA_ORIGINAL_END && s.chunk_bytes == 16 << 20)
-        .then(|| release_tail(header, N42_DATA_RELEASED_END).ok())
+        .then(|| release_tail(header, le64(header, at + 32) + N42_DATA_RELEASED_BYTES).ok())
         .flatten()
 }
 
