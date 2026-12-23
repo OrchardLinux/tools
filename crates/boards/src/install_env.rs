@@ -108,6 +108,13 @@ pub fn boot_files(layer: &[u8], devicetree: &str) -> Result<BootFiles> {
     Ok(BootFiles { kernel: kernel.unwrap(), initrd: initrd.unwrap(), tree: tree.unwrap(), install_args })
 }
 
+/// Whether the platform layer holds the file `path` (`usr/lib/...`).
+pub fn layer_has(layer: &[u8], path: &str) -> Result<bool> {
+    let tar = gunzip(layer, "the platform layer")?;
+    let archive = tar::read(&tar).context("the platform layer")?;
+    Ok(archive.files.iter().any(|f| f.path.trim_start_matches("./") == path))
+}
+
 /// The add-on initramfs: the install tools under `/install`, with this
 /// device's ECID beside them.
 pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
@@ -365,6 +372,14 @@ mod tests {
         }
         assert!(text.contains("11223344556677\n"), "the ECID without leading zeros, as the hook reads it");
         assert!(!text.contains("install/disk"), "the device's own storage unless asked");
+    }
+
+    #[test]
+    fn says_whether_the_layer_holds_a_file() {
+        let layer = targz(&[("./usr/lib/orchard/android-boot", b"#!/bin/sh\n")]);
+        assert!(layer_has(&layer, "usr/lib/orchard/android-boot").unwrap());
+        assert!(!layer_has(&layer, "usr/lib/orchard/boot-entries").unwrap());
+        assert!(layer_has(b"not gzip", "x").is_err());
     }
 
     #[test]

@@ -198,6 +198,7 @@ pub struct Emmc {
     pub sej: Window,
     pub identity: EmmcIdentity,
     pub root: EmmcRoot,
+    pub boot: EmmcBoot,
 }
 
 /// One maker's update with the boot loader (`lk`, for UBOOT) and the
@@ -255,6 +256,16 @@ pub struct EmmcIdentity {
 pub struct EmmcRoot {
     /// The GPT partition the root goes into.
     pub partition: String,
+}
+
+/// The installed boot: what starts from the eMMC behind the maker's boot
+/// chain (its secure world), unlike the RAM route.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmmcBoot {
+    /// The device tree of the boot and recovery images, without `.dtb`
+    /// (`mt8127-amazon-tank-tz`); the RAM route keeps the board's own.
+    pub dtb: String,
 }
 
 /// A feature from `features.toml`: its key and its label.
@@ -753,6 +764,10 @@ impl Board {
         }
         if data.payload.offset % 512 != 0 || data.payload.size % 512 != 0 || data.payload.size == 0 {
             return Err(Error::new(Code::Format, "the payload's place in boot0 is not whole blocks").context(path.display()));
+        }
+        // A file name, as boot-entries takes it (no path, no `.dtb`).
+        if data.boot.dtb.is_empty() || data.boot.dtb.ends_with(".dtb") || !data.boot.dtb.bytes().all(|b| b.is_ascii_alphanumeric() || b"._,+-".contains(&b)) {
+            return Err(Error::new(Code::Format, "the installed boot's dtb is no device tree name").context(path.display()));
         }
         Ok(data)
     }
@@ -1707,6 +1722,8 @@ wifi_port = "/soc/usb@11270000"
 wifi_compatible = "usb a5c,bd27"
 [root]
 partition = "userdata"
+[boot]
+dtb = "mt8127-amazon-tank-tz"
 "#;
 
     fn emmc_board(text: &str) -> Result<Emmc> {
@@ -1724,6 +1741,7 @@ partition = "userdata"
         assert!(emmc.chain.is_empty());
         assert_eq!((emmc.payload.offset, emmc.sej.base), (0x80000, 0x1000_a000));
         assert_eq!(emmc.root.partition, "userdata");
+        assert_eq!(emmc.boot.dtb, "mt8127-amazon-tank-tz");
         let sha = "ab".repeat(32);
         let one = TANK_EMMC.replace("chain = []\n", "")
             + &format!("[[chain]]\nurl = \"https://e/u.bin\"\nsize = 1\nversion = \"5.2.6.0\"\nlk = \"images/lk.bin\"\nlk_sha256 = \"{sha}\"\ntz = \"images/tz.img\"\ntz_sha256 = \"{sha}\"\n");
@@ -1732,6 +1750,8 @@ partition = "userdata"
         assert_eq!(emmc_board(&TANK_EMMC.replace("offset = 0x80000", "offset = 0x80001")).unwrap_err().code, Code::Format);
         assert_eq!(emmc_board(&TANK_EMMC.replace("schema = 1", "schema = 2")).unwrap_err().code, Code::Format);
         assert_eq!(emmc_board(&(TANK_EMMC.to_owned() + "stray = 1\n")).unwrap_err().code, Code::Format);
+        assert_eq!(emmc_board(&TANK_EMMC.replace("-tz\"", "-tz.dtb\"")).unwrap_err().code, Code::Format);
+        assert_eq!(emmc_board(&TANK_EMMC.replace("mt8127-amazon-tank-tz", "../x")).unwrap_err().code, Code::Format);
     }
 
     #[test]
