@@ -74,7 +74,8 @@ pub fn unit(serial_number: &str) -> String {
 /// After an install that lets this computer sign in: remembers the user for
 /// `orchard shell` and its kin (`private/ssh/user`, and `user-UNIT` where
 /// the unit is known), and forgets the host key kept for that unit, since
-/// the new system made a new one.
+/// the new system made a new one. A system that says no unit id has its
+/// key kept under the shared USB address: that one is forgotten instead.
 pub fn installed(cache: &Path, user: &str, unit: Option<&str>) -> Result<()> {
     let directory = identity(cache)?.with_file_name("");
     let private = |path: PathBuf, text: String| -> Result<()> {
@@ -87,12 +88,16 @@ pub fn installed(cache: &Path, user: &str, unit: Option<&str>) -> Result<()> {
         Ok(())
     };
     private(directory.join("user"), format!("{user}\n"))?;
-    let Some(unit) = unit else { return Ok(()) };
-    private(directory.join(format!("user-{unit}")), format!("{user}\n"))?;
+    let name = match unit {
+        Some(unit) => {
+            private(directory.join(format!("user-{unit}")), format!("{user}\n"))?;
+            format!("orchard-{unit}")
+        }
+        None => crate::ssh_config::ADDRESS.to_owned(),
+    };
     let hosts = directory.join("known_hosts");
     if let Ok(known) = std::fs::read_to_string(&hosts) {
         // Its line starts with the name the key is kept under.
-        let name = format!("orchard-{unit}");
         let kept: String = known
             .lines()
             .filter(|line| line.split([' ', ',']).next() != Some(name.as_str()))
@@ -178,17 +183,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cache);
         let directory = cache.join("private/ssh");
         std::fs::create_dir_all(&directory).unwrap();
-        let known = "orchard-0123456789ab ssh-ed25519 OLD\norchard-ffffffffffff ssh-ed25519 OTHER\n10.0.0.5 ssh-ed25519 NET\n";
+        let known = "orchard-0123456789ab ssh-ed25519 OLD\norchard-ffffffffffff ssh-ed25519 OTHER\n10.0.0.5 ssh-ed25519 NET\n172.16.42.1 ssh-ed25519 BARE\n";
         std::fs::write(directory.join("known_hosts"), known).unwrap();
         installed(&cache, "tablet", Some("0123456789ab")).unwrap();
         assert_eq!(std::fs::read_to_string(directory.join("user")).unwrap(), "tablet\n");
         assert_eq!(std::fs::read_to_string(directory.join("user-0123456789ab")).unwrap(), "tablet\n");
         let left = std::fs::read_to_string(directory.join("known_hosts")).unwrap();
-        assert_eq!(left, "orchard-ffffffffffff ssh-ed25519 OTHER\n10.0.0.5 ssh-ed25519 NET\n");
-        // Without the unit only the last user is remembered, and nothing is forgotten.
+        assert_eq!(left, "orchard-ffffffffffff ssh-ed25519 OTHER\n10.0.0.5 ssh-ed25519 NET\n172.16.42.1 ssh-ed25519 BARE\n");
+        // Without the unit only the last user is remembered, and the key kept
+        // under the shared address goes: the new system made a new one.
         installed(&cache, "other", None).unwrap();
         assert_eq!(std::fs::read_to_string(directory.join("user")).unwrap(), "other\n");
-        assert_eq!(std::fs::read_to_string(directory.join("known_hosts")).unwrap(), left);
+        assert!(!directory.join("user-").exists());
+        assert_eq!(std::fs::read_to_string(directory.join("known_hosts")).unwrap(), "orchard-ffffffffffff ssh-ed25519 OTHER\n10.0.0.5 ssh-ed25519 NET\n");
         std::fs::remove_dir_all(&cache).unwrap();
     }
 

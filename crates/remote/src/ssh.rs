@@ -55,8 +55,11 @@ pub fn system(identity: &Path, hosts: &Path, user: &str, host: &str, alias: Opti
     argv.push(identity.into());
     argv.extend(words(&["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o"]));
     argv.push(known_hosts(hosts));
+    // A unit's key is kept under its own name: a key kept under the shared
+    // address (a device without a unit id) is never looked at for it, not
+    // even as the address's (CheckHostIP).
     if let Some(alias) = alias {
-        argv.extend([OsString::from("-o"), format!("HostKeyAlias={alias}").into()]);
+        argv.extend([OsString::from("-o"), format!("HostKeyAlias={alias}").into(), "-o".into(), "CheckHostIP=no".into()]);
     }
     argv.extend(words(&["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=8"]));
     argv.push(format!("{user}@{host}").into());
@@ -208,7 +211,7 @@ mod tests {
         assert!(!text.contains("HostKeyAlias"), "{text}");
         // On the cable every device has that address: its key goes under its own name.
         let text = line(&system(Path::new("/c/id"), Path::new("/c/hosts"), "tablet", HOST, Some("orchard-0123456789ab")));
-        assert!(text.contains("-o HostKeyAlias=orchard-0123456789ab -o StrictHostKeyChecking=accept-new"), "{text}");
+        assert!(text.contains("-o HostKeyAlias=orchard-0123456789ab -o CheckHostIP=no -o StrictHostKeyChecking=accept-new"), "{text}");
     }
 
     #[test]
