@@ -117,6 +117,18 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The installer takes the Fire TV Stick (2nd generation), in the window and
+  in `orchard install`: "Installing on a Fire TV Stick?" under "Looking for
+  a device…" (`f` in the terminal) shows how to put the stick in download
+  mode (open it, hold its CLK and GND points together with tweezers while
+  plugging it back in), with a drawing of its board where the points light
+  up. Once the stick is in download mode its install system starts at once,
+  with nothing to press, while the account is typed. Omarchy A takes the
+  whole stick: no split, one confirmation that Fire OS is erased after a
+  backup of the stick to this computer, the backup first while installing,
+  and at the end "Plug the stick into your TV." `orchard resize` says there
+  is nothing to resize on the stick, before touching it. Untested on a
+  stick: the only one here can't start from its storage.
 - Picking Stable on "Choose a system" works even when Edge's newest build
   can't be fetched: switching the channel fetches that channel's system
   right away, and a failed download of a choice not taken yet no longer
