@@ -3922,3 +3922,27 @@ fn the_sticks_steps_and_words_are_the_approved_ones() {
     assert_eq!(WHOLE_DEVICE_APPROVE, "I approve these changes.");
     assert_eq!(resize_refusal(Model::FireTvStick, "Omarchy A"), "Nothing on the Fire TV Stick to resize: Omarchy A takes the whole stick.");
 }
+
+/// "Choose a system" open before orchard's list is in (the stick's way in,
+/// 1.2's link, can be that quick): when the list comes, the system's first
+/// channel is the one selected (Omarchy A's edge), not Channel's default
+/// (stable) that stood in without a list. A channel picked once the list
+/// was there stays when the list comes again.
+#[test]
+fn a_list_coming_after_the_screen_selects_the_first_channel() {
+    let edge_first = vec![System {
+        id: "omarchy-a".into(),
+        name: "Omarchy A".into(),
+        channels: vec![offer(Channel::Edge, Orchard::Dev), offer(Channel::Stable, Orchard::Dev)],
+        formerly: Vec::new(),
+        unavailable: Default::default(),
+    }];
+    let mut flow = Flow { one_app: true, ..Flow::new() };
+    for event in [Event::Started, seen(on(ipad6(), "16.5"), UsbMode::Normal), Event::Install, Event::Systems(edge_first.clone())] {
+        flow = step(App::Installer, flow, event).0;
+    }
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Edge, .. }), "{:?}", flow.state);
+    let flow = step(App::Installer, flow, Event::SetChannel(Channel::Stable)).0;
+    let flow = step(App::Installer, flow, Event::Systems(edge_first)).0;
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Stable, .. }), "{:?}", flow.state);
+}

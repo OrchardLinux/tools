@@ -2182,6 +2182,9 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             return (flow, out);
         }
         Event::Systems(list) => {
+            // "Choose a system" can open before the list is in (1.2's link):
+            // its channel is then only Channel's default, no choice at all.
+            let listed_before = !flow.systems.is_empty();
             let only = flow.only_system.clone();
             flow.systems = list.into_iter().filter(|s| only.as_ref().is_none_or(|id| s.is(id))).collect();
             flow.systems_problem = None;
@@ -2196,7 +2199,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 if flow.unavailable_at(at, device) {
                     at = flow.first_available(device).unwrap_or(at);
                 }
-                let picked = flow.channel_of(at, Some(*channel));
+                // The channel picked on the screen, once it had a list; else the
+                // one asked for (a link, --channel), else the system's first
+                // (orchard's list: Omarchy A's edge), never that placeholder.
+                let wanted = if listed_before { Some(*channel) } else { flow.system.as_ref().map(|c| c.channel).or(flow.channel) };
+                let picked = flow.channel_of(at, wanted);
                 if let State::ChooseSystem { selected, channel, .. } = &mut flow.state {
                     *selected = at;
                     *channel = picked;

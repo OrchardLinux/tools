@@ -520,6 +520,9 @@ fn identity(cache: &Path) -> Result<PathBuf> {
     Ok(crate::ssh_keys::directory(cache)?.join("id_ed25519"))
 }
 
+/// Why nothing is installed on a stick whose eMMC Linux doesn't see.
+pub const NO_EMMC: &str = "The stick's storage doesn't answer: Linux finds no eMMC on it.";
+
 /// Why nothing is installed while the board data knows no Amazon update
 /// whose LK the LK payload is for (`chain` in emmc.toml).
 pub const NO_AMAZON_UPDATE: &str = "No known Amazon update matches this Fire TV Stick yet.";
@@ -734,10 +737,18 @@ impl Stick for Ssh {
     fn read(&mut self, area: Area, offset: u64, bytes: u64) -> Result<Vec<u8>> {
         whole(offset, bytes)?;
         let out = self.run(
-            &format!("dd if={} bs=512 skip={} count={} 2>/dev/null", area.node(), offset / SECTOR, bytes / SECTOR),
+            // No node: Linux found no eMMC (a stick whose storage doesn't
+            // answer); said so, as dd's own words go with its counts to /dev/null.
+            &format!(
+                "[ -b {node} ] || {{ echo \"{NO_EMMC}\" >&2; exit 1; }}; dd if={node} bs=512 skip={} count={} 2>/dev/null",
+                offset / SECTOR,
+                bytes / SECTOR,
+                node = area.node()
+            ),
             Box::new(std::io::empty()),
             limit_for(bytes),
-        )?;
+        )
+        .map_err(|e| if e.to_string().contains(NO_EMMC) { refused(NO_EMMC) } else { e })?;
         match out.len() as u64 == bytes {
             true => Ok(out),
             false => Err(Error::new(Code::Io, format!("{} bytes of {} came back of {bytes}", out.len(), area.node()))),
