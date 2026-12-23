@@ -39,6 +39,10 @@ enum Step {
     Sgx {
         build: String,
     },
+    /// The SGX554 firmware container, for this kernel build.
+    Sgx554 {
+        build: String,
+    },
     TrxAddNvram {
         nvram: String,
     },
@@ -489,6 +493,7 @@ fn run(
             }
             // A 32-bit kernel, decoded: the input's own business.
             Step::Sgx { build } => sgx::extract(&data, build)?,
+            Step::Sgx554 { build } => sgx::extract_sgx554(&data, build)?,
             Step::TrxAddNvram { nvram } => {
                 trx::add_nvram(&data, &inputs.get(nvram, MAX_FILE)?.bytes, PLACEHOLDER_MAC)?
             }
@@ -778,6 +783,12 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
             },
             &["build"],
         ),
+        "sgx554-from-kernelcache@1" => (
+            Step::Sgx554 {
+                build: string("build")?,
+            },
+            &["build"],
+        ),
         "im4p-payload@1" => (Step::Im4pPayload, &[]),
         "h4isp-from-services@1" if raw.params.contains_key("module") => (
             Step::H4isp {
@@ -974,6 +985,24 @@ mod tests {
         )
         .unwrap();
         Catalog::open(dir).unwrap().board("x1").unwrap()
+    }
+
+    #[test]
+    fn sgx554_step_takes_a_build() {
+        let recipe = recipe(&[("kernelcache", b"kernel")], vec![]);
+        let plain = step(
+            "sgx554-from-kernelcache@1",
+            Some("kernelcache"),
+            &[("build", "14G60")],
+        );
+        assert_eq!(
+            parse(&plain, &recipe).unwrap(),
+            Some(Step::Sgx554 {
+                build: "14G60".into()
+            })
+        );
+        let missing = step("sgx554-from-kernelcache@1", Some("kernelcache"), &[]);
+        assert!(parse(&missing, &recipe).is_err());
     }
 
     #[test]
