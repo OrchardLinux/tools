@@ -435,7 +435,7 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
     let mut frame = frame;
     // The stick as the screen before had it, its remote and cable fading.
     if opening < 0.999 {
-        frame = frame.child(at(0., 0., WIDTH, HEIGHT).opacity(1. - opening).child(fire_tv(p, div().relative().w(px(WIDTH)).h(px(HEIGHT)), &shadows)));
+        frame = frame.child(at(0., 0., WIDTH, HEIGHT).opacity(1. - opening).child(fire_tv_parts(p, div().relative().w(px(WIDTH)).h(px(HEIGHT)), &shadows, false)));
     }
     frame = frame.child(map(0., 0., 431., 400.).opacity(ease(opening * 1.6)).child(img("device/firetv-board.svg").size_full()));
     if points > 0.001 {
@@ -446,9 +446,13 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
     if case > 0.001 {
         let line = p.body_line;
         let radius = 12. / s0 + (6. - 12. / s0) * opening;
+        // The stick's own plug and shadow (`fire_tv`) to the board's.
+        let plug = (lerp(18.5, BOARD_X + 10.634), lerp(188., 107.44), lerp(17., 66.49), lerp(24., 62.33));
+        let body = (ox + bx * scale, oy + by * scale, bw * scale, bh * scale);
+        frame = frame.child(shadows(at(0., 0., WIDTH, HEIGHT), &[("firetv-stick", body.0, body.1, body.2, body.3)]).opacity(case));
         frame = frame
-            .child(map(10.634, 107.44, 66.49, 62.33).bg(c(0x1f2230)).rounded(px(2. * scale / s0)).border_1().border_color(line).opacity(case))
-            .child(map(bx, by, bw, bh).bg(c(0x1f2230)).rounded(px(radius * scale)).border_1().border_color(line).opacity(case));
+            .child(at(plug.0, plug.1, plug.2, plug.3).bg(c(0x1f2230)).rounded(px(2.)).border_1().border_color(line).opacity(case))
+            .child(at(body.0, body.1, body.2, body.3).bg(c(0x1f2230)).rounded(px(radius * scale)).border_1().border_color(line).opacity(case));
     }
     frame
 }
@@ -458,13 +462,22 @@ fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32
 /// states are its outlines (`p`: red for an error) and the waves while
 /// waiting (Device states · Fire TV Stick, TEMnv).
 fn fire_tv(p: &Paint, frame: Div, shadows: &impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
+    fire_tv_parts(p, frame, shadows, true)
+}
+
+/// [`fire_tv`], or without the stick itself (`stick` false): its remote and
+/// cable alone, as they fade while the board grows out of the stick (5.23).
+fn fire_tv_parts(p: &Paint, frame: Div, shadows: &impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div, stick: bool) -> Div {
     let line = p.body_line;
     // The cable and the plug in the stick's port, then the stick over them.
     let mut frame = frame
-        .child(at(0., 0., 290., 422.).child(svg().path("device/firetv-cable.svg").size_full().text_color(p.idle_button)))
-        .child(at(18.5, 188., 17., 24.).bg(c(0x1f2230)).rounded(px(2.)).border_1().border_color(line));
-    frame = shadows(frame, &[("firetv-stick", 34.5, 175., 143., 50.)]).child(at(34.5, 175., 143., 50.).bg(c(0x1f2230)).rounded(px(12.)).border_1().border_color(line));
-    frame = frame.child(at(173.5, 194., 2., 12.).rounded(px(1.)).bg(p.idle_button)).child(at(177.5, 194., 8., 12.).rounded(px(2.)).bg(p.idle_button));
+        .child(at(0., 0., 290., 422.).child(svg().path("device/firetv-cable.svg").size_full().text_color(p.idle_button)));
+    if stick {
+        frame = frame.child(at(18.5, 188., 17., 24.).bg(c(0x1f2230)).rounded(px(2.)).border_1().border_color(line));
+        frame = shadows(frame, &[("firetv-stick", 34.5, 175., 143., 50.)]).child(at(34.5, 175., 143., 50.).bg(c(0x1f2230)).rounded(px(12.)).border_1().border_color(line));
+        frame = frame.child(at(173.5, 194., 2., 12.).rounded(px(1.)).bg(p.idle_button));
+    }
+    frame = frame.child(at(177.5, 194., 8., 12.).rounded(px(2.)).bg(p.idle_button));
     // The remote: its buttons are 1.5 px rings.
     frame = shadows(frame, &[("firetv-remote", 208.5, 82., 64., 236.)]);
     // At their places in the frame; children sit inside the remote's 1 px border.
