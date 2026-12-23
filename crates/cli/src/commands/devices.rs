@@ -59,11 +59,21 @@ impl Report for Devices {
             .devices
             .iter()
             .any(|r| r.device.identity.pwned.is_some());
+        // The boot ROM's numbers only where a listed device has them (a Fire
+        // TV Stick or a Linux system shows none of them).
+        let chips = self.devices.iter().any(|r| r.device.identity.chip.is_some());
+        let board_ids = self.devices.iter().any(|r| r.device.identity.board_id.is_some());
+        let ecids = self.devices.iter().any(|r| r.device.identity.ecid.is_some());
         let mut headers = vec!["Mode"];
         if systems {
             headers.push("System");
         }
-        headers.extend(["Location", "CPID", "BDID", "ECID"]);
+        headers.push("Location");
+        for (shown, header) in [(chips, "CPID"), (board_ids, "BDID"), (ecids, "ECID")] {
+            if shown {
+                headers.push(header);
+            }
+        }
         if pwned {
             headers.push("Pwned");
         }
@@ -74,7 +84,8 @@ impl Report for Devices {
         if ports {
             headers.push("Serial port");
         }
-        headers.push("Product");
+        // What it is called where its board is known, else what USB says.
+        headers.push("Device");
         // macOS holds a device back until its accessory prompt is answered.
         let held: Vec<Row> = self
             .devices
@@ -97,12 +108,12 @@ impl Report for Devices {
                     let system = d.system.map(|s| s.as_str());
                     row.push(Cell::optional(system, Style::Mode));
                 }
-                row.extend([
-                    Cell::number(&d.location),
-                    Cell::optional(id.chip.as_deref(), Style::Number),
-                    Cell::optional(id.board_id.as_deref(), Style::Number),
-                    Cell::optional(id.ecid.as_deref(), Style::Number),
-                ]);
+                row.push(Cell::number(&d.location));
+                for (shown, value) in [(chips, &id.chip), (board_ids, &id.board_id), (ecids, &id.ecid)] {
+                    if shown {
+                        row.push(Cell::optional(value.as_deref(), Style::Number));
+                    }
+                }
                 if pwned {
                     row.push(Cell::optional(id.pwned.as_deref(), Style::Mode));
                 }
@@ -208,9 +219,13 @@ fn with_answers(mut device: Device, told: &HashMap<String, Told>) -> (Device, Op
 fn report(global: &Global, devices: Vec<Device>, filtered: bool) -> Result<Output> {
     // Board names only from data already here: listing devices never downloads.
     let store = Store::open(global.cache.as_deref())?;
-    let catalog =
-        board_data::existing(global.data.as_deref(), &store).and_then(|d| Catalog::open(&d).ok());
-    let hex = |s: &Option<String>| s.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok());
+    // The data given, else the set the last install or start unpacked
+    // (orchard's dev builds), else the old copy of orchard's main.
+    let data = match global.data.as_deref() {
+        Some(dir) => Some(dir.to_owned()),
+        None => orchard_runtime::exec::newest_board_data(store.dir()).or_else(|| board_data::existing(None, &store)),
+    };
+    let catalog = data.and_then(|d| Catalog::open(&d).ok());
     let ports = orchard_usb::serial_ports(&devices);
     let told = ask(&devices);
     let devices = devices
@@ -218,16 +233,35 @@ fn report(global: &Global, devices: Vec<Device>, filtered: bool) -> Result<Outpu
         .zip(ports)
         .map(|(device, port)| {
             let (device, model, ramdisk) = with_answers(device, &told);
-            // By its chip and board numbers, or by the product type it said.
-            let board = catalog.as_ref().and_then(|c| {
-                let numbers = || c.board_for(hex(&device.identity.chip)?, hex(&device.identity.board_id)?).ok();
-                numbers().or_else(|| c.board_for_product(model.as_deref()?).ok())
-            });
+            let board = catalog.as_ref().and_then(|c| board_of(c, &device, model.as_deref()));
             let (name, board) = (board.as_ref().map(|b| b.display_name.clone()), board.map(|b| b.name));
             Row { device, board, name, model, serial_port: port.map(|p| p.display().to_string()), ramdisk }
         })
         .collect();
     Ok(Devices { devices, filtered }.into())
+}
+
+/// A listed device's board: by its chip and board numbers, the product type
+/// it said (`model`), the board an Orchard system's serial names (BOARD:),
+/// or, for MediaTek's boot ROM, which names nothing unasked, the one board
+/// of the data that starts from it.
+fn board_of(c: &Catalog, device: &Device, model: Option<&str>) -> Option<orchard_boards::catalog::Board> {
+    let hex = |s: &Option<String>| s.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok());
+    let numbers = || c.board_for(hex(&device.identity.chip)?, hex(&device.identity.board_id)?).ok();
+    numbers()
+        .or_else(|| c.board_for_product(model?).ok())
+        .or_else(|| c.board_reported(device.identity.board.as_deref()?).ok())
+        .or_else(|| matches!(device.mode, Mode::Brom | Mode::Preloader).then(|| download_mode_board(c)).flatten())
+}
+
+/// The one board of the data that starts from MediaTek's boot ROM, if only
+/// one does: asking the boot ROM which chip it is would hold it there.
+fn download_mode_board(catalog: &Catalog) -> Option<orchard_boards::catalog::Board> {
+    let mut boards = catalog.boards().ok()?.into_iter().filter_map(|n| catalog.board(&n).ok()).filter(|b| catalog.board_chip(b).is_ok_and(|chip| chip.brom.is_some()));
+    match (boards.next(), boards.next()) {
+        (Some(board), None) => Some(board),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -295,7 +329,7 @@ mod tests {
         assert_eq!(json["devices"][0]["serial_port"], "/dev/cu.usbmodem1");
         assert!(json["devices"][1]["serial_port"].is_null());
         let table = String::from_utf8(devices.human()).unwrap();
-        assert!(table.contains("│ Serial port       │ Product │"));
+        assert!(table.contains("│ Serial port       │ Device │"));
         assert!(table.contains("│ /dev/cu.usbmodem1 │"));
     }
 
@@ -311,8 +345,8 @@ mod tests {
     fn columns_follow_what_the_devices_have() {
         let dfu = || row(Mode::Dfu, None, "CPID:8010 BDID:0C ECID:1", Some("j1"));
         let plain = text(vec![row(Mode::Dfu, None, "CPID:8010 BDID:0C ECID:1", None)]);
-        assert!(plain.contains("│ Mode │ Location │ CPID │ BDID │ ECID │ Product │"));
-        assert!(plain.contains("│ dfu  │ 0x100000 │ 8010 │ 0c   │ 1    │ —       │"));
+        assert!(plain.contains("│ Mode │ Location │ CPID │ BDID │ ECID │ Device │"));
+        assert!(plain.contains("│ dfu  │ 0x100000 │ 8010 │ 0c   │ 1    │ —      │"));
 
         let full = text(vec![
             dfu(),
@@ -334,9 +368,31 @@ mod tests {
             ),
             row(Mode::Dfu, None, "CPID:8010 BDID:0C ECID:1", None),
         ]);
-        assert!(table.contains("│ ECID │ Pwned   │ Product │"));
+        assert!(table.contains("│ ECID │ Pwned   │ Device │"));
         assert!(table.contains("│ 2    │ checkm8 │"));
         assert!(table.contains("│ 1    │ —       │"));
+    }
+
+    #[test]
+    fn the_fire_tv_stick_is_named_in_every_mode_and_shows_only_its_columns() {
+        let Ok(dir) = std::env::var("ORCHARD_TEST_DATA") else {
+            eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+            return;
+        };
+        let catalog = Catalog::open(std::path::Path::new(&dir)).unwrap();
+        // Its install system (its serial as orchard's install boot writes it),
+        // and the boot ROM, which says nothing of itself.
+        let install = row(Mode::Linux, Some(System::Install), "ECID:818ab817bda5 BOOT:1 BOARD:amzn,amazon-tank", None).device;
+        let brom = row(Mode::Brom, None, "", None).device;
+        for device in [install, brom] {
+            let board = board_of(&catalog, &device, None).expect("tank");
+            assert_eq!((board.name.as_str(), board.display_name.as_str()), ("tank", "Fire TV Stick (2nd generation)"));
+        }
+        let named = |mode, system, serial| Row { name: Some("Fire TV Stick (2nd generation)".into()), ..row(mode, system, serial, Some("tank")) };
+        let table = text(vec![named(Mode::Linux, Some(System::Install), "ECID:818ab817bda5 BOARD:amzn,amazon-tank"), named(Mode::Brom, None, "")]);
+        assert!(table.contains("│ Mode  │ System  │ Location │ ECID         │ Board │ Device                         │"), "{table}");
+        assert!(table.contains("│ brom  │ —       │ 0x100000 │ —            │ tank  │ Fire TV Stick (2nd generation) │"), "{table}");
+        assert!(!table.contains("CPID") && !table.contains("BDID"), "{table}");
     }
 
     #[test]

@@ -47,10 +47,12 @@ pub fn list() -> Result<Vec<Device>, Error> {
     if let Some(why) = unavailable() {
         return Err(Fault::new(crate::Kind::Unsupported, why).during("listing USB devices"));
     }
-    let mut found: Vec<Device> = nusb::list_devices()
-        .wait()
-        .map_err(Fault::from)
-        .during("listing USB devices")?
+    let all: Vec<nusb::DeviceInfo> = nusb::list_devices().wait().map_err(Fault::from).during("listing USB devices")?.collect();
+    // Each device's product string by its place, for one that has none of
+    // its own (below).
+    let products: Vec<(String, Option<&str>)> = all.iter().map(|i| (location(i), i.product_string())).collect();
+    let mut found: Vec<Device> = all
+        .iter()
         .filter_map(|info| {
             let (mode, system) = classify_with_serial(info.vendor_id(), info.product_id(), info.serial_number())?;
             Some(Device {
@@ -58,7 +60,11 @@ pub fn list() -> Result<Vec<Device>, Error> {
                 system,
                 location: location(&info),
                 address: info.device_address(),
-                product: info.product_string().map(str::to_owned),
+                // Linux reads the device's own sysfs file: nothing inherited there.
+                product: match cfg!(target_os = "macos") {
+                    true => own_product(info.product_string(), &location(info), &products),
+                    false => info.product_string().map(str::to_owned),
+                },
                 identity: match (mode, info.serial_number()) {
                     (Mode::Normal, Some(serial)) => Identity::from_udid(serial),
                     (Mode::M1n1, Some(serial)) => Identity::from_m1n1(serial),
@@ -76,6 +82,36 @@ pub fn list() -> Result<Vec<Device>, Error> {
     }
     found.sort_by(|a, b| a.location.cmp(&b.location));
     Ok(found)
+}
+
+/// A device's own product string. On macOS nusb looks the property up
+/// through the device's parents too (IORegistryEntrySearchCFProperty with
+/// kIORegistryIterateParents, nusb's macos_iokit/enumeration.rs): a device
+/// that names no product of its own (MediaTek's boot ROM) got its hub's,
+/// "USB2.0 Hub". The same string as the device's parent's is the parent's.
+fn own_product(product: Option<&str>, at: &str, listed: &[(String, Option<&str>)]) -> Option<String> {
+    let product = product?;
+    let parent = parent_location(at);
+    let inherited = parent.is_some_and(|parent| listed.iter().any(|(l, p)| *l == parent && *p == Some(product)));
+    (!inherited).then(|| product.to_owned())
+}
+
+/// The place of the hub a device hangs off. macOS: its locationID with the
+/// last port's nibble cleared (0x130000 is port 3 of the hub at 0x100000);
+/// Linux: the sysfs name without its last port (1-2.3 of 1-2). None at a
+/// root port.
+fn parent_location(at: &str) -> Option<String> {
+    if let Some(hex) = at.strip_prefix("0x") {
+        let id = u32::from_str_radix(hex, 16).ok()?;
+        let ports = id & 0x00ff_ffff;
+        let last = (0..6).find(|n| (ports >> (n * 4)) & 0xf != 0)?;
+        let parent = id & !(0xf << (last * 4));
+        // A root port's parent is the controller, no device.
+        return (parent & 0x00ff_ffff != 0).then(|| format!("0x{parent:x}"));
+    }
+    let (bus, chain) = at.split_once('-')?;
+    let (up, _) = chain.rsplit_once('.')?;
+    Some(format!("{bus}-{up}"))
 }
 
 /// How many connected devices are in a known mode, without reading them.
@@ -109,7 +145,22 @@ fn without_usb(listed: bool, kernel_version: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{sysfs_name, without_usb};
+    use super::{own_product, parent_location, sysfs_name, without_usb};
+
+    #[test]
+    fn a_device_without_a_product_of_its_own_has_none() {
+        assert_eq!(parent_location("0x130000").as_deref(), Some("0x100000"));
+        assert_eq!(parent_location("0x14320000").as_deref(), Some("0x14300000"));
+        assert_eq!(parent_location("0x100000"), None, "a root port");
+        assert_eq!(parent_location("1-2.3").as_deref(), Some("1-2"));
+        assert_eq!(parent_location("1-2"), None);
+        // The Fire TV Stick's boot ROM on the VIA hub's port 3.
+        let listed = [("0x100000".to_owned(), Some("USB2.0 Hub")), ("0x130000".to_owned(), Some("USB2.0 Hub"))];
+        assert_eq!(own_product(Some("USB2.0 Hub"), "0x130000", &listed), None);
+        assert_eq!(own_product(Some("MT65xx Preloader"), "0x130000", &listed).as_deref(), Some("MT65xx Preloader"));
+        assert_eq!(own_product(Some("USB2.0 Hub"), "0x100000", &listed).as_deref(), Some("USB2.0 Hub"), "the hub's own");
+        assert_eq!(own_product(None, "0x130000", &listed), None);
+    }
 
     #[test]
     fn a_location_is_the_sysfs_device_name() {

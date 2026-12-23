@@ -1074,6 +1074,18 @@ const BOARD_DATA: &[&str] = &["devices/", "chips/", "platforms/", "features.toml
 /// a copy from before `routes.toml` was kept is unpacked again.
 pub const BOARD_DATA_COMPLETE: &str = ".complete-2";
 
+/// The board data an install or start unpacked last into `cache`, with no
+/// network: what a listing names devices by (`orchard devices`).
+pub fn newest_board_data(cache: &Path) -> Option<PathBuf> {
+    let complete = |dir: &Path| std::fs::metadata(dir.join(BOARD_DATA_COMPLETE)).and_then(|m| m.modified()).ok();
+    std::fs::read_dir(cache.join("board-data"))
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter_map(|dir| complete(&dir).map(|at| (at, dir)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, dir)| dir)
+}
+
 /// Unpacks a board data archive (tar.gz) into `dir`: only board data, only
 /// plain relative paths.
 pub fn unpack_board_data(archive: &[u8], dir: &Path) -> Result<()> {
