@@ -25,9 +25,10 @@ pub struct BuildArgs {
     /// Distribution checkouts: the version to build (default: dev-DATE-TIME)
     #[arg(long)]
     version: Option<String>,
-    /// A board; its platform is built (default: orchard.local.toml, else
-    /// the attached device)
-    #[arg(long)]
+    /// The board named with the shared `--device` (its platform is built;
+    /// default: orchard.local.toml, else the attached device), set by
+    /// [`BuildArgs::locate`].
+    #[arg(skip)]
     device: Option<String>,
     /// The platform to build, such as apple-16k; a distribution checkout
     /// takes it more than once, or all
@@ -134,14 +135,13 @@ impl Report for Built {
 /// proxy, if the data describes it. Only m1n1's proxy is talked to (its
 /// serial doesn't name the board; its device tree does).
 fn attached_board(global: &Global, root: &Path) -> Option<String> {
-    let devices = select::matching(&mut Host, &global.device.selector(None)).ok()?;
-    let mut waiting = devices
-        .iter()
-        .filter(|d| matches!(d.mode, Mode::Dfu | Mode::Pongo | Mode::M1n1));
-    let (device, None) = (waiting.next()?, waiting.next()) else {
+    let selector = global.selector(None);
+    let devices = select::matching(&mut Host, &selector).ok()?;
+    let waiting: Vec<&orchard_usb::Device> = devices.iter().filter(|d| matches!(d.mode, Mode::Dfu | Mode::Pongo | Mode::M1n1)).collect();
+    let select::Choice::One(i) = selector.choose(&waiting).ok()? else {
         return None;
     };
-    let device = &orchard_device::m1n1_board::with_board(device);
+    let device = &orchard_device::m1n1_board::with_board(waiting[i]);
     let hex = |text: &Option<String>| {
         text.as_deref()
             .and_then(|t| u32::from_str_radix(t, 16).ok())
@@ -179,6 +179,7 @@ impl BuildArgs {
     /// directory here wins; when an example has its name too, the line
     /// said tells which one is used.
     pub fn locate(mut self, global: &Global, say: &dyn Fn(&str)) -> Result<BuildArgs> {
+        self.device = global.device.board.clone();
         let Some(name) = self.directory.to_str().filter(|text| examples::is_name(text)).map(str::to_owned) else {
             return Ok(self);
         };

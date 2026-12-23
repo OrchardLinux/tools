@@ -49,20 +49,38 @@ name as `name` and the product type (`iPad7,5`) as `model`.
 
 ## Naming a device
 
-A command that works on a device uses the one that is connected. With
-several:
+A command that works on a device uses the one that is connected. Every such
+command takes the same three options, which narrow down what is connected:
 
+- `--device BOARD`, the board as `devices` lists it (`j71b`, `tank`): only
+  devices of that board. A device in DFU or recovery mode or Pongo is known
+  by its chip and board numbers, an Orchard system by the board its USB
+  serial names, a device running iOS by the product type it says when
+  asked, MediaTek's boot ROM by the one board of the data that starts
+  from it; m1n1 names its board once its device tree was read.
 - `--ecid ECID`, in any hex spelling;
 - `--location LOCATION`, exactly as `devices` prints it (macOS: `0x…`;
   Linux: `BUS-PORT.PORT`). The location stays the same while a device
   changes modes on the same cable.
 
-None connected is the error `no-device`; several without a name is
-`ambiguous` (both exit status 3).
+Where several still match and someone is at a terminal, the command asks:
+
+```
+Which device?  2 are connected
+  ❯ Fire TV Stick (2nd generation)   installed system · 0x1100000
+    iPad 6 (Wi-Fi)                   installed system · 0x2100000
+  ↑ ↓ choose · Enter go on · Esc leave
+```
+
+each named as `devices` names it, with what it runs and its location. The
+one chosen stays the command's device for the rest of its run. Esc leaves
+(`ambiguous`, "no device was chosen"). Without a terminal, or with
+`--json`, nothing is asked. None connected is the error `no-device`;
+several without a name is `ambiguous` (both exit status 3).
 
 ### One device for install and launch
 
-`install` and `launch` take the same two options, with one difference: the
+`install` and `launch` take the same options, with one difference: the
 tool that enters a device from DFU mode cannot be pointed at one of two. So
 they find, start and install on no device but the named one, say that it is
 missing while only others are connected, and still wait until every other

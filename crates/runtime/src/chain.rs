@@ -45,7 +45,7 @@ pub(crate) fn session(device: &Device) -> Result<Session<Host>> {
     if let Some(session) = crate::mediatek::session_for(&device.id.0)? {
         return Ok(session);
     }
-    let selector = Selector { ecid: Some(device.id.0.clone()), location: None, mode: None };
+    let selector = Selector { ecid: Some(device.id.0.clone()), location: None, mode: None, ..Default::default() };
     Session::start(Host, &selector, None)
 }
 
@@ -1499,7 +1499,7 @@ mod from_pongo {
     fn session(listed: Vec<orchard_usb::Device>, ecid: &str) -> (Result<Session<Usb>>, Sends, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let sent = Sends::default();
-        let selector = Selector { ecid: Some(ecid.into()), location: None, mode: None };
+        let selector = Selector { ecid: Some(ecid.into()), location: None, mode: None, ..Default::default() };
         (Session::start_in(dir.path(), Usb { listed, sent: sent.clone() }, &selector, None), sent, dir)
     }
 

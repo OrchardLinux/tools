@@ -247,7 +247,7 @@ struct System {
 impl System {
     fn reach(global: &Global, reach: &ReachArgs, password: Option<String>) -> Result<System> {
         let cache = orchard_cache::store::Store::open(global.cache.as_deref())?.dir().to_owned();
-        let reach = orchard_remote::Reach { user: reach.user.clone(), host: reach.host.clone(), ram: false, device: global.device.selector(None) };
+        let reach = orchard_remote::Reach { user: reach.user.clone(), host: reach.host.clone(), ram: false, device: global.selector(None) };
         Ok(System { argv: orchard_remote::connect(&cache, &reach)?, password, sudo: "sudo".to_owned() })
     }
 

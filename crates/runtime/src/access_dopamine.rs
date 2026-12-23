@@ -599,12 +599,18 @@ fn sign(app: &Path, work: &Path, identifier: &str, profile: &Path, entitlements:
 }
 
 /// The one device running iOS on USB, by its UDID.
-pub fn device() -> Result<String> {
-    let mut usb: Vec<_> = usbmux::devices(Path::new(usbmux::SOCKET))?.into_iter().filter(|d| d.usb).collect();
-    match usb.len() {
-        0 => Err(Error::new(Code::NoDevice, "no device running iOS is connected over USB").hint("connect the device, unlock it and trust this computer")),
-        1 => Ok(usb.remove(0).udid),
-        _ => Err(Error::new(Code::Ambiguous, "more than one device running iOS is connected").hint("connect only the device to resize")),
+pub fn device(selector: &orchard_device::select::Selector) -> Result<String> {
+    use orchard_device::select::Choice;
+    let usb: Vec<String> = usbmux::devices(Path::new(usbmux::SOCKET))?.into_iter().filter(|d| d.usb).map(|d| d.udid).collect();
+    // As USB lists them, so the device flags and the question apply.
+    let listed = orchard_usb::list().map_err(|e| Error::new(Code::Usb, e.to_string()))?;
+    let running: Vec<&orchard_usb::Device> =
+        listed.iter().filter(|d| d.mode == orchard_usb::Mode::Normal && d.identity.udid.as_ref().is_some_and(|u| usb.iter().any(|v| v.eq_ignore_ascii_case(u))) && selector.matches(d)).collect();
+    match selector.choose(&running)? {
+        Choice::One(i) => Ok(running[i].identity.udid.clone().expect("listed by its UDID")),
+        Choice::Nothing if selector.named() && !usb.is_empty() => Err(Error::new(Code::NoDevice, "no device running iOS matches the device named").hint("orchard devices lists them")),
+        Choice::Nothing => Err(Error::new(Code::NoDevice, "no device running iOS is connected over USB").hint("connect the device, unlock it and trust this computer")),
+        Choice::Several(n) => Err(Error::new(Code::Ambiguous, format!("{n} devices running iOS are connected")).hint(orchard_device::select::NAME_ONE)),
     }
 }
 

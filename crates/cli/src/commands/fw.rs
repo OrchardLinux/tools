@@ -67,7 +67,7 @@ pub fn run(global: &Global, command: &Fw) -> Result<Output> {
                     }
                 }
             };
-            let selector = global.device.selector(None);
+            let selector = global.selector(None);
             let built = orchard_device::keys::build(
                 &global.data_dir()?,
                 global.cache.as_deref(),

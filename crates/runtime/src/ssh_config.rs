@@ -63,7 +63,7 @@ fn config(names: &BTreeMap<String, Entry>, key: &Path, hosts: &Path, orchard: Op
     let mut out = String::from("# Written by Orchard: its systems on USB. Orchard rewrites this file.\n");
     for (unit, entry) in names {
         out += &format!(
-            "\nHost {name}\n    HostName {ADDRESS}\n    User {user}\n    IdentityFile {key}\n    HostKeyAlias orchard-{unit}\n    UserKnownHostsFile {hosts}\n    StrictHostKeyChecking accept-new\n{proxy}",
+            "\nHost {name}\n    HostName {ADDRESS}\n    User {user}\n    IdentityFile {key}\n    HostKeyAlias orchard-{unit}\n    CheckHostIP no\n    UserKnownHostsFile {hosts}\n    StrictHostKeyChecking accept-new\n{proxy}",
             name = entry.name,
             user = entry.user,
             key = quoted(key),

@@ -130,7 +130,7 @@ impl<D: Discovery> Session<D> {
         let selector = Selector {
             location: Some(location),
             mode: Some(mode),
-            ecid: None,
+            ..Selector::default()
         };
         let wait = Deadline::after(left);
         let device = select::wait_one(&mut discovery, &selector, &wait)?;

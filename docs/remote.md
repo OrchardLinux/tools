@@ -12,14 +12,17 @@ orchard pull /var/log/messages .log # a file from it
 
 ## Which system
 
-The device that `--location` or `--ecid` names (as `orchard devices` lists
-them); without them, inside `orchard session`, the session's device; else
-the one running system on USB. Two running systems and no name is
-`ambiguous`: several agents can each work on a device of their own, and
-none of them reaches another's by accident.
+The device that `--device`, `--location` or `--ecid` names (as
+`orchard devices` lists them); without them, inside `orchard session`, the
+session's device; else the one running system on USB. With two running
+systems a person at a terminal chooses one from a list
+([devices.md](devices.md#naming-a-device)); without a terminal or with
+`--json` it is `ambiguous`: several agents can each work on a device of
+their own, and none of them reaches another's by accident.
 
 ```sh
 orchard exec --location 0x2100000 -- uname -a
+orchard shell --device j71b
 orchard session --location 0x1100000 -- sh -c 'orchard push app /root/app && orchard exec -- /root/app'
 ```
 

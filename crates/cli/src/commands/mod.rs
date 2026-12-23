@@ -10,6 +10,7 @@ pub mod host;
 pub mod install;
 pub mod kernel;
 pub mod m1n1;
+pub mod pick;
 pub mod pongo;
 pub mod ramdisk_shell;
 pub mod recovery;
@@ -34,7 +35,7 @@ use std::path::Path;
 /// choose. It holds the device's lock for the command's one action, or
 /// continues the session the command was started in.
 fn session(global: &Global, mode: Mode) -> Result<Session<Host>> {
-    Session::start(Host, &global.device.selector(Some(mode)), None)
+    Session::start(Host, &global.selector(Some(mode)), None)
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>> {

@@ -7,6 +7,7 @@
 | `--json` | one JSON document on stdout instead of text |
 | `--data DIR` | the orchard data (`ORCHARD_DATA`) |
 | `--cache DIR` | the cache (`ORCHARD_CACHE`) |
+| `--device BOARD` | only devices of this board, as `devices` names them; for `build`, `run` and `install` also the board to build for |
 | `--ecid ECID` | the device, by its ECID in any hex spelling |
 | `--location LOCATION` | the device, by its USB location as `devices` prints it |
 

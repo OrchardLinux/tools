@@ -1,5 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use orchard_device::select::Selector;
+use orchard_device::select::{Hooks, Selector};
 use orchard_usb::Mode;
 
 /// The version, and in a published build the commit it was built from.
@@ -52,9 +52,14 @@ pub struct ReachArgs {
     pub ram: bool,
 }
 
-/// Which device to work on. Every command uses these same flags.
+/// Which device to work on. Every command uses these same flags, and
+/// chooses its device with [`Global::selector`].
 #[derive(Args, Default)]
 pub struct DeviceArgs {
+    /// Only devices of this board, as `orchard devices` names them (e.g.
+    /// j71b, tank); for build, run and install also the board to build for
+    #[arg(long = "device", value_name = "BOARD", global = true)]
+    pub board: Option<String>,
     /// Device ECID, in any hex spelling
     #[arg(long, global = true)]
     pub ecid: Option<String>,
@@ -63,12 +68,21 @@ pub struct DeviceArgs {
     pub location: Option<String>,
 }
 
-impl DeviceArgs {
+impl Global {
+    /// The device flags as the one selector every command that works on one
+    /// device chooses it with: `--device`, `--location` and `--ecid` narrow
+    /// down what is connected; where several devices still match and a
+    /// person is at the terminal (no --json), they choose one from a list,
+    /// else the command says how to name one.
     pub fn selector(&self, mode: Option<Mode>) -> Selector {
+        let (data, cache) = (self.data.clone(), self.cache.clone());
+        let pick = (!self.json && crate::commands::term::interactive()).then(|| crate::commands::pick::picker(data.clone(), cache.clone()));
         Selector {
-            ecid: self.ecid.clone(),
-            location: self.location.clone(),
+            ecid: self.device.ecid.clone(),
+            location: self.device.location.clone(),
             mode,
+            board: self.device.board.clone(),
+            hooks: Hooks::new(move || crate::commands::pick::catalog(data.as_deref(), cache.as_deref()), pick).asking(crate::commands::pick::told()),
         }
     }
 }

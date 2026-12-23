@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn reach(global: &Global, args: &ReachArgs) -> Reach {
-    Reach { user: args.user.clone(), host: args.host.clone(), ram: args.ram, device: global.device.selector(None) }
+    Reach { user: args.user.clone(), host: args.host.clone(), ram: args.ram, device: global.selector(None) }
 }
 
 fn cache(global: &Global) -> Result<PathBuf> {
@@ -123,7 +123,7 @@ fn typed(prompt: &str, hidden: bool) -> Result<String> {
 pub fn ssh_access(global: &Global, user: Option<&str>) -> Result<Output> {
     use orchard_cache::{Code, Error};
     let cache = cache(global)?;
-    let (target, remembered) = orchard_remote::installed(&cache, &global.device.selector(None))?;
+    let (target, remembered) = orchard_remote::installed(&cache, &global.selector(None))?;
     let user = match user.map(str::to_owned).or(remembered) {
         Some(user) => user,
         None => typed("User on the device: ", false)?.trim().to_owned(),
@@ -226,7 +226,7 @@ pub fn capture_adt(global: &Global, output: &Path) -> Result<Output> {
     if output.symlink_metadata().is_ok() {
         return Err(Error::new(Code::InvalidInput, "the destination exists already").context(output.display()));
     }
-    let (target, tree) = orchard_remote::adt(&global.device.selector(None))?;
+    let (target, tree) = orchard_remote::adt(&global.selector(None))?;
     let unit = orchard_formats::adt::unit(&tree).map_err(|e| Error::new(Code::Format, e.to_string()))?;
     let store = Store::open(global.cache.as_deref())?;
     let products = target.device.identity.board.as_deref().and_then(|board| {

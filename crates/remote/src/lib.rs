@@ -24,7 +24,7 @@ pub mod serial;
 pub mod ssh;
 
 use orchard_cache::{Code, Context, Error, Result};
-use orchard_device::select::Selector;
+use orchard_device::select::{Choice, Selector};
 use orchard_usb::{Device, Mode, System};
 use serial::{quote, Console, Tty};
 use sha2::{Digest, Sha256};
@@ -86,7 +86,7 @@ pub fn target(device: &Selector) -> Result<Target> {
 /// The index of the one running system in `listed` that `device` matches,
 /// of the kind `system` when given.
 fn choose(listed: &[Device], device: &Selector, system: Option<System>) -> Result<Chosen> {
-    let named = device.ecid.is_some() || device.location.is_some();
+    let named = device.named();
     let running: Vec<usize> = (0..listed.len())
         .filter(|&i| listed[i].mode == Mode::Linux && listed[i].system.is_some() && device.matches(&listed[i]))
         .collect();
@@ -95,15 +95,18 @@ fn choose(listed: &[Device], device: &Selector, system: Option<System>) -> Resul
         _ => "running RAM payload or installed system",
     };
     let fits: Vec<usize> = running.iter().copied().filter(|&i| system.is_none_or(|s| listed[i].system == Some(s))).collect();
+    // The only one, or the one the person chooses (the one shared step).
+    if let Choice::One(at) = device.choose(&fits.iter().map(|&i| &listed[i]).collect::<Vec<_>>())? {
+        return Ok(Chosen(fits[at]));
+    }
     match (fits.as_slice(), named) {
-        ([one], _) => Ok(Chosen(*one)),
         ([], true) if !running.is_empty() => Err(Error::new(Code::NoDevice, format!("the device named is not a {which}"))),
         ([], true) => Err(Error::new(Code::NoDevice, format!("no {which} matches the device named"))
             .hint("orchard devices lists the devices with their locations")),
         ([], false) => Err(Error::new(Code::NoDevice, format!("no {which} is connected"))
             .hint("orchard devices lists what is there; a payload needs its USB session, a system its USB network")),
         (_, _) => Err(Error::new(Code::Ambiguous, format!("{} of them are connected: which one?", fits.len()))
-            .hint("choose one with --location or --ecid (orchard devices lists them), work inside orchard session, or reach one by its address with --host")),
+            .hint(format!("{}, work inside orchard session, or reach one by its address with --host", orchard_device::select::NAME_ONE))),
     }
 }
 
@@ -717,6 +720,22 @@ mod tests {
         known.identity.ecid = Some("000A45D028BBE0A6".into());
         let by_ecid = Selector { ecid: Some("0xa45d028bbe0a6".into()), ..Selector::default() };
         assert_eq!(pick(&[installed.clone(), known], &by_ecid, None).unwrap(), "1");
+        // By board (--device): only the systems of that board, as their
+        // serial names it.
+        let of = |board: &str, location: &str| {
+            let mut d = device(Some(System::Installed), location);
+            d.identity.board = Some(board.into());
+            d
+        };
+        let tablets = [of("j71b", "5"), of("j71b", "6"), of("n42", "7")];
+        let board = |b: &str| Selector { board: Some(b.into()), ..Selector::default() };
+        assert_eq!(pick(&tablets, &board("n42"), None).unwrap(), "7");
+        assert_eq!(pick(&tablets, &board("N42"), None).unwrap(), "7");
+        assert_eq!(code(&tablets, &board("j71b"), None), Code::Ambiguous);
+        assert_eq!(code(&tablets, &board("tank"), None), Code::NoDevice);
+        assert_eq!(pick(&tablets, &Selector { location: Some("6".into()), ..board("j71b") }, None).unwrap(), "6");
+        let several = choose(&tablets, &board("j71b"), None).err().unwrap();
+        assert!(several.hint.unwrap().contains("--device BOARD"));
     }
 
     #[test]
