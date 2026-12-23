@@ -304,6 +304,24 @@ fn through(argv: Vec<OsString>, target: &Target) -> Result<Vec<OsString>> {
     Ok(ssh::through(argv, &proxy::command(program, interface)))
 }
 
+/// The `ssh` command line `argv` (to [`ssh::HOST`]) going out through the
+/// USB network interface of the one running Orchard system on `board`
+/// (`BOARD:` in its USB serial), so it reaches that device and no other
+/// Orchard device on the cable at the same time. Unchanged where this
+/// computer shows no such interface; refused where several devices of that
+/// board run.
+pub fn through_board(argv: Vec<OsString>, board: &str) -> Result<Vec<OsString>> {
+    let listed = orchard_usb::list().map_err(|e| Error::new(Code::Usb, e.to_string()))?;
+    let running: Vec<usize> = (0..listed.len())
+        .filter(|&i| listed[i].mode == Mode::Linux && listed[i].system.is_some() && listed[i].identity.board.as_deref() == Some(board))
+        .collect();
+    match running.as_slice() {
+        [] => Ok(argv),
+        [one] => through(argv, &Chosen(*one).found(&listed)),
+        _ => Err(Error::new(Code::Refused, format!("{} devices of board {board} run Orchard on USB: unplug all but one", running.len()))),
+    }
+}
+
 /// The running installed system the selector means, for [`grant`] (as
 /// [`target`] chooses it), and the user an install here remembered for it,
 /// if any.

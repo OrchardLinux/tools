@@ -201,9 +201,10 @@ pub struct Emmc {
     pub boot: EmmcBoot,
 }
 
-/// One maker's update with the boot loader (`lk`, for UBOOT) and the
-/// secure firmware (`tz`, for TEE1 and TEE2) the install writes, each a
-/// member picked by its SHA-256.
+/// One maker's update with the boot loader (`lk`, for UBOOT), the secure
+/// firmware (`tz`, for TEE1 and TEE2) and, where named, the preloader that
+/// goes with them (`preloader`, for boot0 at 0, written last), each a member
+/// picked by its SHA-256. Without a preloader the stick's own goes back.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chain {
@@ -214,6 +215,10 @@ pub struct Chain {
     pub lk_sha256: String,
     pub tz: String,
     pub tz_sha256: String,
+    #[serde(default)]
+    pub preloader: Option<String>,
+    #[serde(default)]
+    pub preloader_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

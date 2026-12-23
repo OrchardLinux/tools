@@ -279,6 +279,11 @@ pub struct Pieces {
     /// Amazon's old LK and TZ, from its update.
     pub lk: Vec<u8>,
     pub tz: Vec<u8>,
+    /// The preloader from the same update (amonet writes the one that goes
+    /// with the old LK, `flash_binary(dev, "../bin/preloader_prod.img", 0)`),
+    /// written whole to boot0 at 0 as the last step; None: the stick's own
+    /// head goes back.
+    pub preloader: Option<Vec<u8>>,
     /// Behind the fake header already ([`android_boot::behind_fake_header`]).
     pub boot: Vec<u8>,
     pub recovery: Vec<u8>,
@@ -373,7 +378,10 @@ pub fn install(stick: &mut dyn Stick, emmc: &Emmc, survey: &Survey, pieces: &Pie
     stick.write(Area::User, misc.0, &vec![0; misc.1 as usize])?;
 
     say(progress, "Putting the preloader back");
-    stick.write(Area::Boot0, 0, &pieces.preloader_head)?;
+    match &pieces.preloader {
+        Some(preloader) => stick.write(Area::Boot0, 0, preloader)?,
+        None => stick.write(Area::Boot0, 0, &pieces.preloader_head)?,
+    }
     say(progress, "Restarting the stick");
     stick.restart()
 }
@@ -516,10 +524,11 @@ fn identity(cache: &Path) -> Result<PathBuf> {
 /// whose LK the LK payload is for (`chain` in emmc.toml).
 pub const NO_AMAZON_UPDATE: &str = "No known Amazon update matches this Fire TV Stick yet.";
 
-/// Amazon's old LK and TZ from the first update of the data whose members
-/// have the SHA-256s it names; the cache keeps them by hash. With no such
-/// update known, nothing is installed.
-pub fn amazon_chain(store: &Store, chain: &[Chain]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// Amazon's old LK and TZ (and the preloader, where the data names one)
+/// from the first update of the data whose members have the SHA-256s it
+/// names; the cache keeps them by hash. With no such update known, nothing
+/// is installed.
+pub fn amazon_chain(store: &Store, chain: &[Chain]) -> Result<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
     let Some(update) = chain.first() else {
         return Err(refused(NO_AMAZON_UPDATE));
     };
@@ -536,7 +545,19 @@ pub fn amazon_chain(store: &Store, chain: &[Chain]) -> Result<(Vec<u8>, Vec<u8>)
         store.put(&key, &data)?;
         Ok(data)
     };
-    Ok((member(&update.lk, &update.lk_sha256)?, member(&update.tz, &update.tz_sha256)?))
+    let preloader = match (&update.preloader, &update.preloader_sha256) {
+        (Some(name), Some(sha)) => {
+            let data = member(name, sha)?;
+            // A boot0 image starts with its EMMC_BOOT header (amonet's and Amazon's alike).
+            if !data.starts_with(b"EMMC_BOOT") {
+                return Err(Error::new(Code::Format, format!("{name} in Amazon's update is no boot0 preloader")).context(&update.url));
+            }
+            Some(data)
+        }
+        (None, None) => None,
+        _ => return Err(Error::new(Code::Format, "the board data names a preloader without its SHA-256, or the other way round").context(&update.url)),
+    };
+    Ok((member(&update.lk, &update.lk_sha256)?, member(&update.tz, &update.tz_sha256)?, preloader))
 }
 
 /// The stick over its USB network: `ssh` as root to the install system.
@@ -560,12 +581,16 @@ fn quote(word: &str) -> String {
 
 impl Ssh {
     /// Connects, waiting up to 60 s for the install system's SSH.
-    pub fn connect(cache: &Path) -> Result<Ssh> {
+    pub fn connect(cache: &Path, board: &str) -> Result<Ssh> {
         // The cable is the trust: a fresh install system makes its key at
         // boot, learned here once for this start.
         let hosts = identity(cache)?.with_file_name(format!("known_hosts-emmc-{}", std::process::id()));
         let _ = std::fs::remove_file(&hosts);
+        // Through the stick's own USB interface: the address alone is every
+        // Orchard device's (crates/usb/src/network.rs), and another one on
+        // the cable would answer in its place.
         let argv = orchard_remote::ssh::payload(&identity(cache)?, &hosts, orchard_remote::ssh::HOST, false);
+        let argv = orchard_remote::through_board(argv, board)?;
         let ssh = Ssh { argv, hosts };
         orchard_remote::ssh::wait(&ssh.argv, &|| Ok(()), Duration::from_secs(60))?;
         Ok(ssh)
@@ -643,7 +668,16 @@ impl Ssh {
                 }
                 let err = errors.join().unwrap_or_default();
                 if !status.success() {
-                    return Err(Error::new(Code::Io, format!("on the stick: {}", err.trim())).context(command.split_whitespace().next().unwrap_or("")));
+                    // A program that reports in JSON lines (install_device.py) gives
+                    // its reason on standard output: the last error it printed.
+                    let printed = String::from_utf8_lossy(&out).into_owned();
+                    let reason = printed
+                        .lines()
+                        .rev()
+                        // install_device.py: emit('error', code=…, detail=…).
+                        .find_map(|l| serde_json::from_str::<Value>(l).ok().filter(|e| e["event"] == "error").map(|e| format!("{} ({})", e["detail"].as_str().unwrap_or(""), e["code"].as_str().unwrap_or(""))))
+                        .unwrap_or_else(|| err.trim().to_owned());
+                    return Err(Error::new(Code::Io, format!("on the stick: {reason}")).context(command.split_whitespace().next().unwrap_or("")));
                 }
                 return Ok(out);
             }
@@ -816,7 +850,7 @@ impl Stick for Ssh {
              mount -t tmpfs -o mode=0755 tmpfs /newroot/run; mkdir -p /newroot/run/orchard /newroot/boot; \
              mount --bind {run} /newroot/run/orchard; cp /install/install_device.py /install/boot-entries {run}/; \
              mkdir -p /newroot/etc/orchard; cp {run}/{BOOT_CONFIG} /newroot/etc/orchard/{BOOT_CONFIG}; \
-             chroot /newroot python3 /run/orchard/install_device.py finish /run/orchard/plan.json; status=$?; \
+             status=0; chroot /newroot python3 /run/orchard/install_device.py finish /run/orchard/plan.json || status=$?; \
              rm -f {run}/secrets.json; sync; for point in run/orchard run dev sys proc ''; do umount /newroot/$point; done; sync; exit $status",
             fs = quote(fs_uuid),
             label = quote(label),
@@ -893,7 +927,7 @@ pub fn applies(executor: &Executor, device: &Device) -> Result<bool> {
 /// network. Nothing is written.
 pub fn size(executor: &Executor, device: &Device) -> Result<u64> {
     let emmc = Catalog::open(&executor.data()?)?.board(&device.board)?.emmc()?;
-    let mut stick = Ssh::connect(executor.cache())?;
+    let mut stick = Ssh::connect(executor.cache(), &device.board)?;
     Ok(check(&mut stick, &emmc)?.emmc_bytes)
 }
 
@@ -959,7 +993,7 @@ pub fn run(
     progress(Progress::Backup(0));
     // What can be refused without the stick, first.
     say(progress, "Getting Amazon's TZ and LK from Amazon's update");
-    let (lk, tz) = amazon_chain(&store, &emmc.chain)?;
+    let (lk, tz, preloader) = amazon_chain(&store, &emmc.chain)?;
     let release = executor.release_for(&device.board)?;
     let platform = release
         .platform_for(&device.board)
@@ -980,7 +1014,7 @@ pub fn run(
     }
 
     say(progress, "Connecting to the stick over its USB network");
-    let mut stick = Ssh::connect(executor.cache())?;
+    let mut stick = Ssh::connect(executor.cache(), &device.board)?;
     say(progress, "Checking the stick");
     let survey = check(&mut stick, &emmc)?;
     let root = survey.partition(&emmc.root.partition)?.clone();
@@ -1057,6 +1091,7 @@ pub fn run(
         lk_payload,
         lk,
         tz,
+        preloader,
         boot,
         recovery,
     };
@@ -1337,6 +1372,7 @@ dtb = "mt8127-amazon-tank-tz"
             lk_payload: vec![0x11; 1000],
             lk: vec![0x22; 1000],
             tz: vec![0x33; 1000],
+            preloader: None,
             boot: vec![0x44; 3000],
             recovery: vec![0x55; 3000],
         }
@@ -1388,6 +1424,24 @@ dtb = "mt8127-amazon-tank-tz"
         data.check.partitions.push("system".into());
         let error = check(&mut Fake::new(), &data).unwrap_err();
         assert!(error.to_string().contains("system"), "{error}");
+    }
+
+    /// With the update's preloader named (amonet writes the old one that
+    /// goes with the old LK), boot0 ends up starting with it, written last;
+    /// the stick's own head is not put back.
+    #[test]
+    fn the_updates_preloader_goes_to_boot0_last() {
+        let mut stick = Fake::new();
+        let survey = check(&mut stick, &emmc()).unwrap();
+        let mut pieces = pieces(&mut stick);
+        let mut preloader = b"EMMC_BOOT".to_vec();
+        preloader.resize(110080, 0x66);
+        pieces.preloader = Some(preloader.clone());
+        install(&mut stick, &emmc(), &survey, &pieces, &job(), &mut |_| {}).unwrap();
+        assert_eq!(&stick.areas["boot0"][..preloader.len()], &preloader[..]);
+        let last_boot0 = stick.log.iter().rposition(|l| l.contains("boot0")).unwrap();
+        let last_other = stick.log.iter().rposition(|l| !l.contains("boot0") && !l.contains("restart")).unwrap();
+        assert!(last_boot0 > last_other, "{:?}", stick.log);
     }
 
     #[test]
@@ -1501,6 +1555,23 @@ dtb = "mt8127-amazon-tank-tz"
         assert_eq!(&std::fs::read(dir.path().join("rpmb-block0.bin")).unwrap()[..4], b"AMZN");
         assert_eq!(manifest["rpmb_counter"], 7);
         assert!(stick.log.is_empty(), "a backup writes nothing");
+    }
+
+    /// The board data's Amazon update, read from Amazon's server as the
+    /// install reads it: LK, TZ and preloader by range from the 489 MB file,
+    /// each checked by its SHA-256. Network and ORCHARD_TEST_DATA:
+    /// `cargo test -p orchard-runtime -- --ignored amazon_chain_from_amazon`.
+    #[test]
+    #[ignore]
+    fn amazon_chain_from_amazon() {
+        let data = std::env::var("ORCHARD_TEST_DATA").expect("ORCHARD_TEST_DATA");
+        let emmc = orchard_boards::catalog::Catalog::open(Path::new(&data)).unwrap().board("tank").unwrap().emmc().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        // amazon_chain checks every member against the data's SHA-256.
+        let (lk, tz, preloader) = amazon_chain(&store, &emmc.chain).unwrap();
+        assert!(!lk.is_empty() && !tz.is_empty());
+        assert!(preloader.unwrap().starts_with(b"EMMC_BOOT"));
     }
 
     #[test]

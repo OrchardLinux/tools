@@ -140,12 +140,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   Wi-Fi addresses from its IDME, and its device tree for starting behind
   Amazon's TrustZone) and the install system behind their fake headers, and
   the system into `userdata` (its bar, then the finishing steps). Later
-  kernel updates make the boot image again on the stick by themselves. Until
-  a healthy stick confirms which Amazon update carries the boot loader this
-  needs, Install stops with "No known Amazon update matches this Fire TV
-  Stick yet." and "Nothing was written to the Fire TV Stick."; Try again
-  goes back to the download mode steps. Untested on a stick: the only one
-  here can't start from its storage.
+  kernel updates make the boot image again on the stick by themselves.
+  Amazon's old boot chain is the one in Amazon's Fire OS 5.2.7.1 update (LK,
+  TrustZone and preloader, read by range from Amazon's server, each checked
+  by SHA-256), the old preloader written last as amonet does; where orchard's
+  data names no update, Install stops with "Nothing was written to the Fire
+  TV Stick." Untested on a stick: the only one here can't start from its
+  storage.
 - Picking Stable on "Choose a system" works even when Edge's newest build
   can't be fetched: switching the channel fetches that channel's system
   right away, and a failed download of a choice not taken yet no longer
