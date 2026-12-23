@@ -282,7 +282,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   backup it never made. An install whose device turned out to take the 32-bit
   system (the Fire TV Stick) while the 64-bit one was already downloading
   no longer waits at "Still downloading" for good: the 32-bit one is
-  downloaded in its place.
+  downloaded in its place. A stick whose install system already took an
+  earlier disk install's file is started again by the installer and the
+  install goes on, instead of stopping without a word.
 
 ## [0.4.21] - 2026-12-18
 

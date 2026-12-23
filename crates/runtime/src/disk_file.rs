@@ -102,9 +102,9 @@ pub fn create(path: &Path, bytes: u64) -> std::io::Result<()> {
 }
 
 /// Serves the disk file to the device on `usb` until `stop` is set, the
-/// device lets it go, or refuses it. A dropped link is opened again: the
-/// device sends again what it still owes.
-pub fn serve(usb: orchard_usb::Device, path: PathBuf, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+/// device lets it go, or refuses it (said on `refused`). A dropped link is
+/// opened again: the device sends again what it still owes.
+pub fn serve(usb: orchard_usb::Device, path: PathBuf, stop: Arc<AtomicBool>, refused: std::sync::mpsc::Sender<orchard_usb::disk::Status>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let disk = match orchard_usb::disk::Disk::open(&path) {
             Ok(disk) => disk,
@@ -114,7 +114,11 @@ pub fn serve(usb: orchard_usb::Device, path: PathBuf, stop: Arc<AtomicBool>) -> 
         while !stop.load(Ordering::SeqCst) {
             match orchard_usb::disk::serve(&usb, &disk) {
                 orchard_usb::disk::End::Detached => return eprintln!("disk: the device let {} go", path.display()),
-                orchard_usb::disk::End::Refused(status) => return eprintln!("disk: the device refused {}: {status:?}", path.display()),
+                orchard_usb::disk::End::Refused(status) => {
+                    eprintln!("disk: the device refused {}: {status:?}", path.display());
+                    let _ = refused.send(status);
+                    return;
+                }
                 orchard_usb::disk::End::Lost(e) => {
                     if !said {
                         eprintln!("disk: {e} (trying again)");

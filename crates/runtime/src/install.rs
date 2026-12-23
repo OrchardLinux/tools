@@ -92,7 +92,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default(), unit_files: None, emmc: false }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false }.run(rx));
     tx
 }
 
@@ -130,6 +130,9 @@ struct Worker {
     current: Option<Interrupted>,
     /// The disk file being served, and what stops serving it (`--disk`).
     disk: Option<(std::path::PathBuf, Arc<AtomicBool>)>,
+    /// The disk file this install goes into, once named and made: an install
+    /// system started again takes it without asking again.
+    disk_chosen: Option<std::path::PathBuf>,
     /// The session's install system said done (set from its events): the
     /// device leaving after that is the restart, not a failure.
     done: Arc<AtomicBool>,
@@ -450,7 +453,19 @@ impl Worker {
         if self.session.is_some() && self.usb.as_ref().is_some_and(|current| same_enumeration(current, usb)) {
             return Ok(());
         }
-        let info = self.connect(usb, device)?;
+        let info = match self.connect(usb, device.clone()) {
+            // Serving another disk: started again, it comes back by itself
+            // (the stick in its boot ROM's download mode), and the flow
+            // starts it for this disk from there.
+            Err(Fail::Restart(why)) => {
+                eprintln!("{} install: the install system running on the device has another disk ({why}): restarting it", stamp());
+                self.session = None;
+                self.usb = None;
+                return crate::mediatek_emmc::restart_install_system(&self.executor, &device)
+                    .map_err(|e| Fail::Other(Error::new(e.code, format!("the install system running on the device serves another disk, and restarting it failed: {e}"))));
+            }
+            other => other?,
+        };
         if self.emmc {
             return self.inspect_emmc();
         }
@@ -649,6 +664,29 @@ impl Worker {
         if self.disk.is_some() {
             return Ok(());
         }
+        let path = match self.disk_chosen.clone() {
+            Some(path) => path,
+            None => self.choose_disk(&choice, device)?,
+        };
+        eprintln!("install: into the disk file {}", path.display());
+        self.send(Event::DiskFile(path.display().to_string()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (refused, said) = std::sync::mpsc::channel();
+        crate::disk_file::serve(usb.clone(), path.clone(), stop.clone(), refused);
+        self.disk = Some((path, stop.clone()));
+        // An install system that serves another disk already (one an
+        // earlier run gave it) refuses this one at once; its receiver
+        // would wait on that disk for good.
+        if let Ok(status) = said.recv_timeout(DISK_REFUSAL_WAIT) {
+            stop.store(true, Ordering::SeqCst);
+            self.disk = None;
+            return Err(Fail::Restart(format!("{status:?}")));
+        }
+        Ok(())
+    }
+
+    /// The disk file's name (asking when it is taken), made when new.
+    fn choose_disk(&mut self, choice: &crate::disk_file::DiskFile, device: &Device) -> std::result::Result<std::path::PathBuf, Fail> {
         let release = self.executor.release_for(&device.board)?;
         let mut path = choice.file.clone().unwrap_or_else(|| crate::disk_file::default_path(&release.name, &device.board));
         let mut fresh = !path.exists();
@@ -672,12 +710,8 @@ impl Worker {
         if fresh {
             crate::disk_file::create(&path, crate::disk_file::size()).map_err(|e| Error::new(Code::Io, format!("{}: {e}", path.display())))?;
         }
-        eprintln!("install: into the disk file {}", path.display());
-        self.send(Event::DiskFile(path.display().to_string()));
-        let stop = Arc::new(AtomicBool::new(false));
-        crate::disk_file::serve(usb.clone(), path.clone(), stop.clone());
-        self.disk = Some((path, stop));
-        Ok(())
+        self.disk_chosen = Some(path.clone());
+        Ok(path)
     }
 
     /// Tells the flow where the install stands, by the device's phase (past
@@ -1130,7 +1164,14 @@ fn wait_for_approval(usb: &orchard_usb::Device) -> std::result::Result<orchard_u
 enum Fail {
     Proto(Failure),
     Other(Error),
+    /// The running install system can't serve this install (it has another
+    /// disk): restart it ([`Worker::open`]).
+    Restart(String),
 }
+
+/// How long a device's disk program takes to refuse a disk it can't take:
+/// it answers the first Hello at once (0.8 s in 2026-12-23-170146-cli-tank.log).
+const DISK_REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl From<Failure> for Fail {
     fn from(f: Failure) -> Fail {
@@ -1149,6 +1190,7 @@ impl std::fmt::Display for Fail {
         match self {
             Fail::Proto(e) => e.fmt(f),
             Fail::Other(e) => e.fmt(f),
+            Fail::Restart(why) => write!(f, "the install system running on the device has another disk ({why})"),
         }
     }
 }
@@ -1281,6 +1323,7 @@ mod tests {
             lost_to: None,
             current: None,
             disk: None,
+            disk_chosen: None,
             done: Arc::new(AtomicBool::new(done)),
             unit_files: None,
             emmc: false,

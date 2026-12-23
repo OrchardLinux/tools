@@ -258,7 +258,7 @@ impl Executor {
             let mut waits = WAITS.iter();
             // The root for the device's architecture in its place: the flow
             // waits for this asset, and hears of it only from here.
-            let mut for_device = |board: &mut Option<String>| {
+            let for_device = |board: &mut Option<String>| {
                 let known = root_board.lock().expect("root board lock").clone();
                 guessed.store(0, SeqCst);
                 eprintln!("fetch {asset:?}: the device takes the other architecture's root; fetching that one");

@@ -3877,6 +3877,116 @@ fn a_disk_install_goes_on_with_the_install_system_running_on_the_stick() {
 }
 
 #[test]
+fn a_disk_install_on_a_stick_whose_install_system_has_another_disk_starts_it_again() {
+    // The running install system already serves an earlier run's disk: the
+    // worker restarts it (nothing is said to the flow), the stick leaves
+    // and comes back in its boot ROM's download mode (its eMMC doesn't
+    // start), and the install system starts from there with this run's disk.
+    let running = Device { id: DeviceId("818ab817bda5".into()), ..tank_seen() };
+    let flow = Flow { disk_install: true, ..with_tank() };
+    let (flow, _) = step(App::Installer, flow, seen(running.clone(), UsbMode::Install));
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Install, .. }), "{:?}", flow.state);
+    let (flow, _) = steps_from(flow, vec![Event::DiskFile("/disks/omarchy-a-tank.img".into()), Event::Detached { id: running.id.clone() }]);
+    assert!(matches!(flow.state, State::Connect), "{:?}", flow.state);
+    let (flow, e) = step(App::Installer, flow, seen(tank_seen(), UsbMode::PwnedDfu));
+    assert!(matches!(&flow.state, State::CreateAccount { device, env: None, .. } if device.id == tank_seen().id), "{:?}", flow.state);
+    assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)), "{e:?}");
+    // Its install system then reports as any: the account, then the install.
+    let (flow, _) = steps_from(flow, vec![seen(running.clone(), UsbMode::Install), Event::EnvReady { layout: emmc() }]);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
+    assert_eq!(flow.disk_file.as_deref(), Some("/disks/omarchy-a-tank.img"));
+}
+
+/// Henrik's session of 2026-12-23 with his Fire TV Stick (its eMMC dead),
+/// in its order, the runtime's part as the events it sends:
+/// 1. the window: the stick in download mode, its install system for the
+///    eMMC, whose check finds no eMMC: "Nothing was written…"; the window
+///    quits and the install system keeps running;
+/// 2. `orchard install --disk --device tank`: the running install system
+///    (its disk interface added: it leaves and comes back), the disk file
+///    replaced, the install to its end;
+/// 3. the same again with that install system, which has run 2's disk: it
+///    is started again (it leaves, the boot ROM's download mode), and the
+///    install goes to its end from there.
+/// After every step: no state waits for a file nothing fetches.
+#[test]
+fn henriks_fire_tv_stick_session_goes_to_its_end() {
+    let edge_first = vec![System {
+        id: "omarchy-a".into(),
+        name: "Omarchy A".into(),
+        channels: vec![offer(Channel::Edge, Orchard::Dev), offer(Channel::Stable, Orchard::Dev)],
+        formerly: Vec::new(),
+        unavailable: Default::default(),
+    }];
+    // Every step: a file the install waits for is being fetched.
+    let check = |flow: &Flow, at: &str| {
+        if let Some(asset) = flow.waiting_for() {
+            assert!(matches!(flow.assets.get(asset), AssetState::Fetching | AssetState::Failed(..)), "{at}: waits for {asset:?}, which nothing fetches ({:?})", flow.assets.get(asset));
+        }
+    };
+    let drive = |mut flow: Flow, events: Vec<Event>, at: &str| -> (Flow, Vec<Effect>) {
+        let mut all = Vec::new();
+        for event in events {
+            let said = format!("{at}: {event:?}");
+            let (next, e) = step(App::Installer, flow, event);
+            check(&next, &said);
+            flow = next;
+            all.extend(e);
+        }
+        (flow, all)
+    };
+    let files = || [Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage, Asset::Chain, Asset::Palera1n].map(Event::AssetReady).to_vec();
+    let running = Device { id: DeviceId("818ab817bda5".into()), ..tank_seen() };
+    assert_eq!(Channel::default(), Channel::Edge, "Edge wherever nothing else was asked for");
+    assert!(tank().arm, "the stick takes the 32-bit root (the runtime's part: exec.rs's test)");
+
+    // 1. The window.
+    let window = Flow { one_app: true, download_boards: vec![tank()], ..Flow::new() };
+    let (flow, first) = drive(window, vec![Event::Started, Event::Systems(edge_first.clone()), Event::DownloadSteps("tank".into())], "window");
+    assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Edge, .. }), "{:?}", flow.state);
+    let (flow, e) = drive(flow, vec![Event::Continue, seen(tank_seen(), UsbMode::PwnedDfu)], "window");
+    assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)), "{e:?}");
+    assert!(first.iter().chain(&e).any(|e| *e == Effect::Fetch(Asset::RootImage)), "the root fetched: {first:?} {e:?}");
+    let (flow, _) = drive(flow, vec![Event::Detached { id: tank_seen().id }, seen(running.clone(), UsbMode::Install), Event::InstallRefusedUntouched("The stick's storage doesn't answer: Linux finds no eMMC on it.".into())], "window");
+    assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+    assert_eq!(install_failed_text(flow.state.device(), flow.install_untouched, flow.disk_install), "Nothing was written to the Fire TV Stick.");
+
+    // 2. The terminal, --disk, the stick still running that install system.
+    let run = || Flow { disk_install: true, channel: Some(Channel::default()), download_boards: vec![tank()], ..Flow::new() };
+    let to_the_end = |flow: Flow, at: &str| {
+        let (flow, _) = drive(flow, vec![Event::EnvReady { layout: Layout { total_gb: 32, ..emmc() } }], at);
+        assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{at}: {:?}", flow.state);
+        let (flow, _) = drive(flow, files(), at);
+        assert_eq!(flow.waiting_for(), None, "{at}");
+        let (flow, _) = drive(flow, vec![Event::EditAccount(account()), Event::Continue, Event::Approve(true), Event::Continue], at);
+        assert!(matches!(flow.state, State::Installing { .. }), "{at}: {:?}", flow.state);
+        let (flow, _) = drive(flow, vec![Event::InstallProgress(50), Event::Streamed, Event::InstallFinished { ok: true }], at);
+        assert!(matches!(flow.state, State::Starting { .. }), "{at}: {:?}", flow.state);
+        flow
+    };
+    let (flow, e) = drive(run(), vec![Event::Started], "run 1");
+    assert!(e.contains(&Effect::Fetch(Asset::RootImage)), "the root from the start: {e:?}");
+    let (flow, e) = drive(flow, vec![seen(running.clone(), UsbMode::Install)], "run 1");
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Install, .. }), "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "the running one is taken: {e:?}");
+    // The disk interface added: it leaves and comes back; the file replaced.
+    let (flow, _) = drive(flow, vec![Event::Detached { id: running.id.clone() }, seen(running.clone(), UsbMode::Install), Event::DiskExists("/disks/omarchy-a-tank.img".into()), Event::DiskFile("/disks/omarchy-a-tank.img".into())], "run 1");
+    to_the_end(flow, "run 1");
+
+    // 3. Again, with that install system, which has run 2's disk: restarted
+    // by the worker, back in the boot ROM's download mode by itself.
+    let (flow, _) = drive(run(), vec![Event::Started, seen(running.clone(), UsbMode::Install), Event::DiskFile("/disks/omarchy-a-tank.img".into()), Event::Detached { id: running.id.clone() }], "run 2");
+    assert!(matches!(flow.state, State::Connect), "{:?}", flow.state);
+    let (flow, e) = drive(flow, vec![seen(tank_seen(), UsbMode::PwnedDfu)], "run 2");
+    assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)), "started again by the disk route: {e:?}");
+    let (flow, _) = drive(flow, vec![Event::Detached { id: tank_seen().id }, seen(running.clone(), UsbMode::Install)], "run 2");
+    let flow = to_the_end(flow, "run 2");
+    assert_eq!(flow.disk_file.as_deref(), Some("/disks/omarchy-a-tank.img"));
+    // Had it failed there: a disk install's words.
+    assert_eq!(install_failed_text(flow.state.device(), false, true), "Nothing on the Fire TV Stick was changed.");
+}
+
+#[test]
 fn linux_running_says_how_the_device_gets_back() {
     assert_eq!(linux_running_text(Model::FireTvStick), "To install again, unplug your Fire TV Stick and plug it back in.");
     assert_eq!(linux_running_text(Model::IpadHome), "To install again, shut down Linux and start your iPad normally.");

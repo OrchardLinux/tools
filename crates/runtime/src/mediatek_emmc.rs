@@ -990,6 +990,18 @@ pub fn add_disk_interface(executor: &Executor, device: &Device) -> Result<()> {
     Ok(())
 }
 
+/// Restarts an install system that is running already and can't serve
+/// this install (it has another disk file): over its USB network, as root
+/// with this computer's key. A stick whose eMMC doesn't start comes back in
+/// the boot ROM's download mode by itself; one that starts from its eMMC
+/// starts that, and goes into download mode only by its CLK and GND steps.
+pub fn restart_install_system(executor: &Executor, device: &Device) -> Result<()> {
+    let stick = Ssh::connect_within(executor.cache(), &device.board, Duration::from_secs(15))?;
+    // After this command has answered: the restart takes the network with it.
+    stick.run("setsid sh -c 'sleep 1; sync; reboot -f' > /dev/null 2>&1 < /dev/null &", Box::new(std::io::empty()), Duration::from_secs(30))?;
+    Ok(())
+}
+
 /// Where the root keeps what its boot image is made with (read by
 /// orchard's /usr/lib/orchard/android-boot on every kernel change): in
 /// the root's /etc/orchard.
