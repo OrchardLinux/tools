@@ -1340,7 +1340,7 @@ mod demo_tests {
         options.cache = dir.path().to_owned();
         options.system = Some("omarchy-a".into());
         let handle = start_demo(options.clone(), Quiet).unwrap();
-        assert_eq!(handle.executor.index(), crate::distributions::index_ref("OrchardLinux/omarchy-a", None, orchard_flow::Channel::Stable));
+        assert_eq!(handle.executor.index(), crate::distributions::index_ref("OrchardLinux/omarchy-a", None, orchard_flow::Channel::Edge));
         // A system the demo doesn't list is refused at once, as the real one is.
         options.system = Some("nothing".into());
         assert!(start_demo(options.clone(), Quiet).is_err());

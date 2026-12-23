@@ -193,7 +193,8 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
                 name: (*name).into(),
                 channels: {
                     let offer = |channel| orchard_flow::Offer { channel, orchard: orchard_flow::Orchard::Dev };
-                    if i == 0 { vec![offer(orchard_flow::Channel::Stable), offer(orchard_flow::Channel::Dev)] } else { vec![offer(orchard_flow::Channel::Stable)] }
+                    // As orchard's distributions.toml lists Omarchy A: edge first (the default), then stable.
+                    if i == 0 { vec![offer(orchard_flow::Channel::Edge), offer(orchard_flow::Channel::Stable)] } else { vec![offer(orchard_flow::Channel::Stable)] }
                 },
                 formerly: Vec::new(),
                 unavailable: orchard_flow::Unavailable {
