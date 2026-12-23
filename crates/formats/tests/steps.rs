@@ -109,6 +109,31 @@ fn the_sgx543_container() {
 }
 
 #[test]
+fn the_sgx554_container() {
+    let kernel = input("kernel32.macho");
+    // The made-up kernel is the SGX543 kext only.
+    assert!(sgx::extract_sgx554(&kernel, "12H321").is_err());
+    // Rename the driver class: the same sections behind the header, taken
+    // by the SGX554 step and refused by the SGX543 one.
+    let mut ipad4 = kernel.clone();
+    let at = ipad4
+        .windows(12)
+        .position(|w| w == b"SGXDriver543")
+        .unwrap();
+    ipad4[at..at + 12].copy_from_slice(b"SGXDriver554");
+    assert_eq!(
+        sha256(&sgx::extract_sgx554(&ipad4, "12H321").unwrap()),
+        "e0fcf6e079f000dce2161c5644c69a683ccd1d2cca465deb76fae8033e8dd791"
+    );
+    assert!(sgx::extract(&ipad4, "12H321").is_err());
+    assert_ne!(
+        sha256(&sgx::extract_sgx554(&ipad4, "14G60").unwrap()),
+        "e0fcf6e079f000dce2161c5644c69a683ccd1d2cca465deb76fae8033e8dd791"
+    );
+    assert!(sgx::extract_sgx554(&ipad4, "").is_err());
+}
+
+#[test]
 fn smartio_of_a_kext_merged_into_the_kernel() {
     let kernel = input("merged.kernel");
     let cache = Kernelcache::new(&kernel).unwrap();

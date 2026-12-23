@@ -5,7 +5,10 @@
 //!
 //! The A5's kext (S5L8940X/8942X) names its driver class `SGXDriver543`,
 //! the A6's (S5L8950X, an SGX543MP3) `SGXDriver543RC2`: another build of
-//! the kext with a microkernel of its own, taken the same way.
+//! the kext with a microkernel of its own, taken the same way.  The A6X's
+//! (S5L8955X, an SGX554MP4) is `SGXDriver554` in the decoded 32-bit iOS 10
+//! prelinked kernel, and its `__data` and `__const` go behind the same
+//! container header (`SGX543FW`), which the kernel's loader reads.
 //!
 //! The driver's offsets into these sections hold for one kernel build only,
 //! so the recipe pins the whole container's hash, addresses and build
@@ -17,6 +20,8 @@ const MAGIC_32: &[u8] = b"\xce\xfa\xed\xfe";
 /// The GPU kext's driver class, as its strings name it: the A5's, then
 /// the A6's.
 const DRIVER_CLASSES: [&[u8]; 2] = [b"SGXDriver543\0", b"SGXDriver543RC2\0"];
+/// The A6X's driver class, in its iOS 10 prelinked kernel.
+const SGX554_CLASSES: [&[u8]; 1] = [b"SGXDriver554\0"];
 const LC_SEGMENT: u32 = 1;
 
 /// A segment of a 32-bit Mach-O: where it is in memory and in the file, and
@@ -91,9 +96,24 @@ fn segments(data: &[u8], base: usize) -> Result<BTreeMap<String, Segment>> {
     Ok(found)
 }
 
-/// The firmware container from the decoded 32-bit kernel, for the kernel
-/// build `build` (such as `12H321`), which goes into its header.
+/// The SGX543 firmware container from the decoded 32-bit kernel, for the
+/// kernel build `build` (such as `12H321`), which goes into its header.
 pub fn extract(kernel: &[u8], build: &str) -> Result<Vec<u8>> {
+    extract_classes(kernel, build, &DRIVER_CLASSES, "IMGSGX543")
+}
+
+/// The SGX554 firmware container from the decoded 32-bit iOS 10 kernel, for
+/// the kernel build `build` (such as `14G60`), which goes into its header.
+pub fn extract_sgx554(kernel: &[u8], build: &str) -> Result<Vec<u8>> {
+    extract_classes(kernel, build, &SGX554_CLASSES, "SGXDriver554")
+}
+
+fn extract_classes(
+    kernel: &[u8],
+    build: &str,
+    classes: &[&[u8]],
+    name: &str,
+) -> Result<Vec<u8>> {
     if build.is_empty() || build.len() > 16 || !build.is_ascii() {
         return Err(Error("bad SGX build id"));
     }
@@ -125,15 +145,18 @@ pub fn extract(kernel: &[u8], build: &str) -> Result<Vec<u8>> {
         let strings = kext.get("__TEXT").and_then(|text| text.sections.get("__cstring").copied());
         if let Some(strings) = strings {
             let strings = section(strings)?;
-            if DRIVER_CLASSES.iter().any(|class| contains(strings, class)) {
+            if classes.iter().any(|class| contains(strings, class)) {
                 matches.push(kext);
             }
         }
     }
     let [kext] = matches.as_slice() else {
-        return Err(Error("kernel does not hold exactly one IMGSGX543 kext"));
+        return Err(Error(match name {
+            "SGXDriver554" => "kernel does not hold exactly one SGXDriver554 kext",
+            _ => "kernel does not hold exactly one IMGSGX543 kext",
+        }));
     };
-    let missing = Error("IMGSGX543 kext lacks its firmware sections");
+    let missing = Error("SGX kext lacks its firmware sections");
     let data_at = *kext.get("__DATA").and_then(|s| s.sections.get("__data")).ok_or(missing)?;
     let const_at = *kext.get("__TEXT").and_then(|s| s.sections.get("__const")).ok_or(missing)?;
     let (data, constants) = (section(data_at)?, section(const_at)?);
