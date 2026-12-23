@@ -181,6 +181,78 @@ pub struct Patch {
     pub why: String,
 }
 
+/// How an install writes a board's whole eMMC, from `emmc.toml` beside its
+/// `device.toml` (the Fire TV Stick's; orchard docs/bring-up/tank.md).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Emmc {
+    pub schema: u32,
+    /// The maker's updates whose boot loader the LK payload is for.
+    pub chain: Vec<Chain>,
+    pub check: EmmcCheck,
+    pub payload: EmmcPayload,
+    pub sej: Window,
+    pub identity: EmmcIdentity,
+    pub root: EmmcRoot,
+}
+
+/// One maker's update with the boot loader (`lk`, for UBOOT) and the
+/// secure firmware (`tz`, for TEE1 and TEE2) the install writes, each a
+/// member picked by its SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chain {
+    pub url: String,
+    pub size: u64,
+    pub version: String,
+    pub lk: String,
+    pub lk_sha256: String,
+    pub tz: String,
+    pub tz_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmmcCheck {
+    /// GPT names a known unit has.
+    pub partitions: Vec<String>,
+    /// How boot0 and boot1 start.
+    pub boot0: String,
+    pub boot1: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmmcPayload {
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// A register window: base address and size.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Window {
+    pub base: u32,
+    pub size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmmcIdentity {
+    /// The device tree node of the Bluetooth controller (local-bd-address).
+    pub bluetooth: String,
+    /// The node of the USB port the Wi-Fi is on, and the Wi-Fi's compatible.
+    pub wifi_port: String,
+    pub wifi_compatible: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmmcRoot {
+    /// The GPT partition the root goes into.
+    pub partition: String,
+}
+
 /// A feature from `features.toml`: its key and its label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Feature {
@@ -655,6 +727,28 @@ impl Board {
             if !safe || file.bytes == 0 || file.offset.checked_add(file.bytes).is_none() {
                 return Err(Error::new(Code::Format, format!("firmware file {} is no file below lib/firmware", file.destination)).context(path.display()));
             }
+        }
+        Ok(data)
+    }
+
+    /// How an install writes the board's whole eMMC (`emmc.toml`); NotFound
+    /// for a board without one.
+    pub fn emmc(&self) -> Result<Emmc> {
+        let path = self.dir.join("emmc.toml");
+        if !path.is_file() {
+            return Err(Error::new(Code::NotFound, "the board's data has no emmc.toml: no install writes its whole eMMC").context(&self.name));
+        }
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let data: Emmc = toml::from_str(&text).map_err(|e| Error::new(Code::Format, e.message().to_owned())).context(path.display())?;
+        if data.schema != 1 {
+            return Err(Error::new(Code::Format, format!("schema {} is newer than this orchard reads", data.schema)).context(path.display()));
+        }
+        let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Some(bad) = data.chain.iter().find(|c| !hex(&c.lk_sha256) || !hex(&c.tz_sha256) || !c.url.starts_with("https://")) {
+            return Err(Error::new(Code::Format, format!("the update {} needs an https URL and SHA-256s", bad.version)).context(path.display()));
+        }
+        if data.payload.offset % 512 != 0 || data.payload.size % 512 != 0 || data.payload.size == 0 {
+            return Err(Error::new(Code::Format, "the payload's place in boot0 is not whole blocks").context(path.display()));
         }
         Ok(data)
     }
@@ -1579,6 +1673,52 @@ mod tests {
         assert_eq!(recipe.firmware, "1A1");
         assert_eq!(recipe.patch["iBSS"][0].name, "hbootpatcher");
         assert_eq!(data.recipe(recipe).unwrap().ipsw.build, "1A1");
+    }
+
+    /// orchard's devices/tank/emmc.toml, as it is (2026-12-23).
+    const TANK_EMMC: &str = r#"schema = 1
+chain = []
+[check]
+partitions = ["UBOOT", "TEE1", "TEE2", "boot", "recovery", "MISC", "userdata"]
+boot0 = "EMMC_BOOT"
+boot1 = "beefdeed"
+[payload]
+offset = 0x80000
+size = 0x80000
+[sej]
+base = 0x1000a000
+size = 0x60
+[identity]
+bluetooth = "/soc/serial@11003000/bluetooth"
+wifi_port = "/soc/usb@11270000"
+wifi_compatible = "usb a5c,bd27"
+[root]
+partition = "userdata"
+"#;
+
+    fn emmc_board(text: &str) -> Result<Emmc> {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("devices/x");
+        fs::create_dir_all(&board).unwrap();
+        fs::write(board.join("device.toml"), "[device]\nname = \"X\"\n[match.dfu]\nchip = 0x8127\nboard = 0\n").unwrap();
+        fs::write(board.join("emmc.toml"), text).unwrap();
+        Catalog::open(dir.path()).unwrap().board("x").unwrap().emmc()
+    }
+
+    #[test]
+    fn reads_a_whole_emmc_install_and_its_updates() {
+        let emmc = emmc_board(TANK_EMMC).unwrap();
+        assert!(emmc.chain.is_empty());
+        assert_eq!((emmc.payload.offset, emmc.sej.base), (0x80000, 0x1000_a000));
+        assert_eq!(emmc.root.partition, "userdata");
+        let sha = "ab".repeat(32);
+        let one = TANK_EMMC.replace("chain = []\n", "")
+            + &format!("[[chain]]\nurl = \"https://e/u.bin\"\nsize = 1\nversion = \"5.2.6.0\"\nlk = \"images/lk.bin\"\nlk_sha256 = \"{sha}\"\ntz = \"images/tz.img\"\ntz_sha256 = \"{sha}\"\n");
+        assert_eq!(emmc_board(&one).unwrap().chain[0].lk, "images/lk.bin");
+        assert_eq!(emmc_board(&one.replace("https://", "http://")).unwrap_err().code, Code::Format);
+        assert_eq!(emmc_board(&TANK_EMMC.replace("offset = 0x80000", "offset = 0x80001")).unwrap_err().code, Code::Format);
+        assert_eq!(emmc_board(&TANK_EMMC.replace("schema = 1", "schema = 2")).unwrap_err().code, Code::Format);
+        assert_eq!(emmc_board(&(TANK_EMMC.to_owned() + "stray = 1\n")).unwrap_err().code, Code::Format);
     }
 
     #[test]
