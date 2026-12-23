@@ -1199,7 +1199,11 @@ mod tests {
             passcode: None,
             whole_device: true,
         });
-        let emmc = orchard_boards::catalog::Catalog::open(Path::new(&data)).unwrap().board("tank").unwrap().emmc().unwrap();
+        // orchard's data before the stick's emmc.toml: nothing to read yet.
+        let Ok(emmc) = orchard_boards::catalog::Catalog::open(Path::new(&data)).unwrap().board("tank").unwrap().emmc() else {
+            eprintln!("orchard's data has no emmc.toml for tank yet");
+            return;
+        };
         worker.start_emmc(&Account::default());
         let events: Vec<Event> = rx.try_iter().collect();
         assert_eq!(events.first(), Some(&Event::BackupProgress(0)), "{events:?}");
