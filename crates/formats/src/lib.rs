@@ -4,6 +4,7 @@
 //! orchard crates. Every function takes bytes and returns bytes or a parsed
 //! value that borrows from its input.
 pub mod adt;
+pub mod android_boot;
 pub mod aop;
 pub mod apple_nvram;
 pub mod apfs;
@@ -28,6 +29,7 @@ pub mod hfs;
 pub mod hfs_edit;
 pub mod hfs_write;
 pub mod iboot;
+pub mod idme;
 pub mod im4p;
 pub mod img3;
 pub mod img4;
@@ -39,6 +41,8 @@ pub mod lzss;
 pub mod m1n1;
 pub mod macho;
 pub mod osserialize;
+pub mod rpmb;
+pub mod sej;
 pub mod sgx;
 pub mod tar;
 pub mod trustcache;
