@@ -3922,3 +3922,16 @@ fn the_sticks_steps_and_words_are_the_approved_ones() {
     assert_eq!(WHOLE_DEVICE_APPROVE, "I approve these changes.");
     assert_eq!(resize_refusal(Model::FireTvStick, "Omarchy A"), "Nothing on the Fire TV Stick to resize: Omarchy A takes the whole stick.");
 }
+
+/// The stick's "Having trouble?" (5.23) is its own: nothing about Apple's
+/// cable or DFU timing, and the CLK point named as the steps name it.
+#[test]
+fn the_stick_has_its_own_trouble_tips() {
+    let (lead, tips) = crate::trouble_tips(crate::Model::FireTvStick);
+    assert!(lead.contains("stick"));
+    assert_eq!(tips.len(), 4);
+    assert!(tips.iter().all(|(h, b)| !h.contains("Lightning") && !b.contains("Apple") && !b.contains("DFU")));
+    assert!(tips.iter().any(|(h, b)| h.contains("two points") && b.contains("CLK") && b.contains("GND")));
+    let (apple, _) = crate::trouble_tips(crate::Model::IpadHome);
+    assert!(apple.contains("DFU mode"));
+}

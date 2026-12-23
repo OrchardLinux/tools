@@ -1726,16 +1726,13 @@ fn usb_access(cx: &mut Context<Installer>) -> Div {
         )
 }
 
-/// 1.5: tips for getting into DFU mode.
-pub fn trouble_dialog(focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
-    const TIPS: [(&str, &str); 4] = [
-        ("Don't use Apple's USB-C to Lightning cable", "It isn't supported: starting the device fails with it. Any other USB-C to Lightning cable works, and so does a USB-A to Lightning cable."),
-        ("Quit other apps that use USB", "Browsers such as Chrome, Brave and Edge, and apps such as ChatGPT, access USB devices in the background, even with WebUSB turned off."),
-        ("Try another computer", "A Mac instead of Linux, or the other way round, can behave differently over USB."),
-        ("Vary the timing", "If the Apple logo appears or nothing changes, hold each step a little shorter or longer."),
-    ];
+/// 1.5 and 5.23: tips for getting into DFU mode, or the stick into its
+/// download mode ([`orchard_flow::trouble_tips`]).
+pub fn trouble_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    let model = installer.flow.state.device().map(|d| d.model).unwrap_or(orchard_flow::Model::IpadHome);
+    let (lead, tips_list) = orchard_flow::trouble_tips(model);
     let mut tips = div().w_full().flex().flex_col().bg(c(PANEL)).border_1().border_color(c(PANEL_LINE));
-    for (i, (head, body)) in TIPS.iter().enumerate() {
+    for (i, (head, body)) in tips_list.iter().enumerate() {
         let mut row = div()
             .w_full()
             .flex()
@@ -1793,7 +1790,7 @@ pub fn trouble_dialog(focus: &gpui::FocusHandle, cx: &mut Context<Installer>) ->
     
     crate::screens::dialog(520.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Having trouble?"))
-        .child(paragraph("Getting into DFU mode can be tricky, and what gets in the way differs from setup to setup. These have fixed it for some people:"))
+        .child(paragraph(lead))
         .child(tips)
         .child(footer)
 }
