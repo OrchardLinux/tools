@@ -101,11 +101,28 @@ pub fn create(path: &Path, bytes: u64) -> std::io::Result<()> {
     made
 }
 
+/// How many disk files [`serve`] serves now.
+static SERVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this run still serves a disk file to a device: after an install
+/// into one, the system started from it until it shuts down.
+pub fn serving() -> bool {
+    SERVING.load(Ordering::SeqCst) > 0
+}
+
 /// Serves the disk file to the device on `usb` until `stop` is set, the
 /// device lets it go, or refuses it (said on `refused`). A dropped link is
 /// opened again: the device sends again what it still owes.
 pub fn serve(usb: orchard_usb::Device, path: PathBuf, stop: Arc<AtomicBool>, refused: std::sync::mpsc::Sender<orchard_usb::disk::Status>) -> std::thread::JoinHandle<()> {
+    SERVING.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
+        struct Served;
+        impl Drop for Served {
+            fn drop(&mut self) {
+                SERVING.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _served = Served;
         let disk = match orchard_usb::disk::Disk::open(&path) {
             Ok(disk) => disk,
             Err(e) => return eprintln!("disk: {e}"),

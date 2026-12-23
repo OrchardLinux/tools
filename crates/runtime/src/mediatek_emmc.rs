@@ -967,10 +967,10 @@ mv /install/orchard-disk-usb.new /install/orchard-disk-usb
 [ -d "$g/functions/ffs.disk" ] || mkdir "$g/functions/ffs.disk"
 mkdir -p "$d"
 grep -q " $d functionfs " /proc/mounts || mount -t functionfs disk "$d"
-[ -e "$d/ep2" ] || setsid /install/orchard-disk-usb > /run/orchard/disk-usb.log 2>&1 < /dev/null &
+[ -e "$d/ep2" ] || setsid /install/orchard-disk-usb > /dev/kmsg 2>&1 < /dev/null &
 n=0
 while [ ! -e "$d/ep2" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-[ -e "$d/ep2" ] || { echo "orchard-disk-usb did not start: $(tail -1 /run/orchard/disk-usb.log 2>/dev/null)" >&2; exit 1; }
+[ -e "$d/ep2" ] || { echo "orchard-disk-usb did not start: $(dmesg | grep orchard-disk | tail -1)" >&2; exit 1; }
 echo usb > /install/disk
 echo "$(cut -d' ' -f1 /proc/uptime) disk program added" >> /run/orchard/timeline
 setsid sh -c 'sleep 1; udc=$(cat "$0/UDC"); echo "" > "$0/UDC"; ln -s "$0/functions/ffs.disk" "$0/configs/c.1/ffs.disk"; echo "$udc" > "$0/UDC"' "$g" > /run/orchard/disk-rebind.log 2>&1 < /dev/null &

@@ -459,6 +459,7 @@ impl Worker {
             // starts it for this disk from there.
             Err(Fail::Restart(why)) => {
                 eprintln!("{} install: the install system running on the device has another disk ({why}): restarting it", stamp());
+                self.send(Event::Restarting(device.id.clone()));
                 self.session = None;
                 self.usb = None;
                 return crate::mediatek_emmc::restart_install_system(&self.executor, &device)
@@ -593,7 +594,6 @@ impl Worker {
         let receiver_failed = self.receiver_failed.clone();
         let n42 = device.board == "n42";
         let events = self.events.clone();
-        let disk_stop = self.disk.as_ref().map(|(_, stop)| stop.clone());
         // A new session: done is this one's to say.
         self.done = Arc::default();
         let done = self.done.clone();
@@ -619,10 +619,9 @@ impl Worker {
                 proto::Event::Done(_) => {
                     eprintln!("{} timing: done", stamp());
                     done.store(true, Ordering::SeqCst);
-                    // The install system unmounted the disk before it said so: all of it is in the file.
-                    if let Some(stop) = &disk_stop {
-                        stop.store(true, Ordering::SeqCst);
-                    }
+                    // A disk file goes on being served: the installed system
+                    // starts from it now, as every install's does (orchard's
+                    // install/run), until it shuts down and lets it go.
                     if let Some((board, unit, events)) = &ready_from {
                         crate::ready::watch(board.clone(), unit.clone(), events.clone());
                     }

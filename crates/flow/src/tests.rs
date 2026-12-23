@@ -3728,6 +3728,11 @@ fn emmc() -> Layout {
     Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
 }
 
+/// What the install system reads off a disk file this computer serves: 32 GB, empty.
+fn disk_file() -> Layout {
+    Layout { total_gb: 32, ..emmc() }
+}
+
 fn with_tank() -> Flow {
     Flow { download_boards: vec![tank()], ..Flow::new() }
 }
@@ -3864,7 +3869,7 @@ fn a_disk_install_goes_on_with_the_install_system_running_on_the_stick() {
     let (flow, e) = steps_from(flow, vec![seen(running.clone(), UsbMode::Install), Event::Detached { id: running.id.clone() }, seen(running.clone(), UsbMode::Install)]);
     assert!(matches!(flow.state, State::Found { mode: UsbMode::Install, .. }), "{:?}", flow.state);
     assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{e:?}");
-    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: emmc() });
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: disk_file() });
     assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
     assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{e:?}");
     // Where that can't be done: 3.9, nothing on the stick changed, and Try
@@ -3892,7 +3897,7 @@ fn a_disk_install_on_a_stick_whose_install_system_has_another_disk_starts_it_aga
     assert!(matches!(&flow.state, State::CreateAccount { device, env: None, .. } if device.id == tank_seen().id), "{:?}", flow.state);
     assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)), "{e:?}");
     // Its install system then reports as any: the account, then the install.
-    let (flow, _) = steps_from(flow, vec![seen(running.clone(), UsbMode::Install), Event::EnvReady { layout: emmc() }]);
+    let (flow, _) = steps_from(flow, vec![seen(running.clone(), UsbMode::Install), Event::EnvReady { layout: disk_file() }]);
     assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
     assert_eq!(flow.disk_file.as_deref(), Some("/disks/omarchy-a-tank.img"));
 }
@@ -3958,8 +3963,10 @@ fn henriks_fire_tv_stick_session_goes_to_its_end() {
         assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{at}: {:?}", flow.state);
         let (flow, _) = drive(flow, files(), at);
         assert_eq!(flow.waiting_for(), None, "{at}");
-        let (flow, _) = drive(flow, vec![Event::EditAccount(account()), Event::Continue, Event::Approve(true), Event::Continue], at);
+        // A disk install erases nothing of the stick's: no 11.8f.
+        let (flow, e) = drive(flow, vec![Event::EditAccount(account()), Event::Continue], at);
         assert!(matches!(flow.state, State::Installing { .. }), "{at}: {:?}", flow.state);
+        assert_eq!(e, vec![Effect::StartInstall(account())], "{at}: the plan went at EnvReady, as for every disk");
         let (flow, _) = drive(flow, vec![Event::InstallProgress(50), Event::Streamed, Event::InstallFinished { ok: true }], at);
         assert!(matches!(flow.state, State::Starting { .. }), "{at}: {:?}", flow.state);
         flow
@@ -3975,15 +3982,39 @@ fn henriks_fire_tv_stick_session_goes_to_its_end() {
 
     // 3. Again, with that install system, which has run 2's disk: restarted
     // by the worker, back in the boot ROM's download mode by itself.
-    let (flow, _) = drive(run(), vec![Event::Started, seen(running.clone(), UsbMode::Install), Event::DiskFile("/disks/omarchy-a-tank.img".into()), Event::Detached { id: running.id.clone() }], "run 2");
+    let (flow, _) = drive(run(), vec![Event::Started, seen(running.clone(), UsbMode::Install), Event::DiskFile("/disks/omarchy-a-tank.img".into()), Event::Restarting(running.id.clone()), Event::Detached { id: running.id.clone() }], "run 2");
     assert!(matches!(flow.state, State::Connect), "{:?}", flow.state);
+    // Connect says the run restarts it, not to plug it in.
+    assert_eq!(flow.restarting.as_ref().map(|d| d.board.as_str()), Some("tank"));
     let (flow, e) = drive(flow, vec![seen(tank_seen(), UsbMode::PwnedDfu)], "run 2");
+    assert!(flow.restarting.is_none(), "back");
     assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)), "started again by the disk route: {e:?}");
     let (flow, _) = drive(flow, vec![Event::Detached { id: tank_seen().id }, seen(running.clone(), UsbMode::Install)], "run 2");
     let flow = to_the_end(flow, "run 2");
     assert_eq!(flow.disk_file.as_deref(), Some("/disks/omarchy-a-tank.img"));
     // Had it failed there: a disk install's words.
     assert_eq!(install_failed_text(flow.state.device(), false, true), "Nothing on the Fire TV Stick was changed.");
+}
+
+/// A disk install ends as every install: on an iPad as on the stick, the
+/// installed system starts (12.3), with no consent for the device's own
+/// storage (nothing of it is written) and no restart into its own system.
+#[test]
+fn a_disk_install_ends_in_the_started_system_on_every_device() {
+    for device in [ipad6(), tank_seen()] {
+        let mut flow = Flow { disk_install: true, ..Flow::new() };
+        flow.state = State::CreateAccount { device: device.clone(), account: Account::default(), env: None, erase_approved: false, slow: false };
+        assert_eq!(target(&device, true), Target::DiskFile);
+        let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: disk_file() });
+        assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{}: {:?}", device.board, flow.state);
+        assert!(flow.write_waiting || e.contains(&Effect::PrepareInstall), "{}: the plan as for every disk: {e:?}", device.board);
+        let (flow, _) = steps_from(flow, vec![Event::EditAccount(account()), Event::Continue]);
+        assert!(matches!(flow.state, State::Installing { .. }), "{}: no 11.8f: {:?}", device.board, flow.state);
+        let (flow, _) = step(App::Installer, flow, Event::InstallFinished { ok: true });
+        assert!(matches!(flow.state, State::Starting { .. }), "{}: {:?}", device.board, flow.state);
+    }
+    assert_eq!(target(&tank_seen(), false), Target::WholeDevice);
+    assert_eq!(target(&ipad6(), false), Target::Split);
 }
 
 #[test]
