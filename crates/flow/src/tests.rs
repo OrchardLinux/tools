@@ -3854,6 +3854,29 @@ fn a_disk_install_that_failed_says_nothing_on_the_stick_was_changed() {
 }
 
 #[test]
+fn a_disk_install_goes_on_with_the_install_system_running_on_the_stick() {
+    // Running from before (an install onto its eMMC): the worker adds the
+    // disk interface there, and the stick leaves USB and comes back with
+    // it; the install goes on from what it reports, as for any running
+    // install system. Nothing is started again.
+    let running = Device { id: DeviceId("818ab817bda5".into()), ..tank_seen() };
+    let flow = Flow { disk_install: true, ..with_tank() };
+    let (flow, e) = steps_from(flow, vec![seen(running.clone(), UsbMode::Install), Event::Detached { id: running.id.clone() }, seen(running.clone(), UsbMode::Install)]);
+    assert!(matches!(flow.state, State::Found { mode: UsbMode::Install, .. }), "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{e:?}");
+    let (flow, e) = step(App::Installer, flow, Event::EnvReady { layout: emmc() });
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{e:?}");
+    // Where that can't be done: 3.9, nothing on the stick changed, and Try
+    // again goes the stick's way into download mode (5.23).
+    let (flow, _) = step(App::Installer, flow, Event::InstallRefused("the install system running on the device has no disk interface, and adding it failed".into()));
+    assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+    assert_eq!(install_failed_text(flow.state.device(), flow.install_untouched, flow.disk_install), "Nothing on the Fire TV Stick was changed.");
+    let (flow, _) = step(App::Installer, flow, Event::Retry);
+    assert!(matches!(flow.state, State::DownloadSteps { .. }), "{:?}", flow.state);
+}
+
+#[test]
 fn linux_running_says_how_the_device_gets_back() {
     assert_eq!(linux_running_text(Model::FireTvStick), "To install again, unplug your Fire TV Stick and plug it back in.");
     assert_eq!(linux_running_text(Model::IpadHome), "To install again, shut down Linux and start your iPad normally.");

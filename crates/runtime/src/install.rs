@@ -560,6 +560,17 @@ impl Worker {
         } else {
             usb
         };
+        // An install into a disk file on an install system running already
+        // without the disk program's interface (one started for the stick's
+        // own eMMC): the interface is added there, and the install goes on
+        // with it as the device comes back on USB.
+        let added;
+        let usb = if self.executor.disk_file().is_some() && orchard_usb::disk::has_interface(usb).is_ok_and(|has| !has) {
+            added = add_disk_interface(&self.executor, usb, &device)?;
+            &added
+        } else {
+            usb
+        };
         self.attach_disk(usb, &device)?;
         self.receiver_failed = Arc::default();
         let arm32 = self.executor.is_arm(&device.board);
@@ -1070,6 +1081,33 @@ const APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Waits until macOS lets the held device at `usb`'s location through, and
 /// returns it as it is listed then.
+/// How long an install system takes to come back on USB with the disk
+/// program's interface added ([`add_disk_interface`]).
+const DISK_INTERFACE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`crate::mediatek_emmc::add_disk_interface`] on the install system that
+/// `usb` is, then the device as it comes back with the interface. A moment
+/// more before going on: the driver sees it leave and come back first, so
+/// what this session reports finds the flow at the device again.
+fn add_disk_interface(executor: &Executor, usb: &orchard_usb::Device, device: &Device) -> std::result::Result<orchard_usb::Device, Fail> {
+    eprintln!("{} install: the install system running on the device has no disk interface: adding it", stamp());
+    crate::mediatek_emmc::add_disk_interface(executor, device)
+        .map_err(|e| Error::new(e.code, format!("the install system running on the device has no disk interface, and adding it failed: {e}")))?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < DISK_INTERFACE_WAIT {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let Ok(devices) = orchard_usb::list() else { continue };
+        let Some(back) = devices.into_iter().find(|d| d.location == usb.location && d.identity.ecid == usb.identity.ecid) else { continue };
+        let back = if back.approval_pending { wait_for_approval(&back)? } else { back };
+        if orchard_usb::disk::has_interface(&back).unwrap_or(false) {
+            eprintln!("{} install: the disk interface is up", stamp());
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            return Ok(back);
+        }
+    }
+    Err(Fail::Other(Error::new(Code::Timeout, format!("the install system did not come back with its disk interface within {} s", DISK_INTERFACE_WAIT.as_secs()))))
+}
+
 fn wait_for_approval(usb: &orchard_usb::Device) -> std::result::Result<orchard_usb::Device, Fail> {
     eprintln!("Click Allow on this Mac's prompt for \"{}\": it holds the device until then.", usb.product.as_deref().unwrap_or("Orchard Install"));
     let start = std::time::Instant::now();

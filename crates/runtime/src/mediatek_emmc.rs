@@ -585,6 +585,11 @@ fn quote(word: &str) -> String {
 impl Ssh {
     /// Connects, waiting up to 60 s for the install system's SSH.
     pub fn connect(cache: &Path, board: &str) -> Result<Ssh> {
+        Ssh::connect_within(cache, board, Duration::from_secs(60))
+    }
+
+    /// Connects, waiting up to `limit` for the install system's SSH.
+    pub fn connect_within(cache: &Path, board: &str, limit: Duration) -> Result<Ssh> {
         // The cable is the trust: a fresh install system makes its key at
         // boot, learned here once for this start.
         let hosts = identity(cache)?.with_file_name(format!("known_hosts-emmc-{}", std::process::id()));
@@ -595,7 +600,7 @@ impl Ssh {
         let argv = orchard_remote::ssh::payload(&identity(cache)?, &hosts, orchard_remote::ssh::HOST, false);
         let argv = orchard_remote::through_board(argv, board)?;
         let ssh = Ssh { argv, hosts };
-        orchard_remote::ssh::wait(&ssh.argv, &|| Ok(()), Duration::from_secs(60))?;
+        orchard_remote::ssh::wait(&ssh.argv, &|| Ok(()), limit)?;
         Ok(ssh)
     }
 
@@ -942,6 +947,49 @@ pub fn size(executor: &Executor, device: &Device) -> Result<u64> {
     Ok(check(&mut stick, &emmc)?.emmc_bytes)
 }
 
+/// On an install system that is running already without the disk
+/// program's interface (started for an install onto the stick's own eMMC,
+/// whose add-on has neither `orchard-disk-usb` nor `install/disk`): what
+/// its boot does for an install into a disk file (orchard
+/// boot/initramfs/install/run), done now. The program comes on standard
+/// input; its FunctionFS instance is made and its descriptors written, then
+/// `install/disk` (which the receiver's disk lookup and the end of the boot
+/// go by). The gadget is bound already, so the new interface joins on a
+/// rebind, by a script of its own: it unbinds the USB network this command
+/// runs over, a second after this command has answered.
+const ADD_DISK: &str = r#"set -e
+g=/sys/kernel/config/usb_gadget/orchard-system
+d=/dev/usb-ffs/disk
+if [ -e /install/disk ] && [ -e "$g/configs/c.1/ffs.disk" ]; then cat > /dev/null; exit 0; fi
+cat > /install/orchard-disk-usb.new
+chmod 755 /install/orchard-disk-usb.new
+mv /install/orchard-disk-usb.new /install/orchard-disk-usb
+[ -d "$g/functions/ffs.disk" ] || mkdir "$g/functions/ffs.disk"
+mkdir -p "$d"
+grep -q " $d functionfs " /proc/mounts || mount -t functionfs disk "$d"
+[ -e "$d/ep2" ] || setsid /install/orchard-disk-usb > /run/orchard/disk-usb.log 2>&1 < /dev/null &
+n=0
+while [ ! -e "$d/ep2" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+[ -e "$d/ep2" ] || { echo "orchard-disk-usb did not start: $(tail -1 /run/orchard/disk-usb.log 2>/dev/null)" >&2; exit 1; }
+echo usb > /install/disk
+echo "$(cut -d' ' -f1 /proc/uptime) disk program added" >> /run/orchard/timeline
+setsid sh -c 'sleep 1; udc=$(cat "$0/UDC"); echo "" > "$0/UDC"; ln -s "$0/functions/ffs.disk" "$0/configs/c.1/ffs.disk"; echo "$udc" > "$0/UDC"' "$g" > /run/orchard/disk-rebind.log 2>&1 < /dev/null &
+"#;
+
+/// An install into a disk file on an install system that is running
+/// already without the disk program's interface ([`ADD_DISK`]): over its
+/// USB network, as root with this computer's key (the eMMC route's add-on
+/// let it in). The stick then comes back on USB with the interface;
+/// waiting for that is the caller's.
+pub fn add_disk_interface(executor: &Executor, device: &Device) -> Result<()> {
+    let release = executor.release_for(&device.board)?;
+    let tools = std::fs::read(executor.download(release.install_tools()?)?)?;
+    let program = install_env::tool(&tools, "orchard-disk-usb")?;
+    let stick = Ssh::connect_within(executor.cache(), &device.board, Duration::from_secs(15))?;
+    stick.run(ADD_DISK, Box::new(std::io::Cursor::new(program)), Duration::from_secs(60))?;
+    Ok(())
+}
+
 /// Where the root keeps what its boot image is made with (read by
 /// orchard's /usr/lib/orchard/android-boot on every kernel change): in
 /// the root's /etc/orchard.
@@ -1145,6 +1193,22 @@ mod tests {
     use std::io::Write;
 
     const KEY: [u8; 32] = [0x5a; 32];
+
+    #[test]
+    fn the_disk_interface_is_added_as_the_boot_adds_it() {
+        // A shell's own check of the script, as busybox sh reads it.
+        let parsed = Command::new("sh").arg("-n").arg("-c").arg(ADD_DISK).output().unwrap();
+        assert!(parsed.status.success(), "{}", String::from_utf8_lossy(&parsed.stderr));
+        // The names orchard's install boot gives them (boot/initramfs/install/run):
+        // the receiver and the end of the boot go by install/disk.
+        for word in ["/sys/kernel/config/usb_gadget/orchard-system", "functions/ffs.disk", "mount -t functionfs disk", "/install/orchard-disk-usb", "echo usb > /install/disk", "configs/c.1/ffs.disk"] {
+            assert!(ADD_DISK.contains(word), "{word}");
+        }
+        // The marker only once the program's endpoints are there, and the
+        // rebind after this command has answered, detached from it.
+        let (ready, marker, rebind) = (ADD_DISK.find("ep2\" ] || {").unwrap(), ADD_DISK.find("echo usb").unwrap(), ADD_DISK.find("setsid sh -c 'sleep 1;").unwrap());
+        assert!(ready < marker && marker < rebind);
+    }
 
     fn emmc() -> Emmc {
         toml::from_str(

@@ -2535,6 +2535,12 @@ impl Shared {
                 // `orchard dfu enter` then, not only when the mode changes.
                 let view = orchard_flow::rules::found(self.app, &flow.options, device, *mode, *restart);
                 let steps = view.next == orchard_flow::rules::Next::LinuxSteps;
+                // An install system running already: the installer goes on
+                // with it (its worker opens it), so there is nothing to do.
+                let goes_on = self.app == App::Installer && *mode == UsbMode::Install && view.next == orchard_flow::rules::Next::LinuxRunning;
+                if goes_on {
+                    self.waiting.seen = Some(now.clone());
+                }
                 if self.waiting.seen.as_ref() != Some(&now) || (steps && !self.waiting.dfu) {
                     self.waiting.seen = Some(now);
                     self.waiting.shown = true;
