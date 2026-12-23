@@ -1570,7 +1570,7 @@ fn starting_by_itself(took: Option<std::time::Duration>, ready: bool, line: &'st
 /// 5.23: the steps into download mode, with the warning in the header; a
 /// static list, nothing to start, only "Having trouble?". The window moves
 /// on by itself once the device is there.
-fn download_steps(device: &orchard_flow::Device, cx: &mut Context<Installer>) -> Div {
+fn download_steps(device: &orchard_flow::Device) -> Div {
     let mut head = div()
         .flex()
         .flex_col()
@@ -1581,8 +1581,8 @@ fn download_steps(device: &orchard_flow::Device, cx: &mut Context<Installer>) ->
     if let Some((title, body)) = orchard_flow::download_notice(device.model) {
         head = head.child(notice(NoticeTone::Warning, title, body));
     }
-    let links = div().flex().flex_row().child(crate::screens::trouble(cx));
-    column().child(head).child(crate::recovery_screen::download_steps(device.model)).child(links)
+    // No "Having trouble?": the steps and the drawing are all there is to it.
+    column().child(head).child(crate::recovery_screen::download_steps(device.model))
 }
 
 /// 11.8f as a dialog over the account form: the device's own system goes
@@ -1818,7 +1818,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         }
         State::HelperSteps { .. } => helper_steps(installer.flow.helper() == Some(orchard_flow::Helper::Amethyst), cx).into_any_element(),
         State::WaitPwned { device, failed, restarting, .. } => wait_pwned(device, *failed, *restarting, cx).into_any_element(),
-        State::DownloadSteps { device } => download_steps(device, cx).into_any_element(),
+        State::DownloadSteps { device } => download_steps(device).into_any_element(),
         State::EnteringKdfu { device, left, problem, .. } => {
             let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
             entering_kdfu(installer, device, *left, problem.as_deref(), connected, cx).into_any_element()
