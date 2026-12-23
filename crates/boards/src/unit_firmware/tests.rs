@@ -1,5 +1,5 @@
 use super::*;
-use crate::data::apfs::tests::Fixture;
+use crate::data::apfs::tests::{behind_encrypted, Fixture};
 use std::collections::HashMap;
 
 /// Volumes held in memory: (volume, path) to bytes; directories are what
@@ -187,7 +187,7 @@ fn reads_through_a_real_container() {
     let mut fixture = Fixture::new().named("Hardware");
     fixture.file("bbcl-1234", b"calibration");
     fixture.file("bbpv-1234", b"other");
-    let mut container = Container::open(fixture.build()).unwrap();
+    let mut container = Container::open(behind_encrypted(fixture.build())).unwrap();
     let unit = parse(
         r#"{"unit": {"inputs": {"bbcl": {"volume": "Hardware", "path": "dir/bbcl-*"}},
             "outputs": [{"destination": "lib/firmware/apple/mav10/bbcl.mbn",

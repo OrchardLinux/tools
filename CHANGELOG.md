@@ -110,6 +110,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   so mobile data works also after an install that erased iOS. Any board
   whose firmware recipe lists such files (orchard's `unit` section) gets
   the same; the installer and the command line alike.
+- An install finds the phone's own modem files also where iOS lists the
+  user's encrypted data before them, as on the iPhone 8 Plus. It gave up
+  there with "APFS volume is encrypted" and left the files out.
 - `orchard run` boots the iPad 4 (A6X) from DFU: its iBEC cannot take the
   generic APTicket patch, so that patch is now best-effort on 32-bit — orchard
   sends the iBEC with the signature patch and without the APTicket bypass when

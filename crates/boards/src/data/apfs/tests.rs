@@ -339,6 +339,27 @@ impl Fixture {
     }
 }
 
+/// `image` with an encrypted volume, `Data`, listed before its own, as on an
+/// iPhone, where the user's data comes before `Preboot`.
+pub(crate) fn behind_encrypted(mut image: Vec<u8>) -> Vec<u8> {
+    let mut nx = image[..BS].to_vec();
+    put64(&mut nx, 184, 101);
+    put64(&mut nx, 192, 100);
+    seal(&mut nx);
+    let map = node(3, true, 0, true, &[mapping(100, 4), mapping(101, 1)]);
+    let mut data = image[4 * BS..5 * BS].to_vec();
+    put64(&mut data, 8, 101);
+    put64(&mut data, 264, 0);
+    data[704..704 + 256].fill(0);
+    data[704..708].copy_from_slice(b"Data");
+    seal(&mut data);
+    // Block 1 is free in every fixture.
+    for (at, block) in [(0, nx), (1, data), (3, map)] {
+        image[at * BS..(at + 1) * BS].copy_from_slice(&block);
+    }
+    image
+}
+
 fn read(image: Vec<u8>, path: &str) -> Result<Vec<u8>> {
     let mut container = Container::open(image)?;
     let mut volume = container.volume_named("Test")?;
@@ -479,6 +500,20 @@ fn limits_paths_and_kinds() {
         container.volume_named("Other").err().unwrap().code,
         Code::NotFound
     );
+}
+
+#[test]
+fn finds_a_volume_behind_an_encrypted_one() {
+    let mut f = Fixture::new();
+    sample(&mut f);
+    let image = behind_encrypted(f.build());
+    assert_eq!(read(image.clone(), "/dir/plain").unwrap(), b"plain firmware\n");
+    // The encrypted one is there, and still refused.
+    let mut container = Container::open(image).unwrap();
+    assert_eq!(container.volume_count(), 2);
+    let e = container.volume_named("Data").err().unwrap();
+    assert_eq!(e.message, "APFS volume is encrypted");
+    assert_eq!(container.volume_named("Other").err().unwrap().code, Code::NotFound);
 }
 
 #[test]

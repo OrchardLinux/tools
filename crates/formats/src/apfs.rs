@@ -154,6 +154,22 @@ pub fn mapping(key: &[u8], value: &[u8], block_size: usize) -> Result<Mapping> {
     })
 }
 
+/// A volume's name, from its superblock. It can be read whatever else the
+/// volume uses, and when the volume is encrypted.
+pub fn volume_name(block: &[u8]) -> Result<String> {
+    if object(block)?.kind != FS || block.get(32..36) != Some(b"APSB") {
+        return Err(Error("bad APFS volume superblock"));
+    }
+    let name = bytes(block, 704, 256)?;
+    let name = &name[..name
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(Error("APFS volume name is not terminated"))?];
+    std::str::from_utf8(name)
+        .map(str::to_owned)
+        .map_err(|_| Error("APFS volume name is not UTF-8"))
+}
+
 /// A volume superblock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
@@ -174,9 +190,7 @@ pub struct Volume {
 impl Volume {
     pub fn parse(block: &[u8]) -> Result<Volume> {
         let header = object(block)?;
-        if header.kind != FS || block.get(32..36) != Some(b"APSB") {
-            return Err(Error("bad APFS volume superblock"));
-        }
+        let name = volume_name(block)?;
         let incompatible = le64(block, 56)?;
         if incompatible & !0x3f != 0 {
             return Err(Error("APFS volume uses unsupported features"));
@@ -188,17 +202,10 @@ impl Volume {
         if tree & EPHEMERAL != 0 {
             return Err(Error("APFS volume tree is ephemeral"));
         }
-        let name = bytes(block, 704, 256)?;
-        let name = &name[..name
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or(Error("APFS volume name is not terminated"))?];
         Ok(Volume {
             oid: header.oid,
             xid: header.xid,
-            name: std::str::from_utf8(name)
-                .map_err(|_| Error("APFS volume name is not UTF-8"))?
-                .to_owned(),
+            name,
             omap: le64(block, 128)?,
             root: le64(block, 136)?,
             root_virtual: tree & PHYSICAL == 0,

@@ -95,16 +95,17 @@ impl<S: Source> Container<S> {
     }
 
     pub fn volume(&mut self, index: usize) -> Result<Volume<'_, S>> {
-        let superblock = self.superblock(index)?;
+        let superblock = apfs::Volume::parse(&self.superblock(index)?)?;
         Volume::open(self, superblock)
     }
 
-    /// The first volume with this name, such as `System` or `Preboot`.
+    /// The first volume with this name, such as `System` or `Preboot`. Only
+    /// that one has to be readable: iOS lists its encrypted user data before
+    /// `Preboot`.
     pub fn volume_named(&mut self, name: &str) -> Result<Volume<'_, S>> {
         for i in 0..self.volumes.len() {
-            let superblock = self.superblock(i)?;
-            if superblock.name == name {
-                return Volume::open(self, superblock);
+            if apfs::volume_name(&self.superblock(i)?)? == name {
+                return self.volume(i);
             }
         }
         Err(Error::new(
@@ -113,7 +114,8 @@ impl<S: Source> Container<S> {
         ))
     }
 
-    fn superblock(&mut self, index: usize) -> Result<apfs::Volume> {
+    /// The superblock of a volume, which is never encrypted itself.
+    fn superblock(&mut self, index: usize) -> Result<Rc<[u8]>> {
         let oid = *self.volumes.get(index).ok_or_else(|| {
             Error::new(
                 Code::NotFound,
@@ -121,8 +123,8 @@ impl<S: Source> Container<S> {
             )
         })?;
         let block = self.lookup(self.omap, oid, self.xid)?;
-        let superblock = apfs::Volume::parse(&self.block(block)?)?;
-        if superblock.oid != oid {
+        let superblock = self.block(block)?;
+        if apfs::object(&superblock)?.oid != oid {
             return Err(Error::new(
                 Code::Format,
                 "APFS volume superblock has the wrong id",
