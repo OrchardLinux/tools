@@ -34,7 +34,6 @@ enum Exit {
 }
 
 #[derive(clap::Args)]
-#[command(group(clap::ArgGroup::new("local").args(["kernel", "install_tools"]).multiple(true)))]
 pub struct InstallArgs {
     /// The distribution: its name on OrchardLinux, the URL of its release index or
     /// of one release's manifest, or such a file; in a distribution checkout
@@ -154,9 +153,11 @@ pub struct InstallArgs {
     /// build --kernel builds it, instead of the release's own
     #[arg(long, value_name = "DIR", conflicts_with = "demo")]
     pub kernel: Option<PathBuf>,
-    /// With --kernel or --install-tools: the board the kernel and install
-    /// tools are built for (default: the device attached in DFU mode)
-    #[arg(long, value_name = "BOARD", requires = "local")]
+    /// Only the attached device of this board (as `orchard devices` names
+    /// it, e.g. tank): other connected devices are left alone. With
+    /// --kernel or --install-tools also the board they are built for
+    /// (without it: the device attached in DFU mode)
+    #[arg(long, value_name = "BOARD")]
     pub device: Option<String>,
     /// Where the install system's tools (its boot hook, the USB receiver,
     /// install_device.py) come from: published, the chosen Orchard's build;
@@ -1617,7 +1618,7 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
+fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options, board: Option<&str>) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -1642,10 +1643,10 @@ fn start(app: App, global: &Global, index: Option<String>, system: Option<(Strin
     if let Some(cache) = &global.cache {
         options.cache = cache.clone();
     }
-    // --ecid, --location: the one device this run is for.
+    // --ecid, --location, --device: the one device this run is for.
     let device = &global.device;
-    if device.ecid.is_some() || device.location.is_some() {
-        options.only = Some(orchard_runtime::Only { ecid: device.ecid.clone(), location: device.location.clone() });
+    if device.ecid.is_some() || device.location.is_some() || board.is_some() {
+        options.only = Some(orchard_runtime::Only { ecid: device.ecid.clone(), location: device.location.clone(), board: board.map(str::to_owned) });
     }
     options.live = true;
     let started = if demo { driver::start_demo(options, Relay(tx)) } else { driver::start(options, Relay(tx)) };
@@ -2443,6 +2444,9 @@ impl Shared {
                 if let Some(said) = &in_use {
                     out.sub(said.hint.clone());
                     out.term.live_restart(vec![s("Waiting for it to be free", SUB)]);
+                } else if absent && self.named.as_deref().is_some_and(|n| n.starts_with("--device")) {
+                    out.sub("Connect it, or check the board: orchard devices lists each device's.");
+                    out.term.live_restart(vec![s("Waiting for the named device", SUB)]);
                 } else if absent {
                     out.sub("Connect it, or check the number: orchard devices lists the ECIDs (hex; ideviceinfo's decimal UniqueChipID works too).");
                     out.term.live_restart(vec![s("Waiting for the named device", SUB)]);
@@ -2807,7 +2811,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first, args.device.as_deref()) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2862,6 +2866,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         Err(why) => return finish(&mut out, Exit::Unsupported, "access", &why),
     }
     let mut shared = Shared::new(App::Installer, args.wait, global);
+    if shared.named.is_none() {
+        shared.named = args.device.as_ref().map(|board| format!("--device {board}"));
+    }
     shared.yes = args.yes;
     let mut found: Option<UsbMode> = None;
     let mut resize_chosen: Option<bool> = None;
@@ -4532,7 +4539,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
     // the device as an install's does (its target, by its ECID across USB
     // ports), so a device that comes back elsewhere is not left behind.
     let global = named;
-    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, wait_for_start: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, args.index.as_deref().map(index_for), None, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), None, None, None, args.demo, orchard_flow::Options { restart_linux, wait_for_start: true, ..Default::default() }, None) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -4723,7 +4730,7 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
     catch_interrupts();
-    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, ..Default::default() }) {
+    let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, ..Default::default() }, None) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -4988,8 +4995,9 @@ mod tests {
         let args = install_args(&["omarchy-a", "--kernel", "linux"]).unwrap();
         assert_eq!((args.kernel.is_some(), args.device), (true, None));
         assert!(install_args(&["omarchy-a"]).unwrap().kernel.is_none());
-        // The board is the kernel's; a scripted device installs no kernel.
-        assert!(install_args(&["omarchy-a", "--device", "n841"]).is_none());
+        // Alone, the board is the one device the run is for.
+        assert_eq!(install_args(&["omarchy-a", "--disk", "--device", "tank"]).unwrap().device.as_deref(), Some("tank"));
+        // A scripted device installs no kernel.
         assert!(install_args(&["omarchy-a", "--kernel", "linux", "--demo"]).is_none());
         // Install tools from a checkout, for a named board, without a kernel.
         let args = install_args(&["omarchy-a", "--install-tools", "checkout", "--device", "n42"]).unwrap();

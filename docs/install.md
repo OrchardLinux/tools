@@ -136,8 +136,10 @@ orchard --json install NAME --yes --no-ssh \
   other A12 devices): the run says so, and later waits for the
   device in pwned DFU mode, which you bring it into with that board.
 - **More than one iPhone or iPad is connected**: nothing goes on until only
-  one is. `--ecid` or `--location` names the one a run is for; then no other
-  is found or started, but two connected still stop it
+  one is. `--ecid` or `--location` names the one a run is for, and
+  `--device BOARD` the attached device of that board (`orchard install
+  --disk --device tank`: the Fire TV Stick, whatever else is connected);
+  then no other is found or started, but two connected still stop it
   ([devices.md](devices.md#one-device-for-install-and-launch)).
 - **Another orchard works on the device**: it is shown as in use, and the
   run goes on when that has finished ([devices.md](devices.md#session)).
