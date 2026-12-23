@@ -1678,13 +1678,14 @@ fn not_prepared(cx: &mut Context<Installer>) -> Div {
 }
 
 /// 3.9: the install failed.
-fn install_failed(reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
+fn install_failed(device: &orchard_flow::Device, untouched: bool, reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
+    // A device whose own system the install erases says what was written; the others keep theirs.
+    let text = match device.whole_device {
+        true => orchard_flow::install_failed_text(Some(device), untouched),
+        false => orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched. To retry, your iPad restarts and the installer walks you through the next steps again.").to_owned(),
+    };
     column()
-        .child(header(
-            format!("{} couldn't be installed", sys()),
-            orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched. To retry, your iPad restarts and the installer walks you through the next steps again."),
-            RED,
-        ))
+        .child(header(format!("{} couldn't be installed", sys()), text, RED))
         // What went wrong, in the device's or the installer's own words.
         .children(reason.map(|r| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(r.to_owned())))
         .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))))
@@ -1893,9 +1894,9 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
             installer.progress.set(percent as f32);
             installing(percent, installer.progress.value(), *streamed, installer.since, None).into_any_element()
         }
-        State::InstallFailed { .. } => {
+        State::InstallFailed { device } => {
             let reason = installer.flow.install_problem.clone();
-            install_failed(reason.as_deref(), cx).into_any_element()
+            install_failed(device, installer.flow.install_untouched, reason.as_deref(), cx).into_any_element()
         }
         // 12.3f: a device that starts by itself where it belongs.
         State::Starting { device, .. } if orchard_flow::after_install(device.model).is_some() => {

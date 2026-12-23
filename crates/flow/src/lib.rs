@@ -553,6 +553,22 @@ pub fn download_notice(model: Model) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// 3.9's text under "… couldn't be installed", by what the failed install
+/// did to the device. A device whose own system the install erases
+/// ([`Device::whole_device`]): `untouched`, nothing was written; else its
+/// backup is on this computer. Every other device: its own system and data
+/// weren't touched (the install writes only outside them).
+pub fn install_failed_text(device: Option<&Device>, untouched: bool) -> String {
+    match device.filter(|d| d.whole_device) {
+        Some(d) if untouched => format!("Nothing was written to the {}.", model_word(d.model)),
+        Some(d) => format!(
+            "Something went wrong while writing it. The backup of the {} is on this computer.",
+            whole_word(d.model)
+        ),
+        None => for_device("Something went wrong while writing it. iPadOS and your data weren't touched.").to_owned(),
+    }
+}
+
 /// What to do when iPadOS can't spare enough (both apps), where no snapshot
 /// box offers its removal already: free space. Only the companion's report
 /// decides whether there is a snapshot; nothing is guessed from the numbers.
@@ -1005,6 +1021,10 @@ pub enum Event {
     /// The install failed, with the reason (the device's or the host's): as
     /// a failed install, and the reason shows on 3.9.
     InstallRefused(String),
+    /// The same, stopped before anything was written to the device (a
+    /// whole-device install, [`Device::whole_device`], that refused at its
+    /// check): its system and data are as they were.
+    InstallRefusedUntouched(String),
     /// An install system found with the plan written but no account staged
     /// (the installer stopped before it): ask for the account to go on.
     AccountNeeded,
@@ -1156,6 +1176,9 @@ pub struct Flow {
     pub snapshot_problem: Option<String>,
     /// Why the install failed (3.9).
     pub install_problem: Option<String>,
+    /// The failed install wrote nothing to the device
+    /// ([`Event::InstallRefusedUntouched`]).
+    pub install_untouched: bool,
     /// The account is asked again to continue an install found under way.
     pub resuming: bool,
     /// Another program that has the device open, by process number and name.
@@ -1719,7 +1742,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2381,7 +2404,13 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::InstallRefused(reason) => {
             flow.install_problem = Some(reason);
+            flow.install_untouched = false;
             return step(app, flow, Event::InstallFinished { ok: false });
+        }
+        Event::InstallRefusedUntouched(reason) => {
+            let (mut flow, out) = step(app, flow, Event::InstallRefused(reason));
+            flow.install_untouched = matches!(flow.state, State::InstallFailed { .. });
+            return (flow, out);
         }
         Event::AccountNeeded if matches!(flow.state, State::Found { mode: UsbMode::Install, .. }) => flow.resuming = true,
         // The device runs iOS again while its start was under way: the
@@ -2738,6 +2767,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if !matches!(flow.state, State::InstallFailed { .. }) {
         flow.install_problem = None;
+        flow.install_untouched = false;
     }
     if !matches!(flow.state, State::CreateAccount { .. }) {
         flow.resuming = false;
@@ -3613,6 +3643,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // The install system couldn't be opened or prepared: no endless wait
         // on the account form.
         (S::CreateAccount { device, .. }, E::InstallFinished { ok: false }) => (S::InstallFailed { device }, none()),
+        // Into download mode again, the way it went first (5.23): its
+        // install system starts as soon as it is there.
+        (S::InstallFailed { device }, E::Retry) if device.model.download_mode() => (S::DownloadSteps { device }, none()),
         (S::InstallFailed { device }, E::Retry) => to_dfu(ctx, device, Again::Retry, ctx.at),
 
         // ---- Launcher ----

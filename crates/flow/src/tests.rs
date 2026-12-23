@@ -3795,6 +3795,48 @@ fn the_stick_takes_its_whole_storage_with_no_split_and_asks_before_anything_is_w
 }
 
 #[test]
+fn a_stick_refused_before_anything_is_written_says_so_and_goes_to_download_mode_again() {
+    // 11.1 or 12.1: a refusal at the stick's check or before the first
+    // write (no Amazon update known that fits it).
+    let mut flow = with_tank();
+    flow.state = State::Installing { device: tank_seen(), percent: 0, link: Link::Up, streamed: false, step: None };
+    let (flow, _) = step(App::Installer, flow, Event::BackupProgress(0));
+    let (flow, _) = step(App::Installer, flow, Event::InstallRefusedUntouched("No known Amazon update matches this Fire TV Stick yet.".into()));
+    assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+    assert!(flow.install_untouched);
+    assert_eq!(flow.install_problem.as_deref(), Some("No known Amazon update matches this Fire TV Stick yet."));
+    assert_eq!(install_failed_text(flow.state.device(), flow.install_untouched), "Nothing was written to the Fire TV Stick.");
+    // The same on the account form, where the check runs.
+    let mut form = with_tank();
+    form.state = State::CreateAccount { device: tank_seen(), account: Account::default(), env: None, erase_approved: false, slow: false };
+    let (form, _) = step(App::Installer, form, Event::InstallRefusedUntouched("boot0 does not start with EMMC_BOOT".into()));
+    assert!(matches!(form.state, State::InstallFailed { .. }) && form.install_untouched, "{:?}", form.state);
+    // Try again: its way into download mode (5.23), where its install system starts by itself.
+    let (flow, e) = step(App::Installer, flow, Event::Retry);
+    assert!(matches!(&flow.state, State::DownloadSteps { device } if device.board == "tank"), "{:?}", flow.state);
+    assert!(e.is_empty(), "{e:?}");
+    assert!(!flow.install_untouched && flow.install_problem.is_none());
+}
+
+#[test]
+fn a_stick_that_failed_while_writing_says_its_backup_is_here() {
+    let mut flow = with_tank();
+    flow.state = State::Installing { device: tank_seen(), percent: 40, link: Link::Up, streamed: false, step: None };
+    let (flow, _) = step(App::Installer, flow, Event::InstallRefused("/dev/mmcblk0 reads back differently at 0x100000".into()));
+    assert!(matches!(flow.state, State::InstallFailed { .. }) && !flow.install_untouched);
+    assert_eq!(
+        install_failed_text(flow.state.device(), flow.install_untouched),
+        "Something went wrong while writing it. The backup of the stick is on this computer."
+    );
+    // Every other device: as before, its own system untouched (in the
+    // words of the device on the cable, a global other tests change).
+    let kept = |text: String| text.starts_with("Something went wrong while writing it. ") && text.ends_with(" and your data weren't touched.");
+    assert!(kept(install_failed_text(None, false)));
+    let ipad = Device { whole_device: false, model: Model::IpadHome, ..tank_seen() };
+    assert!(kept(install_failed_text(Some(&ipad), true)), "untouched is a whole device's word only");
+}
+
+#[test]
 fn a_device_with_its_own_system_kept_installs_as_before() {
     // The same storage on an iPad (whole_device false): no erase to ask
     // for, the plan as soon as the install system is up.

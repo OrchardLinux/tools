@@ -13,17 +13,6 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
-- Installing onto the Fire TV Stick's (2nd generation) own eMMC, best effort
-  and untested on a stick: once its install system is up, the computer checks
-  the stick (its partitions, boot areas and the RPMB key made from its eMMC),
-  backs its boot areas, the partitions it changes and RPMB up into the
-  stick's folder under Orchard's data, and then writes Amazon's old boot
-  chain from Amazon's own update, Orchard's LK payload, the boot image (with
-  the stick's own Bluetooth and Wi-Fi addresses from its IDME) and the
-  install system behind their fake headers, and the system into `userdata`;
-  Fire OS is not kept. Until a healthy stick confirms which Amazon update
-  carries the boot loader this needs, the install stops at its check and
-  writes nothing. The installer's screens for it come separately.
 - `orchard run --device tank` starts Linux on a Fire TV Stick (2nd
   generation) from its boot ROM's download mode, in about 15 s and without
   root: the boot ROM is unlocked, Amazon's own preloader (read from Amazon's
@@ -138,8 +127,22 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   whole stick: no split, one confirmation that Fire OS is erased after a
   backup of the stick to this computer, the backup first while installing,
   and at the end "Plug the stick into your TV." `orchard resize` says there
-  is nothing to resize on the stick, before touching it. Untested on a
-  stick: the only one here can't start from its storage.
+  is nothing to resize on the stick, before touching it. The install itself
+  writes the stick's own eMMC from the computer: it checks the stick (its
+  partitions, boot areas and the RPMB key made from its eMMC) and shows its
+  real size before Install, backs its boot areas, the partitions it changes
+  and RPMB up into the stick's folder under Orchard's data (the backup's bar
+  first), then writes Amazon's old boot chain from Amazon's own update,
+  Orchard's LK payload, the boot image (with the stick's own Bluetooth and
+  Wi-Fi addresses from its IDME, and its device tree for starting behind
+  Amazon's TrustZone) and the install system behind their fake headers, and
+  the system into `userdata` (its bar, then the finishing steps). Later
+  kernel updates make the boot image again on the stick by themselves. Until
+  a healthy stick confirms which Amazon update carries the boot loader this
+  needs, Install stops with "No known Amazon update matches this Fire TV
+  Stick yet." and "Nothing was written to the Fire TV Stick."; Try again
+  goes back to the download mode steps. Untested on a stick: the only one
+  here can't start from its storage.
 - Picking Stable on "Choose a system" works even when Edge's newest build
   can't be fetched: switching the channel fetches that channel's system
   right away, and a failed download of a choice not taken yet no longer
