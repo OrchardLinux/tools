@@ -279,7 +279,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   terminal no longer says "Linux is running" for it. "Linux is running" on
   the stick says to unplug it and plug it back in. A disk install that fails
   says "Nothing on the Fire TV Stick was changed." instead of naming a
-  backup it never made.
+  backup it never made. An install whose device turned out to take the 32-bit
+  system (the Fire TV Stick) while the 64-bit one was already downloading
+  no longer waits at "Still downloading" for good: the 32-bit one is
+  downloaded in its place.
 
 ## [0.4.21] - 2026-12-18
 
