@@ -284,7 +284,16 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   no longer waits at "Still downloading" for good: the 32-bit one is
   downloaded in its place. A stick whose install system already took an
   earlier disk install's file is started again by the installer and the
-  install goes on, instead of stopping without a word.
+  install goes on, instead of stopping without a word. An install into a disk
+  file, on every device, ends as every install does: the installed system
+  starts at once from the file, which `orchard install` serves on until the
+  system shuts down (as `orchard launch --disk` does), instead of the device
+  restarting into iPadOS or Fire OS; it asks no consent to erase the
+  device's own system, which it doesn't touch. While the run restarts the
+  stick itself, the terminal says "Restarting your Fire TV Stick" instead
+  of asking to plug in an iPad. The install system paints the system's
+  picture on a screen no boot loader painted (the Fire TV Stick's TV), as
+  the installed system's boots do.
 
 ## [0.4.21] - 2026-12-18
 
