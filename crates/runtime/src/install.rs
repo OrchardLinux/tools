@@ -92,7 +92,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default(), unit_files: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, done: Arc::default(), unit_files: None, emmc: false }.run(rx));
     tx
 }
 
@@ -137,6 +137,10 @@ struct Worker {
     /// from its iOS volumes once per install, by the device's ECID: the
     /// firmware staged and the plan's hash of it both carry them.
     unit_files: Option<(String, Vec<(String, Vec<u8>)>)>,
+    /// The install writes the device's whole eMMC from here
+    /// ([`crate::mediatek_emmc`]): no plan, no stream; the receiver's session
+    /// only says which device it is.
+    emmc: bool,
 }
 
 #[derive(Clone)]
@@ -212,6 +216,20 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
     Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, outside_bytes: disk.saturating_sub(blocks(ipados)) }
 }
 
+/// The flow's view of a whole eMMC the system takes (11.8f): all of it,
+/// nothing kept, no partition of the system's own yet.
+pub fn emmc_layout(bytes: u64) -> Layout {
+    Layout {
+        total_gb: (bytes as f64 / 1e9).round() as u32,
+        ipados_gb: 0,
+        ipados_used_gb: 0,
+        ipados_floor_gb: 0,
+        snapshot: None,
+        outside: Vec::new(),
+        outside_bytes: bytes,
+    }
+}
+
 /// The disk as the install system found it, for the run log: what a
 /// "no room" or a plan failure is read against.
 fn describe_disk(gpt: &Gpt, layout: &Layout) -> String {
@@ -241,7 +259,8 @@ impl Worker {
         loop {
             // After the receiver's terminal failure nothing more goes to it:
             // any request there could cancel the phone's reboot.
-            let keepalive = self.session.as_ref().filter(|_| !self.receiver_failed.load(Ordering::Acquire)).and_then(|_| idle_keepalive(self.arm32, self.done()));
+            // A whole-eMMC install asks the receiver nothing after the start: no keep-alive.
+            let keepalive = self.session.as_ref().filter(|_| !self.receiver_failed.load(Ordering::Acquire) && !self.emmc).and_then(|_| idle_keepalive(self.arm32, self.done()));
             let job = match keepalive {
                 Some(every) => match jobs.recv_timeout(every) {
                     Ok(job) => job,
@@ -267,9 +286,15 @@ impl Worker {
                     self.session = None;
                     continue;
                 }
+                // Nothing to stage: the computer writes the eMMC itself at Install.
+                Job::Prepare if self.emmc => continue,
                 Job::Prepare => {
                     self.current = Some(Interrupted::Prepare);
                     self.prepare()
+                }
+                Job::Start(account) if self.emmc => {
+                    self.start_emmc(&account);
+                    continue;
                 }
                 Job::Start(account) => {
                     self.current = Some(Interrupted::Start(account.clone()));
@@ -426,11 +451,86 @@ impl Worker {
             return Ok(());
         }
         let info = self.connect(usb, device)?;
+        if self.emmc {
+            return self.inspect_emmc();
+        }
         if info.phase == Phase::Ready {
             return self.inspect();
         }
         self.report(info);
         Ok(())
+    }
+
+    /// 11.8f's size: the stick checked and its eMMC's size read over its USB
+    /// network ([`crate::mediatek_emmc::size`]); the whole of it becomes the
+    /// system's. Nothing is written.
+    fn inspect_emmc(&mut self) -> std::result::Result<(), Fail> {
+        let device = self.device.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no device")))?;
+        match crate::mediatek_emmc::size(&self.executor, &device) {
+            Ok(bytes) => {
+                eprintln!("{} install: the whole eMMC, {:.1} GB", stamp(), bytes as f64 / 1e9);
+                self.send(Event::EnvReady { layout: emmc_layout(bytes) });
+            }
+            // Not a stick this install knows, or it couldn't be read: the
+            // check writes nothing, and the screen says so.
+            Err(e) => {
+                eprintln!("{} install: the stick's check: {e}", stamp());
+                self.send(Event::InstallRefusedUntouched(e.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Install onto the whole eMMC from here ([`crate::mediatek_emmc::run`]):
+    /// its steps go to the flow as 12.1's (the backup first, then the
+    /// writing, then the finishing steps). A refusal before the first
+    /// write says nothing was written.
+    fn start_emmc(&mut self, account: &Account) {
+        eprintln!("{} timing: install pressed (the whole eMMC)", stamp());
+        let mut written = false;
+        let result = self.run_emmc(account, &mut written);
+        // The receiver's session is not used again: the stick restarts, or the install stopped.
+        self.session = None;
+        match result {
+            Ok(()) => {
+                self.done.store(true, Ordering::SeqCst);
+                self.send(Event::InstallFinished { ok: true });
+            }
+            Err(e) if !written => {
+                eprintln!("{} install: stopped before anything was written: {e}", stamp());
+                self.send(Event::InstallRefusedUntouched(e.to_string()));
+            }
+            Err(e) => {
+                eprintln!("{} install: {e}", stamp());
+                self.send(Event::InstallRefused(e.to_string()));
+            }
+        }
+    }
+
+    /// [`Worker::start_emmc`]'s work; `written` is set once the stick is
+    /// no longer as it was.
+    fn run_emmc(&mut self, account: &Account, written: &mut bool) -> Result<()> {
+        let device = self.device.clone().ok_or(Error::new(Code::NotFound, "no device"))?;
+        let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
+        let (executor, events) = (self.executor.clone(), self.events.clone());
+        // The plan's account, as any install's: SSH keys only when chosen.
+        let mut plan_account = |release: &Release| -> Result<Option<Value>> {
+            let mut plan = release.account.clone();
+            if let Some(a) = plan.as_mut().filter(|a| a.is_object()) {
+                a["ssh_keys"] = json!([]);
+                self.ssh_access(a, account, &device).map_err(|f| Error::new(Code::Io, f.to_string()))?;
+            }
+            Ok(plan)
+        };
+        crate::mediatek_emmc::run(&executor, &device.clone(), &mut plan_account, Some(secrets), &mut |progress| {
+            if let crate::mediatek_emmc::Progress::Said(line) = &progress {
+                eprintln!("{} install: {line}", stamp());
+            }
+            *written |= matches!(progress, crate::mediatek_emmc::Progress::Writing(_));
+            if let Some(event) = crate::mediatek_emmc::flow_event(&progress) {
+                let _ = events.send(event);
+            }
+        })
     }
 
     /// The disk again, for a job that carries on (the flow already has it).
@@ -521,6 +621,8 @@ impl Worker {
                 ),
             )));
         }
+        // A disk file is never this: the stick's eMMC is written only on the stick.
+        self.emmc = crate::mediatek_emmc::applies(&self.executor, &device)?;
         self.usb = Some(usb.clone());
         self.session = Some(session);
         self.device = Some(device);
@@ -659,26 +761,8 @@ impl Worker {
                 "version": pkg.version,
             });
         }
-        if account.ssh {
-            if let Some(a) = plan.get_mut("account").filter(|a| a.is_object()) {
-                a["ssh_keys"] = json!(crate::ssh_keys::keys(self.executor.cache())?);
-                // Who this computer signs in as afterwards (orchard shell).
-                if let Some(user) = a.get("user").and_then(|u| u.as_str()) {
-                    // By the unit: the id the install environment says in
-                    // its USB serial, which the installed system says too;
-                    // else made from the serial number, where iBoot gave it
-                    // (recovery mode; DFU mode has none).
-                    let said = self.usb.as_ref().and_then(|usb| usb.identity.unit.clone());
-                    let unit = said.or_else(|| self.executor.serial_number(&device.id.0).map(|serial| crate::ssh_keys::unit(&serial)));
-                    crate::ssh_keys::installed(self.executor.cache(), user, unit.as_deref())?;
-                    // Plain ssh by the device's short name (ipad, ipad-2),
-                    // kept for this unit through reinstalls.
-                    if let Some(unit) = unit.as_deref() {
-                        let name = crate::ssh_config::add(self.executor.cache(), unit, &device.name, user)?;
-                        self.send(Event::SshName(name));
-                    }
-                }
-            }
+        if let Some(a) = plan.get_mut("account").filter(|a| a.is_object()) {
+            self.ssh_access(a, account, &device)?;
         }
         // The started system says when it is ready (orchard's install step adds that to it).
         if let Some(ready) = release.ready.as_ref().filter(|_| self.disk.is_none()) {
@@ -700,6 +784,32 @@ impl Worker {
         let t = std::time::Instant::now();
         let nodes = self.session()?.plan(&plan)?;
         eprintln!("{} timing: plan written in {:.1} s; partitions {nodes}", stamp(), t.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// With SSH chosen: this computer's keys into the plan's account `a`,
+    /// and this computer's way in afterwards (orchard shell, plain ssh).
+    fn ssh_access(&mut self, a: &mut Value, account: &Account, device: &Device) -> std::result::Result<(), Fail> {
+        if !account.ssh {
+            return Ok(());
+        }
+        a["ssh_keys"] = json!(crate::ssh_keys::keys(self.executor.cache())?);
+        // Who this computer signs in as afterwards (orchard shell).
+        if let Some(user) = a.get("user").and_then(|u| u.as_str()) {
+            // By the unit: the id the install environment says in
+            // its USB serial, which the installed system says too;
+            // else made from the serial number, where iBoot gave it
+            // (recovery mode; DFU mode has none).
+            let said = self.usb.as_ref().and_then(|usb| usb.identity.unit.clone());
+            let unit = said.or_else(|| self.executor.serial_number(&device.id.0).map(|serial| crate::ssh_keys::unit(&serial)));
+            crate::ssh_keys::installed(self.executor.cache(), user, unit.as_deref())?;
+            // Plain ssh by the device's short name (ipad, ipad-2),
+            // kept for this unit through reinstalls.
+            if let Some(unit) = unit.as_deref() {
+                let name = crate::ssh_config::add(self.executor.cache(), unit, &device.name, user)?;
+                self.send(Event::SshName(name));
+            }
+        }
         Ok(())
     }
 
@@ -916,6 +1026,10 @@ fn put_file(session: &mut Session, name: &str, path: &Path, bytes: u64, sha: &st
 }
 
 /// The built firmware outputs below `dir`, as (destination, bytes).
+pub(crate) fn firmware_files_of(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    firmware_files(dir)
+}
+
 fn firmware_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let root = dir.join("lib/firmware");
@@ -941,7 +1055,7 @@ fn sha256(data: &[u8]) -> String {
 }
 
 /// A random version-4 UUID.
-fn uuid4() -> String {
+pub(crate) fn uuid4() -> String {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).expect("system randomness");
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -1058,6 +1172,56 @@ mod tests {
         assert_eq!(idle_keepalive(false, true), None);
     }
 
+    /// The Fire TV Stick's install with orchard's data as it is: no Amazon
+    /// update known for its LK yet, so it stops before the stick is
+    /// touched, and the flow hears that nothing was written (12.1 showed
+    /// the backup's start).
+    #[test]
+    fn a_whole_emmc_install_without_a_known_amazon_update_writes_nothing_and_says_so() {
+        let Ok(data) = std::env::var("ORCHARD_TEST_DATA") else {
+            eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+            return;
+        };
+        let (mut worker, rx, cache) = worker(false);
+        worker.executor = Executor::new(Some(Path::new(&data)), cache.path(), worker.events.clone());
+        worker.emmc = true;
+        worker.device = Some(Device {
+            id: orchard_flow::DeviceId("5a1e".into()),
+            board: "tank".into(),
+            name: "Fire TV Stick (2nd generation)".into(),
+            model: orchard_flow::Model::FireTvStick,
+            sequence: orchard_flow::Sequence::Cable,
+            support: orchard_flow::Support::Supported,
+            os: orchard_flow::OsVersion::Unknown,
+            routes: orchard_flow::Routes::default(),
+            arm: true,
+            a11: false,
+            passcode: None,
+            whole_device: true,
+        });
+        // orchard's data before the stick's emmc.toml: nothing to read yet.
+        let Ok(emmc) = orchard_boards::catalog::Catalog::open(Path::new(&data)).unwrap().board("tank").unwrap().emmc() else {
+            eprintln!("orchard's data has no emmc.toml for tank yet");
+            return;
+        };
+        worker.start_emmc(&Account::default());
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(events.first(), Some(&Event::BackupProgress(0)), "{events:?}");
+        assert!(matches!(events.last(), Some(Event::InstallRefusedUntouched(_))), "{events:?}");
+        if emmc.chain.is_empty() {
+            assert_eq!(events.last(), Some(&Event::InstallRefusedUntouched(crate::mediatek_emmc::NO_AMAZON_UPDATE.into())));
+        }
+        assert!(!events.iter().any(|e| matches!(e, Event::InstallProgress(_) | Event::InstallFinished { .. })), "{events:?}");
+        assert!(worker.session.is_none() && !worker.done());
+    }
+
+    #[test]
+    fn a_whole_emmc_is_all_the_systems() {
+        let layout = emmc_layout(7_818_182_656);
+        assert_eq!((layout.total_gb, layout.ipados_gb, layout.outside_bytes), (8, 0, 7_818_182_656));
+        assert!(layout.outside.is_empty());
+    }
+
     fn worker(done: bool) -> (Worker, Receiver<Event>, tempfile::TempDir) {
         let cache = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1081,6 +1245,7 @@ mod tests {
             disk: None,
             done: Arc::new(AtomicBool::new(done)),
             unit_files: None,
+            emmc: false,
         };
         (worker, rx, cache)
     }

@@ -21,6 +21,8 @@ static FILES: &[(&str, &[u8])] = embed!(
     "device/shadow-iphone-home.png", "device/shadow-iphone-no-home.png",
     "device/appletv-cable.svg", "device/appletv-cable-glow.svg", "device/appletv-cord.svg", "device/appletv-cord-glow.svg",
     "device/shadow-appletv-box.png", "device/shadow-appletv-remote.png",
+    "device/firetv-cable.svg", "device/firetv-board.svg", "device/firetv-points.svg", "device/firetv-cable-zoom.svg",
+    "device/shadow-firetv-stick.png", "device/shadow-firetv-remote.png",
 );
 
 pub static FONTS: &[&[u8]] = &[

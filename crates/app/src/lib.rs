@@ -454,6 +454,9 @@ pub struct Installer {
     pub dialog_fade: Tween,
     /// The erase dialog's content, kept to draw it while it fades out.
     pub erase_shown: Option<(orchard_flow::Layout, bool)>,
+    /// The device of an erase dialog that takes the whole device (11.8f),
+    /// kept with it while it fades out; None for the other erase dialogs.
+    pub erase_whole: Option<orchard_flow::Device>,
     /// The split's erase dialog's content, likewise.
     pub split_erase_shown: Option<(orchard_flow::Layout, bool)>,
     /// The snapshot dialog's content, kept while it fades out.
@@ -768,11 +771,19 @@ impl Installer {
         };
         let now = Instant::now();
         let Some(shown) = &mut self.shown else {
+            device::board_opened(device.open);
             self.shown = Some(Shown { device, previous: None, content, content_at: now - Duration::from_secs(1), content_direction: 1. });
             return;
         };
+        // The opened board plays its transition from the moment it shows (5.23).
+        let opened = shown.device.open != device.open;
+        if opened {
+            device::board_opened(device.open);
+        }
         if shown.device != device {
-            shown.previous = Some((shown.device, now));
+            // Opening and closing the board are their own transitions (the
+            // zoom into the stick and back out): no cross-fade over them.
+            shown.previous = (!opened).then_some((shown.device, now));
             shown.device = device;
         }
         if shown.content != content {
@@ -860,6 +871,9 @@ impl Installer {
                     let leaving = (1. - e / 0.5).max(0.);
                     let arriving = ((e - 0.3) / 0.7).clamp(0., 1.);
                     strip = strip.child(place(&old, shift, leaving)).child(place(&current, shift + dir * SPACING, arriving));
+                } else if current.open {
+                    // The opened board brings its own transition (OfxmA).
+                    strip = strip.child(place(&current, 0., 1.));
                 } else if !old.visible && current.visible {
                     // The device appears: first itself, without its shadow
                     // (gpui fades every shape on its own, so a fading shadow
@@ -868,7 +882,7 @@ impl Installer {
                     let shade = ((e - APPEAR) / (1. - APPEAR)).clamp(0., 1.);
                     let device = div().absolute().left(px(CLIP_X)).top(px(CLIP_Y)).opacity(shown).child(device::drawing_shaded(&current, seconds, glow, shade));
                     strip = strip.child(device);
-                } else if !old.pair && !current.pair && old.visible == current.visible {
+                } else if !old.pair && !current.pair && old.visible == current.visible && old.open == current.open {
                     // The same device: its frame and shadow stay solid, and only
                     // the old screen and glyph fade out over the new look (gpui
                     // fades every shape on its own, so fading whole drawings
@@ -899,6 +913,7 @@ impl Installer {
             || self.note.progress() < 1.
             || self.guide.is_some()
             || self.guide_fade.progress() < 1.
+            || (device.model == orchard_flow::Model::FireTvStick && device::board_animating())
             || self.flow.state.recovery().is_some_and(|r| r.phase.running())
             || self.progress.progress() < 1.
             || self.dialog_fade.progress() < 1.
@@ -1136,8 +1151,9 @@ impl Installer {
             Some(kind) => {
                 self.dialog_kind = Some(kind);
                 self.dialog_fade.set(1.);
-                if let orchard_flow::State::ConfirmErase { layout, approved, .. } = &self.flow.state {
+                if let orchard_flow::State::ConfirmErase { device, layout, approved, .. } = &self.flow.state {
                     self.erase_shown = Some((layout.clone(), *approved));
+                    self.erase_whole = device.whole_device.then(|| device.clone());
                 }
                 if let orchard_flow::State::ChooseSplit { layout, approved, .. } = &self.flow.state {
                     self.split_erase_shown = Some((layout.clone(), *approved));
@@ -1526,6 +1542,7 @@ pub fn run(app: Kind) {
                     last_frame: Instant::now(),
                     finish_hold: None,
                     erase_shown: None,
+                    erase_whole: None,
                     split_erase_shown: None,
                     snapshot_shown: None,
                     whole_shown: None,
@@ -1572,6 +1589,7 @@ mod tests {
             arm: false,
             a11: false,
             passcode: None,
+            whole_device: false,
         }
     }
 
@@ -1642,6 +1660,7 @@ mod tests {
             arm: false,
             a11: false,
             passcode: None,
+            whole_device: false,
         };
         let installing = |percent| State::Installing { device: device.clone(), percent, link: Link::Up, streamed: false, step: None };
         let starting = State::Starting { device: device.clone(), title: "System".into() };

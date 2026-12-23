@@ -75,7 +75,12 @@ fn words(parts: &[Part]) -> Vec<Div> {
 /// A table of steps (R.1i, 5.16, 5.20, 5.22): `row` draws each row's end
 /// (Start, the countdown or the duration) into it. `running`: the rest
 /// darkens around the lit row.
-fn table(rows: Vec<(Vec<Part>, Option<&'static str>)>, running: bool, lit: Option<usize>, mut end: impl FnMut(Div, usize, Option<&'static str>) -> Div) -> Div {
+fn table(rows: Vec<(Vec<Part>, Option<&'static str>)>, running: bool, lit: Option<usize>, end: impl FnMut(Div, usize, Option<&'static str>) -> Div) -> Div {
+    table_of(rows, (48., 49.), running, lit, end)
+}
+
+/// [`table`] with its rows `heights` high (the first, the others).
+fn table_of(rows: Vec<(Vec<Part>, Option<&'static str>)>, heights: (f32, f32), running: bool, lit: Option<usize>, mut end: impl FnMut(Div, usize, Option<&'static str>) -> Div) -> Div {
     // The column is as wide as its content: the table sets the 440 px.
     let mut table = div().w(px(440.)).flex().flex_col().border_1();
     let (mut bg, mut line) = (c(PANEL), c(PANEL_LINE));
@@ -88,7 +93,7 @@ fn table(rows: Vec<(Vec<Part>, Option<&'static str>)>, running: bool, lit: Optio
         let is_lit = lit == Some(i);
         let mut row = div()
             .w_full()
-            .h(px(if i == 0 { 48. } else { 49. }))
+            .h(px(if i == 0 { heights.0 } else { heights.1 }))
             .flex()
             .flex_row()
             .items_center()
@@ -155,6 +160,12 @@ pub fn steps(run: &Run, seconds: f32, waits: bool, cx: &mut Context<Installer>) 
 /// the cable connected; nothing to start, the window waits for DFU mode.
 pub fn power_cord_steps() -> Div {
     table(recovery::power_cord_rows(), false, None, |row, _, _| row)
+}
+
+/// 5.23: the steps into download mode (the Fire TV Stick's), a static list
+/// of 44 px rows: nothing lit, nothing to start; the window waits.
+pub fn download_steps(model: orchard_flow::Model) -> Div {
+    table_of(recovery::download_rows(model), (44., 44.), false, None, |row, _, _| row)
 }
 
 /// "Skip recovery": into DFU mode with the buttons straight from the

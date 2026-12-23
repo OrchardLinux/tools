@@ -55,6 +55,12 @@ fn gated(id: &'static str, label: &'static str, enabled: bool, event: Event, cx:
 
 /// "I have a backup and approve these changes."
 fn approve(approved: bool, cx: &mut Context<Installer>) -> impl IntoElement {
+    approve_with("I have a backup and approve these changes.", approved, cx)
+}
+
+/// The approval with its own words (11.8f's, where the backup is the
+/// installer's).
+fn approve_with(words: &'static str, approved: bool, cx: &mut Context<Installer>) -> impl IntoElement {
     // The box is the keyboard stop (its ring is a lighter border); the label
     // toggles it too.
     let boxed = div().id("approve").w(px(16.)).h(px(16.)).flex().items_center().justify_center().cursor_pointer().border_1();
@@ -70,7 +76,7 @@ fn approve(approved: bool, cx: &mut Context<Installer>) -> impl IntoElement {
         .cursor_pointer()
         .text_size(px(14.))
         .text_color(c(TEXT))
-        .child("I have a backup and approve these changes.")
+        .child(words)
         .on_click(cx.listener(move |this, _, _, _| this.send(Event::Approve(!approved))));
     div().flex().flex_row().items_center().gap(px(10.)).child(boxed).child(label)
 }
@@ -1435,8 +1441,8 @@ pub fn erase_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHandle, 
         )
 }
 
-/// 3.4: installing.
-fn installing(percent: u8, shown: f32, streamed: bool, since: Instant) -> Div {
+/// 3.4: installing. `stage`: what is under way, under the bar.
+fn installing(percent: u8, shown: f32, streamed: bool, since: Instant, stage: Option<String>) -> Div {
     let p = percent.min(100) as f32 / 100.;
     let bar = (shown / 100.).clamp(0., 1.);
     // The time left from the rate so far; none until there is a rate.
@@ -1465,7 +1471,7 @@ fn installing(percent: u8, shown: f32, streamed: bool, since: Instant) -> Div {
                 .bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.))),
         );
     // "Finishing up" after the image is written is not in the designs.
-    let stage = if streamed { "Finishing up" } else { "Writing the system" };
+    let stage = stage.unwrap_or_else(|| if streamed { "Finishing up" } else { "Writing the system" }.to_owned());
     column()
         .child(header(format!("Installing {}", sys()), subtitle, TITLE))
         .child(
@@ -1540,6 +1546,113 @@ fn starting(took: Option<std::time::Duration>, ready: bool, ssh: Option<String>,
         .child(actions().pt(px(8.)).child(primary("done", "Done", 18., 9., Event::Continue, cx)))
 }
 
+/// 12.3f: the title with the install time, the one line of what to do, and
+/// Done; no way to start it again later (it starts by itself) and no SSH
+/// over the cable it is no longer on.
+fn starting_by_itself(took: Option<std::time::Duration>, ready: bool, line: &'static str, cx: &mut Context<Installer>) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(28.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(title(format!("{} is {}", sys(), if ready { "ready" } else { "starting" })))
+                .children(took.map(|t| div().font_family(MONO).text_size(px(13.)).child(gradient_text(&format!("Installed {} in {:.1}s", sys(), t.as_secs_f64()))))),
+        )
+        .child(crate::screens::paragraph(line))
+        .child(actions().pt(px(8.)).child(primary("done", "Done", 18., 9., Event::Continue, cx)))
+}
+
+/// 5.23: the steps into download mode, with the warning in the header; a
+/// static list, nothing to start, only "Having trouble?". The window moves
+/// on by itself once the device is there.
+fn download_steps(device: &orchard_flow::Device) -> Div {
+    let mut head = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .w_full()
+        .child(crate::screens::title(orchard_flow::download_title(device)))
+        .child(div().text_size(px(15.)).text_color(c(SUBTITLE)).child(device.name.clone()));
+    if let Some((title, body)) = orchard_flow::download_notice(device.model) {
+        head = head.child(notice(NoticeTone::Warning, title, body));
+    }
+    // No "Having trouble?": the steps and the drawing are all there is to it.
+    column().child(head).child(crate::recovery_screen::download_steps(device.model))
+}
+
+/// 11.8f as a dialog over the account form: the device's own system goes
+/// with all of its storage, after a backup to this computer; one row of
+/// what is erased, and the approval. Cancel is the safe default.
+pub fn whole_device_dialog(device: &orchard_flow::Device, layout: &Layout, approved: bool, focus: &gpui::FocusHandle, cx: &mut Context<Installer>) -> Div {
+    let cancel = div()
+        .id("cancel-erase")
+        .track_focus(focus)
+        .px(px(16.))
+        .py(px(8.))
+        .border_1()
+        .border_color(c(0x3b4261))
+        .hover(|s| s.border_color(c(0x565f89)).bg(c(PANEL)))
+        .text_size(px(14.))
+        .text_color(c(TEXT))
+        .cursor_pointer()
+        .child("Cancel");
+    let cancel = if crate::keyboard() { cancel.focus(|s| s.border_color(c(BLUE))) } else { cancel };
+    let cancel = cancel.on_click(cx.listener(|this, _, _, _| this.send(Event::Cancel)));
+    let (what, storage, gb) = orchard_flow::whole_device_row(device, layout);
+    let row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .gap(px(12.))
+        .font_family(MONO)
+        .text_size(px(12.))
+        .pl(px(23.))
+        .child(div().w(px(120.)).flex_none().whitespace_nowrap().text_color(c(TEXT)).child(what))
+        .child(div().w(px(70.)).flex_none().whitespace_nowrap().text_color(c(SUBTITLE)).child(storage))
+        .child(div().whitespace_nowrap().text_color(c(SUBTITLE)).child(format!("{gb} GB")));
+    let alert = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .px(px(16.))
+        .py(px(12.))
+        .bg(ca(0xf7768e0f))
+        .border_1()
+        .border_color(ca(0xf7768e59))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(icon("triangle-alert", 15., c(RED)))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(RED)).child(orchard_flow::whole_device_alert_title(device, layout))),
+        )
+        .child(row);
+    crate::screens::dialog(480.)
+        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Before installing"))
+        .child(crate::screens::paragraph(orchard_flow::whole_device_body(device, sys())))
+        .child(alert)
+        .child(approve_with(orchard_flow::WHOLE_DEVICE_APPROVE, approved, cx))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(10.))
+                .pt(px(4.))
+                .child(cancel)
+                .child(gated("confirm-erase", "Install", approved, Event::Continue, cx)),
+        )
+}
+
 /// Monospace text in the progress bar's blue-to-violet gradient.
 pub(crate) fn gradient_text(text: &str) -> gpui::StyledText {
     let (from, to) = ((0x7a, 0xa2, 0xf7), (0xbb, 0x9a, 0xf7));
@@ -1565,13 +1678,14 @@ fn not_prepared(cx: &mut Context<Installer>) -> Div {
 }
 
 /// 3.9: the install failed.
-fn install_failed(reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
+fn install_failed(device: &orchard_flow::Device, untouched: bool, reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
+    // A device whose own system the install erases says what was written; the others keep theirs.
+    let text = match device.whole_device {
+        true => orchard_flow::install_failed_text(Some(device), untouched),
+        false => orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched. To retry, your iPad restarts and the installer walks you through the next steps again.").to_owned(),
+    };
     column()
-        .child(header(
-            format!("{} couldn't be installed", sys()),
-            orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched. To retry, your iPad restarts and the installer walks you through the next steps again."),
-            RED,
-        ))
+        .child(header(format!("{} couldn't be installed", sys()), text, RED))
         // What went wrong, in the device's or the installer's own words.
         .children(reason.map(|r| div().w_full().font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(c(SUBTITLE)).child(r.to_owned())))
         .child(actions().child(primary("retry", "Try again", 18., 9., Event::Retry, cx)).child(save_log(cx)).child(div().ml(px(12.)).child(crate::screens::options_link(orchard_flow::rules::OptionsFor::Start, cx))))
@@ -1704,6 +1818,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         }
         State::HelperSteps { .. } => helper_steps(installer.flow.helper() == Some(orchard_flow::Helper::Amethyst), cx).into_any_element(),
         State::WaitPwned { device, failed, restarting, .. } => wait_pwned(device, *failed, *restarting, cx).into_any_element(),
+        State::DownloadSteps { device } => download_steps(device).into_any_element(),
         State::EnteringKdfu { device, left, problem, .. } => {
             let connected = matches!(installer.flow.at, Some((_, orchard_flow::UsbMode::Normal)));
             entering_kdfu(installer, device, *left, problem.as_deref(), connected, cx).into_any_element()
@@ -1768,14 +1883,25 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         }
         // 99 % at most while the image is written; once it is written and
         // verified ("Finishing up") the bar is full.
+        // A whole device's backup comes first (12.1): its own bar, then the system's.
+        State::Installing { device, .. } if installer.flow.backup.is_some() => {
+            let percent = installer.flow.backup.unwrap_or(0).min(99);
+            let stage = format!("Backing up the {}", orchard_flow::whole_word(device.model));
+            installing(percent, percent as f32, false, installer.since, Some(stage)).into_any_element()
+        }
         State::Installing { percent, streamed, .. } => {
             let percent = if installer.finish_hold.is_some() || *streamed { 100 } else { (*percent).min(99) };
             installer.progress.set(percent as f32);
-            installing(percent, installer.progress.value(), *streamed, installer.since).into_any_element()
+            installing(percent, installer.progress.value(), *streamed, installer.since, None).into_any_element()
         }
-        State::InstallFailed { .. } => {
+        State::InstallFailed { device } => {
             let reason = installer.flow.install_problem.clone();
-            install_failed(reason.as_deref(), cx).into_any_element()
+            install_failed(device, installer.flow.install_untouched, reason.as_deref(), cx).into_any_element()
+        }
+        // 12.3f: a device that starts by itself where it belongs.
+        State::Starting { device, .. } if orchard_flow::after_install(device.model).is_some() => {
+            let line = orchard_flow::after_install(device.model).unwrap_or_default();
+            starting_by_itself(crate::install_took(), installer.flow.system_ready, line, cx).into_any_element()
         }
         State::Starting { .. } => {
             let took = crate::install_took();

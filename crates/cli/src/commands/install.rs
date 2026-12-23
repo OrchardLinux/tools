@@ -1259,6 +1259,68 @@ fn use_whole_ipad(send: &impl Fn(Event)) {
     send(Event::UseWholeIpad);
 }
 
+/// 5.23 on the terminal: the title, the model, the warning and the steps
+/// into download mode, then the wait. Nothing to press: the install system
+/// starts once the device is there.
+fn download_steps(out: &mut Out, device: &orchard_flow::Device) {
+    out.term.live(None);
+    out.event(json!({"event": "needs", "action": "download-mode", "device": device.name}));
+    out.term.blank();
+    out.heading(orchard_flow::download_title(device), None);
+    out.sub(&device.name);
+    if let Some((title, body)) = orchard_flow::download_notice(device.model) {
+        out.term.blank();
+        out.warn(title);
+        out.sub(body);
+    }
+    out.term.blank();
+    let room = out.term.room();
+    for (i, (parts, _)) in recovery::download_rows(device.model).iter().enumerate() {
+        let words = step_words(parts).into_iter().map(|(t, c)| (t.replace("this window", "this"), c)).collect();
+        for row in step_rows(s(format!("  {}  ", i + 1), MUTED), words, vec![], 0, room) {
+            out.term.line(row);
+        }
+    }
+    out.term.live_restart(vec![s("Waiting for it in download mode", SUB)]);
+}
+
+/// 11.8f on the terminal: the device's own system is erased after its
+/// backup; the one row of what goes, and the consent typed out. Without
+/// "yes" (or --yes) nothing is written.
+fn whole_device_consent(out: &mut Out, device: &orchard_flow::Device, layout: &Layout, system: &str, yes: bool) -> bool {
+    out.term.blank();
+    out.heading("Before installing", None);
+    out.para(&orchard_flow::whole_device_body(device, system));
+    out.term.blank();
+    out.warn(orchard_flow::whole_device_alert_title(device, layout));
+    let (what, storage, gb) = orchard_flow::whole_device_row(device, layout);
+    for row in partition_rows(&[(what, storage, gb)]) {
+        out.term.line(row);
+    }
+    out.term.blank();
+    if yes {
+        out.event(json!({"event": "approved", "by": "--yes", "what": "whole-device"}));
+        out.muted("Approved with --yes.");
+        return true;
+    }
+    let approve = orchard_flow::WHOLE_DEVICE_APPROVE.trim_end_matches('.');
+    match out.term.ask(vec![s(format!("  {approve}. Type "), FG), s("yes", BLUE), s(": ", FG)], false) {
+        Some(t) if t.trim() == "yes" => {
+            out.event(json!({"event": "approved", "by": "typed", "what": "whole-device"}));
+            true
+        }
+        Some(_) => {
+            out.fail("Not approved; nothing was changed");
+            false
+        }
+        None => {
+            out.event(json!({"event": "needs", "action": "input", "flag": "--yes"}));
+            out.fail("Erasing needs approval: run again with --yes");
+            false
+        }
+    }
+}
+
 /// The red list of what gets erased, and the consent.
 fn erase_consent(out: &mut Out, layout: &Layout, yes: bool, title: &str, intro: &str) -> bool {
     out.term.blank();
@@ -1291,7 +1353,7 @@ fn erase_consent(out: &mut Out, layout: &Layout, yes: bool, title: &str, intro: 
 /// A button's name in the app's colours: Power (and the Apple TV's
 /// Play/Pause and power cord) pink, others blue.
 fn button(name: &str) -> Span {
-    s(name, if matches!(name, "Power" | "Play/Pause" | "power cord") { 0xbb9af7 } else { BLUE })
+    s(name, if matches!(name, "Power" | "Play/Pause" | "power cord" | "GND") { 0xbb9af7 } else { BLUE })
 }
 
 /// The guided run's phase, as --json names it.
@@ -1759,7 +1821,7 @@ fn waiting_keys(out: &mut Out, waiting: &mut Waiting, wait: u64, typed: &[char],
 }
 
 /// While nothing changes: the steps after a moment, the --wait limit.
-fn idle(out: &mut Out, last: &str, waiting: &mut Waiting, wait: u64) -> Option<ExitCode> {
+fn idle(out: &mut Out, last: &str, waiting: &mut Waiting, wait: u64, download: Option<&str>) -> Option<ExitCode> {
     // Nothing connected: "Connect your device", once USB has had a moment.
     if last == "connect" && !waiting.shown && waiting.since.elapsed() > Duration::from_millis(1500) {
         waiting.shown = true;
@@ -1768,6 +1830,12 @@ fn idle(out: &mut Out, last: &str, waiting: &mut Waiting, wait: u64) -> Option<E
         out.term.blank();
         out.heading("Connect your device", None);
         out.sub("Plug your iPad or iPhone into this computer with a USB cable. Then unlock it and tap Trust.");
+        // 1.2's link: a device USB doesn't show before it is in download mode.
+        if let Some(question) = download.filter(|_| out.term.tty) {
+            out.term.blank();
+            out.term.line(vec![s(format!("  {question} Press "), MUTED), s("f", BLUE), s(" for its steps", MUTED)]);
+            out.term.keys(true);
+        }
         out.term.live_restart(vec![s("Looking for a device", SUB)]);
     }
     if wait > 0 && waiting.shown && waiting.since.elapsed() > Duration::from_secs(wait) {
@@ -1840,6 +1908,10 @@ struct Shared {
     yes: bool,
     /// Events to send with the next keys (Start pressed by --yes).
     pending: Vec<Event>,
+    /// Connect's other way in (the installer's): a board USB shows only in
+    /// download mode, and its question ("Installing on a Fire TV Stick?");
+    /// f opens its steps.
+    download: Option<(String, String)>,
 }
 
 /// How long a program must have let go of the connected device before its
@@ -1905,7 +1977,7 @@ impl Shared {
             (None, Some(location)) => Some(format!("--location {location}")),
             (None, None) => None,
         };
-        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new() }
+        Shared { named, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new(), download: None }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -1927,6 +1999,12 @@ impl Shared {
         // u starts usbmuxd while its notice stands.
         if self.usbmuxd.is_some() && typed.iter().any(|k| matches!(k, 'u' | 'U')) {
             events.push(Event::FixUsbmuxd);
+        }
+        // f: the steps into download mode, from Connect.
+        if let Some((board, _)) = self.download.as_ref().filter(|_| self.last == "connect") {
+            if typed.iter().any(|k| matches!(k, 'f' | 'F')) {
+                events.push(Event::DownloadSteps(board.clone()));
+            }
         }
         events
     }
@@ -2441,6 +2519,12 @@ impl Shared {
                     self.waiting = Waiting::new();
                     self.unresponsive_said = false;
                 }
+                // The installer's other way in, for a board USB shows only in
+                // download mode: asked under "Connect your device" (idle).
+                self.download = match self.app {
+                    App::Installer => flow.download_boards.first().map(|d| (d.board.clone(), orchard_flow::download_link(d))),
+                    App::Launcher => None,
+                };
                 if flow.unresponsive && flow.usbmuxd.is_none() && !self.unresponsive_said {
                     self.unresponsive_said = true;
                     out.event(json!({"event": "needs", "action": "replug"}));
@@ -2877,7 +2961,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             continue;
         }
         let Some(flow) = flow else {
-            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait) {
+            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait, shared.download.as_ref().map(|d| d.1.as_str())) {
                 return code;
             }
             // The download the install waits for, as it goes on.
@@ -3098,6 +3182,13 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 if *failed > pwned_failed {
                     pwned_failed = *failed;
                     out.warn(orchard_flow::for_device("That didn't work. Your iPad started iPadOS again. Try again with your board."));
+                }
+            }
+            // 5.23: the steps into download mode; nothing is pressed, the
+            // install system starts once the device is there.
+            State::DownloadSteps { device } => {
+                if first {
+                    download_steps(&mut out, device);
                 }
             }
             State::UsbAccessNeeded => {
@@ -3474,7 +3565,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     // In DFU mode again (or the first time, into the existing split).
                     if shared.waiting.shown || found.is_none() {
                         found = Some(UsbMode::Dfu);
-                        out.ok(format!("{} in DFU mode", flow.state.device().map(|d| d.name.as_str()).unwrap_or("Your device")));
+                        // A Fire TV Stick's is its boot ROM's download mode.
+                        out.ok(format!("{} {}", flow.state.device().map(|d| d.name.as_str()).unwrap_or("Your device"), orchard_flow::for_device("in DFU mode")));
                         shared.waiting.shown = false;
                     }
                     // The name this device gets for plain ssh, where it is certain already.
@@ -3549,6 +3641,20 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     None => {}
                 }
             }
+            // 11.8f: the device's own system goes too, after its backup.
+            State::ConfirmErase { device, layout, .. } if device.whole_device => {
+                if !erase_done {
+                    erase_done = true;
+                    out.term.live(None);
+                    if !whole_device_consent(&mut out, device, layout, &name, args.yes) {
+                        send(Event::Quit);
+                        std::thread::sleep(Duration::from_secs(1));
+                        return finish(&mut out, Exit::NeedsInput, "needs-input", "--yes");
+                    }
+                    send(Event::Approve(true));
+                    send(Event::Continue);
+                }
+            }
             State::ConfirmErase { layout, .. } => {
                 if !erase_done {
                     erase_done = true;
@@ -3576,7 +3682,16 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 } else if matches!(link, Link::Up) {
                     lost_said = false;
                 }
-                if let Some((said, asset)) = download_said(&flow, &name) {
+                // A whole device's backup comes first (12.1).
+                if let Some(percent) = flow.backup {
+                    let what = format!("Backing up the {}", flow.state.device().map(|d| orchard_flow::whole_word(d.model)).unwrap_or("device"));
+                    let room = out.term.live_room();
+                    out.term.live(Some(write_line(percent as usize, &what, None, false, room)));
+                    if !out.term.tty && percent >= reported.saturating_add(10) {
+                        reported = percent;
+                        out.sub(format!("{what} {percent}%"));
+                    }
+                } else if let Some((said, asset)) = download_said(&flow, &name) {
                     // Not writing yet (an install that continues comes
                     // here without the account step's wait).
                     if download_shown.as_ref() != Some(&said) {
@@ -3625,7 +3740,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     let limit = (args.wait != 0).then(|| Duration::from_secs(args.wait));
                     wait_for_ios(&rx, &phone.id, limit).say(&mut out);
                 } else {
-                    out.sub(orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched."));
+                    out.sub(orchard_flow::install_failed_text(flow.state.device(), flow.install_untouched));
                     out.muted(&why);
                 }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
@@ -3664,6 +3779,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.term.line(l);
                 }
                 out.term.blank();
+                // 12.3f: a device that starts by itself where it belongs: that
+                // is all there is to say.
+                if let Some(line) = orchard_flow::after_install(device.model) {
+                    out.sub(line);
+                    return finish(&mut out, Exit::Done, "done", "");
+                }
                 out.heading("Starting it again later", None);
                 out.sub(orchard_flow::for_device(&format!("After a restart your iPad starts iPadOS as usual. To start {name},")).to_owned());
                 out.term.line(vec![s("  run ", SUB), s("orchard launch", BLUE), s(orchard_flow::for_device(" and put your iPad in DFU mode."), SUB)]);
@@ -4426,7 +4547,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             return not_pwned(&mut out);
         }
         let Some(flow) = flow else {
-            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait) {
+            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, args.wait, None) {
                 return code;
             }
             continue;
@@ -4601,7 +4722,7 @@ pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, 
             return (false, finish(&mut out, Exit::Interrupted, "interrupted", "Ctrl-C"));
         }
         let Some(flow) = flow else {
-            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, wait) {
+            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, wait, None) {
                 return (false, code);
             }
             continue;
@@ -4900,7 +5021,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "install", "omarchy-a"]).unwrap();
         let mut shared = Shared::new(App::Installer, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None, whole_device: false };
         let account = Flow { state: State::CreateAccount { device: device.clone(), account: Account::default(), env: None, erase_approved: false, slow: false }, ..Flow::new() };
         shared.see(&mut out, &account);
         out.term.open_prompt(vec![s("  Password           ", SUB)], true);
@@ -4936,7 +5057,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         let mut shared = Shared::new(App::Launcher, 900, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "n71".into(), name: "iPhone 6s".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
+        let device = Device { id: DeviceId("e".into()), board: "n71".into(), name: "iPhone 6s".into(), model: Model::IphoneHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None, whole_device: false };
         let found = Flow { state: State::Found { device, mode: UsbMode::Normal, confirm_skip: false, restart: false }, ..Flow::new() };
         let refusal = "the device at 3-3 is in use by another orchard (pid 3810109: orchard launch)\nwait for it to finish, or stop it";
         let refused = orchard_flow::step(App::Launcher, found, Event::LockRefused(Some(refusal.into()))).0;
@@ -4955,7 +5076,7 @@ mod tests {
         let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "dfu", "enter"]).unwrap();
         let mut shared = Shared::new(App::Launcher, 0, &cli.global);
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None, whole_device: false };
         let round = Flow {
             state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Installed), recovery: None, again: false, awaits_start: false, by_hand: false, started: false },
             ..Flow::new()
@@ -4979,7 +5100,7 @@ mod tests {
     #[test]
     fn a_round_in_ios_waits_for_enter_and_takes_dfu_mode_by_hand_meanwhile() {
         use orchard_flow::{Device, DeviceId, Model, OsVersion, Routes, Support};
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad 6".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None, whole_device: false };
         let held = Flow { state: State::DfuAgain { device: device.clone(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: true, by_hand: false, started: false }, ..Flow::new() };
         let cli = <crate::args::Cli as clap::Parser>::try_parse_from(["orchard", "launch"]).unwrap();
         // At a terminal: the DFU steps, and Enter restarts it; nothing before.
@@ -5340,6 +5461,7 @@ channels = [{ name = "stable" }]
             arm: false,
             a11: false,
             passcode: None,
+            whole_device: false,
         };
         let options = FlowOptions { stop_in_dfu: true, ..Default::default() };
         // The install system: Orchard doesn't restart it, the buttons do.
@@ -5378,6 +5500,7 @@ channels = [{ name = "stable" }]
             arm: false,
             a11: true,
             passcode: Some(true),
+            whole_device: false,
         };
         let options = FlowOptions { helper: Some(Helper::Palera1n), ..Default::default() };
         let view = found(App::Installer, &options, &device, UsbMode::Normal, false);
@@ -5404,7 +5527,7 @@ channels = [{ name = "stable" }]
             seen: None,
             dfu: true,
         };
-        assert!(idle(&mut out, "found", &mut waiting, 30).is_some());
+        assert!(idle(&mut out, "found", &mut waiting, 30, None).is_some());
         let shown = screen.take();
         assert!(shown.contains("No device showed up in DFU mode in time"), "{shown:?}");
     }
@@ -5422,6 +5545,7 @@ channels = [{ name = "stable" }]
             arm: false,
             a11: false,
             passcode: None,
+            whole_device: false,
         };
         Run { device, phase }
     }

@@ -9,6 +9,7 @@ pub mod split_check;
 pub mod access_dopamine;
 pub mod autogo;
 pub mod mediatek;
+pub mod mediatek_emmc;
 pub mod zimage;
 pub mod bench;
 pub mod busy;
@@ -94,6 +95,7 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
         arm: catalog.chip(board.chip).is_ok_and(|chip| chip.architecture == "arm"),
         a11: catalog.chip(board.chip).is_ok_and(|chip| chip.soc == "t8015"),
         passcode: None,
+        whole_device: board.whole_device,
     }
 }
 
@@ -297,6 +299,21 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
     Some(Seen { device, mode })
 }
 
+/// The boards USB shows only in their boot ROM's download mode (a chip
+/// with a `[brom]`, the mediatek-brom route), as the flow describes them
+/// before one is seen: Connect offers their steps into it (1.2's link,
+/// 5.23). Supported boards only.
+pub fn download_boards(catalog: &Catalog) -> Vec<Device> {
+    let names = catalog.boards().unwrap_or_default();
+    names
+        .into_iter()
+        .filter_map(|name| catalog.board(&name).ok())
+        .filter(|board| catalog.board_chip(board).is_ok_and(|chip| chip.brom.is_some()))
+        .map(|board| describe(catalog, &board, ""))
+        .filter(|device| device.support == Support::Supported && device.model.download_mode())
+        .collect()
+}
+
 /// A device no board of the data is known for: shown, never installed on.
 fn unknown(id: &str, name: &str) -> Device {
     Device {
@@ -311,6 +328,7 @@ fn unknown(id: &str, name: &str) -> Device {
         arm: false,
         a11: false,
         passcode: None,
+        whole_device: false,
     }
 }
 
@@ -708,6 +726,7 @@ mod tests {
                 arm: false,
                 a11: false,
                 passcode: None,
+                whole_device: false,
             },
             mode,
         }

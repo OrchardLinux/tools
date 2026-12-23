@@ -14,6 +14,7 @@ fn ipad6() -> Device {
         arm: false,
         a11: false,
         passcode: None,
+        whole_device: false,
     }
 }
 
@@ -48,6 +49,7 @@ fn xr() -> Device {
         arm: false,
         a11: false,
         passcode: None,
+        whole_device: false,
         os: OsVersion::Unknown,
         routes: Routes {
             access: vec![Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }],
@@ -1604,7 +1606,7 @@ fn a_release_states_the_space_it_needs() {
 
 #[test]
 fn between_the_minimum_and_the_recommendation_the_split_goes_on() {
-    let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
+    let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None, whole_device: false };
     let omarchy = crate::Space::of(Some(6_000_000_000), Some(16_000_000_000));
     let flow = Flow { state: State::WaitingForIpados { device: device.clone(), slow: false }, ..Flow::new() };
     // Before the release is read, 8 GB is no room.
@@ -2895,6 +2897,7 @@ fn n42() -> Device {
         arm: true,
         a11: false,
         passcode: None,
+        whole_device: false,
     }
 }
 
@@ -3692,4 +3695,230 @@ fn leaving_a_start_under_way_is_seen_in_both_apps() {
     ipados.state = State::WaitingForIpados { device: ipad, slow: false };
     let (gave_up, _) = step(App::Installer, ipados.clone(), Event::ChainFailed("it restarted".into()));
     assert!(gave_up.left_start(&ipados));
+}
+
+// ---- The Fire TV Stick (1.2's link, 5.23, 11.1, 11.8f, 12.1, 12.3f) ----
+
+/// The Fire TV Stick (2nd generation) (tank) as the data describes it
+/// before USB shows it: no id yet; Omarchy A takes its whole storage.
+fn tank() -> Device {
+    Device {
+        id: DeviceId(String::new()),
+        board: "tank".into(),
+        name: "Fire TV Stick (2nd generation)".into(),
+        model: Model::FireTvStick,
+        sequence: Sequence::Cable,
+        support: Support::Supported,
+        os: OsVersion::Unknown,
+        routes: Routes::default(),
+        arm: true,
+        a11: false,
+        passcode: None,
+        whole_device: true,
+    }
+}
+
+/// The stick in its boot ROM's download mode: known by its ME_ID's hash.
+fn tank_seen() -> Device {
+    Device { id: DeviceId("me-1f2e".into()), ..tank() }
+}
+
+/// What the install system reads off the stick: an 8 GB eMMC.
+fn emmc() -> Layout {
+    Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+}
+
+fn with_tank() -> Flow {
+    Flow { download_boards: vec![tank()], ..Flow::new() }
+}
+
+#[test]
+fn the_stick_goes_from_the_link_to_its_steps_and_installs_without_a_press() {
+    // 1.2's link: the steps (5.23), opened, nothing to press; the board's
+    // files are fetched meanwhile.
+    let (flow, e) = steps_from(with_tank(), vec![Event::DownloadSteps("tank".into())]);
+    assert!(matches!(&flow.state, State::DownloadSteps { device } if device.board == "tank"), "{:?}", flow.state);
+    let (device, kind) = view_flow(App::Installer, &flow);
+    assert_eq!(kind, ScreenKind::DownloadSteps);
+    assert!(device.open && device.visible && device.buttons.is_none() && !device.rings);
+    assert_eq!(flow.assets.board.as_deref(), Some("tank"));
+    assert!(!fetches(&e).is_empty(), "{e:?}");
+    // Enter on 5.23 starts nothing.
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::DownloadSteps { .. }) && e.is_empty(), "{e:?}");
+    // In download mode: the install system at once (11.1 with its name).
+    let (flow, e) = step(App::Installer, flow, seen(tank_seen(), UsbMode::PwnedDfu));
+    assert!(matches!(&flow.state, State::CreateAccount { device, env: None, .. } if device.id == tank_seen().id), "{:?}", flow.state);
+    assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)), "{e:?}");
+    assert_eq!(flow.ctx().at, Some(UsbMode::PwnedDfu));
+    // Its subtitle names it (the device's kind is global: words_for).
+    assert_eq!(words_for(5, "Your iPad is getting ready in the meantime."), "Your Fire TV Stick is getting ready in the meantime.");
+}
+
+#[test]
+fn the_stick_takes_its_whole_storage_with_no_split_and_asks_before_anything_is_written() {
+    let mut flow = with_tank();
+    flow.state = State::CreateAccount { device: tank_seen(), account: Account::default(), env: None, erase_approved: false, slow: false };
+    // Its storage has nothing outside a system to split off: still no
+    // plan is written before 11.8f is approved, and no room is asked for.
+    let (flow, e) = steps_from(flow, vec![Event::Space(Space::of(Some(20_000_000_000), None)), Event::EnvReady { layout: emmc() }]);
+    assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }), "{:?}", flow.state);
+    assert!(!e.contains(&Effect::PrepareInstall), "{e:?}");
+    let (flow, e) = steps_from(flow, vec![Event::EditAccount(account()), Event::Continue]);
+    assert!(matches!(&flow.state, State::ConfirmErase { layout, approved: false, .. } if *layout == emmc()), "{:?}", flow.state);
+    assert!(e.is_empty(), "{e:?}");
+    assert_eq!(view_flow(App::Installer, &flow).1, ScreenKind::ConfirmErase);
+    // Install only once approved: the plan, then the install.
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::ConfirmErase { .. }) && e.is_empty());
+    let (flow, _) = steps_from(flow, vec![Event::Approve(true), Event::Continue]);
+    assert!(matches!(flow.state, State::Installing { percent: 0, .. }), "{:?}", flow.state);
+    // The plan, then the install, once the system's files are here.
+    assert!(flow.write_waiting && flow.start_waiting == Some(account()));
+    let (state, e) = update(App::Installer, State::ConfirmErase { device: tank_seen(), account: account(), layout: emmc(), approved: true }, Event::Continue);
+    assert!(matches!(state, State::Installing { .. }));
+    assert_eq!(e, vec![Effect::PrepareInstall, Effect::StartInstall(account())]);
+    // 12.1: the backup first, then the eMMC.
+    let (flow, _) = step(App::Installer, flow, Event::BackupProgress(40));
+    assert_eq!(flow.backup, Some(40));
+    let (flow, _) = step(App::Installer, flow, Event::InstallProgress(12));
+    assert_eq!(flow.backup, None);
+    let (flow, _) = step(App::Installer, flow, Event::BackupProgress(90));
+    assert_eq!(flow.backup, None, "not once the system is being written");
+    let (flow, _) = step(App::Installer, flow, Event::InstallFinished { ok: true });
+    assert!(matches!(flow.state, State::Starting { .. }));
+    // 12.3f: the stick in its Starting state looks like Off.
+    let (device, _) = view_flow(App::Installer, &flow);
+    assert_eq!((device.screen, device.glyph, device.tint), (Screen::Off, Glyph::None, Tint::Neutral));
+    assert_eq!(after_install(Model::FireTvStick), Some("Plug the stick into your TV."));
+    assert_eq!(after_install(Model::IpadHome), None);
+}
+
+#[test]
+fn a_stick_refused_before_anything_is_written_says_so_and_goes_to_download_mode_again() {
+    // 11.1 or 12.1: a refusal at the stick's check or before the first
+    // write (no Amazon update known that fits it).
+    let mut flow = with_tank();
+    flow.state = State::Installing { device: tank_seen(), percent: 0, link: Link::Up, streamed: false, step: None };
+    let (flow, _) = step(App::Installer, flow, Event::BackupProgress(0));
+    let (flow, _) = step(App::Installer, flow, Event::InstallRefusedUntouched("No known Amazon update matches this Fire TV Stick yet.".into()));
+    assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+    assert!(flow.install_untouched);
+    assert_eq!(flow.install_problem.as_deref(), Some("No known Amazon update matches this Fire TV Stick yet."));
+    assert_eq!(install_failed_text(flow.state.device(), flow.install_untouched), "Nothing was written to the Fire TV Stick.");
+    // The same on the account form, where the check runs.
+    let mut form = with_tank();
+    form.state = State::CreateAccount { device: tank_seen(), account: Account::default(), env: None, erase_approved: false, slow: false };
+    let (form, _) = step(App::Installer, form, Event::InstallRefusedUntouched("boot0 does not start with EMMC_BOOT".into()));
+    assert!(matches!(form.state, State::InstallFailed { .. }) && form.install_untouched, "{:?}", form.state);
+    // Try again: its way into download mode (5.23), where its install system starts by itself.
+    let (flow, e) = step(App::Installer, flow, Event::Retry);
+    assert!(matches!(&flow.state, State::DownloadSteps { device } if device.board == "tank"), "{:?}", flow.state);
+    assert!(e.is_empty(), "{e:?}");
+    assert!(!flow.install_untouched && flow.install_problem.is_none());
+}
+
+#[test]
+fn a_stick_that_failed_while_writing_says_its_backup_is_here() {
+    let mut flow = with_tank();
+    flow.state = State::Installing { device: tank_seen(), percent: 40, link: Link::Up, streamed: false, step: None };
+    let (flow, _) = step(App::Installer, flow, Event::InstallRefused("/dev/mmcblk0 reads back differently at 0x100000".into()));
+    assert!(matches!(flow.state, State::InstallFailed { .. }) && !flow.install_untouched);
+    assert_eq!(
+        install_failed_text(flow.state.device(), flow.install_untouched),
+        "Something went wrong while writing it. The backup of the stick is on this computer."
+    );
+    // Every other device: as before, its own system untouched (in the
+    // words of the device on the cable, a global other tests change).
+    let kept = |text: String| text.starts_with("Something went wrong while writing it. ") && text.ends_with(" and your data weren't touched.");
+    assert!(kept(install_failed_text(None, false)));
+    let ipad = Device { whole_device: false, model: Model::IpadHome, ..tank_seen() };
+    assert!(kept(install_failed_text(Some(&ipad), true)), "untouched is a whole device's word only");
+}
+
+#[test]
+fn a_device_with_its_own_system_kept_installs_as_before() {
+    // The same storage on an iPad (whole_device false): no erase to ask
+    // for, the plan as soon as the install system is up.
+    let mut flow = Flow::new();
+    flow.state = State::CreateAccount { device: ipad6(), account: Account::default(), env: None, erase_approved: false, slow: false };
+    let room = Layout { outside_bytes: 64_000_000_000, ..fresh() };
+    let (flow, e) = steps_from(flow, vec![Event::EnvReady { layout: room }]);
+    assert!(e.contains(&Effect::PrepareInstall) || flow.write_waiting, "{e:?}");
+    let (flow, _) = steps_from(flow, vec![Event::EditAccount(account()), Event::Continue]);
+    assert!(matches!(flow.state, State::Installing { .. }), "{:?}", flow.state);
+}
+
+#[test]
+fn the_stick_found_in_download_mode_on_connect_installs_at_once() {
+    let (flow, e) = steps_from(with_tank(), vec![seen(tank_seen(), UsbMode::PwnedDfu)]);
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }), "{:?}", flow.state);
+    assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)));
+    // The launcher waits for its own Start, as on any device.
+    let (s, e) = update(App::Launcher, State::Connect, seen(tank_seen(), UsbMode::PwnedDfu));
+    assert!(matches!(s, State::Found { .. }) && e.is_empty());
+    // An iPad in pwned DFU mode is found, as before.
+    let (s, _) = update(App::Installer, State::Connect, seen(ipad6(), UsbMode::PwnedDfu));
+    assert!(matches!(s, State::Found { .. }));
+}
+
+#[test]
+fn another_apple_device_on_usb_never_holds_the_sticks_start() {
+    // The boot ROM leaves download mode soon; the stick's start goes to
+    // its own session, as iBSS goes to its device.
+    let (flow, _) = steps_from(with_tank(), vec![Event::DownloadSteps("tank".into()), Event::Others(vec![Other { name: "iPad (6th generation)".into(), mode: "ios".into(), held_by: None }])]);
+    let (flow, e) = step(App::Installer, flow, seen(tank_seen(), UsbMode::PwnedDfu));
+    assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)) && flow.held.is_empty(), "{e:?}");
+}
+
+#[test]
+fn another_device_on_the_sticks_steps_is_found_as_on_connect() {
+    let (flow, _) = steps_from(with_tank(), vec![Event::DownloadSteps("tank".into())]);
+    let (flow, e) = step(App::Installer, flow, seen(on(ipad6(), "16.5"), UsbMode::Normal));
+    assert!(matches!(&flow.state, State::Found { device, .. } if device.board == "j71b"), "{:?}", flow.state);
+    assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))));
+    // Only a board the data starts from download mode has the steps.
+    let (flow, _) = steps_from(with_tank(), vec![Event::DownloadSteps("j71b".into())]);
+    assert!(matches!(flow.state, State::Connect));
+}
+
+#[test]
+fn the_one_app_chooses_the_system_before_the_sticks_steps() {
+    // Nothing may wait once the stick is in download mode, so the system
+    // is chosen first, then its steps.
+    let mut flow = Flow { one_app: true, download_boards: vec![tank()], ..Flow::new() };
+    for event in [Event::Started, Event::Systems(systems()), Event::DownloadSteps("tank".into())] {
+        flow = step(App::Installer, flow, event).0;
+    }
+    assert!(matches!(&flow.state, State::ChooseSystem { device, .. } if device.board == "tank"), "{:?}", flow.state);
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(matches!(flow.state, State::DownloadSteps { .. }), "{:?}", flow.state);
+    assert!(flow.system.as_ref().is_some_and(|c| c.id == "omarchy-a"));
+    assert!(!e.iter().any(|e| matches!(e, Effect::BootInstallEnv(_))), "{e:?}");
+    assert_eq!(flow.app_for(App::Installer), App::Installer);
+    // And from there as in the installer.
+    let (flow, e) = step(App::Installer, flow, seen(tank_seen(), UsbMode::PwnedDfu));
+    assert!(matches!(flow.state, State::CreateAccount { env: None, .. }), "{:?}", flow.state);
+    assert!(e.contains(&Effect::BootInstallEnv(tank_seen().id)), "{e:?}");
+}
+
+#[test]
+fn the_sticks_steps_and_words_are_the_approved_ones() {
+    use recovery::Part::{Button, Text};
+    let rows = recovery::download_rows(Model::FireTvStick);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].0, vec![Text("Unplug the stick and open its case")]);
+    assert_eq!(rows[1].0, vec![Text("Connect the "), Button("CLK"), Text(" and "), Button("GND"), Text(" points with tweezers")]);
+    assert_eq!(rows[2].0, vec![Text("Keep them connected while plugging the stick back in")]);
+    assert_eq!(rows[3].0, vec![Text("Let go when this window changes")]);
+    assert!(rows.iter().all(|r| r.1.is_none()), "no durations: nothing is timed");
+    assert!(recovery::download_rows(Model::IpadHome).is_empty());
+    assert_eq!(download_link(&tank()), "Installing on a Fire TV Stick?");
+    assert_eq!(download_title(&tank()), "Put your Fire TV Stick in download mode");
+    assert_eq!(download_notice(Model::FireTvStick), Some(("Protect the CLK pad", "Touch it lightly: if it tears off, the stick won't start again.")));
+    assert_eq!(whole_device_body(&tank(), "Omarchy A"), "Fire OS and its data are erased, and Omarchy A takes the whole stick. A backup of the stick goes to this computer first.");
+    assert_eq!(whole_device_alert_title(&tank(), &emmc()), "Fire OS (8 GB) will be erased");
+    assert_eq!(whole_device_row(&tank(), &emmc()), ("Fire OS", "eMMC", 8));
+    assert_eq!(WHOLE_DEVICE_APPROVE, "I approve these changes.");
+    assert_eq!(resize_refusal(Model::FireTvStick, "Omarchy A"), "Nothing on the Fire TV Stick to resize: Omarchy A takes the whole stick.");
 }

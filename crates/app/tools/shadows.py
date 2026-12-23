@@ -23,6 +23,9 @@ MODELS = {           # body width, height, corner radius (from the .pen file)
     # The Apple TV: the box (16 px corners on top, 8 below) and the Siri Remote.
     'appletv-box': (186, 159.5, (16, 8)),
     'appletv-remote': (72, 236, 10),
+    # The Fire TV Stick (Device · Fire TV Stick, H1Bic) and its remote.
+    'firetv-stick': (143, 50, 12),
+    'firetv-remote': (64, 236, 32),
 }
 
 def sdf(px, py, w, h, r):

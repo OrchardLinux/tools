@@ -62,6 +62,19 @@ impl Model {
     pub fn is_apple_tv(self) -> bool {
         matches!(self, Model::AppleTvRemote | Model::AppleTvCable)
     }
+
+    /// Whether the device has a screen of its own: an Apple TV and a Fire
+    /// TV Stick have none, so their drawings carry no screen and no glyph.
+    pub fn has_screen(self) -> bool {
+        !self.is_apple_tv() && self != Model::FireTvStick
+    }
+
+    /// Whether the device is started from its boot ROM's download mode,
+    /// which it leaves again when no host answers soon: nothing may wait
+    /// for the user once it is there (the Fire TV Stick).
+    pub fn download_mode(self) -> bool {
+        self == Model::FireTvStick
+    }
 }
 
 /// The DFU button sequence; the tabs on the waiting screen.
@@ -192,6 +205,10 @@ pub struct Device {
     /// Whether lockdown reported a passcode (`PasswordProtected`) while the
     /// device ran iOS; `None` when not yet read.
     pub passcode: Option<bool>,
+    /// The system takes the whole storage and nothing of the device's own
+    /// system is kept (board data `[install] whole_device`): no split, and
+    /// the install erases everything after a backup.
+    pub whole_device: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +453,122 @@ pub fn whole_ipad_alert_title(layout: &Layout) -> String {
     for_device(&format!("iPadOS ({} GB) will be erased", layout.ipados_gb)).to_owned()
 }
 
+/// The device's own word: "iPad", "iPhone", "iPod touch", "Apple TV" or
+/// "Fire TV Stick".
+pub fn model_word(model: Model) -> &'static str {
+    match model {
+        Model::IpadHome | Model::IpadNoHome => "iPad",
+        Model::IphoneHome | Model::IphoneNoHome => "iPhone",
+        Model::Ipod => "iPod touch",
+        Model::AppleTvRemote | Model::AppleTvCable => "Apple TV",
+        Model::FireTvStick => "Fire TV Stick",
+    }
+}
+
+/// The device's own system: "iPadOS", "iOS", "tvOS" or "Fire OS".
+pub fn model_os(model: Model) -> &'static str {
+    match model {
+        Model::IpadHome | Model::IpadNoHome => "iPadOS",
+        Model::IphoneHome | Model::IphoneNoHome | Model::Ipod => "iOS",
+        Model::AppleTvRemote | Model::AppleTvCable => "tvOS",
+        Model::FireTvStick => "Fire OS",
+    }
+}
+
+/// What the copy about taking all of a device calls it: "the whole stick".
+pub fn whole_word(model: Model) -> &'static str {
+    match model {
+        Model::FireTvStick => "stick",
+        other => model_word(other),
+    }
+}
+
+/// The storage a whole-device install erases, as its erase list names it
+/// ("eMMC" on the Fire TV Stick, whose storage is an eMMC on mtk-sd).
+pub fn storage_word(model: Model) -> &'static str {
+    match model {
+        Model::FireTvStick => "eMMC",
+        _ => "storage",
+    }
+}
+
+/// 11.8f's text: what installing on a device whose own system isn't kept
+/// does ([`Device::whole_device`]), the backup first. `system`: the
+/// system's name.
+pub fn whole_device_body(device: &Device, system: &str) -> String {
+    let (os, whole) = (model_os(device.model), whole_word(device.model));
+    format!("{os} and its data are erased, and {system} takes the whole {whole}. A backup of the {whole} goes to this computer first.")
+}
+
+/// 11.8f's red list's title: "Fire OS (8 GB) will be erased", the size
+/// as the install system read it off the device.
+pub fn whole_device_alert_title(device: &Device, layout: &Layout) -> String {
+    format!("{} ({} GB) will be erased", model_os(device.model), layout.total_gb)
+}
+
+/// 11.8f's one row: the device's system, its storage and its size.
+pub fn whole_device_row(device: &Device, layout: &Layout) -> (&'static str, &'static str, u32) {
+    (model_os(device.model), storage_word(device.model), layout.total_gb)
+}
+
+/// 11.8f's approval: the backup is the installer's own, so nothing asks
+/// for one.
+pub const WHOLE_DEVICE_APPROVE: &str = "I approve these changes.";
+
+/// Why `orchard resize` does nothing on a device whose system takes all of
+/// its storage: "Nothing on the Fire TV Stick to resize: Omarchy A takes
+/// the whole stick." `system`: the system's name.
+pub fn resize_refusal(model: Model, system: &str) -> String {
+    format!("Nothing on the {} to resize: {system} takes the whole {}.", model_word(model), whole_word(model))
+}
+
+/// The line on the end screen of a device that starts by itself once it
+/// is where it belongs (12.3f): "Plug the stick into your TV."
+pub fn after_install(model: Model) -> Option<&'static str> {
+    match model {
+        Model::FireTvStick => Some("Plug the stick into your TV."),
+        _ => None,
+    }
+}
+
+/// 1.2's muted link for a board that USB shows only in download mode:
+/// "Installing on a Fire TV Stick?"
+pub fn download_link(device: &Device) -> String {
+    format!("Installing on a {}?", model_word(device.model))
+}
+
+/// 5.23's title: "Put your Fire TV Stick in download mode".
+pub fn download_title(device: &Device) -> String {
+    format!("Put your {} in download mode", model_word(device.model))
+}
+
+/// 5.23's warning in the header, where the way into download mode can
+/// harm the device: its title and text.
+pub fn download_notice(model: Model) -> Option<(&'static str, &'static str)> {
+    match model {
+        // The stick's CLK test point is a bare pad: the bring-up unit's
+        // tore off, and its eMMC no longer starts (devices/tank).
+        Model::FireTvStick => Some(("Protect the CLK pad", "Touch it lightly: if it tears off, the stick won't start again.")),
+        _ => None,
+    }
+}
+
+/// 3.9's text under "… couldn't be installed", by what the failed install
+/// did to the device. A device whose own system the install erases
+/// ([`Device::whole_device`]): `untouched`, nothing was written; else its
+/// backup is on this computer. Every other device: its own system and data
+/// weren't touched (the install writes only outside them).
+pub fn install_failed_text(device: Option<&Device>, untouched: bool) -> String {
+    match device.filter(|d| d.whole_device) {
+        Some(d) if untouched => format!("Nothing was written to the {}.", model_word(d.model)),
+        Some(d) => format!(
+            "Something went wrong while writing it. The backup of the {} is on this computer.",
+            whole_word(d.model)
+        ),
+        None => for_device("Something went wrong while writing it. iPadOS and your data weren't touched.").to_owned(),
+    }
+}
+
 /// What to do when iPadOS can't spare enough (both apps), where no snapshot
 /// box offers its removal already: free space. Only the companion's report
 /// decides whether there is a snapshot; nothing is guessed from the numbers.
@@ -642,6 +775,13 @@ pub enum State {
     /// device in iOS: in recovery mode its steps wait for Start again
     /// (a press each, so the steps can be read before the countdown).
     DfuAgain { device: Device, why: Again, seen: Option<UsbMode>, recovery: Option<recovery::Run>, again: bool, awaits_start: bool, by_hand: bool, started: bool },
+    /// 5.23: the steps into a boot ROM's download mode, for a device that
+    /// USB doesn't show before (the Fire TV Stick, opened, its test points
+    /// connected). `device` is its board as the data describes it, not seen
+    /// yet. Nothing is pressed: once it is there in download mode its
+    /// install system starts at once, since the boot ROM leaves download
+    /// mode when no host answers soon.
+    DownloadSteps { device: Device },
     /// The user brings the device into pwned DFU mode with a board of their
     /// own. `failed`: how often it came back in iOS instead. `left`: it has
     /// left iOS since.
@@ -756,6 +896,9 @@ pub enum Event {
     SelectVersion(OsVersion),
     /// "Make room first", in pwned DFU mode.
     MakeRoom,
+    /// 1.2's "Installing on a Fire TV Stick?": the steps into download mode
+    /// (5.23) for the board of this name, one of [`Flow::download_boards`].
+    DownloadSteps(String),
     /// The Options as the dialog leaves them.
     SetOptions(Options),
     /// The Options dialog was closed with Done: what was chosen is fetched.
@@ -863,6 +1006,10 @@ pub enum Event {
     EnvReady { layout: Layout },
     /// Stream progress, from the receiver's `stream` events.
     InstallProgress(u8),
+    /// How far the backup of a device whose own system the install erases
+    /// has got ([`Device::whole_device`]): it goes to this computer before
+    /// anything is written.
+    BackupProgress(u8),
     /// The stream verified (`Stream` answered `Ok`).
     Streamed,
     /// A finishing step started on the device.
@@ -874,6 +1021,10 @@ pub enum Event {
     /// The install failed, with the reason (the device's or the host's): as
     /// a failed install, and the reason shows on 3.9.
     InstallRefused(String),
+    /// The same, stopped before anything was written to the device (a
+    /// whole-device install, [`Device::whole_device`], that refused at its
+    /// check): its system and data are as they were.
+    InstallRefusedUntouched(String),
     /// An install system found with the plan written but no account staged
     /// (the installer stopped before it): ask for the account to go on.
     AccountNeeded,
@@ -1025,6 +1176,9 @@ pub struct Flow {
     pub snapshot_problem: Option<String>,
     /// Why the install failed (3.9).
     pub install_problem: Option<String>,
+    /// The failed install wrote nothing to the device
+    /// ([`Event::InstallRefusedUntouched`]).
+    pub install_untouched: bool,
     /// The account is asked again to continue an install found under way.
     pub resuming: bool,
     /// Another program that has the device open, by process number and name.
@@ -1140,6 +1294,12 @@ pub struct Flow {
     /// chosen (the one app, started or reopened while it ran): given again
     /// once one is, since nothing of a system is fetched until then.
     pub after_system: Option<Event>,
+    /// The boards that USB shows only in their boot ROM's download mode,
+    /// as the data describes them (set by the runtime from the catalog):
+    /// Connect offers their steps into it (1.2's link, 5.23).
+    pub download_boards: Vec<Device>,
+    /// The backup before a whole-device install, in percent, while it runs.
+    pub backup: Option<u8>,
 }
 
 /// A system's channel: its latest release, or its newest build of main.
@@ -1582,7 +1742,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2049,6 +2209,27 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.systems_problem = Some(why);
             return (flow, out);
         }
+        // 1.2's link: the steps into download mode (5.23), the system
+        // chosen first in the one app, since nothing may wait once the
+        // device is in download mode.
+        Event::DownloadSteps(ref board) if app == App::Installer && matches!(flow.state, State::Connect) => {
+            let Some(device) = flow.download_boards.iter().find(|d| d.board == *board).cloned() else { return (flow, out) };
+            if flow.one_app {
+                flow.app = Some(App::Installer);
+            }
+            if flow.one_app && flow.system.is_none() {
+                let (selected, channel) = flow.system_start(&device);
+                flow.state = State::ChooseSystem { device, mode: UsbMode::PwnedDfu, selected, channel };
+                return ahead(flow, selected);
+            }
+            flow.state = State::DownloadSteps { device };
+        }
+        Event::BackupProgress(percent) => {
+            if matches!(flow.state, State::Installing { percent: 0, streamed: false, .. }) {
+                flow.backup = Some(percent.min(100));
+            }
+            return (flow, out);
+        }
         // Found: install a system, or start the one installed. From the
         // launcher's screens: install a new one.
         Event::Install
@@ -2107,6 +2288,14 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             let chosen = Chosen { id: system.id.clone(), channel };
             // What was fetched ahead is taken as it is; another choice now.
             let (mut flow, mut out) = if flow.system.as_ref() == Some(&chosen) { (flow, Vec::new()) } else { use_system(flow, chosen) };
+            // Chosen on the way into download mode (1.2's link): its steps
+            // next (5.23), with the board's files fetched meanwhile.
+            if device.id.0.is_empty() && device.model.download_mode() {
+                flow.state = State::DownloadSteps { device };
+                let (flow, more) = step_inner(app, flow, Event::Continue);
+                out.extend(more);
+                return (flow, out);
+            }
             let (state, effects) = found(device, mode);
             flow.state = state;
             out.extend(effects);
@@ -2215,7 +2404,13 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         }
         Event::InstallRefused(reason) => {
             flow.install_problem = Some(reason);
+            flow.install_untouched = false;
             return step(app, flow, Event::InstallFinished { ok: false });
+        }
+        Event::InstallRefusedUntouched(reason) => {
+            let (mut flow, out) = step(app, flow, Event::InstallRefused(reason));
+            flow.install_untouched = matches!(flow.state, State::InstallFailed { .. });
+            return (flow, out);
         }
         Event::AccountNeeded if matches!(flow.state, State::Found { mode: UsbMode::Install, .. }) => flow.resuming = true,
         // The device runs iOS again while its start was under way: the
@@ -2520,7 +2715,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     // Where the device is: the one the state is about, or any while it has none.
     match &event {
-        Event::Attached { device, mode } if flow.state.device().is_none_or(|d| d.id == device.id) => flow.at = Some((device.id.clone(), *mode)),
+        // A board described before USB shows it (5.23) has no id yet.
+        Event::Attached { device, mode } if flow.state.device().is_none_or(|d| d.id == device.id || d.id.0.is_empty()) => flow.at = Some((device.id.clone(), *mode)),
         Event::Detached { id } if flow.at.as_ref().is_some_and(|(at, _)| at == id) => flow.at = None,
         _ => {}
     }
@@ -2571,9 +2767,14 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if !matches!(flow.state, State::InstallFailed { .. }) {
         flow.install_problem = None;
+        flow.install_untouched = false;
     }
     if !matches!(flow.state, State::CreateAccount { .. }) {
         flow.resuming = false;
+    }
+    // The backup comes before anything is written.
+    if !matches!(flow.state, State::Installing { percent: 0, streamed: false, .. }) {
+        flow.backup = None;
     }
     // palera1n's state belongs to the boot under way: the screens it runs behind.
     let booting_screen =
@@ -2790,7 +2991,9 @@ fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
     // checkra1n's start of iOS, which waits by itself for the devices
     // checkra1n could take (access_checkra1n::start_ios). palera1n and
     // checkra1n as boot routes take the first device they find, and wait.
-    let own_start = flow.state.device().is_some_and(|d| rules::start(&flow.options, d, false) == Some(Start::Ibss));
+    // A boot ROM's download mode is taken by the device's own session too
+    // (the mediatek-brom route goes by its ME_ID), and leaves soon.
+    let own_start = flow.state.device().is_some_and(|d| rules::start(&flow.options, d, false) == Some(Start::Ibss) || d.model.download_mode());
     let own_helper = flow.helper() == Some(Helper::Checkra1n);
     for effect in effects {
         let addressed = match effect {
@@ -2889,6 +3092,7 @@ impl State {
             | SplitStopped { device, .. }
             | DfuAgain { device, .. }
             | WaitPwned { device, .. }
+            | DownloadSteps { device }
             | EnteringKdfu { device, .. }
             | KdfuPassword { device, .. }
             | CreateAccount { device, .. }
@@ -3006,7 +3210,19 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::UsbAccessNeeded, E::UsbAccessGranted) => (S::start(), none()),
 
         // ---- Connect ----
+        // In a boot ROM's download mode, which it leaves when no host
+        // answers soon: its install system starts at once.
+        (S::Connect, E::Attached { device, mode: UsbMode::PwnedDfu }) if app == App::Installer && device.model.download_mode() && device.support == Support::Supported => {
+            install_from_dfu(device)
+        }
         (S::Connect, E::Attached { device, mode }) => found(device, mode),
+        // 5.23: the board in download mode; nothing is pressed. Another
+        // device is found as on Connect.
+        (S::DownloadSteps { device: d }, E::Attached { device, mode: UsbMode::PwnedDfu }) if device.board == d.board && device.support == Support::Supported => {
+            install_from_dfu(device)
+        }
+        (S::DownloadSteps { device: d }, E::Attached { device, .. }) if device.board == d.board => (S::DownloadSteps { device: d }, none()),
+        (S::DownloadSteps { .. }, E::Attached { device, mode }) => found(device, mode),
         (S::Found { device: first, mode: at, .. }, E::Attached { device, mode }) if first.id != device.id => {
             (S::Several { devices: vec![Seen { device: first, mode: at }, Seen { device, mode }] }, none())
         }
@@ -3059,6 +3275,11 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // An install system already running when the installer started (or
         // came back): continue by its phase (the install worker reads it).
         // Nothing planned yet: the account form, as after a boot.
+        // The whole device: no split to have room in, and nothing written
+        // before 11.8f is approved.
+        (S::Found { device, mode: UsbMode::Install, .. }, E::EnvReady { layout }) if device.whole_device => {
+            (S::CreateAccount { device, account: Account::default(), env: Some(layout), erase_approved: false, slow: false }, none())
+        }
         (S::Found { device, mode: UsbMode::Install, .. }, E::EnvReady { layout }) => {
             if !layout.has_room(&ctx.space) {
                 return (S::NotPrepared { device, env: Some(layout) }, none());
@@ -3332,6 +3553,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::CreateAccount { device, env, erase_approved, slow, .. }, E::EditAccount(account)) => {
             (S::CreateAccount { device, account, env, erase_approved, slow }, none())
         }
+        (S::CreateAccount { device, account, erase_approved, .. }, E::EnvReady { layout }) if device.whole_device => {
+            (S::CreateAccount { device, account, env: Some(layout), erase_approved, slow: false }, none())
+        }
         (S::CreateAccount { device, account, erase_approved, .. }, E::EnvReady { layout }) => {
             if !layout.has_room(&ctx.space) {
                 return (S::NotPrepared { device, env: Some(layout) }, none());
@@ -3354,8 +3578,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             (S::CreateAccount { device, account, env: Some(layout), erase_approved: false, slow: false }, none())
         }
         // Install with partitions to erase: confirm first (a dialog over the form).
+        // The whole device: its own system goes too, always asked (11.8f).
         (S::CreateAccount { device, account, env: Some(layout), erase_approved: false, .. }, E::Continue)
-            if account.valid() && !layout.outside.is_empty() =>
+            if account.valid() && (!layout.outside.is_empty() || device.whole_device) =>
         {
             (S::ConfirmErase { device, account, layout, approved: false }, none())
         }
@@ -3418,6 +3643,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // The install system couldn't be opened or prepared: no endless wait
         // on the account form.
         (S::CreateAccount { device, .. }, E::InstallFinished { ok: false }) => (S::InstallFailed { device }, none()),
+        // Into download mode again, the way it went first (5.23): its
+        // install system starts as soon as it is there.
+        (S::InstallFailed { device }, E::Retry) if device.model.download_mode() => (S::DownloadSteps { device }, none()),
         (S::InstallFailed { device }, E::Retry) => to_dfu(ctx, device, Again::Retry, ctx.at),
 
         // ---- Launcher ----
@@ -3789,7 +4017,7 @@ mod device_words {
 
     #[test]
     fn a_start_that_didnt_work_keeps_its_reason_for_dfu_mode_again() {
-        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None };
+        let device = Device { id: DeviceId("e".into()), board: "j71b".into(), name: "iPad".into(), model: Model::IpadHome, sequence: Sequence::HomePower, support: Support::Supported, os: OsVersion::Unknown, routes: Routes::default(), arm: false, a11: false, passcode: None, whole_device: false };
         let flow = Flow { state: State::WaitingForIpados { device, slow: false }, ..Flow::new() };
         let (flow, _) = step(App::Installer, flow, Event::StartAttempt(3));
         assert_eq!(flow.start_attempt, 3);

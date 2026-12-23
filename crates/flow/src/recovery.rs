@@ -244,6 +244,22 @@ pub fn power_cord_rows() -> Vec<(Vec<Part>, Option<&'static str>)> {
     ]
 }
 
+/// 5.23: the steps into a boot ROM's download mode for a device that is
+/// opened for it (the Fire TV Stick: its CLK test point held to ground
+/// while it starts). A static list: nothing to start, the window waits.
+pub fn download_rows(model: crate::Model) -> Vec<(Vec<Part>, Option<&'static str>)> {
+    use Part::*;
+    match model {
+        crate::Model::FireTvStick => vec![
+            (vec![Text("Unplug the stick and open its case")], None),
+            (vec![Text("Connect the "), Button("CLK"), Text(" and "), Button("GND"), Text(" points with tweezers")], None),
+            (vec![Text("Keep them connected while plugging the stick back in")], None),
+            (vec![Text("Let go when this window changes")], None),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// The lit step's countdown, `seconds` into the phase: how many seconds are
 /// left and how far it is (0 to 1). The Buttons' step 3 runs through two
 /// phases (the restart goes out in its middle). The cable's step counts

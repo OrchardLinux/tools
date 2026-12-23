@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 
 /// The demo's device: the iPad 6, or ORCHARD_DEMO_DEVICE=appletv-hd or
 /// appletv-4k, an Apple TV HD or 4K (1st generation), or n42, the iPhone 5
-/// (a 32-bit board), with the same routes.
+/// (a 32-bit board), with the same routes; or firetv, the Fire TV Stick
+/// (2nd generation), which USB shows only in its boot ROM's download mode.
 fn ipad() -> Device {
+    if firetv() {
+        return stick();
+    }
     let device = ipad6();
     let (board, name, product, arm) = match std::env::var("ORCHARD_DEMO_DEVICE").ok().as_deref() {
         Some("appletv-hd") => ("j42d", "Apple TV HD", "AppleTV5,3", false),
@@ -20,6 +24,36 @@ fn ipad() -> Device {
     };
     let (model, sequence) = crate::layout(product);
     Device { board: board.into(), name: name.into(), model, sequence, arm, ..device }
+}
+
+/// ORCHARD_DEMO_DEVICE=firetv: the Fire TV Stick.
+fn firetv() -> bool {
+    std::env::var("ORCHARD_DEMO_DEVICE").as_deref() == Ok("firetv")
+}
+
+/// The Fire TV Stick (2nd generation) in download mode, known by its
+/// ME_ID's hash; Omarchy A takes its whole storage.
+fn stick() -> Device {
+    Device {
+        id: DeviceId("5a1e".into()),
+        board: "tank".into(),
+        name: "Fire TV Stick (2nd generation)".into(),
+        model: Model::FireTvStick,
+        sequence: Sequence::Cable,
+        support: Support::Supported,
+        os: OsVersion::Unknown,
+        routes: Routes::default(),
+        arm: true,
+        a11: false,
+        passcode: None,
+        whole_device: true,
+    }
+}
+
+/// The boards USB shows only in download mode, as the data describes them
+/// (Connect's link): the stick, not seen yet.
+fn download_boards() -> Vec<Device> {
+    vec![Device { id: DeviceId(String::new()), ..stick() }]
 }
 
 /// Whether the demo's device is a 32-bit board (ORCHARD_DEMO_DEVICE=n42).
@@ -45,6 +79,7 @@ fn ipad6() -> Device {
         arm: false,
         a11: false,
         passcode: None,
+        whole_device: false,
         routes: Routes {
             access: vec![
                 Access { helper: Helper::Palera1n, versions: vec![(Version(15, 0, 0), None)] },
@@ -141,36 +176,62 @@ fn env_layout(omarchy_gb: u32) -> Layout {
 /// orchard's list as the demo has it: Omarchy A and Minimal Alpine;
 /// ORCHARD_DEMO_SYSTEMS=N: the first N of fifteen, to see the list scroll.
 /// Fedora Remix has no 32-bit version, as orchard's list says.
+/// orchard's list of systems as the demo has it, offline: a copy of
+/// orchard's distributions.toml (its systems, their order, channels and
+/// architectures; edge is Omarchy A's first channel, so the one it starts
+/// with). Keep it in step with that file. ORCHARD_DEMO_SYSTEMS=N above its
+/// length adds made-up systems after it, for a long list.
+const DEMO_LIST: &str = r#"schema = 1
+
+[[distribution]]
+id = "omarchy-a"
+name = "Omarchy A"
+repository = "OrchardLinux/omarchy-a"
+channels = [{ name = "edge", orchard = "dev" }, { name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "alpine"
+formerly = ["minimal-linux"]
+name = "Minimal Alpine"
+repository = "OrchardLinux/alpine"
+channels = [{ name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "debian"
+name = "Debian"
+repository = "OrchardLinux/debian"
+channels = [{ name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "archlinuxarm"
+name = "Arch Linux ARM"
+repository = "OrchardLinux/archlinuxarm"
+channels = [{ name = "stable", orchard = "dev" }]
+
+[[distribution]]
+id = "fedora"
+name = "Fedora Remix"
+repository = "OrchardLinux/fedora"
+channels = [{ name = "stable", orchard = "dev" }]
+architectures = ["aarch64"]
+unavailable = { armv7 = "Fedora has no 32-bit ARM version." }
+"#;
+
 fn demo_systems() -> Vec<crate::distributions::Distribution> {
-    let names = [
-        ("omarchy-a", "Omarchy A"), ("minimal-linux", "Minimal Alpine"), ("postmarketos", "postmarketOS"), ("fedora", "Fedora Remix"), ("debian", "Debian"),
-        ("nixos", "NixOS"), ("archlinuxarm", "Arch Linux ARM"), ("alpine", "Alpine Linux"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"),
-        ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro"), ("omaphone", "Omaphone"), ("omdroid", "Omdroid"),
-    ];
-    let n: usize = std::env::var("ORCHARD_DEMO_SYSTEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, names.len());
+    let mut list = crate::distributions::parse(DEMO_LIST).expect("the demo's copy of orchard's list parses");
     let wordmark = include_str!("../../../packaging/omarchy-a-wordmark.svg");
-    names[..n]
-        .iter()
-        .enumerate()
-        .map(|(i, (id, name))| crate::distributions::Distribution {
-            system: orchard_flow::System {
-                id: (*id).into(),
-                name: (*name).into(),
-                channels: {
-                    let offer = |channel| orchard_flow::Offer { channel, orchard: orchard_flow::Orchard::Dev };
-                    if i == 0 { vec![offer(orchard_flow::Channel::Stable), offer(orchard_flow::Channel::Dev)] } else { vec![offer(orchard_flow::Channel::Stable)] }
-                },
-                formerly: Vec::new(),
-                unavailable: orchard_flow::Unavailable {
-                    aarch64: None,
-                    armv7: (*id == "fedora").then(|| "Fedora has no 32-bit ARM version.".to_owned()),
-                },
-            },
-            repository: format!("OrchardLinux/{id}"),
-            tags: None,
-            wordmark: (i == 0).then(|| wordmark.trim().to_owned()),
-        })
-        .collect()
+    list[0].wordmark = Some(wordmark.trim().to_owned());
+    let made_up = [("postmarketos", "postmarketOS"), ("nixos", "NixOS"), ("ubuntu", "Ubuntu"), ("opensuse", "openSUSE"), ("void", "Void Linux"), ("gentoo", "Gentoo"), ("manjaro", "Manjaro")];
+    let n: usize = std::env::var("ORCHARD_DEMO_SYSTEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(list.len()).clamp(1, list.len() + made_up.len());
+    for (id, name) in made_up.iter().take(n.saturating_sub(list.len())) {
+        let mut extra = list[2].clone();
+        extra.system.id = (*id).into();
+        extra.system.name = (*name).into();
+        extra.repository = format!("OrchardLinux/{id}");
+        list.push(extra);
+    }
+    list.truncate(n);
+    list
 }
 
 /// Runs the flow against the script until the receiver closes.
@@ -183,7 +244,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
     let systems = demo_systems();
     // The terminal's system, as the driver gives it.
     let named = system.as_deref().filter(|_| !one_app).and_then(|id| crate::distributions::find(&systems, id)).map(|d| vec![d.system.clone()]).unwrap_or_default();
-    let mut flow = Flow { one_app, only_system: system, systems: named, ..Flow::new() };
+    let mut flow = Flow { one_app, only_system: system, systems: named, download_boards: download_boards(), ..Flow::new() };
     flow.options.wait_for_start = wait_for_start;
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
@@ -204,7 +265,11 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
         _ => UsbMode::Normal,
     };
     let wait = if std::env::var_os("ORCHARD_DEMO_UNPLUGGED").is_some() { 9. } else { 1.5 };
-    due.push((at(wait), attached(opening)));
+    // The stick: nothing on USB until it is in download mode (1.2's link,
+    // then its steps).
+    if !firetv() {
+        due.push((at(wait), attached(opening)));
+    }
     // ORCHARD_DEMO_USED=1: a browser has the device open until it is quit.
     if std::env::var_os("ORCHARD_DEMO_USED").is_some() {
         due.push((at(wait + 0.5), Event::UsedBy(Some((1, "Brave Browser".into())))));
@@ -219,8 +284,14 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
         due.push((at(wait + 0.5), Event::Usbmuxd(Some(problem))));
     }
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
+        let on_steps = matches!(flow.state, orchard_flow::State::DownloadSteps { .. });
         let (next, effects) = step(app, flow, event);
         observer.stepped(&next);
+        // 5.23: the stick is opened, its points connected and plugged in;
+        // a few seconds later it shows up in download mode.
+        if !on_steps && matches!(next.state, orchard_flow::State::DownloadSteps { .. }) {
+            due.push((at(7.), Event::Attached { device: stick(), mode: UsbMode::PwnedDfu }));
+        }
         for effect in effects {
             observer.effect(&effect);
             match effect {
@@ -328,6 +399,15 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
                         }
                     }
                 }
+                // The stick: its install system through the boot ROM and
+                // Amazon's preloader, about 17 s from download mode, while
+                // the account is typed.
+                Effect::BootInstallEnv(_) if firetv() => {
+                    due.push((at(1.5), Event::Detached { id: stick().id }));
+                    due.push((at(15.), attached(UsbMode::Install)));
+                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+                    due.push((at(17.), Event::EnvReady { layout }));
+                }
                 Effect::BootInstallEnv(_) => {
                     if std::env::var_os("ORCHARD_DEMO_STALL").is_some() {
                         due.push((at(0.8), Event::BootStalled));
@@ -343,6 +423,22 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
                         env_layout(*omarchy_gb)
                     };
                     due.push((at(5.), Event::EnvReady { layout }));
+                }
+                // The stick: its backup to this computer first, then the eMMC;
+                // it finishes in its install system and is unplugged.
+                Effect::StartInstall(_) if firetv() => {
+                    for i in 1..=20u8 {
+                        due.push((at(i as f32 * 0.3), Event::BackupProgress(i * 5)));
+                    }
+                    for i in 1..=50u8 {
+                        due.push((at(6.5 + i as f32 * 0.3), Event::InstallProgress(i * 2)));
+                    }
+                    due.push((at(22.), Event::Streamed));
+                    for (i, s) in ["filesystem", "firmware", "account", "kernel", "entry", "sync"].iter().enumerate() {
+                        due.push((at(22.5 + i as f32), Event::InstallStep((*s).into())));
+                    }
+                    due.push((at(28.5), Event::InstallFinished { ok: true }));
+                    due.push((at(29.5), Event::Detached { id: stick().id }));
                 }
                 Effect::StartInstall(_) => {
                     for i in 1..=50u8 {
@@ -430,3 +526,23 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
     }
 }
 
+
+#[cfg(test)]
+mod list_tests {
+    /// The demo's offline list is orchard's: the same systems in the same
+    /// order, with the same channels (Omarchy A starting on edge) and the
+    /// same architectures. Read from the orchard checkout ORCHARD_TEST_DATA
+    /// names, as the other data tests do.
+    #[test]
+    fn the_demo_lists_what_orchard_lists() {
+        let Ok(data) = std::env::var("ORCHARD_TEST_DATA") else {
+            eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
+            return;
+        };
+        let real = crate::distributions::parse(&std::fs::read_to_string(std::path::Path::new(&data).join("distributions.toml")).unwrap()).unwrap();
+        let demo = crate::distributions::parse(super::DEMO_LIST).unwrap();
+        let shape = |l: &[crate::distributions::Distribution]| l.iter().map(|d| (d.system.clone(), d.repository.clone(), d.tags.clone())).collect::<Vec<_>>();
+        assert_eq!(shape(&demo), shape(&real));
+        assert_eq!(super::demo_systems()[0].system.pick(None), orchard_flow::Channel::Edge);
+    }
+}

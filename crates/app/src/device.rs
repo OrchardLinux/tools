@@ -300,8 +300,23 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     };
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x, y, w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (body_left, body_width) = match view.model {
-        // No drawing of it yet: the frame stays empty.
-        Model::FireTvStick => return frame,
+        // Opened for its way into download mode (5.23): the board.
+        Model::FireTvStick => {
+            let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {
+                if shade <= 0.001 {
+                    return d;
+                }
+                parts.iter().fold(d, |d, &(name, x, y, w, h)| d.child(shadow_of(name, x, y, w, h).opacity(shade)))
+            };
+            // Opened for its way into download mode (5.23): the board.
+            if view.open {
+                return board(&p, frame, board_seconds(), shadows);
+            }
+            if let Some(seconds) = board_closing() {
+                return board(&p, frame, seconds, shadows);
+            }
+            return fire_tv(&p, frame, &shadows);
+        }
         Model::AppleTvRemote | Model::AppleTvCable => {
             let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {
                 if shade <= 0.001 {
@@ -368,6 +383,177 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
         frame = frame.child(g);
     }
     frame
+}
+
+/// When the board (5.23) last opened (`true`) or closed (`false`), for its
+/// transitions: the zoom in as it opens, the same zoom backwards as it closes.
+static BOARD_SINCE: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+
+/// The board opens now (`true`), or closes (`false`): a close only plays
+/// back after an open (no zoom out where the board never showed).
+pub fn board_opened(open: bool) {
+    let mut since = BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let was_open = since.is_some_and(|(_, o)| o);
+    *since = (open || was_open).then(|| (std::time::Instant::now(), open));
+}
+
+/// Seconds into the board's opening; past its end where none runs.
+fn board_seconds() -> f32 {
+    match *BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((at, true)) => at.elapsed().as_secs_f32(),
+        _ => f32::MAX,
+    }
+}
+
+/// While the board closes: where its opening is, played backwards (the
+/// points go out, then the zoom out to the stick).
+fn board_closing() -> Option<f32> {
+    match *BOARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((at, false)) => {
+            let t = at.elapsed().as_secs_f32();
+            (t < POINTS).then_some(POINTS - t)
+        }
+        _ => None,
+    }
+}
+
+/// How long the board's transition takes: the zoom as long as the app's
+/// device slides (420 ms), then the points (OfxmA's order).
+const OPENING: f32 = 0.42;
+const POINTS: f32 = 0.78;
+
+/// Whether the board's transition still moves (frames are drawn for it).
+pub fn board_animating() -> bool {
+    board_seconds() < POINTS || board_closing().is_some()
+}
+
+/// The board drawing's place in the 290×400 frame: its SVG (TS5pC, 431×400)
+/// sits as the design's 360 px column has it.
+const BOARD_X: f32 = -45.5;
+
+/// The Fire TV Stick opened (5.23, TS5pC): its board with the CLK and GND
+/// points and their magnifiers, the dashed wire between them. As the screen
+/// opens (OfxmA) the view zooms into the very stick the screen before showed
+/// (`fire_tv`, same frame): the stick's outline becomes the board's, the
+/// remote and the cable leave the picture as the zoom passes them, and the
+/// board's parts come up inside the outline as one image (no shape fades on
+/// its own, so nothing blinks). Then the points, their magnifiers and the
+/// wire light up, and it stays. Closing plays it backwards.
+///
+/// The board, its points and the cable (a copy tinted #414868) are SVG
+/// images: gpui rasterises an image once (at 2x) and only scales it, so the
+/// zoom draws nothing again per frame. They are loaded with the stick's
+/// drawing on the screens before (`fire_tv_parts`), else the first one
+/// arrived partway through the zoom and popped up whole.
+fn board(p: &Paint, frame: Div, seconds: f32, shadows: impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
+    // Snappy: an ease-out (quartic) that starts fast and settles softly.
+    let smooth = |t: f32| 1. - (1. - t.clamp(0., 1.)).powi(4);
+    let z = smooth(seconds / OPENING);
+    // Fades ease in and out (no jump at their start); only the movement is snappy.
+    let fade = |t: f32| {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let points = fade((seconds - OPENING) / (POINTS - OPENING));
+    // The stick's body as `fire_tv` draws it, and the board's body: in the
+    // board drawing's own space (TS5pC) and where it ends up in the frame.
+    let (sx, sy, sw, sh): (f32, f32, f32, f32) = (34.5, 175., 143., 50.);
+    let (bx, by, bw, bh) = (60.5, 85., 310., 103.);
+    let (fx, fy) = (BOARD_X + bx, by);
+    let s0 = sw / bw;
+    // A zoom: the scale grows evenly (geometrically), the centre glides.
+    let scale = s0 * (1. / s0).powf(z);
+    let (cx0, cy0) = (sx + sw / 2., sy + sh / 2.);
+    let (cx, cy) = (cx0 + (fx + bw / 2. - cx0) * z, cy0 + (fy + bh / 2. - cy0) * z);
+    // The stick's drawing (fire_tv's space) and the board's (TS5pC's) in the frame.
+    let zoom = scale / s0;
+    let stick_at = |x: f32, y: f32, w: f32, h: f32| at(cx + (x - cx0) * zoom, cy + (y - cy0) * zoom, w * zoom, h * zoom);
+    let board_at = |x: f32, y: f32, w: f32, h: f32| at(cx + (x - bx - bw / 2.) * scale, cy + (y - by - bh / 2.) * scale, w * scale, h * scale);
+    let line = p.body_line;
+    let mut frame = frame;
+    // Remote and cable fade as the zoom passes them: gone by 60 % of it.
+    let rest = 1. - (z / 0.6).clamp(0., 1.);
+    if rest > 0.001 {
+        let mut around = at(0., 0., WIDTH, HEIGHT).opacity(rest);
+        // The cable and the remote, zoomed with the stick: they leave the picture.
+        // As an image (the cable in its idle colour), scaled as the board's layers.
+        around = around.child(stick_at(0., 0., 290., 422.).child(img("device/firetv-cable-zoom.svg").size_full()));
+        around = around.child(stick_at(177.5, 194., 8., 12.).rounded(px(2. * zoom)).bg(p.idle_button));
+        around = shadows(around, &[("firetv-remote", cx + (208.5 - cx0) * zoom, cy + (82. - cy0) * zoom, 64. * zoom, 236. * zoom)]);
+        let mut remote = stick_at(208.5, 82., 64., 236.).bg(c(0x1f2230)).rounded(px(32. * zoom)).border_1().border_color(line);
+        let ring = |x: f32, y: f32, d: f32| border_w(at((x - 208.5 - 1.) * zoom, (y - 82. - 1.) * zoom, d * zoom, d * zoom).rounded_full(), 1.5).border_color(p.idle_button);
+        for (x, y, d) in [(232.5, 102., 16.), (217.5, 132., 46.), (230.5, 145., 20.)] {
+            remote = remote.child(ring(x, y, d));
+        }
+        for y in [202., 228.] {
+            for x in [216.5, 233.5, 250.5] {
+                remote = remote.child(ring(x, y, 14.));
+            }
+        }
+        frame = frame.child(around.child(remote));
+    }
+    // The outline: the stick's plug and body becoming the board's, solid.
+    let lerp = |a: f32, b: f32| a + (b - a) * z;
+    // The stick zoomed and the board as it grows: equal widths, the height from one to the other.
+    let (w, h) = (bw * scale, lerp(sh * zoom, bh * scale));
+    let body = (cx - w / 2., cy - h / 2., w, h);
+    let plug0 = (cx + (18.5 - cx0) * zoom, cy + (188. - cy0) * zoom, 17. * zoom, 24. * zoom);
+    let plug1 = (cx + (10.634 - bx - bw / 2.) * scale, cy + (107.44 - by - bh / 2.) * scale, 66.49 * scale, 62.33 * scale);
+    let plug = (lerp(plug0.0, plug1.0), lerp(plug0.1, plug1.1), lerp(plug0.2, plug1.2), lerp(plug0.3, plug1.3));
+    frame = shadows(frame, &[("firetv-stick", body.0, body.1, body.2, body.3)]);
+    frame = frame
+        .child(at(plug.0, plug.1, plug.2, plug.3).bg(c(0x1f2230)).rounded(px(2.)).border_1().border_color(line))
+        .child(at(body.0, body.1, body.2, body.3).bg(c(0x1f2230)).rounded(px(lerp(12. * zoom, 6.))).border_1().border_color(line));
+    // The board's parts inside, as one image over the solid outline.
+    let parts = fade((z - 0.25) / 0.75);
+    if parts > 0.001 {
+        frame = frame.child(board_at(0., 0., 431., 400.).opacity(parts).child(img("device/firetv-board.svg").size_full()));
+    }
+    if points > 0.001 {
+        frame = frame.child(at(BOARD_X, 0., 431., 400.).opacity(points).child(img("device/firetv-points.svg").size_full()));
+    }
+    frame
+}
+
+/// The Fire TV Stick ("Device · Fire TV Stick", H1Bic): the stick with its
+/// cable going down, and the remote beside it. No screen and no glyph: its
+/// states are its outlines (`p`: red for an error) and the waves while
+/// waiting (Device states · Fire TV Stick, TEMnv).
+fn fire_tv(p: &Paint, frame: Div, shadows: &impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div) -> Div {
+    fire_tv_parts(p, frame, shadows, true)
+}
+
+/// [`fire_tv`], or without the stick itself (`stick` false): its remote and
+/// cable alone, as they fade while the board grows out of the stick (5.23).
+fn fire_tv_parts(p: &Paint, frame: Div, shadows: &impl Fn(Div, &[(&str, f32, f32, f32, f32)]) -> Div, stick: bool) -> Div {
+    let line = p.body_line;
+    // The cable and the plug in the stick's port, then the stick over them.
+    let mut frame = frame
+        .child(at(0., 0., 290., 422.).child(svg().path("device/firetv-cable.svg").size_full().text_color(p.idle_button)));
+    if stick {
+        frame = frame.child(at(18.5, 188., 17., 24.).bg(c(0x1f2230)).rounded(px(2.)).border_1().border_color(line));
+        frame = shadows(frame, &[("firetv-stick", 34.5, 175., 143., 50.)]).child(at(34.5, 175., 143., 50.).bg(c(0x1f2230)).rounded(px(12.)).border_1().border_color(line));
+        frame = frame.child(at(173.5, 194., 2., 12.).rounded(px(1.)).bg(p.idle_button));
+    }
+    frame = frame.child(at(177.5, 194., 8., 12.).rounded(px(2.)).bg(p.idle_button));
+    // The remote: its buttons are 1.5 px rings.
+    frame = shadows(frame, &[("firetv-remote", 208.5, 82., 64., 236.)]);
+    // At their places in the frame; children sit inside the remote's 1 px border.
+    let ring = |x: f32, y: f32, d: f32| border_w(at(x - 208.5 - 1., y - 82. - 1., d, d).rounded_full(), 1.5).border_color(p.idle_button);
+    let mut remote = at(208.5, 82., 64., 236.).bg(c(0x1f2230)).rounded(px(32.)).border_1().border_color(line);
+    for (x, y, d) in [(232.5, 102., 16.), (217.5, 132., 46.), (230.5, 145., 20.)] {
+        remote = remote.child(ring(x, y, d));
+    }
+    for y in [202., 228.] {
+        for x in [216.5, 233.5, 250.5] {
+            remote = remote.child(ring(x, y, 14.));
+        }
+    }
+    // The board's pictures, loaded here already and never seen: gpui loads
+    // an image the first time it is drawn, and the board's would otherwise
+    // arrive only partway through its zoom (5.23) and pop up whole.
+    let preload = |name: &'static str| at(0., 0., 1., 1.).opacity(0.).child(img(name).size_full());
+    frame.child(remote).child(preload("device/firetv-board.svg")).child(preload("device/firetv-points.svg")).child(preload("device/firetv-cable-zoom.svg"))
 }
 
 /// A border of `width` (fractional, as the design's 1.5 px button strokes).

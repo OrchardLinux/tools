@@ -48,6 +48,9 @@ pub struct DeviceView {
     /// The power cord is highlighted: it goes out and back in (the Apple TV
     /// 4K's way into DFU mode where tvOS can't be reached, 5.22).
     pub cord: bool,
+    /// The device opened, its board drawn with the points to connect (the
+    /// Fire TV Stick's way into download mode, 5.23).
+    pub open: bool,
 }
 
 /// Which screen design the state shows; the text column's key.
@@ -97,6 +100,8 @@ pub enum ScreenKind {
     DfuAgain,
     /// The user brings the device into pwned DFU mode.
     WaitPwned,
+    /// 5.23: the steps into a boot ROM's download mode, waiting for it.
+    DownloadSteps,
     /// The installer takes the device from its own iOS into kDFU (kloader).
     EnteringKdfu,
     /// The same, when it didn't get there: why, and Try again.
@@ -178,10 +183,11 @@ pub fn view(app: App, state: &State) -> (DeviceView, ScreenKind) {
 
 pub fn view_with(app: App, options: &rules::Options, state: &State) -> (DeviceView, ScreenKind) {
     let (device, kind) = view_state(app, options, state);
-    // An Apple TV has no screen: no glyph and no lit screen on its drawing,
-    // only the states its outlines, buttons and cables show (Device states ·
-    // Apple TV in installer-app.pen).
-    if device.model.is_apple_tv() {
+    // An Apple TV and a Fire TV Stick have no screen: no glyph and no lit
+    // screen on their drawings, only the states their outlines, buttons and
+    // cables show (Device states · Apple TV, · Fire TV Stick in
+    // installer-app.pen).
+    if !device.model.has_screen() {
         return (DeviceView { glyph: Glyph::None, screen: Screen::Off, ..device }, kind);
     }
     (device, kind)
@@ -201,6 +207,7 @@ fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView,
         rings: false,
         pair: false,
         cord: false,
+        open: false,
     };
     let lit = |m: Model, glyph: Glyph| DeviceView { screen: Screen::Lit, glyph, ..off(m) };
     let error = |m: Model, glyph: Glyph| DeviceView { tint: Tint::Error, glyph, ..off(m) };
@@ -254,6 +261,8 @@ fn view_state(app: App, options: &rules::Options, state: &State) -> (DeviceView,
         // device is busy.
         S::DfuAgain { .. } => (lit(m, G::Spinner), ScreenKind::DfuAgain),
         S::WaitPwned { .. } => (DeviceView { rings: true, ..off(m) }, ScreenKind::WaitPwned),
+        // Opened, with nothing highlighted but the points (5.23).
+        S::DownloadSteps { .. } => (DeviceView { open: true, ..off(m) }, ScreenKind::DownloadSteps),
         S::EnteringKdfu { problem: Some(_), .. } => (error(m, G::Alert), ScreenKind::KdfuFailed),
         // kloader leaves the screen dark until the iBSS runs.
         S::EnteringKdfu { left: true, .. } => (DeviceView { rings: true, ..off(m) }, ScreenKind::EnteringKdfu),

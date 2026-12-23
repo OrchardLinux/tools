@@ -207,10 +207,34 @@ pub fn start_demo(_options: Options, _observer: impl Observer) -> Result<Handle>
 pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
+    // The terminal's system, chosen from the demo's list: its release is
+    // the one the terminal reads (as `start` takes it from orchard's list).
+    let mut observer = observer;
+    if let (false, Some(id), true) = (options.one_app, &options.system, executor.index().is_empty()) {
+        let listed = crate::demo::systems();
+        let found = take_system(&executor, &listed, id, options.channel)?;
+        orchard_flow::set_system_name(&found.system.name);
+        observer.system(found);
+    }
     let handle = Handle { events: tx.clone(), executor, launcher: None };
     let (app, one_app, system, wait_for_start) = (options.app, options.one_app, options.system.clone(), options.flow_options.wait_for_start);
     std::thread::spawn(move || crate::demo::run(app, one_app, system, wait_for_start, observer, rx, tx));
     Ok(handle)
+}
+
+/// The system `id` of `listed`, in `channel` (its default where None), as
+/// the release `executor` installs from now on.
+fn take_system<'a>(executor: &Executor, listed: &'a [crate::distributions::Distribution], id: &str, channel: Option<orchard_flow::Channel>) -> Result<&'a crate::distributions::Distribution> {
+    let found = crate::distributions::find(listed, id).ok_or_else(|| {
+        let known: Vec<&str> = listed.iter().map(|d| d.system.id.as_str()).collect();
+        orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("orchard lists no system {id} (it lists {})", known.join(", ")))
+    })?;
+    let picked = found.system.pick(channel);
+    if channel.is_some_and(|c| c != picked) {
+        return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, channel.unwrap_or_default().name())));
+    }
+    executor.set_system(&found.repository, found.tags.as_deref(), picked);
+    Ok(found)
 }
 
 /// Starts the driver on its own thread. Fails before starting when the
@@ -225,15 +249,8 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     let mut flow_options = options.flow_options.clone();
     if let (false, Some(id)) = (options.one_app, &options.system) {
         listed = crate::distributions::fetch(&executor)?;
-        let found = crate::distributions::find(&listed, id).ok_or_else(|| {
-            let known: Vec<&str> = listed.iter().map(|d| d.system.id.as_str()).collect();
-            orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("orchard lists no system {id} (it lists {})", known.join(", ")))
-        })?;
+        let found = take_system(&executor, &listed, id, options.channel)?;
         let channel = found.system.pick(options.channel);
-        if options.channel.is_some_and(|c| c != channel) {
-            return Err(orchard_cache::Error::new(orchard_cache::Code::NotFound, format!("{} has no {} channel", found.system.name, options.channel.unwrap_or_default().name())));
-        }
-        executor.set_system(&found.repository, found.tags.as_deref(), channel);
         // The channel's orchard, unless one was given.
         if !options.orchard_pinned {
             flow_options.orchard = found.system.orchard_of(channel);
@@ -451,7 +468,7 @@ impl<O: Observer> Driver<O> {
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         // Failures carry their reason only in the event: keep it.
-        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
+        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallRefusedUntouched(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
             self.observer.problem(&format!("failed: {event:?}"));
         }
         // A link's system: its name and wordmark as soon as the list is in.
@@ -840,6 +857,8 @@ impl<O: Observer> Driver<O> {
             start.systems = crate::distributions::find(&list, id).map(|d| vec![d.system.clone()]).unwrap_or_default();
         }
         start.channel = self.channel;
+        // The boards USB shows only in download mode: Connect offers their steps.
+        start.download_boards = crate::download_boards(&catalog);
         // The iPad's copy of a split's record is read whenever it is found
         // running iPadOS (split_check); the launcher's flow ignores it.
         start.split_checks = true;
@@ -1296,4 +1315,38 @@ fn listed_devices(
             orchard_flow::Other { name, mode: mode.into(), held_by: None }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod demo_tests {
+    use super::*;
+
+    struct Quiet;
+    impl Observer for Quiet {
+        fn changed(&mut self, _flow: &Flow) {}
+        // The demo's thread outlives the test: it never ends the test run.
+        fn quit(&mut self) {}
+        fn problem(&mut self, _message: &str) {}
+    }
+
+    /// The terminal's `install --demo` with a system picked from the list
+    /// (no --index): the release it reads is that system's, not "no system
+    /// is chosen to install".
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_demo_installs_the_system_chosen_from_its_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = Options::new(App::Installer);
+        options.cache = dir.path().to_owned();
+        options.system = Some("omarchy-a".into());
+        let handle = start_demo(options.clone(), Quiet).unwrap();
+        assert_eq!(handle.executor.index(), crate::distributions::index_ref("OrchardLinux/omarchy-a", None, orchard_flow::Channel::Edge));
+        // A system the demo doesn't list is refused at once, as the real one is.
+        options.system = Some("nothing".into());
+        assert!(start_demo(options.clone(), Quiet).is_err());
+        // --index given: that release, whatever the list.
+        options.system = Some("omarchy-a".into());
+        options.index = Some("file:///x/index.toml".into());
+        assert_eq!(start_demo(options, Quiet).unwrap().executor.index(), "file:///x/index.toml");
+    }
 }

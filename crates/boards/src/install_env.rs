@@ -50,13 +50,18 @@ pub struct BootFiles {
 }
 
 /// What the add-on carries for this one device.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Device {
     pub ecid: u64,
     /// The install goes into a disk file on this computer: the add-on
     /// carries `orchard-disk-usb` and `install/disk`, which tell the install
     /// system to attach that disk over USB and install onto it.
     pub disk_file: bool,
+    /// An install that writes the board's whole eMMC from the computer, over
+    /// the USB network (the Fire TV Stick's): this computer's public key,
+    /// which the add-on lets in as root (`install/authorized_keys`), and
+    /// `orchard-emmc`, which carries the eMMC's boot areas and RPMB.
+    pub whole_emmc: Option<String>,
 }
 
 fn gunzip(gz: &[u8], what: &str) -> Result<Vec<u8>> {
@@ -103,6 +108,13 @@ pub fn boot_files(layer: &[u8], devicetree: &str) -> Result<BootFiles> {
     Ok(BootFiles { kernel: kernel.unwrap(), initrd: initrd.unwrap(), tree: tree.unwrap(), install_args })
 }
 
+/// Whether the platform layer holds the file `path` (`usr/lib/...`).
+pub fn layer_has(layer: &[u8], path: &str) -> Result<bool> {
+    let tar = gunzip(layer, "the platform layer")?;
+    let archive = tar::read(&tar).context("the platform layer")?;
+    Ok(archive.files.iter().any(|f| f.path.trim_start_matches("./") == path))
+}
+
 /// The add-on initramfs: the install tools under `/install`, with this
 /// device's ECID beside them.
 pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
@@ -129,6 +141,12 @@ pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
         })?;
         paths.push(("install/orchard-disk-usb".into(), 0o755, data));
     }
+    if device.whole_emmc.is_some() {
+        let data = find("orchard-emmc").ok_or_else(|| {
+            Error::new(Code::NotFound, "install-tools.tar.gz lacks orchard-emmc (the eMMC access of an install onto the whole eMMC)")
+        })?;
+        paths.push(("install/orchard-emmc".into(), 0o755, data));
+    }
     let ecid = format!("{:x}\n", device.ecid);
     // Dropbear looks root up: every Orchard boot keeps SSH and serial for
     // debugging, the install system too (no keys from here; it starts in the
@@ -143,6 +161,9 @@ pub fn add_on(install_tools: &[u8], device: &Device) -> Result<Vec<u8>> {
     nodes.push(Node::File { path: "install/ecid", mode: 0o644, data: ecid.as_bytes() });
     if device.disk_file {
         nodes.push(Node::File { path: "install/disk", mode: 0o644, data: b"usb\n" });
+    }
+    if let Some(keys) = &device.whole_emmc {
+        nodes.push(Node::File { path: "install/authorized_keys", mode: 0o600, data: keys.as_bytes() });
     }
     Ok(cpio::write_nodes(&nodes)?)
 }
@@ -297,7 +318,7 @@ mod tests {
     }
 
     fn device() -> Device {
-        Device { ecid: 0x0011_2233_4455_6677, disk_file: false }
+        Device { ecid: 0x0011_2233_4455_6677, disk_file: false, whole_emmc: None }
     }
 
     #[test]
@@ -351,6 +372,28 @@ mod tests {
         }
         assert!(text.contains("11223344556677\n"), "the ECID without leading zeros, as the hook reads it");
         assert!(!text.contains("install/disk"), "the device's own storage unless asked");
+    }
+
+    #[test]
+    fn says_whether_the_layer_holds_a_file() {
+        let layer = targz(&[("./usr/lib/orchard/android-boot", b"#!/bin/sh\n")]);
+        assert!(layer_has(&layer, "usr/lib/orchard/android-boot").unwrap());
+        assert!(!layer_has(&layer, "usr/lib/orchard/boot-entries").unwrap());
+        assert!(layer_has(b"not gzip", "x").is_err());
+    }
+
+    #[test]
+    fn a_whole_emmc_install_lets_this_computer_in_and_carries_the_emmc_access() {
+        let emmc = Device { whole_emmc: Some("ssh-ed25519 AAAAkey\n".into()), ..device() };
+        let err = add_on(&tools(true), &emmc).unwrap_err().to_string();
+        assert!(err.contains("orchard-emmc"), "{err}");
+        let names = ["run", "udhcpd.conf", "orchard-write", "dropbear", "resize2fs", "tune2fs", "orchard-install-usb", "install_device.py", "boot-entries", "orchard-emmc"];
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &b"X"[..])).collect();
+        let text = String::from_utf8_lossy(&add_on(&targz(&files), &emmc).unwrap()).into_owned();
+        assert!(text.contains("install/orchard-emmc") && text.contains("install/authorized_keys"), "{text}");
+        assert!(text.contains("ssh-ed25519 AAAAkey\n"));
+        let plain = String::from_utf8_lossy(&add_on(&targz(&files), &device()).unwrap()).into_owned();
+        assert!(!plain.contains("orchard-emmc") && !plain.contains("authorized_keys"), "only for a whole-eMMC install");
     }
 
     #[test]
