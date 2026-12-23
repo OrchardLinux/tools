@@ -56,7 +56,7 @@ pub struct BuildArgs {
     /// Reuse this static BusyBox
     #[arg(long)]
     busybox: Option<PathBuf>,
-    /// Reuse this loader (m1n1, or a board's Cascadia loader)
+    /// Reuse this loader (m1n1, or on a 32-bit board its 32-bit build)
     #[arg(long)]
     loader: Option<PathBuf>,
     /// Print what the build ran as plain commands
@@ -84,9 +84,6 @@ pub struct InputsArgs {
     /// A directory with the static tools to use as they are
     #[arg(long)]
     tools: Option<PathBuf>,
-    /// ARMv7: a board's Cascadia loader to use as it is; repeat
-    #[arg(long, value_name = "BOARD=FILE", value_parser = pair)]
-    loader: Vec<(String, PathBuf)>,
     /// Build the kernels from this kernel tree
     #[arg(long = "kernel", alias = "kernel-tree", value_name = "DIR", env = "ORCHARD_KERNEL_TREE")]
     kernel_tree: Option<PathBuf>,
@@ -166,11 +163,6 @@ impl BuildArgs {
             Some(device) => Ok(Some(device.clone())),
             None => Ok(project::local(&self.directory)?.device),
         }
-    }
-
-    /// The loader given to use as it is.
-    pub fn loader(&self) -> Option<&Path> {
-        self.loader.as_deref()
     }
 
     /// The Pongo given to use as it is.
@@ -575,7 +567,6 @@ pub fn inputs(global: &Global, args: &InputsArgs) -> Result<Output> {
         m1n1: args.m1n1.clone(),
         pongo: args.pongo.clone(),
         tools: args.tools.clone(),
-        loaders: args.loader.iter().cloned().collect(),
         kernel_tree: args.kernel_tree.clone(),
         parts: None,
     };

@@ -222,8 +222,8 @@ anything is started on it. The release must cover the board: for a 32-bit
 board (iPad mini, iPad 2) it needs a 32-bit root. An index with two roots
 names it as `[releases.armv7]` beside the 64-bit one; an index of one
 release names it as `[release]`, which a 32-bit board takes only when its
-manifest is a 32-bit one (`architecture = "armv7"`, Cascadia loaders, or
-platforms for 32-bit boards).
+manifest is a 32-bit one (`architecture = "armv7"`, or platforms for 32-bit
+boards).
 
 ### The 32-bit boards
 
@@ -234,7 +234,7 @@ Raspberry Pi Pico (checkm8), or in kDFU from its jailbroken iOS, before
 nothing of ours enters their boot ROM, and no helper runs in their iOS.
 
 - The install system starts behind m1n1's 32-bit build by the `ibss`
-  route (the default), or through Cascadia's loader (`--autogo`).
+  route.
 - The disk is iOS's, partitioned with LwVM. The system goes into free
   space of at least its release's minimum (10 GB less the boot partition
   where it states none), or replaces a Linux partition; nothing of iOS is
@@ -314,10 +314,6 @@ for (`--boot ROUTE` or its short form, such as `--palera1n`).
 | `ibss` | gaster enters the boot ROM, and Apple's own iBSS (and iBEC, where the chip loads one), patched, takes the install system. The firmware is fetched from Apple, and its keys are read from the device the first time |
 | `palera1n` | palera1n runs the boot ROM exploit and starts Pongo, which takes the install system |
 | `checkra1n` | the same with checkra1n |
-
-The data also names `autogo` (`--autogo`), the 32-bit boards' route into
-Cascadia's loader, taken only when asked for by name: `install` starts the
-install system through it, `run` a payload.
 
 `--boot ROUTE` names one, else `ORCHARD_BOOT`
 ([reference.md](reference.md#environment)). `--ibss` is short for

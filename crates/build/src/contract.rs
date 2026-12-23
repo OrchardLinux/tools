@@ -1,8 +1,10 @@
 //! What the recipes say about themselves: `producers/contract.toml` in the
 //! orchard data. The recipes are updated apart from this tool, so what a
 //! key is made from is theirs to state: which files decide m1n1, the static
-//! tools, Pongo and a Cascadia loader, and the version of the kernel
-//! producers. Recipes that state more than this tool knows are refused.
+//! tools and Pongo, and the version of the kernel producers. Recipes that
+//! state a newer form or kernel producer than this tool knows are refused;
+//! inputs of components it doesn't build (older recipes' `cascadia`, for
+//! Project Cascadia's loader) are left alone.
 use crate::{invalid, read_text};
 use orchard_cache::{Code, Error, Result};
 use std::path::Path;
@@ -20,9 +22,6 @@ pub const SCHEMA: i64 = 1;
 /// when a change alters what they produce.
 pub const KERNEL_PRODUCER: u32 = 4; // 4: config from the kernel commit's defconfig
 
-/// Stands for the board's profile in the Cascadia loader's inputs.
-const PROFILE: &str = "{profile}";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contract {
     /// Part of every kernel key: changes when the producers stage kernels
@@ -36,25 +35,9 @@ pub struct Contract {
     pub tools: Vec<String>,
     /// The same for Pongo.
     pub pongo: Vec<String>,
-    /// The same for a board's Cascadia loader, its profile as `{profile}`.
-    cascadia: Vec<String>,
     /// Where boards keep kernel modules of their own (`DIR/BOARD`), when a
     /// platform's kernel key covers those of its boards.
     pub board_modules: Option<String>,
-}
-
-impl Contract {
-    /// What decides the Cascadia loader built for `profile`, a path in the
-    /// data.
-    pub fn cascadia(&self, profile: &str) -> Vec<String> {
-        self.cascadia
-            .iter()
-            .map(|path| match path.as_str() {
-                PROFILE => profile.to_owned(),
-                _ => path.clone(),
-            })
-            .collect()
-    }
 }
 
 /// The contract of the data in `root`.
@@ -118,12 +101,12 @@ pub fn read(root: &Path) -> Result<Contract> {
             let inside = !name.is_empty()
                 && !Path::new(name).is_absolute()
                 && name.split('/').all(|part| part != "..");
-            if !inside && !(key == "cascadia" && name == PROFILE) {
+            if !inside {
                 return Err(bad(format!(
                     "inputs.{key}: {name:?} is not a path in the data"
                 )));
             }
-            if name != PROFILE && !root.join(name).exists() {
+            if !root.join(name).exists() {
                 return Err(bad(format!(
                     "inputs.{key} names {name}, which is not there"
                 )));
@@ -131,10 +114,6 @@ pub fn read(root: &Path) -> Result<Contract> {
         }
         Ok(paths)
     };
-    let cascadia = list("cascadia")?;
-    if !cascadia.iter().any(|path| path == PROFILE) {
-        return Err(bad(format!("inputs.cascadia must name {PROFILE}")));
-    }
     let board_modules = match file.get("board-modules") {
         None => None,
         Some(value) => {
@@ -161,7 +140,6 @@ pub fn read(root: &Path) -> Result<Contract> {
         m1n1: list("m1n1")?,
         tools: list("tools")?,
         pongo: list("pongo")?,
-        cascadia,
     })
 }
 
@@ -179,7 +157,6 @@ mod tests {
             "boot/m1n1/build",
             "boot/tools/make",
             "boot/pongo.py",
-            "boot/cascadia/build",
         ] {
             let path = dir.path().join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -192,7 +169,7 @@ mod tests {
     }
 
     const INPUTS: &str = "[inputs]\nm1n1 = [\"boot/m1n1\"]\ntools = [\"boot/tools\"]\n\
-                          pongo = [\"boot/pongo.py\"]\ncascadia = [\"boot/cascadia\", \"{profile}\"]\n";
+                          pongo = [\"boot/pongo.py\"]\n";
 
     #[test]
     fn the_data_states_what_keys_are_made_from() {
@@ -205,10 +182,17 @@ mod tests {
         let with = data(&format!("schema = 1\nkernel-producer = 2\nboard-modules = \"kernel/modules\"\n{INPUTS}"));
         assert_eq!(read(with.path()).unwrap().board_modules.as_deref(), Some("kernel/modules"));
         assert_eq!(contract.m1n1, ["boot/m1n1"]);
-        assert_eq!(
-            contract.cascadia("devices/p105/cascadia.toml"),
-            ["boot/cascadia", "devices/p105/cascadia.toml"]
+    }
+
+    #[test]
+    fn inputs_of_a_component_the_tool_doesnt_build_are_left_alone() {
+        // Older recipes, with Project Cascadia's loader: its profile stood
+        // as {profile}, and its files may be gone from the data.
+        let older = format!(
+            "schema = 1\nkernel-producer = 4\n{INPUTS}cascadia = [\"boot/cascadia\", \"producers/cascadia.py\", \"{{profile}}\"]\n"
         );
+        let contract = read(data(&older).path()).unwrap();
+        assert_eq!(contract, read(data(&format!("schema = 1\nkernel-producer = 4\n{INPUTS}")).path()).unwrap());
     }
 
     #[test]
@@ -230,7 +214,6 @@ mod tests {
             ("\"boot/m1n1\"", "\"../outside\""),
             ("\"boot/m1n1\"", "\"/etc/passwd\""),
             ("m1n1 = [\"boot/m1n1\"]", "m1n1 = []"),
-            (", \"{profile}\"", ""),
         ] {
             let text = format!("schema = 1\nkernel-producer = 3\n{INPUTS}").replace(from, to);
             let dir = data(&text);

@@ -377,7 +377,7 @@ fn manifest_receipts(manifest: &toml::Table) -> Vec<&toml::Value> {
         found.extend(manifest.get(name));
     }
     found.extend(manifest.get("root").and_then(|root| root.get("map")));
-    for table in ["cascadia", "m1n1_armv7", "platforms"] {
+    for table in ["m1n1_armv7", "platforms"] {
         for row in manifest
             .get(table)
             .and_then(toml::Value::as_table)
@@ -385,7 +385,7 @@ fn manifest_receipts(manifest: &toml::Table) -> Vec<&toml::Value> {
             .flat_map(|t| t.values())
         {
             match table {
-                "cascadia" | "m1n1_armv7" => found.push(row),
+                "m1n1_armv7" => found.push(row),
                 _ => found.extend(["boot", "layer"].iter().filter_map(|name| row.get(name))),
             }
         }

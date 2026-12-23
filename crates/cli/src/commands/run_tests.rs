@@ -127,10 +127,10 @@ fn a_pongo_given_is_the_one_a_start_takes() {
 #[test]
 fn only_the_pongo_routes_take_a_pongo() {
     // When
-    let takes = ["palera1n", "checkra1n", "ibss", "autogo"].map(through_pongo);
+    let takes = ["palera1n", "checkra1n", "ibss"].map(through_pongo);
 
     // Then
-    assert_eq!(takes, [true, true, false, false]);
+    assert_eq!(takes, [true, true, false]);
 }
 
 fn dfu(ecid: &str, pwned: Option<&str>) -> Device {

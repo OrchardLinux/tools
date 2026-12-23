@@ -55,14 +55,13 @@ pub struct Release {
     pub recommended_bytes: Option<u64>,
     pub root: Receipt,
     pub root_map: Receipt,
-    /// The loaders the release was built with, where it names them: a
-    /// release for the 32-bit boards names each board's Cascadia loader.
+    /// The loaders the release was built with, where it names them. An
+    /// older 32-bit release's `[cascadia]` table (Project Cascadia's loader
+    /// per board) is left out: no route starts it any more.
     pub pongo: Option<Receipt>,
     pub m1n1: Option<Receipt>,
     /// A 32-bit board's m1n1 Mach-O, by board.
     pub m1n1_armv7: std::collections::BTreeMap<String, Receipt>,
-    /// A board's Cascadia loader, by board.
-    pub cascadia: std::collections::BTreeMap<String, Receipt>,
     /// The install tools, where the release still carries them; the
     /// installer takes them from the chosen Orchard's build.
     pub install_tools: Option<Receipt>,
@@ -84,12 +83,11 @@ impl Release {
     }
 
     /// Whether the release's root is a 32-bit one: the architecture it
-    /// names, else its Cascadia loaders or a platform board `arm_board`
-    /// calls 32-bit. One that names none of these is a 64-bit release.
+    /// names, else a platform board `arm_board` calls 32-bit. One that names none of these is a 64-bit release.
     pub fn is_armv7(&self, arm_board: impl Fn(&str) -> bool) -> bool {
         match self.architecture.as_deref() {
             Some(architecture) => architecture == "armv7",
-            None => !self.cascadia.is_empty() || self.platforms.iter().flat_map(|p| &p.boards).any(|b| arm_board(b)),
+            None => self.platforms.iter().flat_map(|p| &p.boards).any(|b| arm_board(b)),
         }
     }
 
@@ -303,17 +301,6 @@ pub fn parse_release(text: &str, base: &str) -> Result<Release> {
             })
             .transpose()?
             .unwrap_or_default(),
-        cascadia: doc
-            .get("cascadia")
-            .and_then(toml::Value::as_table)
-            .map(|boards| {
-                boards
-                    .iter()
-                    .filter_map(|(board, row)| row.as_table().map(|row| receipt(row).map(|r| (board.clone(), r))))
-                    .collect::<Result<_>>()
-            })
-            .transpose()?
-            .unwrap_or_default(),
         install_tools: doc.get("install_tools").and_then(toml::Value::as_table).map(receipt).transpose()?,
         logo: doc.get("logo").and_then(toml::Value::as_table).map(receipt).transpose()?,
         board_data: doc.get("board_data").and_then(toml::Value::as_table).map(receipt).transpose()?,
@@ -401,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_is_32_bit_by_its_architecture_loaders_or_boards() {
+    fn a_release_is_32_bit_by_its_architecture_or_boards() {
         let mut rel = parse_release(&release(), "https://x/").unwrap();
         assert!(rel.architecture.is_none() && !rel.is_armv7(|_| false));
         assert!(rel.is_armv7(|board| board == "j72b"));
@@ -411,8 +398,11 @@ mod tests {
         let rel = parse_release(&named, "https://x/").unwrap();
         assert_eq!(rel.architecture.as_deref(), Some("armv7"));
         assert!(rel.is_armv7(|_| false));
+        // An older 32-bit release's Cascadia loaders still read, and leave
+        // the boards to say it.
         let loaders = format!("{}[cascadia.n94]\n{}", release(), r("cascadia-n94.bin"));
-        assert!(parse_release(&loaders, "https://x/").unwrap().is_armv7(|_| false));
+        let old = parse_release(&loaders, "https://x/").unwrap();
+        assert!(!old.is_armv7(|_| false) && old.is_armv7(|board| board == "j72b"));
     }
 
     #[test]

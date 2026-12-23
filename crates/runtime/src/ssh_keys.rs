@@ -57,10 +57,8 @@ fn identity(cache: &Path) -> Result<PathBuf> {
 /// - 64-bit boards: m1n1 copies `serial-number` from Apple's device tree,
 ///   which iBoot filled, into the Linux one (m1n1's kboot.c). No tool on
 ///   the computer supplies it.
-/// - 32-bit boards (Cascadia): there is no such copy; orchard's Python puts
-///   the `SRNM` of the device's USB serial into the tree
-///   (`install_direct.cascadia_payload`, `boot.py`), and without one the
-///   tree has none and the system falls back to its per-boot identity.
+/// - 32-bit boards: no tool on the computer supplies it either; a tree
+///   without one leaves the system its per-boot identity.
 ///
 /// So on a 64-bit board this function gives the system's id only if the
 /// `SRNM` iBoot says on USB (recovery mode; DFU mode says none there, seen

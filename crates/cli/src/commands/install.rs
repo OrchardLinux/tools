@@ -500,14 +500,11 @@ pub struct BootFlags {
     /// Short for --boot checkra1n
     #[arg(long, conflicts_with = "boot")]
     pub checkra1n: bool,
-    /// Short for --boot autogo
-    #[arg(long, conflicts_with = "boot")]
-    pub autogo: bool,
 }
 
 impl BootFlags {
     pub fn route(&self) -> Option<&'static str> {
-        [(self.ibss, "ibss"), (self.palera1n, "palera1n"), (self.checkra1n, "checkra1n"), (self.autogo, "autogo")]
+        [(self.ibss, "ibss"), (self.palera1n, "palera1n"), (self.checkra1n, "checkra1n")]
             .into_iter()
             .find_map(|(set, name)| set.then_some(name))
     }
@@ -521,14 +518,11 @@ pub struct BootOnlyFlags {
     /// Short for --boot ibss, the default wherever it works
     #[arg(long, conflicts_with = "boot")]
     pub ibss: bool,
-    /// Short for --boot autogo
-    #[arg(long, conflicts_with = "boot")]
-    pub autogo: bool,
 }
 
 impl BootOnlyFlags {
     fn route(&self) -> Option<&'static str> {
-        [(self.ibss, "ibss"), (self.autogo, "autogo")].into_iter().find_map(|(set, name)| set.then_some(name))
+        self.ibss.then_some("ibss")
     }
 }
 
@@ -537,7 +531,7 @@ pub struct LaunchArgs {
     /// Use the m1n1 proxy already connected on USB.
     /// With --m1n1 or --index, or where the m1n1 that runs can't start the
     /// system, the device restarts into iOS and starts again from there.
-    #[arg(long, conflicts_with_all = ["boot", "demo", "disk", "ibss", "autogo", "palera1n", "checkra1n"])]
+    #[arg(long, conflicts_with_all = ["boot", "demo", "disk", "ibss", "palera1n", "checkra1n"])]
     pub from_proxy: bool,
     /// Only list the installed systems (with --disk FILE: that file's)
     #[arg(long, conflicts_with = "entry")]

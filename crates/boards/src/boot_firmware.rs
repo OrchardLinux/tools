@@ -4,7 +4,7 @@
 //! that turn the firmware's boot images into the files the chain loads. The
 //! chip's image format decides how each stage is decoded and wrapped and which
 //! surrounding files are made: IMG4 for the 64-bit chips (the `iboot` chain),
-//! patched ARM32 IMG3 for the 32-bit ones (the `iboot-autogo` chain).
+//! patched ARM32 IMG3 for the 32-bit ones.
 //!
 //! The files are built in memory and kept in the cache, found again by
 //! everything they are made from. A build that is cached needs neither the
@@ -268,6 +268,10 @@ impl Plan {
     pub fn new(catalog: &Catalog, board: &Board, chain: Option<&str>) -> Result<Self> {
         let data = board.boot_data()?;
         let chip = catalog.board_chip(board)?;
+        // No chain named and none in the data (orchard's plain boot.json,
+        // every board's now): the `iboot` chain, the one the ibss route
+        // starts.
+        let chain = chain.or_else(|| data.chains.is_empty().then_some("iboot"));
         // The `iboot` chain needs no recipe: the open patcher of the chip's
         // image format on every stage the chip loads, from the board's
         // firmware.
@@ -741,11 +745,6 @@ fn apply_step(
     match name {
         "hbootpatcher" => Patcher::Arm64.patch(data, ""),
         "iboot32patcher" => Patcher::Arm32.patch(data, bootargs),
-        "autogo" => {
-            let mut out = data.to_vec();
-            autogo(params)?.apply(&mut out)?;
-            Ok(out)
-        }
         "bytes" => bytes_patch(params, data),
         "cascadia-anchor" => {
             let patched = iboot::anchor::patch(data, anchor_args(params)?)?;
@@ -758,7 +757,7 @@ fn apply_step(
 /// The steps this version can run; others are reported before any work starts.
 fn known_step(name: &str) -> Result<()> {
     match name {
-        "hbootpatcher" | "iboot32patcher" | "autogo" | "bytes" | "cascadia-anchor" => Ok(()),
+        "hbootpatcher" | "iboot32patcher" | "bytes" | "cascadia-anchor" => Ok(()),
         _ => Err(unsupported_step(name)),
     }
 }
@@ -786,29 +785,6 @@ fn anchor_args(params: &serde_json::Map<String, serde_json::Value>) -> Result<&s
         })?;
     iboot::anchor::validate_args(args)?;
     Ok(args)
-}
-
-/// Builds the `autogo` trampoline patch from a step's parameters.
-fn autogo(params: &serde_json::Map<String, serde_json::Value>) -> Result<iboot::Autogo> {
-    let str = |key: &str| {
-        params
-            .get(key)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::new(Code::Format, format!("autogo step needs a {key}")))
-    };
-    let address = |key: &str| -> Result<u32> {
-        let s = str(key)?;
-        u32::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
-            .map_err(|_| Error::new(Code::Format, format!("autogo {key} is not a hex address")))
-    };
-    Ok(iboot::Autogo {
-        hook: address("hook")?,
-        original: crypto::hex(str("original")?)?,
-        trampoline: address("trampoline")?,
-        cache_flush: address("cache_flush")?,
-        done_flag: address("done_flag")?,
-        usb_continue: address("usb_continue")?,
-    })
 }
 
 /// Replaces `original` with `replacement` at `offset` in the decoded image,
@@ -920,12 +896,9 @@ mod tests {
         "iBEC":{"ipsw":{"zip":"Firmware/dfu/iBEC"}},
         "DeviceTree":{"ipsw":{"zip":"Firmware/DeviceTree"}}}}"#;
 
-    const AUTOGO: &str = r#"{"step":"autogo","hook":"0x1000","original":"01020304","trampoline":"0x2000",
-        "cache_flush":"0x9ff20000","done_flag":"0x9ff40000","usb_continue":"0x9ff50000"}"#;
-
     /// A data directory with one chip and a board whose `boot.json` offers an
-    /// `iboot` chain (hBootPatcher) and an `iboot-autogo` chain (iBoot32Patcher
-    /// then autogo).
+    /// `iboot` chain (hBootPatcher) and an `iboot32` chain (iBoot32Patcher on
+    /// both stages).
     fn catalog(stages: &str, image_format: &str) -> (tempfile::TempDir, Catalog, Board) {
         let dir = tempfile::tempdir().unwrap();
         let chips = dir.path().join("chips");
@@ -949,9 +922,9 @@ mod tests {
             format!(
                 r#"{{"schema":2,"device":"Test1,1","firmware":{{{FW}}},"chains":{{
                     "iboot":[{{"firmware":"12H321","patch":{{"iBSS":[{{"step":"hbootpatcher"}}]}},"source":"s"}}],
-                    "iboot-autogo":[{{"firmware":"12H321","patch":{{
+                    "iboot32":[{{"firmware":"12H321","patch":{{
                         "iBSS":[{{"step":"iboot32patcher"}}],
-                        "iBEC":[{{"step":"iboot32patcher"}},{AUTOGO}]}},"source":"s"}}]}}}}"#
+                        "iBEC":[{{"step":"iboot32patcher"}}]}},"source":"s"}}]}}}}"#
             ),
         )
         .unwrap();
@@ -1039,7 +1012,7 @@ mod tests {
     #[test]
     fn encrypted_builds_use_public_defaults_then_automatic_cache() {
         for (format, stages, chain) in [
-            ("img3", r#"["iBSS","iBEC"]"#, "iboot-autogo"),
+            ("img3", r#"["iBSS","iBEC"]"#, "iboot32"),
             ("im4p", r#"["iBSS","iBEC"]"#, "iboot"),
         ] {
             let (dir, catalog, board) = catalog(stages, format);
@@ -1120,9 +1093,27 @@ mod tests {
             .contains("--device-keys"));
     }
 
+    /// Plain board data names no chain: the `iboot` chain is the board's,
+    /// on a 32-bit chip as on a 64-bit one.
+    #[test]
+    fn plain_data_plans_the_iboot_chain_unasked() {
+        for (format, stages) in [("img3", r#"["iBSS", "iBEC"]"#), ("im4p", r#"["iBSS"]"#)] {
+            let (dir, catalog, _) = catalog(stages, format);
+            fs::write(
+                dir.path().join("devices/x/boot.json"),
+                r#"{"schema":1,"device":"Test1,1","firmware":[{"ipsw":{"version":"8.4.1","build":"12H321","url":"https://e/x.ipsw","bytes":1,"sha256":"00"},
+                   "selected_by":"x","inputs":{"iBSS":{"ipsw":{"zip":"Firmware/dfu/iBSS"},"sha256":"11"},"iBEC":{"ipsw":{"zip":"Firmware/dfu/iBEC"},"sha256":"22"},
+                   "DeviceTree":{"ipsw":{"zip":"Firmware/DeviceTree"},"sha256":"33"}}}],"methods":{}}"#,
+            )
+            .unwrap();
+            let plan = Plan::new(&catalog, &catalog.board("x").unwrap(), None).unwrap();
+            assert_eq!(plan.chain(), "iboot", "{format}");
+        }
+    }
+
     #[test]
     fn plans_both_chains() {
-        assert!(plan(r#"["iBSS", "iBEC"]"#, "img3", "iboot-autogo").is_ok());
+        assert!(plan(r#"["iBSS", "iBEC"]"#, "img3", "iboot32").is_ok());
         assert!(plan(r#"["iBSS"]"#, "im4p", "iboot").is_ok());
     }
 
@@ -1258,7 +1249,7 @@ mod tests {
         // The 32-bit iBoot is given no firmware.
         let (dir, data, _) = self::catalog(r#"["iBSS", "iBEC"]"#, "img3");
         with_loaded(dir.path(), r#"["SIO"]"#);
-        let e = Plan::new(&data, &data.board("x").unwrap(), Some("iboot-autogo")).map(|_| ()).unwrap_err();
+        let e = Plan::new(&data, &data.board("x").unwrap(), Some("iboot32")).map(|_| ()).unwrap_err();
         assert_eq!(e.code, Code::Unsupported);
     }
 
@@ -1365,7 +1356,7 @@ mod tests {
     fn the_img3_device_tree_is_decrypted_where_its_key_is_known() {
         let (dir, catalog, board) = catalog(r#"["iBSS","iBEC"]"#, "img3");
         let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
-        let mut plan = Plan::new(&catalog, &board, Some("iboot-autogo")).unwrap();
+        let mut plan = Plan::new(&catalog, &board, Some("iboot32")).unwrap();
         let key = Key { iv: [9; 16], key: vec![7; 32] };
         let mut payload = vec![b'a'; 16];
         key.encrypt(&mut payload).unwrap();
@@ -1405,10 +1396,10 @@ mod tests {
         let (dir64, catalog64, board64) = catalog(r#"["iBSS"]"#, "im4p");
         let iboot = Plan::new(&catalog64, &board64, Some("iboot")).unwrap();
         let (dir, catalog, board) = catalog(r#"["iBSS", "iBEC"]"#, "img3");
-        let autogo = Plan::new(&catalog, &board, Some("iboot-autogo")).unwrap();
+        let iboot32 = Plan::new(&catalog, &board, Some("iboot32")).unwrap();
         let (one, other) = (b"one".as_slice(), b"other".as_slice());
         let keys = [
-            autogo.made_from(None),
+            iboot32.made_from(None),
             iboot.made_from(Some(one)),
             iboot.made_from(Some(other)),
         ];
@@ -1428,7 +1419,7 @@ mod tests {
 
         // A recorded output hash is checked on what the cache returns too.
         let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
-        let mut checked = autogo;
+        let mut checked = iboot32;
         checked
             .outputs
             .insert("ibss.raw".into(), store::sha256(b"expected"));
@@ -1442,8 +1433,8 @@ mod tests {
     }
 
     #[test]
-    fn autogo_chain_needs_two_stages() {
-        let e = plan(r#"["iBSS"]"#, "img3", "iboot-autogo").unwrap_err();
+    fn an_img3_chain_needs_two_stages() {
+        let e = plan(r#"["iBSS"]"#, "img3", "iboot32").unwrap_err();
         assert_eq!(e.code, Code::Format);
     }
 
@@ -1452,13 +1443,6 @@ mod tests {
         let e = plan(r#"["iBSS"]"#, "im4p", "sideload").unwrap_err();
         assert_eq!(e.code, Code::NotFound);
         assert!(e.hint.unwrap().contains("iboot"));
-    }
-
-    #[test]
-    fn autogo_parameters_are_parsed() {
-        let p = autogo(&serde_json::from_str::<serde_json::Map<_, _>>(AUTOGO).unwrap()).unwrap();
-        assert_eq!((p.hook, p.trampoline), (0x1000, 0x2000));
-        assert_eq!(p.original, [1, 2, 3, 4]);
     }
 
     #[test]
@@ -1648,7 +1632,7 @@ mod tests {
         .unwrap();
         let catalog = Catalog::open(dir.path()).unwrap();
         let (x, y) = (catalog.board("x").unwrap(), catalog.board("y").unwrap());
-        assert!(Plan::new(&catalog, &x, Some("iboot-autogo")).is_ok());
+        assert!(Plan::new(&catalog, &x, Some("iboot32")).is_ok());
         assert!(Plan::new(&catalog, &y, Some("iboot")).is_ok());
     }
 }

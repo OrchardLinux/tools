@@ -3,8 +3,9 @@
 //!
 //! Device startup belongs to the project's `/init`. The components come
 //! from the cache; the image itself is made by orchard's assembly producers
-//! (`initramfs.py`, `assemble.py`, `cascadia.py`), so its format is theirs.
-use crate::components::{self, cascadia_profile, takes_cascadia, Given};
+//! (`initramfs.py`, `assemble.py`), so its format is theirs; a 32-bit
+//! board's is packed behind m1n1's 32-bit build here.
+use crate::components::{self, Given};
 use crate::platform::{boards, descriptor, Descriptor};
 use crate::project::{self, Choice, Project};
 use crate::{copy_tree, explain, invalid, read_text, recipes, write_text, Build};
@@ -413,14 +414,9 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         ..
     } = payload;
     let first = boards.keys().next().expect("a payload has a board");
-    let cascadia = takes_cascadia(&build.root, described, first)?;
     if described.arch == "arm" && boards.len() != 1 {
         return Err(invalid("a 32-bit RAM payload requires one selected board"));
     }
-    let profile = match cascadia {
-        true => Some(cascadia_profile(&build.root, first)?),
-        false => None,
-    };
     let arm = described.arch == "arm";
     if parts.pongo.is_none() && !arm {
         return Err(invalid("an m1n1 RAM payload requires Pongo"));
@@ -535,10 +531,9 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         dtbs: &dtbs,
         kernel: &kernel,
         initramfs: &initramfs,
-        profile: profile.as_deref(),
         output: &image,
     };
-    match arm && !cascadia {
+    match arm {
         true => pack_armv7(build, &assembly)?,
         false => run_assembly(build, &assembly)?,
     }
@@ -555,7 +550,6 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
     }
     let mut inputs: Vec<&Path> = vec![payload.init, &parts.busybox, &parts.loader, &kernel];
     inputs.extend(dtbs.iter().map(PathBuf::as_path));
-    inputs.extend(profile.as_deref());
     inputs.extend(payload.files.values().map(PathBuf::as_path));
     let mut sources = serde_json::Map::new();
     for input in inputs {
@@ -577,12 +571,7 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
         "files": hashes,
         "sources": sources,
     });
-    if let Some(profile) = &profile {
-        receipt["loader_format"] = json!("cascadia");
-        receipt["boot_method"] = json!("recovery-autogo");
-        receipt["assembly"]["profile"] = json!(profile);
-    }
-    if arm && !cascadia {
+    if arm {
         receipt["loader_format"] = json!("m1n1-armv7");
     }
     names.extend(["linux.bin.json", "initramfs.cpio.gz"]);
@@ -598,12 +587,8 @@ fn assemble(build: &Build, output: &Path, payload: &Payload) -> Result<Value> {
     if !payload.bootargs.is_empty() && !arm {
         run.insert("bootargs".into(), payload.bootargs.to_owned().into());
     }
-    // Cascadia's loader starts the bundle on the 32-bit boards (the autogo route).
-    if profile.is_some() {
-        run.insert("loader".into(), parts.loader.to_string_lossy().into_owned().into());
-    }
     // The 32-bit m1n1 this payload was packed behind, so `run` starts the same one.
-    if arm && !cascadia {
+    if arm {
         run.insert("m1n1".into(), parts.loader.to_string_lossy().into_owned().into());
     }
     write_text(&output.join("run.toml"), &run.to_string())?;
@@ -617,9 +602,6 @@ pub struct Assembly<'a> {
     pub dtbs: &'a [PathBuf],
     pub kernel: &'a Path,
     pub initramfs: &'a Path,
-    /// A 32-bit board's Cascadia profile; its payload keeps the board
-    /// tree's own boot arguments.
-    pub profile: Option<&'a Path>,
     pub output: &'a Path,
 }
 
@@ -659,41 +641,20 @@ fn pack_armv7(build: &Build, assembly: &Assembly) -> Result<()> {
     Ok(())
 }
 
-/// Has orchard's producer assemble the image: m1n1's payload format, or
-/// Cascadia's for a board with a profile.
+/// Has orchard's producer assemble the image, in m1n1's payload format.
 pub fn run_assembly(build: &Build, assembly: &Assembly) -> Result<()> {
     if assembly.bootargs.contains(['\n', '\r']) {
         return Err(invalid("boot arguments are one line"));
     }
-    let mut args: Vec<&OsStr> = Vec::new();
-    let elf = assembly.loader.with_extension("elf");
-    let script = match assembly.profile {
-        Some(profile) => {
-            args.extend([
-                "--profile".as_ref(),
-                profile.as_os_str(),
-                "--loader".as_ref(),
-                assembly.loader.as_os_str(),
-            ]);
-            if elf.is_file() {
-                args.extend(["--loader-elf".as_ref(), elf.as_os_str()]);
-            }
-            args.extend(["--dtb".as_ref(), assembly.dtbs[0].as_os_str()]);
-            "cascadia.py"
-        }
-        None => {
-            args.extend([
-                "--bootargs".as_ref(),
-                assembly.bootargs.as_ref(),
-                "--loader".as_ref(),
-                assembly.loader.as_os_str(),
-            ]);
-            for dtb in assembly.dtbs {
-                args.extend(["--dtb".as_ref(), dtb.as_os_str()]);
-            }
-            "assemble.py"
-        }
-    };
+    let mut args: Vec<&OsStr> = vec![
+        "--bootargs".as_ref(),
+        assembly.bootargs.as_ref(),
+        "--loader".as_ref(),
+        assembly.loader.as_os_str(),
+    ];
+    for dtb in assembly.dtbs {
+        args.extend(["--dtb".as_ref(), dtb.as_os_str()]);
+    }
     args.extend([
         "--kernel".as_ref(),
         assembly.kernel.as_os_str(),
@@ -702,7 +663,7 @@ pub fn run_assembly(build: &Build, assembly: &Assembly) -> Result<()> {
         "--output".as_ref(),
         assembly.output.as_os_str(),
     ]);
-    build.python(&build.producer(script), &args)
+    build.python(&build.producer("assemble.py"), &args)
 }
 
 /// BusyBox has to be a static executable of the payload's architecture: a
@@ -777,8 +738,8 @@ pub fn check_busybox(path: &Path, architecture: &str) -> Result<()> {
     Ok(())
 }
 
-/// Binds a board's Cascadia profile to the device tree before assembly: the
-/// tree has to name the board.
+/// A 32-bit payload carries the one board's device tree, which has to name
+/// that board.
 fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
     let path = root.join("devices").join(board).join("device.toml");
     let file: toml::Table = toml::from_str(&read_text(&path)?)
@@ -817,34 +778,6 @@ fn check_compatible(dtb: &Path, root: &Path, board: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A 32-bit board's payload is for the loader its default boot route
-    /// ends in, whatever Cascadia profile it has; the 64-bit platforms never
-    /// take Cascadia's.
-    #[test]
-    fn the_boot_route_decides_the_loader() {
-        let data = crate::platform::tests::data();
-        let root = data.path();
-        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
-        std::fs::create_dir_all(root.join("chips")).unwrap();
-        write("chips/s5l8950x.toml", "cpid = 0x8950\nname = \"A6\"\nsoc = \"s5l8950x\"\n");
-        write("devices/cc3/cascadia.toml", "");
-        let routes = |first: &str, second: &str| {
-            format!(
-                "schema = 1\n[boot.{first}]\nends = \"{first}\"\nfits = [{{ chips = [\"s5l8950x\"] }}]\nsource = \"s\"\n\
-                 [boot.{second}]\nends = \"{second}\"\nnamed = true\nfits = [{{ chips = [\"s5l8950x\"] }}]\nsource = \"s\"\n"
-            )
-        };
-        let small = crate::platform::descriptor(root, "cc3").unwrap();
-        // Older data: the board's Cascadia profile decides.
-        assert!(takes_cascadia(root, &small, "cc3").unwrap());
-        write("routes.toml", &routes("m1n1", "cascadia"));
-        assert!(!takes_cascadia(root, &small, "cc3").unwrap());
-        write("routes.toml", &routes("cascadia", "m1n1"));
-        assert!(takes_cascadia(root, &small, "cc3").unwrap());
-        let wide = crate::platform::descriptor(root, "aa1").unwrap();
-        assert!(!takes_cascadia(root, &wide, "aa1").unwrap());
-    }
 
     /// A minimal ELF64 header with one program header of `kind`.
     fn elf64(machine: u16, kind: u32) -> Vec<u8> {

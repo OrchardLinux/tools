@@ -7,7 +7,6 @@ pub mod access_checkra1n;
 pub mod afc;
 pub mod split_check;
 pub mod access_dopamine;
-pub mod autogo;
 pub mod mediatek;
 pub mod mediatek_emmc;
 pub mod zimage;

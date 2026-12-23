@@ -74,7 +74,12 @@ pub struct Release {
 
 /// The orchard parts a release may declare, as orchard's distribution
 /// contract names them.
-pub const PARTS: [&str; 6] = ["kernel", "m1n1", "m1n1-armv7", "pongo", "cascadia", "tools"];
+pub const PARTS: [&str; 5] = ["kernel", "m1n1", "m1n1-armv7", "pongo", "tools"];
+
+/// Parts the contract named once that no build has any more: a release that
+/// still lists one reads, without it. `cascadia` was Project Cascadia's
+/// loader of the 32-bit boards, which start through m1n1 now.
+const GONE_PARTS: [&str; 1] = ["cascadia"];
 
 fn load(path: &Path) -> Result<toml::Table> {
     toml::from_str(&read_text(path)?)
@@ -247,6 +252,7 @@ pub fn read(directory: &Path) -> Result<Project> {
             .as_array()
             .ok_or_else(declared)?
             .iter()
+            .filter(|v| !v.as_str().is_some_and(|s| GONE_PARTS.contains(&s)))
             .map(|v| v.as_str().filter(|s| PARTS.contains(s)).map(str::to_owned).ok_or_else(declared))
             .collect::<Result<_>>()?,
     };
@@ -797,6 +803,10 @@ mod tests {
         assert_eq!(root, dir.path());
         assert!(release.selects_platform && release.name == "distro");
         assert_eq!(release.inputs, ["kernel", "m1n1-armv7"]);
+        // A release that still lists Project Cascadia's loader reads without it.
+        let old = project("name = \"distro\"\n[release]\nbuild = \"build.py\"\ninputs = [\"cascadia\", \"tools\"]\n");
+        std::fs::write(old.path().join("build.py"), "").unwrap();
+        assert_eq!(find_release(old.path()).unwrap().unwrap().1.inputs, ["tools"]);
         // A payload nearer than the release is the project.
         std::fs::write(dir.path().join("a").join(NAME), "name = \"p\"\n").unwrap();
         assert_eq!(find_release(&dir.path().join("a/b")).unwrap(), None);

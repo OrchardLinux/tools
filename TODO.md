@@ -15,11 +15,9 @@ that `prep`, `load` and `boot` ran on is gone. Still to do:
   split through palera1n only (`chain::boot_ipados`); checkra1n's and
   Dopamine's ways are in resize-apfs's scripts.
 - **The old data formats.** `boards` still reads `boot-paths.toml` into the
-  copy of the data and `boot.json` schema 2 (chains with patch steps,
-  `loaders.cascadia`). Only the 32-bit autogo chain and the A12 and A13
-  patches use the steps; the 32-bit `ibss` route needs none of it (the open
-  patcher on the chip's stages, as on the 64-bit boards). What stays is
-  decided with autogo, which stays as it is for now.
+  copy of the data and `boot.json` schema 2 (chains with patch steps). Only
+  the A12 and A13 patches use the steps; the 32-bit `ibss` route needs none
+  of it (the open patcher on the chip's stages, as on the 64-bit boards).
 - **A device in use has words, not a screen of its own.** The flow gives
   the title and the hint (`Flow::in_use`), and the windows show them on the
   "more than one device" screen's layout. Not looked at in a window yet.
@@ -60,7 +58,7 @@ tests and the scripted demo only:
 - the lock in the runtime;
 - the `checkra1n` boot route (`install`, `launch` and `run` by the `ibss`
   route ran on a j71b);
-- the `autogo` route; the `ibss` route on the 32-bit boards from a boot
+- the `ibss` route on the 32-bit boards from a boot
   ROM that checkm8 from a Pico entered; `install` and `launch` on them (the
   `ibss` sequence from kDFU booted an iPhone 5, OrchardLinux/m1n1#17);
 - `run` in a distribution checkout (its boot is `install`'s);

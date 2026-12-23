@@ -11,7 +11,6 @@ pub mod apfs;
 pub mod bluetool;
 pub mod brcm_nvram;
 pub mod build_manifest;
-pub mod cascadia;
 pub mod codesign;
 pub mod cpio;
 pub mod cs42l75;

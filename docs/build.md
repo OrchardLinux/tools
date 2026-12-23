@@ -82,7 +82,7 @@ path with the variables the build gave it, without orchard.
 
 Parts given finished bypass their recipe: `--kernel-dir DIR` (a staged
 kernel, device trees and modules), `--busybox FILE`, `--loader FILE` (m1n1,
-or a board's Cascadia loader), `--pongo FILE`.
+or on a 32-bit board its 32-bit build), `--pongo FILE`.
 
 ## A distribution's release
 
@@ -107,7 +107,7 @@ inputs = ["kernel", "m1n1", "pongo", "tools"]
 ```
 
 The parts are `kernel`, `m1n1`, `m1n1-armv7` (m1n1's 32-bit build),
-`pongo`, `cascadia` (the 32-bit boards' loaders) and `tools`; `build` gets
+`pongo` and `tools` (an older release's `cascadia` is left out); `build` gets
 those that apply to the platforms built (from the cache, built, or the
 dev build's; `--kernel DIR` builds the kernels from a tree) and writes them
 as one document, `out/releases/VERSION.inputs.json`, in the form `orchard
@@ -127,10 +127,9 @@ writes one JSON document: per platform its kernel bundle and its boards
 with their device trees, the shared m1n1, Pongo and static tools, the
 revision of orchard's data, and under `produced` how each part was got.
 With 32-bit platforms the document is that root's (`"architecture": "arm"`):
-ARMv7 tools and per platform each board's Cascadia loader. One document is
-one architecture. `--kernel-dir P=DIR`, `--m1n1`, `--pongo`, `--tools DIR`,
-`--loader BOARD=FILE` give a part finished; `--kernel DIR` builds the
-kernels from a tree.
+ARMv7 tools and m1n1's 32-bit builds. One document is one architecture.
+`--kernel-dir P=DIR`, `--m1n1`, `--pongo`, `--tools DIR` give a part
+finished; `--kernel DIR` builds the kernels from a tree.
 
 `--packages DIR` (or `packages` in `orchard.local.toml`) is a checkout of
 OrchardLinux/packages: the image's `[orchard]` packages are built from it

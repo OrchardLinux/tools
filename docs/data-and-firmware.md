@@ -29,8 +29,8 @@ orchard data            # where the data comes from: main at which commit, or lo
 orchard data update     # fetch main and the newest dev build's recipes now
 ```
 
-`data` also names the loaders that are current: the m1n1, Pongo and
-Cascadia loader of orchard's newest dev build, each by its key. Using a
+`data` also names the loaders that are current: the m1n1 and Pongo of
+orchard's newest dev build, each by its key. Using a
 device refreshes that record by itself; `data update` refreshes it at once,
 and the build's recipes when there is a copy of them.
 
