@@ -671,7 +671,7 @@ fn session<'a>(slot: &'a mut Option<Session<Host>>, device: &Device) -> Result<&
         *slot = None;
     }
     if slot.is_none() {
-        let selector = Selector { ecid: device.identity.ecid.clone(), location: Some(device.location.clone()), mode: Some(device.mode) };
+        let selector = Selector { ecid: device.identity.ecid.clone(), location: Some(device.location.clone()), mode: Some(device.mode), ..Default::default() };
         *slot = Some(Session::start(Host, &selector, None)?);
     }
     let session = slot.as_mut().expect("the session was just started");

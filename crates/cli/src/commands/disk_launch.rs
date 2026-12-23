@@ -151,7 +151,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     let (mut session, found, device) = match &parked {
         _ if rom.is_some() => {
             let rom = rom.clone().expect("checked");
-            let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode) };
+            let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode), ..Default::default() };
             let session = Session::start(Host, &selector, None)?;
             let seen = orchard_runtime::identify(&catalog, &rom)
                 .ok_or_else(|| Error::new(Code::Unsupported, "the device in MediaTek's download mode is no board the data knows"))?;
@@ -171,7 +171,7 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
             };
             say("Waiting for the device in DFU mode");
             let found = super::run::find(global, wait)?;
-            let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
+            let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu), ..Default::default() };
             let session = Session::start(Host, &selector, None)?;
             let seen = orchard_runtime::identify(&catalog, session.device())
                 .filter(|seen| !seen.device.board.is_empty())

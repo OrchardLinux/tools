@@ -1,9 +1,6 @@
 use crate::args::{DevicesArgs, Global};
 use crate::output::{Output, Report};
 use crate::table::{self, Cell, Style};
-use orchard_boards::catalog::Catalog;
-use orchard_boards::data::board_data;
-use orchard_cache::store::Store;
 use orchard_cache::Result;
 use orchard_device::deadline::Deadline;
 use orchard_device::select;
@@ -134,7 +131,7 @@ impl Report for Devices {
 }
 
 pub fn run(global: &Global, args: &DevicesArgs) -> Result<Output> {
-    let selector = global.device.selector(args.mode.map(Into::into));
+    let selector = global.selector(args.mode.map(Into::into));
     let filtered =
         selector.mode.is_some() || selector.ecid.is_some() || selector.location.is_some();
     let devices = select::matching(&mut Host, &selector)?;
@@ -143,7 +140,7 @@ pub fn run(global: &Global, args: &DevicesArgs) -> Result<Output> {
 
 /// Waits for the one device the flags choose to be in `mode`, and shows it.
 pub fn wait(global: &Global, mode: Mode, timeout: Duration) -> Result<Output> {
-    let selector = global.device.selector(Some(mode));
+    let selector = global.selector(Some(mode));
     // Inside a session and without a device flag, the device to wait for
     // is the session's.
     if selector.ecid.is_none() && selector.location.is_none() {
@@ -164,7 +161,7 @@ const ASKING: Duration = Duration::from_millis(300);
 /// Asks every device running iOS for its product type and ECID, all at
 /// once, and returns what came back in time, by UDID. It reads two values
 /// of the device and changes nothing on it.
-fn ask(devices: &[Device]) -> HashMap<String, Told> {
+pub(crate) fn ask(devices: &[Device]) -> HashMap<String, Told> {
     let (sender, answers) = std::sync::mpsc::channel();
     let mut asked = 0;
     for udid in devices.iter().filter(|d| d.mode == Mode::Normal).filter_map(|d| d.identity.udid.clone()) {
@@ -195,14 +192,14 @@ fn ask(devices: &[Device]) -> HashMap<String, Told> {
 
 /// What a device said when asked: iOS answers about itself, Apple's restore
 /// ramdisk only that it is one.
-enum Told {
+pub(crate) enum Told {
     Ios(Answers),
     Ramdisk,
 }
 
 /// A device with what it said about itself: its ECID where USB gave none,
 /// its product type, and whether it runs the restore ramdisk.
-fn with_answers(mut device: Device, told: &HashMap<String, Told>) -> (Device, Option<String>, bool) {
+pub(crate) fn with_answers(mut device: Device, told: &HashMap<String, Told>) -> (Device, Option<String>, bool) {
     let said = device.identity.udid.as_ref().and_then(|udid| told.get(udid));
     let ramdisk = matches!(said, Some(Told::Ramdisk));
     let said = match said {
@@ -218,14 +215,7 @@ fn with_answers(mut device: Device, told: &HashMap<String, Told>) -> (Device, Op
 
 fn report(global: &Global, devices: Vec<Device>, filtered: bool) -> Result<Output> {
     // Board names only from data already here: listing devices never downloads.
-    let store = Store::open(global.cache.as_deref())?;
-    // The data given, else the set the last install or start unpacked
-    // (orchard's dev builds), else the old copy of orchard's main.
-    let data = match global.data.as_deref() {
-        Some(dir) => Some(dir.to_owned()),
-        None => orchard_runtime::exec::newest_board_data(store.dir()).or_else(|| board_data::existing(None, &store)),
-    };
-    let catalog = data.and_then(|d| Catalog::open(&d).ok());
+    let catalog = super::pick::catalog(global.data.as_deref(), global.cache.as_deref());
     let ports = orchard_usb::serial_ports(&devices);
     let told = ask(&devices);
     let devices = devices
@@ -233,35 +223,12 @@ fn report(global: &Global, devices: Vec<Device>, filtered: bool) -> Result<Outpu
         .zip(ports)
         .map(|(device, port)| {
             let (device, model, ramdisk) = with_answers(device, &told);
-            let board = catalog.as_ref().and_then(|c| board_of(c, &device, model.as_deref()));
+            let board = catalog.as_ref().and_then(|c| select::board_of(c, &device, model.as_deref()));
             let (name, board) = (board.as_ref().map(|b| b.display_name.clone()), board.map(|b| b.name));
             Row { device, board, name, model, serial_port: port.map(|p| p.display().to_string()), ramdisk }
         })
         .collect();
     Ok(Devices { devices, filtered }.into())
-}
-
-/// A listed device's board: by its chip and board numbers, the product type
-/// it said (`model`), the board an Orchard system's serial names (BOARD:),
-/// or, for MediaTek's boot ROM, which names nothing unasked, the one board
-/// of the data that starts from it.
-fn board_of(c: &Catalog, device: &Device, model: Option<&str>) -> Option<orchard_boards::catalog::Board> {
-    let hex = |s: &Option<String>| s.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok());
-    let numbers = || c.board_for(hex(&device.identity.chip)?, hex(&device.identity.board_id)?).ok();
-    numbers()
-        .or_else(|| c.board_for_product(model?).ok())
-        .or_else(|| c.board_reported(device.identity.board.as_deref()?).ok())
-        .or_else(|| matches!(device.mode, Mode::Brom | Mode::Preloader).then(|| download_mode_board(c)).flatten())
-}
-
-/// The one board of the data that starts from MediaTek's boot ROM, if only
-/// one does: asking the boot ROM which chip it is would hold it there.
-fn download_mode_board(catalog: &Catalog) -> Option<orchard_boards::catalog::Board> {
-    let mut boards = catalog.boards().ok()?.into_iter().filter_map(|n| catalog.board(&n).ok()).filter(|b| catalog.board_chip(b).is_ok_and(|chip| chip.brom.is_some()));
-    match (boards.next(), boards.next()) {
-        (Some(board), None) => Some(board),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -379,13 +346,13 @@ mod tests {
             eprintln!("ORCHARD_TEST_DATA is not set; no orchard checkout to read");
             return;
         };
-        let catalog = Catalog::open(std::path::Path::new(&dir)).unwrap();
+        let catalog = orchard_boards::catalog::Catalog::open(std::path::Path::new(&dir)).unwrap();
         // Its install system (its serial as orchard's install boot writes it),
         // and the boot ROM, which says nothing of itself.
         let install = row(Mode::Linux, Some(System::Install), "ECID:818ab817bda5 BOOT:1 BOARD:amzn,amazon-tank", None).device;
         let brom = row(Mode::Brom, None, "", None).device;
         for device in [install, brom] {
-            let board = board_of(&catalog, &device, None).expect("tank");
+            let board = select::board_of(&catalog, &device, None).expect("tank");
             assert_eq!((board.name.as_str(), board.display_name.as_str()), ("tank", "Fire TV Stick (2nd generation)"));
         }
         let named = |mode, system, serial| Row { name: Some("Fire TV Stick (2nd generation)".into()), ..row(mode, system, serial, Some("tank")) };

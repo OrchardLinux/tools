@@ -421,7 +421,7 @@ pub fn session_for(id: &str) -> Result<Option<Session<Host>>> {
     let Some(device) = listed.into_iter().find(|d| matches!(d.mode, Mode::Brom | Mode::Preloader) && unit(d).is_some_and(|u| u.id == id)) else {
         return Ok(None);
     };
-    let selector = orchard_device::select::Selector { ecid: None, location: Some(device.location), mode: None };
+    let selector = orchard_device::select::Selector { ecid: None, location: Some(device.location), mode: None, ..Default::default() };
     Session::start(Host, &selector, None).map(Some)
 }
 

@@ -17,7 +17,7 @@ use orchard_boards::{pack, peripheral};
 use orchard_cache::store::Store;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_device::host::M1n1Proxy;
-use orchard_device::select::Selector;
+use orchard_device::select::{Choice, Selector};
 use orchard_device::session::Session;
 use orchard_device::{deadline::Deadline, usb};
 use orchard_formats::{cpio, fdt, m1n1};
@@ -770,7 +770,7 @@ fn from_dfu(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str))
         }
         false => found,
     };
-    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
+    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu), ..Default::default() };
     let session = Session::start(Host, &selector, None)?;
     let original = session.device().clone();
     let seen = orchard_runtime::identify(catalog, &original)
@@ -789,7 +789,8 @@ pub(crate) fn mediatek_rom_within(global: &Global, wait: Duration) -> Result<Opt
         if let Some(rom) = mediatek_rom_now(global)? {
             return Ok(Some(rom));
         }
-        let apple = orchard_usb::list().map_err(usb::error)?.into_iter().any(|d| matches!(d.mode, Mode::Dfu | Mode::M1n1) && global.device.location.as_ref().is_none_or(|p| p == &d.location));
+        let selector = global.selector(None);
+        let apple = orchard_usb::list().map_err(usb::error)?.into_iter().any(|d| matches!(d.mode, Mode::Dfu | Mode::M1n1) && selector.matches(&d));
         if apple || Instant::now() >= until {
             return Ok(None);
         }
@@ -798,14 +799,16 @@ pub(crate) fn mediatek_rom_within(global: &Global, wait: Duration) -> Result<Opt
 }
 
 /// The one device in MediaTek's boot ROM download mode, or waiting in its
-/// preloader (of those --location leaves), if there is one.
+/// preloader (of those the device flags leave; the person's choice of
+/// several), if there is one.
 fn mediatek_rom_now(global: &Global) -> Result<Option<Device>> {
     let devices = orchard_usb::list().map_err(usb::error)?;
-    let mut roms = devices.into_iter().filter(|d| matches!(d.mode, Mode::Brom | Mode::Preloader) && global.device.location.as_ref().is_none_or(|p| p == &d.location));
-    match (roms.next(), roms.next()) {
-        (one, None) => Ok(one),
-        (Some(_), Some(_)) => Err(Error::new(Code::Ambiguous, "more than one device is in MediaTek's download mode").hint("choose one with --location")),
-        (None, Some(_)) => unreachable!("a second without a first"),
+    let selector = global.selector(None);
+    let roms: Vec<&Device> = devices.iter().filter(|d| matches!(d.mode, Mode::Brom | Mode::Preloader) && selector.matches(d)).collect();
+    match selector.choose(&roms)? {
+        Choice::One(i) => Ok(Some(roms[i].clone())),
+        Choice::Nothing => Ok(None),
+        Choice::Several(n) => Err(Error::new(Code::Ambiguous, format!("{n} devices are in MediaTek's download mode")).hint(orchard_device::select::NAME_ONE)),
     }
 }
 
@@ -856,7 +859,7 @@ fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file
         initramfs.extend_from_slice(&cpio::write(&files)?);
     }
 
-    let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode) };
+    let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode), ..Default::default() };
     let mut session = Session::start(Host, &selector, None)?;
     let device_started = Instant::now();
     let mut said = |line: &str| say(line);
@@ -882,22 +885,32 @@ fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file
     .into())
 }
 
-/// The one device (of those --ecid and --location leave) waiting in m1n1's
-/// proxy, with the board its device tree names: a start goes through that
-/// m1n1 instead of a DFU round. None where no device, or more than one,
-/// waits there, or a device is in DFU mode too (that one is meant).
+/// The one device (of those the device flags leave; the person's choice of
+/// several) waiting in m1n1's proxy, with the board its device tree names:
+/// a start goes through that m1n1 instead of a DFU round. None where no
+/// device waits there, several do and nobody chooses, or a device is in
+/// DFU mode too (that one is meant).
 pub(crate) fn parked(global: &Global) -> Option<Device> {
     let devices = orchard_usb::list().ok()?;
-    let chosen = |device: &&Device| {
-        global.device.location.as_ref().is_none_or(|p| p == &device.location)
-            && global.device.ecid.as_deref().is_none_or(|id| hex(Some(id)).is_some() && hex(Some(id)) == hex(device.identity.ecid.as_deref()))
-    };
-    if devices.iter().filter(chosen).any(|d| d.mode == Mode::Dfu) {
+    let selector = global.selector(None);
+    // m1n1 names its board only through its proxy: the board flag is
+    // checked once the device tree was read.
+    let unboarded = Selector { board: None, ..selector.clone() };
+    if devices.iter().filter(|d| selector.matches(d)).any(|d| d.mode == Mode::Dfu) {
         return None;
     }
-    let mut waiting = devices.iter().filter(chosen).filter(|d| d.mode == Mode::M1n1 && d.identity.ecid.is_some());
-    match (waiting.next(), waiting.next()) {
-        (Some(device), None) => Some(orchard_device::m1n1_board::with_board(device)),
+    let waiting: Vec<Device> = devices
+        .iter()
+        .filter(|d| d.mode == Mode::M1n1 && d.identity.ecid.is_some() && unboarded.matches(d))
+        .map(|d| match selector.board.is_some() {
+            true => orchard_device::m1n1_board::with_board(d),
+            false => d.clone(),
+        })
+        .filter(|d| selector.board.is_none() || selector.matches(d))
+        .collect();
+    match selector.choose(&waiting.iter().collect::<Vec<_>>()) {
+        Ok(Choice::One(i)) if selector.board.is_some() => Some(waiting[i].clone()),
+        Ok(Choice::One(i)) => Some(orchard_device::m1n1_board::with_board(&waiting[i])),
         _ => None,
     }
 }
@@ -910,7 +923,7 @@ pub(crate) fn parked_session(catalog: &Catalog, found: &Device) -> Result<(Sessi
     if seen.device.arm {
         return Err(Error::new(Code::Unsupported, "a 32-bit board's m1n1 starts Linux only from what is packed behind it").hint("put the device in DFU mode"));
     }
-    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::M1n1) };
+    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::M1n1), ..Default::default() };
     Ok((Session::start(Host, &selector, None)?, seen.device))
 }
 
@@ -922,22 +935,19 @@ pub(crate) fn find(global: &Global, wait: Duration) -> Result<Device> {
 /// (Orchard's Pongo names the device as the boot ROM does).
 pub(crate) fn find_in(global: &Global, wait: Duration, pongo: bool) -> Result<Device> {
     let until = Instant::now() + wait;
+    let selector = global.selector(None);
     loop {
         let devices = orchard_usb::list().map_err(usb::error)?;
-        let candidates: Vec<_> = devices
-            .into_iter()
-            .filter(|device| {
-                (device.mode == Mode::Dfu || (pongo && device.mode == Mode::Pongo))
-                    && global.device.location.as_ref().is_none_or(|p| p == &device.location)
-                    && global.device.ecid.as_deref().is_none_or(|id| hex(Some(id)).is_some() && hex(Some(id)) == hex(device.identity.ecid.as_deref()))
-            })
+        let candidates: Vec<&Device> = devices
+            .iter()
+            .filter(|device| (device.mode == Mode::Dfu || (pongo && device.mode == Mode::Pongo)) && selector.matches(device))
             .collect();
-        match candidates.as_slice() {
-            [device] if device.identity.ecid.is_some() => return Ok(device.clone()),
-            [_] => return Err(invalid("the device in DFU mode does not report its ECID")),
-            [] if Instant::now() < until => std::thread::sleep(Duration::from_millis(250)),
-            [] => return Err(Error::new(Code::NoDevice, "no device in DFU mode").hint("put the device in DFU mode; --wait SECONDS waits for it")),
-            _ => return Err(Error::new(Code::Ambiguous, "several devices in DFU mode; select --ecid or --location")),
+        match selector.choose(&candidates)? {
+            Choice::One(i) if candidates[i].identity.ecid.is_some() => return Ok(candidates[i].clone()),
+            Choice::One(_) => return Err(invalid("the device in DFU mode does not report its ECID")),
+            Choice::Nothing if Instant::now() < until => std::thread::sleep(Duration::from_millis(250)),
+            Choice::Nothing => return Err(Error::new(Code::NoDevice, "no device in DFU mode").hint("put the device in DFU mode; --wait SECONDS waits for it")),
+            Choice::Several(n) => return Err(Error::new(Code::Ambiguous, format!("{n} devices in DFU mode")).hint(orchard_device::select::NAME_ONE)),
         }
     }
 }

@@ -161,10 +161,10 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     }
 
     if route == "dopamine" {
-        return dopamine(&executor, &app, args, &say, started);
+        return dopamine(&executor, &app, args, &global.selector(None), &say, started);
     }
     if route == "amethyst" {
-        return amethyst(&executor, &app, args, &say, started);
+        return amethyst(&executor, &app, args, &global.selector(None), &say, started);
     }
     let found = super::run::find(global, Duration::from_secs(args.wait))?;
     // DFU mode names its board: one whose system takes all of it is refused
@@ -172,7 +172,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if let Some(said) = orchard_runtime::identify(&catalog, &found).and_then(|seen| whole_device_refusal(std::slice::from_ref(&seen.device), system())) {
         return Err(Error::new(Code::Unsupported, said));
     }
-    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu) };
+    let selector = Selector { ecid: found.identity.ecid.clone(), location: Some(found.location.clone()), mode: Some(Mode::Dfu), ..Default::default() };
     let mut session = Session::start(Host, &selector, None)?;
     let seen = orchard_runtime::identify(&catalog, session.device())
         .filter(|seen| !seen.device.board.is_empty())
@@ -266,10 +266,10 @@ impl Report for Started {
 /// The route without DFU: the device runs iOS, unlocked, with Developer
 /// Mode on. The app is installed for good, and gets access by itself when
 /// it is opened.
-fn dopamine(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::resize_app::App, args: &Args, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
+fn dopamine(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::resize_app::App, args: &Args, device: &orchard_device::select::Selector, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
     use orchard_runtime::access_dopamine;
     let access = app.access.as_ref().ok_or_else(|| Error::new(Code::NotFound, format!("Resize APFS {} has no build for the route without DFU", app.version)))?;
-    let udid = access_dopamine::device()?;
+    let udid = access_dopamine::device(device)?;
     // Xcode's account where there is one, else xtool with its own sign-in.
     let teams = match cfg!(target_os = "macos") && !args.xtool {
         true => {
@@ -310,7 +310,7 @@ fn dopamine(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::r
 /// The route without DFU on iOS 12.0 to 13.7: as [`dopamine`], with the
 /// pinned Amethyst, always signed by xtool (Xcode builds nothing for iOS 12
 /// and 13), and without Developer Mode, which those versions do not have.
-fn amethyst(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::resize_app::App, args: &Args, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
+fn amethyst(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::resize_app::App, args: &Args, device: &orchard_device::select::Selector, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
     use orchard_runtime::access_dopamine;
     if args.team.is_some() {
         return Err(Error::new(Code::Unsupported, "the amethyst route signs with xtool: Xcode builds nothing for iOS 12 and 13"));
@@ -319,7 +319,7 @@ fn amethyst(executor: &orchard_runtime::exec::Executor, app: &orchard_runtime::r
     if !access_dopamine::xtool_here() {
         return Err(Error::new(Code::Unsupported, "nothing on this computer signs the app: xtool publishes no build for it"));
     }
-    let udid = access_dopamine::device()?;
+    let udid = access_dopamine::device(device)?;
     say("Signing with xtool and your Apple ID");
     access_dopamine::install_into(executor, access_dopamine::Host::Amethyst, access, &access_dopamine::Signer::Xtool, &udid, access_dopamine::RESIZE_APFS, say)?;
     Ok(Installed { version: app.version.clone(), seconds: started.elapsed().as_secs_f64(), developer_mode: false }.into())

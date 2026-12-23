@@ -31,7 +31,8 @@ is the same command line with a window, the installer and the launcher
   [build.md](build.md#recipes)).
 - `--cache DIR` (`ORCHARD_CACHE`) is the cache
   ([cache.md](cache.md#where-it-is)).
-- `--ecid` and `--location` name one device ([devices.md](devices.md)).
+- `--device BOARD`, `--ecid` and `--location` name one device; with several
+  left, a terminal asks which ([devices.md](devices.md)).
 
 No command touches a device unless it says so: `build`, `inputs`, `cache`,
 `doctor`, `boards`, `board`, `data`, `fw` (except `fw build --device-keys`),

@@ -13,6 +13,22 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- With several devices connected, `orchard shell`, `exec`, `push`, `pull`,
+  `run`, `launch`, `resize`, `ssh-access`, `kernel`, `capture-adt`,
+  `session`, `wait` and the `dfu`, `recovery`, `pongo` and `m1n1` commands
+  ask "Which device?" on a terminal and list them by name, as
+  `orchard devices` does ("Fire TV Stick (2nd generation)", "iPad 6
+  (Wi-Fi)"), with what each runs and its USB location: ↑ ↓ choose, Enter
+  goes on, Esc leaves. Without a terminal or with `--json` they still stop
+  and say how to name one.
+- `--device BOARD` works on every command that works on one device
+  (`orchard shell --device j71b`): only devices of that board, beside
+  `--location` and `--ecid`.
+- `orchard shell` and `orchard exec` keep a reinstalled system's new SSH
+  host key apart from other devices': a Fire TV Stick installed with this
+  orchard has its own name for its key, as an iPad has, and a system
+  without one no longer fails with "Host key verification failed" after
+  `orchard install --ssh` installs it again.
 - `orchard resize --ramdisk` and `orchard install --split --ramdisk` go
   through Pongo on the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s), started
   by checkra1n: Apple's restore system crashed there before it could resize
