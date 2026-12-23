@@ -44,6 +44,10 @@ pub struct Board {
     /// where its own jailbroken iOS starts a patched iBSS (kloader), so its
     /// DFU mode carries no PWND mark yet the loader is already ours.
     pub entries: Vec<String>,
+    /// The system takes the whole storage and the device's own system is
+    /// not kept (`[install] whole_device`, false when not given): there is
+    /// no split, and nothing to resize.
+    pub whole_device: bool,
     dir: PathBuf,
     peripheral_recipe: Option<String>,
 }
@@ -767,6 +771,14 @@ struct DeviceFile {
     features: toml::Table,
     #[serde(default)]
     boot: BootSection,
+    #[serde(default)]
+    install: InstallSection,
+}
+
+#[derive(Deserialize, Default)]
+struct InstallSection {
+    #[serde(default)]
+    whole_device: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -836,6 +848,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
             .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
             .collect(),
         entries: file.boot.entries,
+        whole_device: file.install.whole_device,
         dir: dir.to_owned(),
         peripheral_recipe: file.firmware.recipe,
     })
@@ -1663,5 +1676,20 @@ mod tests {
         .unwrap();
         let data = catalog.board("x1").unwrap().boot_data().unwrap();
         assert_eq!(data.firmware["1A1"].loaded_by_iboot, ["SIO", "Other"]);
+    }
+
+    /// `[install] whole_device`: a board whose system takes all of its
+    /// storage says so; every other board reads as before, without it.
+    #[test]
+    fn reads_whether_the_system_takes_the_whole_device() {
+        let dir = tempfile::tempdir().unwrap();
+        board(dir.path(), "x", 0x8127, 0, false);
+        board(dir.path(), "y", 0x8960, 0x04, false);
+        let file = dir.path().join("devices/x/device.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{text}[install]\nwhole_device = true  # the device's own system is not kept\n")).unwrap();
+        let catalog = Catalog::open(dir.path()).unwrap();
+        assert!(catalog.board("x").unwrap().whole_device);
+        assert!(!catalog.board("y").unwrap().whole_device);
     }
 }
