@@ -776,11 +776,16 @@ impl Installer {
             return;
         };
         // The opened board plays its transition from the moment it shows (5.23).
-        if shown.device.open != device.open {
+        let opened = shown.device.open != device.open;
+        if opened {
             device::board_opened(device.open);
         }
         if shown.device != device {
-            shown.previous = Some((shown.device, now));
+            // Opening the board is its own transition (the board grows out
+            // of the stick): no cross-fade from the closed stick over it,
+            // which stayed in place while the board grew. Closing it fades
+            // as every device change does.
+            shown.previous = (!(opened && device.open)).then_some((shown.device, now));
             shown.device = device;
         }
         if shown.content != content {
