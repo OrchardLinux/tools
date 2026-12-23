@@ -258,6 +258,18 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   iPadOS's watchdog: in Apple's restore system there is none. A second
   Ctrl-C during it cancels the resize: iPadOS is put back at the size it
   had, and the device restarts.
+- Edge is what the installer picks wherever nothing else was asked for
+  (Stable only for a system that has nothing newer), and "Choose a system"
+  has Omarchy A's Edge selected even when the list of systems comes in
+  after the screen opened. On the Fire TV Stick: a stick whose eMMC Linux
+  can't see stops with "The stick's storage doesn't answer: Linux finds no
+  eMMC on it." instead of a bare read error. `orchard install --disk` on a
+  stick that still runs the install system of an earlier attempt goes on
+  with it (the disk is added there) instead of failing after 30 s, and the
+  terminal no longer says "Linux is running" for it. "Linux is running" on
+  the stick says to unplug it and plug it back in. A disk install that fails
+  says "Nothing on the Fire TV Stick was changed." instead of naming a
+  backup it never made.
 
 ## [0.4.21] - 2026-12-18
 
