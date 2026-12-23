@@ -537,6 +537,19 @@ pub fn download_link(device: &Device) -> String {
     format!("Installing on a {}?", model_word(device.model))
 }
 
+/// The Found screen's text under "Linux is running": how a device running
+/// Linux gets back to where an install starts. A board started from its
+/// boot ROM's download mode has no normal start: it is unplugged and
+/// plugged back in.
+pub fn linux_running_text(model: Model) -> String {
+    let word = model_word(model);
+    if model.download_mode() {
+        format!("To install again, unplug your {word} and plug it back in.")
+    } else {
+        format!("To install again, shut down Linux and start your {word} normally.")
+    }
+}
+
 /// 5.23's title: "Put your Fire TV Stick in download mode".
 pub fn download_title(device: &Device) -> String {
     format!("Put your {} in download mode", model_word(device.model))
@@ -555,11 +568,14 @@ pub fn download_notice(model: Model) -> Option<(&'static str, &'static str)> {
 
 /// 3.9's text under "… couldn't be installed", by what the failed install
 /// did to the device. A device whose own system the install erases
-/// ([`Device::whole_device`]): `untouched`, nothing was written; else its
-/// backup is on this computer. Every other device: its own system and data
-/// weren't touched (the install writes only outside them).
-pub fn install_failed_text(device: Option<&Device>, untouched: bool) -> String {
+/// ([`Device::whole_device`]): installing into a disk file (`disk`), which
+/// makes no backup and writes nothing to it, nothing on it was changed;
+/// `untouched`, nothing was written; else its backup is on this computer.
+/// Every other device: its own system and data weren't touched (the
+/// install writes only outside them).
+pub fn install_failed_text(device: Option<&Device>, untouched: bool, disk: bool) -> String {
     match device.filter(|d| d.whole_device) {
+        Some(d) if disk => format!("Nothing on the {} was changed.", model_word(d.model)),
         Some(d) if untouched => format!("Nothing was written to the {}.", model_word(d.model)),
         Some(d) => format!(
             "Something went wrong while writing it. The backup of the {} is on this computer.",
@@ -1203,6 +1219,9 @@ pub struct Flow {
     pub disk_exists: Option<String>,
     /// An install into a disk file: the file it goes into.
     pub disk_file: Option<String>,
+    /// This run installs into a disk file (`--disk`), from its start (3.9's
+    /// text: nothing on the device is written).
+    pub disk_install: bool,
     /// The installed system said it is ready (the end screen's title).
     pub system_ready: bool,
     /// The device's name for plain ssh, once the install wrote it; the
@@ -1744,7 +1763,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".

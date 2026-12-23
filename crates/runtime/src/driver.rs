@@ -862,6 +862,8 @@ impl<O: Observer> Driver<O> {
         // The iPad's copy of a split's record is read whenever it is found
         // running iPadOS (split_check); the launcher's flow ignores it.
         start.split_checks = true;
+        // An install into a disk file: nothing on the device is written.
+        start.disk_install = self.executor.disk_file().is_some();
         let mut flow = self.feed(start, Event::Started);
         // Linux: the user's account can't reach the device until the udev rule is in.
         if usb_access::needed() {

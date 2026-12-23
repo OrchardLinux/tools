@@ -440,7 +440,7 @@ fn found_stop(out: &mut Out, device: &orchard_flow::Device, mode: UsbMode, view:
         Then::LinuxRunning => {
             out.event(json!({"event": "needs", "action": "shut-down-linux", "device": device.name}));
             out.heading("Linux is running", None);
-            out.sub(orchard_flow::for_device("To install again, shut down Linux and start your iPad normally."));
+            out.sub(orchard_flow::linux_running_text(device.model));
         }
         _ => {
             let steps = orchard_flow::restart_steps(device.sequence);
@@ -3734,7 +3734,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     let limit = (args.wait != 0).then(|| Duration::from_secs(args.wait));
                     wait_for_ios(&rx, &phone.id, limit).say(&mut out);
                 } else {
-                    out.sub(orchard_flow::install_failed_text(flow.state.device(), flow.install_untouched));
+                    out.sub(orchard_flow::install_failed_text(flow.state.device(), flow.install_untouched, flow.disk_install));
                     out.muted(&why);
                 }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);

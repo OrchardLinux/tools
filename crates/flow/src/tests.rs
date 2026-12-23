@@ -3805,7 +3805,7 @@ fn a_stick_refused_before_anything_is_written_says_so_and_goes_to_download_mode_
     assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
     assert!(flow.install_untouched);
     assert_eq!(flow.install_problem.as_deref(), Some("No known Amazon update matches this Fire TV Stick yet."));
-    assert_eq!(install_failed_text(flow.state.device(), flow.install_untouched), "Nothing was written to the Fire TV Stick.");
+    assert_eq!(install_failed_text(flow.state.device(), flow.install_untouched, false), "Nothing was written to the Fire TV Stick.");
     // The same on the account form, where the check runs.
     let mut form = with_tank();
     form.state = State::CreateAccount { device: tank_seen(), account: Account::default(), env: None, erase_approved: false, slow: false };
@@ -3825,15 +3825,38 @@ fn a_stick_that_failed_while_writing_says_its_backup_is_here() {
     let (flow, _) = step(App::Installer, flow, Event::InstallRefused("/dev/mmcblk0 reads back differently at 0x100000".into()));
     assert!(matches!(flow.state, State::InstallFailed { .. }) && !flow.install_untouched);
     assert_eq!(
-        install_failed_text(flow.state.device(), flow.install_untouched),
+        install_failed_text(flow.state.device(), flow.install_untouched, false),
         "Something went wrong while writing it. The backup of the stick is on this computer."
     );
     // Every other device: as before, its own system untouched (in the
     // words of the device on the cable, a global other tests change).
     let kept = |text: String| text.starts_with("Something went wrong while writing it. ") && text.ends_with(" and your data weren't touched.");
-    assert!(kept(install_failed_text(None, false)));
+    assert!(kept(install_failed_text(None, false, false)));
     let ipad = Device { whole_device: false, model: Model::IpadHome, ..tank_seen() };
-    assert!(kept(install_failed_text(Some(&ipad), true)), "untouched is a whole device's word only");
+    assert!(kept(install_failed_text(Some(&ipad), true, false)), "untouched is a whole device's word only");
+}
+
+#[test]
+fn a_disk_install_that_failed_says_nothing_on_the_stick_was_changed() {
+    // An install into a disk file makes no backup and writes nothing to
+    // the stick, untouched or not.
+    for untouched in [false, true] {
+        assert_eq!(install_failed_text(Some(&tank_seen()), untouched, true), "Nothing on the Fire TV Stick was changed.");
+    }
+    // The eMMC's texts stay as they are.
+    assert_eq!(install_failed_text(Some(&tank_seen()), true, false), "Nothing was written to the Fire TV Stick.");
+    assert_eq!(install_failed_text(Some(&tank_seen()), false, false), "Something went wrong while writing it. The backup of the stick is on this computer.");
+    // The iPad's too, a disk file or not.
+    let kept = |text: String| text.starts_with("Something went wrong while writing it. ") && text.ends_with(" and your data weren't touched.");
+    let ipad = Device { whole_device: false, model: Model::IpadHome, ..tank_seen() };
+    assert!(kept(install_failed_text(Some(&ipad), false, true)));
+    assert!(kept(install_failed_text(None, false, true)));
+}
+
+#[test]
+fn linux_running_says_how_the_device_gets_back() {
+    assert_eq!(linux_running_text(Model::FireTvStick), "To install again, unplug your Fire TV Stick and plug it back in.");
+    assert_eq!(linux_running_text(Model::IpadHome), "To install again, shut down Linux and start your iPad normally.");
 }
 
 #[test]
