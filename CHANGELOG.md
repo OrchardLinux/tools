@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard run` compresses the firmware it adds to a RAM payload. A payload
+  that grew too large was refused by iBoot on the ibss route, and the
+  device started iOS instead: a J317's with its camera firmware, 39 MiB.
 - iPhone 8, 8 Plus and X: the ibss route no longer ends in iOS again about
   20 seconds after the exploit. Apple's iBSS could take the start for one
   after an abnormal reset and restart the phone before it came up on USB;
