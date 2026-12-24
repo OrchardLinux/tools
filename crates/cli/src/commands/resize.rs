@@ -173,16 +173,34 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if route == "amethyst" {
         return amethyst(&executor, &app, args, &global.selector(None), &say, started);
     }
-    // Chosen here for a device that may still run iOS: the person gets the
-    // time to put it into DFU mode, as on the ramdisk route.
-    let wait = match named {
-        None if args.wait == 0 && !listed.iter().any(|d| d.mode == Mode::Dfu) => {
+    // No device in DFU mode yet and one runs iOS: the ramdisk route's own
+    // step. Enter restarts it into recovery mode, from where DFU mode is
+    // entered; DFU mode by hand right away is taken as well. The restart
+    // follows a key press, never by itself.
+    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
+    let running = match listed.iter().any(|d| d.mode == Mode::Dfu) {
+        true => None,
+        false => orchard_runtime::usbmux::devices(socket).ok().and_then(|all| all.into_iter().find(|d| d.usb)).map(|d| d.udid),
+    };
+    let mut recovery = None;
+    let wait = match (running, args.wait) {
+        (Some(udid), 0) if std::io::stdin().is_terminal() => {
+            say("Press Enter to restart it into recovery mode, then put it into DFU mode from there. Or put it into DFU mode now");
+            recovery = Some(enter_recovery_on_enter(udid, socket.to_owned()));
+            600
+        }
+        (Some(_), 0) => {
             say("Put it into DFU mode now");
             600
         }
-        _ => args.wait,
+        (_, wait) => wait,
     };
-    let found = super::run::find(global, Duration::from_secs(wait))?;
+    let found = super::run::find(global, Duration::from_secs(wait));
+    if let Some((stop, waiting)) = recovery.take() {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = waiting.join();
+    }
+    let found = found?;
     // DFU mode names its board: one whose system takes all of it is refused
     // before the session starts.
     if let Some(said) = orchard_runtime::identify(&catalog, &found).and_then(|seen| whole_device_refusal(std::slice::from_ref(&seen.device), system())) {
