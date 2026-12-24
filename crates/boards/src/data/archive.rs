@@ -72,6 +72,17 @@ impl<S: Source> Archive<S> {
             .ok_or_else(|| Error::new(Code::NotFound, "not in the archive").context(name))
     }
 
+    /// A member's entry and where its (compressed) data starts in the
+    /// archive, for a reader that takes the member's bytes itself.
+    pub fn member(&mut self, name: &str) -> Result<(Entry, u64)> {
+        self.locate(name)
+    }
+
+    /// The archive's bytes.
+    pub fn source(&mut self) -> &mut S {
+        &mut self.source
+    }
+
     /// Reads a whole member into memory, refusing members larger than `limit`.
     pub fn read(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
         if self.entry(name)?.size > limit {

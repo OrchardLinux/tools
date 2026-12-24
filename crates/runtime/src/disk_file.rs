@@ -290,6 +290,14 @@ impl Boot {
     }
 }
 
+/// The system's boot splash beside the entry's kernel (`/TOKEN/VERSION/splash`,
+/// orchard's boot contract), if the entry has one.
+pub fn entry_splash(path: &Path, entry: &Entry) -> orchard_cache::Result<Option<Vec<u8>>> {
+    let dir = entry.linux.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let splash = if dir.is_empty() { "splash".to_owned() } else { format!("{dir}/splash") };
+    with_boot(path, |volume| volume.file(&splash).map_err(|e| invalid(path, e.0)))
+}
+
 /// The files an entry names, read from the disk file's boot partition:
 /// (kernel, the initrds one after another, the device tree).
 pub fn entry_files(path: &Path, entry: &Entry) -> orchard_cache::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {

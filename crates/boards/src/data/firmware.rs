@@ -5,6 +5,8 @@ use super::archive::Archive;
 use super::disk_image::DiskImage;
 use super::encrypted_image::Encrypted;
 use super::hfs;
+use super::samsung::FusFile;
+use super::samsung_member::{self, Cached, Place};
 use crate::catalog::{Board, Catalog, Input, Ipsw, Kind, Location, PublicKey, Recipe};
 use orchard_cache::http::Http;
 use orchard_cache::source::{FileSource, Paged, Slice, Source};
@@ -93,6 +95,8 @@ pub struct Inputs<'a> {
     recipe: &'a Recipe,
     /// Opened firmwares by URL.
     firmware: HashMap<String, Firmware>,
+    /// The recipe's Samsung firmware, once opened.
+    samsung: Option<Archive<Cached<FusFile>>>,
 }
 
 /// An input's bytes, and whether they came from the cache.
@@ -108,7 +112,35 @@ impl<'a> Inputs<'a> {
             board,
             recipe,
             firmware: HashMap::new(),
+            samsung: None,
         }
+    }
+
+    /// An input of a Samsung recipe, read from Samsung's server.
+    fn samsung(&mut self, member: &str, place: &Place, limit: u64) -> Result<Vec<u8>> {
+        let wanted: u64 = place.ranges.iter().map(|r| r.1).sum();
+        if wanted > limit {
+            return Err(Error::new(
+                Code::TooLarge,
+                "the file exceeds the size limit",
+            ));
+        }
+        if self.samsung.is_none() {
+            let pin = self.recipe.samsung.as_ref().ok_or_else(|| {
+                Error::new(
+                    Code::Format,
+                    "a Samsung file in a recipe without a Samsung firmware",
+                )
+            })?;
+            let file = FusFile::open(self.store, pin, TIMEOUT)?;
+            // Decoding from a place reads its stretch once; a few pages are
+            // kept for the next file near it.
+            self.samsung = Some(Archive::open(Cached::new(file, 64))?);
+        }
+        let archive = self.samsung.as_mut().expect("just opened");
+        let (entry, start) = archive.member(member)?;
+        let mut bytes = Slice::new(archive.source(), start, entry.compressed_size)?;
+        samsung_member::read(&mut bytes, place).context(member)
     }
 
     /// An input's bytes when the cache has them whole, without fetching.
@@ -226,7 +258,21 @@ impl<'a> Inputs<'a> {
             });
         }
         let board = self.board;
-        let bytes = self.firmware(ipsw)?.input(name, input, board, limit)?;
+        let bytes = match &input.location {
+            Location::Samsung { member, place, .. } => {
+                let bytes = self.samsung(member, place, limit).context(name)?;
+                let actual = sha256(&bytes);
+                if Some(&actual) != input.sha256.as_ref() {
+                    return Err(Error::new(
+                        Code::Format,
+                        format!("SHA-256 is {actual}, the recipe pins {:?}", input.sha256),
+                    )
+                    .context(name));
+                }
+                bytes
+            }
+            _ => self.firmware(ipsw)?.input(name, input, board, limit)?,
+        };
         self.store.put(&key, &bytes)?;
         Ok(Fetched {
             bytes,
@@ -370,6 +416,12 @@ impl Firmware {
         let bytes = match &input.location {
             Location::Member(member) | Location::MemberOf { member, .. } => {
                 self.member(member, limit)?
+            }
+            Location::Samsung { .. } => {
+                return Err(Error::new(
+                    Code::InvalidInput,
+                    "a Samsung firmware's file is not in a restore image",
+                ))
             }
             Location::System(path) | Location::SystemRange { path, .. } => {
                 let class = self

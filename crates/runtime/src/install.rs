@@ -92,7 +92,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None }.run(rx));
     tx
 }
 
@@ -144,6 +144,20 @@ struct Worker {
     /// ([`crate::mediatek_emmc`]): no plan, no stream; the receiver's session
     /// only says which device it is.
     emmc: bool,
+    /// A board whose table stays as its maker made it (`install.toml`, a
+    /// phone): the partitions the system takes there, and the kernel
+    /// arguments its bootloader passes on as they are (lk2nd's extlinux).
+    in_place: Option<InPlace>,
+}
+
+/// An install into partitions that stay (`install.toml`).
+#[derive(Clone)]
+struct InPlace {
+    data: orchard_boards::catalog::InstallData,
+    /// The board's own kernel arguments (android-boot.toml's `cmdline`),
+    /// which the RAM boot adds to the image: an installed system's entry
+    /// carries them, since nothing adds them there.
+    cmdline: Option<String>,
 }
 
 #[derive(Clone)]
@@ -154,6 +168,10 @@ enum Interrupted {
 
 /// The receiver's feature for a plan with `erase` (orchard docs/install-protocol.md).
 const ERASE: &str = "erase";
+/// The receiver's feature for a plan whose partitions stay where they are.
+const IN_PLACE: &str = "in-place";
+/// Why an install into partitions that stay stops on a receiver without it.
+const IN_PLACE_UNSUPPORTED: &str = "This system's install tools can't install into the partitions this device keeps. Nothing was changed; a newer release of the system can.";
 /// Why a whole-disk install stops on an install system without `erase`.
 const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
 
@@ -230,6 +248,41 @@ pub fn emmc_layout(bytes: u64) -> Layout {
         snapshot: None,
         outside: Vec::new(),
         outside_bytes: bytes,
+    }
+}
+
+/// The flow's view of a disk whose table stays: the partitions the system
+/// takes are what it erases and gets; every other one stays as it is, as
+/// iPadOS does on an iPad.
+pub fn in_place_layout(
+    gpt: &Gpt,
+    root: &install_plan::Partition,
+    boot: Option<&install_plan::Partition>,
+) -> Layout {
+    let ours: Vec<&install_plan::Partition> = std::iter::once(root).chain(boot).collect();
+    let bytes = |blocks: u64| blocks * gpt.disk.sector;
+    let gb = |blocks: u64| (bytes(blocks) as f64 / 1e9).round() as u32;
+    let kept: u64 = gpt
+        .partitions
+        .iter()
+        .filter(|p| !ours.iter().any(|o| o.number == p.number))
+        .map(|p| p.blocks)
+        .sum();
+    Layout {
+        total_gb: (gpt.disk.bytes as f64 / 1e9).round() as u32,
+        ipados_gb: gb(kept),
+        ipados_used_gb: 0,
+        ipados_floor_gb: 0,
+        snapshot: None,
+        outside: ours
+            .iter()
+            .map(|p| Partition {
+                name: p.name.clone(),
+                filesystem: p.fs.clone().unwrap_or_else(|| "unknown".into()),
+                gb: gb(p.blocks),
+            })
+            .collect(),
+        outside_bytes: ours.iter().map(|p| bytes(p.blocks)).sum(),
     }
 }
 
@@ -748,6 +801,44 @@ impl Worker {
         let mut gpt = Gpt::from_inspect(&value)?;
         check_disk_file(&gpt, self.disk_file())?;
         self.erase.clear();
+        // A phone whose table stays: the system takes the partitions its
+        // board data names, in place (not a disk file, which is Orchard's own).
+        self.in_place = None;
+        if self.disk.is_none() {
+            if let Some(found) = self.in_place_data()? {
+                if !self
+                    .session()?
+                    .info()?
+                    .features
+                    .iter()
+                    .any(|f| f == IN_PLACE)
+                {
+                    return Err(Fail::Other(Error::new(
+                        Code::Unsupported,
+                        IN_PLACE_UNSUPPORTED,
+                    )));
+                }
+                let (root, boot) = install_plan::in_place_parts(&gpt, &found.data)?;
+                let layout = in_place_layout(&gpt, &root, boot.as_ref());
+                eprintln!(
+                    "{} install: {}; the system takes {} (partition {}){}, the table stays",
+                    stamp(),
+                    describe_disk(&gpt, &layout),
+                    root.name,
+                    root.number,
+                    boot.as_ref()
+                        .map(|b| format!(
+                            " and {} (partition {}) for its boot files",
+                            b.name, b.number
+                        ))
+                        .unwrap_or_default()
+                );
+                self.in_place = Some(found);
+                self.gpt = Some(gpt);
+                self.send(Event::EnvReady { layout });
+                return Ok(());
+            }
+        }
         // iPadOS erased: the flow sees the whole disk as room, and the plan
         // names what goes. Only a receiver that can carry that out gets it;
         // an older one would refuse the plan after the account is typed.
@@ -764,6 +855,25 @@ impl Worker {
         self.gpt = Some(gpt);
         self.send(Event::EnvReady { layout });
         Ok(())
+    }
+
+    /// The board's `install.toml`, if its table stays, with its own kernel
+    /// arguments.
+    fn in_place_data(&self) -> std::result::Result<Option<InPlace>, Fail> {
+        let Some(device) = self.device.as_ref() else {
+            return Ok(None);
+        };
+        let catalog = orchard_boards::catalog::Catalog::open(&self.executor.data()?)?;
+        let board = catalog.board(&device.board)?;
+        let Some(data) = board.install_data()? else {
+            return Ok(None);
+        };
+        let cmdline = board
+            .android_boot()
+            .ok()
+            .map(|a| a.cmdline)
+            .filter(|c| !c.trim().is_empty());
+        Ok(Some(InPlace { data, cmdline }))
     }
 
     /// Ahead of Install, while the account is typed: the downloads and the
@@ -791,7 +901,7 @@ impl Worker {
         let mixin_sha = sha256(&mixin);
         let map = std::fs::read(self.executor.download(&release.root_map)?).map_err(|e| Fail::Other(e.into()))?;
         let devicetree = self.executor.devicetree(&device.board)?;
-        let mut plan = build_plan(&release, &gpt, &devicetree, &map, &platform.layer, (mixin.len() as u64, &mixin_sha))?;
+        let mut plan = build_plan(&release, &gpt, &devicetree, &map, &platform.layer, (mixin.len() as u64, &mixin_sha), self.in_place.as_ref())?;
         if !self.erase.is_empty() {
             plan["erase"] = json!(self.erase);
         }
@@ -1033,9 +1143,8 @@ fn build_plan(
     map: &[u8],
     layer: &crate::release::Receipt,
     (firmware_bytes, firmware_sha): (u64, &str),
+    in_place: Option<&InPlace>,
 ) -> Result<Value> {
-    // The least root the release states (its minimum_bytes), or 10 GB in all.
-    let target = install_plan::choose(gpt, release.root_floor())?;
     let map: Value = serde_json::from_slice(map).map_err(|_| Error::new(Code::Format, "the root map is not JSON"))?;
     let image = json!({
         "bytes": release.root.bytes,
@@ -1051,7 +1160,7 @@ fn build_plan(
         "expanded_bytes": layer.expanded_bytes,
     });
     let firmware = json!({"path": format!("{STAGING}/{FIRMWARE}"), "bytes": firmware_bytes, "sha256": firmware_sha});
-    let entry = install_plan::entry(&release.name, release.cmdline.as_deref(), &format!("{devicetree}.dtb"));
+    let mut entry = install_plan::entry(&release.name, release.cmdline.as_deref(), &format!("{devicetree}.dtb"));
     let account = release.account.clone().map(|mut a| {
         a["ssh_keys"] = json!([]);
         a
@@ -1061,6 +1170,15 @@ fn build_plan(
         layer_expanded: layer.expanded_bytes.unwrap_or(0),
         minimum_bytes: release.root_floor(),
     };
+    if let Some(in_place) = in_place {
+        if let Some(cmdline) = &in_place.cmdline {
+            let options = entry["options"].as_str().unwrap_or_default().to_owned();
+            entry["options"] = json!(format!("{options} {}", cmdline.trim()));
+        }
+        return install_plan::in_place_plan(gpt, &in_place.data, sizes, image, layer_json, entry, Some(firmware), account, &mut uuid4);
+    }
+    // The least root the release states (its minimum_bytes), or 10 GB in all.
+    let target = install_plan::choose(gpt, release.root_floor())?;
     install_plan::plan(gpt, &target, sizes, image, layer_json, entry, Some(firmware), account, &mut uuid4)
 }
 
@@ -1326,6 +1444,7 @@ mod tests {
             done: Arc::new(AtomicBool::new(done)),
             unit_files: None,
             emmc: false,
+            in_place: None,
         };
         (worker, rx, cache)
     }
@@ -1404,6 +1523,38 @@ mod tests {
         let names: Vec<&str> = layout.outside.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["BOOT", "omarchy-a"]);
         assert_eq!(layout.outside[1].filesystem, "ext4");
+    }
+
+    /// A phone whose table stays (the Galaxy S5): the system's partitions
+    /// are what it erases and gets; Samsung's stay as iPadOS's would.
+    #[test]
+    fn a_table_that_stays_shows_the_partitions_the_system_takes() {
+        const BASIC: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+        let gpt = Gpt::from_inspect(&json!({
+            "disk": {"path": "/dev/mmcblk0", "sector": 512, "bytes": 15_758_000_128u64, "table_sha256": "t"},
+            "partitions": [
+                {"number": 1, "start": 8192, "blocks": 131_072, "name": "apnhlos", "type": BASIC, "partuuid": "a", "fs": null, "fs_uuid": null, "label": null},
+                {"number": 24, "start": 7_000_000, "blocks": 409_600, "name": "cache", "type": BASIC, "partuuid": "c", "fs": "ext4", "fs_uuid": "u1", "label": null},
+                {"number": 26, "start": 7_500_000, "blocks": 24_727_520, "name": "userdata", "type": BASIC, "partuuid": "d", "fs": "ext4", "fs_uuid": "u2", "label": null}
+            ],
+            "free": []
+        }))
+        .unwrap();
+        let data = orchard_boards::catalog::InstallData {
+            schema: 1,
+            root: "userdata".into(),
+            boot: Some("cache".into()),
+            boot_fs: Some("ext2".into()),
+            loader: Some("extlinux".into()),
+            source: "test".into(),
+        };
+        let (root, boot) = install_plan::in_place_parts(&gpt, &data).unwrap();
+        let layout = in_place_layout(&gpt, &root, boot.as_ref());
+        let names: Vec<&str> = layout.outside.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["userdata", "cache"]);
+        assert_eq!((layout.total_gb, layout.ipados_gb), (16, 0));
+        assert_eq!(layout.outside_bytes, (24_727_520 + 409_600) * 512);
+        assert!(layout.has_room(&orchard_flow::Space::of(Some(8_000_000_000), None)));
     }
 
     /// A disk whose APFS container was deleted by hand: nothing is iPadOS's,

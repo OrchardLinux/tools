@@ -11,7 +11,7 @@ use crate::args::Global;
 use crate::commands::build::{self, BuildArgs};
 use crate::commands::install::BootFlags;
 use crate::output::{self, Output, Report};
-use orchard_boards::catalog::{Catalog, Kind};
+use orchard_boards::catalog::{Board, Catalog, Kind};
 use orchard_boards::data::firmware::Inputs;
 use orchard_boards::{pack, peripheral};
 use orchard_cache::store::Store;
@@ -123,9 +123,13 @@ pub struct Args {
     /// to be in pwned DFU mode first and is not ends the run at once (status 5)
     #[arg(long)]
     no_wait: bool,
-    /// Seconds to wait for the device in DFU mode
+    /// Seconds to wait for the device in DFU mode (or a Galaxy in download mode)
     #[arg(long, default_value = "0")]
     wait: u64,
+    /// Approve putting lk2nd into a Galaxy's boot partition from Samsung's
+    /// download mode without asking (Android no longer starts)
+    #[arg(long)]
+    yes: bool,
     /// Total seconds for device work, after the files have been prepared
     #[arg(long, default_value = "300", value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -299,8 +303,67 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 
     // MediaTek's boot ROM in download mode: the mediatek-brom route, which
     // starts Linux with the board's own preloader, no DFU round.
-    if let Some(rom) = mediatek_rom_within(global, Duration::from_secs(args.wait))? {
-        return run_mediatek(args, &catalog, &store, rom, file_at, started, &say);
+    // A phone waiting in lk2nd's fastboot: the lk2nd route, from RAM. It is
+    // there already when it is, so the boot ROM's wait is only for no phone.
+    // With both on USB, the board --device names says which: a MediaTek
+    // chip's boot ROM data, or the board's Android boot image data.
+    // A Galaxy in Samsung's download mode gets lk2nd first (approved), and
+    // one the named board says needs it is waited for there.
+    let phone = super::samsung::fastboot_or_put(
+        global,
+        &catalog,
+        &store,
+        args.build.board().ok().flatten().as_deref(),
+        args.yes,
+        Duration::from_secs(args.wait),
+        &say,
+    )?;
+    let rom = match phone {
+        Some(_) => mediatek_rom_now(global)?,
+        None => mediatek_rom_within(global, Duration::from_secs(args.wait))?,
+    };
+    let route = match (&rom, &phone) {
+        (Some(_), Some(_)) => match args
+            .build
+            .board()?
+            .map(|name| catalog.board(&name))
+            .transpose()?
+        {
+            Some(board) if catalog.board_chip(&board)?.brom.is_some() => Some("mediatek-brom"),
+            Some(board) if board.android_boot().is_ok() => Some("lk2nd"),
+            _ => {
+                return Err(Error::new(
+                    Code::Ambiguous,
+                    "a device in MediaTek's download mode and a phone in fastboot are both connected",
+                )
+                .hint(orchard_device::select::NAME_ONE))
+            }
+        },
+        (Some(_), None) => Some("mediatek-brom"),
+        (None, Some(_)) => Some("lk2nd"),
+        (None, None) => None,
+    };
+    match route {
+        Some("lk2nd") => {
+            let phone = phone.expect("a phone");
+            return run_zimage(
+                args, &catalog, &store, phone, "lk2nd", file_at, started, &say,
+            );
+        }
+        Some(_) => {
+            let rom = rom.expect("a boot ROM");
+            return run_zimage(
+                args,
+                &catalog,
+                &store,
+                rom,
+                "mediatek-brom",
+                file_at,
+                started,
+                &say,
+            );
+        }
+        None => {}
     }
 
     // A device waiting in m1n1's proxy already: what is to boot goes
@@ -479,58 +542,9 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     };
 
     // Optionally append board firmware as a second initramfs archive.
-    // The temporary directory is removed as soon as its files are packed.
     if wanted.as_ref().is_some_and(|w| w.firmware) {
-        say("Preparing the board's peripheral firmware");
-        let recipe = board.recipe(Kind::Peripheral)?;
-        let plan = peripheral::Plan::new(&recipe)?;
-        if !plan.unsupported.is_empty() {
-            let missing = plan
-                .unsupported
-                .iter()
-                .map(|(destination, step)| format!("{step} ({destination})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(Error::new(
-                Code::Unsupported,
-                format!("unsupported peripheral firmware steps: {missing}"),
-            ));
-        }
-        for destination in &plan.pending {
-            say(&format!(
-                "Firmware recipe marks {destination} as pending; skipping it"
-            ));
-        }
-        // Made once per recipe: the archive of its files is kept in the
-        // cache by what it was made from, and taken as it is next time.
-        let made = firmware_origin(&board.name, &recipe);
-        let layer = match store.get(&made)? {
-            Some(layer) => layer,
-            None => {
-                let temporary = tempfile::tempdir()?;
-                let written = plan.build(&mut Inputs::new(&store, &board, &recipe), temporary.path())?;
-                let files = written
-                    .iter()
-                    .map(|file| {
-                        Ok((
-                            file.destination.as_str(),
-                            read(&temporary.path().join(&file.destination))?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let files: Vec<_> = files
-                    .iter()
-                    .map(|(path, data)| cpio::File { path, data })
-                    .collect();
-                let layer = cpio::write(&files)?;
-                store.put(&made, &layer)?;
-                layer
-            }
-        };
-        initramfs.resize(initramfs.len().next_multiple_of(4), 0);
-        initramfs.extend_from_slice(&layer);
+        append_firmware(&store, &board, &mut initramfs, &say)?;
     }
-
 
     // What m1n1 is to boot goes behind it where the route's upload takes
     // that much, else through its proxy once it runs.
@@ -740,6 +754,69 @@ fn elsewhere(devices: &[Device]) -> bool {
     devices.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some()))
 }
 
+/// Append the board's peripheral firmware (its firmware recipe: from
+/// Apple's restore image or Samsung's firmware server) to INITRAMFS as a
+/// second cpio archive. The archive is made once per recipe and kept in the
+/// cache by what it was made from; the temporary directory goes as soon as
+/// its files are packed.
+fn append_firmware(
+    store: &Store,
+    board: &Board,
+    initramfs: &mut Vec<u8>,
+    say: &dyn Fn(&str),
+) -> Result<()> {
+    say("Preparing the board's peripheral firmware");
+    let recipe = board.recipe(Kind::Peripheral)?;
+    let plan = peripheral::Plan::new(&recipe)?;
+    if !plan.unsupported.is_empty() {
+        let missing = plan
+            .unsupported
+            .iter()
+            .map(|(destination, step)| format!("{step} ({destination})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::new(
+            Code::Unsupported,
+            format!("unsupported peripheral firmware steps: {missing}"),
+        ));
+    }
+    for destination in &plan.pending {
+        say(&format!(
+            "Firmware recipe marks {destination} as pending; skipping it"
+        ));
+    }
+    // Made once per recipe: the archive of its files is kept in the
+    // cache by what it was made from, and taken as it is next time.
+    let made = firmware_origin(&board.name, &recipe);
+    let layer = match store.get(&made)? {
+        Some(layer) => layer,
+        None => {
+            let temporary = tempfile::tempdir()?;
+            let written =
+                plan.build(&mut Inputs::new(store, board, &recipe), temporary.path())?;
+            let files = written
+                .iter()
+                .map(|file| {
+                    Ok((
+                        file.destination.as_str(),
+                        read(&temporary.path().join(&file.destination))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let files: Vec<_> = files
+                .iter()
+                .map(|(path, data)| cpio::File { path, data })
+                .collect();
+            let layer = cpio::write(&files)?;
+            store.put(&made, &layer)?;
+            layer
+        }
+    };
+    initramfs.resize(initramfs.len().next_multiple_of(4), 0);
+    initramfs.extend_from_slice(&layer);
+    Ok(())
+}
+
 /// The cache key of a board's peripheral firmware as `run` appends it: the
 /// board and everything the recipe says (its firmware, inputs with their
 /// hashes, outputs and steps). FORMAT changes when the way the files are
@@ -777,6 +854,20 @@ fn from_dfu(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str))
         .filter(|seen| !seen.device.board.is_empty())
         .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
     Ok((session, original, seen.device))
+}
+
+/// The one phone waiting in lk2nd's fastboot (of those the device flags
+/// leave; the person's choice of several), if there is one. Fastboot names
+/// no board unasked: the board flag is checked against what lk2nd reports.
+pub(crate) fn fastboot_phone(global: &Global) -> Result<Option<Device>> {
+    let devices = orchard_usb::list().map_err(usb::error)?;
+    let selector = Selector { board: None, ..global.selector(None) };
+    let phones: Vec<&Device> = devices.iter().filter(|d| d.mode == Mode::Fastboot && selector.matches(d)).collect();
+    match selector.choose(&phones)? {
+        Choice::One(i) => Ok(Some(phones[i].clone())),
+        Choice::Nothing => Ok(None),
+        Choice::Several(n) => Err(Error::new(Code::Ambiguous, format!("{n} phones are in fastboot")).hint(orchard_device::select::NAME_ONE)),
+    }
 }
 
 /// As [`mediatek_rom_now`], waiting up to `wait` while no device of either kind
@@ -817,15 +908,34 @@ fn mediatek_rom_now(global: &Global) -> Result<Option<Device>> {
 /// preloader from the maker's update file, then the kernel, its device
 /// tree and the initramfs.
 #[allow(clippy::too_many_arguments)]
-fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file_at: Option<PathBuf>, started: Instant, say: &dyn Fn(&str)) -> Result<Output> {
-    let name = args.build.board()?.ok_or_else(|| invalid("a MediaTek boot ROM doesn't tell which board it is on: name it with --device BOARD"))?;
-    let board = catalog.board(&name)?;
-    if catalog.board_chip(&board)?.brom.is_none() {
-        return Err(Error::new(Code::Unsupported, format!("{} is no MediaTek board the mediatek-brom route knows", board.name)));
-    }
-    say(&format!("{} at {}, {}", board.display_name, rom.location, match rom.mode { Mode::Preloader => "waiting in its preloader", _ => "in MediaTek's boot ROM" }));
+fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route: &str, file_at: Option<PathBuf>, started: Instant, say: &dyn Fn(&str)) -> Result<Output> {
+    let board = match route {
+        "lk2nd" => {
+            let unit = orchard_runtime::lk2nd::unit(&rom).ok_or_else(|| Error::new(Code::Unsupported, "the phone in fastboot doesn't answer as lk2nd (no lk2nd:compatible)"))?;
+            let found = catalog.board_reported(&unit.compatible)?;
+            if let Some(named) = args.build.board()? {
+                if named != found.name {
+                    return Err(invalid(&format!(
+                        "lk2nd reports {}, not {named}",
+                        found.name
+                    )));
+                }
+            }
+            say(&format!("{} at {}, in lk2nd's fastboot", found.display_name, rom.location));
+            found
+        }
+        _ => {
+            let name = args.build.board()?.ok_or_else(|| invalid("a MediaTek boot ROM doesn't tell which board it is on: name it with --device BOARD"))?;
+            let board = catalog.board(&name)?;
+            if catalog.board_chip(&board)?.brom.is_none() {
+                return Err(Error::new(Code::Unsupported, format!("{} is no MediaTek board the mediatek-brom route knows", board.name)));
+            }
+            say(&format!("{} at {}, {}", board.display_name, rom.location, match rom.mode { Mode::Preloader => "waiting in its preloader", _ => "in MediaTek's boot ROM" }));
+            board
+        }
+    };
     if args.bare || args.apple_ramdisk || args.m1n1.is_some() || args.proxy {
-        return Err(invalid("the mediatek-brom route starts a kernel: --bare, --apple-ramdisk, --m1n1 and --proxy are for Apple's routes"));
+        return Err(invalid(&format!("the {route} route starts a kernel: --bare, --apple-ramdisk, --m1n1 and --proxy are for Apple's routes")));
     }
     let file = match file_at {
         Some(path) => {
@@ -847,9 +957,10 @@ fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file
         _ => return Err(invalid("none of the device trees is named as the board's; give its --dtb alone")),
     };
     let mut initramfs = read(&wanted.initramfs)?;
-    // The board's firmware from its maker's update, as a second initramfs
-    // archive, as for Apple's boards.
-    if wanted.firmware {
+    // The board's firmware as a second initramfs archive, as for Apple's
+    // boards: from its maker's update on a MediaTek board, else by its
+    // firmware recipe (a Galaxy's, from Samsung's firmware server).
+    if wanted.firmware && route == "mediatek-brom" {
         let update = board.mediatek()?.firmware.ok_or_else(|| invalid("--firmware: the board's data names no firmware in its maker's update"))?;
         say("Preparing the board's peripheral firmware");
         let mut said = |line: &str| say(line);
@@ -857,6 +968,8 @@ fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file
         let files: Vec<_> = files.iter().map(|(path, data)| cpio::File { path, data }).collect();
         initramfs.resize(initramfs.len().next_multiple_of(4), 0);
         initramfs.extend_from_slice(&cpio::write(&files)?);
+    } else if wanted.firmware {
+        append_firmware(store, &board, &mut initramfs, say)?;
     }
 
     let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode), ..Default::default() };
@@ -864,7 +977,7 @@ fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file
     let device_started = Instant::now();
     let mut said = |line: &str| say(line);
     let linux = orchard_runtime::mediatek::Linux { kernel: &kernel, tree: &dtb, initramfs: &initramfs, bootargs: wanted.bootargs.as_deref() };
-    orchard_runtime::mediatek::boot(catalog, store, &board.name, &mut session, &linux, &mut said)?;
+    orchard_runtime::zimage::boot(route, catalog, store, &board.name, &mut session, &linux, &mut said)?;
     let reached = match args.no_wait {
         true => "The start has gone out; not waited for",
         false => {
@@ -877,7 +990,7 @@ fn run_mediatek(args: &Args, catalog: &Catalog, store: &Store, rom: Device, file
         reached,
         board: board.name,
         location: rom.location,
-        route: "mediatek-brom".to_owned(),
+        route: route.to_owned(),
         through_proxy: false,
         total_seconds: started.elapsed().as_secs_f64(),
         device_seconds: device_started.elapsed().as_secs_f64(),

@@ -10,6 +10,7 @@ pub mod access_dopamine;
 pub mod mediatek;
 pub mod mediatek_emmc;
 pub mod zimage;
+pub mod lk2nd;
 pub mod bench;
 pub mod busy;
 pub mod chain;
@@ -75,6 +76,8 @@ pub fn describe(catalog: &Catalog, board: &Board, ecid: &str) -> Device {
     let (model, sequence) = match board.maker.as_str() {
         // No buttons: it is started from download mode (Sequence::Cable).
         "amazon" if board.display_name.starts_with("Fire TV Stick") => (Model::FireTvStick, Sequence::Cable),
+        // Started from lk2nd's fastboot, which it reaches by itself.
+        "samsung" if board.display_name.starts_with("Galaxy") => (Model::Galaxy, Sequence::Cable),
         _ => layout(product),
     };
     Device {
@@ -276,6 +279,19 @@ pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
             }),
         };
         return Some(Seen { device, mode: UsbMode::PwnedDfu });
+    }
+    // A phone in lk2nd's fastboot names its board by device tree compatible
+    // and its unit by serial number, when asked.
+    if usb.mode == orchard_usb::Mode::Fastboot {
+        let unit = lk2nd::unit(usb)?;
+        let device = match catalog.board_reported(&unit.compatible) {
+            Ok(board) => describe(catalog, &board, &unit.id),
+            Err(_) => unknown(&unit.id, &format!("Unknown phone ({})", unit.compatible)),
+        };
+        return Some(Seen {
+            device,
+            mode: UsbMode::PwnedDfu,
+        });
     }
     let id = &usb.identity;
     let ecid = &ecid_key(id.ecid.as_deref()?);

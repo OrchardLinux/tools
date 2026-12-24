@@ -136,7 +136,7 @@ fn shadow(model: Model, left: f32, width: f32) -> Div {
         Model::IpadNoHome => "ipad-no-home",
         Model::IphoneHome => "iphone-home",
         Model::IphoneNoHome => "iphone-no-home",
-        Model::AppleTvRemote | Model::AppleTvCable | Model::FireTvStick => unreachable!("drawn without a body's shadow"),
+        Model::AppleTvRemote | Model::AppleTvCable | Model::FireTvStick | Model::Galaxy => unreachable!("drawn without a body's shadow"),
     };
     shadow_of(name, left, 16., width, 367.)
 }
@@ -218,7 +218,7 @@ pub fn screen_only(view: &DeviceView, seconds: f32) -> Div {
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x + 1., y + 16. + 1., w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (left, width) = match view.model {
         // No screen, no glyph: nothing to fade.
-        Model::AppleTvRemote | Model::AppleTvCable | Model::FireTvStick => return frame,
+        Model::AppleTvRemote | Model::AppleTvCable | Model::FireTvStick | Model::Galaxy => return frame,
         Model::IpadHome | Model::Ipod => {
             frame = frame.child(screen(15. + 17., 33., 226., 301., 1.));
             (15., 260.)
@@ -300,6 +300,8 @@ pub fn device_shaded(view: &DeviceView, seconds: f32, guide: Option<crate::guide
     };
     let screen = |x: f32, y: f32, w: f32, h: f32, r: f32| at(x, y, w, h).bg(p.screen).rounded(px(r)).border_1().border_color(p.screen_line);
     let (body_left, body_width) = match view.model {
+        // No drawing of it yet: the frame stays empty.
+        Model::Galaxy => return frame,
         // Opened for its way into download mode (5.23): the board.
         Model::FireTvStick => {
             let shadows = |d: Div, parts: &[(&str, f32, f32, f32, f32)]| {

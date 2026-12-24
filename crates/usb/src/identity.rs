@@ -6,6 +6,7 @@ const M1N1_PID: u16 = 0x316d;
 const LINUX_FOUNDATION_VID: u16 = 0x1d6b;
 const NETCHIP_VID: u16 = 0x0525;
 const MEDIATEK_VID: u16 = 0x0e8d;
+const SAMSUNG_VID: u16 = 0x04e8;
 
 /// What a device is running, as told by its USB ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -22,6 +23,10 @@ pub enum Mode {
     Brom,
     /// A MediaTek preloader waiting for a download tool.
     Preloader,
+    /// A phone's bootloader in fastboot mode (lk2nd on Qualcomm phones).
+    Fastboot,
+    /// A Samsung phone's download mode (Odin's protocol, [`crate::odin`]).
+    SamsungDownload,
 }
 
 impl Mode {
@@ -36,6 +41,8 @@ impl Mode {
             Mode::Linux => "linux",
             Mode::Brom => "brom",
             Mode::Preloader => "preloader",
+            Mode::Fastboot => "fastboot",
+            Mode::SamsungDownload => "samsung-download",
         }
     }
 
@@ -112,6 +119,11 @@ pub fn classify(vendor: u16, product: u16) -> Option<(Mode, Option<System>)> {
         (M1N1_VID, M1N1_PID) => Some((Mode::M1n1, None)),
         (MEDIATEK_VID, 0x0003) => Some((Mode::Brom, None)),
         (MEDIATEK_VID, 0x2000) => Some((Mode::Preloader, None)),
+        // Google's id, which CAF lk and lk2nd keep for fastboot.
+        (0x18d1, 0xd00d) => Some((Mode::Fastboot, None)),
+        // Samsung's download mode, as Heimdall finds it (BridgeManager.h,
+        // kPidGalaxyS2: the id download mode has kept since).
+        (SAMSUNG_VID, 0x685d) => Some((Mode::SamsungDownload, None)),
         (APPLE_VID, 0x4142) => orchard(System::Recovery),
         (APPLE_VID, 0x4144) => orchard(System::Ram),
         (APPLE_VID, 0x4145) => orchard(System::Installed),

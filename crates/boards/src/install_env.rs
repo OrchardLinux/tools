@@ -181,7 +181,9 @@ pub fn tool(install_tools: &[u8], name: &str) -> Result<Vec<u8>> {
 /// (`launch --disk`), appended to the entry's own initrd (orchard's stage
 /// 1): its hook `disk/run` (install-tools' `disk-root`), `orchard-disk-usb`
 /// and the device's ECID, by which the computer finds the device again.
-pub fn disk_add_on(install_tools: &[u8], ecid: u64) -> Result<Vec<u8>> {
+/// With `splash` (the entry's, on a route with no m1n1 to paint it), also
+/// `disk/splash`, which the hook paints.
+pub fn disk_add_on(install_tools: &[u8], ecid: u64, splash: Option<&[u8]>) -> Result<Vec<u8>> {
     let tar = gunzip(install_tools, "install-tools.tar.gz")?;
     let archive = tar::read(&tar).context("install-tools.tar.gz")?;
     let find = |name: &str| {
@@ -191,12 +193,16 @@ pub fn disk_add_on(install_tools: &[u8], ecid: u64) -> Result<Vec<u8>> {
     };
     let (hook, program) = (find("disk-root")?, find("orchard-disk-usb")?);
     let ecid = format!("{ecid:x}\n");
-    Ok(cpio::write_nodes(&[
+    let mut nodes = vec![
         Node::Directory { path: "disk", mode: 0o755 },
         Node::File { path: "disk/run", mode: 0o644, data: hook },
         Node::File { path: "disk/orchard-disk-usb", mode: 0o755, data: program },
         Node::File { path: "disk/ecid", mode: 0o644, data: ecid.as_bytes() },
-    ])?)
+    ];
+    if let Some(data) = splash {
+        nodes.push(Node::File { path: "disk/splash", mode: 0o644, data });
+    }
+    Ok(cpio::write_nodes(&nodes)?)
 }
 
 /// The device's peripheral firmware as the install takes it (orchard's
@@ -426,11 +432,14 @@ mod tests {
     #[test]
     fn the_disk_add_on_carries_the_hook_the_program_and_the_ecid() {
         let files: Vec<(&str, &[u8])> = vec![("disk-root", b"# hook\n"), ("orchard-disk-usb", b"P")];
-        let text = String::from_utf8_lossy(&disk_add_on(&targz(&files), 0x0011_2233_4455_6677).unwrap()).into_owned();
+        let text = String::from_utf8_lossy(&disk_add_on(&targz(&files), 0x0011_2233_4455_6677, None).unwrap()).into_owned();
         for name in ["disk/run", "disk/orchard-disk-usb", "disk/ecid", "11223344556677\n"] {
             assert!(text.contains(name), "{name}");
         }
-        let err = disk_add_on(&tools(true), 1).unwrap_err().to_string();
+        assert!(!text.contains("disk/splash"));
+        let with = String::from_utf8_lossy(&disk_add_on(&targz(&files), 1, Some(b"OSPL")).unwrap()).into_owned();
+        assert!(with.contains("disk/splash") && with.contains("OSPL"));
+        let err = disk_add_on(&tools(true), 1, None).unwrap_err().to_string();
         assert!(err.contains("disk-root") && err.contains("newer orchard"), "{err}");
     }
 

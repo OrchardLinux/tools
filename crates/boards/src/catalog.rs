@@ -89,6 +89,25 @@ pub struct Chip {
     /// A MediaTek chip's boot ROM, for the `mediatek-brom` route.
     #[serde(default)]
     pub brom: Option<Brom>,
+    /// lk2nd's build for the chip, for the `lk2nd` route: what goes into a
+    /// phone's boot partition where none is there yet.
+    #[serde(default)]
+    pub lk2nd: Option<Lk2nd>,
+}
+
+/// A pinned release of lk2nd for a chip (`[lk2nd]` in the chip file): one
+/// Android boot image every board on the chip takes, downloaded and checked
+/// against its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lk2nd {
+    /// lk2nd's release, such as `23.1`.
+    pub version: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Where the values come from.
+    pub source: String,
 }
 
 /// Addresses in a MediaTek chip's boot ROM and its RAM, from the ROM image
@@ -155,6 +174,52 @@ pub struct UpdateFile {
     pub offset: u64,
     pub bytes: u64,
     pub sha256: String,
+}
+
+/// The board's Android boot image data, for routes that start Linux as one
+/// (lk2nd's fastboot): `android-boot.toml` beside its device.toml.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AndroidBoot {
+    pub schema: u32,
+    /// Where the board's bootloader loads each part, as mkbootimg's base and offsets.
+    pub base: u32,
+    pub kernel_offset: u32,
+    pub ramdisk_offset: u32,
+    pub second_offset: u32,
+    pub tags_offset: u32,
+    pub page_size: u32,
+    /// Kernel arguments the board needs on every start, after the payload's own.
+    #[serde(default)]
+    pub cmdline: String,
+    /// Where the values come from.
+    pub source: String,
+}
+
+/// Where `orchard install` puts a system on a board whose partition table
+/// stays as its maker made it (a phone: Samsung's bootloader follows its
+/// PIT): `install.toml` beside its device.toml. The system takes partitions
+/// that are there, by their GPT names; nothing else of the table changes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallData {
+    pub schema: u32,
+    /// The partition the root goes into (ext4 from the release's image).
+    pub root: String,
+    /// The partition the boot files go into, formatted `boot_fs`; without
+    /// one they stay in the root's /boot.
+    #[serde(default)]
+    pub boot: Option<String>,
+    /// The boot partition's filesystem, as the board's bootloader reads it:
+    /// `ext2` (lk2nd).
+    #[serde(default)]
+    pub boot_fs: Option<String>,
+    /// What the board's bootloader reads besides the BLS entries:
+    /// `extlinux` (lk2nd), which boot-entries writes from them.
+    #[serde(default)]
+    pub loader: Option<String>,
+    /// Where the values come from.
+    pub source: String,
 }
 
 /// The board's own preloader: a member of its maker's update file, read
@@ -294,7 +359,12 @@ pub enum Kind {
 /// recipes, the files it makes from them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recipe {
+    /// The restore image. A Samsung recipe has none: this then holds its
+    /// firmware's version (`version`), file name (`build`) and size, no URL
+    /// and no hash, and `samsung` the pin.
     pub ipsw: Ipsw,
+    /// The pinned firmware on Samsung's server, for a Samsung recipe.
+    pub samsung: Option<crate::data::samsung::Pin>,
     pub inputs: BTreeMap<String, Input>,
     pub outputs: Vec<Output>,
     /// Published keys of the firmware's encrypted members, by member: the
@@ -377,6 +447,14 @@ pub enum Location {
     /// written for (the A12's GPU firmware from 17.1.1 for an iBoot from
     /// 18.7.10).
     MemberOf { member: String, restore: Ipsw },
+    /// A file of a Samsung firmware: in the system image of one of its
+    /// archive's deflated members, decoded from the pinned place.
+    Samsung {
+        member: String,
+        /// Its path in the system image, which the place stands for.
+        path: String,
+        place: crate::data::samsung_member::Place,
+    },
 }
 
 impl std::fmt::Display for Location {
@@ -398,6 +476,9 @@ impl std::fmt::Display for Location {
                     Some(ipsw) => write!(f, " in {} {}", ipsw.version, ipsw.build),
                     None => Ok(()),
                 }
+            }
+            Location::Samsung { member, path, .. } => {
+                write!(f, "system file {path} of {member}")
             }
             Location::Kernelcache { board, restore } => {
                 write!(f, "kernelcache")?;
@@ -576,6 +657,7 @@ impl BootData {
             inputs: firmware.inputs.clone(),
             outputs: Vec::new(),
             keys: firmware.keys.clone(),
+            samsung: None,
         })
     }
 }
@@ -750,6 +832,63 @@ impl Board {
         Ok(data)
     }
 
+    /// Where an install goes on a board whose table stays (`install.toml`),
+    /// or None for a board whose installer plans its own partitions.
+    pub fn install_data(&self) -> Result<Option<InstallData>> {
+        let path = self.dir.join("install.toml");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let data: InstallData = toml::from_str(&text)
+            .map_err(|e| Error::new(Code::Format, e.message().to_owned()))
+            .context(path.display())?;
+        if data.schema != 1 {
+            return Err(Error::new(
+                Code::Format,
+                format!("schema {} is newer than this orchard reads", data.schema),
+            )
+            .context(path.display()));
+        }
+        let bad = |what: String| Err(Error::new(Code::Format, what).context(path.display()));
+        match (data.boot.as_deref(), data.boot_fs.as_deref()) {
+            (Some(_), Some("ext2")) | (None, None) => {}
+            (Some(_), other) => return bad(format!("boot_fs {other:?} is not ext2")),
+            (None, Some(_)) => return bad("boot_fs without a boot partition".into()),
+        }
+        if !matches!(data.loader.as_deref(), None | Some("extlinux")) {
+            return bad(format!("loader {:?} is not extlinux", data.loader));
+        }
+        if data.boot.as_deref() == Some(data.root.as_str()) {
+            return bad("root and boot are the same partition".into());
+        }
+        Ok(Some(data))
+    }
+
+    /// The board's Android boot image data (`android-boot.toml`).
+    pub fn android_boot(&self) -> Result<AndroidBoot> {
+        let path = self.dir.join("android-boot.toml");
+        if !path.is_file() {
+            return Err(Error::new(
+                Code::NotFound,
+                "the board's data has no android-boot.toml for a fastboot route",
+            )
+            .context(&self.name));
+        }
+        let text = std::fs::read_to_string(&path).context(path.display())?;
+        let data: AndroidBoot = toml::from_str(&text)
+            .map_err(|e| Error::new(Code::Format, e.message().to_owned()))
+            .context(path.display())?;
+        if data.schema != 1 {
+            return Err(Error::new(
+                Code::Format,
+                format!("schema {} is newer than this orchard reads", data.schema),
+            )
+            .context(path.display()));
+        }
+        Ok(data)
+    }
+
     /// How an install writes the board's whole eMMC (`emmc.toml`); NotFound
     /// for a board without one.
     pub fn emmc(&self) -> Result<Emmc> {
@@ -782,7 +921,7 @@ impl Board {
                 let data = self.boot_data()?;
                 // Data that names the firmware and no chains: that firmware.
                 if let (true, Some(firmware)) = (data.chains.is_empty(), data.firmware.values().next()) {
-                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new(), keys: firmware.keys.clone() });
+                    return Ok(Recipe { ipsw: firmware.ipsw.clone(), inputs: firmware.inputs.clone(), outputs: Vec::new(), keys: firmware.keys.clone(), samsung: None });
                 }
                 let (_, chain) = data.sole_chain().or_else(|_| {
                     // For a plain look at the firmware, any chain's recipe does.
@@ -1083,7 +1222,9 @@ struct RecipeFile {
     /// Absent in a file means 0, which no version reads.
     #[serde(default)]
     schema: u32,
-    ipsw: Ipsw,
+    ipsw: Option<Ipsw>,
+    /// In place of `ipsw`: a firmware on Samsung's server.
+    samsung: Option<crate::data::samsung::Pin>,
     inputs: BTreeMap<String, InputFile>,
     #[serde(default)]
     outputs: Vec<OutputFile>,
@@ -1145,8 +1286,21 @@ impl OutputFile {
 
 #[derive(Deserialize)]
 struct InputFile {
-    ipsw: InputLocation,
+    ipsw: Option<InputLocation>,
+    samsung: Option<SamsungInputFile>,
     sha256: Option<String>,
+}
+
+/// Where a Samsung recipe's input is: a file of the system image in an
+/// archive member, and the place its bytes are decoded from.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SamsungInputFile {
+    member: String,
+    system: String,
+    bit: u64,
+    out: u64,
+    ranges: Vec<(u64, u64)>,
 }
 
 #[derive(Deserialize)]
@@ -1176,13 +1330,48 @@ fn peripheral_recipe(text: &str) -> Result<Recipe> {
 
 /// Turns one firmware input into its `(name, Input)`, used by both recipe kinds.
 fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> {
+    let ipsw = match (input.ipsw, input.samsung) {
+        (Some(ipsw), None) => ipsw,
+        (None, Some(samsung)) => {
+            // Its bytes are only known by their hash.
+            if input.sha256.is_none() || samsung.ranges.is_empty() {
+                return Err(Error::new(
+                    Code::Format,
+                    "a Samsung input needs its sha256 and its ranges",
+                )
+                .context(format!("input {name}")));
+            }
+            let location = Location::Samsung {
+                member: samsung.member,
+                path: samsung.system,
+                place: crate::data::samsung_member::Place {
+                    bit: samsung.bit,
+                    out: samsung.out,
+                    ranges: samsung.ranges,
+                },
+            };
+            return Ok((
+                name,
+                Input {
+                    location,
+                    sha256: input.sha256,
+                },
+            ));
+        }
+        _ => {
+            return Err(
+                Error::new(Code::Format, "needs exactly one of ipsw and samsung")
+                    .context(format!("input {name}")),
+            )
+        }
+    };
     let InputLocation {
         zip,
         rootfs,
         range,
         kernelcache,
         restore,
-    } = input.ipsw;
+    } = ipsw;
     let kernelcache = match kernelcache {
         None | Some(KernelcacheFile::Own(false)) => None,
         Some(KernelcacheFile::Own(true)) => Some(None),
@@ -1242,7 +1431,7 @@ fn convert_input((name, input): (String, InputFile)) -> Result<(String, Input)> 
 
 impl RecipeFile {
     fn into_recipe(self) -> Result<Recipe> {
-        let inputs = self
+        let inputs: BTreeMap<String, Input> = self
             .inputs
             .into_iter()
             .map(convert_input)
@@ -1252,11 +1441,43 @@ impl RecipeFile {
             .into_iter()
             .map(OutputFile::into_output)
             .collect::<Result<_>>()?;
+        let ipsw = match (self.ipsw, &self.samsung) {
+            (Some(ipsw), None) => ipsw,
+            (None, Some(pin)) => Ipsw {
+                version: pin.version.clone(),
+                build: pin.file.clone(),
+                url: String::new(),
+                size: pin.bytes,
+                sha256: String::new(),
+            },
+            _ => {
+                return Err(Error::new(
+                    Code::Format,
+                    "a recipe names exactly one of ipsw and samsung",
+                ))
+            }
+        };
+        let samsung_inputs = inputs
+            .values()
+            .filter(|i| matches!(i.location, Location::Samsung { .. }))
+            .count();
+        let all = if self.samsung.is_some() {
+            inputs.len()
+        } else {
+            0
+        };
+        if samsung_inputs != all {
+            return Err(Error::new(
+                Code::Format,
+                "a Samsung recipe's inputs, and only its, are Samsung files",
+            ));
+        }
         Ok(Recipe {
-            ipsw: self.ipsw,
+            ipsw,
             inputs,
             outputs,
             keys: self.keys,
+            samsung: self.samsung,
         })
     }
 }
@@ -1368,6 +1589,48 @@ mod tests {
     }
 
     #[test]
+    fn install_data_names_the_partitions_a_system_takes_where_the_table_stays() {
+        let (root, catalog) = sample();
+        assert_eq!(catalog.board("x1").unwrap().install_data().unwrap(), None);
+        let file = root.path().join("devices/x1/install.toml");
+        fs::write(
+            &file,
+            "schema = 1\nroot = \"userdata\"\nboot = \"cache\"\nboot_fs = \"ext2\"\nloader = \"extlinux\"\nsource = \"test\"\n",
+        )
+        .unwrap();
+        let data = catalog
+            .board("x1")
+            .unwrap()
+            .install_data()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                data.root.as_str(),
+                data.boot.as_deref(),
+                data.boot_fs.as_deref(),
+                data.loader.as_deref()
+            ),
+            ("userdata", Some("cache"), Some("ext2"), Some("extlinux"))
+        );
+        for bad in [
+            "schema = 1\nroot = \"userdata\"\nboot = \"cache\"\nboot_fs = \"vfat\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nboot = \"cache\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nboot = \"userdata\"\nboot_fs = \"ext2\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nloader = \"grub\"\nsource = \"t\"\n",
+            "schema = 2\nroot = \"userdata\"\nsource = \"t\"\n",
+            "schema = 1\nroot = \"userdata\"\nsize = 3\nsource = \"t\"\n",
+        ] {
+            fs::write(&file, bad).unwrap();
+            assert_eq!(
+                catalog.board("x1").unwrap().install_data().unwrap_err().code,
+                Code::Format,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn reads_chips_and_features() {
         let (_root, catalog) = sample();
         let chip = catalog.chip(0x8010).unwrap();
@@ -1389,6 +1652,28 @@ mod tests {
                 ("touch".to_owned(), "missing".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn a_chip_names_its_pinned_lk2nd() {
+        let (root, catalog) = sample();
+        assert_eq!(catalog.chip(0x8010).unwrap().lk2nd, None);
+        let lk2nd = "[lk2nd]\nversion = \"23.1\"\nurl = \"https://example.org/lk2nd-msm8974.img\"\nsize = 329744\nsha256 = \"dee885042b96a774889ca1498d20802bd6abd51684a7bbaaedde39d104b6c80c\"\nsource = \"test\"\n";
+        fs::write(
+            root.path().join("chips/q1.toml"),
+            format!("cpid = 194\nname = \"MSM8974 Pro\"\nsoc = \"msm8974pro\"\n{lk2nd}"),
+        )
+        .unwrap();
+        let chip = Catalog::open(root.path()).unwrap().chip(194).unwrap();
+        let pinned = chip.lk2nd.unwrap();
+        assert_eq!((pinned.version.as_str(), pinned.size), ("23.1", 329744));
+        // A field it doesn't know is refused, not ignored.
+        fs::write(
+            root.path().join("chips/q1.toml"),
+            format!("cpid = 194\nname = \"MSM8974 Pro\"\nsoc = \"msm8974pro\"\n{lk2nd}partition = \"BOOT\"\n"),
+        )
+        .unwrap();
+        assert!(Catalog::open(root.path()).unwrap().chip(194).is_err());
     }
 
     #[test]
@@ -1751,5 +2036,60 @@ dtb = "mt8127-amazon-tank-tz"
         let catalog = Catalog::open(dir.path()).unwrap();
         assert!(catalog.board("x").unwrap().whole_device);
         assert!(!catalog.board("y").unwrap().whole_device);
+    }
+
+    /// A Samsung recipe: the firmware on Samsung's server, and inputs placed
+    /// in one of its members, each pinned.
+    #[test]
+    fn reads_a_samsung_recipe() {
+        const SAMSUNG: &str = r#""samsung": {"model": "SM-X1", "region": "DBT", "version": "A/B/C/A",
+            "file": "SM-X1_1_fac.zip.enc4", "bytes": 1000}"#;
+        let input = |extra: &str| {
+            format!(
+                r#"{{"samsung": {{"member": "AP.tar.md5", "system": "etc/a.txt", "bit": 9, "out": 2,
+                   "ranges": [[4, 3]]}}, "device": "/system/etc/a.txt"{extra}}}"#
+            )
+        };
+        let recipe = |head: &str, input: &str| {
+            format!(
+                r#"{{"schema": 2, "device": "SM-X1", {head}, "inputs": {{"a.txt": {input}}},
+                   "outputs": [{{"destination": "lib/firmware/a.txt", "sha256": "aa",
+                   "steps": [{{"step": "copy@1", "input": "a.txt"}}]}}]}}"#
+            )
+        };
+        let pinned = input(r#", "sha256": "aa""#);
+        let r = peripheral_recipe(&recipe(SAMSUNG, &pinned)).unwrap();
+        let pin = r.samsung.as_ref().unwrap();
+        assert_eq!((pin.model.as_str(), pin.bytes), ("SM-X1", 1000));
+        assert_eq!(
+            (r.ipsw.build.as_str(), r.ipsw.size),
+            ("SM-X1_1_fac.zip.enc4", 1000)
+        );
+        match &r.inputs["a.txt"].location {
+            Location::Samsung {
+                member,
+                path,
+                place,
+            } => {
+                assert_eq!(
+                    (member.as_str(), path.as_str()),
+                    ("AP.tar.md5", "etc/a.txt")
+                );
+                assert_eq!(
+                    (place.bit, place.out, place.ranges.clone()),
+                    (9, 2, vec![(4, 3)])
+                );
+            }
+            other => panic!("{other}"),
+        }
+        // Unpinned, without a Samsung firmware, or beside an IPSW: refused.
+        assert!(peripheral_recipe(&recipe(SAMSUNG, &input(""))).is_err());
+        assert!(peripheral_recipe(&recipe(IPSW, &pinned)).is_err());
+        assert!(peripheral_recipe(&recipe(&format!("{SAMSUNG}, {IPSW}"), &pinned)).is_err());
+        assert!(peripheral_recipe(&recipe(
+            SAMSUNG,
+            r#"{"ipsw": {"zip": "a"}, "sha256": "aa"}"#
+        ))
+        .is_err());
     }
 }

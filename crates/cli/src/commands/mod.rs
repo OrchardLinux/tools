@@ -17,6 +17,7 @@ pub mod recovery;
 pub mod remote;
 pub mod resize;
 pub mod run;
+pub mod samsung;
 pub mod session;
 pub mod split_bar;
 pub mod term;

@@ -135,14 +135,28 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
     args.kdfu.apply().map_err(|e| Error::new(Code::InvalidInput, e))?;
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
-    // MediaTek's download mode: the device is known by its port.
+    // MediaTek's download mode, or a phone in lk2nd's fastboot: the device
+    // is known by its port. A phone is there already when it is, so the boot
+    // ROM's wait is only for no phone.
     let wait = match args.wait {
         0 => Duration::from_secs(u64::MAX / 4),
         s => Duration::from_secs(s),
     };
     let rom = match args.m1n1 {
         Some(_) => None,
-        None => super::run::mediatek_rom_within(global, wait)?,
+        // A Galaxy in Samsung's download mode gets lk2nd first (approved).
+        None => match super::samsung::fastboot_or_put(
+            global,
+            &catalog,
+            &orchard_cache::store::Store::open(global.cache.as_deref())?,
+            global.device.board.as_deref(),
+            args.yes,
+            wait,
+            &say,
+        )? {
+            Some(phone) => Some(phone),
+            None => super::run::mediatek_rom_within(global, wait)?,
+        },
     };
     let parked = match (&args.m1n1, &rom) {
         (None, None) => super::run::parked(global),
@@ -153,9 +167,12 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
             let rom = rom.clone().expect("checked");
             let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode), ..Default::default() };
             let session = Session::start(Host, &selector, None)?;
-            let seen = orchard_runtime::identify(&catalog, &rom)
-                .ok_or_else(|| Error::new(Code::Unsupported, "the device in MediaTek's download mode is no board the data knows"))?;
-            say(&format!("{} in MediaTek's download mode", seen.device.name));
+            let waits = match rom.mode {
+                Mode::Fastboot => "lk2nd's fastboot",
+                _ => "MediaTek's download mode",
+            };
+            let seen = orchard_runtime::identify(&catalog, &rom).ok_or_else(|| Error::new(Code::Unsupported, format!("the device in {waits} is no board the data knows")))?;
+            say(&format!("{} in {waits}", seen.device.name));
             (session, rom, seen.device)
         }
         Some(found) => {
@@ -251,8 +268,35 @@ fn run(global: &Global, args: &LaunchArgs, file: Option<&Path>) -> Result<Output
         executor.set_orchard(&orchard);
     }
     let arm = catalog.board_chip(&board)?.architecture == "arm";
-    let tools = std::fs::read(executor.download(&executor.orchard_build(arm)?.install_tools)?)?;
-    let add_on = install_env::disk_add_on(&tools, ecid)?;
+    // The early boot's add-on: made from the orchard checkout the data is,
+    // as install makes it there (its tools then fit that checkout's layer),
+    // else the published one.
+    let local = match orchard_build::install_tools::is_checkout(&data) {
+        true => Some(
+            super::build::local_parts(global, Some(&device.board), None, true)
+                .map_err(|(_, e)| e)?,
+        ),
+        false => None,
+    };
+    let tools = match local
+        .as_ref()
+        .and_then(|(parts, _)| parts.install_tools.as_ref())
+    {
+        Some(made) => {
+            say(&format!("Early boot tools from {}", made.origin()));
+            std::fs::read(&made.file)?
+        }
+        None => std::fs::read(executor.download(&executor.orchard_build(arm)?.install_tools)?)?,
+    };
+    // Read: the cache's lock goes, as the disk is served for hours.
+    drop(local);
+    // m1n1 paints the splash itself; a route that starts the kernel as it is
+    // leaves it to the hook, which paints it once the display is up.
+    let splash = match route.ends.as_deref() {
+        Some("zimage") => disk_file::entry_splash(&path, &entry)?,
+        _ => None,
+    };
+    let add_on = install_env::disk_add_on(&tools, ecid, splash.as_deref())?;
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(&add_on);
     let local_m1n1 = args.m1n1.as_deref().map(std::fs::read).transpose()?;
