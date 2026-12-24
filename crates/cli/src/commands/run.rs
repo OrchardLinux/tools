@@ -11,7 +11,7 @@ use crate::args::Global;
 use crate::commands::build::{self, BuildArgs};
 use crate::commands::install::BootFlags;
 use crate::output::{self, Output, Report};
-use orchard_boards::catalog::{Catalog, Kind};
+use orchard_boards::catalog::{Board, Catalog, Kind};
 use orchard_boards::data::firmware::Inputs;
 use orchard_boards::{pack, peripheral};
 use orchard_cache::store::Store;
@@ -542,58 +542,9 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     };
 
     // Optionally append board firmware as a second initramfs archive.
-    // The temporary directory is removed as soon as its files are packed.
     if wanted.as_ref().is_some_and(|w| w.firmware) {
-        say("Preparing the board's peripheral firmware");
-        let recipe = board.recipe(Kind::Peripheral)?;
-        let plan = peripheral::Plan::new(&recipe)?;
-        if !plan.unsupported.is_empty() {
-            let missing = plan
-                .unsupported
-                .iter()
-                .map(|(destination, step)| format!("{step} ({destination})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(Error::new(
-                Code::Unsupported,
-                format!("unsupported peripheral firmware steps: {missing}"),
-            ));
-        }
-        for destination in &plan.pending {
-            say(&format!(
-                "Firmware recipe marks {destination} as pending; skipping it"
-            ));
-        }
-        // Made once per recipe: the archive of its files is kept in the
-        // cache by what it was made from, and taken as it is next time.
-        let made = firmware_origin(&board.name, &recipe);
-        let layer = match store.get(&made)? {
-            Some(layer) => layer,
-            None => {
-                let temporary = tempfile::tempdir()?;
-                let written = plan.build(&mut Inputs::new(&store, &board, &recipe), temporary.path())?;
-                let files = written
-                    .iter()
-                    .map(|file| {
-                        Ok((
-                            file.destination.as_str(),
-                            read(&temporary.path().join(&file.destination))?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let files: Vec<_> = files
-                    .iter()
-                    .map(|(path, data)| cpio::File { path, data })
-                    .collect();
-                let layer = cpio::write(&files)?;
-                store.put(&made, &layer)?;
-                layer
-            }
-        };
-        initramfs.resize(initramfs.len().next_multiple_of(4), 0);
-        initramfs.extend_from_slice(&layer);
+        append_firmware(&store, &board, &mut initramfs, &say)?;
     }
-
 
     // What m1n1 is to boot goes behind it where the route's upload takes
     // that much, else through its proxy once it runs.
@@ -803,6 +754,69 @@ fn elsewhere(devices: &[Device]) -> bool {
     devices.iter().any(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) || (d.mode == Mode::Linux && d.system.is_some()))
 }
 
+/// Append the board's peripheral firmware (its firmware recipe: from
+/// Apple's restore image or Samsung's firmware server) to INITRAMFS as a
+/// second cpio archive. The archive is made once per recipe and kept in the
+/// cache by what it was made from; the temporary directory goes as soon as
+/// its files are packed.
+fn append_firmware(
+    store: &Store,
+    board: &Board,
+    initramfs: &mut Vec<u8>,
+    say: &dyn Fn(&str),
+) -> Result<()> {
+    say("Preparing the board's peripheral firmware");
+    let recipe = board.recipe(Kind::Peripheral)?;
+    let plan = peripheral::Plan::new(&recipe)?;
+    if !plan.unsupported.is_empty() {
+        let missing = plan
+            .unsupported
+            .iter()
+            .map(|(destination, step)| format!("{step} ({destination})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::new(
+            Code::Unsupported,
+            format!("unsupported peripheral firmware steps: {missing}"),
+        ));
+    }
+    for destination in &plan.pending {
+        say(&format!(
+            "Firmware recipe marks {destination} as pending; skipping it"
+        ));
+    }
+    // Made once per recipe: the archive of its files is kept in the
+    // cache by what it was made from, and taken as it is next time.
+    let made = firmware_origin(&board.name, &recipe);
+    let layer = match store.get(&made)? {
+        Some(layer) => layer,
+        None => {
+            let temporary = tempfile::tempdir()?;
+            let written =
+                plan.build(&mut Inputs::new(store, board, &recipe), temporary.path())?;
+            let files = written
+                .iter()
+                .map(|file| {
+                    Ok((
+                        file.destination.as_str(),
+                        read(&temporary.path().join(&file.destination))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let files: Vec<_> = files
+                .iter()
+                .map(|(path, data)| cpio::File { path, data })
+                .collect();
+            let layer = cpio::write(&files)?;
+            store.put(&made, &layer)?;
+            layer
+        }
+    };
+    initramfs.resize(initramfs.len().next_multiple_of(4), 0);
+    initramfs.extend_from_slice(&layer);
+    Ok(())
+}
+
 /// The cache key of a board's peripheral firmware as `run` appends it: the
 /// board and everything the recipe says (its firmware, inputs with their
 /// hashes, outputs and steps). FORMAT changes when the way the files are
@@ -943,9 +957,10 @@ fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route:
         _ => return Err(invalid("none of the device trees is named as the board's; give its --dtb alone")),
     };
     let mut initramfs = read(&wanted.initramfs)?;
-    // The board's firmware from its maker's update, as a second initramfs
-    // archive, as for Apple's boards.
-    if wanted.firmware {
+    // The board's firmware as a second initramfs archive, as for Apple's
+    // boards: from its maker's update on a MediaTek board, else by its
+    // firmware recipe (a Galaxy's, from Samsung's firmware server).
+    if wanted.firmware && route == "mediatek-brom" {
         let update = board.mediatek()?.firmware.ok_or_else(|| invalid("--firmware: the board's data names no firmware in its maker's update"))?;
         say("Preparing the board's peripheral firmware");
         let mut said = |line: &str| say(line);
@@ -953,6 +968,8 @@ fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route:
         let files: Vec<_> = files.iter().map(|(path, data)| cpio::File { path, data }).collect();
         initramfs.resize(initramfs.len().next_multiple_of(4), 0);
         initramfs.extend_from_slice(&cpio::write(&files)?);
+    } else if wanted.firmware {
+        append_firmware(store, &board, &mut initramfs, say)?;
     }
 
     let selector = Selector { ecid: None, location: Some(rom.location.clone()), mode: Some(rom.mode), ..Default::default() };

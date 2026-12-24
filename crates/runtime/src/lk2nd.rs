@@ -215,6 +215,20 @@ fn boot_entry(pit: &[u8], bytes: usize) -> Result<samsung_pit::Entry> {
 /// The Android boot image for `linux` on a board with `data`: the payload's
 /// kernel arguments, then the board's.
 pub fn image(linux: &Linux, data: &orchard_boards::catalog::AndroidBoot) -> Result<Vec<u8>> {
+    if let Some(top) = zimage_top(linux.kernel) {
+        let room = u64::from(data.tags_offset.saturating_sub(data.kernel_offset));
+        if top > room {
+            return Err(Error::new(
+                Code::TooLarge,
+                format!(
+                    "the kernel needs {} KiB to unpack itself, and lk2nd puts the device tree \
+                     {} KiB above it: build fewer drivers into the kernel",
+                    top.div_ceil(1024),
+                    room / 1024
+                ),
+            ));
+        }
+    }
     let mut kernel = linux.kernel.to_vec();
     kernel.extend_from_slice(linux.tree);
     let cmdline = [linux.bootargs.unwrap_or(""), &data.cmdline]
@@ -239,6 +253,33 @@ pub fn image(linux: &Linux, data: &orchard_boards::catalog::AndroidBoot) -> Resu
         name: "orchard".to_string(),
     };
     image.build().map_err(|e| Error::new(Code::Format, e.0))
+}
+
+/// How far above its load address a 32-bit zImage writes before Linux
+/// runs, from the zImage's own header and table: it unpacks the kernel to
+/// where it was loaded, so it first moves itself above the unpacked kernel,
+/// with its stack and its heap. What lies below that (the device tree, where
+/// lk2nd put it) is overwritten, and the kernel starts without one. None for
+/// anything but such a zImage.
+fn zimage_top(kernel: &[u8]) -> Option<u64> {
+    let word = |at: usize| {
+        let bytes = kernel.get(at..at.checked_add(4)?)?;
+        Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+    };
+    if word(0x24)? != 0x016f_2818 || word(0x34)? != 0x4545_4545 {
+        return None;
+    }
+    let size = word(0x2c)?.checked_sub(word(0x28)?)?;
+    let table = usize::try_from(word(0x38)?).ok()?;
+    if word(table + 4)? != 0x5a53_4c4b {
+        return None;
+    }
+    let unpacked = word(usize::try_from(word(table + 8)?).ok()?)?;
+    let (bss, text_offset, heap) = (word(table + 12)?, word(table + 16)?, word(table + 20)?);
+    // The zImage's own data, stack and the page tables it builds come on
+    // top of its file size: 64 KiB covers them.
+    let moved = unpacked + size + heap + 0x1_0000;
+    Some(text_offset.saturating_sub(0x8000) + moved.max(unpacked + bss))
 }
 
 /// What lk2nd says of a phone: the board it found (its device tree
@@ -328,9 +369,9 @@ mod tests {
             schema: 1,
             base: 0,
             kernel_offset: 0x8000,
-            ramdisk_offset: 0x0500_0000,
+            ramdisk_offset: 0x0200_0000,
             second_offset: 0x00f0_0000,
-            tags_offset: 0x04e0_0000,
+            tags_offset: 0x01e0_0000,
             page_size: 2048,
             cmdline: "msm.allow_vram_carveout=1".to_string(),
             source: "test".to_string(),
@@ -358,8 +399,46 @@ mod tests {
                 image.layout.ramdisk_offset,
                 image.layout.tags_offset
             ),
-            (0x8000, 0x0500_0000, 0x04e0_0000)
+            (0x8000, 0x0200_0000, 0x01e0_0000)
         );
+    }
+
+    /// A zImage of `size` bytes whose kernel unpacks to `unpacked` bytes.
+    fn zimage(size: u32, unpacked: u32) -> Vec<u8> {
+        let mut kernel = vec![0u8; 0x80];
+        let mut put =
+            |at: usize, value: u32| kernel[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        put(0x24, 0x016f_2818);
+        put(0x2c, size);
+        put(0x34, 0x4545_4545);
+        put(0x38, 0x40);
+        put(0x44, 0x5a53_4c4b);
+        put(0x48, 0x60);
+        put(0x4c, 0x4_0000);
+        put(0x50, 0x8000);
+        put(0x54, 0x1_0000);
+        put(0x60, unpacked);
+        kernel
+    }
+
+    #[test]
+    fn a_kernel_that_would_unpack_over_the_device_tree_is_refused() {
+        let linux = |kernel| Linux {
+            kernel,
+            tree: b"\xd0\x0d\xfe\xed",
+            initramfs: b"cpio",
+            bootargs: None,
+        };
+        // The Galaxy S5's two v7.4 kernels: 24.8 MiB unpacked with a 6.5 MiB
+        // zImage ends above lk2nd's 30 MiB, 19.3 MiB with 5.2 MiB below it.
+        let large = zimage(6_815_744, 26_005_880);
+        assert_eq!(
+            image(&linux(&large), &klte()).unwrap_err().code,
+            Code::TooLarge
+        );
+        let small = zimage(5_452_595, 20_245_176);
+        assert!(image(&linux(&small), &klte()).is_ok());
+        assert_eq!(zimage_top(&[0u8; 0x40]), None);
     }
 
     /// A PIT with one entry, as Samsung's download mode sends it.
