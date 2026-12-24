@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Galaxy S5: `orchard run`, `orchard launch --disk` and `orchard install`
+  refuse a kernel that is too large for lk2nd and say so. lk2nd puts the
+  device tree 30 MiB above the kernel whatever the boot image asks for; a
+  kernel that unpacks itself past that overwrote it, and the phone stayed on
+  lk2nd's menu with nothing on USB.
+
 - The ramdisk route is the default on A7 to A10X devices with iOS 12 or
   later, in `orchard resize` and `orchard install`: iOS is resized from
   Apple's restore system, without starting it and without a jailbreak.
