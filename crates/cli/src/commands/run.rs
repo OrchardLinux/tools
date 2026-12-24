@@ -522,7 +522,17 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
                     .iter()
                     .map(|(path, data)| cpio::File { path, data })
                     .collect();
-                let layer = cpio::write(&files)?;
+                // Compressed, as the kernel takes each archive of an
+                // initramfs: an iBoot that is handed m1n1 with everything
+                // behind it refuses a payload that grew too large (a J317's
+                // with its 13 MiB camera firmware, 39 MiB, against 28 MiB
+                // with the layer compressed).
+                let mut layer = Vec::new();
+                {
+                    let mut encoder = flate2::write::GzEncoder::new(&mut layer, flate2::Compression::default());
+                    std::io::Write::write_all(&mut encoder, &cpio::write(&files)?)?;
+                    encoder.finish()?;
+                }
                 store.put(&made, &layer)?;
                 layer
             }
@@ -745,7 +755,7 @@ fn elsewhere(devices: &[Device]) -> bool {
 /// hashes, outputs and steps). FORMAT changes when the way the files are
 /// made does.
 fn firmware_origin(board: &str, recipe: &orchard_boards::catalog::Recipe) -> orchard_cache::store::Key {
-    const FORMAT: u32 = 1;
+    const FORMAT: u32 = 2;
     let recipe = orchard_build::json::sha256(format!("{recipe:?}").as_bytes());
     orchard_cache::store::Key::Origin(format!("peripheral firmware {FORMAT}, board {board}, recipe {recipe}"))
 }
