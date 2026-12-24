@@ -126,7 +126,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // No route named: the connected device's own, asked for where several fit.
     let route = match named {
         Some(route) => route,
-        None => choose_route(&catalog, &say)?,
+        None => choose_route(&catalog, &global.selector(None), &say)?,
     };
     if route == "ramdisk" {
         return ramdisk(global, args, &catalog, &say, started);
@@ -273,29 +273,34 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 }
 
 /// The device a resize with no route named works on, as far as it tells:
-/// the one running iOS, with its version and whether a passcode is set, else
-/// the one in DFU or recovery mode, whose iOS is not known.
-fn connected(catalog: &Catalog) -> Option<orchard_flow::Device> {
+/// one running iOS (with its version and whether a passcode is set), or in
+/// DFU or recovery mode (its iOS is not known). Where several are
+/// connected, the one the device flags name or the person chooses
+/// (`Selector::choose`, as every command does); None with none connected.
+fn connected(catalog: &Catalog, selector: &Selector) -> Result<Option<orchard_flow::Device>> {
+    use orchard_device::select::Choice;
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
-    let running = orchard_runtime::usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).find_map(|d| {
-        let told = orchard_runtime::lockdown::ask(socket, &d.udid).ok()?;
-        let board = catalog.board_for_product(told.product.as_deref()?).ok()?;
-        let mut device = orchard_runtime::describe(catalog, &board, told.ecid.as_deref().unwrap_or_default());
-        if let Some(version) = told.version.as_deref().and_then(orchard_flow::Version::parse) {
-            device.os = orchard_flow::OsVersion::Exact(version);
-        }
-        device.passcode = told.password_protected;
-        Some(device)
-    });
-    running.or_else(|| {
-        orchard_usb::list()
-            .unwrap_or_default()
-            .iter()
-            .filter(|d| matches!(d.mode, Mode::Dfu | Mode::Recovery))
-            .find_map(|d| orchard_runtime::identify(catalog, d))
-            .map(|seen| seen.device)
-            .filter(|device| !device.board.is_empty())
-    })
+    let running: Vec<String> = orchard_runtime::usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).map(|d| d.udid).collect();
+    let runs_ios = |d: &orchard_usb::Device| d.mode == Mode::Normal && d.identity.udid.as_ref().is_some_and(|u| running.iter().any(|v| v.eq_ignore_ascii_case(u)));
+    let listed = orchard_usb::list().unwrap_or_default();
+    let candidates: Vec<&orchard_usb::Device> = listed.iter().filter(|d| (runs_ios(d) || matches!(d.mode, Mode::Dfu | Mode::Recovery)) && selector.matches(d)).collect();
+    let usb = match selector.choose(&candidates)? {
+        Choice::One(i) => candidates[i],
+        Choice::Nothing => return Ok(None),
+        Choice::Several(n) => return Err(Error::new(Code::Ambiguous, format!("{n} iPhones or iPads are connected")).hint(orchard_device::select::NAME_ONE)),
+    };
+    if !runs_ios(usb) {
+        return Ok(orchard_runtime::identify(catalog, usb).map(|seen| seen.device).filter(|device| !device.board.is_empty()));
+    }
+    let udid = usb.identity.udid.as_deref().unwrap_or_default();
+    let Ok(told) = orchard_runtime::lockdown::ask(socket, udid) else { return Ok(None) };
+    let Some(board) = told.product.as_deref().and_then(|product| catalog.board_for_product(product).ok()) else { return Ok(None) };
+    let mut device = orchard_runtime::describe(catalog, &board, told.ecid.as_deref().unwrap_or_default());
+    if let Some(version) = told.version.as_deref().and_then(orchard_flow::Version::parse) {
+        device.os = orchard_flow::OsVersion::Exact(version);
+    }
+    device.passcode = told.password_protected;
+    Ok(Some(device))
 }
 
 /// A route's name in the question, and what `--access` takes.
@@ -330,13 +335,13 @@ fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
 
 /// The access route for a resize that names none: the connected device's
 /// default, or in a terminal the one chosen among those that fit it.
-fn choose_route(catalog: &Catalog, say: &dyn Fn(&str)) -> Result<&'static str> {
+fn choose_route(catalog: &Catalog, selector: &Selector, say: &dyn Fn(&str)) -> Result<&'static str> {
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
     // A ramdisk of ours still running from an earlier run: that run goes on.
     if orchard_runtime::usbmux::devices(socket).unwrap_or_default().iter().any(|d| d.usb && orchard_runtime::ramdisk_access::status(socket, &d.udid).is_ok()) {
         return Ok("ramdisk");
     }
-    let device = connected(catalog).ok_or_else(|| {
+    let device = connected(catalog, selector)?.ok_or_else(|| {
         Error::new(Code::NotFound, "no iPhone or iPad is connected").hint("connect it by USB, running iOS or in DFU mode, and run this again")
     })?;
     orchard_flow::set_device_model(device.model);
