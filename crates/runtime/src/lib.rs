@@ -113,7 +113,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
         // Board data older than routes.toml: palera1n, as it was.
         if !routes::present(catalog) {
             let any = vec![(Version(0, 0, 0), None)];
-            return Some(Routes { access: vec![Access { helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false });
+            return Some(Routes { access: vec![Access { named: false, helper: Helper::Palera1n, versions: any }], boot: vec![Start::Palera1n], kdfu: false });
         }
         let all = routes::read(catalog).ok()?;
         let version = |v: &routes::Version| Version::parse(&v.to_string());
@@ -147,7 +147,7 @@ fn routes_of(catalog: &Catalog, board: &Board) -> Routes {
                         }));
                     }
                 }
-                Some(Access { helper, versions })
+                Some(Access { named: offer.route.asked_only(&chip), helper, versions })
             })
             .collect();
         // In preference order: the chip's default routes first, then those

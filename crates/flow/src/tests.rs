@@ -26,10 +26,10 @@ fn v(text: &str) -> Version {
 fn a10() -> Routes {
     Routes {
         access: vec![
-            Access { helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
-            Access { helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] },
-            Access { helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
-            Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] },
+            Access { named: false, helper: Helper::Palera1n, versions: vec![(v("15.0"), None)] },
+            Access { named: false, helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] },
+            Access { named: false, helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] },
+            Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] },
         ],
         boot: vec![Start::Ibss, Start::Palera1n, Start::Checkra1n],
         kdfu: false,
@@ -52,7 +52,7 @@ fn xr() -> Device {
         whole_device: false,
         os: OsVersion::Unknown,
         routes: Routes {
-            access: vec![Access { helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }],
+            access: vec![Access { named: false, helper: Helper::Dopamine, versions: vec![(v("15.0"), Some(v("18.7.1"))), (v("26.0"), Some(v("26.0.1")))] }],
             boot: vec![Start::Ibss],
             kdfu: false,
         },
@@ -261,7 +261,7 @@ fn amethyst_takes_its_versions_in_the_datas_order() {
     assert_eq!(helper_fit(&below15, Helper::Amethyst), Fit::Later);
     assert_eq!(default_helper(&below15), Some(Helper::Checkra1n));
     // Where checkra1n doesn't reach (an A12), it is the one that may.
-    let a12 = Device { routes: Routes { access: vec![Access { helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] }], boot: vec![Start::Ibss], kdfu: false }, ..below15 };
+    let a12 = Device { routes: Routes { access: vec![Access { named: false, helper: Helper::Amethyst, versions: vec![(v("12.0"), Some(v("13.7")))] }], boot: vec![Start::Ibss], kdfu: false }, ..below15 };
     assert_eq!(default_helper(&a12), Some(Helper::Amethyst));
     // Chosen where it can't work: the default.
     let amethyst = Options { helper: Some(Helper::Amethyst), ..Options::default() };
@@ -348,7 +348,7 @@ fn mini3() -> Device {
         board: "j85m".into(),
         name: "iPad mini 3 (Wi-Fi)".into(),
         routes: Routes {
-            access: vec![Access { helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] }],
+            access: vec![Access { named: false, helper: Helper::Checkra1n, versions: vec![(v("12.0"), Some(v("14.8.1")))] }],
             boot: vec![Start::Checkra1n, Start::Ibss],
             kdfu: false,
         },
@@ -3361,21 +3361,35 @@ fn no_room_says_how_much_is_needed_and_there() {
     assert!(!what.contains("unpartitioned"), "{what}");
 }
 
-/// The ramdisk route: taken only by name, started without the overlay, and
-/// after the split the device restarts into iOS for the round into DFU mode.
+/// The ramdisk route: the default where the data puts it first, by name
+/// only where the data says so; started without the overlay, and after the
+/// split the device restarts into iOS for the round into DFU mode.
 #[test]
-fn the_ramdisk_route_goes_by_name_and_restarts_after_the_split() {
-    let with_route = || {
+fn the_ramdisk_route_is_the_default_where_the_data_puts_it_first_and_restarts_after_the_split() {
+    let ramdisk = |named| Access { named, helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] };
+    let with = |named| {
         let mut d = ipad6();
-        d.routes.access.push(Access { helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] });
+        d.routes.access.insert(0, ramdisk(named));
         d
     };
+    let with_route = || with(false);
     let ipad = with_route();
-    // Never the default, even where it is the first that fits.
-    assert_eq!(rules::default_helper(&Device { routes: Routes { access: vec![Access { helper: Helper::Ramdisk, versions: vec![(v("12.0"), None)] }], ..ipad.routes.clone() }, ..ipad.clone() }), None);
-    assert_eq!(rules::helper(&Options::default(), &ipad), Some(Helper::Palera1n));
+    // First in the data: the default on every version it takes, known or not.
+    assert_eq!(rules::helper(&Options::default(), &ipad), Some(Helper::Ramdisk));
+    for os in ["12.5.7", "14.8", "17.7.11"] {
+        assert_eq!(rules::default_helper(&on(with_route(), os)), Some(Helper::Ramdisk), "{os}");
+    }
+    assert_eq!(rules::default_helper(&Device { os: OsVersion::Below15, ..with_route() }), Some(Helper::Ramdisk));
+    // Below what it takes, the next that fits.
+    assert_eq!(rules::default_helper(&on(with_route(), "11.4")), rules::default_helper(&on(ipad6(), "11.4")));
+    // Marked as taken by name only (board data from before it was the
+    // default): never the default, even where it is the only one.
+    assert_eq!(rules::helper(&Options::default(), &with(true)), Some(Helper::Palera1n));
+    assert_eq!(rules::default_helper(&Device { routes: Routes { access: vec![ramdisk(true)], ..ipad.routes.clone() }, ..ipad.clone() }), None);
+    // Another route by name is taken in its place.
+    assert_eq!(rules::helper(&Options { helper: Some(Helper::Palera1n), ..Options::default() }, &ipad), Some(Helper::Palera1n));
     let named = Options { helper: Some(Helper::Ramdisk), ..Options::default() };
-    assert_eq!(rules::helper(&named, &ipad), Some(Helper::Ramdisk));
+    assert_eq!(rules::helper(&named, &with(true)), Some(Helper::Ramdisk));
     // A device whose data has no such route doesn't take it.
     assert_eq!(rules::helper_fit(&ipad6(), Helper::Ramdisk), rules::Fit::No);
     // The boot goes out at once: nothing waits for an overlay.
@@ -3631,9 +3645,12 @@ fn a11_with_passcode_prefers_dopamine_and_blocks_palera1n_before_dfu() {
     assert!(passcode_message(&a11_ios15).contains("Face ID / Touch ID & Passcode"));
     assert!(!passcode_message(&a11_ios15).contains("since the last restore"));
 
-    // Turning off the passcode restores palera1n as default and unblocks Continue.
+    // With the passcode off Dopamine stays the default (the phone doesn't
+    // tell whether one was set before); palera1n by name is unblocked.
     let no_passcode = Device { passcode: Some(false), ..a11.clone() };
-    assert_eq!(default_helper(&no_passcode), Some(Helper::Palera1n));
+    assert_eq!(default_helper(&no_passcode), Some(Helper::Dopamine));
+    // Where Dopamine doesn't fit the version, the data's order goes on.
+    assert_eq!(default_helper(&on(no_passcode.clone(), "26.2")), Some(Helper::Palera1n));
     assert!(!passcode_blocks_palera1n(&palera1n, &no_passcode));
     assert!(found(App::Installer, &palera1n, &no_passcode, UsbMode::Normal, false).can_continue);
 

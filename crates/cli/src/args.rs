@@ -114,8 +114,8 @@ pub enum Command {
     },
     /// Start m1n1 from DFU mode, alone or with a Linux it boots in RAM
     Run(crate::commands::run::Args),
-    /// Get Resize APFS, the app that resizes iPadOS, onto the device and
-    /// running
+    /// Resize iOS or iPadOS on the device to make room for Linux, from
+    /// Apple's restore system or with the Resize APFS app
     Resize(crate::commands::resize::Args),
     /// Experimental: commands for the program in Apple's restore ramdisk
     /// (orchard run --apple-ramdisk --ramdisk-program), one line given or a

@@ -162,7 +162,7 @@ palera1n and checkra1n are boot routes too, so they have no short form here:
 | `checkra1n` | the same with checkra1n (iOS 12 to 14) |
 | `dopamine` | a helper app is signed with your Apple ID and installed while iPadOS runs; no DFU mode for this step |
 | `amethyst` | the same in the Amethyst app, for iOS 12.0 to 13.7 (where the data puts it); the device restarts once on the way |
-| `ramdisk` | experimental, only when named: the device goes through DFU mode into Apple's own restore system, and iOS is resized from there without starting it and without a jailbreak (A7 to A10, iOS 12 and later; [resize.md](resize.md)) |
+| `ramdisk` | the device goes through DFU mode into Apple's own restore system, and iOS is resized from there without starting it and without a jailbreak. The first choice on A7 to A10X with iOS 12 and later ([resize.md](resize.md)) |
 
 With `dopamine` and `amethyst` the run asks for the Apple ID and its password
 (`--apple-id ID`, `--apple-password-file FILE`), then for the code Apple

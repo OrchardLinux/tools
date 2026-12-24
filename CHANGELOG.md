@@ -13,6 +13,16 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- The ramdisk route is the default on A7 to A10X devices with iOS 12 or
+  later, in `orchard resize` and `orchard install`: iOS is resized from
+  Apple's restore system, without starting it and without a jailbreak.
+  palera1n, checkra1n, Dopamine and Amethyst stay there by name
+  (`--access ROUTE`, `--dopamine`). On the A11, Dopamine is the default
+  where it takes the iOS version, with or without a passcode set.
+- `orchard resize` with no route named looks at the connected device and,
+  in a terminal, asks which of the routes that fit it to take, the default
+  first; it no longer goes for palera1n and a device in DFU mode whatever
+  is connected. Its lines say iOS on an iPhone.
 - With several devices connected, `orchard shell`, `exec`, `push`, `pull`,
   `run`, `launch`, `resize`, `ssh-access`, `kernel`, `capture-adt`,
   `session`, `wait` and the `dfu`, `recovery`, `pongo` and `m1n1` commands
