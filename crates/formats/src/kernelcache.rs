@@ -550,29 +550,46 @@ pub fn vxd390(kc: &Kernelcache<'_>) -> Result<Vec<u8>> {
 
 /// AVE2 video encoder firmware: the ARM images in AppleAVE2's
 /// `__TEXT.__const`, one per chip family (iOS 14.5 has "rhea" for the A10 and
-/// "cronus" for the A11). The recipe's hash picks one; see [`ave2_split`].
+/// "cronus" for the A11). The recipe's hash picks one; see [`ave_split`].
 ///
 /// A kext merged into the kernel (the A11's iOS 14 kernelcache) keeps them in
 /// the kernel's one `__TEXT.__const`, among everything else that is constant.
 pub fn ave2_images<'a>(kc: &Kernelcache<'a>) -> Result<Vec<&'a [u8]>> {
-    let own = kc.kext_or_merged("com.apple.driver.AppleAVE2")?;
-    let sections = own.as_deref().unwrap_or(&kc.sections);
-    let constant = kc.section("__TEXT", "__const", sections)?;
-    Ok(ave2_split(kc.read(constant.addr, constant.size)?))
+    ave_images(kc, "com.apple.driver.AppleAVE2", 8)
 }
 
-/// The largest AVE2 image looked for behind the last vector table.
-const AVE2_MAX: usize = 4 << 20;
+/// AppleAVEH7 video encoder firmware: the ARM images in AppleAVEH7's
+/// `__TEXT.__const` (such as "hermes" for A8/A8X). The recipe's hash picks
+/// one; see [`ave_split`].
+///
+/// A kext merged into the kernel (an iOS 12 A8 kernelcache) keeps them in
+/// the kernel's one `__TEXT.__const`, among everything else that is constant.
+/// Even in a standalone kext, constants follow the image, which ends with
+/// four 0xff bytes, four bytes into a page.
+pub fn aveh7_images<'a>(kc: &Kernelcache<'a>) -> Result<Vec<&'a [u8]>> {
+    ave_images(kc, "com.apple.driver.AppleAVEH7", 4)
+}
+
+fn ave_images<'a>(kc: &Kernelcache<'a>, bundle: &str, trailer: usize) -> Result<Vec<&'a [u8]>> {
+    let own = kc.kext_or_merged(bundle)?;
+    let sections = own.as_deref().unwrap_or(&kc.sections);
+    let constant = kc.section("__TEXT", "__const", sections)?;
+    Ok(ave_split(kc.read(constant.addr, constant.size)?, trailer))
+}
+
+/// The largest AVE image looked for behind a vector table.
+const AVE_MAX: usize = 4 << 20;
 
 /// The images in `constant`: each starts with an ARM vector table (a branch,
 /// then seven branches to themselves) and has "FFW Application" at 0x40, and
 /// it runs to the next image or the section's end.
 ///
-/// Where the section goes on behind the last image (a merged kext), that
-/// image's end is not marked. The images known end with eight 0xff bytes,
-/// eight bytes into a page of their own, so every such end within
-/// [`AVE2_MAX`] is a candidate as well.
-fn ave2_split(constant: &[u8]) -> Vec<&[u8]> {
+/// Where constants go on behind an image (a merged kext, or AppleAVEH7's own
+/// `__TEXT.__const`), the image's end is not marked by the section. The known
+/// images end with `trailer` 0xff bytes, `trailer` bytes into a page of their
+/// own (8 for AVE2, 4 for AppleAVEH7), so every such end within [`AVE_MAX`]
+/// is a candidate as well.
+fn ave_split(constant: &[u8], trailer: usize) -> Vec<&[u8]> {
     const SPIN: [u8; 4] = [0xfe, 0xff, 0xff, 0xea];
     let starts: Vec<usize> = (0..constant.len().saturating_sub(0x50))
         .filter(|&at| {
@@ -582,19 +599,19 @@ fn ave2_split(constant: &[u8]) -> Vec<&[u8]> {
         })
         .collect();
     let ends = starts.iter().skip(1).copied().chain([constant.len()]);
-    let mut images: Vec<&[u8]> = starts
-        .iter()
-        .zip(ends)
-        .map(|(&start, end)| &constant[start..end])
-        .collect();
-    if let Some(&last) = starts.last() {
-        let rest = &constant[last..];
-        let closed = (0x1008..rest.len().min(AVE2_MAX))
-            .step_by(0x1000)
-            .filter(|&end| rest[end - 8..end] == [0xff; 8])
-            .map(|end| &rest[..end]);
-        images.extend(closed);
+    let mut images: Vec<&[u8]> = Vec::new();
+    let mut closed: Vec<&[u8]> = Vec::new();
+    for (&start, end) in starts.iter().zip(ends) {
+        let span = &constant[start..end];
+        images.push(span);
+        closed.extend(
+            (0x1000 + trailer..span.len().min(AVE_MAX))
+                .step_by(0x1000)
+                .filter(|&len| span[len - trailer..len].iter().all(|&b| b == 0xff))
+                .map(|len| &span[..len]),
+        );
     }
+    images.extend(closed);
     images
 }
 
@@ -954,7 +971,7 @@ mod tests {
         let mut constant = vec![0x5a; 9];
         constant.extend(&one);
         constant.extend(&two);
-        assert_eq!(ave2_split(&constant), vec![&one[..], &two[..]]);
+        assert_eq!(ave_split(&constant, 8), vec![&one[..], &two[..]]);
 
         // Without its name, or with a vector that doesn't spin, it is data.
         let mut unnamed = one.clone();
@@ -962,7 +979,7 @@ mod tests {
         let mut moving = one.clone();
         moving[8] = 0x10;
         for data in [unnamed, moving, one[..0x4f].to_vec()] {
-            assert!(ave2_split(&data).is_empty());
+            assert!(ave_split(&data, 8).is_empty());
         }
     }
 
@@ -976,12 +993,153 @@ mod tests {
         let mut constant = vec![0x5a; 9];
         constant.extend(&image);
         constant.extend([0x5a; 0x3000]);
-        let found = ave2_split(&constant);
+        let found = ave_split(&constant, 8);
         assert_eq!(found, vec![&constant[9..], &image[..]]);
 
         // No such end, no further candidate.
         let open = ave2(0x3c, &[0x5a; 0x3000]);
-        assert_eq!(ave2_split(&open), vec![&open[..]]);
+        assert_eq!(ave_split(&open, 8), vec![&open[..]]);
+    }
+
+    #[test]
+    fn aveh7_images_end_four_bytes_into_a_page() {
+        let mut first = ave2(0x8a, b"hermes");
+        first.resize(0x2000, 0);
+        first.extend([0xff; 4]);
+        let mut second = ave2(0x42, b"second");
+        second.resize(0x1000, 0);
+        second.extend([0xff; 4]);
+
+        // Standalone AppleAVEH7 __TEXT.__const has constant data behind the
+        // image; multiple images may also have constants between them.
+        let mut constant = vec![0x5a; 0x47];
+        constant.extend(&first);
+        constant.extend([0x00, 0x01, 0x00, 0x00].repeat(400));
+        let second_at = constant.len();
+        constant.extend(&second);
+        constant.extend([0x5a; 0x5ed]);
+        let found = ave_split(&constant, 4);
+        assert_eq!(
+            found,
+            vec![
+                &constant[0x47..second_at],
+                &constant[second_at..],
+                &first[..],
+                &second[..],
+            ]
+        );
+
+        // An AVE2 eight-byte trailer at +0x1008 is not a four-byte +0x1004
+        // trailer when bytes 0..4 into the page are zero.
+        let mut ave2_style = ave2(0x3c, b"cronus");
+        ave2_style.resize(0x2000, 0);
+        ave2_style.extend([0, 0, 0, 0]);
+        ave2_style.extend([0xff; 4]);
+        ave2_style.extend([0x5a; 0x1000]);
+        assert_eq!(ave_split(&ave2_style, 4), vec![&ave2_style[..]]);
+
+        // An image filling the rest of the section is not duplicated.
+        assert_eq!(ave_split(&first, 4), vec![&first[..]]);
+    }
+
+    #[test]
+    fn aveh7_extracts_from_prelinked_merged_and_fileset_kernelcaches() {
+        let mut image = ave2(0x8a, b"AVE-Hermes-release");
+        image.resize(0x2000, 0);
+        image.extend([0xff; 4]);
+
+        // Prelinked standalone AppleAVEH7 kext (iPadOS 15 T7001 layout).
+        let kext_at = 0x1000;
+        let const_at = kext_at + 0x200;
+        let info_at = 0x5000;
+        let info = format!(
+            "<dict><key>_PrelinkInfoDictionary</key><array><dict>\
+             <key>CFBundleIdentifier</key><string>com.apple.driver.AppleAVEH7</string>\
+             <key>_PrelinkExecutableLoadAddr</key><integer size=\"64\">{:#x}</integer>\
+             </dict></array></dict>\0",
+            BASE + kext_at as u64
+        );
+        let mut prelinked = vec![0; 0x6000];
+        let commands = [
+            segment("__TEXT", BASE, 0, 0x1000, &[]),
+            segment("__PRELINK_TEXT", BASE + 0x1000, 0x1000, 0x4000, &[]),
+            segment(
+                "__PRELINK_INFO",
+                BASE + info_at as u64,
+                info_at,
+                0x1000,
+                &[("__info", BASE + info_at as u64, info.len() as u64)],
+            ),
+        ];
+        put(&mut prelinked, 0, &header(macho::MH_EXECUTE, &commands));
+        put(&mut prelinked, info_at, info.as_bytes());
+        let kext_hdr = header(
+            0xb,
+            &[segment(
+                "__TEXT",
+                BASE + kext_at as u64,
+                kext_at,
+                0x3000,
+                &[("__const", BASE + const_at as u64, 0x2a00)],
+            )],
+        );
+        put(&mut prelinked, kext_at, &kext_hdr);
+        put(&mut prelinked, const_at + 0x47, &image);
+        put(
+            &mut prelinked,
+            const_at + 0x47 + image.len(),
+            &[0x01; 0x200],
+        );
+        let kc = Kernelcache::new(&prelinked).unwrap();
+        assert!(aveh7_images(&kc).unwrap().contains(&image.as_slice()));
+        assert!(ave2_images(&kc).is_err());
+
+        // Merged AppleAVEH7 kext (iOS 12 A8/T7000 layout with ModuleIndex).
+        let merged_info = b"<dict><key>_PrelinkInfoDictionary</key><array><dict>\
+            <key>CFBundleIdentifier</key><string>com.apple.driver.AppleAVEH7</string>\
+            <key>ModuleIndex</key><integer>7</integer></dict></array></dict>\0";
+        let mut merged = vec![0; 0x6000];
+        let merged_cmds = [
+            segment(
+                "__TEXT",
+                BASE,
+                0,
+                0x5000,
+                &[("__const", BASE + 0x1000, 0x3800)],
+            ),
+            segment(
+                "__PRELINK_INFO",
+                BASE + 0x5000,
+                0x5000,
+                0x1000,
+                &[("__info", BASE + 0x5000, merged_info.len() as u64)],
+            ),
+        ];
+        put(&mut merged, 0, &header(macho::MH_EXECUTE, &merged_cmds));
+        put(&mut merged, 0x5000, merged_info);
+        put(&mut merged, 0x1047, &image);
+        put(&mut merged, 0x1047 + image.len(), &[0x5a; 0x1000]);
+        let kc = Kernelcache::new(&merged).unwrap();
+        assert!(aveh7_images(&kc).unwrap().contains(&image.as_slice()));
+        assert!(ave2_images(&kc).is_err());
+
+        // Fileset AppleAVEH7 kext.
+        let mut fs = vec![0; 0x5000];
+        let fs_cmds = [
+            segment("__TEXT", BASE, 0, 0x5000, &[]),
+            entry(
+                "com.apple.driver.AppleAVEH7",
+                BASE + kext_at as u64,
+                kext_at,
+            ),
+        ];
+        put(&mut fs, 0, &header(macho::MH_FILESET, &fs_cmds));
+        put(&mut fs, kext_at, &kext_hdr);
+        put(&mut fs, const_at + 0x47, &image);
+        put(&mut fs, const_at + 0x47 + image.len(), &[0x01; 0x200]);
+        let kc = Kernelcache::new(&fs).unwrap();
+        assert!(aveh7_images(&kc).unwrap().contains(&image.as_slice()));
+        assert!(ave2_images(&kc).is_err());
     }
 
     #[test]
