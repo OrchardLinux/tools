@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard run` compresses the firmware it adds to a RAM payload. A payload
+  that grew too large was refused by iBoot on the ibss route, and the
+  device started iOS instead: a J317's with its camera firmware, 39 MiB.
 - The ramdisk route is the default on A7 to A10X devices with iOS 12 or
   later, in `orchard resize` and `orchard install`: iOS is resized from
   Apple's restore system, without starting it and without a jailbreak.
