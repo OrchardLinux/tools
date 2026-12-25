@@ -179,6 +179,30 @@ fn releasing_datas_tail_frees_the_install_windows() {
     assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x2a8..0x2b0).contains(&i) || i >= 0x800));
 }
 
+/// The iPhone 5 GSM (N41): the same restore leaves its Data ending where the
+/// N42's does, but its System is 240 KiB smaller, so Data starts 240 KiB
+/// earlier. The release keeps 3 GiB from Data's own start.
+#[test]
+fn the_n41s_release_keeps_3_gib_from_its_own_start() {
+    let begin = DATA.0 - (240 << 10);
+    let mut h = n42();
+    h[0x200 + 40..0x200 + 48].copy_from_slice(&begin.to_le_bytes());
+    h[0x280 + 32..0x280 + 40].copy_from_slice(&begin.to_le_bytes());
+    seal(&mut h);
+    let s = lwvm::parse(&h, &h, Some(MEDIA)).unwrap();
+    assert_eq!((s.partitions[0].end, s.partitions[1].begin, s.partitions[1].end), (begin, begin, DATA.1));
+    lwvm::allow_n42_release(true);
+    let released = lwvm::n42_released(&h).expect("the N41's restore layout is released");
+    let s = lwvm::parse(&released, &released, Some(MEDIA)).unwrap();
+    let data = s.partitions.iter().find(|p| p.number == 2).unwrap();
+    assert_eq!(data.bytes, 3 << 30);
+    assert_eq!((data.begin, data.end), (begin, begin + (3 << 30)));
+    let mut runs = lwvm::free_runs(&released, &s);
+    runs.sort();
+    assert_eq!(runs, vec![(144, 36), (372, 581)]);
+    assert!(lwvm::n42_released(&released).is_none());
+}
+
 /// With `ORCHARD_N42_LWVM` (the phone's first 4 KiB) and
 /// `ORCHARD_N42_RELEASED_SHA256` (resize-hfs-n42 `release-plan`'s
 /// `expectedLwvmSHA256`): the release is byte for byte iOS's own.
