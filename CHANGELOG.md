@@ -184,11 +184,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
-- When the install system times out on its very first `info` handshake, the
-  installer now retries the session once and reports a refusal if it stays
-  silent, instead of hanging silently because the USB device was only
-  recorded after `info` succeeded.
-
+- An install system that doesn't answer the installer's first question
+  gets one fresh try, and if it stays silent the install stops and says
+  why, instead of waiting for good without a word.
+- The install no longer hangs when the first start fails after the account
+  was given and the retry works: the account given before is kept, so
+  nobody types it twice, and the install goes on after the files are
+  staged (`orchard install` waited for good after "put kernel package").
 - Two installs at the same time no longer break each other's download.
   Started while another orchard was downloading the same system, an
   install emptied the file that one was writing, and the first then

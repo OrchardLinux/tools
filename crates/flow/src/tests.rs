@@ -1310,6 +1310,46 @@ fn a_failed_install_env_boot_goes_back_to_dfu() {
     assert!(matches!(s, State::DfuAgain { why: Again::Retry, .. }));
 }
 
+/// tools#426: the account was given while the install system started, the
+/// start didn't work, and the retry from DFU mode did. The form opens with
+/// the account given (the command line asks once and goes on with it), so
+/// Install goes on: before, the account was gone and Continue did nothing,
+/// and `orchard install` waited for good after staging the files.
+#[test]
+fn the_account_given_survives_a_start_that_did_not_work() {
+    let app = App::Installer;
+    let flow = Flow { state: create_account(), ..Flow::new() };
+    let (flow, _) = step(app, flow, Event::EditAccount(account()));
+    let (flow, _) = step(app, flow, Event::ChainFailed("palera1n did not finish".into()));
+    assert!(matches!(flow.state, State::DfuAgain { why: Again::Retry, .. }), "{:?}", flow.state);
+    // Off USB and back in DFU mode, as a round goes.
+    let (flow, _) = step(app, flow, Event::Detached { id: ipad6().id });
+    let (flow, effects) = step(app, flow, dfu(ipad6()));
+    assert_eq!(effects, vec![Effect::BootInstallEnv(ipad6().id)]);
+    assert!(matches!(&flow.state, State::CreateAccount { account: a, env: None, .. } if *a == account()), "{:?}", flow.state);
+    let (flow, _) = step(app, flow, Event::EnvReady { layout: installed_layout() });
+    let (flow, effects) = step(app, flow, Event::Continue);
+    assert!(matches!(flow.state, State::Installing { .. }), "{:?}", flow.state);
+    assert!(effects.contains(&Effect::StartInstall(account())) || flow.start_waiting == Some(account()), "{effects:?}");
+}
+
+/// What the form holds is the user's: emptied, it stays empty; only a form
+/// opened anew takes the account given before, and only for its device.
+#[test]
+fn the_account_given_is_kept_only_for_a_form_opened_anew_for_its_device() {
+    let app = App::Installer;
+    let flow = Flow { state: create_account(), ..Flow::new() };
+    let (flow, _) = step(app, flow, Event::EditAccount(account()));
+    let (flow, _) = step(app, flow, Event::EditAccount(Account::default()));
+    assert!(matches!(&flow.state, State::CreateAccount { account: a, .. } if *a == Account::default()), "{:?}", flow.state);
+    // Another device's form opens empty.
+    let mut flow = flow;
+    flow.answered = Some((ipad7(), account()));
+    flow.state = State::DfuAgain { device: ipad6(), why: Again::Retry, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false };
+    let (flow, _) = step(app, flow, dfu(ipad6()));
+    assert!(matches!(&flow.state, State::CreateAccount { account: a, .. } if *a == Account::default()), "{:?}", flow.state);
+}
+
 #[test]
 fn dfu_again_stays_while_the_device_passes_through_another_mode() {
     let s = run(App::Installer, splitting(), vec![Event::SplitFinished { ok: true }, Event::Continue]).0;

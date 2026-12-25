@@ -1354,6 +1354,11 @@ pub struct Flow {
     pub download_boards: Vec<Device>,
     /// The backup before a whole-device install, in percent, while it runs.
     pub backup: Option<u8>,
+    /// The account given in this run, with the device it is for. A start
+    /// that didn't work goes into DFU mode again and back to the account
+    /// form, which opens with it: nobody answers twice, and the command
+    /// line, which asks once, goes on with it.
+    pub answered: Option<(Device, Account)>,
 }
 
 /// A system's channel: its latest release, or its newest build of main.
@@ -1798,7 +1803,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2095,13 +2100,32 @@ pub fn for_device(text: &str) -> &'static str {
 
 pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let screen = flow.screen(app);
+    let on_form = matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. });
     let (flow, effects) = step_screens(app, flow, event);
     // Skip recovery is the Options' of one screen: it goes with it.
     let mut flow = flow;
     if flow.options.skip_recovery && flow.screen(app) != screen {
         flow.options.skip_recovery = false;
     }
+    keep_answered(&mut flow, on_form);
     (flow, effects)
+}
+
+/// The account form opened anew for the device an account was given for
+/// in this run (the start didn't work, and the retry from DFU mode came
+/// back to it) opens with that account; what the form holds is kept.
+fn keep_answered(flow: &mut Flow, on_form: bool) {
+    match &mut flow.state {
+        State::CreateAccount { device, account, .. } if !on_form && *account == Account::default() => {
+            if let Some((_, given)) = flow.answered.as_ref().filter(|(d, _)| same_unit(d, device)) {
+                *account = given.clone();
+            }
+        }
+        State::CreateAccount { device, account, .. } | State::ConfirmErase { device, account, .. } if *account != Account::default() => {
+            flow.answered = Some((device.clone(), account.clone()));
+        }
+        _ => {}
+    }
 }
 
 fn step_screens(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
