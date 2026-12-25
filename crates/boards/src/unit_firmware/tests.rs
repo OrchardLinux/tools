@@ -258,3 +258,30 @@ fn another_light_sensors_calibration_is_refused() {
     assert!(refused(&|d| d[record + 5] = 10).contains("gains"));
     assert!(refused(&|d| d[record..].iter_mut().skip(164).for_each(|b| *b = 0)).contains("empty"));
 }
+
+/// Each directory's files are taken together, but not with another's.
+#[test]
+fn a_directory_without_its_files_does_not_keep_anothers_from_being_copied() {
+    let (before, after) = RECIPE.rsplit_once(r#""outputs": ["#).unwrap();
+    let recipe = before.replacen(
+        r#""efs1.bin": {"#,
+        r#""HmCl": {"volume": "Hardware", "path": "FactoryData/HmCl-*"}, "efs1.bin": {"#,
+        1,
+    ) + r#""outputs": [{"destination": "lib/firmware/apple/aop-als-cal.bin", "steps": [
+            {"step": "img4-payload@1", "input": "HmCl", "kind": "HmCl"}, {"step": "aop-als-calibration@1"}]},"#
+        + after;
+    let unit = parse(&recipe).unwrap().unwrap();
+    let groups = unit.groups();
+    let dirs: Vec<&str> = groups.iter().map(|(dir, _)| dir.as_str()).collect();
+    assert_eq!(dirs, ["lib/firmware/apple", "lib/firmware/apple/mav10"]);
+    assert_eq!(groups[0].1.inputs.keys().collect::<Vec<_>>(), ["HmCl"]);
+    assert_eq!((groups[1].1.inputs.len(), groups[1].1.outputs.len()), (4, 4));
+
+    // This phone has the modem's files only; the next has both.
+    let made = |group: &Unit, phone: &mut Fake| read_inputs(group, phone).and_then(|i| build(group, &i));
+    assert!(made(&groups[0].1, &mut phone()).is_err());
+    assert_eq!(made(&groups[1].1, &mut phone()).unwrap().len(), 4);
+    let mut both = phone().with("Hardware", "/FactoryData/HmCl-01", &img4(&im4p(b"HmCl", &hmcl(2, 8))));
+    let files = made(&groups[0].1, &mut both).unwrap();
+    assert_eq!((files[0].0.as_str(), files[0].1.len()), ("lib/firmware/apple/aop-als-cal.bin", 0x91));
+}
