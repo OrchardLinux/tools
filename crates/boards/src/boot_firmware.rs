@@ -1019,6 +1019,12 @@ mod tests {
             let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
             let mut plan = Plan::new(&catalog, &board, Some(chain)).unwrap();
             let key = encrypted_inputs(&mut plan, &store);
+            // A local manifest: a unit test never downloads the pinned one.
+            let manifest = im4m(dir.path(), b"test");
+            let boot = Boot {
+                im4m: (format == "im4p").then_some(manifest.as_path()),
+                ..Boot::default()
+            };
             let encode =
                 |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
             for input in plan.recipe.inputs.values() {
@@ -1034,15 +1040,12 @@ mod tests {
                     );
                 }
             }
-            let files = plan.images(&board, &store, &Boot::default()).unwrap();
+            let files = plan.images(&board, &store, &boot).unwrap();
             assert!(store.dir().join("firmware-keys").is_dir());
             plan.public_keys.clear();
             // Changing only cache identity forces a real rebuild with cached keys.
             plan.chain.push_str("-again");
-            assert_eq!(
-                plan.images(&board, &store, &Boot::default()).unwrap(),
-                files
-            );
+            assert_eq!(plan.images(&board, &store, &boot).unwrap(), files);
         }
     }
 
@@ -1052,7 +1055,9 @@ mod tests {
         let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
         let mut plan = Plan::new(&catalog, &board, Some("iboot")).unwrap();
         let key = encrypted_inputs(&mut plan, &store);
-        let mut pending = plan.prepare(&board, &store, &Boot::default()).unwrap();
+        let manifest = im4m(dir.path(), b"test");
+        let boot = Boot { im4m: Some(&manifest), ..Boot::default() };
+        let mut pending = plan.prepare(&board, &store, &boot).unwrap();
         assert!(pending.needs_device());
         for missing in &pending.missing {
             pending
@@ -1080,7 +1085,9 @@ mod tests {
         let store = Store::open(Some(&dir.path().join("cache"))).unwrap();
         let mut plan = Plan::new(&catalog, &board, Some("iboot")).unwrap();
         encrypted_inputs(&mut plan, &store);
-        let mut prepared = plan.prepare(&board, &store, &Boot::default()).unwrap();
+        let manifest = im4m(dir.path(), b"test");
+        let boot = Boot { im4m: Some(&manifest), ..Boot::default() };
+        let mut prepared = plan.prepare(&board, &store, &boot).unwrap();
         assert_eq!(prepared.missing.len(), 2);
         prepared.check_acquisition().unwrap();
         prepared.missing[0].pinned = false;

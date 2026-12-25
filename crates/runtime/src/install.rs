@@ -92,7 +92,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, arm32: false, gpt: None, file_root: None, erase: Vec::new(), whole_disk: false, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None, disk_chosen: None, done: Arc::default(), unit_files: None, emmc: false, in_place: None, #[cfg(test)] connect_hook: None }.run(rx));
     tx
 }
 
@@ -148,6 +148,8 @@ struct Worker {
     /// phone): the partitions the system takes there, and the kernel
     /// arguments its bootloader passes on as they are (lk2nd's extlinux).
     in_place: Option<InPlace>,
+    #[cfg(test)]
+    connect_hook: Option<Box<dyn FnMut(&orchard_usb::Device, &Device) -> std::result::Result<orchard_usb::install::Info, Fail> + Send>>,
 }
 
 /// An install into partitions that stay (`install.toml`).
@@ -643,6 +645,16 @@ impl Worker {
         self.attach_disk(usb, &device)?;
         self.receiver_failed = Arc::default();
         let arm32 = self.executor.is_arm(&device.board);
+        // Remember the device before opening and asking for info so a timeout
+        // or lost session on the first handshake can reopen it once instead of
+        // silently returning.
+        self.usb = Some(usb.clone());
+        self.device = Some(device.clone());
+        self.arm32 = arm32;
+        #[cfg(test)]
+        if let Some(hook) = self.connect_hook.as_mut() {
+            return hook(usb, &device);
+        }
         let mut session = Session::open_for(usb, arm32)?;
         let receiver_failed = self.receiver_failed.clone();
         let n42 = device.board == "n42";
@@ -701,10 +713,7 @@ impl Worker {
         }
         // A disk file is never this: the stick's eMMC is written only on the stick.
         self.emmc = crate::mediatek_emmc::applies(&self.executor, &device)?;
-        self.usb = Some(usb.clone());
         self.session = Some(session);
-        self.device = Some(device);
-        self.arm32 = arm32;
         Ok(info)
     }
 
@@ -1445,6 +1454,7 @@ mod tests {
             unit_files: None,
             emmc: false,
             in_place: None,
+            connect_hook: None,
         };
         (worker, rx, cache)
     }
@@ -1484,6 +1494,85 @@ mod tests {
         let (mut worker, events, _cache) = worker(false);
         worker.report_failure(not_responding());
         assert!(matches!(events.try_recv(), Ok(Event::InstallRefused(why)) if why.contains("0xe00002ed")));
+    }
+
+    fn test_device() -> Device {
+        Device {
+            id: orchard_flow::DeviceId("1a2b".into()),
+            board: "j420".into(),
+            name: "iPad Pro".into(),
+            model: orchard_flow::Model::IpadNoHome,
+            sequence: orchard_flow::Sequence::VolumeSequence,
+            support: orchard_flow::Support::Supported,
+            os: orchard_flow::OsVersion::Unknown,
+            routes: orchard_flow::Routes::default(),
+            arm: false,
+            a11: false,
+            passcode: None,
+            whole_device: false,
+        }
+    }
+
+    fn info_timeout() -> Fail {
+        Fail::Proto(Failure::Usb(orchard_usb::Error {
+            action: "info",
+            kind: orchard_usb::Kind::Timeout,
+            detail: "the install system went silent".into(),
+        }))
+    }
+
+    #[test]
+    fn a_timeout_on_the_first_info_retries_once_and_reports_if_still_silent() {
+        let (mut worker, events, cache) = worker(false);
+        worker.executor = Executor::new(Some(cache.path()), cache.path(), worker.events.clone());
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = attempts.clone();
+        worker.connect_hook = Some(Box::new(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Err(info_timeout())
+        }));
+        let usb = install_usb("port-1", "1a2b");
+        if let Err(e) = worker.open(&usb, test_device()) {
+            worker.report_failure(e);
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "first info timeout should reopen once");
+        assert!(worker.silence_retried);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::InstallRefused(why)) if why.contains("stopped answering") && why.contains("went silent")
+        ));
+    }
+
+    #[test]
+    fn a_timeout_on_the_first_info_recovers_when_the_retry_answers() {
+        let (mut worker, events, cache) = worker(false);
+        worker.executor = Executor::new(Some(cache.path()), cache.path(), worker.events.clone());
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = attempts.clone();
+        worker.connect_hook = Some(Box::new(move |_, _| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(info_timeout());
+            }
+            Ok(proto::Info {
+                protocol: 1,
+                ecid: Some("1a2b".into()),
+                board: "j420".into(),
+                boot_id: "boot-1".into(),
+                phase: Phase::Planned,
+                staged: Vec::new(),
+                stream: None,
+                record: None,
+                error: None,
+                features: Vec::new(),
+            })
+        }));
+        let usb = install_usb("port-1", "1a2b");
+        if let Err(e) = worker.open(&usb, test_device()) {
+            worker.report_failure(e);
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(worker.lost_to.is_none());
+        assert_eq!(events.try_recv(), Ok(Event::AccountNeeded));
     }
 
     #[test]

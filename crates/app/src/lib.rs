@@ -656,6 +656,13 @@ impl Installer {
                 field(cx, "", true, Some(6)),
                 field(cx, "", true, Some(6)),
             ];
+            // Back after a start that didn't work: the form opens with what
+            // was typed before (the flow keeps it), nothing is typed twice.
+            for (input, text) in inputs.iter().zip([&account.password, &account.password_again, &account.pin, &account.pin_again]) {
+                if !text.is_empty() {
+                    input.update(cx, |input, cx| input.set_text(text, cx));
+                }
+            }
             // The eye buttons show the fields' state: redraw when a field changes (⌘⇧H).
             for input in &inputs {
                 cx.observe(input, |_, _, cx| cx.notify()).detach();
