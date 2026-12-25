@@ -205,3 +205,56 @@ fn reads_through_a_real_container() {
     .unwrap();
     assert!(read_inputs(&missing, &mut container).is_err());
 }
+
+/// A made-up `HmCl` payload: `used` names the record in use, whose every
+/// byte says where it is, so that a wrong offset shows.
+fn hmcl(used: u8, gains: u8) -> Vec<u8> {
+    let mut data = vec![0; 0x4c + 2 * 0x13d8];
+    data[..4].copy_from_slice(b"lCmH");
+    data[10] = used;
+    data[16] = 0x23;
+    let start = 0x4c + usize::from(used - 1) * 0x13d8;
+    for (i, b) in data[start..start + 0x13d8].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    data[start + 4] = 4;
+    data[start + 5] = gains;
+    data
+}
+
+#[test]
+fn the_light_sensors_calibration_takes_the_record_in_use() {
+    let one = run(&Step::AopAlsCalibration, &hmcl(1, 8)).unwrap();
+    assert_eq!(one, run(&Step::AopAlsCalibration, &hmcl(2, 8)).unwrap());
+    assert_eq!(one.len(), 0x91);
+    let mut want = vec![1, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0x91, 0, 18, 19, 6, 7, 8, 9, 10, 11, 14, 15, 16, 4, 8];
+    want.extend(164..180);
+    want.extend(188..196);
+    for i in 0..4u8 {
+        want.extend([152 + i, 140 + 2 * i, 141 + 2 * i, 128 + 2 * i, 129 + 2 * i, 158 + i]);
+        want.extend(20 + 18 * i..36 + 18 * i);
+        want.extend([0, 0]); // the ninth gain, which this one doesn't have
+    }
+    assert_eq!(one, want);
+}
+
+#[test]
+fn another_light_sensors_calibration_is_refused() {
+    let refused = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut data = hmcl(2, 9);
+        assert!(aop_als_calibration(&data).is_ok());
+        change(&mut data);
+        aop_als_calibration(&data).unwrap_err().to_string()
+    };
+    let record = 0x4c + 0x13d8;
+    assert!(refused(&|d| d[0] = 0).contains("header"));
+    assert!(refused(&|d| d.truncate(3)).contains("header"));
+    assert!(refused(&|d| d[16] = 0x21).contains("0x21"));
+    assert!(refused(&|d| d[10] = 0).contains("record"));
+    assert!(refused(&|d| d[10] = 3).contains("record"));
+    assert!(refused(&|d| d.truncate(record + 200)).contains("record"));
+    assert!(refused(&|d| d[record + 4] = 5).contains("channels"));
+    assert!(refused(&|d| d[record + 5] = 0).contains("gains"));
+    assert!(refused(&|d| d[record + 5] = 10).contains("gains"));
+    assert!(refused(&|d| d[record..].iter_mut().skip(164).for_each(|b| *b = 0)).contains("empty"));
+}
