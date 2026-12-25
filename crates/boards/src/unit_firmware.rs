@@ -90,6 +90,26 @@ struct OutputFile {
     steps: Vec<serde_json::Map<String, serde_json::Value>>,
 }
 
+impl Unit {
+    /// The outputs by the directory they go into, each with the inputs it
+    /// reads. The files of one directory are of use only together (a modem's
+    /// loader reads them all); another directory's do without them.
+    pub fn groups(&self) -> Vec<(String, Unit)> {
+        let mut groups: BTreeMap<String, Unit> = BTreeMap::new();
+        for output in &self.outputs {
+            let (dir, _) = split(&output.destination);
+            let group = groups
+                .entry(dir.to_owned())
+                .or_insert_with(|| Unit { inputs: BTreeMap::new(), outputs: Vec::new() });
+            if let Some(input) = self.inputs.get(&output.input) {
+                group.inputs.insert(output.input.clone(), input.clone());
+            }
+            group.outputs.push(output.clone());
+        }
+        groups.into_iter().collect()
+    }
+}
+
 /// The `unit` section of a peripheral recipe's text, if it has one.
 pub fn parse(text: &str) -> Result<Option<Unit>> {
     let file: RecipeFile =
@@ -243,7 +263,8 @@ impl<S: Source> Volumes for Container<S> {
 }
 
 /// Every unit input, read from the phone's volumes: all of them or an error
-/// (a partial set is of no use to the loader that reads them).
+/// (a partial set is of no use to the loader that reads them; see
+/// `Unit::groups`).
 pub fn read_inputs(unit: &Unit, volumes: &mut dyn Volumes) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut active = BTreeMap::new();
     let mut out = BTreeMap::new();
