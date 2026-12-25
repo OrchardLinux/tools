@@ -73,6 +73,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard kernel update --kernel TREE` replaces an installed system's own
   kernel with one built from a kernel tree and keeps everything else. If the
   new one can't be put in place, the old one goes back.
+- The ramdisk resize asks the storage itself to write its cache out after the
+  partition table, and logs a refusal. On an iPad 7 iOS was shrunk but the
+  table was back at its old size after the restart, so the installer found no
+  room outside iPadOS.
 - Galaxy S5: `orchard run`, `orchard launch --disk` and `orchard install`
   refuse a kernel that is too large for lk2nd and say so. lk2nd puts the
   device tree 30 MiB above the kernel whatever the boot image asks for; a
