@@ -65,6 +65,9 @@ pub enum Step {
     /// The data behind the 40-byte header the Mav10 modem's loader expects:
     /// ten little-endian words, `magic, 3, 0, load, size, size, 0, 0, 0, 0`.
     Mav10Image { magic: u32, load: u32 },
+    /// The light sensor's calibration as the AOP takes it, from the payload
+    /// of the factory's `HmCl` file.
+    AopAlsCalibration,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +88,26 @@ struct UnitFile {
 struct OutputFile {
     destination: String,
     steps: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl Unit {
+    /// The outputs by the directory they go into, each with the inputs it
+    /// reads. The files of one directory are of use only together (a modem's
+    /// loader reads them all); another directory's do without them.
+    pub fn groups(&self) -> Vec<(String, Unit)> {
+        let mut groups: BTreeMap<String, Unit> = BTreeMap::new();
+        for output in &self.outputs {
+            let (dir, _) = split(&output.destination);
+            let group = groups
+                .entry(dir.to_owned())
+                .or_insert_with(|| Unit { inputs: BTreeMap::new(), outputs: Vec::new() });
+            if let Some(input) = self.inputs.get(&output.input) {
+                group.inputs.insert(output.input.clone(), input.clone());
+            }
+            group.outputs.push(output.clone());
+        }
+        groups.into_iter().collect()
+    }
 }
 
 /// The `unit` section of a peripheral recipe's text, if it has one.
@@ -190,6 +213,7 @@ fn output_steps(output: OutputFile, inputs: &BTreeMap<String, UnitInput>) -> Res
                 },
                 &["magic", "load"],
             ),
+            "aop-als-calibration@1" => (Step::AopAlsCalibration, &[]),
             _ => {
                 return Err(Error::new(
                     Code::Unsupported,
@@ -239,7 +263,8 @@ impl<S: Source> Volumes for Container<S> {
 }
 
 /// Every unit input, read from the phone's volumes: all of them or an error
-/// (a partial set is of no use to the loader that reads them).
+/// (a partial set is of no use to the loader that reads them; see
+/// `Unit::groups`).
 pub fn read_inputs(unit: &Unit, volumes: &mut dyn Volumes) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut active = BTreeMap::new();
     let mut out = BTreeMap::new();
@@ -344,7 +369,65 @@ fn run(step: &Step, data: &[u8]) -> Result<Vec<u8>> {
             image.extend_from_slice(data);
             image
         }
+        Step::AopAlsCalibration => aop_als_calibration(data)?,
     })
+}
+
+/// The 145 bytes iOS gives the AOP for a light sensor of four channels (such
+/// as the CT709), as its ColourSensorFilterPlugin makes them from `HmCl`: a
+/// header of 0x4c bytes, then two records, of which the header names the one
+/// in use (from 1). All numbers are little endian in both. iOS also compares
+/// the header's chip id with the sensor's; nothing here knows the sensor's.
+fn aop_als_calibration(hmcl: &[u8]) -> Result<Vec<u8>> {
+    const HEADER: usize = 0x4c;
+    const RECORD: usize = 0x13d8;
+    const LEN: usize = 0x91;
+    const CHANNELS: usize = 4;
+    const MAX_GAINS: usize = 9;
+    let bad = |why: &str| Error::new(Code::Format, format!("the light sensor's calibration {why}"));
+
+    if hmcl.len() < HEADER || &hmcl[..4] != b"lCmH" {
+        return Err(bad("has no HmCl header"));
+    }
+    if !matches!(hmcl[16], 0x23 | 0x3a) {
+        return Err(bad(&format!("is for a sensor of type {:#04x}, not one of four channels", hmcl[16])));
+    }
+    let record = usize::from(hmcl[10])
+        .checked_sub(1)
+        .and_then(|i| hmcl.get(HEADER + i * RECORD..HEADER + (i + 1) * RECORD))
+        .ok_or_else(|| bad("names a record it does not have"))?;
+    let gains = usize::from(record[5]);
+    if usize::from(record[4]) != CHANNELS || !(1..=MAX_GAINS).contains(&gains) {
+        return Err(bad("has another number of channels or gains"));
+    }
+
+    let mut out = vec![0; LEN];
+    let mut put = |at: usize, from: std::ops::Range<usize>| {
+        out[at..at + from.len()].copy_from_slice(&record[from]);
+    };
+    put(12, 18..20);
+    put(14, 6..12);
+    put(20, 14..17);
+    put(23, 4..6);
+    // Each channel's share of the lux value, times 65536.
+    put(25, 164..180);
+    put(41, 188..196);
+    for i in 0..CHANNELS {
+        let at = 49 + 24 * i;
+        put(at, 152 + i..153 + i);
+        put(at + 1, 140 + 2 * i..142 + 2 * i);
+        put(at + 3, 128 + 2 * i..130 + 2 * i);
+        put(at + 5, 158 + i..159 + i);
+        put(at + 6, 20 + 18 * i..20 + 18 * i + 2 * gains);
+    }
+    if out[25..41].iter().all(|&b| b == 0) {
+        return Err(bad("is empty"));
+    }
+    out[0] = 1;
+    out[1..5].copy_from_slice(&2u32.to_le_bytes());
+    out[9] = 1;
+    out[10..12].copy_from_slice(&(LEN as u16).to_le_bytes());
+    Ok(out)
 }
 
 /// The IM4P itself, or the one inside an IMG4.

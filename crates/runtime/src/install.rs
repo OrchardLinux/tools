@@ -1037,10 +1037,15 @@ impl Worker {
         }
         let files = match self.copy_unit_files(board) {
             Ok(None) => Vec::new(),
-            Ok(Some(files)) => {
-                let bytes: usize = files.iter().map(|(_, data)| data.len()).sum();
-                eprintln!("{} install: copied this phone's own firmware from iOS: {} files, {bytes} bytes", stamp(), files.len());
-                files
+            Ok(Some(copied)) => {
+                if !copied.files.is_empty() {
+                    let bytes: usize = copied.files.iter().map(|(_, data)| data.len()).sum();
+                    eprintln!("{} install: copied this phone's own firmware from iOS: {} files, {bytes} bytes", stamp(), copied.files.len());
+                }
+                for (dir, why) in &copied.missing {
+                    eprintln!("{} install: this phone's own firmware for {dir} was not copied from iOS: {why}", stamp());
+                }
+                copied.files
             }
             Err(e) => {
                 eprintln!("{} install: this phone's own firmware was not copied from iOS: {e}", stamp());
@@ -1051,7 +1056,7 @@ impl Worker {
         files
     }
 
-    fn copy_unit_files(&mut self, board: &str) -> std::result::Result<Option<Vec<(String, Vec<u8>)>>, Fail> {
+    fn copy_unit_files(&mut self, board: &str) -> std::result::Result<Option<crate::unit_copy::Copied>, Fail> {
         let Some(unit) = self.executor.unit_firmware(board)? else { return Ok(None) };
         if self.disk.is_some() {
             // The install system's disk is the file; iOS stays as it is.
