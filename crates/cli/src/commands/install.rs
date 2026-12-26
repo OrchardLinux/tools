@@ -3897,7 +3897,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     let limit = (args.wait != 0).then(|| Duration::from_secs(args.wait));
                     wait_for_ios(&rx, &phone.id, limit).say(&mut out);
                 } else {
-                    out.sub(orchard_flow::install_failed_text(flow.state.device(), flow.install_untouched, flow.disk_install));
+                    out.sub(flow.install_failed_text());
                     out.muted(&why);
                 }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
@@ -3935,9 +3935,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.sub(line);
                     return finish(&mut out, Exit::Done, "done", "");
                 }
-                out.heading("Starting it again later", None);
-                out.sub(orchard_flow::for_device(&format!("After a restart your iPad starts iPadOS as usual. To start {name},")).to_owned());
-                out.term.line(vec![s("  run ", SUB), s("orchard launch", BLUE), s(orchard_flow::for_device(" and put your iPad in DFU mode."), SUB)]);
+                starting_again(&mut out, &name, flow.whole_ipad);
                 if ssh_chosen {
                     out.term.blank();
                     out.heading("Signing in from this computer", None);
@@ -3963,6 +3961,14 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. } => {}
         }
     }
+}
+
+/// 12.3's "Starting it again later": what a restart does, and the way back.
+fn starting_again(out: &mut Out, name: &str, whole_ipad: bool) {
+    out.heading("Starting it again later", None);
+    let restart = if whole_ipad { orchard_flow::RESTART_WITHOUT_IPADOS } else { "After a restart your iPad starts iPadOS as usual." };
+    out.sub(orchard_flow::for_device(&format!("{restart} To start {name},")).to_owned());
+    out.term.line(vec![s("  run ", SUB), s("orchard launch", BLUE), s(orchard_flow::for_device(" and put your iPad in DFU mode."), SUB)]);
 }
 
 /// 12.3 for a system installed into a disk file: it started from the file,
@@ -5261,6 +5267,20 @@ mod tests {
         assert!(shown.contains("  wait for it to finish, or stop it"), "{shown:?}");
         // Nothing of the way into DFU mode.
         assert!(!shown.contains("DFU") && !shown.contains("recovery"), "{shown:?}");
+    }
+
+    #[test]
+    fn the_end_says_what_a_restart_does_with_and_without_ipados() {
+        let said = |whole_ipad: bool| {
+            let screen = Screen::default();
+            let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+            starting_again(&mut out, "Omarchy A", whole_ipad);
+            screen.take()
+        };
+        let (kept, erased) = (said(false), said(true));
+        assert!(kept.contains(" as usual. To start Omarchy A,") && !kept.contains("recovery mode"), "{kept:?}");
+        assert!(erased.contains(" in recovery mode after a restart. To start Omarchy A,") && !erased.contains("as usual"), "{erased:?}");
+        assert!(kept.contains("orchard launch") && erased.contains("orchard launch"));
     }
 
     #[test]

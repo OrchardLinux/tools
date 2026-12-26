@@ -3343,6 +3343,28 @@ fn on_a12_the_whole_ipad_takes_the_usbliter8_path_from_ipados() {
 }
 
 #[test]
+fn an_install_that_erased_ipados_never_says_it_is_still_there() {
+    let app = App::Installer;
+    let installing = |whole_ipad: bool| {
+        let state = State::Installing { device: xr(), percent: 40, link: Link::Up, streamed: false, step: None };
+        Flow { state, whole_ipad, ..Flow::new() }
+    };
+    let failed = |whole_ipad: bool, event: Event| {
+        let (flow, _) = step(app, installing(whole_ipad), event);
+        assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+        flow.install_failed_text()
+    };
+    // In the words of the device on the cable, a global other tests change.
+    let refused = || Event::InstallRefused("reads back differently".into());
+    assert!(failed(false, refused()).ends_with(" and your data weren't touched."));
+    assert!(failed(true, refused()).ends_with(" and your data may be erased already."));
+    assert!(failed(true, Event::InstallRefusedUntouched("too small".into())).ends_with(" and your data weren't touched."));
+    // The end still knows it, for what a restart does.
+    let (flow, _) = step(app, installing(true), Event::InstallFinished { ok: true });
+    assert!(flow.whole_ipad && matches!(flow.state, State::Starting { .. }), "{:?}", flow.state);
+}
+
+#[test]
 fn the_launcher_starts_a_device_found_in_recovery_mode_with_ibss() {
     let launch = |device: Device, mode: UsbMode, options: Options| {
         let mut flow = Flow::new();
