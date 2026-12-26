@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- iPhone 8, 8 Plus and X: the ibss route no longer ends in iOS again about
+  20 seconds after the exploit. Apple's iBSS could take the start for one
+  after an abnormal reset and restart the phone before it came up on USB;
+  that check is turned off in the iBSS that is sent.
 - An install onto the eMMC of a Fire TV Stick (2nd generation) puts its
   kernel in as a package, as every other install does, so the stick gets
   kernel updates with its system updates.
