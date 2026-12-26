@@ -59,6 +59,7 @@ extern int launch_activate_socket(const char *name, int **fds, size_t *count);
 #endif
 #define GET_BLOCK_SIZE _IOR('d', 24, uint32_t)
 #define GET_BLOCK_COUNT _IOR('d', 25, uint64_t)
+#define SYNCHRONIZE_CACHE _IO('d', 22)  // DKIOCSYNCHRONIZECACHE
 #define MAX_LINE (4 << 20)
 #define LOG_MAX (64 << 10)
 
@@ -1666,6 +1667,20 @@ static void release_volumes(void) {
 }
 #endif
 
+// Asks the storage to write its cache out. F_FULLFSYNC is a request to a file
+// system; a disk's own node takes DKIOCSYNCHRONIZECACHE, so ask both ways.
+// Reading back can't tell whether it worked (the cache answers), so the answer
+// goes into the log.
+static void flush_storage(int fd) {
+    struct stat s;
+    if (fsync(fd)) say("flush: fsync: %s", strerror(errno));
+    if (!fstat(fd, &s) && !S_ISREG(s.st_mode)) {
+        if (ioctl(fd, SYNCHRONIZE_CACHE)) say("flush: DKIOCSYNCHRONIZECACHE: %s", strerror(errno));
+        else say("flush: the storage wrote its cache out");
+    }
+    if (fcntl(fd, F_FULLFSYNC)) say("flush: F_FULLFSYNC: %s", strerror(errno));
+}
+
 // The GPT with the container's partition ending where the container now
 // ends, and without the entries of `gone`: the backup first, then the
 // primary, then read again. 0, or why not in `why`.
@@ -1720,8 +1735,7 @@ static int gpt_write(const layout *l, int64_t apfs_bytes, const int *gone, int n
         close(fd);
         return -1;
     }
-    fsync(fd);
-    fcntl(fd, F_FULLFSYNC);
+    flush_storage(fd);
     int same = !readat(fd, check, padded, table_lba * sector) && !memcmp(check, table, padded) && !readat(fd, check, sector, sector) && !memcmp(check, header, sector);
     close(fd);
     if (!same) { snprintf(why, max, "The partition table does not read back as written."); return -1; }
