@@ -36,7 +36,7 @@ the first time it is used, when no `orchard` is there yet.
 
 | Inside | Holds |
 | --- | --- |
-| `files/` | downloads, by SHA-256 |
+| `files/` | downloads, by SHA-256, and inflated compressed disk images |
 | `components/`, `work/`, `kernel-work/`, `git/`, `ccache/` | the build's ([build.md](build.md)) |
 | `recipes/` | the build's copy of orchard's dev build recipes |
 | `data/`, `board-data/` | board data |
