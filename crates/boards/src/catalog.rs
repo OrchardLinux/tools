@@ -93,6 +93,21 @@ pub struct Chip {
     /// phone's boot partition where none is there yet.
     #[serde(default)]
     pub lk2nd: Option<Lk2nd>,
+    /// U-Boot for the chip's phones, for the `u-boot` route: built from its
+    /// source by orchard's recipe (`boot/u-boot/build.py`).
+    #[serde(default, rename = "u-boot")]
+    pub uboot: Option<UBoot>,
+}
+
+/// How U-Boot is configured for a chip (`[u-boot]` in the chip file).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UBoot {
+    /// The make targets that configure it, in their order.
+    pub config: Vec<String>,
+    /// Where it unpacks a kernel to: 2 MiB aligned RAM that neither the
+    /// firmware nor U-Boot itself uses.
+    pub kernel_address: u32,
 }
 
 /// A pinned release of lk2nd for a chip (`[lk2nd]` in the chip file): one
@@ -215,9 +230,14 @@ pub struct InstallData {
     #[serde(default)]
     pub boot_fs: Option<String>,
     /// What the board's bootloader reads besides the BLS entries:
-    /// `extlinux` (lk2nd), which boot-entries writes from them.
+    /// `extlinux` (lk2nd), which boot-entries writes from them, or `u-boot`:
+    /// the newest entry in the `boot_image` partition, beside U-Boot.
     #[serde(default)]
     pub loader: Option<String>,
+    /// With `u-boot`: the partition U-Boot is in (Samsung's `BOOT`), which
+    /// the installed system writes its kernel into, beside U-Boot.
+    #[serde(default)]
+    pub boot_image: Option<String>,
     /// Where the values come from.
     pub source: String,
 }
@@ -856,8 +876,17 @@ impl Board {
             (Some(_), other) => return bad(format!("boot_fs {other:?} is not ext2")),
             (None, Some(_)) => return bad("boot_fs without a boot partition".into()),
         }
-        if !matches!(data.loader.as_deref(), None | Some("extlinux")) {
-            return bad(format!("loader {:?} is not extlinux", data.loader));
+        match (data.loader.as_deref(), data.boot_image.as_deref()) {
+            (None | Some("extlinux"), None) => {}
+            (Some("u-boot"), Some(_)) if data.boot.is_none() => {}
+            (Some("u-boot"), _) => {
+                return bad("loader u-boot needs a boot_image partition and no boot partition".into())
+            }
+            (_, Some(_)) => return bad("boot_image without loader u-boot".into()),
+            (other, None) => return bad(format!("loader {other:?} is not extlinux or u-boot")),
+        }
+        if data.boot_image.as_deref() == Some(data.root.as_str()) {
+            return bad("root and boot_image are the same partition".into());
         }
         if data.boot.as_deref() == Some(data.root.as_str()) {
             return bad("root and boot are the same partition".into());
@@ -913,6 +942,11 @@ impl Board {
             return Err(Error::new(Code::Format, "the installed boot's dtb is no device tree name").context(path.display()));
         }
         Ok(data)
+    }
+
+    /// Whether the board has a peripheral firmware recipe.
+    pub fn has_peripheral_recipe(&self) -> bool {
+        self.peripheral_recipe.is_some()
     }
 
     pub fn recipe(&self, kind: Kind) -> Result<Recipe> {

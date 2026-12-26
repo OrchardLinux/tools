@@ -15,6 +15,7 @@ pub fn boot(route: &str, catalog: &Catalog, store: &Store, board: &str, session:
     match route {
         "mediatek-brom" => crate::mediatek::boot(catalog, store, board, session, linux, say),
         "lk2nd" => crate::lk2nd::boot(catalog, board, session, linux, say),
+        "u-boot" => crate::lk2nd::boot_uboot(catalog, board, session, linux, say),
         other => Err(Error::new(Code::Unsupported, format!("the {other} route has no start of a zImage yet"))),
     }
 }

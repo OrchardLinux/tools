@@ -546,6 +546,13 @@ pub enum KernelCommand {
         #[arg(long, value_name = "ARGS")]
         options: Option<String>,
     },
+    /// Replace the system's own kernel with one built from a kernel tree. The
+    /// rest of the system and its data stay; it starts with the next restart
+    Update {
+        /// The kernel tree to build
+        #[arg(long, value_name = "TREE")]
+        kernel: std::path::PathBuf,
+    },
     /// Take a development kernel off again: its entry, files and modules
     Remove {
         /// Its release

@@ -365,6 +365,21 @@ pub fn build_m1n1(build: &Build) -> Result<PathBuf> {
     Ok(entry.join("m1n1.bin"))
 }
 
+/// U-Boot for the chip `soc`, built from the tree `source` as it is and
+/// packed for the bootloader that starts it (`boot/u-boot/build.py`). Its
+/// build output stays in the tree, in `.orchard-out/`.
+pub fn uboot_from(build: &Build, soc: &str, source: &Path) -> Result<PathBuf> {
+    let recipe = build.root.join("boot/u-boot/build.py");
+    if !recipe.is_file() {
+        return Err(Error::new(Code::NotFound, "this orchard data has no U-Boot recipe (boot/u-boot)"));
+    }
+    let source = source.canonicalize().context(source.display())?;
+    let output = source.join(".orchard-out").join(format!("u-boot-{soc}.img"));
+    let args: [&OsStr; 5] = [soc.as_ref(), "--source".as_ref(), source.as_os_str(), "--output".as_ref(), output.as_os_str()];
+    build.python(&recipe, &args)?;
+    Ok(output)
+}
+
 /// m1n1's 32-bit build, which the m1n1 producer writes beside `m1n1.bin`.
 pub fn m1n1_armv7(m1n1: &Path) -> Result<PathBuf> {
     let path = m1n1.with_file_name("m1n1-armv7.macho");
