@@ -1,17 +1,21 @@
 //! Members of a ZIP archive such as an IPSW, read without fetching the
 //! whole archive.
 use super::stored_deflate::{Index, Plan, StoredDeflate};
-use orchard_cache::source::{Slice, Source};
+use orchard_cache::source::{FileSource, Slice, Source};
+use orchard_cache::store::sha256;
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::zip::{self, Entry, Method};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Directories larger than this are refused. Real IPSWs stay far below it.
 const MAX_DIRECTORY: u64 = 64 << 20;
-/// Bytes per read while streaming a member: few round trips, bounded memory.
-const CHUNK: u64 = 8 << 20;
+/// Bytes per read while streaming a member: enough ranges for the remote
+/// source's connections to fill the link, bounded memory.
+const CHUNK: u64 = 32 << 20;
 
 pub struct Archive<S> {
     source: S,
@@ -19,6 +23,8 @@ pub struct Archive<S> {
     directory: u64,
     /// Deflated members read at random so far: see [`Archive::random`].
     indexes: BTreeMap<String, Arc<Index>>,
+    /// Inflated fallback copies checked in this process.
+    checked: HashSet<PathBuf>,
 }
 
 impl<S: Source> Archive<S> {
@@ -59,6 +65,7 @@ impl<S: Source> Archive<S> {
             entries,
             directory: directory.offset,
             indexes: BTreeMap::new(),
+            checked: HashSet::new(),
         })
     }
 
@@ -125,44 +132,84 @@ impl<S: Source> Archive<S> {
 
     pub fn random_with(&mut self, name: &str, plan: Plan) -> Result<Box<dyn Source + '_>> {
         let (entry, start) = self.locate(name)?;
-        let bytes = Slice::new(&mut self.source, start, entry.compressed_size).context(name)?;
         match entry.method {
-            Method::Stored => Ok(Box::new(bytes)),
-            Method::Deflate => Ok(Box::new(match self.indexes.get(name) {
-                Some(index) => StoredDeflate::reopen(bytes, entry.size, index.clone()),
-                None => {
-                    let member = StoredDeflate::open_with(bytes, entry.size, plan).context(name)?;
-                    self.indexes.insert(name.to_owned(), member.index());
-                    member
-                }
-            })),
+            Method::Stored => {
+                let bytes = Slice::new(&mut self.source, start, entry.size).context(name)?;
+                Ok(Box::new(bytes))
+            }
+            Method::Deflate => {
+                let index = self.index_for(name, &entry, start, plan)?;
+                let bytes =
+                    Slice::new(&mut self.source, start, entry.compressed_size).context(name)?;
+                Ok(Box::new(StoredDeflate::reopen(bytes, entry.size, index)))
+            }
             Method::Other(_) => unreachable!("rejected by locate"),
         }
     }
 
-    fn copy_from(&mut self, entry: &Entry, start: u64, out: &mut impl Write) -> Result<u64> {
-        let mut chunks = Chunks {
-            source: &mut self.source,
-            next: start,
-            end: start + entry.compressed_size,
-            buffer: io::Cursor::new(Vec::new()),
-        };
-        let (written, crc) = match entry.method {
-            Method::Stored => copy_checked(&mut chunks, out, entry.size)?,
+    /// Random access to a disk image member, with a cache directory for a
+    /// deflated member whose stored blocks cannot be followed in place: it
+    /// is inflated once into `dir`, checked by size and CRC-32, and read
+    /// from there. Members that can be read in place never touch the cache.
+    pub fn random_cached(&mut self, name: &str, dir: &Path) -> Result<Box<dyn Source + '_>> {
+        let (entry, start) = self.locate(name)?;
+        match entry.method {
+            Method::Stored => {
+                let bytes = Slice::new(&mut self.source, start, entry.size).context(name)?;
+                Ok(Box::new(bytes))
+            }
             Method::Deflate => {
-                let mut inflate = flate2::read::DeflateDecoder::new(&mut chunks);
-                let result = copy_checked(&mut inflate, out, entry.size)?;
-                if inflate.total_in() != entry.compressed_size {
-                    return Err(Error::new(Code::Format, "data after the compressed stream"));
+                let path = dir.join(inflated_name(&entry));
+                if self.checked.contains(&path) || intact(&path, &entry)? {
+                    self.checked.insert(path.clone());
+                    return Ok(Box::new(FileSource::open(&path)?));
                 }
-                result
+                let index = match self.index_for(name, &entry, start, Plan::default()) {
+                    Ok(index) => Some(index),
+                    Err(e) if e.code == Code::Format => None,
+                    Err(e) => return Err(e),
+                };
+                match index {
+                    Some(index) => {
+                        let bytes = Slice::new(&mut self.source, start, entry.compressed_size)
+                            .context(name)?;
+                        Ok(Box::new(StoredDeflate::reopen(bytes, entry.size, index)))
+                    }
+                    None => inflated(
+                        &mut self.source,
+                        &mut self.checked,
+                        name,
+                        &entry,
+                        start,
+                        dir,
+                    ),
+                }
             }
             Method::Other(_) => unreachable!("rejected by locate"),
-        };
-        if written != entry.size || crc != entry.crc32 {
-            return Err(Error::new(Code::Format, "wrong size or CRC-32"));
         }
-        Ok(written)
+    }
+
+    /// The stored-block index of a deflated member, found once per archive.
+    fn index_for(
+        &mut self,
+        name: &str,
+        entry: &Entry,
+        start: u64,
+        plan: Plan,
+    ) -> Result<Arc<Index>> {
+        if let Some(index) = self.indexes.get(name) {
+            return Ok(index.clone());
+        }
+        let bytes = Slice::new(&mut self.source, start, entry.compressed_size).context(name)?;
+        let member = StoredDeflate::open_with(bytes, entry.size, plan).context(name)?;
+        let index = member.index();
+        drop(member);
+        self.indexes.insert(name.to_owned(), index.clone());
+        Ok(index)
+    }
+
+    fn copy_from(&mut self, entry: &Entry, start: u64, out: &mut impl Write) -> Result<u64> {
+        copy_from(&mut self.source, entry, start, out)
     }
 
     /// The entry and where its data starts, after checking its local header.
@@ -197,6 +244,116 @@ impl<S: Source> Archive<S> {
             return Err(Error::new(Code::Format, "overlaps the ZIP directory"));
         }
         Ok(start)
+    }
+}
+
+/// Random access to a member inflated once into `dir`: a damaged or
+/// incomplete copy is inflated again, and a failed inflation leaves nothing
+/// behind.
+fn inflated<S: Source>(
+    source: &mut S,
+    checked: &mut HashSet<PathBuf>,
+    name: &str,
+    entry: &Entry,
+    start: u64,
+    dir: &Path,
+) -> Result<Box<dyn Source>> {
+    let path = dir.join(inflated_name(entry));
+    if !checked.contains(&path) {
+        if !intact(&path, entry)? {
+            inflate(source, entry, start, &path).context(name)?;
+        }
+        checked.insert(path.clone());
+    }
+    Ok(Box::new(FileSource::open(&path)?))
+}
+
+/// Inflates a member into `path`, through a temporary file beside it that is
+/// renamed only once the whole member checked out.
+fn inflate<S: Source>(source: &mut S, entry: &Entry, start: u64, path: &Path) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).context(dir.display())?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = Temp(dir.join(format!(".{name}.{}", std::process::id())));
+    let mut file = io::BufWriter::with_capacity(
+        1 << 20,
+        fs::File::create(&temp.0).context(temp.0.display())?,
+    );
+    copy_from(source, entry, start, &mut file)?;
+    file.into_inner()
+        .map_err(|e| Error::from(e.into_error()))?
+        .sync_all()?;
+    fs::rename(&temp.0, path).context(path.display())?;
+    Ok(())
+}
+
+fn copy_from<S: Source>(
+    source: &mut S,
+    entry: &Entry,
+    start: u64,
+    out: &mut impl Write,
+) -> Result<u64> {
+    let mut chunks = Chunks {
+        source,
+        next: start,
+        end: start + entry.compressed_size,
+        buffer: io::Cursor::new(Vec::new()),
+    };
+    let (written, crc) = match entry.method {
+        Method::Stored => copy_checked(&mut chunks, out, entry.size)?,
+        Method::Deflate => {
+            let mut inflate = flate2::read::DeflateDecoder::new(&mut chunks);
+            let result = copy_checked(&mut inflate, out, entry.size)?;
+            if inflate.total_in() != entry.compressed_size {
+                return Err(Error::new(Code::Format, "data after the compressed stream"));
+            }
+            result
+        }
+        Method::Other(_) => unreachable!("rejected by locate"),
+    };
+    if written != entry.size || crc != entry.crc32 {
+        return Err(Error::new(Code::Format, "wrong size or CRC-32"));
+    }
+    Ok(written)
+}
+
+/// The cache file name of a deflated member's inflated copy: it changes
+/// whenever the member's contents could.
+fn inflated_name(entry: &Entry) -> String {
+    let identity = format!(
+        "zip member {}: {} bytes, {} compressed, CRC-32 {:08x}",
+        entry.name, entry.size, entry.compressed_size, entry.crc32
+    );
+    format!("inflated-{}", sha256(identity.as_bytes()))
+}
+
+/// Whether `path` holds the member's inflated bytes. A damaged copy is
+/// removed, to be inflated again.
+fn intact(path: &Path, entry: &Entry) -> Result<bool> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::from(e).context(path.display())),
+    };
+    let size = file.metadata().context(path.display())?.len();
+    let good = size == entry.size
+        && match copy_checked(&mut file, &mut io::sink(), entry.size) {
+            Ok((written, crc)) => written == entry.size && crc == entry.crc32,
+            Err(e) if e.code == Code::Format => false,
+            Err(e) => return Err(e.context(path.display())),
+        };
+    if !good {
+        fs::remove_file(path).context(path.display())?;
+    }
+    Ok(good)
+}
+
+/// A temporary file, removed when dropped (on success it was renamed away).
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -374,6 +531,78 @@ mod tests {
         drop(image);
         // A member compressed throughout has no bytes to read in place.
         assert!(archive.random("b").is_err());
+    }
+
+    /// A disk image-like member: different bytes at every offset.
+    fn image() -> Vec<u8> {
+        (0..300_000u32)
+            .flat_map(|i| (i.wrapping_mul(2_654_435_761) >> 7).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn random_access_to_a_compressed_member_inflates_it_once_into_the_cache() {
+        let data = image();
+        let bytes = zip(&[("rootfs.dmg", &data, true)]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = Archive::open(bytes.clone()).unwrap();
+        let mut member = archive.random_cached("rootfs.dmg", dir.path()).unwrap();
+        assert_eq!(member.size(), data.len() as u64);
+        for (offset, len) in [(0, 16), (200_003, 4096), (data.len() - 7, 7), (65_535, 2)] {
+            assert_eq!(
+                member.read_at(offset as u64, len).unwrap(),
+                data[offset..offset + len]
+            );
+        }
+        assert!(member.read_at(data.len() as u64 - 1, 2).is_err());
+        drop(member);
+        // One inflated copy, no temporary file left beside it.
+        let files: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("inflated-"));
+
+        // Another process reuses the copy; a damaged copy is inflated again.
+        let mut again = Archive::open(bytes.clone()).unwrap();
+        assert_eq!(
+            again
+                .random_cached("rootfs.dmg", dir.path())
+                .unwrap()
+                .read_at(8, 8)
+                .unwrap(),
+            data[8..16]
+        );
+        let mut damaged = fs::read(&files[0]).unwrap();
+        damaged[100] ^= 1;
+        fs::write(&files[0], damaged).unwrap();
+        let mut fresh = Archive::open(bytes.clone()).unwrap();
+        assert_eq!(
+            fresh
+                .random_cached("rootfs.dmg", dir.path())
+                .unwrap()
+                .read_at(96, 8)
+                .unwrap(),
+            data[96..104]
+        );
+        assert_eq!(fs::read(&files[0]).unwrap(), data);
+
+        // A corrupt deflated member leaves no copy behind.
+        let mut bad = bytes;
+        bad[1000] ^= 0x55;
+        let empty = tempfile::tempdir().unwrap();
+        let mut corrupt = Archive::open(bad).unwrap();
+        let e = corrupt
+            .random_cached("rootfs.dmg", empty.path())
+            .err()
+            .unwrap();
+        assert_eq!(e.code, Code::Format);
+        assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
     }
 
     #[test]

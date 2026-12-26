@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Firmware files inside a disk image that the IPSW compresses can also be
+  read when its DEFLATE stream cannot be followed in place (such as the
+  iPad 4's iOS 10.3.3 root filesystem): the image is inflated once into
+  the cache, checked against its size and CRC-32, and reused by later
+  runs. Disk images whose stored blocks can be followed are still read in
+  place.
 - Firmware recipes can extract the A8/A8X video encoder firmware from the
   AppleAVEH7 kext in a kernelcache (`aveh7-firmware-from-kernelcache@1`),
   for hardware H.264 encoding (such as the iPad Air 2's `apple/ave-t7001.bin`).

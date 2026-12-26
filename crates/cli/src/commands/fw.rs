@@ -24,7 +24,7 @@ pub fn run(global: &Global, command: &Fw) -> Result<Output> {
             image,
         } => {
             let target = resolve(global, source)?;
-            ls(&mut target.open()?, target.board(), path, image)
+            ls(&mut open(global, &target)?, target.board(), path, image)
         }
         Fw::Cat {
             source,
@@ -259,6 +259,15 @@ impl Report for File {
     }
 }
 
+/// Opens a firmware whose compressed disk images go to `--cache`, if given.
+fn open(global: &Global, target: &Target) -> Result<Firmware> {
+    let mut fw = target.open()?;
+    if let Some(cache) = global.cache.as_deref() {
+        fw.use_cache(cache);
+    }
+    Ok(fw)
+}
+
 fn cat(global: &Global, target: &Target, path: &str, image: &ImageArgs) -> Result<File> {
     let (bytes, cached) = match target {
         // A recipe input: cached, and checked against the recipe's hash.
@@ -270,7 +279,7 @@ fn cat(global: &Global, target: &Target, path: &str, image: &ImageArgs) -> Resul
             (fetched.bytes, fetched.cached)
         }
         _ => {
-            let mut fw = target.open()?;
+            let mut fw = open(global, target)?;
             let bytes = match at(&fw, target.board(), image, path) {
                 None => fw.member(path, MAX_FILE)?,
                 Some((class, at)) => fw.read(
