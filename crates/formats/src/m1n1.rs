@@ -189,10 +189,15 @@ pub fn pack(m1n1: &[u8], payload: &Payload) -> Result<Vec<u8>> {
     parts.extend(payload.logo);
     parts.extend(bootargs.as_deref());
     parts.extend(payload.dtbs);
-    parts.push(payload.kernel);
-    if let Some((header, archive)) = &initramfs {
-        parts.push(header);
-        parts.push(archive);
+    let kernel = payload.kernel;
+    match &initramfs {
+        // m1n1 stops at an inline ARM64 Image: its header gives the size
+        // in memory, not the file length. Put the sized initramfs first.
+        Some((header, archive)) if kernel.get(0x38..0x3c) == Some(b"ARM\x64".as_slice()) => {
+            parts.extend([header.as_slice(), *archive, kernel]);
+        }
+        Some((header, archive)) => parts.extend([kernel, header.as_slice(), *archive]),
+        None => parts.push(kernel),
     }
     if is_macho(m1n1) {
         parts.push(&[0; 4]);
@@ -352,6 +357,27 @@ mod tests {
         ]
         .concat();
         assert_eq!(pack(b"M1N1", &payload).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_inline_arm64_image_comes_after_the_initramfs() {
+        let tree = dtb(40);
+        let mut kernel = [0u8; 64];
+        kernel[0x10..0x18].copy_from_slice(&4096u64.to_le_bytes()); // in-memory size
+        kernel[0x38..0x3c].copy_from_slice(b"ARM\x64");
+        let payload = Payload {
+            dtbs: &[&tree],
+            kernel: &kernel,
+            initramfs: Some(b"INI\0HOOK"),
+            ..Payload::default()
+        };
+        let tagged = b"m1n1_initramfs\x08\0\0\0INI\0HOOK";
+        for (loader, end) in [(b"M1N1".as_slice(), &[][..]), (&MACHO_ARM64, &[0; 4][..])] {
+            assert_eq!(
+                pack(loader, &payload).unwrap(),
+                [loader, &tree, tagged, &kernel, end].concat()
+            );
+        }
     }
 
     #[test]

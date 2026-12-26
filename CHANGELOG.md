@@ -13,6 +13,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- With an uncompressed ARM64 `Image`, m1n1 now receives the initramfs,
+  including the hook that lets `orchard launch --disk` find the host disk.
 - The ibss route no longer stops with "DFU clear status: unknown (error
   0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
   silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
