@@ -13,6 +13,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- With an uncompressed ARM64 `Image`, m1n1 now receives the initramfs,
+  including the hook that lets `orchard launch --disk` find the host disk.
 - Firmware recipes can extract the A8/A8X video encoder firmware from the
   AppleAVEH7 kext in a kernelcache (`aveh7-firmware-from-kernelcache@1`),
   for hardware H.264 encoding (such as the iPad Air 2's `apple/ave-t7001.bin`).
