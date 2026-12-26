@@ -200,6 +200,7 @@ impl<'a> Inputs<'a> {
     fn firmware(&mut self, ipsw: &Ipsw) -> Result<&mut Firmware> {
         if !self.firmware.contains_key(&ipsw.url) {
             let mut firmware = Firmware::open_ipsw(ipsw)?;
+            firmware.use_cache(self.store.dir());
             firmware.add_keys(public_keys(self.board, self.recipe, ipsw));
             self.firmware.insert(ipsw.url.clone(), firmware);
         }
@@ -358,6 +359,9 @@ pub struct Firmware {
     manifest: Manifest,
     /// Published keys of encrypted members, by member.
     keys: BTreeMap<String, PublicKey>,
+    /// The cache a compressed disk image is inflated into; the default
+    /// cache when not set.
+    cache: Option<PathBuf>,
 }
 
 impl Firmware {
@@ -395,7 +399,14 @@ impl Firmware {
             archive,
             manifest,
             keys: BTreeMap::new(),
+            cache: None,
         })
+    }
+
+    /// Inflates compressed disk images into the cache at `dir` (the directory
+    /// a [`Store`] opens) in place of the default one.
+    pub fn use_cache(&mut self, dir: &Path) {
+        self.cache = Some(dir.to_owned());
     }
 
     /// Keys published for this firmware's encrypted members, by member:
@@ -565,7 +576,10 @@ impl Firmware {
                     ),
                 )
             })?;
-        let mut file = self.archive.random(&name)?;
+        // A disk image member whose deflated blocks can't be followed in
+        // place is inflated once into the cache, with the other cached files.
+        let files = Store::open(self.cache.as_deref())?.dir().join("files");
+        let mut file = self.archive.random_cached(&name, &files)?;
         let start = file
             .read_at(0, file.size().min(8) as usize)
             .context(&name)?;

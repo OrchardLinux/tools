@@ -51,7 +51,7 @@ impl<S: Source> Bits<'_, S> {
                 return Err(bad("compressed start of the member is longer than 1 MiB"));
             }
             if at < self.base || at >= self.base + self.buffer.len() as u64 {
-                let len = (self.source.size().saturating_sub(at)).min(4096) as usize;
+                let len = (self.source.size().saturating_sub(at)).min(64 << 10) as usize;
                 if len == 0 {
                     return Err(bad("compressed member ends early"));
                 }
