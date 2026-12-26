@@ -83,7 +83,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     crate::bench::say_device(board, session.device());
     let mut lines: Vec<String> = Vec::new();
     let mut say = |message: &str| {
-        eprintln!("{} ibss: {message}", crate::install::stamp());
+        orchard_cache::note!("{} ibss: {message}", crate::install::stamp());
         orchard_cache::runlog::shown("orchard", &format!("ibss: {message}"));
         lines.push(message.to_owned());
         let _ = executor.events().send(Event::StartLog("gaster and the patched iBSS".into(), lines.clone()));
@@ -675,7 +675,7 @@ pub fn arm_m1n1(executor: &Executor, board: &str, ecid: Option<&str>, purpose: A
     let starts = |m1n1: &[u8]| purpose == ArmUse::Install || installed::starts_arm_entries(m1n1);
     let predates = "its boot manager predates 32-bit entries (it lists them as \"architecture is not aa64\")";
     let chosen = |m1n1: Vec<u8>, from: String| {
-        eprintln!("{} ibss: m1n1 for {}: {from}", crate::install::stamp(), board.name);
+        orchard_cache::note!("{} ibss: m1n1 for {}: {from}", crate::install::stamp(), board.name);
         *CHOSEN.lock().expect("chosen m1n1") = Some(from.clone());
         Ok(Some((m1n1, from)))
     };
@@ -693,7 +693,7 @@ pub fn arm_m1n1(executor: &Executor, board: &str, ecid: Option<&str>, purpose: A
             }
             if let Some(ecid) = ecid {
                 if let Err(e) = installed::remember(executor.cache(), ecid, &board.name, &release, &executor.index()) {
-                    eprintln!("{} ibss: the release's m1n1 was not kept for this device: {e}", crate::install::stamp());
+                    orchard_cache::note!("{} ibss: the release's m1n1 was not kept for this device: {e}", crate::install::stamp());
                 }
             }
             return chosen(release, "the release's build".into());
@@ -727,14 +727,26 @@ pub fn arm_m1n1_ready(executor: &Executor, board: &str, ecid: Option<&str>, purp
 }
 
 /// Orchard's published 32-bit m1n1 for `board`: the board's own build,
-/// from the newest build's record (the one kept here offline); the
+/// the one kept here at once (the newest is fetched in the background for
+/// the next start), else from the newest build's record; the
 /// generic build where none is published for the board, and on a chip that
 /// needs the board's own build (`board`, the A6), only a generic build that
 /// arms the chip's watchdog itself.
 fn published_arm_m1n1(store: &Store, board: &Board, chip: &Chip) -> Result<Vec<u8>> {
     let names = arm_m1n1_files(&board.name);
+    if let Some(held) = loaders::existing(store) {
+        let offers_own = held.loaders.get("m1n1").is_some_and(|l| l.files.iter().any(|f| f.asset == names[0]));
+        let here = match offers_own || chip.m1n1 == "board" {
+            true => loaders::cached(store, &held, "m1n1", &names[0]),
+            false => loaders::cached(store, &held, "m1n1", &names[1]),
+        };
+        if let Some(m1n1) = here {
+            loaders::refresh(store);
+            return Ok(m1n1);
+        }
+    }
     let own = |record: &loaders::Record| loaders::file(store, record, "m1n1", &names[0]).ok();
-    // The newest build's record (or, offline, the one here).
+    // Not here yet: the newest build's record.
     let record = loaders::resolve(store).ok();
     if let Some(m1n1) = record.as_ref().and_then(own) {
         return Ok(m1n1);

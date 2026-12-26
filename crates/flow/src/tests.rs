@@ -1994,12 +1994,15 @@ fn a_run_that_starts_ipados_instead_is_sent_into_recovery_again() {
     assert_eq!(phase(&waiting), Some(recovery::Phase::Waiting));
     let (s, e) = update(app, waiting, seen(ipad6(), UsbMode::Normal));
     assert!(e.is_empty() && matches!(s, State::DfuAgain { awaits_start: true, .. }), "it waits for Start: {e:?}");
+    // At once: no run is left that says it is still restarting.
+    assert!(matches!(s, State::DfuAgain { recovery: None, again: true, .. }) && crate::timer(&s).is_none(), "{s:?}");
     let (s, e) = update(app, s, Event::Continue);
     assert_eq!(e, vec![Effect::EnterRecovery(ipad6().id)]);
-    // Back in recovery mode: the steps, saying that it didn't work.
+    // In recovery mode because Start sent it there: a new run, at its steps,
+    // and the device starts normally again if this one is given up too.
     let (s, e) = update(app, s, recovery(ipad6()));
-    assert!(e.is_empty());
-    assert_eq!(phase(&s), Some(recovery::Phase::Ready { again: true, problem: None }));
+    assert_eq!(e, vec![Effect::PrepareRecovery(ipad6().id)]);
+    assert_eq!(phase(&s), Some(recovery::Phase::ready()));
     // The same after the run had ended.
     let ended = run(app, restarted(), vec![Event::Timeout, Event::Timeout, Event::Timeout]).0;
     assert_eq!(phase(&ended), None);

@@ -29,7 +29,7 @@ pub fn stamp() -> String {
 fn timed(what: &str, bytes: u64, started: std::time::Instant) {
     let secs = started.elapsed().as_secs_f64();
     let mb = bytes as f64 / 1e6;
-    eprintln!("{} timing: {what}: {mb:.1} MB in {secs:.1} s ({:.1} MB/s)", stamp(), mb / secs.max(0.001));
+    orchard_cache::note!("{} timing: {what}: {mb:.1} MB in {secs:.1} s ({:.1} MB/s)", stamp(), mb / secs.max(0.001));
 }
 
 /// The device's writer's result as one line: where the image write's time
@@ -384,7 +384,7 @@ impl Worker {
         // still on its way (a 32-bit board's keep-alive) fails as it goes:
         // the install succeeded, so nothing is reported or retried.
         if self.done() {
-            eprintln!("install: after done, the device left: {e}");
+            orchard_cache::note!("install: after done, the device left: {e}");
             self.session = None;
             return;
         }
@@ -397,7 +397,7 @@ impl Worker {
             // Silent while still on USB: one fresh session, then it is reported
             // (a cable pulled shows up on USB by itself; the device keeps going).
             Fail::Proto(Failure::Usb(e)) if e.kind == orchard_usb::Kind::Timeout => {
-                eprintln!("{} install: the session timed out: {e}", stamp());
+                orchard_cache::note!("{} install: the session timed out: {e}", stamp());
                 self.session = None;
                 if self.silence_retried {
                     self.send(Event::InstallRefused(format!("the install system stopped answering: {e}")));
@@ -411,7 +411,7 @@ impl Worker {
             // Still attached (the session broke, the device didn't): one
             // fresh session, then it is reported, never left hanging silently.
             Fail::Proto(f) if f.lost() => {
-                eprintln!("install: the session was lost: {f}");
+                orchard_cache::note!("install: the session was lost: {f}");
                 self.session = None;
                 let attached = self.usb.as_ref().is_some_and(|usb| {
                     orchard_usb::list().is_ok_and(|all| all.iter().any(|d| d.location == usb.location && d.system == usb.system))
@@ -430,11 +430,11 @@ impl Worker {
             // The framing is lost: only a fresh session (SET_INTERFACE) helps.
             // Once: a second one in a row is reported, not retried for ever.
             Fail::Proto(Failure::Refused(r)) if r.code == "protocol" && self.protocol_retried => {
-                eprintln!("install: protocol error again: {}", r.message);
+                orchard_cache::note!("install: protocol error again: {}", r.message);
                 self.send(Event::InstallRefused(format!("the install system refused the installer's messages: {}", r.message)));
             }
             Fail::Proto(Failure::Refused(r)) if r.code == "protocol" => {
-                eprintln!("install: protocol error: {}", r.message);
+                orchard_cache::note!("install: protocol error: {}", r.message);
                 self.protocol_retried = true;
                 self.session = None;
                 if let (Some(usb), Some(device)) = (self.usb.clone(), self.device.clone()) {
@@ -453,11 +453,11 @@ impl Worker {
                 }
             }
             e => {
-                eprintln!("install: {e}");
+                orchard_cache::note!("install: {e}");
                 // After a lost session, the first failure is the cause.
                 match self.lost_to.take() {
                     Some(first) => {
-                        eprintln!("install: the session before this one was lost: {first}");
+                        orchard_cache::note!("install: the session before this one was lost: {first}");
                         self.send(Event::InstallRefused(format!("{first}; picking the install up again failed: {e}")));
                     }
                     None => self.send(Event::InstallRefused(e.to_string())),
@@ -513,7 +513,7 @@ impl Worker {
             // (the stick in its boot ROM's download mode), and the flow
             // starts it for this disk from there.
             Err(Fail::Restart(why)) => {
-                eprintln!("{} install: the install system running on the device has another disk ({why}): restarting it", stamp());
+                orchard_cache::note!("{} install: the install system running on the device has another disk ({why}): restarting it", stamp());
                 self.send(Event::Restarting(device.id.clone()));
                 self.session = None;
                 self.usb = None;
@@ -539,13 +539,13 @@ impl Worker {
         let device = self.device.clone().ok_or(Fail::Other(Error::new(Code::NotFound, "no device")))?;
         match crate::mediatek_emmc::size(&self.executor, &device) {
             Ok(bytes) => {
-                eprintln!("{} install: the whole eMMC, {:.1} GB", stamp(), bytes as f64 / 1e9);
+                orchard_cache::note!("{} install: the whole eMMC, {:.1} GB", stamp(), bytes as f64 / 1e9);
                 self.send(Event::EnvReady { layout: emmc_layout(bytes) });
             }
             // Not a stick this install knows, or it couldn't be read: the
             // check writes nothing, and the screen says so.
             Err(e) => {
-                eprintln!("{} install: the stick's check: {e}", stamp());
+                orchard_cache::note!("{} install: the stick's check: {e}", stamp());
                 self.send(Event::InstallRefusedUntouched(e.to_string()));
             }
         }
@@ -557,7 +557,7 @@ impl Worker {
     /// writing, then the finishing steps). A refusal before the first
     /// write says nothing was written.
     fn start_emmc(&mut self, account: &Account) {
-        eprintln!("{} timing: install pressed (the whole eMMC)", stamp());
+        orchard_cache::note!("{} timing: install pressed (the whole eMMC)", stamp());
         let mut written = false;
         let result = self.run_emmc(account, &mut written);
         // The receiver's session is not used again: the stick restarts, or the install stopped.
@@ -568,11 +568,11 @@ impl Worker {
                 self.send(Event::InstallFinished { ok: true });
             }
             Err(e) if !written => {
-                eprintln!("{} install: stopped before anything was written: {e}", stamp());
+                orchard_cache::note!("{} install: stopped before anything was written: {e}", stamp());
                 self.send(Event::InstallRefusedUntouched(e.to_string()));
             }
             Err(e) => {
-                eprintln!("{} install: {e}", stamp());
+                orchard_cache::note!("{} install: {e}", stamp());
                 self.send(Event::InstallRefused(e.to_string()));
             }
         }
@@ -595,7 +595,7 @@ impl Worker {
         };
         crate::mediatek_emmc::run(&executor, &device.clone(), &mut plan_account, Some(secrets), &mut |progress| {
             if let crate::mediatek_emmc::Progress::Said(line) = &progress {
-                eprintln!("{} install: {line}", stamp());
+                orchard_cache::note!("{} install: {line}", stamp());
             }
             *written |= matches!(progress, crate::mediatek_emmc::Progress::Writing(_));
             if let Some(event) = crate::mediatek_emmc::flow_event(&progress) {
@@ -678,11 +678,11 @@ impl Worker {
                     Event::InstallProgress(((*written as f64 / *bytes as f64) * 100.0) as u8)
                 }
                 proto::Event::Step(step) => {
-                    eprintln!("{} timing: finishing step {step}", stamp());
+                    orchard_cache::note!("{} timing: finishing step {step}", stamp());
                     Event::InstallStep(step.clone())
                 }
                 proto::Event::Done(_) => {
-                    eprintln!("{} timing: done", stamp());
+                    orchard_cache::note!("{} timing: done", stamp());
                     done.store(true, Ordering::SeqCst);
                     // A disk file goes on being served: the installed system
                     // starts from it now, as every install's does (orchard's
@@ -729,7 +729,7 @@ impl Worker {
             Some(path) => path,
             None => self.choose_disk(&choice, device)?,
         };
-        eprintln!("install: into the disk file {}", path.display());
+        orchard_cache::note!("install: into the disk file {}", path.display());
         self.send(Event::DiskFile(path.display().to_string()));
         let stop = Arc::new(AtomicBool::new(false));
         let (refused, said) = std::sync::mpsc::channel();
@@ -829,7 +829,7 @@ impl Worker {
                 }
                 let (root, boot) = install_plan::in_place_parts(&gpt, &found.data)?;
                 let layout = in_place_layout(&gpt, &root, boot.as_ref());
-                eprintln!(
+                orchard_cache::note!(
                     "{} install: {}; the system takes {} (partition {}){}, the table stays",
                     stamp(),
                     describe_disk(&gpt, &layout),
@@ -856,11 +856,11 @@ impl Worker {
                 return Err(Fail::Other(Error::new(Code::Unsupported, WHOLE_DISK_UNSUPPORTED)));
             }
             let (whole, erase) = install_plan::whole_disk(&gpt)?;
-            eprintln!("{} install: the whole disk; erasing {} partitions", stamp(), erase.len());
+            orchard_cache::note!("{} install: the whole disk; erasing {} partitions", stamp(), erase.len());
             (gpt, self.erase) = (whole, erase);
         }
         let layout = flow_layout(&gpt);
-        eprintln!("{} install: {}", stamp(), describe_disk(&gpt, &layout));
+        orchard_cache::note!("{} install: {}", stamp(), describe_disk(&gpt, &layout));
         self.gpt = Some(gpt);
         self.send(Event::EnvReady { layout });
         Ok(())
@@ -915,7 +915,7 @@ impl Worker {
             plan["erase"] = json!(self.erase);
         }
         if let Some((pkg, _)) = &self.executor.kernel_package(&device.board)? {
-            eprintln!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
+            orchard_cache::note!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
             plan["kernel_package"] = json!({
                 "path": format!("{STAGING}/{}", pkg.file),
                 "base": pkg.base,
@@ -946,7 +946,7 @@ impl Worker {
         }
         let t = std::time::Instant::now();
         let nodes = self.session()?.plan(&plan)?;
-        eprintln!("{} timing: plan written in {:.1} s; partitions {nodes}", stamp(), t.elapsed().as_secs_f64());
+        orchard_cache::note!("{} timing: plan written in {:.1} s; partitions {nodes}", stamp(), t.elapsed().as_secs_f64());
         Ok(())
     }
 
@@ -1039,11 +1039,11 @@ impl Worker {
             Ok(None) => Vec::new(),
             Ok(Some(files)) => {
                 let bytes: usize = files.iter().map(|(_, data)| data.len()).sum();
-                eprintln!("{} install: copied this phone's own firmware from iOS: {} files, {bytes} bytes", stamp(), files.len());
+                orchard_cache::note!("{} install: copied this phone's own firmware from iOS: {} files, {bytes} bytes", stamp(), files.len());
                 files
             }
             Err(e) => {
-                eprintln!("{} install: this phone's own firmware was not copied from iOS: {e}", stamp());
+                orchard_cache::note!("{} install: this phone's own firmware was not copied from iOS: {e}", stamp());
                 Vec::new()
             }
         };
@@ -1074,7 +1074,7 @@ impl Worker {
     }
 
     fn start(&mut self, account: &Account) -> std::result::Result<(), Fail> {
-        eprintln!("{} timing: install pressed", stamp());
+        orchard_cache::note!("{} timing: install pressed", stamp());
         self.write_plan(account)?;
         // Anything the plan needs that isn't on the device yet (a resumed install).
         self.stage()?;
@@ -1109,7 +1109,7 @@ impl Worker {
         let (offset, length) = self.file_root.ok_or(Fail::Other(Error::new(Code::NotFound, "no root partition planned")))?;
         let region = FileRegion::open(&path, offset, length)?;
         let t = std::time::Instant::now();
-        eprintln!("{} timing: root written into the disk file from here", stamp());
+        orchard_cache::note!("{} timing: root written into the disk file from here", stamp());
         let total = map.restored_bytes().max(1);
         let events = self.events.clone();
         let last = std::cell::Cell::new(0u8);
@@ -1132,11 +1132,11 @@ impl Worker {
         let root = self.executor.download(&release.root)?;
         let mut file = std::fs::File::open(&root).map_err(|e| Fail::Other(e.into()))?;
         let t = std::time::Instant::now();
-        eprintln!("{} timing: stream starts", stamp());
+        orchard_cache::note!("{} timing: stream starts", stamp());
         let answer = self.session()?.stream(release.root.bytes, &release.root.sha256, &mut file)?;
         timed("stream root image (verified on the device)", release.root.bytes, t);
         if let Some(writer) = answer.get("writer") {
-            eprintln!("{} timing: {}", stamp(), writer_timing(writer));
+            orchard_cache::note!("{} timing: {}", stamp(), writer_timing(writer));
         }
         self.send(Event::Streamed);
         Ok(())
@@ -1250,7 +1250,7 @@ const DISK_INTERFACE_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// more before going on: the driver sees it leave and come back first, so
 /// what this session reports finds the flow at the device again.
 fn add_disk_interface(executor: &Executor, usb: &orchard_usb::Device, device: &Device) -> std::result::Result<orchard_usb::Device, Fail> {
-    eprintln!("{} install: the install system running on the device has no disk interface: adding it", stamp());
+    orchard_cache::note!("{} install: the install system running on the device has no disk interface: adding it", stamp());
     crate::mediatek_emmc::add_disk_interface(executor, device)
         .map_err(|e| Error::new(e.code, format!("the install system running on the device has no disk interface, and adding it failed: {e}")))?;
     let start = std::time::Instant::now();
@@ -1260,7 +1260,7 @@ fn add_disk_interface(executor: &Executor, usb: &orchard_usb::Device, device: &D
         let Some(back) = devices.into_iter().find(|d| d.location == usb.location && d.identity.ecid == usb.identity.ecid) else { continue };
         let back = if back.approval_pending { wait_for_approval(&back)? } else { back };
         if orchard_usb::disk::has_interface(&back).unwrap_or(false) {
-            eprintln!("{} install: the disk interface is up", stamp());
+            orchard_cache::note!("{} install: the disk interface is up", stamp());
             std::thread::sleep(std::time::Duration::from_secs(2));
             return Ok(back);
         }

@@ -70,7 +70,7 @@ pub fn watch(names: Vec<String>, unit: Option<String>, events: Sender<Event>) {
                     Ok(bytes) => {
                         seen.extend_from_slice(&bytes);
                         if said(&seen) {
-                            eprintln!("{} timing: the system says it is ready", crate::install::stamp());
+                            orchard_cache::note!("{} timing: the system says it is ready", crate::install::stamp());
                             let _ = events.send(Event::SystemReady);
                             return;
                         }
@@ -84,7 +84,7 @@ pub fn watch(names: Vec<String>, unit: Option<String>, events: Sender<Event>) {
                 }
             }
         }
-        eprintln!("ready: the system didn't say it is ready within {} s", listen.as_secs());
+        orchard_cache::note!("ready: the system didn't say it is ready within {} s", listen.as_secs());
     });
 }
 

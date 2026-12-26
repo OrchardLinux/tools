@@ -491,6 +491,9 @@ pub enum M1n1Command {
 pub enum DataCommand {
     /// Fetch orchard's main branch now, and which m1n1 and Pongo are current
     Update,
+    /// Fetches main's newer copy for the next command (orchard runs it itself).
+    #[command(hide = true)]
+    FetchNext,
 }
 
 #[derive(Subcommand)]
@@ -677,7 +680,7 @@ impl Global {
     /// branch, fetched or refreshed as needed.
     pub fn data_dir(&self) -> orchard_cache::Result<std::path::PathBuf> {
         let store = orchard_cache::store::Store::open(self.cache.as_deref())?;
-        Ok(orchard_boards::data::board_data::resolve(self.data.as_deref(), &store)?.dir)
+        Ok(crate::commands::data::resolve(self.data.as_deref(), &store)?.dir)
     }
 }
 

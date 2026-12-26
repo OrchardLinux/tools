@@ -27,7 +27,7 @@ pub fn plan() -> Option<(usize, Vec<usize>)> {
     }
     let mut cores = allowed();
     if cores.len() < 2 {
-        eprintln!("busy-cpu: does nothing on this system");
+        orchard_cache::note!("busy-cpu: does nothing on this system");
         return None;
     }
     let tool = cores.pop()?;
@@ -135,7 +135,7 @@ pub fn on_core<T>((core, others): (usize, Vec<usize>), work: impl FnOnce() -> T)
 
 /// [`around`] with the cores given.
 pub fn around_with<T>(tool: &str, (core, others): (usize, Vec<usize>), work: impl FnOnce() -> T) -> T {
-    eprintln!("busy CPU: {tool} on core {core}, {} cores kept busy until it ends", others.len());
+    orchard_cache::note!("busy CPU: {tool} on core {core}, {} cores kept busy until it ends", others.len());
     let busy = Busy::start(&others);
     stay_on(core);
     let done = work();

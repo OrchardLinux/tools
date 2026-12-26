@@ -489,11 +489,11 @@ fn keep_log(ssh: &Ssh, path: &str, who: &str) {
     match ssh.sh(&format!("[ -f {path} ] && tail -n 40 {path} 1>&2"), None, Duration::from_secs(20)) {
         Ok(ran) if ran.code == Some(0) => {
             for line in ran.stderr.lines().filter(|l| !l.trim().is_empty()) {
-                eprintln!("{} {who}: {line}", crate::install::stamp());
+                orchard_cache::note!("{} {who}: {line}", crate::install::stamp());
             }
         }
-        Ok(ran) => eprintln!("{} {who}: its log could not be read ({})", crate::install::stamp(), if ran.stderr.trim().is_empty() { "none on the device".to_owned() } else { ran.stderr.trim().to_owned() }),
-        Err(e) => eprintln!("{} {who}: its log could not be read ({e})", crate::install::stamp()),
+        Ok(ran) => orchard_cache::note!("{} {who}: its log could not be read ({})", crate::install::stamp(), if ran.stderr.trim().is_empty() { "none on the device".to_owned() } else { ran.stderr.trim().to_owned() }),
+        Err(e) => orchard_cache::note!("{} {who}: its log could not be read ({e})", crate::install::stamp()),
     }
 }
 
@@ -625,7 +625,7 @@ fn wait_unlocked(ssh: &Ssh, udid: &str, on_locked: impl FnMut()) -> Result<()> {
 pub fn companion(executor: &Executor, soc: &str, ecid: Option<&str>, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
     let (udid, ssh) = start(executor, soc, ecid)?;
     wait_unlocked(&ssh, &udid, || {
-        eprintln!("{} checkra1n: data partition is locked; waiting for the device to be unlocked", crate::install::stamp());
+        orchard_cache::note!("{} checkra1n: data partition is locked; waiting for the device to be unlocked", crate::install::stamp());
     })?;
     let (program, pidfile) = (format!("{COMPANION}/orchard-companion"), format!("{COMPANION}/helper.pid"));
     ssh.must(

@@ -8,12 +8,13 @@
 //! as the Mach-O a patched iBoot starts, with the monitor stub.
 //!
 //! Which keys are current is a small record in the cache directory
-//! (`data/loaders.json`). Using a device asks for the newest dev build
-//! first (one small request, [`super::newest`]) and, when it is newer than
-//! the record, reads its record and fetches the loader files this computer
-//! used for it before the record replaces the one here: the set in use is
-//! never left half replaced. Where orchard's releases can't be reached,
-//! the record here stands in, so what worked once works again offline.
+//! (`data/loaders.json`). A device is started with the loader the record
+//! here names when its file is here ([`cached`]), without waiting for the
+//! network; the newest dev build is asked for beside it ([`refresh`]).
+//! When that is newer, the loader files this computer used are fetched for
+//! it before its record replaces the one here: the set in use is never
+//! left half replaced. Only a loader that is not here is waited for
+//! ([`resolve`]).
 //! `data update` reads the newest record at once. A loader's file is
 //! fetched when the record names a key that is not in the cache yet.
 use super::newest::plain;
@@ -146,14 +147,31 @@ pub fn existing(store: &Store) -> Option<Record> {
     serde_json::from_str(&text).ok()
 }
 
-/// The record to use: the newest dev build's, asked first
+/// [`resolve`] in the background, for the next start.
+pub fn refresh(store: &Store) {
+    let dir = store.dir().to_owned();
+    std::thread::spawn(move || {
+        if let Err(error) = Store::open(Some(&dir)).and_then(|store| resolve(&store)) {
+            orchard_cache::note!("orchard's loaders: the newest could not be fetched: {error}");
+        }
+    });
+}
+
+/// The file `asset` of the loader `name` for the record's key, if it is in
+/// the cache: never fetched.
+pub fn cached(store: &Store, record: &Record, name: &str, asset: &str) -> Option<Vec<u8>> {
+    let loader = record.loaders.get(name)?;
+    store.get(&Key::Origin(format!("loader {name} {} {asset}", loader.key))).ok().flatten()
+}
+
+/// The newest dev build's record, asked for now
 /// ([`super::newest`]). A newer build's record replaces the one here only
 /// once the loader files this computer used are fetched for it, so the
 /// set in use stays whole. Where orchard's releases can't be reached, the
 /// record here, said in one line: what worked once works again offline.
 pub fn resolve(store: &Store) -> Result<Record> {
     let newest = super::newest::dev_build(store.dir());
-    resolve_with(store, newest, &mut |url| get(url, 256 << 20), &|line| eprintln!("{line}"))
+    resolve_with(store, newest, &mut |url| get(url, 256 << 20), &|line| orchard_cache::note!("{line}"))
 }
 
 fn resolve_with(
@@ -593,6 +611,18 @@ mod tests {
             Ok(b"REBUILT".to_vec())
         });
         assert_eq!(bytes.unwrap(), b"REBUILT");
+    }
+
+    #[test]
+    fn a_cached_file_is_found_by_the_records_key_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        let mut record = sample();
+        assert_eq!(cached(&store, &record, "m1n1", "m1n1.bin"), None);
+        file_with(&store, &record, "m1n1", "m1n1.bin", |_| Ok(b"M1N1".to_vec())).unwrap();
+        assert_eq!(cached(&store, &record, "m1n1", "m1n1.bin").as_deref(), Some(b"M1N1".as_slice()));
+        record.loaders.get_mut("m1n1").unwrap().key = "dd44".into();
+        assert_eq!(cached(&store, &record, "m1n1", "m1n1.bin"), None);
     }
 
     #[test]

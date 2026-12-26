@@ -291,7 +291,7 @@ pub fn pair(socket: &Path, udid: &str) -> Result<()> {
     }
     usbmux::save_pair_record(socket, udid, &record)?;
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().remove(udid);
-    eprintln!("{} lockdown: paired with {udid}", crate::install::stamp());
+    orchard_cache::note!("{} lockdown: paired with {udid}", crate::install::stamp());
     Ok(())
 }
 

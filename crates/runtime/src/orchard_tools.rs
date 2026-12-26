@@ -1,12 +1,10 @@
 //! Orchard's tools (Pongo, m1n1, board data) for the launcher: from the
 //! chosen Orchard (the newest dev build or orchard's newest release),
-//! checked against its SHA256SUMS. Every start asks for the newest build
-//! first (one small request for the dev build); when it is newer than the
-//! set kept here (`orchard-tools.json`), its three files are downloaded
-//! before the set kept is replaced, so a set that started a device stays
-//! whole. Where orchard's releases can't be reached, the set kept here is
-//! used, said in one line: what worked once works again offline. Only the
-//! very first start needs the network.
+//! checked against its SHA256SUMS. A start uses the set kept here
+//! (`orchard-tools.json`) at once and never waits for the network; the
+//! newest build is asked for beside it, and its three files are downloaded
+//! before the set kept is replaced, for the next start. Only a start with
+//! no whole set here (the first one) waits for the download.
 use crate::release::Receipt;
 use orchard_cache::http::Http;
 use orchard_cache::source::Source;
@@ -28,16 +26,49 @@ pub struct Tools {
     pub board_data: Receipt,
 }
 
-/// The tools to start with: the newest build's, their files downloaded by
+/// The tools to start with: the set kept here where all its files are
+/// (`here`), with the newest build's fetched in the background for the next
+/// start; else the newest build's, their files downloaded by `fetch_file`.
+pub fn current(
+    cache: &Path,
+    orchard: &orchard_flow::Orchard,
+    here: impl Fn(&Receipt) -> bool,
+    fetch_file: impl Fn(&Receipt) -> Result<PathBuf> + Send + 'static,
+) -> Result<Tools> {
+    let Some(held) = whole(recall(cache, orchard), here) else {
+        return latest(cache, orchard, fetch_file);
+    };
+    let (cache, orchard, build) = (cache.to_owned(), orchard.clone(), held.build.clone());
+    std::thread::spawn(move || match latest(&cache, &orchard, fetch_file) {
+        Ok(newest) if newest.build != build => orchard_cache::note!("Orchard's tools: {} is here for the next start (this one uses {build})", newest.build),
+        Ok(_) => {}
+        // This start has what it needs; the next one asks again.
+        Err(error) => orchard_cache::note!("Orchard's tools: the newest could not be fetched: {error}"),
+    });
+    Ok(held)
+}
+
+/// The set kept, where its build is known and every file of it is here.
+fn whole(held: Option<Tools>, here: impl Fn(&Receipt) -> bool) -> Option<Tools> {
+    held.filter(|h| !h.build.is_empty() && [&h.pongo, &h.m1n1, &h.board_data].into_iter().all(here))
+}
+
+/// The newest build's tools, asked for now, their files downloaded by
 /// `fetch_file` first; offline, the set kept here.
 pub fn latest(cache: &Path, orchard: &orchard_flow::Orchard, fetch_file: impl Fn(&Receipt) -> Result<PathBuf>) -> Result<Tools> {
     choose(
         cache,
         orchard,
         crate::channel::base(cache, orchard),
-        |base, name| fetch(base, name),
-        fetch_file,
-        &|line| eprintln!("{line}"),
+        |base, name| {
+            let tools = fetch(base, name)?;
+            if let Some(held) = recall(cache, orchard).filter(|h| h.build != name) {
+                crate::channel::carry(cache, &held.build, name, &fetch_file)?;
+            }
+            Ok(tools)
+        },
+        &fetch_file,
+        &|line| orchard_cache::note!("{line}"),
     )
 }
 
@@ -167,8 +198,20 @@ mod tests {
         assert_eq!(recall(dir.path(), &Orchard::Latest), None, "another Orchard's set");
     }
 
+    /// A start waits for the network only where a file of the set is missing.
     #[test]
-    fn a_start_takes_the_newest_build_first() {
+    fn a_whole_set_here_starts_without_asking() {
+        assert_eq!(whole(Some(set("dev-1")), |_| true), Some(set("dev-1")));
+        assert_eq!(whole(Some(set("dev-1")), |r| !r.url.ends_with("m1n1.bin")), None);
+        assert_eq!(whole(None, |_| true), None);
+        // Kept before the build was named: asked for again.
+        let mut unnamed = set("dev-1");
+        unnamed.build.clear();
+        assert_eq!(whole(Some(unnamed), |_| true), None);
+    }
+
+    #[test]
+    fn an_update_takes_the_newest_build() {
         let dir = tempfile::tempdir().unwrap();
         let fetched = RefCell::new(Vec::new());
         let fetch_file = |r: &Receipt| {
