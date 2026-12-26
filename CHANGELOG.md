@@ -32,6 +32,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   the board's firmware recipe lists it (`aop-als-calibration@1`). The phone's
   own files are now taken directory by directory: a phone whose light sensor
   has none still gets its modem's files, and the other way round.
+- `orchard launch` leaves the start to m1n1, as pressing power would: hold a
+  volume key to get its boot picker on the device, with every installed
+  system and iOS. With several systems the picker shows for five seconds
+  first. `--list` and `--entry` choose from the computer as before.
 - Firmware recipes can extract the A8/A8X video encoder firmware from the
   AppleAVEH7 kext in a kernelcache (`aveh7-firmware-from-kernelcache@1`),
   for hardware H.264 encoding (such as the iPad Air 2's `apple/ave-t7001.bin`).
@@ -221,6 +225,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The launcher starts the device the same way: several installed systems are
+  chosen on the device's own screen, no longer in the window.
 - An install system that doesn't answer the installer's first question
   gets one fresh try, and if it stays silent the install stops and says
   why, instead of waiting for good without a word.

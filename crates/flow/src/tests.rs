@@ -1101,6 +1101,22 @@ fn launcher_starts_a_single_entry_immediately() {
 }
 
 #[test]
+fn launcher_is_done_once_m1n1_goes_on_by_itself() {
+    for picker in [false, true] {
+        let flow = Flow { state: launching(), ..Flow::new() };
+        let (flow, e) = step(App::Launcher, flow, Event::StartsByItself { picker });
+        assert!(matches!(flow.state, State::Starting { .. }));
+        assert!(flow.entry_started && flow.picker == picker);
+        assert!(e.is_empty(), "the computer starts nothing more: {e:?}");
+        // The device leaving USB, as it does now, starts nothing again.
+        let (flow, e) = step(App::Launcher, flow, Event::Detached { id: ipad6().id });
+        assert!(flow.entry_started, "still handed over");
+        let starts = |e: &Effect| matches!(e, Effect::ListEntries(_) | Effect::BootEntry(_));
+        assert!(!e.iter().any(starts), "{e:?}");
+    }
+}
+
+#[test]
 fn launcher_asked_to_ask_starts_no_single_entry_by_itself() {
     let (flow, _) = step(App::Launcher, Flow::new(), Event::AskEntry);
     let (flow, _) = step(App::Launcher, flow, dfu(ipad6()));
