@@ -5,8 +5,10 @@
 //! flow takes up in another mode (running iOS, in recovery mode) before
 //! anything is done to it. It is kept for the flow's device at its USB
 //! port, through its modes and while it is briefly gone between them, and
-//! let go when the flow has dropped it. A window that is only open holds
-//! nothing. A device that other work holds is left to it until it is free.
+//! let go when the flow has dropped it, or waits for the user's board to
+//! take it into pwned DFU mode (`Flow::holds`). A window that is only open
+//! holds nothing. A device that other work holds is left to it until it is
+//! free.
 use orchard_cache::lock::{self, Lock};
 use orchard_cache::Code;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,7 +50,7 @@ pub enum Adopted {
 
 impl Held {
     #[cfg(test)]
-    fn in_dir(dir: &std::path::Path) -> Held {
+    pub(crate) fn in_dir(dir: &std::path::Path) -> Held {
         Held { dir: Some(dir.to_owned()), ..Held::default() }
     }
 
@@ -126,7 +128,7 @@ impl Held {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -137,7 +139,7 @@ mod tests {
 
     /// Whether other work could take the device: asked as another process
     /// would, since this one continues a lock it holds itself.
-    fn free(dir: &std::path::Path, port: &str) -> bool {
+    pub(crate) fn free(dir: &std::path::Path, port: &str) -> bool {
         // No lock file yet: nobody has ever held it.
         match std::fs::File::options().read(true).write(true).open(dir.join(format!("{port}.lock"))) {
             Ok(file) => file.try_lock().is_ok(),
@@ -147,7 +149,7 @@ mod tests {
 
     /// Free within a moment: another test's child holds a copy of a
     /// released lock between its fork and its exec.
-    fn freed(dir: &std::path::Path, port: &str) -> bool {
+    pub(crate) fn freed(dir: &std::path::Path, port: &str) -> bool {
         (0..200).any(|_| {
             free(dir, port) || {
                 std::thread::sleep(std::time::Duration::from_millis(20));

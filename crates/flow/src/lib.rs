@@ -1550,6 +1550,19 @@ pub struct InUse {
 }
 
 impl Flow {
+    /// The device this run keeps other work off: the one it works on
+    /// ([`State::working`]), but not while the user takes it into pwned DFU
+    /// mode with their board. Nothing is done to it here then, and `orchard
+    /// dfu enter` may bring it as far as DFU mode. A restart this run asked
+    /// for first (out of the helper's iOS, out of an installed system) is
+    /// its own work until the device has left.
+    pub fn holds(&self) -> Option<&Device> {
+        let device = self.state.working()?;
+        let State::WaitPwned { left, restarting, .. } = &self.state else { return Some(device) };
+        let from_linux = matches!(&self.at, Some((id, UsbMode::Installed)) if *id == device.id);
+        ((*restarting && !*left) || from_linux).then_some(device)
+    }
+
     /// The words for devices in use, when that is all there is: the run
     /// works on none, and every device connected is held by other work.
     pub fn in_use(&self) -> Option<InUse> {
