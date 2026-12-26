@@ -102,7 +102,7 @@ fn panics(socket: &Path, udid: &str, logs: &Path) -> Option<u64> {
     let mut reports = match afc::crash_reports(socket, udid) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("split check: crash reports: {e}");
+            orchard_cache::note!("split check: crash reports: {e}");
             return None;
         }
     };
@@ -133,15 +133,15 @@ pub fn check(socket: &Path, udid: &str, logs: &Path, watched: Watched) -> SplitC
     match afc::media(socket, udid).and_then(|mut media| media.read(COPY, 1 << 16)) {
         Ok(bytes) => match Copy::parse(&bytes) {
             Some(c) => {
-                eprintln!("split check: the iPad's copy: {}", String::from_utf8_lossy(&bytes).trim());
+                orchard_cache::note!("split check: the iPad's copy: {}", String::from_utf8_lossy(&bytes).trim());
                 seen.copy = Some(c.record());
                 copy = Some(c);
             }
-            None => eprintln!("split check: the iPad's copy can't be read: {}", String::from_utf8_lossy(&bytes).trim()),
+            None => orchard_cache::note!("split check: the iPad's copy can't be read: {}", String::from_utf8_lossy(&bytes).trim()),
         },
         Err(e) if e.code == orchard_cache::Code::NotFound && e.message.contains("no such file") => seen.absent = true,
         Err(e) if lockdown::is_locked(&e) => seen.locked = true,
-        Err(e) => eprintln!("split check: {e}"),
+        Err(e) => orchard_cache::note!("split check: {e}"),
     }
     if seen.locked {
         return judge(&seen);
@@ -160,7 +160,7 @@ pub fn check(socket: &Path, udid: &str, logs: &Path, watched: Watched) -> SplitC
         std::thread::spawn(move || drop(panics(Path::new(usbmux::SOCKET), &udid, &logs)));
     }
     let verdict = judge(&seen);
-    eprintln!(
+    orchard_cache::note!(
         "split check: helper {}, stayed {}, detached {}, panic after the copy {}: {verdict:?}",
         seen.helper, seen.stayed, seen.detached, seen.panic_after_copy
     );

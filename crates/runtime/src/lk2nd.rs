@@ -310,7 +310,7 @@ pub fn unit(device: &orchard_usb::Device) -> Option<Unit> {
     let trace = std::env::var_os("ORCHARD_TRACE_FASTBOOT").is_some();
     let note = |what: &str| {
         if trace {
-            eprintln!(
+            orchard_cache::note!(
                 "[lk2nd unit {} @{}] {what}",
                 device.location, device.address
             )

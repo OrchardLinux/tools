@@ -165,7 +165,7 @@ pub trait Observer: Send + 'static {
     fn system(&mut self, _system: &crate::distributions::Distribution) {}
     /// Something that went wrong outside the flow (USB access).
     fn problem(&mut self, message: &str) {
-        eprintln!("{message}");
+        orchard_cache::note!("{message}");
     }
     /// The flow is done (the system started and the user closed the app).
     fn quit(&mut self) {
@@ -324,13 +324,13 @@ fn enter_recovery(udid: Option<String>, events: Sender<Event>) {
         for _ in 0..20 {
             match crate::lockdown::enter_recovery(socket, &udid) {
                 Ok(()) => {
-                    eprintln!("{} lockdown: restart into recovery mode sent", crate::install::stamp());
+                    orchard_cache::note!("{} lockdown: restart into recovery mode sent", crate::install::stamp());
                     return;
                 }
                 // Off USB: it has left iOS.
                 Err(e) if e.code == orchard_cache::Code::NotFound => return,
                 Err(e) => {
-                    eprintln!("{} lockdown: restart into recovery mode: {e}", crate::install::stamp());
+                    orchard_cache::note!("{} lockdown: restart into recovery mode: {e}", crate::install::stamp());
                     if !std::mem::replace(&mut told, true) {
                         let _ = events.send(Event::RecoveryFailed(e.to_string()));
                     }
@@ -352,9 +352,9 @@ fn restart_linux(cache: std::path::PathBuf, location: Option<String>, events: Se
         };
         let device = orchard_device::select::Selector { location: Some(location), ..Default::default() };
         match orchard_remote::recovery::restart_into_recovery(&cache, &device) {
-            Ok(()) => eprintln!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
+            Ok(()) => orchard_cache::note!("{} linux: auto-boot off, restarting into recovery mode", crate::install::stamp()),
             Err(e) => {
-                eprintln!("{} linux: restart into recovery mode: {e}", crate::install::stamp());
+                orchard_cache::note!("{} linux: restart into recovery mode: {e}", crate::install::stamp());
                 let _ = events.send(Event::RecoveryFailed(e.to_string()));
             }
         }
@@ -503,7 +503,7 @@ impl<O: Observer> Driver<O> {
         // now, before this step's effects start anything new, rather than
         // going on against the device until its time limit (orchard#943).
         if starting && !next.start_under_way() && orchard_device::host::stop_tool() {
-            eprintln!("{} start left: stopping the tool that still runs for it", crate::install::stamp());
+            orchard_cache::note!("{} start left: stopping the tool that still runs for it", crate::install::stamp());
         }
         self.observer.stepped(&next);
         for effect in effects {
@@ -548,7 +548,7 @@ impl<O: Observer> Driver<O> {
                                 return;
                             }
                             Err(e) => {
-                                eprintln!("{} systems: {e} (trying again in 10 s)", crate::install::stamp());
+                                orchard_cache::note!("{} systems: {e} (trying again in 10 s)", crate::install::stamp());
                                 if events.send(Event::SystemsFailed(e.to_string())).is_err() {
                                     return;
                                 }
@@ -561,7 +561,7 @@ impl<O: Observer> Driver<O> {
                     let list = self.distributions.lock().expect("distributions").clone();
                     match crate::distributions::find(&list, &chosen.id) {
                         Some(d) => {
-                            eprintln!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
+                            orchard_cache::note!("{} system: {} ({}), from {}", crate::install::stamp(), d.system.name, chosen.channel.name(), d.repository);
                             self.executor.set_system(&d.repository, d.tags.as_deref(), chosen.channel);
                             orchard_flow::set_system_name(&d.system.name);
                             self.observer.system(d);
@@ -574,7 +574,7 @@ impl<O: Observer> Driver<O> {
                     let events = self.events.clone();
                     std::thread::spawn(move || {
                         if let Err(e) = crate::usbmuxd_fix::fix() {
-                            eprintln!("usbmuxd: {e}");
+                            orchard_cache::note!("usbmuxd: {e}");
                             let _ = events.send(Event::UsbmuxdFixFailed(e.to_string()));
                         }
                     });
@@ -583,7 +583,7 @@ impl<O: Observer> Driver<O> {
                     let events = self.events.clone();
                     std::thread::spawn(move || match usb_access::request() {
                         Ok(()) => drop(events.send(Event::UsbAccessGranted)),
-                        Err(e) => eprintln!("usb access: {e}"),
+                        Err(e) => orchard_cache::note!("usb access: {e}"),
                     });
                 }
                 Effect::RestartIpad => {
@@ -661,7 +661,7 @@ impl<O: Observer> Driver<O> {
                             .unwrap_or_default();
                         std::thread::spawn(move || {
                             let Some(device) = device else { return };
-                            let say = |message: &str| eprintln!("{} ramdisk: {message}", crate::install::stamp());
+                            let say = |message: &str| orchard_cache::note!("{} ramdisk: {message}", crate::install::stamp());
                             let started = crate::ramdisk_access::start(&executor, &device, &installed, files.as_deref(), Duration::from_secs(300), &say);
                             match started {
                                 Ok(ramdisk) => drop(jobs.send(CompanionJob::Attach { udid: ramdisk.udid, device, token: ramdisk.token, port: orchard_boards::ramdisk::PROBE_PORT })),
@@ -706,13 +706,13 @@ impl<O: Observer> Driver<O> {
                         };
                         let lines = std::sync::Mutex::new(Vec::new());
                         let say = |step: &str| {
-                            eprintln!("{} kdfu: {step}", crate::install::stamp());
+                            orchard_cache::note!("{} kdfu: {step}", crate::install::stamp());
                             let mut lines = lines.lock().expect("lines lock");
                             lines.push(step.to_owned());
                             let _ = events.send(Event::StartLog("kloader".into(), lines.clone()));
                         };
                         let outcome = crate::kloader::enter(&executor, &udid, &board, &ecid, purpose, password, &say);
-                        eprintln!("{} kdfu: {outcome:?}", crate::install::stamp());
+                        orchard_cache::note!("{} kdfu: {outcome:?}", crate::install::stamp());
                         let _ = events.send(match outcome {
                             crate::kloader::Outcome::Launched => Event::KdfuLaunched,
                             crate::kloader::Outcome::NeedsPassword => Event::KdfuNeedsPassword,
@@ -726,7 +726,7 @@ impl<O: Observer> Driver<O> {
                     std::thread::spawn(move || {
                         if let Some(session) = slot.lock().expect("checkra1n").take() {
                             if let Err(e) = session.remove() {
-                                eprintln!("{} checkra1n: the helper stays on the device until the next session: {e}", crate::install::stamp());
+                                orchard_cache::note!("{} checkra1n: the helper stays on the device until the next session: {e}", crate::install::stamp());
                             }
                         }
                     });
@@ -845,6 +845,9 @@ impl<O: Observer> Driver<O> {
         // Sightings in normal or recovery mode wait a moment: a device passes
         // through them on its way to DFU, and screens shouldn't flicker.
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
+        // The ports with a device in iOS since the first look at USB: it is
+        // not passing through, so its sighting counts at once.
+        let mut settled: Option<std::collections::BTreeSet<String>> = None;
         let mut start = Flow::new();
         start.options = self.app_options.clone();
         start.one_app = self.one_app;
@@ -903,6 +906,8 @@ impl<O: Observer> Driver<O> {
                 next_poll = Instant::now() + Duration::from_millis(500);
                 match orchard_usb::list() {
                     Ok(devices) => {
+                        let in_ios = devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal).map(|d| d.location.clone()).collect();
+                        settled = Some(still_settled(settled.take(), in_ios));
                         // Answers that came in since the last poll.
                         while let Ok((udid, answers)) = asked_rx.try_recv() {
                             asking.remove(&udid);
@@ -987,8 +992,8 @@ impl<O: Observer> Driver<O> {
                             };
                             if now != muxd_said {
                                 match &now {
-                                    Some(p) => eprintln!("{} usbmuxd: a device running iOS is on USB, and usbmuxd {}{}", crate::install::stamp(), if p.installed { "doesn't answer" } else { "isn't installed" }, p.command.as_ref().map_or_else(String::new, |c| format!(" (fix: {c})"))),
-                                    None if muxd_said.is_some() => eprintln!("{} usbmuxd: answers again", crate::install::stamp()),
+                                    Some(p) => orchard_cache::note!("{} usbmuxd: a device running iOS is on USB, and usbmuxd {}{}", crate::install::stamp(), if p.installed { "doesn't answer" } else { "isn't installed" }, p.command.as_ref().map_or_else(String::new, |c| format!(" (fix: {c})"))),
+                                    None if muxd_said.is_some() => orchard_cache::note!("{} usbmuxd: answers again", crate::install::stamp()),
                                     None => {}
                                 }
                                 muxd_said = now.clone();
@@ -1170,6 +1175,12 @@ impl<O: Observer> Driver<O> {
                         let mut ready = Vec::new();
                         for event in seen_events {
                             match &event {
+                                Event::Attached { device, mode: UsbMode::Normal }
+                                    if watcher.location(&device.id).is_some_and(|at| settled.as_ref().is_some_and(|s| s.contains(at))) =>
+                                {
+                                    pending.remove(&device.id);
+                                    ready.push(event);
+                                }
                                 Event::Attached { device, mode: UsbMode::Normal | UsbMode::Recovery } => {
                                     pending.insert(device.id.clone(), (event.clone(), Instant::now()));
                                 }
@@ -1210,7 +1221,7 @@ impl<O: Observer> Driver<O> {
                                     None => {
                                         std::thread::spawn(move || {
                                             let socket = std::path::Path::new(crate::usbmux::SOCKET);
-                                            eprintln!("{} ramdisk: Apple's restore system runs from a start this computer has no key for", crate::install::stamp());
+                                            orchard_cache::note!("{} ramdisk: Apple's restore system runs from a start this computer has no key for", crate::install::stamp());
                                             // A split there finishes first (at most a day).
                                             for _ in 0..(24 * 360) {
                                                 match crate::ramdisk_access::status(socket, &udid) {
@@ -1219,8 +1230,8 @@ impl<O: Observer> Driver<O> {
                                                 }
                                             }
                                             match crate::ramdisk_access::restart(socket, &udid) {
-                                                Ok(()) => eprintln!("{} ramdisk: restarting the device into iOS", crate::install::stamp()),
-                                                Err(e) => eprintln!("{} ramdisk: restart: {e}", crate::install::stamp()),
+                                                Ok(()) => orchard_cache::note!("{} ramdisk: restarting the device into iOS", crate::install::stamp()),
+                                                Err(e) => orchard_cache::note!("{} ramdisk: restart: {e}", crate::install::stamp()),
                                             }
                                         });
                                     }
@@ -1289,6 +1300,15 @@ impl<O: Observer> Driver<O> {
     }
 }
 
+/// The ports whose device has been in iOS at every look at USB since the
+/// first: `before` (none yet: this is the first) still among `now`.
+fn still_settled(before: Option<std::collections::BTreeSet<String>>, now: std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
+    match before {
+        Some(before) => before.intersection(&now).cloned().collect(),
+        None => now,
+    }
+}
+
 /// Every Apple device on USB as the "more than one device" screen lists it:
 /// its name where it can be told (the device being installed on, a board
 /// the boot ROM names, the model iOS told), and what it runs.
@@ -1318,6 +1338,23 @@ fn listed_devices(
             orchard_flow::Other { name, mode: mode.into(), held_by: None }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod settled_tests {
+    use super::still_settled;
+
+    #[test]
+    fn only_a_device_in_ios_since_the_first_look_is_settled() {
+        let ports = |p: &[&str]| p.iter().map(|p| (*p).to_owned()).collect::<std::collections::BTreeSet<_>>();
+        let first = still_settled(None, ports(&["0x1"]));
+        assert_eq!(first, ports(&["0x1"]));
+        // Plugged in later: waits as before. Gone once: no longer settled.
+        let second = still_settled(Some(first), ports(&["0x1", "0x2"]));
+        assert_eq!(second, ports(&["0x1"]));
+        let gone = still_settled(Some(second), ports(&[]));
+        assert!(still_settled(Some(gone), ports(&["0x1"])).is_empty());
+    }
 }
 
 #[cfg(test)]

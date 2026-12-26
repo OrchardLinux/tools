@@ -13,6 +13,17 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard dfu enter`, `run` and `launch` start at once with the board data,
+  Pongo and m1n1 already on this computer, however slow the network is.
+  Newer ones are fetched in the background and used by the next start;
+  `orchard data update` fetches them right away. A device already running iOS
+  when the command starts is recognized a second sooner.
+- Commands no longer print their internal log lines ("usbmux: through the
+  system's usbmuxd", download timings, driver steps) on the terminal. They are
+  in the run log.
+- When going into DFU mode didn't work and the device started iOS again,
+  "Press Enter to restart it into recovery mode" is back as soon as iOS is,
+  not about 40 seconds later. The app offers it at once too.
 - Firmware recipes can extract the A8/A8X video encoder firmware from the
   AppleAVEH7 kext in a kernelcache (`aveh7-firmware-from-kernelcache@1`),
   for hardware H.264 encoding (such as the iPad Air 2's `apple/ave-t7001.bin`).

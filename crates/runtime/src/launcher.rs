@@ -48,10 +48,10 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
                         let command = m.send_start(&id);
                         drop(handoff);
                         let result = command.map_err(|e| e.to_string()).and_then(|()| {
-                            eprintln!("{} launcher: start command sent for {id}", crate::install::stamp());
+                            orchard_cache::note!("{} launcher: start command sent for {id}", crate::install::stamp());
                             let _ = events.send(Event::EntryStarted);
                             m.started().map_err(|e| e.to_string()).map(|()| {
-                                eprintln!("{} launcher: m1n1 answered after {:.1}s", crate::install::stamp(), sent.elapsed().as_secs_f64());
+                                orchard_cache::note!("{} launcher: m1n1 answered after {:.1}s", crate::install::stamp(), sent.elapsed().as_secs_f64());
                             })
                         });
                         // m1n1 stayed in its proxy: the device goes back to its own system.
@@ -72,7 +72,7 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
                 }
             };
             if let Err(e) = result {
-                eprintln!("launcher: {e}");
+                orchard_cache::note!("launcher: {e}");
                 let _ = events.send(Event::ChainFailed(e));
             }
         }
@@ -95,16 +95,16 @@ fn list(executor: &Executor, device: &Device) -> Result<(BootManager, Vec<Entry>
 /// answers (the restart sends no answer).
 pub fn restart(manager: &mut BootManager) {
     match manager.reboot() {
-        Ok(()) => eprintln!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
-        Err(e) => eprintln!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
+        Ok(()) => orchard_cache::note!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
+        Err(e) => orchard_cache::note!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
     }
 }
 
 /// [`restart`] on a device running m1n1, through a proxy of its own.
 pub fn restart_at(usb: &orchard_usb::Device) {
     match orchard_usb::m1n1::Proxy::open(usb).and_then(|mut proxy| proxy.reboot()) {
-        Ok(()) => eprintln!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
-        Err(e) => eprintln!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
+        Ok(()) => orchard_cache::note!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
+        Err(e) => orchard_cache::note!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
     }
 }
 
@@ -118,7 +118,7 @@ pub fn list_connected(usb: &orchard_usb::Device, m1n1: Option<&str>) -> Result<(
     // after m1n1 came up, while the same calls a minute later listed it
     // (tools#117): look once more before saying nothing is installed.
     if entries.is_empty() {
-        eprintln!("{} launcher: no entry to start on the first look; reading the storage again", crate::install::stamp());
+        orchard_cache::note!("{} launcher: no entry to start on the first look; reading the storage again", crate::install::stamp());
         std::thread::sleep(std::time::Duration::from_secs(2));
         entries = bootable(&mut manager, m1n1)?;
     }
@@ -134,13 +134,13 @@ fn bootable(manager: &mut BootManager, m1n1: Option<&str>) -> Result<Vec<Entry>,
     // which is no failed start.
     let listed = match manager.entries() {
         Err(e) if nothing_installed(&e.to_string()) => {
-            eprintln!("{} launcher: m1n1 found no boot partition: {e}", crate::install::stamp());
+            orchard_cache::note!("{} launcher: m1n1 found no boot partition: {e}", crate::install::stamp());
             Vec::new()
         }
         other => other.map_err(|e| e.to_string())?,
     };
     for entry in &listed {
-        eprintln!("{} launcher: entry {} {}", crate::install::stamp(), entry.id, if entry.problems.is_empty() { "ok".to_owned() } else { entry.problems.join("; ") });
+        orchard_cache::note!("{} launcher: entry {} {}", crate::install::stamp(), entry.id, if entry.problems.is_empty() { "ok".to_owned() } else { entry.problems.join("; ") });
     }
     startable(&listed, m1n1)
 }

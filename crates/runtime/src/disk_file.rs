@@ -125,20 +125,20 @@ pub fn serve(usb: orchard_usb::Device, path: PathBuf, stop: Arc<AtomicBool>, ref
         let _served = Served;
         let disk = match orchard_usb::disk::Disk::open(&path) {
             Ok(disk) => disk,
-            Err(e) => return eprintln!("disk: {e}"),
+            Err(e) => return orchard_cache::note!("disk: {e}"),
         };
         let mut said = false;
         while !stop.load(Ordering::SeqCst) {
             match orchard_usb::disk::serve(&usb, &disk) {
-                orchard_usb::disk::End::Detached => return eprintln!("disk: the device let {} go", path.display()),
+                orchard_usb::disk::End::Detached => return orchard_cache::note!("disk: the device let {} go", path.display()),
                 orchard_usb::disk::End::Refused(status) => {
-                    eprintln!("disk: the device refused {}: {status:?}", path.display());
+                    orchard_cache::note!("disk: the device refused {}: {status:?}", path.display());
                     let _ = refused.send(status);
                     return;
                 }
                 orchard_usb::disk::End::Lost(e) => {
                     if !said {
-                        eprintln!("disk: {e} (trying again)");
+                        orchard_cache::note!("disk: {e} (trying again)");
                         said = true;
                     }
                     std::thread::sleep(Duration::from_millis(500));

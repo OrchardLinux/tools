@@ -150,7 +150,7 @@ fn install_env_from_proxy(executor: &Executor, session: &mut Session<Host>, devi
     let (initramfs, bootargs) = install_env::install_parts(&boot, &add_on);
     let compressed = boot.kernel.starts_with(&[0x1f, 0x8b]);
     let deadline = orchard_device::deadline::Deadline::after(Duration::from_secs(300));
-    let say = |step: &str| eprintln!("{} install from m1n1: {step}", crate::install::stamp());
+    let say = |step: &str| orchard_cache::note!("{} install from m1n1: {step}", crate::install::stamp());
     let _handoff = crate::handoff::begin();
     crate::proxy_linux::start(session, &deadline, &say, &boot.kernel, compressed, &boot.tree, &initramfs, Some(&bootargs))
 }
@@ -537,7 +537,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     // --busy-cpu: the exploit tool on a core of its own, the others busy
     // until it ends.
     let busy = (from == Mode::Dfu).then(crate::busy::plan).flatten().map(|(core, others)| {
-        eprintln!("chain: busy CPU: {label} on core {core}, {} cores kept busy until it ends", others.len());
+        orchard_cache::note!("chain: busy CPU: {label} on core {core}, {} cores kept busy until it ends", others.len());
         crate::busy::pin(&mut command, core);
         crate::busy::Busy::start(&others)
     });
@@ -550,7 +550,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
         }
         follow.finish();
         if let Some(resets) = replug.map(crate::replug::Watcher::finish).filter(|n| *n > 0) {
-            eprintln!("chain: USB port reset {resets}x to bring the device back after checkm8");
+            orchard_cache::note!("chain: USB port reset {resets}x to bring the device back after checkm8");
         }
     };
     let mut child = match child {
@@ -780,7 +780,7 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
             return Err(if normal { fail(format!("{RESTARTED} ({failed})")) } else { failed });
         }
         attempt += 1;
-        eprintln!("chain: exploit attempt {attempt} ({failed})");
+        orchard_cache::note!("chain: exploit attempt {attempt} ({failed})");
         let _ = executor.events().send(orchard_flow::Event::StartAttempt(attempt));
     }
 }
@@ -969,7 +969,7 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
         let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
         let linux = crate::zimage::Linux { kernel: &boot.kernel, tree: &boot.tree, initramfs: &initramfs, bootargs: Some(&bootargs) };
         let name = route.name.clone();
-        let mut say = |step: &str| eprintln!("{} {name}: {step}", crate::install::stamp());
+        let mut say = |step: &str| orchard_cache::note!("{} {name}: {step}", crate::install::stamp());
         let _handoff = crate::handoff::begin();
         return crate::zimage::boot(&route.name, &catalog, &store, &device.board, session, &linux, &mut say);
     }
@@ -1122,7 +1122,7 @@ pub fn start_ramdisk(
 ) -> Result<()> {
     crate::bench::say_device(board, session.device());
     let say = |message: &str| {
-        eprintln!("{} pongo: {message}", crate::install::stamp());
+        orchard_cache::note!("{} pongo: {message}", crate::install::stamp());
         orchard_cache::runlog::shown("orchard", &format!("pongo: {message}"));
     };
     let route = executor.boot_route(board)?;
@@ -1197,7 +1197,7 @@ fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Sessio
     loop {
         let output = pongo.output(session.timeout(Duration::from_secs(5))?).map_err(usb::error)?;
         for line in output.text.lines().filter(|line| !line.trim().is_empty()) {
-            eprintln!("{} pongo: | {line}", crate::install::stamp());
+            orchard_cache::note!("{} pongo: | {line}", crate::install::stamp());
         }
         printed.push_str(&output.text);
         if !output.busy && output.text.is_empty() {
