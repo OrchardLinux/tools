@@ -6369,7 +6369,7 @@ channels = [{ name = "stable" }]
             let screen = Screen::default();
             let mut out = Out { term: Term::wide(Box::new(screen.clone()), columns), json: false };
             say(&mut out);
-            screen.take().replace("\r\x1b[2K", "\n")
+            screen.take().replace("\r\x1b[2K", "\n").replace("\x1b[K", "").replace('\r', "\n")
         };
         for columns in [80, 60, 40] {
             let text = said(Some(columns));

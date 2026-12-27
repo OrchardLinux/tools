@@ -192,8 +192,10 @@ impl Ui {
 impl Drop for Ui {
     fn drop(&mut self) {
         self.ended.store(true, Ordering::SeqCst);
+        // The ticker may hold the terminal a moment longer than this.
         if let Some(mut term) = self.term() {
             term.live(None);
+            term.leave();
         }
     }
 }

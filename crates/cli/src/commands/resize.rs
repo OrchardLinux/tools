@@ -70,8 +70,8 @@ pub struct Args {
     /// published ones (ramdisk/build.sh), and optionally kpf.bin
     #[arg(long, hide = true, value_name = "DIR")]
     ramdisk_files: Option<std::path::PathBuf>,
-    /// --ramdisk: the installed iOS's build (such as 21H461), where it is
-    /// known and the device can't be asked: saves reading it from the ramdisk
+    /// --ramdisk: start the restore ramdisk of this iOS build (such as
+    /// 21H461) instead of the newest one
     #[arg(long, hide = true, value_name = "BUILD")]
     ios_build: Option<String>,
     /// --ramdisk: a Pongo to use instead of the release's, as `orchard run --pongo`
@@ -424,9 +424,9 @@ fn route_names(helper: orchard_flow::Helper) -> (&'static str, &'static str) {
     }
 }
 
-/// The routes that can resize `device`, the one taken by default first
-/// (the installer's own rule, `rules::default_helper`), the others in the
-/// data's order. On the A11 the ramdisk route is among them though the data
+/// The routes that can resize `device`, the recommended one first: the
+/// ramdisk, except on the A11 (the installer's own rule there,
+/// `rules::default_helper`). The others follow in the data's order. On the A11 the ramdisk route is among them though the data
 /// doesn't list it there: it asks about the passcode before it starts.
 fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
     use orchard_flow::rules::{self, Fit};
@@ -435,7 +435,11 @@ fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
     if device.a11 && !fitting.contains(&Helper::Ramdisk) {
         fitting.push(Helper::Ramdisk);
     }
-    if let Some(default) = rules::default_helper(device).filter(|d| fitting.contains(d)) {
+    let first = match fitting.contains(&Helper::Ramdisk) && !device.a11 {
+        true => Some(Helper::Ramdisk),
+        false => rules::default_helper(device),
+    };
+    if let Some(default) = first.filter(|d| fitting.contains(d)) {
         fitting.retain(|h| *h != default);
         fitting.insert(0, default);
     }
@@ -658,13 +662,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
     }
     let soc = |device: &orchard_flow::Device| catalog.board(&device.board).and_then(|board| catalog.board_chip(&board)).map(|chip| chip.soc).unwrap_or_default();
 
-    let mut installed = access::Installed::default();
-    if let Some(answers) = &found.ios {
-        installed = access::Installed::from(answers);
-    }
-    if args.ios_build.is_some() {
-        installed.build = args.ios_build.clone();
-    }
+    let build = args.ios_build.as_deref();
     let mut going_on = None;
     // A ramdisk of ours still running, from a run that ended or lost its
     // terminal: with the token kept for the device this run goes on there.
@@ -681,19 +679,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             }
             Some(token) => {
                 say(&format!("{} is still in the ramdisk of an earlier run", device.name));
-                // The same rule as for a new start: not every ramdisk
-                // resizes every iOS.
-                let fits = working || {
-                    let (mut client, _) = companion::Client::connect_port(socket, udid, orchard_boards::ramdisk::PROBE_PORT, &token)?;
-                    let (version, build) = access::installed_ios(&mut client)?;
-                    let fits = access::saved_version(executor.cache(), &status.ecid).is_some_and(|(v, b)| access::resizes(&soc(device), (&v, &b), (&version, &build)));
-                    installed = access::Installed { product: Some(status.machine.clone()), build: Some(build), version: Some(version) };
-                    fits
-                };
-                match fits {
-                    true => going_on = Some((udid.clone(), token, device.clone())),
-                    false => access::restart(socket, udid)?,
-                }
+                going_on = Some((udid.clone(), token, device.clone()));
             }
         }
     }
@@ -710,7 +696,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
                 }
                 // Downloaded before DFU mode, which some devices leave again
                 // by themselves.
-                fetch(global, catalog, device, &installed, ui)?;
+                fetch(global, catalog, device, build, ui)?;
             }
             // A device that already runs Pongo (put there by another loader)
             // is taken as it is: the ramdisk starts from that Pongo.
@@ -733,23 +719,10 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             // The log takes the board into its name here.
             orchard_cache::runlog::device(&device.board, &format!("{}, {:?} at {}", device.board, dfu.mode, dfu.location));
             if found.device.is_none() {
-                fetch(global, catalog, &device, &installed, ui)?;
+                fetch(global, catalog, &device, build, ui)?;
             }
             ui.now("Starting");
-            // Another major version of iOS than the newest: its own ramdisk,
-            // which takes DFU mode once more.
-            let mut again = || -> Result<()> {
-                ui.warn(orchard_flow::for_device("This version of iPadOS needs another ramdisk: DFU mode once more"));
-                for there in orchard_runtime::usbmux::devices(socket).unwrap_or_default().iter().filter(|d| d.usb) {
-                    if access::status(socket, &there.udid).is_ok_and(|s| orchard_runtime::ecid_key(&s.ecid) == orchard_runtime::ecid_key(&device.id.0)) {
-                        access::restart(socket, &there.udid)?;
-                    }
-                }
-                reach_dfu(global, WAIT, ui)?;
-                ui.now("Starting");
-                Ok(())
-            };
-            let ramdisk = access::start_guided(&executor, &device, &installed, files, Duration::from_secs(args.timeout), &say, &mut again)?;
+            let ramdisk = access::start(&executor, &device, build, files, Duration::from_secs(args.timeout), &say)?;
             let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
             // orchard ramdisk-shell finds this boot's token there.
             std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk.token)?;
@@ -974,10 +947,10 @@ fn into_dfu(global: &Global, wait: u64, pongo: bool, say: &dyn Fn(&str)) -> Resu
     super::run::find_in(global, Duration::from_secs(wait), pongo)
 }
 
-/// Apple's restore system for the installed iOS, or the newest where that
-/// isn't known, into the cache: downloaded once.
-fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, installed: &orchard_runtime::ramdisk_access::Installed, ui: &Ui) -> Result<()> {
-    let (restore, _) = orchard_runtime::ramdisk_access::firmware(catalog, device, installed)?;
+/// Apple's newest restore system for the device (or the one --ios-build
+/// names) into the cache: downloaded once.
+fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, build: Option<&str>, ui: &Ui) -> Result<()> {
+    let restore = orchard_runtime::ramdisk_access::firmware(catalog, device, build)?;
     let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
     let say = |text: &str| ui.say(text);
     let mut lines = orchard_boards::ramdisk::download_lines(format!("Apple's restore system for iOS {}", restore.version), &say);
@@ -1072,9 +1045,13 @@ mod route_choice_tests {
     }
 
     #[test]
-    fn the_ramdisk_route_is_offered_first_where_the_data_puts_it_first() {
+    fn the_ramdisk_route_is_recommended_before_the_a11() {
         assert_eq!(names(&device("17.7.11", false, true)), ["ramdisk", "palera1n", "dopamine"]);
         assert_eq!(names(&device("12.5.8", false, true)), ["ramdisk", "amethyst", "checkra1n"]);
+        // Wherever the data puts it.
+        let mut last = device("15.3.1", false, true);
+        last.routes.access.rotate_left(1);
+        assert_eq!(names(&last), ["ramdisk", "palera1n", "dopamine"]);
         // Board data from before: the routes it has, its default first.
         assert_eq!(names(&device("17.7.11", false, false)), ["palera1n", "dopamine"]);
     }

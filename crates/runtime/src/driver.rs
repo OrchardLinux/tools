@@ -654,21 +654,15 @@ impl<O: Observer> Driver<O> {
                         });
                         continue;
                     }
-                    // The ramdisk route: Apple's restore ramdisk of the
-                    // installed iOS, with our program answering in it.
+                    // The ramdisk route: Apple's newest restore ramdisk
+                    // for the device, with our program answering in it.
                     if matches!(effect, Effect::BootIpadosWithOverlay(_)) && next.helper() == Some(orchard_flow::Helper::Ramdisk) {
                         let (executor, events, jobs, files) = (self.executor.clone(), self.events.clone(), self.companion_jobs.clone(), self.ramdisk_files.clone());
                         let device = next.state.device().cloned();
-                        let installed = device
-                            .as_ref()
-                            .and_then(|d| self.udids.get(&d.id))
-                            .and_then(|udid| self.told.get(&udid.to_ascii_lowercase()))
-                            .map(crate::ramdisk_access::Installed::from)
-                            .unwrap_or_default();
                         std::thread::spawn(move || {
                             let Some(device) = device else { return };
                             let say = |message: &str| orchard_cache::note!("{} ramdisk: {message}", crate::install::stamp());
-                            let started = crate::ramdisk_access::start(&executor, &device, &installed, files.as_deref(), Duration::from_secs(300), &say);
+                            let started = crate::ramdisk_access::start(&executor, &device, None, files.as_deref(), Duration::from_secs(300), &say);
                             match started {
                                 Ok(ramdisk) => drop(jobs.send(CompanionJob::Attach { udid: ramdisk.udid, device, token: ramdisk.token, port: orchard_boards::ramdisk::PROBE_PORT })),
                                 Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),

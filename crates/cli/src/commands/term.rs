@@ -16,12 +16,49 @@ pub static ASKING: AtomicBool = AtomicBool::new(false);
 /// The terminal's fd, for the Ctrl-C handler.
 pub static TTY_FD: AtomicI32 = AtomicI32::new(2);
 static mut ORIGINAL: Option<libc::termios> = None;
+/// The cursor is hidden: it shows only where something is typed.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+const HIDE: &str = "\x1b[?25l";
+const SHOW: &str = "\x1b[?25h";
+
+/// A signal that ends orchard while no command handles it itself: the
+/// terminal is put back first.
+extern "C" fn end_by_signal(signal: libc::c_int) {
+    restore_on_signal();
+    // SAFETY: signal and raise are async-signal-safe.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Puts [`end_by_signal`] where a signal would end orchard at once.
+fn show_after_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: reads the signal's handler, and replaces only the default.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_DFL {
+                libc::signal(signal, end_by_signal as *const () as libc::sighandler_t);
+            }
+        }
+    }
+}
+
+/// What is drawn goes to the terminal in one write, once it is whole: a
+/// screen never shows a row that is half there.
+fn whole(out: impl Write + Send + 'static) -> Box<dyn Write + Send> {
+    Box::new(std::io::BufWriter::with_capacity(1 << 16, out))
+}
 
 /// Puts the terminal back as it was at the start (from the signal handler).
 pub fn restore_on_signal() {
     // SAFETY: ORIGINAL is written once in Term::new before the handler is
-    // installed; tcsetattr is async-signal-safe.
+    // installed; tcsetattr and write are async-signal-safe.
     unsafe {
+        if HIDDEN.swap(false, Ordering::SeqCst) {
+            libc::write(TTY_FD.load(Ordering::SeqCst), SHOW.as_ptr().cast(), SHOW.len());
+        }
         if let Some(t) = *std::ptr::addr_of!(ORIGINAL) {
             libc::tcsetattr(0, libc::TCSANOW, &t);
         }
@@ -259,6 +296,8 @@ pub struct Term {
     pub tty: bool,
     color: bool,
     live: Option<(Vec<Span>, Instant)>,
+    /// This terminal's cursor is hidden ([`HIDDEN`]).
+    hidden: bool,
     /// What is shown also goes into the run log.
     log: bool,
     /// Where the log goes (--log, else the cache's logs/<date>-<time>-cli.log).
@@ -268,6 +307,8 @@ pub struct Term {
     counting: Option<usize>,
     /// Rows of the last block, while nothing was printed after it.
     block: Option<usize>,
+    /// What prints now goes over a block taken back ([`Term::take_block`]).
+    over: bool,
     /// The question being typed into while the run goes on (see
     /// `open_prompt`): lines print above it, and it is drawn again below.
     prompt: Option<Prompt>,
@@ -312,7 +353,7 @@ impl Term {
                 }
             }
         }
-        Term { out: Box::new(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, prompt: None }
+        Term { hidden: false, out: whole(out), fd, fixed: None, tty, color, live: None, log: log_file, log_path, raw: None, counting: None, block: None, over: false, prompt: None }
     }
 
     /// The terminal as it is, for a command that prints its own lines and
@@ -320,7 +361,7 @@ impl Term {
     pub fn beside() -> Term {
         let tty = interactive();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
-        Term { out: Box::new(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None }
+        Term { hidden: false, out: whole(std::io::stderr()), fd: 2, fixed: None, tty, color, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None }
     }
 
     /// A terminal that writes to OUT, plain, as a terminal (tests). Its
@@ -333,7 +374,7 @@ impl Term {
     /// As [`Term::to`], COLUMNS wide.
     #[cfg(test)]
     pub fn wide(out: Box<dyn Write + Send>, columns: Option<usize>) -> Term {
-        Term { out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, prompt: None }
+        Term { hidden: false, out, fd: -1, fixed: Some(columns), tty: true, color: false, live: None, log: false, log_path: None, raw: None, counting: None, block: None, over: false, prompt: None }
     }
 
     fn paint(&self, spans: &[Span]) -> String {
@@ -349,6 +390,32 @@ impl Term {
             line.push_str("\x1b[0m");
         }
         line
+    }
+
+    /// Hides the cursor, or shows it where something is typed.
+    fn cursor(&mut self, show: bool) {
+        if !self.tty || self.fd < 0 || self.hidden != show {
+            return;
+        }
+        if !show {
+            show_after_signals();
+        }
+        self.hidden = !show;
+        HIDDEN.store(!show, Ordering::SeqCst);
+        let _ = write!(self.out, "{}", if show { SHOW } else { HIDE });
+    }
+
+    /// Draws ROWS over the last DRAWN ones, each in its place: nothing is
+    /// cleared before the new text is there, so nothing flickers.
+    fn redraw(&mut self, drawn: usize, rows: &[String]) {
+        if drawn > 0 {
+            let _ = write!(self.out, "\x1b[{drawn}A");
+        }
+        for row in rows {
+            let _ = writeln!(self.out, "\r{row}\x1b[K");
+        }
+        let _ = write!(self.out, "\x1b[J");
+        let _ = self.out.flush();
     }
 
     fn clear_live(&mut self) {
@@ -371,6 +438,10 @@ impl Term {
             match &self.prompt {
                 // Above the question, which is drawn again below it as it was.
                 Some(prompt) if self.tty => prompt.above(&mut self.out, &text),
+                // Over the block that was there: what was longer goes.
+                _ if self.over => {
+                    let _ = writeln!(self.out, "\r{text}\x1b[K");
+                }
                 _ => {
                     let _ = writeln!(self.out, "{text}");
                 }
@@ -381,15 +452,20 @@ impl Term {
             orchard_cache::runlog::line("shown", &plain);
         }
         self.draw_live();
+        // A block goes out whole, at its end.
+        if self.counting.is_none() {
+            let _ = self.out.flush();
+        }
     }
 
     /// Takes the last block back when it is still the last thing printed,
-    /// so the next one is drawn in its place (true).
+    /// so the next one, printed right after, is drawn over it (true).
     pub fn take_block(&mut self) -> bool {
         match self.block.take() {
             Some(rows) if self.tty && rows > 0 => {
                 self.clear_live();
-                let _ = write!(self.out, "\x1b[{rows}A\r\x1b[J");
+                let _ = write!(self.out, "\x1b[{rows}A\r");
+                self.over = true;
                 true
             }
             _ => false,
@@ -398,11 +474,18 @@ impl Term {
 
     /// Starts a block; whatever prints after `end_block` leaves it standing.
     pub fn begin_block(&mut self) {
+        self.cursor(false);
         self.counting = Some(0);
     }
 
     pub fn end_block(&mut self) {
         self.block = self.counting.take();
+        if std::mem::take(&mut self.over) {
+            self.clear_live();
+            let _ = write!(self.out, "\x1b[J");
+            self.draw_live();
+        }
+        let _ = self.out.flush();
     }
 
     /// The terminal's width now (asked each time, so a resized window is
@@ -456,14 +539,16 @@ impl Term {
 
     /// The live line (a spinner turns in front of it); None ends it.
     pub fn live(&mut self, spans: Option<Vec<Span>>) {
-        self.clear_live();
+        if spans.is_none() {
+            self.clear_live();
+        }
         let started = self.live.as_ref().map(|(_, t)| *t).unwrap_or_else(Instant::now);
         self.live = spans.map(|sp| (sp, started));
         self.draw_live();
+        let _ = self.out.flush();
     }
 
     pub fn live_restart(&mut self, spans: Vec<Span>) {
-        self.clear_live();
         self.live = Some((spans, Instant::now()));
         self.draw_live();
     }
@@ -474,10 +559,7 @@ impl Term {
     }
 
     pub fn tick(&mut self) {
-        if self.live.is_some() {
-            self.clear_live();
-            self.draw_live();
-        }
+        self.draw_live();
     }
 
     fn draw_live(&mut self) {
@@ -492,8 +574,12 @@ impl Term {
             // Drawn again in place: a wrapped one would stay behind.
             all.extend(fit_live(spans.clone(), elapsed, self.room().map(|room| room.saturating_sub(SPINNER))));
             let text = self.paint(&all);
-            let _ = write!(self.out, "{text}");
-            let _ = self.out.flush();
+            self.cursor(false);
+            // Over the one that is there.
+            let _ = write!(self.out, "\r{text}\x1b[K");
+            if self.counting.is_none() {
+                let _ = self.out.flush();
+            }
         }
     }
 
@@ -536,6 +622,7 @@ impl Term {
             let _ = writeln!(self.out, "{text}");
         }
         let text = self.paint(&last);
+        self.cursor(true);
         let _ = write!(self.out, "{text}");
         let _ = self.out.flush();
         let mut line = String::new();
@@ -561,6 +648,7 @@ impl Term {
             let _ = writeln!(self.out, "{text}");
         }
         let open = Prompt::new(self.paint(&last), prompt.iter().map(|(t, _)| t.as_str()).collect(), secret, self.paint(&[s("•", BLUE)]), live);
+        self.cursor(true);
         open.draw(&mut self.out);
         self.prompt = Some(open);
         ASKING.store(true, Ordering::SeqCst);
@@ -635,24 +723,18 @@ impl Term {
         // fit the width takes more than one.
         let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
+        self.cursor(false);
         let chosen = loop {
-            if drawn > 0 {
-                let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
-            }
             let room = self.room();
-            drawn = 1;
+            let mut screen: Vec<String> = Vec::new();
             for (i, row) in rows.iter().enumerate() {
-                for shown in pick_rows(row, i == at, room) {
-                    drawn += 1;
-                    let text = self.paint(&shown);
-                    let _ = writeln!(self.out, "\r\x1b[2K{text}");
-                }
+                screen.extend(pick_rows(row, i == at, room).iter().map(|shown| self.paint(shown)));
             }
             let under = why_not(at).map_or_else(|| format!("  {hint}"), |why| format!("  {why}"));
             let under = room.map_or(under.clone(), |room| one_line(&under, room + 1));
-            let text = self.paint(&[s(under, MUTED)]);
-            let _ = writeln!(self.out, "\r\x1b[2K{text}");
-            let _ = self.out.flush();
+            screen.push(self.paint(&[s(under, MUTED)]));
+            self.redraw(drawn, &screen);
+            drawn = screen.len();
             // Read from the terminal itself: Rust's stdin keeps what follows a
             // byte to itself, and an arrow key is Esc, [ and a letter at once.
             let key = match terminal_byte() {
@@ -708,18 +790,13 @@ impl Term {
         let mut at = Chosen { gb: start.clamp(view.least, view.most), ..Default::default() };
         let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
-        let _ = write!(self.out, "\x1b[?25l");
+        self.cursor(false);
         let ended = loop {
             let room = self.room().unwrap_or(79);
             let lines = chooser(view, at.gb, &at.typed, at.note.as_deref(), room);
-            if drawn > 0 {
-                let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
-            }
-            drawn = lines.len();
-            for line in &lines {
-                let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
-            }
-            let _ = self.out.flush();
+            let screen: Vec<String> = lines.into_iter().map(|line| line.painted).collect();
+            self.redraw(drawn, &screen);
+            drawn = screen.len();
             let Some(first) = terminal_byte() else { break Ends::Left };
             let key = press(first, &mut || if waiting_byte() { terminal_byte() } else { None });
             let (next, ends) = apply(view, &at, key, bar_width(room));
@@ -732,12 +809,8 @@ impl Term {
         let room = self.room().unwrap_or(79);
         let last = chooser(view, at.gb, "", None, room);
         let keep = last.len() - 2;
-        let _ = write!(self.out, "\x1b[{drawn}A\r\x1b[J");
-        for line in &last[..keep] {
-            let _ = writeln!(self.out, "\r\x1b[2K{}", line.painted);
-        }
-        let _ = write!(self.out, "\x1b[?25h");
-        let _ = self.out.flush();
+        let screen: Vec<String> = last[..keep].iter().map(|line| line.painted.clone()).collect();
+        self.redraw(drawn, &screen);
         ASKING.store(false, Ordering::SeqCst);
         restore(saved);
         if self.log {
@@ -764,6 +837,7 @@ impl Term {
             }
         }
         self.draw_live();
+        let _ = self.out.flush();
     }
 
     /// Single keys without Enter (while waiting for DFU mode), or back to lines.
@@ -903,9 +977,19 @@ fn waiting_byte() -> bool {
 
 impl Drop for Term {
     fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+impl Term {
+    /// Leaves the terminal as it was found: no question, no live line, and
+    /// its cursor. What is drawn after it takes it over again.
+    pub fn leave(&mut self) {
         self.close_prompt(false);
         self.keys(false);
         self.clear_live();
+        self.cursor(true);
+        let _ = self.out.flush();
     }
 }
 
@@ -969,6 +1053,32 @@ mod tests {
             libc::close(master);
             libc::close(slave);
         }
+    }
+
+    #[test]
+    fn a_list_is_drawn_over_itself_in_one_write() {
+        #[derive(Clone, Default)]
+        struct Writes(Arc<std::sync::Mutex<Vec<String>>>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push(String::from_utf8_lossy(bytes).into_owned());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let writes = Writes::default();
+        let mut term = Term::to(whole(writes.clone()));
+        term.redraw(0, &["one".into(), "two".into()]);
+        term.redraw(2, &["1".into()]);
+        term.live(Some(vec![s("Starting", FG)]));
+        term.tick();
+        let seen = writes.0.lock().unwrap().clone();
+        assert_eq!(seen[..2], ["\rone\x1b[K\n\rtwo\x1b[K\n\x1b[J", "\x1b[2A\r1\x1b[K\n\x1b[J"]);
+        // The live line too: never cleared before the next one is there.
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen[2..].iter().all(|line| line.starts_with('\r') && line.ends_with("Starting\x1b[K")), "{seen:?}");
     }
 
     #[test]

@@ -17,7 +17,6 @@ use orchard_cache::{Code, Error, Result};
 use orchard_flow::Device;
 use serde_json::json;
 use std::path::Path;
-use orchard_usb::Mode;
 use std::time::{Duration, Instant};
 
 /// The chips whose ramdisk boot goes through Pongo. The A10, A10X and A11:
@@ -42,21 +41,6 @@ pub fn confirm_a11() {
 
 /// Where the starter looks for the full program (ramdisk/orchard-ramdisk.c).
 const FULL: &str = "/mnt10/bin/orchard-ramdisk";
-
-/// What the device said of its iOS while it ran: the restore firmware is
-/// that version's.
-#[derive(Debug, Clone, Default)]
-pub struct Installed {
-    pub product: Option<String>,
-    pub build: Option<String>,
-    pub version: Option<String>,
-}
-
-impl From<&lockdown::Answers> for Installed {
-    fn from(a: &lockdown::Answers) -> Installed {
-        Installed { product: a.product.clone(), build: a.build.clone(), version: a.version.clone() }
-    }
-}
 
 /// The running ramdisk: its UDID on usbmux and the token its program takes.
 pub struct Started {
@@ -88,106 +72,21 @@ pub fn fits(chip: &str) -> bool {
         || (chip == A11 && A11_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
-/// The restore firmware of the device's installed iOS and true; where
-/// nothing told which iOS that is, the model's newest and false: its ramdisk
-/// is started to ask the device ([`start`]).
-pub fn firmware(catalog: &Catalog, device: &Device, installed: &Installed) -> Result<(restore_firmware::Restore, bool)> {
+/// The restore firmware whose ramdisk is started: the model's newest,
+/// whatever iOS is installed, or the one `build` names.
+pub fn firmware(catalog: &Catalog, device: &Device, build: Option<&str>) -> Result<restore_firmware::Restore> {
     let board = catalog.board(&device.board)?;
-    let product = installed.product.clone().or_else(|| board.products.first().cloned()).ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
-    if installed.build.is_none() && installed.version.is_none() {
-        return Ok((restore_firmware::newest(&product)?, false));
+    let product = board.products.first().ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
+    match build {
+        Some(build) => restore_firmware::find(product, Some(build), None),
+        None => restore_firmware::newest(product),
     }
-    Ok((restore_firmware::find(&product, installed.build.as_deref(), installed.version.as_deref())?, true))
-}
-
-/// How long the person has to put the device into DFU mode once more.
-const AGAIN: Duration = Duration::from_secs(600);
-
-/// The chips on which the newest ramdisk of the installed iOS's own major
-/// version is known to resize it (iPhone 6s, iOS 15.3.1 from 15.8.8,
-/// 2026-12-27). The others take the installed version's own.
-const SAME_MAJOR: [&str; 2] = ["s8000", "s8003"];
-
-/// Whether the ramdisk of `ramdisk` (version, build) resizes an installed
-/// iOS `installed` on this chip.
-pub fn resizes(chip: &str, ramdisk: (&str, &str), installed: (&str, &str)) -> bool {
-    let major = |version: &str| version.split('.').next().and_then(|m| m.parse::<u32>().ok());
-    ramdisk.1.eq_ignore_ascii_case(installed.1)
-        || (SAME_MAJOR.contains(&chip) && major(ramdisk.0).is_some() && major(ramdisk.0) == major(installed.0))
-}
-
-/// Which iOS the device in our ramdisk has: version and build, read from
-/// its system volume, read-only.
-pub fn installed_ios(client: &mut Client) -> Result<(String, String)> {
-    client.answer_within(Duration::from_secs(120))?;
-    let has = client.call(json!({"installed": {}}))?;
-    let text = |key: &str| has[key].as_str().unwrap_or_default().to_owned();
-    Ok((text("version"), text("build")))
-}
-
-/// Starts the ramdisk of the installed iOS on the device in DFU mode
-/// ([`start_once`]). Where nothing told which iOS is installed (the device
-/// was not seen running it, or did not answer), the model's newest ramdisk
-/// is started first and our program reads the build from the system volume,
-/// read-only and before anything else: where that ramdisk resizes it
-/// ([`resizes`]) it goes on as it is, else the installed version's own is
-/// started in its place once the device is in DFU mode again.
-pub fn start(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
-    start_guided(executor, device, installed, files, most, say, &mut || {
-        say("Put it into DFU mode once more");
-        Ok(())
-    })
-}
-
-/// [`start`], with `again` to bring the device into DFU mode a second time;
-/// it is waited for there after that.
-pub fn start_guided(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str), again: &mut dyn FnMut() -> Result<()>) -> Result<Started> {
-    let (started, restore, known) = start_once(executor, device, installed, files, most, say)?;
-    if known {
-        return Ok(started);
-    }
-    let socket = Path::new(usbmux::SOCKET);
-    let (mut client, _) = Client::connect_port(socket, &started.udid, orchard_boards::ramdisk::PROBE_PORT, &started.token)?;
-    let (version, build) = match installed_ios(&mut client) {
-        Ok(has) => has,
-        Err(why) => {
-            let why = Error::new(why.code, format!("which iOS the device has could not be read from Apple's restore ramdisk ({why}); name its build with --ios-build"));
-            return Err(give_up(executor.cache(), socket, &started.udid, client, why, say));
-        }
-    };
-    drop(client);
-    let catalog = Catalog::open(&executor.data()?)?;
-    let chip = catalog.board(&device.board).and_then(|board| catalog.board_chip(&board))?;
-    // For a test: ORCHARD_RAMDISK_NEWEST=1 resizes from the newest ramdisk
-    // whatever iOS is installed. Not known to be safe.
-    let test = std::env::var("ORCHARD_RAMDISK_NEWEST").as_deref() == Ok("1");
-    if test || resizes(&chip.soc, (&restore.version, &restore.build), (&version, &build)) {
-        say(&format!("It has iOS {version} ({build}): {}'s restore ramdisk resizes it", restore.version));
-        return Ok(started);
-    }
-    say(&format!("It has iOS {version} ({build}): the resize runs from that version's own restore ramdisk"));
-    let installed = Installed { product: installed.product.clone(), build: Some(build), version: Some(version).filter(|v| !v.is_empty()) };
-    // Found before the person is asked: a version without a firmware ends here.
-    firmware(&catalog, device, &installed)?;
-    again()?;
-    let until = Instant::now() + AGAIN;
-    loop {
-        let there = chain::session(device).is_ok_and(|mut session| session.wait_for(Mode::Dfu, Duration::from_millis(1)).is_ok() || chain::in_pongo(&mut session));
-        if there {
-            break;
-        }
-        if Instant::now() > until {
-            return Err(Error::new(Code::Timeout, "the device did not come back in DFU mode").hint("nothing was written; restart it by holding its buttons"));
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    start_once(executor, device, &installed, files, most, say).map(|(started, _, _)| started)
 }
 
 /// Starts the ramdisk on the device in DFU mode, waits for it on USB and
-/// puts the full program there. `say` gets each step. With the firmware it
-/// is of, and whether that is known to be the installed iOS's.
-fn start_once(executor: &Executor, device: &Device, installed: &Installed, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<(Started, restore_firmware::Restore, bool)> {
+/// puts the full program there. `say` gets each step; `build` names another
+/// ramdisk than the newest ([`firmware`]).
+pub fn start(executor: &Executor, device: &Device, build: Option<&str>, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
     let (starter, full) = executor.ramdisk_programs(files)?;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
@@ -200,18 +99,14 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
             false => refused,
         });
     }
-    let (restore, known) = firmware(&catalog, device, installed)?;
-    match known {
-        true => say(&format!("Apple's restore firmware for iOS {} ({})", restore.version, restore.build)),
-        false => say(&format!("Which iOS it has is not known: Apple's newest restore ramdisk for it ({}) reads that first", restore.version)),
-    }
+    let restore = firmware(&catalog, device, build)?;
+    say(&format!("Apple's restore ramdisk of iOS {} ({})", restore.version, restore.build));
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
     let program = orchard_boards::ramdisk::Program { binary: &starter, token: &token, trusted: &trusted, whole: Some(&full) };
     // Kept before the boot: a run that ends meanwhile leaves a ramdisk the
     // next one can still talk to.
     save_token(executor.cache(), &device.id.0, &token)?;
-    std::fs::write(version_file(executor.cache(), &device.id.0), format!("{} {}\n", restore.version, restore.build))?;
     let mut session = chain::session(device)?;
     // Before the start, and said: it can take a minute the first time.
     let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
@@ -266,7 +161,7 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
     // An older ramdisk has the whole program in it already (its root takes
     // no files, and the program keeps what it must in memory).
     if whole {
-        return Ok((Started { udid, token }, restore, known));
+        return Ok(Started { udid, token });
     }
     say("Sending the split's program");
     let sent = match ram_error {
@@ -274,7 +169,7 @@ fn start_once(executor: &Executor, device: &Device, installed: &Installed, files
         None => client.answer_within(Duration::from_secs(120)).and_then(|()| client.put(&full, FULL, 0o755)),
     };
     match sent {
-        Ok(()) => Ok((Started { udid, token }, restore, known)),
+        Ok(()) => Ok(Started { udid, token }),
         Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
     }
 }
@@ -395,19 +290,6 @@ fn token_file(cache: &Path, ecid: &str) -> std::path::PathBuf {
     cache.join("ramdisk-tokens").join(name)
 }
 
-/// Which ramdisk was started on the device last, beside its token.
-fn version_file(cache: &Path, ecid: &str) -> std::path::PathBuf {
-    token_file(cache, ecid).with_extension("ios")
-}
-
-/// The version and build of the ramdisk this computer started on the device
-/// last; None where it is not known.
-pub fn saved_version(cache: &Path, ecid: &str) -> Option<(String, String)> {
-    let said = std::fs::read_to_string(version_file(cache, ecid)).ok()?;
-    let (version, build) = said.trim().split_once(' ')?;
-    Some((version.to_owned(), build.to_owned()))
-}
-
 /// Keeps `token` for the device (readable by this user only).
 pub fn save_token(cache: &Path, ecid: &str, token: &str) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -481,16 +363,6 @@ mod tests {
         assert_eq!(super::tail("a\nb\nc\n", 2), ["b", "c"]);
         assert_eq!(super::tail("a\n", 40), ["a"]);
         assert!(super::tail("", 40).is_empty());
-    }
-
-    #[test]
-    fn a_ramdisk_resizes_its_own_ios_and_on_the_a9_its_whole_major_version() {
-        use super::resizes;
-        let newest = ("15.8.8", "19H422");
-        assert!(resizes("s8000", newest, ("15.3.1", "19D52")));
-        assert!(!resizes("s8000", newest, ("14.8", "18H17")) && !resizes("s8000", newest, ("", "")));
-        // Not tried on the others yet: only the very same iOS.
-        assert!(!resizes("t8010", newest, ("15.3.1", "19D52")) && resizes("t8010", newest, ("15.8.8", "19h422")));
     }
 
     #[test]
