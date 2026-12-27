@@ -231,7 +231,13 @@ fn session(socket: &Path, udid: &str) -> Result<rustls::StreamOwned<rustls::Clie
     if reply.get("EnableSessionSSL").and_then(Value::as_boolean) != Some(true) {
         return Err(Error::new(Code::Network, "lockdown offered no secure session"));
     }
-    Ok(rustls::StreamOwned::new(tls(&record)?, stream))
+    let mut tls = tls(&record)?;
+    // Finished here: a handshake that fails must not pass for a device that
+    // left on a request (enter_recovery).
+    while tls.is_handshaking() {
+        tls.complete_io(&mut stream).map_err(|e| Error::new(Code::Network, format!("TLS with the device: {e}")))?;
+    }
+    Ok(rustls::StreamOwned::new(tls, stream))
 }
 
 /// The records made for devices that haven't answered the Trust question

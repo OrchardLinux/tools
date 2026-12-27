@@ -233,6 +233,17 @@ pub fn release(global: &Global, args: &BuildArgs, build: bool) -> Result<Option<
 }
 
 fn built(global: &Global, args: &BuildArgs) -> Result<Built> {
+    // A jailbroken iPhone has no Podman, so it cannot compile the kernel,
+    // m1n1 and the rest. It boots what a computer built: `orchard install`
+    // and `orchard launch` fetch published builds, and `orchard run` takes
+    // a prebuilt payload with `--no-build`.
+    if cfg!(target_os = "ios") {
+        return Err(orchard_cache::Error::new(
+            orchard_cache::Code::Unsupported,
+            "building is not supported on iOS: the recipes compile in Podman containers",
+        )
+        .hint("build on a computer; on the phone use orchard install, orchard launch, or orchard run --no-build on a payload a computer built"));
+    }
     orchard_build::catch_interrupts();
     let store = Store::open(global.cache.as_deref())?;
     let directory = args

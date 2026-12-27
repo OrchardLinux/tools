@@ -49,6 +49,11 @@ pub struct Seen {
 pub trait Bus: Send + Sync + 'static {
     fn scan(&self) -> io::Result<Vec<Seen>>;
     fn open(&self, key: &str) -> io::Result<Box<dyn Transport>>;
+    /// Resets a device whose session doesn't start, where that helps: it
+    /// comes back on the bus as new. False where nothing was done.
+    fn reset(&self, _key: &str) -> bool {
+        false
+    }
 }
 
 impl Transport for Box<dyn Transport> {
@@ -160,6 +165,19 @@ impl Server {
         Ok(ended)
     }
 
+    /// The device's session, started; where it doesn't start, once more
+    /// after a reset.
+    fn start(&self, key: &str) -> io::Result<Mux> {
+        let start = || self.bus.open(key).and_then(|t| Mux::start(t, Duration::from_secs(5)));
+        start().or_else(|e| {
+            if !self.bus.reset(key) {
+                return Err(e);
+            }
+            eprintln!("usbmux: the session didn't start ({e}); reset the device");
+            start()
+        })
+    }
+
     /// The devices running iOS now, opened: new ones get their session
     /// started, gone ones are dropped.
     fn refresh(&self) -> Vec<(u64, Seen, Arc<Mux>)> {
@@ -171,13 +189,20 @@ impl Server {
                 Vec::new()
             }
         };
+        for a in &d.attached {
+            if let Some(why) = a.mux.gone() {
+                eprintln!("usbmux: {}'s session ended: {why}", a.seen.udid);
+            } else if !seen.iter().any(|s| s.key == a.seen.key) {
+                eprintln!("usbmux: {} left USB", a.seen.udid);
+            }
+        }
         d.attached.retain(|a| a.mux.gone().is_none() && seen.iter().any(|s| s.key == a.seen.key));
         d.failed.retain(|k, _| seen.iter().any(|s| &s.key == k));
         for s in seen {
             if d.attached.iter().any(|a| a.seen.key == s.key) || d.failed.get(&s.key).is_some_and(|t| t.elapsed() < RETRY) {
                 continue;
             }
-            match self.bus.open(&s.key).and_then(|t| Mux::start(t, Duration::from_secs(5))) {
+            match self.start(&s.key) {
                 Ok(mux) => {
                     let id = d.next_id;
                     d.next_id += 1;
@@ -363,6 +388,10 @@ impl Bus for UsbBus {
         let found = crate::usb::find()?.into_iter().find(|f| format!("{:?}", f.info.id()) == key).ok_or(io::ErrorKind::NotFound)?;
         Ok(Box::new(crate::usb::UsbTransport::open(&found)?))
     }
+
+    fn reset(&self, key: &str) -> bool {
+        crate::usb::find().ok().and_then(|all| all.into_iter().find(|f| format!("{:?}", f.info.id()) == key)).is_some_and(|f| crate::usb::reset(&f))
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +411,32 @@ mod tests {
 
     fn options(uid: u32, idle: Duration, stop: impl Fn() -> bool + Send + 'static) -> Options {
         Options { uid, idle, stop: Box::new(stop) }
+    }
+
+    /// A device whose pipes don't answer until it was reset.
+    #[derive(Default)]
+    struct Wedged(std::sync::atomic::AtomicBool);
+    impl Bus for Wedged {
+        fn scan(&self) -> io::Result<Vec<Seen>> {
+            FakeBus.scan()
+        }
+        fn open(&self, key: &str) -> io::Result<Box<dyn Transport>> {
+            match self.0.load(Ordering::SeqCst) {
+                true => FakeBus.open(key),
+                false => Err(io::Error::other("not responding")),
+            }
+        }
+        fn reset(&self, _: &str) -> bool {
+            self.0.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn a_device_whose_session_does_not_start_is_reset_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(Box::new(Wedged::default()), Store::new(dir.path().join("lockdown")));
+        assert_eq!(server.refresh().len(), 1);
     }
 
     struct NoDevices;

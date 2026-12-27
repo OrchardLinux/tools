@@ -61,7 +61,7 @@ pub fn list() -> Result<Vec<Device>, Error> {
                 location: location(&info),
                 address: info.device_address(),
                 // Linux reads the device's own sysfs file: nothing inherited there.
-                product: match cfg!(target_os = "macos") {
+                product: match cfg!(target_vendor = "apple") {
                     true => own_product(info.product_string(), &location(info), &products),
                     false => info.product_string().map(str::to_owned),
                 },
@@ -74,7 +74,7 @@ pub fn list() -> Result<Vec<Device>, Error> {
             })
         })
         .collect();
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     for held in crate::serial_port::registry::read().map(|r| crate::serial_port::registry::held_back(&r)).unwrap_or_default() {
         if !found.iter().any(|d| d.location == held.location) {
             found.push(held);
@@ -179,12 +179,12 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn location(info: &nusb::DeviceInfo) -> String {
     format!("0x{:x}", info.location_id())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) fn location(info: &nusb::DeviceInfo) -> String {
     sysfs_name(info.bus_id(), info.port_chain())
 }
@@ -192,7 +192,7 @@ pub(crate) fn location(info: &nusb::DeviceInfo) -> String {
 /// The device's name in `/sys/bus/usb/devices` (`3-1.2`): the bus number
 /// without the leading zeros nusb gives it (`003`), so the port's controls
 /// are found under it.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 fn sysfs_name(bus: &str, chain: &[u8]) -> String {
     let bus = bus.parse::<u32>().map_or_else(|_| bus.to_owned(), |n| n.to_string());
     let chain: Vec<String> = chain.iter().map(u8::to_string).collect();

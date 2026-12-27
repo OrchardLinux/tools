@@ -57,6 +57,39 @@ fn read_member(package: &Path, pin: &Pin, member: &str) -> Result<Vec<u8>> {
                 .map(|f| f.data.to_vec())
                 .ok_or_else(|| Error::new(Code::Format, format!("{member} is not in the package")))?
         }
+        Package::Deb => {
+            let bytes = std::fs::read(package)?;
+            let data = ar_member(&bytes, "data.tar.").ok_or_else(|| Error::new(Code::Format, "the .deb has no data archive"))?;
+            // dpkg compresses data.tar with xz, gzip or zstd; palera1n uses xz.
+            const XZ: &[u8] = &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
+            const GZIP: &[u8] = &[0x1f, 0x8b];
+            const ZSTD: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
+            let tar = if data.starts_with(XZ) {
+                let mut out = Vec::new();
+                lzma_rs::xz_decompress(&mut std::io::Cursor::new(data), &mut out)
+                    .map_err(|e| Error::new(Code::Format, format!("the .deb's xz data could not be read: {e}")))?;
+                out
+            } else if data.starts_with(GZIP) {
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(data).take(MAX_EXECUTABLE * 2).read_to_end(&mut out)?;
+                out
+            } else if data.starts_with(ZSTD) {
+                let mut decoder = ruzstd::decoding::StreamingDecoder::new(data)
+                    .map_err(|e| Error::new(Code::Format, format!("the .deb's zstd data could not be read: {e}")))?;
+                let mut out = Vec::new();
+                std::io::Read::take(&mut decoder, MAX_EXECUTABLE * 2).read_to_end(&mut out)?;
+                out
+            } else {
+                return Err(Error::new(Code::Format, "the .deb's data archive is compressed in a way orchard does not read"));
+            };
+            let archive = orchard_formats::tar::read(&tar)?;
+            archive
+                .files
+                .iter()
+                .find(|f| f.path.trim_start_matches("./") == member)
+                .map(|f| f.data.to_vec())
+                .ok_or_else(|| Error::new(Code::Format, format!("{member} is not in the package")))?
+        }
     };
     if bytes.len() as u64 > MAX_EXECUTABLE {
         return Err(Error::new(Code::Format, "the executable is implausibly large"));
@@ -79,6 +112,35 @@ pub fn executable(package: &Path, pin: &Pin) -> Result<Vec<u8>> {
         }
     }
     Ok(bytes)
+}
+
+/// The bytes of the first `ar` member whose name starts with `prefix`
+/// (a .deb is an ar archive of debian-binary, control.tar.*, data.tar.*).
+fn ar_member<'a>(bytes: &'a [u8], prefix: &str) -> Option<&'a [u8]> {
+    if !bytes.starts_with(b"!<arch>\n") {
+        return None;
+    }
+    let mut at = 8;
+    while at + 60 <= bytes.len() {
+        let header = &bytes[at..at + 60];
+        if &header[58..60] != b"\x60\x0a" {
+            return None;
+        }
+        let field = |r: std::ops::Range<usize>| std::str::from_utf8(&header[r]).ok().map(str::trim);
+        let name = field(0..16)?;
+        let size: usize = field(48..58)?.parse().ok()?;
+        let start = at + 60;
+        let end = start.checked_add(size)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if name.trim_end_matches('/').starts_with(prefix) || name.starts_with(prefix) {
+            return Some(&bytes[start..end]);
+        }
+        // Members are padded to an even offset.
+        at = end + (end & 1);
+    }
+    None
 }
 
 /// The tool's name: the release file's name up to its first character that
@@ -222,5 +284,84 @@ mod tests {
         let Some(tgz) = local("palera1n-linux-x86_64.tar.gz") else { return };
         let bytes = executable(&tgz, palera1n_pin("linux", "x86_64").unwrap()).unwrap();
         assert_eq!(&bytes[..4], b"\x7fELF");
+    }
+
+    /// Builds a tiny `ar` archive like a .deb's (debian-binary, control,
+    /// data) and checks the data member is found by its prefix, whatever
+    /// its neighbours.
+    #[test]
+    fn ar_member_finds_the_data_archive() {
+        fn member(name: &str, data: &[u8]) -> Vec<u8> {
+            let mut h = format!("{name:<16}0           0     0     100644  {:<10}", data.len()).into_bytes();
+            h.extend_from_slice(b"\x60\x0a");
+            assert_eq!(h.len(), 60);
+            h.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                h.push(b'\n');
+            }
+            h
+        }
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(member("debian-binary", b"2.0\n")); // odd length, padded
+        archive.extend(member("control.tar.xz", b"ctrl"));
+        archive.extend(member("data.tar.xz", b"THE DATA"));
+        assert_eq!(ar_member(&archive, "data.tar."), Some(&b"THE DATA"[..]));
+        assert_eq!(ar_member(&archive, "control.tar."), Some(&b"ctrl"[..]));
+        assert_eq!(ar_member(&archive, "nothing."), None);
+        assert_eq!(ar_member(b"not an ar archive", "data.tar."), None);
+    }
+
+    /// A whole .deb (ar + gzip data.tar) built in process yields the pinned
+    /// executable: the Deb path end to end, without needing a real package.
+    #[test]
+    fn a_deb_with_gzip_data_yields_its_executable() {
+        use std::io::Write;
+        let exe = b"#!/bin/sh\necho palera1n\n";
+        let tar = orchard_formats::tar::write(&[orchard_formats::tar::Entry {
+            path: "./var/jb/usr/bin/palera1n",
+            mode: 0o755,
+            data: exe,
+        }])
+        .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar).unwrap();
+        let data = gz.finish().unwrap();
+        let mut member = format!("data.tar.gz     0           0     0     100644  {:<10}", data.len()).into_bytes();
+        member.extend_from_slice(b"\x60\x0a");
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(member);
+        archive.extend(&data);
+        if data.len() % 2 == 1 {
+            archive.push(b'\n');
+        }
+        let dir = std::env::temp_dir().join(format!("orchard-deb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let deb = dir.join("fake.deb");
+        std::fs::write(&deb, &archive).unwrap();
+        let pin = Pin {
+            os: "ios",
+            arch: "aarch64",
+            asset: "fake.deb",
+            size: archive.len() as u64,
+            sha256: "",
+            package: Package::Deb,
+            member: Some("var/jb/usr/bin/palera1n"),
+            executable_sha256: None,
+            beside: &[],
+        };
+        assert_eq!(executable(&deb, &pin).unwrap(), exe);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The real palera1n iOS package, when its path is given: the pinned
+    /// executable comes out (the xz path), and its hash matches the pin.
+    /// Set ORCHARD_TEST_PALERA1N_DEB to the downloaded .deb to run it.
+    #[test]
+    fn palera1n_ios_deb_yields_the_pinned_executable() {
+        let Some(path) = std::env::var_os("ORCHARD_TEST_PALERA1N_DEB") else { return };
+        let pin = palera1n_pin("ios", "aarch64").unwrap();
+        let bytes = executable(std::path::Path::new(&path), pin).unwrap();
+        // A Mach-O arm64 executable.
+        assert_eq!(&bytes[..4], &[0xcf, 0xfa, 0xed, 0xfe]);
     }
 }

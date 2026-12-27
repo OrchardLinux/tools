@@ -18,6 +18,7 @@ is the same command line with a window, the installer and the launcher
 | talk to DFU mode, iBoot, Pongo or m1n1 directly | [low-level.md](low-level.md) |
 | look at board data and firmware | [data-and-firmware.md](data-and-firmware.md) |
 | install or update `orchard`, see what this computer lacks, and get it | [host.md](host.md) |
+| run it on a jailbroken iPhone or iPad, to start a second one | [ios-host.md](ios-host.md) |
 | script it: options, environment, JSON, exit statuses | [reference.md](reference.md) |
 
 ## What every command shares

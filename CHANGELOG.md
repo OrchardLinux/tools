@@ -13,6 +13,19 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Orchard runs on a jailbroken iPhone or iPad (iOS 16, Dopamine), so one
+  phone can boot Linux on another over a USB cable with no computer. It is
+  installed as a rootless `iphoneos-arm64` package and run from a terminal
+  app or over SSH. `orchard launch --palera1n` started the Linux installed
+  on an iPhone X from an iPhone 8; the other routes and `install` are
+  untested from there, and splitting iOS's storage (`install --split`,
+  `resize`) still needs a computer. Building images does too
+  (the recipes compile in Podman), so `orchard build` and a
+  plain `orchard run` say so; `run --no-build` boots a payload a computer
+  built. The screen is kept awake while the exploit runs. A second device
+  that runs iOS is reached with Orchard's own usbmux, as on Linux without
+  usbmuxd, and `orchard doctor` leaves out what only builds need.
+
 - The ibss route no longer stops with "DFU clear status: unknown (error
   0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
   silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to

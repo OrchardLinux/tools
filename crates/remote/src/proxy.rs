@@ -74,7 +74,7 @@ pub fn connect(interface: &str, host: &str, port: u16) -> Result<TcpStream> {
     Ok(socket.into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn bound(interface: &str, address: &SocketAddr) -> Result<socket2::Socket> {
     use socket2::{Domain, Socket, Type};
     let failed = |e: std::io::Error| Error::new(Code::Io, format!("{interface}: {e}"));
@@ -91,7 +91,7 @@ fn bound(interface: &str, address: &SocketAddr) -> Result<socket2::Socket> {
     Ok(socket)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn bound(interface: &str, address: &SocketAddr) -> Result<socket2::Socket> {
     use socket2::{Domain, Socket, Type};
     let failed = |e: std::io::Error| Error::new(Code::Io, format!("{interface}: {e}"));
@@ -109,7 +109,7 @@ fn bound(interface: &str, address: &SocketAddr) -> Result<socket2::Socket> {
 
 /// Whether the kernel refused to bind a socket to an interface for lack of
 /// privilege, rather than for a reason that would fail the connection too.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 fn binding_refused(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
 }
@@ -231,7 +231,7 @@ mod tests {
 
     /// The loopback interface stands in for a device's: the connection is
     /// bound to it and carries bytes both ways.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn connects_through_the_interface_named() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

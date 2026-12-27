@@ -94,13 +94,13 @@ pub fn serial_ports(devices: &[Device]) -> Vec<Option<PathBuf>> {
 }
 
 /// Finds ports from one reading of the host's devices.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn lookup() -> impl Fn(&str, Option<Function>) -> Option<PathBuf> {
     let registry = registry::read_or_say();
     move |location, function| find_in(registry.as_ref()?, location, function).ok().flatten()
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn lookup() -> impl Fn(&str, Option<Function>) -> Option<PathBuf> {
     |location, function| find(location, function).ok().flatten()
 }
@@ -124,12 +124,12 @@ impl Serial for Tty {
 }
 
 /// The port of `function`, or with None the device's first port.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn find(location: &str, function: Option<Function>) -> Result<Option<PathBuf>, Fault> {
     find_in(&registry::read()?, location, function)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn find_in(registry: &plist::Value, location: &str, function: Option<Function>) -> Result<Option<PathBuf>, Fault> {
     let location = location
         .strip_prefix("0x")
@@ -139,7 +139,7 @@ fn find_in(registry: &plist::Value, location: &str, function: Option<Function>) 
 }
 
 /// The port of `function`, or with None the device's first port.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn find(location: &str, function: Option<Function>) -> Result<Option<PathBuf>, Fault> {
     let mut found = Vec::new();
     let io = |e: std::io::Error| Fault::new(Kind::Other, format!("/sys/class/tty: {e}"));
@@ -168,7 +168,7 @@ fn find(location: &str, function: Option<Function>) -> Result<Option<PathBuf>, F
 /// The interface number in a sysfs interface name such as `1-2.3:1.0` (bus,
 /// port chain, configuration, interface), when it is on the device at
 /// `location`, which discovery writes as `001-2.3`.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 pub(crate) fn sysfs_interface(name: &str, location: &str) -> Option<u8> {
     let (device, interface) = name.split_once(':')?;
     let (_configuration, interface) = interface.split_once('.')?;
@@ -179,15 +179,19 @@ pub(crate) fn sysfs_interface(name: &str, location: &str) -> Option<u8> {
 }
 
 /// Finding the port in the macOS I/O registry, as `ioreg` prints it.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) mod registry {
     use super::*;
     use plist::Value;
+    #[cfg(target_os = "macos")]
     use std::io::Read;
+    #[cfg(target_os = "macos")]
     use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
     use std::time::Instant;
 
     /// `ioreg` answers in well under a second; a hung one must not hang us.
+    #[cfg(target_os = "macos")]
     const LIMIT: Duration = Duration::from_secs(10);
 
     /// All USB devices with everything below them, as a property list.
@@ -198,6 +202,14 @@ pub(crate) mod registry {
         read().map_err(|e| SAID.call_once(|| eprintln!("usb: the USB registry could not be read, so no serial port or network link can be found: {}", e.detail))).ok()
     }
 
+    /// An iPhone as the host: iOS has no `ioreg`, the registry is the same.
+    #[cfg(not(target_os = "macos"))]
+    pub fn read() -> Result<Value, Fault> {
+        crate::io_registry::services(c"IOUSBHostDevice")
+            .map_err(|code| Fault::new(Kind::Other, format!("the I/O registry could not be read (0x{code:08x})")))
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn read() -> Result<Value, Fault> {
         let failed = |why: String| Fault::new(Kind::Other, format!("ioreg: {why}"));
         let mut child = Command::new("/usr/sbin/ioreg")

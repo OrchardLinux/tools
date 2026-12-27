@@ -30,6 +30,8 @@ rustls.workspace = true
 webpki-roots = "1"
 getrandom = "0.3"
 ruzstd = "0.8"
+# A pure-Rust xz decoder: the executable in palera1n's .deb is xz-compressed.
+lzma-rs = { version = "0.3", default-features = false }
 orchard-usbmux-direct.workspace = true
 # Pair records' RSA keys: ring (the TLS's) can't make RSA keys.
 rsa = { version = "0.9", features = ["getrandom", "sha2"] }

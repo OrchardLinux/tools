@@ -1,0 +1,14 @@
+Package: org.orchardlinux.orchard
+Name: Orchard
+Version: 0.0.0
+Architecture: iphoneos-arm64
+Description: Boot Linux on a second iPhone or iPad over USB, from this one.
+ The orchard command line, built for a jailbroken iOS host. Put a supported
+ device (A8 to A11) into DFU mode on the cable and run orchard launch,
+ orchard install, or orchard run --no-build on a payload a computer built.
+ Building images needs a computer; this installs and boots what one made.
+Homepage: https://orchardlinux.org
+Maintainer: Orchard Linux (https://orchardlinux.org)
+Author: Orchard
+Section: System
+Priority: optional
