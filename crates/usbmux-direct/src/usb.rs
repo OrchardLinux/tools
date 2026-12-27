@@ -143,11 +143,35 @@ impl UsbTransport {
             device.set_configuration(value).wait()?;
         }
         let interface = device.detach_and_claim_interface(number).wait()?;
-        let output = interface.endpoint::<Bulk, Out>(out)?;
-        let input = interface.endpoint::<Bulk, In>(inp)?;
+        let mut output = interface.endpoint::<Bulk, Out>(out)?;
+        let mut input = interface.endpoint::<Bulk, In>(inp)?;
+        // iOS as the host: pipes of a session before this one keep their
+        // state on the device, which then takes no packet (0xe00002ed).
+        if cfg!(target_os = "ios") && current == Some(value) {
+            for cleared in [output.clear_halt().wait(), input.clear_halt().wait()] {
+                if let Err(e) = cleared {
+                    eprintln!("usbmux: starting the device's pipes over: {e}");
+                }
+            }
+        }
         let packet = output.max_packet_size().max(1);
         Ok(UsbTransport { _device: device, _interface: interface, output: Mutex::new(output), input: Mutex::new(input), packet })
     }
+}
+
+/// Resets the device (iOS as the host only): it comes back as new. Whether
+/// that was done.
+pub fn reset(found: &Found) -> bool {
+    if !cfg!(target_os = "ios") {
+        return false;
+    }
+    let done = found.info.open().wait().and_then(|d| d.reset().wait());
+    if let Err(e) = &done {
+        eprintln!("usbmux: resetting {}: {e}", found.udid);
+    }
+    // Time to come back before it is looked for.
+    std::thread::sleep(Duration::from_secs(1));
+    done.is_ok()
 }
 
 /// The driver bound to interface `number` of configuration `config` of the

@@ -310,6 +310,12 @@ fn refusal(why: &str, code: bool) -> String {
     }
 }
 
+/// Whether the device is on USB running iOS now.
+fn in_ios(udid: &str) -> bool {
+    let plain = |u: &str| u.replace('-', "").to_ascii_lowercase();
+    orchard_usb::list().is_ok_and(|all| all.iter().any(|d| d.mode == orchard_usb::Mode::Normal && d.identity.udid.as_deref().is_some_and(|u| plain(u) == plain(udid))))
+}
+
 /// Sends a device running iOS into recovery mode, on a thread of its own.
 /// A device that is locked or hasn't trusted this computer yet is asked
 /// again for a minute; why it didn't go comes back as Event::RecoveryFailed.
@@ -327,8 +333,9 @@ fn enter_recovery(udid: Option<String>, events: Sender<Event>) {
                     orchard_cache::note!("{} lockdown: restart into recovery mode sent", crate::install::stamp());
                     return;
                 }
-                // Off USB: it has left iOS.
-                Err(e) if e.code == orchard_cache::Code::NotFound => return,
+                // Off USB: it has left iOS. (Orchard's own usbmux can lose
+                // a device that is still there: asked again.)
+                Err(e) if e.code == orchard_cache::Code::NotFound && !in_ios(&udid) => return,
                 Err(e) => {
                     orchard_cache::note!("{} lockdown: restart into recovery mode: {e}", crate::install::stamp());
                     if !std::mem::replace(&mut told, true) {
