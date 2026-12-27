@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Signing in with an Apple ID through xtool (`--access amethyst` for iOS 12
+  and 13, and `--access dopamine` on Linux or with `--xtool`) uses xtool
+  2.0.0-beta.6, which ends Apple's -29004 "possible environment mismatch"
+  and -20970 errors. If you signed in to xtool before, sign in again.
 - The ibss route no longer stops with "DFU clear status: unknown (error
   0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
   silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
