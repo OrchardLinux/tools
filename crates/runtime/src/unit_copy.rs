@@ -38,25 +38,53 @@ impl Source for Partition<'_, '_> {
     }
 }
 
-/// The unit outputs, made from the files of the first APFS partition that
-/// holds every one of them. The error names why each partition didn't.
-pub fn copy(layout: &Layout, unit: &Unit, read: &mut ReadBlocks<'_>) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut why = Vec::new();
+/// What was copied from iOS, and what was not.
+#[derive(Debug, Default)]
+pub struct Copied {
+    pub files: Vec<(String, Vec<u8>)>,
+    /// (directory, why each partition doesn't have its files)
+    pub missing: Vec<(String, String)>,
+}
+
+/// The unit outputs: each directory's made from the files of the first APFS
+/// partition that holds every one of them, or left out as a whole.
+pub fn copy(layout: &Layout, unit: &Unit, read: &mut ReadBlocks<'_>) -> Result<Copied> {
+    let mut copied = Copied::default();
+    let mut wanted: Vec<(String, Unit, Vec<String>)> =
+        unit.groups().into_iter().map(|(dir, group)| (dir, group, Vec::new())).collect();
+    let mut any = false;
     for p in layout.partitions.iter().filter(|p| p.fs.as_deref() == Some("apfs")) {
+        any = true;
+        if wanted.is_empty() {
+            break;
+        }
         let source = Partition { number: p.number, size: p.blocks * layout.disk.sector, read: &mut *read };
-        let found = Container::open(source).and_then(|mut container| {
-            let inputs = unit_firmware::read_inputs(unit, &mut container)?;
-            unit_firmware::build(unit, &inputs)
-        });
-        match found {
-            Ok(files) => return Ok(files),
-            Err(e) => why.push(format!("partition {}: {e}", p.number)),
+        let mut container = match Container::open(source) {
+            Ok(container) => container,
+            Err(e) => {
+                for (_, _, why) in &mut wanted {
+                    why.push(format!("partition {}: {e}", p.number));
+                }
+                continue;
+            }
+        };
+        for (dir, group, mut why) in std::mem::take(&mut wanted) {
+            let made = unit_firmware::read_inputs(&group, &mut container)
+                .and_then(|inputs| unit_firmware::build(&group, &inputs));
+            match made {
+                Ok(files) => copied.files.extend(files),
+                Err(e) => {
+                    why.push(format!("partition {}: {e}", p.number));
+                    wanted.push((dir, group, why));
+                }
+            }
         }
     }
-    if why.is_empty() {
+    if !any {
         return Err(Error::new(Code::NotFound, "the disk has no APFS partition"));
     }
-    Err(Error::new(Code::NotFound, why.join("; ")))
+    copied.missing = wanted.into_iter().map(|(dir, _, why)| (dir, why.join("; "))).collect();
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -91,13 +119,15 @@ mod tests {
     fn reads_only_apfs_partitions_in_pieces_the_receiver_takes() {
         let mut asked = Vec::new();
         let layout = layout(json!([part(1, Some("apfs")), part(2, Some("ext4")), part(3, None)]));
-        let error = copy(&layout, &unit(), &mut |number, offset, bytes| {
+        let copied = copy(&layout, &unit(), &mut |number, offset, bytes| {
             asked.push((number, offset, bytes));
             Ok(vec![0; bytes])
         })
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("partition 1"), "{error}");
+        .unwrap();
+        assert!(copied.files.is_empty());
+        let [(dir, why)] = copied.missing.as_slice() else { panic!("{:?}", copied.missing) };
+        assert_eq!(dir, "lib/firmware");
+        assert!(why.contains("partition 1"), "{why}");
         assert!(!asked.is_empty() && asked.iter().all(|&(n, _, b)| n == 1 && b <= orchard_usb::install::READ_MAX));
     }
 
@@ -106,9 +136,9 @@ mod tests {
         let none = layout(json!([part(2, Some("ext4"))]));
         assert!(copy(&none, &unit(), &mut |_, _, b| Ok(vec![0; b])).is_err());
         let apfs = layout(json!([part(1, Some("apfs"))]));
-        let error = copy(&apfs, &unit(), &mut |_, _, _| Err(Error::new(Code::Io, "cable"))).unwrap_err();
-        assert!(error.to_string().contains("cable"));
-        let short = copy(&apfs, &unit(), &mut |_, _, _| Ok(vec![0; 3])).unwrap_err();
-        assert!(short.to_string().contains("another length"));
+        let cable = copy(&apfs, &unit(), &mut |_, _, _| Err(Error::new(Code::Io, "cable"))).unwrap();
+        assert!(cable.files.is_empty() && cable.missing[0].1.contains("cable"));
+        let short = copy(&apfs, &unit(), &mut |_, _, _| Ok(vec![0; 3])).unwrap();
+        assert!(short.files.is_empty() && short.missing[0].1.contains("another length"));
     }
 }
