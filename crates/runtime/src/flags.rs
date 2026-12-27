@@ -132,30 +132,103 @@ pub fn keep_awake() -> bool {
     var("ORCHARD_KEEP_AWAKE").is_some_and(|v| v != "0")
 }
 
-/// While held, the CPU stays out of deep sleep states (Linux PM QoS: a 0 µs
-/// latency request lasts as long as the file stays open). None, with the
-/// reason logged, where that isn't possible.
-pub struct Awake(#[allow(dead_code)] std::fs::File);
+/// While held, the computer does not go to sleep in a way that would break
+/// the exploit: on Linux the CPU stays out of deep sleep states (PM QoS: a
+/// 0 µs latency request lasts as long as the file stays open); on a
+/// jailbroken iPhone the screen is kept from locking (an IOKit power
+/// assertion), because iOS suspends the terminal app the moment its screen
+/// locks and the exploit then dies mid-run. None, with the reason logged,
+/// where it isn't possible or wanted.
+pub enum Awake {
+    /// A Linux PM-QoS request, held open.
+    #[cfg(target_os = "linux")]
+    Cpu(std::fs::File),
+    /// An iOS display-sleep assertion, released on drop.
+    #[cfg(target_os = "ios")]
+    Display(u32),
+}
 
+#[cfg(target_os = "ios")]
+impl Drop for Awake {
+    fn drop(&mut self) {
+        let Awake::Display(id) = self;
+        // SAFETY: releases an assertion this created; the id is valid.
+        unsafe { ios_power::IOPMAssertionRelease(*id) };
+    }
+}
+
+/// The IOKit power-assertion calls, present on iOS as on macOS.
+#[cfg(target_os = "ios")]
+mod ios_power {
+    use std::ffi::c_void;
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        pub fn IOPMAssertionCreateWithName(kind: *const c_void, level: u32, name: *const c_void, id: *mut u32) -> i32;
+        pub fn IOPMAssertionRelease(id: u32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        pub fn CFStringCreateWithCString(allocator: *const c_void, text: *const i8, encoding: u32) -> *const c_void;
+        pub fn CFRelease(object: *const c_void);
+    }
+}
+
+/// Keeps the host awake for as long as the returned value is held. On iOS
+/// this is always done while the exploit runs; elsewhere only when asked
+/// (ORCHARD_KEEP_AWAKE).
 pub fn stay_awake() -> Option<Awake> {
-    if !keep_awake() {
-        return None;
-    }
-    if !cfg!(target_os = "linux") {
-        orchard_cache::note!("flags: ORCHARD_KEEP_AWAKE does nothing on this system");
-        return None;
-    }
-    use std::io::Write;
-    let opened = std::fs::OpenOptions::new().write(true).open("/dev/cpu_dma_latency");
-    match opened.and_then(|mut f| f.write_all(&0i32.to_ne_bytes()).map(|_| f)) {
-        Ok(file) => {
-            orchard_cache::note!("flags: keeping the CPU awake while the exploit runs");
-            Some(Awake(file))
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::CString;
+        // kIOPMAssertionTypePreventUserIdleDisplaySleep; level 255 = on.
+        let kind = CString::new("PreventUserIdleDisplaySleep").expect("no NUL");
+        let name = CString::new("orchard: booting a device over USB").expect("no NUL");
+        // SAFETY: both CFStrings are released; `id` is written on success.
+        unsafe {
+            let kind_cf = ios_power::CFStringCreateWithCString(std::ptr::null(), kind.as_ptr(), 0x0800_0100);
+            let name_cf = ios_power::CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100);
+            let mut id = 0u32;
+            let ok = (!kind_cf.is_null() && !name_cf.is_null())
+                && ios_power::IOPMAssertionCreateWithName(kind_cf, 255, name_cf, &mut id) == 0;
+            if !kind_cf.is_null() {
+                ios_power::CFRelease(kind_cf);
+            }
+            if !name_cf.is_null() {
+                ios_power::CFRelease(name_cf);
+            }
+            if ok {
+                orchard_cache::note!("flags: keeping the screen awake while the exploit runs (do not leave the terminal app)");
+                Some(Awake::Display(id))
+            } else {
+                orchard_cache::note!("flags: could not keep the screen awake; keep the terminal app in front so iOS does not suspend it");
+                None
+            }
         }
-        Err(e) => {
-            orchard_cache::note!("flags: ORCHARD_KEEP_AWAKE: /dev/cpu_dma_latency: {e} (sudo chmod o+w /dev/cpu_dma_latency allows it until a restart)");
-            None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !keep_awake() {
+            return None;
         }
+        use std::io::Write;
+        let opened = std::fs::OpenOptions::new().write(true).open("/dev/cpu_dma_latency");
+        match opened.and_then(|mut f| f.write_all(&0i32.to_ne_bytes()).map(|_| f)) {
+            Ok(file) => {
+                orchard_cache::note!("flags: keeping the CPU awake while the exploit runs");
+                Some(Awake::Cpu(file))
+            }
+            Err(e) => {
+                orchard_cache::note!("flags: ORCHARD_KEEP_AWAKE: /dev/cpu_dma_latency: {e} (sudo chmod o+w /dev/cpu_dma_latency allows it until a restart)");
+                None
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "ios")))]
+    {
+        if keep_awake() {
+            orchard_cache::note!("flags: ORCHARD_KEEP_AWAKE does nothing on this system");
+        }
+        None
     }
 }
 

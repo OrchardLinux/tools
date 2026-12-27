@@ -9,6 +9,8 @@
 mod discovery;
 mod error;
 mod identity;
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+mod io_registry;
 mod m1n1_bulk;
 mod network;
 mod others;

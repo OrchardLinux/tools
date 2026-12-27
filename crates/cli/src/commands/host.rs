@@ -284,27 +284,9 @@ fn usb_check(uses_rule: bool, needed: impl FnOnce() -> bool) -> Check {
 const FWUPD: &str = "install, launch: fwupd can claim the device's USB interface while it starts (DFU, Pongo)";
 const MODEMMANAGER: &str = "install, launch: ModemManager probes the device's USB serial console and keeps it busy";
 
-fn checks(cache: &Path) -> Vec<Check> {
+/// What a build runs: Python, git and Podman.
+fn build_tools() -> Vec<Check> {
     let mut found = Vec::new();
-    if cfg!(target_os = "linux") {
-        found.push(usb_check(orchard_runtime::usb_access::current_user_uses_usb_rule(), orchard_runtime::usb_access::needed));
-    }
-    if let Some(check) = usbipd_check() {
-        found.push(check);
-    }
-    if cfg!(target_os = "linux") {
-        // Optional: without it orchard talks to devices running iOS itself
-        // (its own usbmux, runtime usbmux.rs), so it is never missing.
-        let mut usbmuxd = tool("usbmuxd", "usbmuxd", "install: reaching a device running iOS on USB (optional: orchard does it itself without usbmuxd)");
-        if usbmuxd.state != State::Ready {
-            usbmuxd = Check { state: State::Ready, detail: "not installed: orchard talks to devices running iOS itself".to_owned(), setup: None, ..usbmuxd };
-        }
-        found.push(usbmuxd);
-        found.push(service("fwupd", "fwupd", FWUPD, running("fwupd")));
-        // Orchard's USB rule tells ModemManager to leave the device alone.
-        let in_the_way = running("ModemManager") && !orchard_runtime::usb_access::keeps_modemmanager_away();
-        found.push(service("modemmanager", "ModemManager", MODEMMANAGER, in_the_way));
-    }
     const PYTHON: &str = "build, inputs: orchard's recipes are Python scripts (3.11 or newer)";
     found.push(match orchard_build::python() {
         Ok(python) => {
@@ -345,15 +327,15 @@ fn checks(cache: &Path) -> Vec<Check> {
         }
     }
     found.push(podman);
-    const SSH: &str = "install --ssh, and a RAM payload with the USB session: this computer's key";
-    found.push(match on_path("ssh-keygen") {
-        Some(path) => Check { name: "ssh", state: State::Ready, needed_for: SSH, detail: path.display().to_string(), setup: None },
-        None => Check { name: "ssh", state: State::Yours, needed_for: SSH, detail: "ssh-keygen is not on PATH; install OpenSSH".into(), setup: None },
-    });
+    found
+}
+
+/// Whether a build has the space it needs.
+fn disk_check(cache: &Path) -> Check {
     const DISK: &str = "build: a build that runs out of space halfway leaves broken work behind";
     let needed = orchard_build::manage::min_free();
     let free = orchard_cache::component::free_space(cache).map(|bytes| bytes as f64 / 1e9);
-    found.push(match free {
+    match free {
         Ok(free) if free >= needed => Check { name: "disk", state: State::Ready, needed_for: DISK, detail: format!("{free:.0} GB free at {}", cache.display()), setup: None },
         Ok(free) => Check {
             name: "disk",
@@ -363,7 +345,43 @@ fn checks(cache: &Path) -> Vec<Check> {
             setup: None,
         },
         Err(e) => Check { name: "disk", state: State::Yours, needed_for: DISK, detail: e.to_string(), setup: None },
+    }
+}
+
+fn checks(cache: &Path) -> Vec<Check> {
+    let mut found = Vec::new();
+    if cfg!(target_os = "linux") {
+        found.push(usb_check(orchard_runtime::usb_access::current_user_uses_usb_rule(), orchard_runtime::usb_access::needed));
+    }
+    if let Some(check) = usbipd_check() {
+        found.push(check);
+    }
+    if cfg!(target_os = "linux") {
+        // Optional: without it orchard talks to devices running iOS itself
+        // (its own usbmux, runtime usbmux.rs), so it is never missing.
+        let mut usbmuxd = tool("usbmuxd", "usbmuxd", "install: reaching a device running iOS on USB (optional: orchard does it itself without usbmuxd)");
+        if usbmuxd.state != State::Ready {
+            usbmuxd = Check { state: State::Ready, detail: "not installed: orchard talks to devices running iOS itself".to_owned(), setup: None, ..usbmuxd };
+        }
+        found.push(usbmuxd);
+        found.push(service("fwupd", "fwupd", FWUPD, running("fwupd")));
+        // Orchard's USB rule tells ModemManager to leave the device alone.
+        let in_the_way = running("ModemManager") && !orchard_runtime::usb_access::keeps_modemmanager_away();
+        found.push(service("modemmanager", "ModemManager", MODEMMANAGER, in_the_way));
+    }
+    // Nothing builds on iOS (build.rs refuses): what builds need is not missing there.
+    let builds = !cfg!(target_os = "ios");
+    if builds {
+        found.extend(build_tools());
+    }
+    const SSH: &str = "install --ssh, and a RAM payload with the USB session: this computer's key";
+    found.push(match on_path("ssh-keygen") {
+        Some(path) => Check { name: "ssh", state: State::Ready, needed_for: SSH, detail: path.display().to_string(), setup: None },
+        None => Check { name: "ssh", state: State::Yours, needed_for: SSH, detail: "ssh-keygen is not on PATH; install OpenSSH".into(), setup: None },
     });
+    if builds {
+        found.push(disk_check(cache));
+    }
     found
 }
 

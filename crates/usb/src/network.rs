@@ -30,12 +30,12 @@ pub fn interface_name(name: &str) -> bool {
 
 /// The name macOS gives an Ethernet interface: `en` and a number. Other
 /// things below a USB device have BSD names too (`disk4`).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn ethernet_name(name: &str) -> bool {
     name.strip_prefix("en").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn lookup() -> impl Fn(&str) -> Option<String> {
     let registry = crate::serial_port::registry::read_or_say();
     move |location| {
@@ -46,12 +46,12 @@ fn lookup() -> impl Fn(&str) -> Option<String> {
 
 /// On Linux each interface's `device` link ends in the USB interface it
 /// belongs to.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn lookup() -> impl Fn(&str) -> Option<String> {
     lookup_in(std::path::Path::new("/sys/class/net"))
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn lookup_in(net: &std::path::Path) -> impl Fn(&str) -> Option<String> {
     let mut interfaces = Vec::new();
     for entry in std::fs::read_dir(net).into_iter().flatten().flatten() {

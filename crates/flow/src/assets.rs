@@ -202,6 +202,8 @@ pub const WITH_BOARD: [Asset; 4] = [Asset::PlatformLayer, Asset::Firmware, Asset
 pub enum Package {
     Dmg,
     TarGz,
+    /// A Debian package (ar archive): the executable is in its data.tar.xz.
+    Deb,
     /// The release file is the executable itself.
     Bare,
 }
@@ -274,6 +276,21 @@ pub const PALERA1N_PINS: &[Pin] = &[
         package: Package::TarGz,
         member: Some("bin/palera1n"),
         executable_sha256: Some("6aac0aee825cea96656d8d873944065a7b6ab89b5fa97582b8d0d5c23a14f1b9"),
+        beside: &[],
+    },
+    // iOS as the host: a jailbroken iPhone runs palera1n against a second
+    // device over USB. The .deb's data.tar.xz holds one bare executable;
+    // package digests and the executable hash were taken by unpacking the
+    // official iphoneos-arm64 package here.
+    Pin {
+        os: "ios",
+        arch: "aarch64",
+        asset: "palera1n-iphoneos-arm64.deb",
+        size: 3_789_984,
+        sha256: "fcb5a6ea6d947bc188a4cf6e9de62a8282d9669893444485216b9cc16f0a65b3",
+        package: Package::Deb,
+        member: Some("var/jb/usr/bin/palera1n"),
+        executable_sha256: Some("bba12bf5ed3dbd946b226c10a4e633a27d4f5684b8d3f9f169d762063d0eafc7"),
         beside: &[],
     },
 ];

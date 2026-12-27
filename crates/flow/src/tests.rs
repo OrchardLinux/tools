@@ -1277,10 +1277,10 @@ fn only_a_network_failure_is_reported_as_a_download_problem() {
 
 #[test]
 fn palera1n_pins_cover_every_supported_host() {
-    for (os, arch) in [("macos", "aarch64"), ("macos", "x86_64"), ("linux", "aarch64"), ("linux", "x86_64")] {
+    for (os, arch) in [("macos", "aarch64"), ("macos", "x86_64"), ("linux", "aarch64"), ("linux", "x86_64"), ("ios", "aarch64")] {
         let pin = assets::palera1n_pin(os, arch).expect("pinned");
         assert_eq!(pin.sha256.len(), 64);
-        assert!(pin.asset.ends_with(".dmg") || pin.asset.ends_with(".tar.gz"));
+        assert!(pin.asset.ends_with(".dmg") || pin.asset.ends_with(".tar.gz") || pin.asset.ends_with(".deb"));
         assert!(pin.member.is_some());
     }
     assert!(assets::PALERA1N_RELEASE.ends_with("v3.0.0-beta.4"));

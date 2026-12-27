@@ -7,7 +7,7 @@
 //! property list. After a successful `Connect`, the socket carries the
 //! device port's bytes.
 //!
-//! On Linux without a usbmuxd that answers, the requests for [`SOCKET`]
+//! On Linux and on iOS as the host, without a usbmuxd that answers, the requests for [`SOCKET`]
 //! go to orchard's own (orchard_usbmux_direct): the same protocol on a
 //! private socket, served by the first orchard process that needs it,
 //! which talks to the devices over USB itself. Nothing to install.
@@ -25,9 +25,9 @@ pub const SOCKET: &str = "/var/run/usbmuxd";
 enum Way {
     /// The system's usbmuxd: it answers, or it is installed (udev starts
     /// it when a device running iOS arrives, `usbmuxd -x` ends it when the
-    /// last one leaves), or this isn't Linux.
+    /// last one leaves), or this is macOS.
     System,
-    /// orchard's own: Linux without usbmuxd installed.
+    /// orchard's own: Linux without usbmuxd installed, or iOS.
     Own,
 }
 
@@ -52,10 +52,15 @@ fn installed_in(root: &Path) -> bool {
         })
 }
 
+/// Whether orchard's own usbmux can stand in here: Linux, and iOS as the
+/// host, which has no usbmuxd for the devices plugged into it. macOS always
+/// has the system's.
+const OWN_STANDS_IN: bool = cfg!(any(target_os = "linux", target_os = "ios"));
+
 /// The way, from what is true now; the system's socket is asked first,
 /// on every request.
-fn way_for(linux: bool, system_answers: bool, installed: bool) -> Way {
-    if !linux || system_answers || installed {
+fn way_for(stands_in: bool, system_answers: bool, installed: bool) -> Way {
+    if !stands_in || system_answers || installed {
         Way::System
     } else {
         Way::Own
@@ -63,8 +68,7 @@ fn way_for(linux: bool, system_answers: bool, installed: bool) -> Way {
 }
 
 fn way() -> Way {
-    let linux = cfg!(target_os = "linux");
-    way_for(linux, linux && answers(Path::new(SOCKET)), linux && installed_in(Path::new("/")))
+    way_for(OWN_STANDS_IN, OWN_STANDS_IN && answers(Path::new(SOCKET)), OWN_STANDS_IN && installed_in(Path::new("/")))
 }
 
 /// Where orchard's own server writes what it does: the cache's logs.
@@ -180,7 +184,7 @@ pub struct Problem {
 /// own answers instead. Asks, starts nothing.
 pub fn problem() -> Option<Problem> {
     let root = Path::new("/");
-    let own_answers = || cfg!(target_os = "linux") && orchard_usbmux_direct::answers();
+    let own_answers = || OWN_STANDS_IN && orchard_usbmux_direct::answers();
     let on_path = |name: &str| ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().any(|d| Path::new(d).join(name).is_file());
     problem_for(answers(Path::new(SOCKET)), program_in(root), installed_in(root), &own_answers, &on_path)
 }
