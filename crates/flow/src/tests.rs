@@ -3879,6 +3879,13 @@ fn the_stick_takes_its_whole_storage_with_no_split_and_asks_before_anything_is_w
     assert_eq!((device.screen, device.glyph, device.tint), (Screen::Off, Glyph::None, Tint::Neutral));
     assert_eq!(after_install(Model::FireTvStick), Some("Plug the stick into your TV."));
     assert_eq!(after_install(Model::IpadHome), None);
+    assert_eq!(starts_by_itself(Model::Galaxy, "Omarchy A").as_deref(), Some("After a restart your Galaxy starts Omarchy A by itself."));
+    assert_eq!(starts_by_itself(Model::IpadHome, "Omarchy A"), None);
+    let galaxy = Device { model: Model::Galaxy, whole_device: false, ..tank_seen() };
+    assert_eq!(
+        install_failed_text(Some(&galaxy), false, false),
+        "Something went wrong while writing it. Android's data may be erased. Run the install again."
+    );
 }
 
 #[test]

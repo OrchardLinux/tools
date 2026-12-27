@@ -1375,7 +1375,7 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
             orchard_cache::Code::Network => Exit::Network,
             _ => Exit::Failed,
         };
-        Some(finish(out, exit, "lk2nd", &e.to_string()))
+        Some(finish(out, exit, "loader", &e.to_string()))
     };
     let phone = match super::samsung::download_phone(global) {
         Ok(Some(phone)) => phone,
@@ -1391,9 +1391,10 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
         let catalog = orchard_boards::catalog::Catalog::open(&data)?;
         let board = super::samsung::board_for(&catalog, global.device.board.as_deref())?;
         let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
-        Ok((catalog, board, store))
+        let loader = super::samsung::loader(&catalog, &board)?;
+        Ok((catalog, board, store, loader))
     };
-    let (catalog, board, store) = match ready() {
+    let (catalog, board, store, loader) = match ready() {
         Ok(ready) => ready,
         Err(e) => return failed(out, e),
     };
@@ -1403,12 +1404,12 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
         "{} at {}, in Samsung's download mode",
         board.display_name, phone.location
     ));
-    let (title, body) = super::samsung::changes(&board);
+    let (title, body) = super::samsung::changes(loader, &board);
     out.term.blank();
     out.heading(title, None);
     out.sub(body);
     let approved = if args.yes {
-        out.event(json!({"event": "approved", "by": "--yes", "what": "lk2nd"}));
+        out.event(json!({"event": "approved", "by": "--yes", "what": loader.route()}));
         out.muted("Approved with --yes.");
         true
     } else {
@@ -1421,7 +1422,7 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
             false,
         ) {
             Some(t) if t.trim() == "yes" => {
-                out.event(json!({"event": "approved", "by": "typed", "what": "lk2nd"}));
+                out.event(json!({"event": "approved", "by": "typed", "what": loader.route()}));
                 true
             }
             Some(_) => {
@@ -1430,12 +1431,12 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
                     out,
                     Exit::NeedsInput,
                     "not-approved",
-                    "lk2nd not approved",
+                    &format!("{} not approved", loader.name()),
                 ));
             }
             None => {
                 out.event(json!({"event": "needs", "action": "input", "flag": "--yes"}));
-                out.fail("Putting lk2nd on the phone needs approval: run again with --yes");
+                out.fail(format!("Putting {} on the phone needs approval: run again with --yes", loader.name()));
                 false
             }
         }
@@ -1447,11 +1448,12 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
     let result = {
         let cell = std::cell::RefCell::new(&mut *out);
         let shown = |m: &str| cell.borrow_mut().sub(m);
-        super::samsung::put(&catalog, &store, &board, &phone, &shown)
+        super::samsung::image(global, &catalog, &store, &board, None, &shown)
+            .and_then(|image| super::samsung::put(loader, &image, &phone, &shown))
     };
     match result {
         Ok(_) => {
-            out.ok("lk2nd is on the phone");
+            out.ok(format!("{} is on the phone", loader.name()));
             None
         }
         Err(e) => failed(out, e),
@@ -3816,7 +3818,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 if !erase_done {
                     erase_done = true;
                     out.term.live(None);
-                    if !erase_consent(&mut out, layout, args.yes, "Before installing", orchard_flow::for_device("Installing erases these partitions. iPadOS and its data stay as they are.")) {
+                    if !erase_consent(&mut out, layout, args.yes, "Before installing", orchard_flow::erases_text()) {
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));
                         return finish(&mut out, Exit::NeedsInput, "needs-input", "--yes");
@@ -3935,7 +3937,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     out.sub(line);
                     return finish(&mut out, Exit::Done, "done", "");
                 }
-                starting_again(&mut out, &name, flow.whole_ipad);
+                out.heading("Starting it again later", None);
+                if let Some(line) = orchard_flow::starts_by_itself(device.model, &name) {
+                    out.sub(line);
+                } else {
+                    starting_again(&mut out, &name, flow.whole_ipad);
+                }
                 if ssh_chosen {
                     out.term.blank();
                     out.heading("Signing in from this computer", None);
@@ -3963,9 +3970,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
 }
 
-/// 12.3's "Starting it again later": what a restart does, and the way back.
+/// Under 12.3's "Starting it again later": what a restart does, and the way
+/// back, where the device doesn't start the system by itself.
 fn starting_again(out: &mut Out, name: &str, whole_ipad: bool) {
-    out.heading("Starting it again later", None);
     let restart = if whole_ipad { orchard_flow::RESTART_WITHOUT_IPADOS } else { "After a restart your iPad starts iPadOS as usual." };
     out.sub(orchard_flow::for_device(&format!("{restart} To start {name},")).to_owned());
     out.term.line(vec![s("  run ", SUB), s("orchard launch", BLUE), s(orchard_flow::for_device(" and put your iPad in DFU mode."), SUB)]);

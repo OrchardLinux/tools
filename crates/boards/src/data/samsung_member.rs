@@ -415,7 +415,8 @@ fn parse(input: &mut Arrivals, image: &str) -> Result<(Vec<TarMember>, Vec<Run>,
             offset,
             size: header.size,
         });
-        if header.path == image {
+        // Newer packages leave the filesystem out of the name (the Galaxy S6's).
+        if header.path == image || Some(header.path.as_str()) == image.strip_suffix(".ext4") {
             let head = input.exact(android_sparse::HEADER)?;
             let sparse = android_sparse::header(&head).map_err(format)?;
             input.skip(u64::from(sparse.header_size) - android_sparse::HEADER as u64)?;

@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- The ibss route no longer stops with "DFU clear status: unknown (error
+  0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
+  silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
+  three seconds to read idle instead of one read at once.
 - `orchard dfu enter`, `run` and `launch` start at once with the board data,
   Pongo and m1n1 already on this computer, however slow the network is.
   Newer ones are fetched in the background and used by the next start;
@@ -24,9 +28,20 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - When going into DFU mode didn't work and the device started iOS again,
   "Press Enter to restart it into recovery mode" is back as soon as iOS is,
   not about 40 seconds later. The app offers it at once too.
+- An install copies the light sensor's factory calibration from iOS, where
+  the board's firmware recipe lists it (`aop-als-calibration@1`). The phone's
+  own files are now taken directory by directory: a phone whose light sensor
+  has none still gets its modem's files, and the other way round.
 - Firmware recipes can extract the A8/A8X video encoder firmware from the
   AppleAVEH7 kext in a kernelcache (`aveh7-firmware-from-kernelcache@1`),
   for hardware H.264 encoding (such as the iPad Air 2's `apple/ave-t7001.bin`).
+- Android phones that start through U-Boot, first the Samsung Galaxy S6:
+  `orchard run --bare --u-boot DIR` builds U-Boot and puts it on the phone in
+  Samsung's download mode, after your approval; `orchard run` then starts Linux
+  from RAM and `orchard install` installs a system the phone starts by itself.
+- `orchard kernel update --kernel TREE` replaces an installed system's own
+  kernel with one built from a kernel tree and keeps everything else. If the
+  new one can't be put in place, the old one goes back.
 - Galaxy S5: `orchard run`, `orchard launch --disk` and `orchard install`
   refuse a kernel that is too large for lk2nd and say so. lk2nd puts the
   device tree 30 MiB above the kernel whatever the boot image asks for; a

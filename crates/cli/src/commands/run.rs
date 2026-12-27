@@ -45,7 +45,8 @@ pub struct Args {
     /// Boot what the project's last build left, without building
     #[arg(long, conflicts_with = "bare")]
     no_build: bool,
-    /// Start m1n1 alone and leave it waiting on USB
+    /// Start m1n1 alone and leave it waiting on USB (a Galaxy: its loader,
+    /// in fastboot)
     #[arg(long, conflicts_with_all = ["kernel_tree", "dtb", "initramfs", "bootargs", "firmware", "proxy"])]
     bare: bool,
     /// Experimental: start Apple's update ramdisk and restore kernel from
@@ -99,6 +100,10 @@ pub struct Args {
     /// 32-bit one on a 32-bit board)
     #[arg(long)]
     m1n1: Option<PathBuf>,
+    /// With --bare, on a Galaxy that starts by U-Boot: build U-Boot from this
+    /// tree and put it on the phone in place of the one there
+    #[arg(long = "u-boot", value_name = "DIR", requires = "bare")]
+    uboot: Option<PathBuf>,
     /// Firmware key file for the ibss route, instead of the cache and the
     /// device (also ORCHARD_FIRMWARE_KEYS)
     #[arg(long)]
@@ -126,7 +131,7 @@ pub struct Args {
     /// Seconds to wait for the device in DFU mode (or a Galaxy in download mode)
     #[arg(long, default_value = "0")]
     wait: u64,
-    /// Approve putting lk2nd into a Galaxy's boot partition from Samsung's
+    /// Approve putting lk2nd or U-Boot into a Galaxy's boot partition from Samsung's
     /// download mode without asking (Android no longer starts)
     #[arg(long)]
     yes: bool,
@@ -309,15 +314,27 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // chip's boot ROM data, or the board's Android boot image data.
     // A Galaxy in Samsung's download mode gets lk2nd first (approved), and
     // one the named board says needs it is waited for there.
-    let phone = super::samsung::fastboot_or_put(
-        global,
-        &catalog,
-        &store,
-        args.build.board().ok().flatten().as_deref(),
-        args.yes,
-        Duration::from_secs(args.wait),
-        &say,
-    )?;
+    let named = args.build.board().ok().flatten();
+    let wait = Duration::from_secs(args.wait);
+    let phone = match &args.uboot {
+        Some(tree) => Some(super::samsung::replace_uboot(global, &catalog, &store, named.as_deref(), tree, args.yes, wait, &say)?),
+        None => super::samsung::fastboot_or_put(global, &catalog, &store, named.as_deref(), args.yes, wait, &say)?,
+    };
+    // The loader alone: it waits in fastboot, and says which phone it is on.
+    if let (true, Some(phone)) = (args.bare, &phone) {
+        let unit = orchard_runtime::lk2nd::unit(phone).ok_or_else(|| Error::new(Code::Unsupported, "the phone in fastboot doesn't say what it is"))?;
+        let board = catalog.board_reported(&unit.compatible)?;
+        return Ok(Booted {
+            reached: "The loader is waiting in fastboot",
+            board: board.name,
+            location: phone.location.clone(),
+            route: unit.loader.route().to_owned(),
+            through_proxy: false,
+            total_seconds: started.elapsed().as_secs_f64(),
+            device_seconds: 0.0,
+        }
+        .into());
+    }
     let rom = match phone {
         Some(_) => mediatek_rom_now(global)?,
         None => mediatek_rom_within(global, Duration::from_secs(args.wait))?,
@@ -330,7 +347,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             .transpose()?
         {
             Some(board) if catalog.board_chip(&board)?.brom.is_some() => Some("mediatek-brom"),
-            Some(board) if board.android_boot().is_ok() => Some("lk2nd"),
+            Some(board) if orchard_runtime::lk2nd::samsung_loader(&catalog, &board).is_some() || board.android_boot().is_ok() => phone_route(&phone),
             _ => {
                 return Err(Error::new(
                     Code::Ambiguous,
@@ -340,14 +357,14 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             }
         },
         (Some(_), None) => Some("mediatek-brom"),
-        (None, Some(_)) => Some("lk2nd"),
+        (None, Some(_)) => phone_route(&phone),
         (None, None) => None,
     };
     match route {
-        Some("lk2nd") => {
+        Some(route @ ("lk2nd" | "u-boot")) => {
             let phone = phone.expect("a phone");
             return run_zimage(
-                args, &catalog, &store, phone, "lk2nd", file_at, started, &say,
+                args, &catalog, &store, phone, route, file_at, started, &say,
             );
         }
         Some(_) => {
@@ -910,18 +927,19 @@ fn mediatek_rom_now(global: &Global) -> Result<Option<Device>> {
 #[allow(clippy::too_many_arguments)]
 fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route: &str, file_at: Option<PathBuf>, started: Instant, say: &dyn Fn(&str)) -> Result<Output> {
     let board = match route {
-        "lk2nd" => {
-            let unit = orchard_runtime::lk2nd::unit(&rom).ok_or_else(|| Error::new(Code::Unsupported, "the phone in fastboot doesn't answer as lk2nd (no lk2nd:compatible)"))?;
+        "lk2nd" | "u-boot" => {
+            let unit = orchard_runtime::lk2nd::unit(&rom).ok_or_else(|| Error::new(Code::Unsupported, "the phone in fastboot answers neither as lk2nd nor as U-Boot on a phone orchard knows"))?;
+            let loader = unit.loader.name();
             let found = catalog.board_reported(&unit.compatible)?;
             if let Some(named) = args.build.board()? {
                 if named != found.name {
                     return Err(invalid(&format!(
-                        "lk2nd reports {}, not {named}",
+                        "{loader} reports {}, not {named}",
                         found.name
                     )));
                 }
             }
-            say(&format!("{} at {}, in lk2nd's fastboot", found.display_name, rom.location));
+            say(&format!("{} at {}, in {loader}'s fastboot", found.display_name, rom.location));
             found
         }
         _ => {
@@ -968,6 +986,9 @@ fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route:
         let files: Vec<_> = files.iter().map(|(path, data)| cpio::File { path, data }).collect();
         initramfs.resize(initramfs.len().next_multiple_of(4), 0);
         initramfs.extend_from_slice(&cpio::write(&files)?);
+    } else if wanted.firmware && !args.firmware && !board.has_peripheral_recipe() {
+        // The project wants what there is; only --firmware insists.
+        say(&format!("{} has no firmware recipe; starting without its firmware", board.display_name));
     } else if wanted.firmware {
         append_firmware(store, &board, &mut initramfs, say)?;
     }
@@ -996,6 +1017,13 @@ fn run_zimage(args: &Args, catalog: &Catalog, store: &Store, rom: Device, route:
         device_seconds: device_started.elapsed().as_secs_f64(),
     }
     .into())
+}
+
+/// The route a phone in fastboot starts Linux by: its loader's. One that
+/// doesn't answer takes lk2nd's, which says what is wrong.
+fn phone_route(phone: &Option<Device>) -> Option<&'static str> {
+    let unit = phone.as_ref().and_then(orchard_runtime::lk2nd::unit);
+    Some(unit.map_or("lk2nd", |unit| unit.loader.route()))
 }
 
 /// The one device (of those the device flags leave; the person's choice of
