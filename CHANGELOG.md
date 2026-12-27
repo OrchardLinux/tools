@@ -13,6 +13,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- The ibss route no longer stops with "DFU clear status: unknown (error
+  0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
+  silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
+  three seconds to read idle instead of one read at once.
 - `orchard dfu enter`, `run` and `launch` start at once with the board data,
   Pongo and m1n1 already on this computer, however slow the network is.
   Newer ones are fetched in the background and used by the next start;
