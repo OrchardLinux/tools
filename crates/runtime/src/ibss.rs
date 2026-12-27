@@ -405,8 +405,14 @@ fn fresh_dfu_after_gaster(session: &mut Session<Host>, say: &mut dyn FnMut(&str)
                         // Once: open the marked device again and read its status.
                         drop(dfu);
                         wait_marked(session, deadline, "after its DFU clear went unanswered")?;
+                        // The boot ROM can need a moment after the lost answer
+                        // before it takes a request again: an iPad Pro
+                        // 12.9-inch on an Apple silicon Mac did not read idle
+                        // at once and did a moment later, every time.
                         let timeout = session.timeout(Duration::from_secs(10))?;
-                        let idle = session.dfu().is_ok_and(|mut dfu| reads_idle(&mut *dfu, timeout));
+                        let idle = idle_within(IDLE_PATIENCE, Duration::from_millis(250), || {
+                            session.dfu().is_ok_and(|mut dfu| reads_idle(&mut *dfu, timeout))
+                        });
                         if !idle {
                             return Err(usb::error(e));
                         }
@@ -456,6 +462,24 @@ fn after_clear(cleared: &std::result::Result<(), orchard_usb::Error>) -> AfterCl
             AfterClear::NewSession
         }
         Err(_) => AfterClear::CheckIdle,
+    }
+}
+
+/// How long the boot ROM gets to read idle after an unanswered CLRSTATUS.
+const IDLE_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Asks `idle` until it says yes or `patience` is over, `pause` apart. The
+/// first question is asked at once, and one is always asked.
+fn idle_within(patience: Duration, pause: Duration, mut idle: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + patience;
+    loop {
+        if idle() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(pause);
     }
 }
 
@@ -926,6 +950,33 @@ mod tests {
         assert!(!reads_idle(&mut status(0, 10), t), "dfuERROR");
         assert!(!reads_idle(&mut status(14, 2), t), "an error status");
         assert!(!reads_idle(&mut Reads(Err(usb_error(orchard_usb::Kind::Other))), t));
+    }
+
+    #[test]
+    fn idle_is_asked_again_until_the_patience_is_over() {
+        let pause = Duration::from_millis(1);
+        // Idle at once: one question.
+        let mut asked = 0;
+        assert!(idle_within(Duration::from_secs(5), pause, || {
+            asked += 1;
+            true
+        }));
+        assert_eq!(asked, 1);
+        // Not idle at once, idle on the third question.
+        let mut asked = 0;
+        assert!(idle_within(Duration::from_secs(5), pause, || {
+            asked += 1;
+            asked == 3
+        }));
+        assert_eq!(asked, 3);
+        // Never idle: it ends, and with no patience it still asks once.
+        assert!(!idle_within(Duration::from_millis(20), pause, || false));
+        let mut asked = 0;
+        assert!(!idle_within(Duration::ZERO, pause, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(asked, 1);
     }
 
     #[test]
