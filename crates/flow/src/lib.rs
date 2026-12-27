@@ -639,6 +639,10 @@ pub fn install_failed_text(device: Option<&Device>, untouched: bool, disk: bool)
     }
 }
 
+/// 12.3's words on a restart once the system has the whole iPad
+/// ([`Flow::whole_ipad`]), in both apps: no iPadOS is left to start.
+pub const RESTART_WITHOUT_IPADOS: &str = "Without iPadOS, your iPad comes up in recovery mode after a restart.";
+
 /// What to do when iPadOS can't spare enough (both apps), where no snapshot
 /// box offers its removal already: free space. Only the companion's report
 /// decides whether there is a snapshot; nothing is guessed from the numbers.
@@ -1825,6 +1829,15 @@ impl Flow {
     /// on every split screen of a board that starts without iPadOS.
     pub fn whole_ipad_offered(&self) -> bool {
         matches!(&self.state, State::ChooseSplit { device, .. } if rules::whole_ipad(device))
+    }
+
+    /// 3.9's text for this run ([`install_failed_text`]). After "Erase
+    /// iPadOS" it promises nothing: how far the install got isn't known here.
+    pub fn install_failed_text(&self) -> String {
+        if self.whole_ipad && !self.install_untouched {
+            return for_device("Something went wrong while writing it. iPadOS and your data may be erased already.").to_owned();
+        }
+        install_failed_text(self.state.device(), self.install_untouched, self.disk_install)
     }
 
     /// The companion is removing or renaming the snapshot.

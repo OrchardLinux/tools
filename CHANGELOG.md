@@ -227,6 +227,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 - The launcher starts the device the same way: several installed systems are
   chosen on the device's own screen, no longer in the window.
+- After "Use the whole iPad instead" the end no longer says that iPadOS
+  starts again after a restart, here and in `orchard install`: without
+  iPadOS the device comes up in recovery mode. An install that fails there
+  no longer says that iPadOS and the data weren't touched.
 - An install system that doesn't answer the installer's first question
   gets one fresh try, and if it stays silent the install stops and says
   why, instead of waiting for good without a word.
