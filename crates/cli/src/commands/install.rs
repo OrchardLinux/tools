@@ -4834,6 +4834,12 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                 }
                 if flow.entry_started {
                     out.term.live(None);
+                    if flow.picker {
+                        out.event(json!({"event": "done", "picker": true}));
+                        out.ok(orchard_flow::for_device("Choose a system on your iPad"));
+                        out.sub("The volume keys choose, power starts.");
+                        return finish(&mut out, Exit::Done, "done", "");
+                    }
                     out.event(json!({"event": "done", "started": title}));
                     let w = width(&out);
                     say_starting(&mut out, &started.clone().unwrap_or_else(|| bare_title(title)), w);

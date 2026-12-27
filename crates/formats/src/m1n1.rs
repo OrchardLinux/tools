@@ -209,6 +209,23 @@ pub fn pack(m1n1: &[u8], payload: &Payload) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// m1n1's own setting to start the installed system by itself, as a boot
+/// loader does at power-on. An m1n1 that doesn't know it waits in its proxy.
+const AUTOBOOT: &[u8] = b"autoboot=1\n";
+
+/// `m1n1` with nothing to boot behind it but the setting that makes it start
+/// the installed system by itself, or show its boot picker.
+pub fn autoboot(m1n1: &[u8]) -> Result<Vec<u8>> {
+    if m1n1.is_empty() {
+        return Err(Error("m1n1 is empty"));
+    }
+    if is_macho_arm(m1n1) {
+        return behind_arm(m1n1, &[AUTOBOOT]);
+    }
+    // Four zero bytes end the payload.
+    Ok([m1n1, AUTOBOOT, &[0; 4]].concat())
+}
+
 /// The boot arguments as the variable line m1n1 reads them from. One line,
 /// so the text cannot bring a second variable with it.
 fn variable(bootargs: &str) -> Result<Vec<u8>> {
@@ -255,6 +272,21 @@ fn check_dtb(dtb: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoboot_goes_behind_every_build() {
+        for m1n1 in [&b"plain m1n1"[..], &[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1]] {
+            let image = autoboot(m1n1).unwrap();
+            assert_eq!(image, [m1n1, b"autoboot=1\n\0\0\0\0"].concat());
+        }
+        let arm = macho_arm();
+        let image = autoboot(&arm).unwrap();
+        assert_eq!(image.len(), arm.len() + PAGE);
+        assert!(image[arm.len()..].starts_with(b"autoboot=1\n\0\0\0\0"));
+        assert!(kernel_image_arm(&image).is_ok());
+        assert!(autoboot(&image).is_err(), "it carries a payload already");
+        assert!(autoboot(b"").is_err());
+    }
 
     /// A 32-bit Mach-O with one empty `__LAST` segment at its end, as
     /// orchard builds m1n1 for the 32-bit chips.

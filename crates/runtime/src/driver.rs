@@ -605,7 +605,13 @@ impl<O: Observer> Driver<O> {
                 Effect::ListEntries(_) => {
                     self.choose(&next, true);
                     if let Some(device) = next.state.device() {
-                        drop(self.launcher_jobs.send(crate::launcher::Job::List(device.clone())));
+                        // Asked to list, or for one entry: the computer picks.
+                        // Else m1n1 starts the system by itself.
+                        let job = match next.ask_entry {
+                            true => crate::launcher::Job::List(device.clone()),
+                            false => crate::launcher::Job::Start(device.clone()),
+                        };
+                        drop(self.launcher_jobs.send(job));
                     }
                 }
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
