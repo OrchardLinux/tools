@@ -1100,6 +1100,7 @@ fn split_view(layout: &Layout, name: &str, least: u32, most: u32) -> super::spli
         least,
         most,
         after: layout.outside.iter().map(|p| (p.name.clone(), p.gb, shown_filesystem(&p.filesystem).to_owned())).collect(),
+        titled: false,
     }
 }
 
@@ -2024,6 +2025,8 @@ struct Shared {
     restarting: Option<orchard_flow::Device>,
     /// The guided run from recovery mode, while it shows.
     guided: Option<Guided>,
+    /// The way into DFU mode is a step of another command ([`guide_within`]).
+    brief: bool,
     /// The guided run went away with this flow: the DFU steps show again.
     guide_ended: bool,
     /// The guided run's phase last reported (--json).
@@ -2119,7 +2122,7 @@ impl Shared {
             (None, None, Some(board)) => Some(format!("--device {board}")),
             (None, None, None) => None,
         };
-        Shared { named, restarting: None, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new(), download: None }
+        Shared { named, brief: false, restarting: None, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new(), download: None }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -2452,6 +2455,11 @@ impl Shared {
         if let Some(p) = flow.start_problem.as_deref().filter(|_| matches!(why, Again::Retry | Again::RetryPrepare)) {
             out.muted(orchard_flow::for_device(p));
         }
+        // One step of another command: that one has said what it is for.
+        let (title, sub) = match self.brief {
+            true => ("DFU mode".to_owned(), String::new()),
+            false => (title, sub),
+        };
         self.attempt_said = 1;
         self.stage_said = None;
         match run {
@@ -4896,45 +4904,60 @@ pub fn dfu_enter(global: &Global, wait: u64) -> ExitCode {
     guide_to_dfu(global, wait, true).1
 }
 
+/// The guided way into DFU mode as one step of a command that has the
+/// terminal already, under a title of that command's: true when the device
+/// got there, and the terminal back.
+pub(crate) fn guide_within(term: Term, global: &Global, wait: u64) -> (bool, Term) {
+    let mut out = Out { term, json: false };
+    let (there, _) = guide(&mut out, global, wait, false, false);
+    (there, out.term)
+}
+
 /// The guided way into DFU mode; true when the device got there. A board
 /// that enters kDFU from its own jailbroken iOS goes there as install and
 /// launch take it (kloader over SSH), unless `kloader` is off.
 pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, ExitCode) {
     let mut out = Out { term: Term::new(None), json: global.json };
+    out.term.line(vec![s("Orchard", TITLE)]);
+    guide(&mut out, global, wait, kloader, true)
+}
+
+/// The guide itself; `says` also names the device and the modes it reaches.
+fn guide(out: &mut Out, global: &Global, wait: u64, kloader: bool, says: bool) -> (bool, ExitCode) {
     catch_interrupts();
     let (handle, rx) = match start(App::Launcher, global, None, None, None, false, None, None, None, None, false, orchard_flow::Options { stop_in_dfu: true, kloader, wait_for_start: true, ..Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
-            return (false, finish(&mut out, Exit::Failed, "start", &e));
+            return (false, finish(out, Exit::Failed, "start", &e));
         }
     };
-    out.term.line(vec![s("Orchard", TITLE)]);
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
     let mut shared = Shared::new(App::Launcher, wait, global);
+    shared.brief = !says;
     loop {
         out.term.tick();
-        shared.tick(&mut out);
-        for event in shared.keys(&mut out) {
+        shared.tick(out);
+        for event in shared.keys(out) {
             send(event);
         }
         let flow = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(flow) => Some(flow),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return (false, finish(&mut out, Exit::Failed, "driver", "the launcher stopped")),
+            Err(RecvTimeoutError::Disconnected) => return (false, finish(out, Exit::Failed, "driver", "the launcher stopped")),
         };
         if INTERRUPTS.load(Ordering::SeqCst) > 0 {
-            return (false, finish(&mut out, Exit::Interrupted, "interrupted", "Ctrl-C"));
+            return (false, finish(out, Exit::Interrupted, "interrupted", "Ctrl-C"));
         }
         let Some(flow) = flow else {
-            if let Some(code) = idle(&mut out, &shared.last, &mut shared.waiting, wait, None, None) {
+            if let Some(code) = idle(out, &shared.last, &mut shared.waiting, wait, None, None) {
                 return (false, code);
             }
             continue;
         };
-        let first = match shared.see(&mut out, &flow) {
+        let first = match shared.see(out, &flow) {
             Next::Skip => continue,
             Next::Exit(code) => return (false, code),
             Next::Go { first } => first,
@@ -4949,20 +4972,24 @@ pub(crate) fn guide_to_dfu(global: &Global, wait: u64, kloader: bool) -> (bool, 
             State::Found { device, mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. } => {
                 out.term.live(None);
                 out.event(json!({"event": "done", "dfu": device.name}));
-                out.ok(format!("{} in DFU mode", device.name));
-                return (true, finish(&mut out, Exit::Done, "done", ""));
+                if says {
+                    out.ok(format!("{} in DFU mode", device.name));
+                }
+                return (true, finish(out, Exit::Done, "done", ""));
             }
             State::Found { device, mode, restart, .. } if orchard_flow::rules::found(App::Launcher, &flow.options, device, *mode, *restart).can_continue => {
                 if first {
                     out.term.live(None);
-                    out.ok(format!("{} {}", device.name, found_in(*mode)));
+                    if says {
+                        out.ok(format!("{} {}", device.name, found_in(*mode)));
+                    }
                     send(Event::Continue);
                 }
             }
-            State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
-            State::DfuAgain { device, why, .. } => shared.dfu_again(&mut out, &flow, device, *why, "", wait, first),
+            State::Restarting { slow, .. } => shared.restarting(out, *slow, first),
+            State::DfuAgain { device, why, .. } => shared.dfu_again(out, &flow, device, *why, "", wait, first),
             State::EnteringKdfu { .. } | State::KdfuPassword { .. } => {
-                if let Some(code) = shared.kdfu(&mut out, &flow.state, &flow.start_log, first, &send) {
+                if let Some(code) = shared.kdfu(out, &flow.state, &flow.start_log, first, &send) {
                     return (false, code);
                 }
             }

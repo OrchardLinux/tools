@@ -4,7 +4,7 @@
 //! runtime's own messages go to the log file, not between these lines.
 //! Without a terminal (an agent, a pipe) lines are plain and nothing is live.
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -507,6 +507,7 @@ impl Term {
         }
         // Key mode off first: the reader puts back the mode it found.
         self.keys(false);
+        forget_typed();
         let Some(keys) = KeyReader::start() else {
             return self.ask_line(prompt);
         };
@@ -628,6 +629,7 @@ impl Term {
         self.block = None;
         let live = self.live.take();
         let saved = cbreak()?;
+        forget_typed();
         let mut at = selected.min(rows.len() - 1);
         // The rows on the terminal, the hint's with them: a row that doesn't
         // fit the width takes more than one.
@@ -702,6 +704,7 @@ impl Term {
         self.block = None;
         let live = self.live.take();
         let saved = cbreak()?;
+        forget_typed();
         let mut at = Chosen { gb: start.clamp(view.least, view.most), ..Default::default() };
         let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
@@ -778,7 +781,8 @@ impl Term {
                         t.c_lflag &= !(libc::ICANON | libc::ECHO);
                         t.c_cc[libc::VMIN] = 0;
                         t.c_cc[libc::VTIME] = 0;
-                        libc::tcsetattr(0, libc::TCSANOW, &t);
+                        // What was typed before it is no answer to it.
+                        libc::tcsetattr(0, libc::TCSAFLUSH, &t);
                         self.raw = Some(saved);
                     }
                 }
@@ -791,11 +795,9 @@ impl Term {
     /// A key pressed since the last call, in key mode.
     pub fn key(&mut self) -> Option<char> {
         self.raw?;
-        let mut b = [0u8; 1];
-        match std::io::stdin().read(&mut b) {
-            Ok(1) => Some(b[0] as char),
-            _ => None,
-        }
+        // From the terminal itself: Rust's stdin would keep the keys after
+        // this one to itself, out of forget_typed's reach.
+        terminal_byte().map(char::from)
     }
 }
 
@@ -861,6 +863,20 @@ fn moved(at: usize, count: usize, key: Key) -> Move {
         Key::Number(n) if n <= count => Move::Take(n - 1),
         Key::Number(_) | Key::Other => Move::To(at),
         Key::Leave => Move::Leave,
+    }
+}
+
+/// Forgets what was typed before a question showed: a key pressed earlier
+/// must never answer it (an Enter too many in recovery mode chose a split
+/// three minutes later). Nothing without a terminal: a pipe keeps its lines.
+pub fn forget_typed() {
+    forget_typed_at(0);
+}
+
+fn forget_typed_at(terminal: i32) {
+    // SAFETY: drops the input waiting there; fails harmlessly on a pipe.
+    unsafe {
+        libc::tcflush(terminal, libc::TCIFLUSH);
     }
 }
 
@@ -932,6 +948,28 @@ fn one_line(text: &str, columns: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_typed_before_a_question_never_answer_it() {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: a terminal of the test's own; both ends are closed below.
+        unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            let type_in = |keys: &str| assert_eq!(libc::write(master, keys.as_ptr().cast(), keys.len()), keys.len() as isize);
+            let waiting = |ms| libc::poll(&mut libc::pollfd { fd: slave, events: libc::POLLIN, revents: 0 }, 1, ms) == 1;
+            type_in("\n\n9\n");
+            assert!(waiting(2000), "the early keys are there");
+            forget_typed_at(slave);
+            assert!(!waiting(100), "and are forgotten");
+            type_in("3\n");
+            assert!(waiting(2000));
+            let mut line = [0u8; 16];
+            assert_eq!(libc::read(slave, line.as_mut_ptr().cast(), line.len()), 2);
+            assert_eq!(&line[..2], b"3\n", "only what is typed after the question counts");
+            libc::close(master);
+            libc::close(slave);
+        }
+    }
 
     #[test]
     fn a_reason_stays_on_one_line() {

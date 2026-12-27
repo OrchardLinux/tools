@@ -618,6 +618,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     // Already split exactly so (only free space after APFS, the
                     // same size, e.g. after an accidental close): nothing to do.
                     if s.layout.split_as(bytes) {
+                        let _ = events.send(Event::SplitUnchanged);
                         let _ = events.send(Event::SplitFinished { ok: true });
                         return Ok(());
                     }
@@ -658,6 +659,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         return Err(changed("iPadOS can no longer shrink to the approved size."));
                     }
                     if s.layout.split_as(bytes) {
+                        let _ = events.send(Event::SplitUnchanged);
                         let _ = events.send(Event::SplitFinished { ok: true });
                         return Ok(());
                     }

@@ -32,6 +32,8 @@ pub struct View {
     pub most: u32,
     /// What is after iPadOS now, in disk order: name, GB, file system.
     pub after: Vec<(String, u32, String)>,
+    /// The command has put its own title above: the chooser brings none.
+    pub titled: bool,
 }
 
 impl View {
@@ -236,7 +238,11 @@ fn split_bar(v: &View, os: u32, width: usize) -> Line {
 pub fn chooser(v: &View, gb: u32, typed: &str, note: Option<&str>, room: usize) -> Vec<Line> {
     let width = bar_width(room);
     let os = v.total.saturating_sub(gb);
-    let mut lines = vec![Pen::default().text(INDENT, FG).bold("New split", FG).done(), handle_row(v, os, width, true), split_bar(v, os, width), handle_row(v, os, width, false)];
+    let mut lines = match v.titled {
+        true => Vec::new(),
+        false => vec![Pen::default().text(INDENT, FG).bold("New split", FG).done()],
+    };
+    lines.extend([handle_row(v, os, width, true), split_bar(v, os, width), handle_row(v, os, width, false)]);
     // The change against now, in a column as wide as its widest value.
     let change = |now: u32, then: u32| match then.cmp(&now) {
         std::cmp::Ordering::Greater => format!("{:>7}", format!("+{} GB", then - now)),
@@ -400,7 +406,7 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     fn ipad() -> View {
-        View { total: 128, os: "iPadOS".into(), os_now: 60, os_used: 54, name: "Debian".into(), least: 3, most: 72, after: vec![("boot".into(), 1, "ext4".into()), ("debian".into(), 67, "ext4".into())] }
+        View { total: 128, os: "iPadOS".into(), os_now: 60, os_used: 54, name: "Debian".into(), least: 3, most: 72, after: vec![("boot".into(), 1, "ext4".into()), ("debian".into(), 67, "ext4".into())], titled: false }
     }
 
     fn widths(lines: &[Line]) -> Vec<usize> {

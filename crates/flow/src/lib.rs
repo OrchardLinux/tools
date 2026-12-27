@@ -1049,6 +1049,9 @@ pub enum Event {
     /// It is back.
     CompanionBack,
     SplitFinished { ok: bool },
+    /// The storage was split exactly so already: nothing is resized, and
+    /// SplitFinished follows.
+    SplitUnchanged,
     /// How far the running split's shrink has got (the companion's
     /// operation record, every few seconds).
     SplitProgress(SplitProgress),

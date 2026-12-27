@@ -16,6 +16,7 @@ pub mod ramdisk_shell;
 pub mod recovery;
 pub mod remote;
 pub mod resize;
+mod resize_ui;
 pub mod run;
 pub mod samsung;
 pub mod session;
