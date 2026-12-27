@@ -261,12 +261,12 @@ impl Executor {
             let for_device = |board: &mut Option<String>| {
                 let known = root_board.lock().expect("root board lock").clone();
                 guessed.store(0, SeqCst);
-                eprintln!("fetch {asset:?}: the device takes the other architecture's root; fetching that one");
+                orchard_cache::note!("fetch {asset:?}: the device takes the other architecture's root; fetching that one");
                 *board = known;
             };
             let event = loop {
                 if replaced() {
-                    eprintln!("fetch {asset:?}: no longer needed (another system, channel or orchard)");
+                    orchard_cache::note!("fetch {asset:?}: no longer needed (another system, channel or orchard)");
                     return;
                 }
                 if other_arch() {
@@ -274,14 +274,14 @@ impl Executor {
                 }
                 match me.fetch(asset, board.as_deref()) {
                     _ if replaced() => {
-                        eprintln!("fetch {asset:?}: stopped, no longer needed");
+                        orchard_cache::note!("fetch {asset:?}: stopped, no longer needed");
                         return;
                     }
                     _ if other_arch() => for_device(&mut board),
                     Ok(()) => break Event::AssetReady(asset),
                     Err(e) if matches!(e.code, Code::Network | Code::Io | Code::Timeout) => match waits.next() {
                         Some(&secs) => {
-                            eprintln!("fetch {asset:?}: {e}; again in {secs} s");
+                            orchard_cache::note!("fetch {asset:?}: {e}; again in {secs} s");
                             std::thread::sleep(std::time::Duration::from_secs(secs));
                         }
                         None => break Event::AssetFailed(asset, Cause::Network, format!("{e} (still failing after several minutes)")),
@@ -366,7 +366,7 @@ impl Executor {
                     let files = match update {
                         Some(update) => {
                             let store = orchard_cache::store::Store::open(Some(&self.cache))?;
-                            let mut say = |step: &str| eprintln!("fetch firmware: {step}");
+                            let mut say = |step: &str| orchard_cache::note!("fetch firmware: {step}");
                             crate::mediatek::firmware(&store, &update, &mut say)?
                         }
                         None => Vec::new(),
@@ -403,12 +403,12 @@ impl Executor {
                             let pinned = if two { palera1n_2_pin(os, arch).map(|p| (p, PALERA1N_2_RELEASE)) } else { crate::flags::palera1n_pin() };
                             let (pin, release) = pinned.ok_or_else(|| Error::new(Code::NotFound, "palera1n publishes no build for this computer"))?;
                             // Fetched again when the options change: which one.
-                            eprintln!("fetch tools: palera1n {}", release.rsplit('/').next().unwrap_or(release));
+                            orchard_cache::note!("fetch tools: palera1n {}", release.rsplit('/').next().unwrap_or(release));
                             self.palera1n(pin, release)?;
                         }
                         Tool::Checkra1n => {
                             if let Some((pin, release)) = crate::flags::checkra1n_pin() {
-                                eprintln!("fetch tools: checkra1n from {release}");
+                                orchard_cache::note!("fetch tools: checkra1n from {release}");
                                 self.palera1n(pin, release)?;
                             }
                         }
@@ -630,7 +630,7 @@ impl Executor {
         if *current == *orchard {
             return;
         }
-        eprintln!("orchard: {}", orchard.name());
+        orchard_cache::note!("orchard: {}", orchard.name());
         *current = orchard.clone();
         self.epochs.orchard.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.builds.lock().expect("builds lock").clear();
@@ -644,7 +644,11 @@ impl Executor {
     /// One more file of the chosen Orchard's build (the iBSS route's m1n1),
     /// checked against the build's SHA256SUMS.
     pub fn orchard_file(&self, name: &str) -> Result<PathBuf> {
-        let orchard = self.orchard.lock().expect("orchard lock").clone();
+        let mut orchard = self.orchard.lock().expect("orchard lock").clone();
+        // The launcher's: of the build its tools here are from, not asked again.
+        if self.index().is_empty() && orchard == orchard_flow::Orchard::Dev {
+            orchard = orchard_flow::Orchard::Version(self.orchard_tools()?.build);
+        }
         self.download(&crate::channel::published(&self.cache, &orchard, name)?)
     }
 
@@ -655,14 +659,15 @@ impl Executor {
         }
         let orchard = self.orchard.lock().expect("orchard lock").clone();
         let b = crate::channel::build(&self.cache, &orchard, arm)?;
-        eprintln!("orchard: {} from {}", orchard.name(), b.base);
+        orchard_cache::note!("orchard: {} from {}", orchard.name(), b.base);
         self.builds.lock().expect("builds lock").insert(arm, b.clone());
         Ok(b)
     }
 
     /// Orchard's tools (Pongo, m1n1, board data) from the chosen Orchard:
-    /// the installer's from its build, the launcher's the newest build's
-    /// (downloaded first; offline, the set kept); looked up once per run.
+    /// the installer's from its build, the launcher's the set kept here
+    /// (the newest is fetched in the background for the next start; waited
+    /// for only where no whole set is here); looked up once per run.
     pub fn orchard_tools(&self) -> Result<crate::orchard_tools::Tools> {
         let mut slot = self.tools.lock().expect("tools lock");
         if let Some(t) = slot.as_ref() {
@@ -670,7 +675,8 @@ impl Executor {
         }
         let t = if self.index().is_empty() {
             let orchard = self.orchard.lock().expect("orchard lock").clone();
-            crate::orchard_tools::latest(&self.cache, &orchard, |r| self.download(r))?
+            let fetcher = self.clone();
+            crate::orchard_tools::current(&self.cache, &orchard, |r| self.has(r), move |r| fetcher.download(r))?
         } else {
             let b = self.orchard_build(false)?;
             let missing = |what: &str| Error::new(Code::NotFound, format!("Orchard {} has no {what}", b.name));
@@ -683,6 +689,18 @@ impl Executor {
         };
         *slot = Some(t.clone());
         Ok(t)
+    }
+
+    /// Fetches the newest build's tools now (`orchard data update`).
+    pub fn update_tools(&self) -> Result<crate::orchard_tools::Tools> {
+        let orchard = self.orchard.lock().expect("orchard lock").clone();
+        crate::orchard_tools::latest(&self.cache, &orchard, |r| self.download(r))
+    }
+
+    /// Whether the file is in the cache (or, board data, unpacked there).
+    fn has(&self, receipt: &Receipt) -> bool {
+        std::fs::metadata(self.cache.join("files").join(&receipt.sha256)).is_ok_and(|m| m.len() == receipt.bytes)
+            || self.cache.join("board-data").join(&receipt.sha256).join(BOARD_DATA_COMPLETE).is_file()
     }
 
     /// Uses a companion built into a directory (see `overlay::Companion::from_dir`).
@@ -802,12 +820,12 @@ impl Executor {
                     Some(receipt) => receipt,
                     None => {
                         if !self.index().is_empty() {
-                            eprintln!("board data: the release names no orchard release it was built on; using orchard's newest");
+                            orchard_cache::note!("board data: the release names no orchard release it was built on; using orchard's newest");
                         }
                         self.orchard_tools()?.board_data
                     }
                 };
-                eprintln!("board data: {}", receipt.url);
+                orchard_cache::note!("board data: {}", receipt.url);
                 self.board_data(&receipt)?
             }
         };
@@ -1022,12 +1040,12 @@ impl Executor {
                     *now = done;
                 }
             }
-        }, &needed, &|line| eprintln!("{line}"))?;
+        }, &needed, &|line| orchard_cache::note!("{line}"))?;
         let Some(got) = got else {
             return Err(Error::new(Code::Io, "stopped: no longer needed"));
         };
         if got.fetched > 0 {
-            eprintln!("{}", download_timing(&receipt.url, got.fetched, got.kept, got.took));
+            orchard_cache::note!("{}", download_timing(&receipt.url, got.fetched, got.kept, got.took));
         }
         Ok(got.path)
     }

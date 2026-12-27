@@ -163,6 +163,16 @@ pub fn line(source: &str, text: &str) {
     }
 }
 
+/// A line for the run log alone, formatted as `println!` does: what
+/// happened inside, for a report. Never on the terminal, which says only
+/// what the person needs; a command with no run log drops it.
+#[macro_export]
+macro_rules! note {
+    ($($said:tt)*) => {
+        $crate::runlog::line("orchard", &format!($($said)*))
+    };
+}
+
 /// As [`line`], for a panic about to abort the process: never waits on the
 /// log's lock for long (the panic may have struck while this thread held
 /// it). False where the log isn't started or couldn't be written to.

@@ -59,7 +59,7 @@ fn prepare(id: &DeviceId) -> Result<(), String> {
     let mut recovery = open(id)?;
     let kept = set_auto_boot(|c| recovery.command(c, TIMEOUT), true).map_err(|e| e.to_string())?;
     if kept == Kept::UntilRestart {
-        eprintln!("{} recovery: saveenv rejected; auto-boot holds until the next restart", crate::install::stamp());
+        orchard_cache::note!("{} recovery: saveenv rejected; auto-boot holds until the next restart", crate::install::stamp());
     }
     Ok(())
 }
@@ -77,9 +77,9 @@ pub fn spawn(id: DeviceId, restart_it: bool, events: Sender<Event>) {
         let done = if restart_it { restart(&id) } else { prepare(&id) };
         let what = if restart_it { "restart" } else { "prepare" };
         match done {
-            Ok(()) => eprintln!("{} recovery: {what} sent", crate::install::stamp()),
+            Ok(()) => orchard_cache::note!("{} recovery: {what} sent", crate::install::stamp()),
             Err(why) => {
-                eprintln!("{} recovery: {what} failed: {why}", crate::install::stamp());
+                orchard_cache::note!("{} recovery: {what} failed: {why}", crate::install::stamp());
                 let _ = events.send(Event::RecoveryFailed(why));
             }
         }

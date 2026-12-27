@@ -13,6 +13,29 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- The ibss route no longer stops with "DFU clear status: unknown (error
+  0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
+  silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
+  three seconds to read idle instead of one read at once.
+- `orchard dfu enter`, `run` and `launch` start at once with the board data,
+  Pongo and m1n1 already on this computer, however slow the network is.
+  Newer ones are fetched in the background and used by the next start;
+  `orchard data update` fetches them right away. A device already running iOS
+  when the command starts is recognized a second sooner.
+- Commands no longer print their internal log lines ("usbmux: through the
+  system's usbmuxd", download timings, driver steps) on the terminal. They are
+  in the run log.
+- When going into DFU mode didn't work and the device started iOS again,
+  "Press Enter to restart it into recovery mode" is back as soon as iOS is,
+  not about 40 seconds later. The app offers it at once too.
+- An install copies the light sensor's factory calibration from iOS, where
+  the board's firmware recipe lists it (`aop-als-calibration@1`). The phone's
+  own files are now taken directory by directory: a phone whose light sensor
+  has none still gets its modem's files, and the other way round.
+- `orchard launch` leaves the start to m1n1, as pressing power would: hold a
+  volume key to get its boot picker on the device, with every installed
+  system and iOS. With several systems the picker shows for five seconds
+  first. `--list` and `--entry` choose from the computer as before.
 - Firmware recipes can extract the A8/A8X video encoder firmware from the
   AppleAVEH7 kext in a kernelcache (`aveh7-firmware-from-kernelcache@1`),
   for hardware H.264 encoding (such as the iPad Air 2's `apple/ave-t7001.bin`).
@@ -20,6 +43,13 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   partition table, and logs a refusal. On an iPad 7 iOS was shrunk but the
   table was back at its old size after the restart, so the installer found no
   room outside iPadOS.
+- Android phones that start through U-Boot, first the Samsung Galaxy S6:
+  `orchard run --bare --u-boot DIR` builds U-Boot and puts it on the phone in
+  Samsung's download mode, after your approval; `orchard run` then starts Linux
+  from RAM and `orchard install` installs a system the phone starts by itself.
+- `orchard kernel update --kernel TREE` replaces an installed system's own
+  kernel with one built from a kernel tree and keeps everything else. If the
+  new one can't be put in place, the old one goes back.
 - Galaxy S5: `orchard run`, `orchard launch --disk` and `orchard install`
   refuse a kernel that is too large for lk2nd and say so. lk2nd puts the
   device tree 30 MiB above the kernel whatever the boot image asks for; a
@@ -56,6 +86,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   through Pongo on the A7 (iPad Air, iPad mini 2 and 3, iPhone 5s), started
   by checkra1n: Apple's restore system crashed there before it could resize
   anything.
+- The iPhone 5 GSM (N41) can free the space for an install as the iPhone 5
+  (N42) does: once iOS's Data is shrunk to 3 GiB, the partition ends 3 GiB
+  after its own start. Before, the end was a fixed address that only fits
+  the N42, and on the N41, whose Data starts 240 KiB earlier, it left the
+  partition larger than its filesystem.
 - A Galaxy S5 no longer needs Heimdall: with the phone in Samsung's
   download mode (Volume Down, Home and Power, then Volume Up),
   `orchard install`, `orchard run` and `orchard launch --disk` put lk2nd
@@ -194,6 +229,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The launcher starts the device the same way: several installed systems are
+  chosen on the device's own screen, no longer in the window.
+- After "Use the whole iPad instead" the end no longer says that iPadOS
+  starts again after a restart, here and in `orchard install`: without
+  iPadOS the device comes up in recovery mode. An install that fails there
+  no longer says that iPadOS and the data weren't touched.
 - An install system that doesn't answer the installer's first question
   gets one fresh try, and if it stays silent the install stops and says
   why, instead of waiting for good without a word.

@@ -197,7 +197,7 @@ pub(crate) fn taken(name: &str, location: Option<&str>, text: &str, failed: Erro
     let drivers = crate::bench::drivers(location);
     let node = orchard_usb::usbfs_node(location, Path::new("/sys/bus/usb/devices"), Path::new("/dev/bus/usb")).map(|n| n.display().to_string());
     let error = busy(name, &holders, &drivers, node.as_deref(), &failed);
-    eprintln!("chain: {error}");
+    orchard_cache::note!("chain: {error}");
     error
 }
 

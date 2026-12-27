@@ -8,25 +8,27 @@ features.
 
 - `--data DIR` or `ORCHARD_DATA` uses a directory as it is: an orchard
   checkout, or anything with `devices/` in it.
-- Without it, orchard's main branch as it is now: every command asks
-  whether main changed and fetches it when it did (`data/current` in the
-  cache). Without a network the copy fetched last is used.
+- Without it, the copy of orchard's main branch in the cache
+  (`data/current`), at once. Beside it the command asks whether main changed
+  and fetches it when it did, for the next command. Only the very first
+  command waits for the download.
 
 `install` and `launch` differ: without `--data` they use the board data of
 the chosen Orchard build (the newest dev build unless `--orchard` or
-`ORCHARD_VERSION` names another), with its Pongo and m1n1. Every command that uses a device asks
-for the newest dev build first: one small request, given as long as
-`orchard build` gives it. When that build is newer than the one kept in the
-cache, its Pongo, m1n1 and board data (and the loaders this computer used
-before) are downloaded before they replace the ones kept, so the set in use
-is never left half replaced. Without a network, or when the download
-breaks off, the set kept is used, with one line naming its build: a device
-that started once starts again offline. `build` takes its recipes from the
-newest dev build the same way ([build.md](build.md#recipes)).
+`ORCHARD_VERSION` names another), with its Pongo and m1n1. A command that starts
+a device (`run`, `launch`, `dfu enter`) uses the set kept in the cache at
+once and never waits for the network. Beside it the newest dev build is
+asked for; when it is newer, its Pongo, m1n1 and board data (and the loaders
+this computer used before) are downloaded before they replace the ones kept,
+and the next start uses them. A start waits only for what is not here yet.
+`install` takes what it writes from the chosen build, asked for first.
+`build` asks for the newest dev build's recipes first too: older ones could
+mean compiling a kernel that is already published
+([build.md](build.md#recipes)).
 
 ```sh
 orchard data            # where the data comes from: main at which commit, or local
-orchard data update     # fetch main and the newest dev build's recipes now
+orchard data update     # fetch main and the newest dev build's tools and recipes now
 ```
 
 `data` also names the loaders that are current: the m1n1 and Pongo of

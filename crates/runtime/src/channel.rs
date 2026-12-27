@@ -69,6 +69,8 @@ pub fn build(cache: &Path, orchard: &Orchard, arm: bool) -> Result<Build> {
 /// receipts of single files), kept by build for offline:
 /// `orchard-builds/<build>/<file>`.
 const KEPT: &str = "orchard-builds";
+/// What a single file's receipt is named after the file.
+const RECEIPT: &str = ".receipt.json";
 /// How many builds' small files stay.
 const KEEP_BUILDS: usize = 3;
 
@@ -91,7 +93,7 @@ fn kept(cache: &Path, build: &str, file: &str, fetch: impl FnOnce() -> Result<Ve
             Ok(bytes) => {
                 // The newest dev build's line said which build is used.
                 if build == "latest" {
-                    eprintln!("orchard's newest release can't be reached ({}); using its {file} fetched before", error.message);
+                    orchard_cache::note!("orchard's newest release can't be reached ({}); using its {file} fetched before", error.message);
                 }
                 Ok(bytes)
             }
@@ -156,10 +158,18 @@ pub fn parse(text: &str, base: &str, name: &str) -> Result<Build> {
 
 /// One more file of the build, by its name there, with the hash its
 /// SHA256SUMS lists (the iBSS route's m1n1-idevice.macho). Kept by build:
-/// offline, the receipt read before, for the file the cache holds.
+/// a named build never changes, so its receipt is read once; of `latest`,
+/// the receipt read before stands in offline.
 pub fn published(cache: &Path, orchard: &Orchard, file: &str) -> Result<Receipt> {
     let (base, name) = base(cache, orchard)?;
-    let receipt = kept(cache, &name, &format!("{file}.receipt.json"), || {
+    let receipt_file = format!("{file}{RECEIPT}");
+    if name != "latest" {
+        let held = std::fs::read(cache.join(KEPT).join(&name).join(&receipt_file)).ok();
+        if let Some(receipt) = held.and_then(|text| receipt_from(&text).ok()) {
+            return Ok(receipt);
+        }
+    }
+    let receipt = kept(cache, &name, &receipt_file, || {
         let sums = get(&format!("{base}SHA256SUMS"), 1 << 20)?;
         let sums = String::from_utf8(sums).map_err(|_| Error::new(Code::Format, "SHA256SUMS is not UTF-8"))?;
         let sha256 = sums
@@ -170,7 +180,27 @@ pub fn published(cache: &Path, orchard: &Orchard, file: &str) -> Result<Receipt>
         let bytes = Http::probe(&url, TIMEOUT)?.size();
         Ok(serde_json::to_vec(&serde_json::json!({"url": url, "bytes": bytes, "sha256": sha256})).expect("serializes"))
     })?;
-    let v: serde_json::Value = serde_json::from_slice(&receipt).map_err(|e| Error::new(Code::Format, e.to_string()))?;
+    receipt_from(&receipt)
+}
+
+/// The single files used of the build `from`, fetched for the build `to`
+/// too: a start with `to` finds them here. One `to` lacks is left out.
+pub fn carry(cache: &Path, from: &str, to: &str, fetch_file: impl Fn(&Receipt) -> Result<std::path::PathBuf>) -> Result<()> {
+    let Ok(items) = std::fs::read_dir(cache.join(KEPT).join(from)) else { return Ok(()) };
+    for item in items.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let Some(file) = name.strip_suffix(RECEIPT).filter(|f| !f.starts_with('.')) else { continue };
+        match published(cache, &Orchard::Version(to.to_owned()), file) {
+            Ok(receipt) => drop(fetch_file(&receipt)?),
+            Err(error) if error.code == Code::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn receipt_from(text: &[u8]) -> Result<Receipt> {
+    let v: serde_json::Value = serde_json::from_slice(text).map_err(|e| Error::new(Code::Format, e.to_string()))?;
     let field = |k: &str| v[k].as_str().map(str::to_owned).ok_or_else(|| Error::new(Code::Format, format!("a kept receipt has no {k}")));
     let bytes = v["bytes"].as_u64().ok_or_else(|| Error::new(Code::Format, "a kept receipt has no size"))?;
     Ok(Receipt { url: field("url")?, bytes, sha256: field("sha256")?, expanded_bytes: None })
@@ -179,6 +209,29 @@ pub fn published(cache: &Path, orchard: &Orchard, file: &str) -> Result<Receipt>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new build brings the single files used of the one before it.
+    #[test]
+    fn single_files_are_carried_to_the_next_build_and_read_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        for build in ["dev-1", "dev-2"] {
+            let kept = dir.path().join(KEPT).join(build);
+            std::fs::create_dir_all(&kept).unwrap();
+            let text = format!(r#"{{"url": "https://example/{build}/a", "bytes": 3, "sha256": "ab"}}"#);
+            std::fs::write(kept.join(format!("a{RECEIPT}")), text).unwrap();
+            std::fs::write(kept.join("platforms.toml"), "").unwrap();
+        }
+        let got = published(dir.path(), &Orchard::Version("dev-1".into()), "a").unwrap();
+        assert_eq!(got.url, "https://example/dev-1/a");
+        let fetched = std::cell::RefCell::new(Vec::new());
+        carry(dir.path(), "dev-1", "dev-2", |r| {
+            fetched.borrow_mut().push(r.url.clone());
+            Ok(std::path::PathBuf::new())
+        })
+        .unwrap();
+        assert_eq!(*fetched.borrow(), ["https://example/dev-2/a"]);
+        carry(dir.path(), "dev-0", "dev-2", |_| unreachable!()).unwrap();
+    }
 
     const INDEX: &str = r#""schema" = 1
 "kind" = "orchard.platforms"

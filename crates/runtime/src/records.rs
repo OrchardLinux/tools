@@ -17,6 +17,6 @@ pub fn notify(text: &str) {
         Command::new("notify-send").args(["Orchard Installer", text]).stdout(Stdio::null()).stderr(Stdio::null()).status()
     };
     if let Err(e) = result {
-        eprintln!("notify: {e}");
+        orchard_cache::note!("notify: {e}");
     }
 }

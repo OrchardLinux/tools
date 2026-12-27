@@ -491,6 +491,9 @@ pub enum M1n1Command {
 pub enum DataCommand {
     /// Fetch orchard's main branch now, and which m1n1 and Pongo are current
     Update,
+    /// Fetches main's newer copy for the next command (orchard runs it itself).
+    #[command(hide = true)]
+    FetchNext,
 }
 
 #[derive(Subcommand)]
@@ -542,6 +545,13 @@ pub enum KernelCommand {
         /// Kernel arguments after the system's own
         #[arg(long, value_name = "ARGS")]
         options: Option<String>,
+    },
+    /// Replace the system's own kernel with one built from a kernel tree. The
+    /// rest of the system and its data stay; it starts with the next restart
+    Update {
+        /// The kernel tree to build
+        #[arg(long, value_name = "TREE")]
+        kernel: std::path::PathBuf,
     },
     /// Take a development kernel off again: its entry, files and modules
     Remove {
@@ -677,7 +687,7 @@ impl Global {
     /// branch, fetched or refreshed as needed.
     pub fn data_dir(&self) -> orchard_cache::Result<std::path::PathBuf> {
         let store = orchard_cache::store::Store::open(self.cache.as_deref())?;
-        Ok(orchard_boards::data::board_data::resolve(self.data.as_deref(), &store)?.dir)
+        Ok(crate::commands::data::resolve(self.data.as_deref(), &store)?.dir)
     }
 }
 

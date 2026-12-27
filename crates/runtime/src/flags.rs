@@ -142,18 +142,18 @@ pub fn stay_awake() -> Option<Awake> {
         return None;
     }
     if !cfg!(target_os = "linux") {
-        eprintln!("flags: ORCHARD_KEEP_AWAKE does nothing on this system");
+        orchard_cache::note!("flags: ORCHARD_KEEP_AWAKE does nothing on this system");
         return None;
     }
     use std::io::Write;
     let opened = std::fs::OpenOptions::new().write(true).open("/dev/cpu_dma_latency");
     match opened.and_then(|mut f| f.write_all(&0i32.to_ne_bytes()).map(|_| f)) {
         Ok(file) => {
-            eprintln!("flags: keeping the CPU awake while the exploit runs");
+            orchard_cache::note!("flags: keeping the CPU awake while the exploit runs");
             Some(Awake(file))
         }
         Err(e) => {
-            eprintln!("flags: ORCHARD_KEEP_AWAKE: /dev/cpu_dma_latency: {e} (sudo chmod o+w /dev/cpu_dma_latency allows it until a restart)");
+            orchard_cache::note!("flags: ORCHARD_KEEP_AWAKE: /dev/cpu_dma_latency: {e} (sudo chmod o+w /dev/cpu_dma_latency allows it until a restart)");
             None
         }
     }
@@ -167,7 +167,7 @@ pub fn log_active() {
                 "ORCHARD_PORT_RESET_SECONDS" => port_reset().is_some(),
                 _ => true,
             };
-            eprintln!("flags: {name}={value}{}", if understood { "" } else { " (not understood, ignored)" });
+            orchard_cache::note!("flags: {name}={value}{}", if understood { "" } else { " (not understood, ignored)" });
         }
     }
 }

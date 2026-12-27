@@ -173,7 +173,7 @@ fn call(proxy: &mut Box<dyn M1n1Proxy>, deadline: &Deadline, operation: u64, arg
     let result = proxy.call(operation, args, deadline.left()?).map_err(usb::error);
     let printed = proxy.take_console();
     for line in String::from_utf8_lossy(&printed).lines().filter(|l| !l.trim().is_empty()) {
-        eprintln!("m1n1: {line}");
+        orchard_cache::note!("m1n1: {line}");
     }
     result
 }

@@ -425,7 +425,7 @@ impl Client {
         // 7 GB in use): the minimum is said and then left out.
         if below_minimum() {
             if let Some(minimum) = snapshot.layout.minimum_container_bytes.take() {
-                eprintln!("companion: APFS reports a minimum of {minimum} bytes; ORCHARD_RAMDISK_BELOW_MINIMUM leaves it out");
+                orchard_cache::note!("companion: APFS reports a minimum of {minimum} bytes; ORCHARD_RAMDISK_BELOW_MINIMUM leaves it out");
             }
         }
         Ok(snapshot)
@@ -557,7 +557,7 @@ fn save_log(client: &mut Client, logs: &Path, board: &str, udid: &str) -> Option
             Some(text)
         }
         Err(e) => {
-            eprintln!("companion: log: {e}");
+            orchard_cache::note!("companion: log: {e}");
             None
         }
     }
@@ -629,7 +629,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 });
                 if let Err(e) = result {
                     split_pending = false;
-                    eprintln!("companion: split: {e}");
+                    orchard_cache::note!("companion: split: {e}");
                     let fresh = session.as_mut().and_then(|s| s.client.snapshot().ok());
                     let why = fresh.as_ref().and_then(|f| f.operation.as_ref()).and_then(unknown_outcome).unwrap_or_else(|| e.to_string());
                     let _ = events.send(Event::SplitRefused(why));
@@ -661,7 +661,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         let _ = events.send(Event::SplitFinished { ok: true });
                         return Ok(());
                     }
-                    eprintln!("companion: continuing the split at {bytes} bytes for iPadOS");
+                    orchard_cache::note!("companion: continuing the split at {bytes} bytes for iPadOS");
                     let replacing = s.layout.following();
                     s.client.split(bytes, &s.layout.revision, &replacing)?;
                     s.splitting = true;
@@ -671,7 +671,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 });
                 if let Err(e) = result {
                     split_pending = false;
-                    eprintln!("companion: continue split: {e}");
+                    orchard_cache::note!("companion: continue split: {e}");
                     let fresh = session.as_mut().and_then(|s| s.client.snapshot().ok());
                     let why = fresh.as_ref().and_then(|f| f.operation.as_ref()).and_then(unknown_outcome).unwrap_or_else(|| e.to_string());
                     let _ = events.send(Event::SplitRefused(why));
@@ -682,7 +682,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 }
             }
             Some(Job::Restart(done)) => {
-                let ok = session.as_mut().is_some_and(|s| s.client.restart().map_err(|e| eprintln!("companion: restart: {e}")).is_ok());
+                let ok = session.as_mut().is_some_and(|s| s.client.restart().map_err(|e| orchard_cache::note!("companion: restart: {e}")).is_ok());
                 let _ = done.send(ok);
             }
             Some(Job::RemoveSnapshot { name }) => match session.as_mut() {
@@ -693,19 +693,19 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     let revision = s.layout.revision.clone();
                     match s.client.remove_snapshot(&name, &revision) {
                         Ok(fresh) => {
-                            eprintln!("companion: removed snapshot {name}; {}", fresh.layout.describe());
+                            orchard_cache::note!("companion: removed snapshot {name}; {}", fresh.layout.describe());
                             s.layout = fresh.layout;
                             let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
                         }
                         // The helper's answer: it didn't remove it.
                         Err(e) if e.code == Code::InvalidInput => {
-                            eprintln!("companion: remove snapshot: {e}");
+                            orchard_cache::note!("companion: remove snapshot: {e}");
                             let _ = events.send(Event::SnapshotRefused(e.to_string()));
                         }
                         // No answer: it may have been removed all the same.
                         // Read the storage again once reconnected.
                         Err(e) => {
-                            eprintln!("companion: remove snapshot: {e}; reading the storage again");
+                            orchard_cache::note!("companion: remove snapshot: {e}; reading the storage again");
                             session = None;
                             layout_pending = true;
                             next_try = Instant::now() + RETRY;
@@ -724,20 +724,20 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         // Renamed; the iPad restarts in a moment and the
                         // companion goes with it.
                         Ok(()) => {
-                            eprintln!("companion: renamed snapshot {name}; the iPad restarts");
+                            orchard_cache::note!("companion: renamed snapshot {name}; the iPad restarts");
                             session = None;
                             next_try = Instant::now() + RETRY;
                             let _ = events.send(Event::SnapshotRenamed);
                         }
                         Err(e) if e.code == Code::InvalidInput => {
-                            eprintln!("companion: rename snapshot: {e}");
+                            orchard_cache::note!("companion: rename snapshot: {e}");
                             let _ = events.send(Event::SnapshotRefused(e.to_string()));
                         }
                         // No answer: it may have been renamed and the iPad be
                         // restarting. The round into DFU mode follows either
                         // way; the next layout says what is left.
                         Err(e) => {
-                            eprintln!("companion: rename snapshot: {e}; going on with the restart");
+                            orchard_cache::note!("companion: rename snapshot: {e}; going on with the restart");
                             session = None;
                             next_try = Instant::now() + RETRY;
                             let _ = events.send(Event::SnapshotRenamed);
@@ -752,13 +752,13 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 }
                 // Not answering: as a lost connection (Reconnecting…, then again).
                 Some(Err(e)) => {
-                    eprintln!("companion: refresh: {e}");
+                    orchard_cache::note!("companion: refresh: {e}");
                     session = None;
                     next_try = Instant::now();
                     let _ = events.send(Event::CompanionLost);
                 }
                 None => {
-                    eprintln!("companion: refresh: not connected");
+                    orchard_cache::note!("companion: refresh: not connected");
                     let _ = events.send(Event::CompanionLost);
                 }
             },
@@ -777,7 +777,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         // the screen waiting for it gave up (the make-room map, 2.11).
                         if helper.is_some() && helper != last_helper {
                             if last_helper.is_some() {
-                                eprintln!("companion: a new helper answers; its layout goes to the flow");
+                                orchard_cache::note!("companion: a new helper answers; its layout goes to the flow");
                             }
                             announced = false;
                             // The split the earlier helper ran is told by the iPad's
@@ -824,7 +824,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     // Not listening yet (still booting) or not reachable: try again.
                     Ok(Opened::NotYet(e)) => {
                         if e != last_error {
-                            eprintln!("companion: waiting: {e}");
+                            orchard_cache::note!("companion: waiting: {e}");
                             last_error = e;
                         }
                     }
@@ -832,11 +832,11 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     // starting; the same for a minute, and that is its answer.
                     Ok(Opened::NoLayout(e)) => {
                         if e != last_error {
-                            eprintln!("companion: waiting: {e}");
+                            orchard_cache::note!("companion: waiting: {e}");
                             last_error = e.clone();
                         }
                         if refusing.get_or_insert_with(Instant::now).elapsed() >= REFUSING {
-                            eprintln!("companion: the helper can't read the storage: {e}");
+                            orchard_cache::note!("companion: the helper can't read the storage: {e}");
                             let _ = events.send(Event::ChainFailed(e));
                             target = None;
                             refusing = None;
@@ -844,11 +844,11 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     }
                     // Answers, but can't be used: the flow says so.
                     Ok(Opened::Refused(e)) => {
-                        eprintln!("companion: {e}");
+                        orchard_cache::note!("companion: {e}");
                         let _ = events.send(Event::ChainFailed(e));
                         target = None;
                     }
-                    Err(e) => eprintln!("companion: {e}"),
+                    Err(e) => orchard_cache::note!("companion: {e}"),
                 }
             }
         }
@@ -886,14 +886,14 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         split_pending = false;
                         let op = snapshot.operation.as_ref();
                         let why = op.and_then(unknown_outcome).or_else(|| op.and_then(|o| o.message.clone())).unwrap_or_else(|| "The split stopped.".into());
-                        eprintln!("companion: split stopped: {why}");
+                        orchard_cache::note!("companion: split stopped: {why}");
                         // What stopped it is in the helper's log, and the device may
                         // restart next: its copy is taken first.
                         if let Some(t) = &target {
                             if let Some(text) = save_log(&mut s.client, &logs, &t.device.board, &t.udid) {
-                                eprintln!("companion: the device's last lines:");
+                                orchard_cache::note!("companion: the device's last lines:");
                                 for line in last_lines(&text, 60) {
-                                    eprintln!("  {line}");
+                                    orchard_cache::note!("  {line}");
                                 }
                             }
                             last_log = Instant::now();
@@ -916,7 +916,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
         if let Err(e) = result {
             // Reconnect right away; the device may also freeze for a while
             // during the split, which USB tells the flow about.
-            eprintln!("companion: connection lost: {e}");
+            orchard_cache::note!("companion: connection lost: {e}");
             session = None;
             next_try = Instant::now();
             let _ = events.send(Event::CompanionLost);
@@ -947,7 +947,7 @@ fn open(socket: &Path, t: &Target) -> Result<Opened> {
         Err(e) if e.code == Code::InvalidInput => return Ok(Opened::NoLayout(e.to_string())),
         Err(e) => return Ok(Opened::NotYet(e.to_string())),
     };
-    eprintln!("companion: {}", snapshot.layout.describe());
+    orchard_cache::note!("companion: {}", snapshot.layout.describe());
     if let Some(issue) = &snapshot.layout.issue {
         return Ok(Opened::Refused(issue.clone()));
     }

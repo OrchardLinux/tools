@@ -128,7 +128,7 @@ fn routed(socket: &Path) -> Target {
     static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.as_deref() != Some(line.as_str()) {
-        eprintln!("{} usbmux: {line}", crate::install::stamp());
+        orchard_cache::note!("{} usbmux: {line}", crate::install::stamp());
         *said = Some(line);
     }
     target

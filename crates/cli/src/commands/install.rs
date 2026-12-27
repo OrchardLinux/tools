@@ -1375,7 +1375,7 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
             orchard_cache::Code::Network => Exit::Network,
             _ => Exit::Failed,
         };
-        Some(finish(out, exit, "lk2nd", &e.to_string()))
+        Some(finish(out, exit, "loader", &e.to_string()))
     };
     let phone = match super::samsung::download_phone(global) {
         Ok(Some(phone)) => phone,
@@ -1391,9 +1391,10 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
         let catalog = orchard_boards::catalog::Catalog::open(&data)?;
         let board = super::samsung::board_for(&catalog, global.device.board.as_deref())?;
         let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
-        Ok((catalog, board, store))
+        let loader = super::samsung::loader(&catalog, &board)?;
+        Ok((catalog, board, store, loader))
     };
-    let (catalog, board, store) = match ready() {
+    let (catalog, board, store, loader) = match ready() {
         Ok(ready) => ready,
         Err(e) => return failed(out, e),
     };
@@ -1403,12 +1404,12 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
         "{} at {}, in Samsung's download mode",
         board.display_name, phone.location
     ));
-    let (title, body) = super::samsung::changes(&board);
+    let (title, body) = super::samsung::changes(loader, &board);
     out.term.blank();
     out.heading(title, None);
     out.sub(body);
     let approved = if args.yes {
-        out.event(json!({"event": "approved", "by": "--yes", "what": "lk2nd"}));
+        out.event(json!({"event": "approved", "by": "--yes", "what": loader.route()}));
         out.muted("Approved with --yes.");
         true
     } else {
@@ -1421,7 +1422,7 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
             false,
         ) {
             Some(t) if t.trim() == "yes" => {
-                out.event(json!({"event": "approved", "by": "typed", "what": "lk2nd"}));
+                out.event(json!({"event": "approved", "by": "typed", "what": loader.route()}));
                 true
             }
             Some(_) => {
@@ -1430,12 +1431,12 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
                     out,
                     Exit::NeedsInput,
                     "not-approved",
-                    "lk2nd not approved",
+                    &format!("{} not approved", loader.name()),
                 ));
             }
             None => {
                 out.event(json!({"event": "needs", "action": "input", "flag": "--yes"}));
-                out.fail("Putting lk2nd on the phone needs approval: run again with --yes");
+                out.fail(format!("Putting {} on the phone needs approval: run again with --yes", loader.name()));
                 false
             }
         }
@@ -1447,11 +1448,12 @@ fn galaxy_lk2nd(global: &Global, args: &InstallArgs, out: &mut Out) -> Option<Ex
     let result = {
         let cell = std::cell::RefCell::new(&mut *out);
         let shown = |m: &str| cell.borrow_mut().sub(m);
-        super::samsung::put(&catalog, &store, &board, &phone, &shown)
+        super::samsung::image(global, &catalog, &store, &board, None, &shown)
+            .and_then(|image| super::samsung::put(loader, &image, &phone, &shown))
     };
     match result {
         Ok(_) => {
-            out.ok("lk2nd is on the phone");
+            out.ok(format!("{} is on the phone", loader.name()));
             None
         }
         Err(e) => failed(out, e),
@@ -3816,7 +3818,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 if !erase_done {
                     erase_done = true;
                     out.term.live(None);
-                    if !erase_consent(&mut out, layout, args.yes, "Before installing", orchard_flow::for_device("Installing erases these partitions. iPadOS and its data stay as they are.")) {
+                    if !erase_consent(&mut out, layout, args.yes, "Before installing", orchard_flow::erases_text()) {
                         send(Event::Quit);
                         std::thread::sleep(Duration::from_secs(1));
                         return finish(&mut out, Exit::NeedsInput, "needs-input", "--yes");
@@ -3897,7 +3899,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     let limit = (args.wait != 0).then(|| Duration::from_secs(args.wait));
                     wait_for_ios(&rx, &phone.id, limit).say(&mut out);
                 } else {
-                    out.sub(orchard_flow::install_failed_text(flow.state.device(), flow.install_untouched, flow.disk_install));
+                    out.sub(flow.install_failed_text());
                     out.muted(&why);
                 }
                 return finish(&mut out, Exit::Failed, "install-failed", &why);
@@ -3936,8 +3938,11 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     return finish(&mut out, Exit::Done, "done", "");
                 }
                 out.heading("Starting it again later", None);
-                out.sub(orchard_flow::for_device(&format!("After a restart your iPad starts iPadOS as usual. To start {name},")).to_owned());
-                out.term.line(vec![s("  run ", SUB), s("orchard launch", BLUE), s(orchard_flow::for_device(" and put your iPad in DFU mode."), SUB)]);
+                if let Some(line) = orchard_flow::starts_by_itself(device.model, &name) {
+                    out.sub(line);
+                } else {
+                    starting_again(&mut out, &name, flow.whole_ipad);
+                }
                 if ssh_chosen {
                     out.term.blank();
                     out.heading("Signing in from this computer", None);
@@ -3963,6 +3968,14 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::Launching { .. } | State::ChooseEntry { .. } | State::NothingInstalled { .. } => {}
         }
     }
+}
+
+/// Under 12.3's "Starting it again later": what a restart does, and the way
+/// back, where the device doesn't start the system by itself.
+fn starting_again(out: &mut Out, name: &str, whole_ipad: bool) {
+    let restart = if whole_ipad { orchard_flow::RESTART_WITHOUT_IPADOS } else { "After a restart your iPad starts iPadOS as usual." };
+    out.sub(orchard_flow::for_device(&format!("{restart} To start {name},")).to_owned());
+    out.term.line(vec![s("  run ", SUB), s("orchard launch", BLUE), s(orchard_flow::for_device(" and put your iPad in DFU mode."), SUB)]);
 }
 
 /// 12.3 for a system installed into a disk file: it started from the file,
@@ -4828,6 +4841,12 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
                 }
                 if flow.entry_started {
                     out.term.live(None);
+                    if flow.picker {
+                        out.event(json!({"event": "done", "picker": true}));
+                        out.ok(orchard_flow::for_device("Choose a system on your iPad"));
+                        out.sub("The volume keys choose, power starts.");
+                        return finish(&mut out, Exit::Done, "done", "");
+                    }
                     out.event(json!({"event": "done", "started": title}));
                     let w = width(&out);
                     say_starting(&mut out, &started.clone().unwrap_or_else(|| bare_title(title)), w);
@@ -5261,6 +5280,20 @@ mod tests {
         assert!(shown.contains("  wait for it to finish, or stop it"), "{shown:?}");
         // Nothing of the way into DFU mode.
         assert!(!shown.contains("DFU") && !shown.contains("recovery"), "{shown:?}");
+    }
+
+    #[test]
+    fn the_end_says_what_a_restart_does_with_and_without_ipados() {
+        let said = |whole_ipad: bool| {
+            let screen = Screen::default();
+            let mut out = Out { term: Term::to(Box::new(screen.clone())), json: false };
+            starting_again(&mut out, "Omarchy A", whole_ipad);
+            screen.take()
+        };
+        let (kept, erased) = (said(false), said(true));
+        assert!(kept.contains(" as usual. To start Omarchy A,") && !kept.contains("recovery mode"), "{kept:?}");
+        assert!(erased.contains(" in recovery mode after a restart. To start Omarchy A,") && !erased.contains("as usual"), "{erased:?}");
+        assert!(kept.contains("orchard launch") && erased.contains("orchard launch"));
     }
 
     #[test]

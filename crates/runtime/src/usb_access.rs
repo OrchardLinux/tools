@@ -310,7 +310,7 @@ pub fn as_root(script: &str, what: &str, tag: &str) -> Result<()> {
         let shown = if tool.is_empty() { "root" } else { tool };
         if let Ok(out) = &s {
             for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
-                eprintln!("{tag}: {shown}: {line}");
+                orchard_cache::note!("{tag}: {shown}: {line}");
             }
         }
         let ok = s.as_ref().is_ok_and(|s| s.status.success());

@@ -476,7 +476,7 @@ fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
         }
     };
     let state = json_field(&plan, "state").unwrap_or_default();
-    eprintln!("{} resize: plan state {state}", crate::install::stamp());
+    orchard_cache::note!("{} resize: plan state {state}", crate::install::stamp());
     match state.as_str() {
         "released" => {
             say("iOS's storage is released already");
@@ -505,7 +505,7 @@ fn make_room(ssh: &Ssh, say: &dyn Fn(&str)) -> Result<()> {
         .ok_or_else(|| fail("the resize helper gave no shrink plan"))?;
     say("Shrinking iOS's Data to 3 GiB (iOS does it)");
     let ran = ssh.sh(&format!("{RESIZE_REMOTE} shrink --data-size {N42_DATA_SIZE} {id}"), None, Duration::from_secs(3600))?;
-    eprintln!("{} resize: shrink {}", crate::install::stamp(), ran.stdout.trim().replace('\n', " | "));
+    orchard_cache::note!("{} resize: shrink {}", crate::install::stamp(), ran.stdout.trim().replace('\n', " | "));
     if json_field(&ran.stdout, "state").as_deref() != Some("verified") {
         let status = ssh.sh(&format!("{RESIZE_REMOTE} status"), None, Duration::from_secs(60)).map(|r| r.stdout).unwrap_or_default();
         return Err(fail(format!("iOS's Data shrink did not finish as verified; nothing more is done. Its journal: {}", status.trim())));
@@ -544,7 +544,7 @@ fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate:
         // A phone that just came up in iOS is on USB before sshd runs:
         // wait for it a while before saying it isn't there.
         say(SSH_WAITING);
-        eprintln!("{} kloader: no SSH greeting yet; waiting up to {} s", crate::install::stamp(), SSH_WAIT.as_secs());
+        orchard_cache::note!("{} kloader: no SSH greeting yet; waiting up to {} s", crate::install::stamp(), SSH_WAIT.as_secs());
         if !wait_until(SSH_WAIT, Duration::from_secs(2), || ssh_answers(udid)) {
             return Ok(Outcome::Failed(format!(
                 "no SSH server answered on the device's port 22 within {} s: install OpenSSH from Cydia and unlock the device",
@@ -570,7 +570,7 @@ fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate:
             match Ssh::open(&cache, udid, Some(&known))? {
                 Ok(ssh) => ssh,
                 Err(why) if refused(&why) && default => {
-                    eprintln!("{} kloader: iOS turned down its default root password", crate::install::stamp());
+                    orchard_cache::note!("{} kloader: iOS turned down its default root password", crate::install::stamp());
                     return Ok(Outcome::NeedsPassword);
                 }
                 Err(why) if refused(&why) => {
@@ -597,7 +597,7 @@ fn run(executor: &Executor, udid: &str, board: &str, ecid: &str, purpose: crate:
         ssh.must(&format!("cat > {REMOTE_DIR}/ibss.bin && chmod 644 {REMOTE_DIR}/ibss.bin"), "Copying the iBSS", Some(&ibss))?;
         say("Starting kloader");
         let ran = ssh.sh(&launch_script(REMOTE_DIR, WAKES), None, Duration::from_secs(60))?;
-        eprintln!("{} kloader: {}", crate::install::stamp(), ran.stdout.trim().replace('\n', " | "));
+        orchard_cache::note!("{} kloader: {}", crate::install::stamp(), ran.stdout.trim().replace('\n', " | "));
         match launch_result(ran.code, &ran.stdout) {
             Launch::Started | Launch::Gone => {
                 say("kloader runs: the device leaves iOS for kDFU");

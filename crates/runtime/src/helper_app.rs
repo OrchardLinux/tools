@@ -140,7 +140,7 @@ pub fn install(executor: &Executor, udid: &str, host: Host, say: &dyn Fn(&str)) 
     let token = crate::overlay::Identity::random().token_hex();
     let installed = access(executor, &token, host).and_then(|access| {
         access_dopamine::install_into(executor, host, &access, &signer, udid, IDENTIFIER, &|step| {
-            eprintln!("{} helper app: {step}", crate::install::stamp());
+            orchard_cache::note!("{} helper app: {step}", crate::install::stamp());
             say(step);
         })
     });
@@ -152,7 +152,7 @@ pub fn install(executor: &Executor, udid: &str, host: Host, say: &dyn Fn(&str)) 
         std::fs::write(&path, serde_json::to_vec(&Record { token: token.clone(), expires: now() + LASTS }).expect("a record"))
     });
     if let Err(e) = written {
-        eprintln!("{} helper app: its record was not kept: {e}", crate::install::stamp());
+        orchard_cache::note!("{} helper app: its record was not kept: {e}", crate::install::stamp());
     }
     Outcome::Installed { token }
 }

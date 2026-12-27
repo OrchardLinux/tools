@@ -1101,6 +1101,22 @@ fn launcher_starts_a_single_entry_immediately() {
 }
 
 #[test]
+fn launcher_is_done_once_m1n1_goes_on_by_itself() {
+    for picker in [false, true] {
+        let flow = Flow { state: launching(), ..Flow::new() };
+        let (flow, e) = step(App::Launcher, flow, Event::StartsByItself { picker });
+        assert!(matches!(flow.state, State::Starting { .. }));
+        assert!(flow.entry_started && flow.picker == picker);
+        assert!(e.is_empty(), "the computer starts nothing more: {e:?}");
+        // The device leaving USB, as it does now, starts nothing again.
+        let (flow, e) = step(App::Launcher, flow, Event::Detached { id: ipad6().id });
+        assert!(flow.entry_started, "still handed over");
+        let starts = |e: &Effect| matches!(e, Effect::ListEntries(_) | Effect::BootEntry(_));
+        assert!(!e.iter().any(starts), "{e:?}");
+    }
+}
+
+#[test]
 fn launcher_asked_to_ask_starts_no_single_entry_by_itself() {
     let (flow, _) = step(App::Launcher, Flow::new(), Event::AskEntry);
     let (flow, _) = step(App::Launcher, flow, dfu(ipad6()));
@@ -1994,12 +2010,15 @@ fn a_run_that_starts_ipados_instead_is_sent_into_recovery_again() {
     assert_eq!(phase(&waiting), Some(recovery::Phase::Waiting));
     let (s, e) = update(app, waiting, seen(ipad6(), UsbMode::Normal));
     assert!(e.is_empty() && matches!(s, State::DfuAgain { awaits_start: true, .. }), "it waits for Start: {e:?}");
+    // At once: no run is left that says it is still restarting.
+    assert!(matches!(s, State::DfuAgain { recovery: None, again: true, .. }) && crate::timer(&s).is_none(), "{s:?}");
     let (s, e) = update(app, s, Event::Continue);
     assert_eq!(e, vec![Effect::EnterRecovery(ipad6().id)]);
-    // Back in recovery mode: the steps, saying that it didn't work.
+    // In recovery mode because Start sent it there: a new run, at its steps,
+    // and the device starts normally again if this one is given up too.
     let (s, e) = update(app, s, recovery(ipad6()));
-    assert!(e.is_empty());
-    assert_eq!(phase(&s), Some(recovery::Phase::Ready { again: true, problem: None }));
+    assert_eq!(e, vec![Effect::PrepareRecovery(ipad6().id)]);
+    assert_eq!(phase(&s), Some(recovery::Phase::ready()));
     // The same after the run had ended.
     let ended = run(app, restarted(), vec![Event::Timeout, Event::Timeout, Event::Timeout]).0;
     assert_eq!(phase(&ended), None);
@@ -3340,6 +3359,28 @@ fn on_a12_the_whole_ipad_takes_the_usbliter8_path_from_ipados() {
 }
 
 #[test]
+fn an_install_that_erased_ipados_never_says_it_is_still_there() {
+    let app = App::Installer;
+    let installing = |whole_ipad: bool| {
+        let state = State::Installing { device: xr(), percent: 40, link: Link::Up, streamed: false, step: None };
+        Flow { state, whole_ipad, ..Flow::new() }
+    };
+    let failed = |whole_ipad: bool, event: Event| {
+        let (flow, _) = step(app, installing(whole_ipad), event);
+        assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+        flow.install_failed_text()
+    };
+    // In the words of the device on the cable, a global other tests change.
+    let refused = || Event::InstallRefused("reads back differently".into());
+    assert!(failed(false, refused()).ends_with(" and your data weren't touched."));
+    assert!(failed(true, refused()).ends_with(" and your data may be erased already."));
+    assert!(failed(true, Event::InstallRefusedUntouched("too small".into())).ends_with(" and your data weren't touched."));
+    // The end still knows it, for what a restart does.
+    let (flow, _) = step(app, installing(true), Event::InstallFinished { ok: true });
+    assert!(flow.whole_ipad && matches!(flow.state, State::Starting { .. }), "{:?}", flow.state);
+}
+
+#[test]
 fn the_launcher_starts_a_device_found_in_recovery_mode_with_ibss() {
     let launch = |device: Device, mode: UsbMode, options: Options| {
         let mut flow = Flow::new();
@@ -3854,6 +3895,13 @@ fn the_stick_takes_its_whole_storage_with_no_split_and_asks_before_anything_is_w
     assert_eq!((device.screen, device.glyph, device.tint), (Screen::Off, Glyph::None, Tint::Neutral));
     assert_eq!(after_install(Model::FireTvStick), Some("Plug the stick into your TV."));
     assert_eq!(after_install(Model::IpadHome), None);
+    assert_eq!(starts_by_itself(Model::Galaxy, "Omarchy A").as_deref(), Some("After a restart your Galaxy starts Omarchy A by itself."));
+    assert_eq!(starts_by_itself(Model::IpadHome, "Omarchy A"), None);
+    let galaxy = Device { model: Model::Galaxy, whole_device: false, ..tank_seen() };
+    assert_eq!(
+        install_failed_text(Some(&galaxy), false, false),
+        "Something went wrong while writing it. Android's data may be erased. Run the install again."
+    );
 }
 
 #[test]

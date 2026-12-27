@@ -78,7 +78,7 @@ impl<S: Source> Read for Ranges<'_, S> {
             }
             let len = self.step.min(self.end - self.at) as usize;
             self.buffer = self.source.read_at(self.at, len).map_err(|e| {
-                eprintln!("reading {len} bytes at {}: {e:?}", self.at);
+                orchard_cache::note!("reading {len} bytes at {}: {e:?}", self.at);
                 std::io::Error::other(e.to_string())
             })?;
             self.at += len as u64;
@@ -415,7 +415,8 @@ fn parse(input: &mut Arrivals, image: &str) -> Result<(Vec<TarMember>, Vec<Run>,
             offset,
             size: header.size,
         });
-        if header.path == image {
+        // Newer packages leave the filesystem out of the name (the Galaxy S6's).
+        if header.path == image || Some(header.path.as_str()) == image.strip_suffix(".ext4") {
             let head = input.exact(android_sparse::HEADER)?;
             let sparse = android_sparse::header(&head).map_err(format)?;
             input.skip(u64::from(sparse.header_size) - android_sparse::HEADER as u64)?;
@@ -603,7 +604,7 @@ impl<S: Source> ext4::Disk for Image<'_, '_, S> {
                 Data::At(data) => {
                     let from = data + (at - run.block * self.block_size);
                     out.extend(self.member.read(from, n).map_err(|e| {
-                        eprintln!("reading the member at {from}: {e}");
+                        orchard_cache::note!("reading the member at {from}: {e}");
                         orchard_formats::Error("the member could not be read")
                     })?);
                 }

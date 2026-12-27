@@ -140,6 +140,7 @@ mod tests {
             m1n1: String::new(),
             brom: None,
             lk2nd: None,
+            uboot: None,
         }
     }
 

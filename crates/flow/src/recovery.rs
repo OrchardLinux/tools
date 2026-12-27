@@ -311,7 +311,7 @@ pub enum Next {
     /// The run goes on in this phase.
     Run(Phase, Vec<Effect>),
     /// The run is over without DFU mode: the device is not in recovery any
-    /// more (unplugged, or gone too long). The state forgets it.
+    /// more (unplugged, back in its system, or gone too long). The state forgets it.
     Over,
     /// Not the run's business: the state handles the event as without a run.
     Pass,
@@ -319,7 +319,8 @@ pub enum Next {
 
 /// The run of `device`, now in `phase`, given `event`. DFU mode and the
 /// device showing up in another mode than recovery are the state's to
-/// handle (Pass); so is any event about another device.
+/// handle (Pass, or Over where it started its system); so is any event
+/// about another device.
 pub fn next(phase: Phase, device: &Device, event: &Event) -> Next {
     let id = &device.id;
     let none = Vec::new;
@@ -353,6 +354,9 @@ pub fn next(phase: Phase, device: &Device, event: &Event) -> Next {
         (phase, Event::Attached { device: d, mode: UsbMode::Recovery }) if &d.id == id && phase.restarting() => {
             Next::Run(Phase::Ready { again: true, problem: None }, none())
         }
+        // Started its system instead: that attempt is over at once, and the
+        // way into recovery mode is offered again without waiting further.
+        (phase, Event::Attached { device: d, mode: UsbMode::Normal }) if &d.id == id && phase.restarting() => Next::Over,
         // Everything else, DFU mode and other modes included, is the state's.
         _ => Next::Pass,
     }

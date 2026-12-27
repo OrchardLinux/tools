@@ -6,11 +6,17 @@ orchard launch
 
 starts a system installed on the connected device, as Orchard (the
 launcher) does. The device is taken to m1n1, which reads the boot entries on
-the device's own boot partition and starts one.
+the device's own boot partition and starts one by itself, as at power-on.
 
 - **One system installed**: it starts.
-- **Several**: the default (the one m1n1 starts by itself) starts, with no
-  menu. Only where none is the default they are listed: ↑ and ↓ (or j and
+- **Several**: m1n1's boot picker shows on the device for five seconds, then
+  the default starts.
+- **A volume key held until the picker shows**: it waits for a choice, iOS
+  included. The volume keys choose, power starts. It also opens when the
+  default can't start, with the reason
+  ([orchard's boot contract](https://github.com/OrchardLinux/orchard/blob/main/docs/boot-contract.md#boot-picker)).
+- **An m1n1 that doesn't start systems by itself**: the computer starts the
+  default. Only where none is the default they are listed: ↑ and ↓ (or j and
   k) move the mark and Enter starts that system; a number starts that row;
   Esc or q leaves without starting. Without a terminal the first starts.
   Each row names the system once: its title, with the word of its kernel
@@ -57,8 +63,9 @@ the device's own boot partition and starts one.
   kDFU a failed start ends the run with the reason (status 6), the phone
   taken back to iOS where it waits in m1n1 or recovery mode.
 
-The run ends when the start command is out; the system continues on the
-device by itself.
+The run ends once m1n1 has the device and shows no need for the computer
+(up to 12 seconds after it was sent), or when the start command is out; the
+system continues on the device by itself.
 
 Finding the device, DFU mode, naming one device, the boards it works on and
 how the device is entered are the same as for
@@ -150,3 +157,15 @@ itself, and the running one, are refused. `orchard kernel list` lists them.
 A system an older installer made, without `/etc/orchard/boot-entry`, is
 found by its entry on the boot partition, and the file is written from it
 once, as `boot-entries` does.
+
+```sh
+orchard kernel update --kernel TREE
+```
+
+replaces the system's own kernel instead, with one built from the kernel tree
+TREE for the connected board, as an install puts it down: its modules, device
+trees and platform files, and the start-up files made from them. The rest of
+the system and its data stay. It starts with the next restart. If the new
+start-up files can't be made, the old kernel goes back. A kernel that a
+package installed under the same release is refused: that one is updated with
+the system.

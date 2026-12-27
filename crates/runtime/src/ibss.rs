@@ -83,7 +83,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     crate::bench::say_device(board, session.device());
     let mut lines: Vec<String> = Vec::new();
     let mut say = |message: &str| {
-        eprintln!("{} ibss: {message}", crate::install::stamp());
+        orchard_cache::note!("{} ibss: {message}", crate::install::stamp());
         orchard_cache::runlog::shown("orchard", &format!("ibss: {message}"));
         lines.push(message.to_owned());
         let _ = executor.events().send(Event::StartLog("gaster and the patched iBSS".into(), lines.clone()));
@@ -405,8 +405,14 @@ fn fresh_dfu_after_gaster(session: &mut Session<Host>, say: &mut dyn FnMut(&str)
                         // Once: open the marked device again and read its status.
                         drop(dfu);
                         wait_marked(session, deadline, "after its DFU clear went unanswered")?;
+                        // The boot ROM can need a moment after the lost answer
+                        // before it takes a request again: an iPad Pro
+                        // 12.9-inch on an Apple silicon Mac did not read idle
+                        // at once and did a moment later, every time.
                         let timeout = session.timeout(Duration::from_secs(10))?;
-                        let idle = session.dfu().is_ok_and(|mut dfu| reads_idle(&mut *dfu, timeout));
+                        let idle = idle_within(IDLE_PATIENCE, Duration::from_millis(250), || {
+                            session.dfu().is_ok_and(|mut dfu| reads_idle(&mut *dfu, timeout))
+                        });
                         if !idle {
                             return Err(usb::error(e));
                         }
@@ -456,6 +462,24 @@ fn after_clear(cleared: &std::result::Result<(), orchard_usb::Error>) -> AfterCl
             AfterClear::NewSession
         }
         Err(_) => AfterClear::CheckIdle,
+    }
+}
+
+/// How long the boot ROM gets to read idle after an unanswered CLRSTATUS.
+const IDLE_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Asks `idle` until it says yes or `patience` is over, `pause` apart. The
+/// first question is asked at once, and one is always asked.
+fn idle_within(patience: Duration, pause: Duration, mut idle: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + patience;
+    loop {
+        if idle() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(pause);
     }
 }
 
@@ -675,7 +699,7 @@ pub fn arm_m1n1(executor: &Executor, board: &str, ecid: Option<&str>, purpose: A
     let starts = |m1n1: &[u8]| purpose == ArmUse::Install || installed::starts_arm_entries(m1n1);
     let predates = "its boot manager predates 32-bit entries (it lists them as \"architecture is not aa64\")";
     let chosen = |m1n1: Vec<u8>, from: String| {
-        eprintln!("{} ibss: m1n1 for {}: {from}", crate::install::stamp(), board.name);
+        orchard_cache::note!("{} ibss: m1n1 for {}: {from}", crate::install::stamp(), board.name);
         *CHOSEN.lock().expect("chosen m1n1") = Some(from.clone());
         Ok(Some((m1n1, from)))
     };
@@ -693,7 +717,7 @@ pub fn arm_m1n1(executor: &Executor, board: &str, ecid: Option<&str>, purpose: A
             }
             if let Some(ecid) = ecid {
                 if let Err(e) = installed::remember(executor.cache(), ecid, &board.name, &release, &executor.index()) {
-                    eprintln!("{} ibss: the release's m1n1 was not kept for this device: {e}", crate::install::stamp());
+                    orchard_cache::note!("{} ibss: the release's m1n1 was not kept for this device: {e}", crate::install::stamp());
                 }
             }
             return chosen(release, "the release's build".into());
@@ -727,14 +751,26 @@ pub fn arm_m1n1_ready(executor: &Executor, board: &str, ecid: Option<&str>, purp
 }
 
 /// Orchard's published 32-bit m1n1 for `board`: the board's own build,
-/// from the newest build's record (the one kept here offline); the
+/// the one kept here at once (the newest is fetched in the background for
+/// the next start), else from the newest build's record; the
 /// generic build where none is published for the board, and on a chip that
 /// needs the board's own build (`board`, the A6), only a generic build that
 /// arms the chip's watchdog itself.
 fn published_arm_m1n1(store: &Store, board: &Board, chip: &Chip) -> Result<Vec<u8>> {
     let names = arm_m1n1_files(&board.name);
+    if let Some(held) = loaders::existing(store) {
+        let offers_own = held.loaders.get("m1n1").is_some_and(|l| l.files.iter().any(|f| f.asset == names[0]));
+        let here = match offers_own || chip.m1n1 == "board" {
+            true => loaders::cached(store, &held, "m1n1", &names[0]),
+            false => loaders::cached(store, &held, "m1n1", &names[1]),
+        };
+        if let Some(m1n1) = here {
+            loaders::refresh(store);
+            return Ok(m1n1);
+        }
+    }
     let own = |record: &loaders::Record| loaders::file(store, record, "m1n1", &names[0]).ok();
-    // The newest build's record (or, offline, the one here).
+    // Not here yet: the newest build's record.
     let record = loaders::resolve(store).ok();
     if let Some(m1n1) = record.as_ref().and_then(own) {
         return Ok(m1n1);
@@ -914,6 +950,33 @@ mod tests {
         assert!(!reads_idle(&mut status(0, 10), t), "dfuERROR");
         assert!(!reads_idle(&mut status(14, 2), t), "an error status");
         assert!(!reads_idle(&mut Reads(Err(usb_error(orchard_usb::Kind::Other))), t));
+    }
+
+    #[test]
+    fn idle_is_asked_again_until_the_patience_is_over() {
+        let pause = Duration::from_millis(1);
+        // Idle at once: one question.
+        let mut asked = 0;
+        assert!(idle_within(Duration::from_secs(5), pause, || {
+            asked += 1;
+            true
+        }));
+        assert_eq!(asked, 1);
+        // Not idle at once, idle on the third question.
+        let mut asked = 0;
+        assert!(idle_within(Duration::from_secs(5), pause, || {
+            asked += 1;
+            asked == 3
+        }));
+        assert_eq!(asked, 3);
+        // Never idle: it ends, and with no patience it still asks once.
+        assert!(!idle_within(Duration::from_millis(20), pause, || false));
+        let mut asked = 0;
+        assert!(!idle_within(Duration::ZERO, pause, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(asked, 1);
     }
 
     #[test]

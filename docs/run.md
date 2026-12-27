@@ -31,6 +31,7 @@ m1n1's proxy once it runs; `--proxy` asks for that way whatever the size.
 | boot files of your own | `--kernel FILE --dtb D… --initramfs I [--bootargs "…"]`: nothing is built |
 | start m1n1 alone and leave it waiting on USB | `--bare` |
 | use a local m1n1 | `--m1n1 FILE`: the plain build for palera1n and checkra1n, the Mach-O build for ibss |
+| put a U-Boot of your own on a Galaxy S6 | `--device zeroflte --bare --u-boot DIR`: built from the U-Boot tree DIR, written in Samsung's download mode after your approval; the phone then waits in U-Boot's fastboot. A phone already there restarts into download mode by itself |
 | use a local Pongo | `--pongo FILE`, for the palera1n and checkra1n routes |
 | give the ibss route its firmware keys | `--keys FILE` (also `ORCHARD_FIRMWARE_KEYS`): see [Firmware keys](data-and-firmware.md#firmware-keys) |
 | add the board's peripheral firmware to the initramfs | `--firmware` |

@@ -7,6 +7,9 @@ use orchard_usb::boot_manager::BootManager;
 use std::sync::mpsc::{self, Sender};
 
 pub enum Job {
+    /// Start m1n1 and have it start the installed system by itself; where
+    /// it can't, list the entries.
+    Start(Device),
     /// Start m1n1 and list the entries.
     List(Device),
     /// Start this entry.
@@ -22,16 +25,13 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
         let mut manager: Option<BootManager> = None;
         for job in rx {
             let result = match job {
-                Job::List(device) => list(&executor, &device).map(|(mut m, entries)| {
-                    // Nothing to start: the device goes back to its own system
-                    // rather than waiting in m1n1's proxy.
-                    if entries.is_empty() {
-                        restart(&mut m);
-                    } else {
-                        manager = Some(m);
+                Job::Start(device) => start(&executor, &device).map(|started| match started {
+                    Started::ByItself { picker } => {
+                        let _ = events.send(Event::StartsByItself { picker });
                     }
-                    let _ = events.send(Event::EntriesListed(entries));
+                    Started::Listed(m, entries) => manager = listed(m, entries, &events),
                 }),
+                Job::List(device) => list(&executor, &device).map(|(m, entries)| manager = listed(m, entries, &events)),
                 Job::Boot(id) => match manager.as_mut() {
                     Some(m) => {
                         // Once the command is out, m1n1 loads and starts the entry
@@ -48,10 +48,10 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
                         let command = m.send_start(&id);
                         drop(handoff);
                         let result = command.map_err(|e| e.to_string()).and_then(|()| {
-                            eprintln!("{} launcher: start command sent for {id}", crate::install::stamp());
+                            orchard_cache::note!("{} launcher: start command sent for {id}", crate::install::stamp());
                             let _ = events.send(Event::EntryStarted);
                             m.started().map_err(|e| e.to_string()).map(|()| {
-                                eprintln!("{} launcher: m1n1 answered after {:.1}s", crate::install::stamp(), sent.elapsed().as_secs_f64());
+                                orchard_cache::note!("{} launcher: m1n1 answered after {:.1}s", crate::install::stamp(), sent.elapsed().as_secs_f64());
                             })
                         });
                         // m1n1 stayed in its proxy: the device goes back to its own system.
@@ -72,7 +72,7 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
                 }
             };
             if let Err(e) = result {
-                eprintln!("launcher: {e}");
+                orchard_cache::note!("launcher: {e}");
                 let _ = events.send(Event::ChainFailed(e));
             }
         }
@@ -80,13 +80,57 @@ pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     tx
 }
 
+/// The entries go to the flow. With nothing to start the device goes back to
+/// its own system rather than waiting in m1n1's proxy.
+fn listed(mut manager: BootManager, entries: Vec<Entry>, events: &Sender<Event>) -> Option<BootManager> {
+    let kept = match entries.is_empty() {
+        true => {
+            restart(&mut manager);
+            None
+        }
+        false => Some(manager),
+    };
+    let _ = events.send(Event::EntriesListed(entries));
+    kept
+}
+
+/// What became of a start left to m1n1.
+enum Started {
+    /// m1n1 goes on without the computer: it starts the system, or its boot
+    /// picker (`picker`) waits for a choice on the device.
+    ByItself { picker: bool },
+    /// m1n1 waits for the computer instead.
+    Listed(BootManager, Vec<Entry>),
+}
+
+/// m1n1 started and left alone, as at power-on. Only where it comes back to
+/// its proxy without a picker (nothing is installed, or it is a build that
+/// doesn't start by itself) are the entries read, for the computer to go on.
+fn start(executor: &Executor, device: &Device) -> Result<Started, String> {
+    let Some(usb) = crate::chain::start_by_itself(executor, device).map_err(|e| e.to_string())? else {
+        eprintln!("{} launcher: m1n1 starts the system by itself", crate::install::stamp());
+        return Ok(Started::ByItself { picker: false });
+    };
+    if orchard_usb::m1n1::Proxy::open(&usb).is_ok_and(|mut proxy| orchard_usb::boot_manager::picking(&mut proxy)) {
+        eprintln!("{} launcher: m1n1's boot picker is open on the device", crate::install::stamp());
+        return Ok(Started::ByItself { picker: true });
+    }
+    eprintln!("{} launcher: m1n1 waits for the computer; reading the entries", crate::install::stamp());
+    from_proxy(&usb).map(|(manager, entries)| Started::Listed(manager, entries))
+}
+
 /// m1n1 up, storage up, the entries that can boot (in BLS order). Where
 /// m1n1 came up but the entries can't be read or none can start, the device
 /// is restarted into its own system and the reason says which m1n1 it was.
 fn list(executor: &Executor, device: &Device) -> Result<(BootManager, Vec<Entry>), String> {
     let usb = crate::chain::start_m1n1(executor, device).map_err(|e| e.to_string())?;
-    list_connected(&usb, crate::ibss::chosen_m1n1().as_deref()).map_err(|e| {
-        restart_at(&usb);
+    from_proxy(&usb)
+}
+
+/// The entries of a device this run brought to m1n1's proxy.
+fn from_proxy(usb: &orchard_usb::Device) -> Result<(BootManager, Vec<Entry>), String> {
+    list_connected(usb, crate::ibss::chosen_m1n1().as_deref()).map_err(|e| {
+        restart_at(usb);
         format!("{e}; the device restarts into its own system")
     })
 }
@@ -95,16 +139,16 @@ fn list(executor: &Executor, device: &Device) -> Result<(BootManager, Vec<Entry>
 /// answers (the restart sends no answer).
 pub fn restart(manager: &mut BootManager) {
     match manager.reboot() {
-        Ok(()) => eprintln!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
-        Err(e) => eprintln!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
+        Ok(()) => orchard_cache::note!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
+        Err(e) => orchard_cache::note!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
     }
 }
 
 /// [`restart`] on a device running m1n1, through a proxy of its own.
 pub fn restart_at(usb: &orchard_usb::Device) {
     match orchard_usb::m1n1::Proxy::open(usb).and_then(|mut proxy| proxy.reboot()) {
-        Ok(()) => eprintln!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
-        Err(e) => eprintln!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
+        Ok(()) => orchard_cache::note!("{} launcher: restarting the device from m1n1", crate::install::stamp()),
+        Err(e) => orchard_cache::note!("{} launcher: m1n1 did not take the restart: {e}", crate::install::stamp()),
     }
 }
 
@@ -118,7 +162,7 @@ pub fn list_connected(usb: &orchard_usb::Device, m1n1: Option<&str>) -> Result<(
     // after m1n1 came up, while the same calls a minute later listed it
     // (tools#117): look once more before saying nothing is installed.
     if entries.is_empty() {
-        eprintln!("{} launcher: no entry to start on the first look; reading the storage again", crate::install::stamp());
+        orchard_cache::note!("{} launcher: no entry to start on the first look; reading the storage again", crate::install::stamp());
         std::thread::sleep(std::time::Duration::from_secs(2));
         entries = bootable(&mut manager, m1n1)?;
     }
@@ -134,13 +178,13 @@ fn bootable(manager: &mut BootManager, m1n1: Option<&str>) -> Result<Vec<Entry>,
     // which is no failed start.
     let listed = match manager.entries() {
         Err(e) if nothing_installed(&e.to_string()) => {
-            eprintln!("{} launcher: m1n1 found no boot partition: {e}", crate::install::stamp());
+            orchard_cache::note!("{} launcher: m1n1 found no boot partition: {e}", crate::install::stamp());
             Vec::new()
         }
         other => other.map_err(|e| e.to_string())?,
     };
     for entry in &listed {
-        eprintln!("{} launcher: entry {} {}", crate::install::stamp(), entry.id, if entry.problems.is_empty() { "ok".to_owned() } else { entry.problems.join("; ") });
+        orchard_cache::note!("{} launcher: entry {} {}", crate::install::stamp(), entry.id, if entry.problems.is_empty() { "ok".to_owned() } else { entry.problems.join("; ") });
     }
     startable(&listed, m1n1)
 }

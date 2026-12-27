@@ -538,6 +538,28 @@ pub fn after_install(model: Model) -> Option<&'static str> {
     }
 }
 
+/// Whether the install puts the system where the device's own system had
+/// its data, with no backup and no split: a Galaxy's Android data partition.
+pub fn replaces_data(model: Model) -> bool {
+    matches!(model, Model::Galaxy)
+}
+
+/// What stands over the partitions an install erases, for the device on the
+/// cable.
+pub fn erases_text() -> &'static str {
+    // 6: a Galaxy, whose data partition the system takes (`replaces_data`).
+    match DEVICE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+        6 => "Installing erases Android and its data.",
+        _ => for_device("Installing erases these partitions. iPadOS and its data stay as they are."),
+    }
+}
+
+/// What a restart does once `system` is installed, where the device then
+/// starts it without the computer; `None` where it has to be started.
+pub fn starts_by_itself(model: Model, system: &str) -> Option<String> {
+    replaces_data(model).then(|| format!("After a restart your {} starts {system} by itself.", model_word(model)))
+}
+
 /// 1.2's muted link for a board that USB shows only in download mode:
 /// "Installing on a Fire TV Stick?"
 pub fn download_link(device: &Device) -> String {
@@ -610,9 +632,16 @@ pub fn install_failed_text(device: Option<&Device>, untouched: bool, disk: bool)
             "Something went wrong while writing it. The backup of the {} is on this computer.",
             whole_word(d.model)
         ),
+        Some((d, Target::Split)) if replaces_data(d.model) => {
+            "Something went wrong while writing it. Android's data may be erased. Run the install again.".to_owned()
+        }
         _ => for_device("Something went wrong while writing it. iPadOS and your data weren't touched.").to_owned(),
     }
 }
+
+/// 12.3's words on a restart once the system has the whole iPad
+/// ([`Flow::whole_ipad`]), in both apps: no iPadOS is left to start.
+pub const RESTART_WITHOUT_IPADOS: &str = "Without iPadOS, your iPad comes up in recovery mode after a restart.";
 
 /// What to do when iPadOS can't spare enough (both apps), where no snapshot
 /// box offers its removal already: free space. Only the companion's report
@@ -1096,6 +1125,9 @@ pub enum Event {
     Quit,
     /// The launcher: m1n1 took the entry and is starting it (the USB link may go).
     EntryStarted,
+    /// The launcher: m1n1 goes on without the computer. It starts the default
+    /// system, or shows its boot picker on the device (`picker`).
+    StartsByItself { picker: bool },
     /// A command to the device in recovery mode didn't go through, with why.
     RecoveryFailed(String),
     // The helper app (Dopamine, Amethyst)
@@ -1275,6 +1307,8 @@ pub struct Flow {
     pub whole_ipad: bool,
     /// The launcher's chosen entry was handed to m1n1 and is starting.
     pub entry_started: bool,
+    /// The device shows m1n1's boot picker: the choice is made there.
+    pub picker: bool,
     /// The launcher asks which entry to start even when there is one: a
     /// command that only lists them, or that names the one to start.
     pub ask_entry: bool,
@@ -1797,13 +1831,22 @@ impl Flow {
         matches!(&self.state, State::ChooseSplit { device, .. } if rules::whole_ipad(device))
     }
 
+    /// 3.9's text for this run ([`install_failed_text`]). After "Erase
+    /// iPadOS" it promises nothing: how far the install got isn't known here.
+    pub fn install_failed_text(&self) -> String {
+        if self.whole_ipad && !self.install_untouched {
+            return for_device("Something went wrong while writing it. iPadOS and your data may be erased already.").to_owned();
+        }
+        install_failed_text(self.state.device(), self.install_untouched, self.disk_install)
+    }
+
     /// The companion is removing or renaming the snapshot.
     pub fn snapshot_busy(&self) -> bool {
         self.removing_snapshot || self.renaming_snapshot
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, power_cord: false, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2745,6 +2788,14 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.entry_started = true;
             return (flow, out);
         }
+        Event::StartsByItself { picker } => {
+            if let State::Launching { device } = flow.state.clone() {
+                flow.state = State::Starting { device, title: system_name().into() };
+                flow.entry_started = true;
+                flow.picker = picker;
+            }
+            return (flow, out);
+        }
         Event::CompanionLost => {
             flow.companion = false;
             return (flow, out);
@@ -2899,6 +2950,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if !matches!(flow.state, State::Starting { .. }) {
         flow.entry_started = false;
+        flow.picker = false;
     }
     if !matches!(flow.state, State::DfuAgain { .. }) {
         flow.start_problem = None;

@@ -150,7 +150,7 @@ fn install_env_from_proxy(executor: &Executor, session: &mut Session<Host>, devi
     let (initramfs, bootargs) = install_env::install_parts(&boot, &add_on);
     let compressed = boot.kernel.starts_with(&[0x1f, 0x8b]);
     let deadline = orchard_device::deadline::Deadline::after(Duration::from_secs(300));
-    let say = |step: &str| eprintln!("{} install from m1n1: {step}", crate::install::stamp());
+    let say = |step: &str| orchard_cache::note!("{} install from m1n1: {step}", crate::install::stamp());
     let _handoff = crate::handoff::begin();
     crate::proxy_linux::start(session, &deadline, &say, &boot.kernel, compressed, &boot.tree, &initramfs, Some(&bootargs))
 }
@@ -537,7 +537,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     // --busy-cpu: the exploit tool on a core of its own, the others busy
     // until it ends.
     let busy = (from == Mode::Dfu).then(crate::busy::plan).flatten().map(|(core, others)| {
-        eprintln!("chain: busy CPU: {label} on core {core}, {} cores kept busy until it ends", others.len());
+        orchard_cache::note!("chain: busy CPU: {label} on core {core}, {} cores kept busy until it ends", others.len());
         crate::busy::pin(&mut command, core);
         crate::busy::Busy::start(&others)
     });
@@ -550,7 +550,7 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
         }
         follow.finish();
         if let Some(resets) = replug.map(crate::replug::Watcher::finish).filter(|n| *n > 0) {
-            eprintln!("chain: USB port reset {resets}x to bring the device back after checkm8");
+            orchard_cache::note!("chain: USB port reset {resets}x to bring the device back after checkm8");
         }
     };
     let mut child = match child {
@@ -780,7 +780,7 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
             return Err(if normal { fail(format!("{RESTARTED} ({failed})")) } else { failed });
         }
         attempt += 1;
-        eprintln!("chain: exploit attempt {attempt} ({failed})");
+        orchard_cache::note!("chain: exploit attempt {attempt} ({failed})");
         let _ = executor.events().send(orchard_flow::Event::StartAttempt(attempt));
     }
 }
@@ -899,9 +899,48 @@ pub fn boot_ipados_with(executor: &Executor, session: &mut Session<Host>, overla
 /// the host (orchard's `orchard launch`).
 pub fn start_m1n1(executor: &Executor, device: &Device) -> Result<orchard_usb::Device> {
     let mut session = session(device)?;
+    send_m1n1(executor, &mut session, device, false)?;
+    match session.wait_for(Mode::M1n1, Duration::from_secs(30)) {
+        Ok(usb) => Ok(usb.clone()),
+        Err(e) if e.code == Code::Timeout => Err(fail("m1n1 did not appear on USB")),
+        Err(e) => Err(e),
+    }
+}
+
+/// How long an m1n1 told to start the system by itself may take to show up
+/// on USB, which it does only where it can't, or where its picker waits.
+const BY_ITSELF: Duration = Duration::from_secs(12);
+
+/// [`start_m1n1`], with m1n1 told to start the installed system by itself:
+/// it needs no computer from here on. None once it is on its way; the
+/// device in m1n1's proxy where m1n1 waits there instead (its boot picker is
+/// open, nothing is installed, or it is a build that doesn't do this).
+pub fn start_by_itself(executor: &Executor, device: &Device) -> Result<Option<orchard_usb::Device>> {
+    let mut session = session(device)?;
+    send_m1n1(executor, &mut session, device, true)?;
+    match session.wait_for(Mode::M1n1, BY_ITSELF) {
+        Ok(usb) => Ok(Some(usb.clone())),
+        // Still in iBoot: it never took m1n1.
+        Err(e) if e.code == Code::Timeout => match session.wait_for(Mode::Recovery, Duration::from_millis(1)) {
+            Ok(_) => Err(fail("m1n1 did not start: the device is still in iBoot")),
+            Err(_) => Ok(None),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// m1n1 sent to the device by its boot route and started; `by_itself` tells
+/// it to start the installed system without a word from the computer.
+fn send_m1n1(executor: &Executor, session: &mut Session<Host>, device: &Device, by_itself: bool) -> Result<()> {
+    let image = |m1n1: Vec<u8>| -> Result<Vec<u8>> {
+        match by_itself {
+            true => orchard_formats::m1n1::autoboot(&m1n1).map_err(Error::from),
+            false => Ok(m1n1),
+        }
+    };
     // Left in Pongo by an earlier start: m1n1's plain build goes there,
     // whatever the route, with no exploit and no DFU round (tools#164).
-    let pongo = in_pongo(&mut session);
+    let pongo = in_pongo(session);
     let ibss = !pongo && executor.boot_route(&device.board)?.name == "ibss";
     let given = given_m1n1(executor, ibss)?;
     if pongo {
@@ -910,26 +949,22 @@ pub fn start_m1n1(executor: &Executor, device: &Device) -> Result<orchard_usb::D
             None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
         };
         let _handoff = crate::handoff::begin();
-        start_in_pongo(&mut session, &m1n1)?;
+        start_in_pongo(session, &image(m1n1)?)?;
     } else if ibss {
         // A 32-bit board: the m1n1 that starts its installed system.
         let chosen = crate::ibss::arm_m1n1(executor, &device.board, Some(&device.id.0), crate::ibss::ArmUse::Launch)?.map(|(m1n1, _)| m1n1);
         let given = chosen.or(given);
         let _handoff = crate::handoff::begin();
-        crate::ibss::start(executor, &mut session, &device.board, None, |m1n1| Ok(given.unwrap_or_else(|| m1n1.to_vec())))?;
+        crate::ibss::start(executor, session, &device.board, None, |m1n1| image(given.unwrap_or_else(|| m1n1.to_vec())))?;
     } else {
         let m1n1 = match given {
             Some(m1n1) => m1n1,
             None => std::fs::read(executor.download(&executor.orchard_tools()?.m1n1)?)?,
         };
         let _handoff = crate::handoff::begin();
-        start_image(executor, &mut session, &device.board, &m1n1)?;
+        start_image(executor, session, &device.board, &image(m1n1)?)?;
     }
-    match session.wait_for(Mode::M1n1, Duration::from_secs(30)) {
-        Ok(usb) => Ok(usb.clone()),
-        Err(e) if e.code == Code::Timeout => Err(fail("m1n1 did not appear on USB")),
-        Err(e) => Err(e),
-    }
+    Ok(())
 }
 
 /// The install system by the boot route: palera1n or checkra1n → Pongo →
@@ -969,7 +1004,7 @@ pub fn boot_install_env_in(executor: &Executor, session: &mut Session<Host>, dev
         let store = orchard_cache::store::Store::open(Some(executor.cache()))?;
         let linux = crate::zimage::Linux { kernel: &boot.kernel, tree: &boot.tree, initramfs: &initramfs, bootargs: Some(&bootargs) };
         let name = route.name.clone();
-        let mut say = |step: &str| eprintln!("{} {name}: {step}", crate::install::stamp());
+        let mut say = |step: &str| orchard_cache::note!("{} {name}: {step}", crate::install::stamp());
         let _handoff = crate::handoff::begin();
         return crate::zimage::boot(&route.name, &catalog, &store, &device.board, session, &linux, &mut say);
     }
@@ -1122,7 +1157,7 @@ pub fn start_ramdisk(
 ) -> Result<()> {
     crate::bench::say_device(board, session.device());
     let say = |message: &str| {
-        eprintln!("{} pongo: {message}", crate::install::stamp());
+        orchard_cache::note!("{} pongo: {message}", crate::install::stamp());
         orchard_cache::runlog::shown("orchard", &format!("pongo: {message}"));
     };
     let route = executor.boot_route(board)?;
@@ -1197,7 +1232,7 @@ fn pongo_wait(pongo: &mut dyn orchard_device::host::PongoShell, session: &Sessio
     loop {
         let output = pongo.output(session.timeout(Duration::from_secs(5))?).map_err(usb::error)?;
         for line in output.text.lines().filter(|line| !line.trim().is_empty()) {
-            eprintln!("{} pongo: | {line}", crate::install::stamp());
+            orchard_cache::note!("{} pongo: | {line}", crate::install::stamp());
         }
         printed.push_str(&output.text);
         if !output.busy && output.text.is_empty() {

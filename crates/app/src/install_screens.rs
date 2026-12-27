@@ -1425,7 +1425,7 @@ pub fn erase_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHandle, 
     let cancel = cancel.on_click(cx.listener(|this, _, _, _| this.send(Event::Cancel)));
     crate::screens::dialog(480.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Before installing"))
-        .child(crate::screens::paragraph(orchard_flow::for_device("Installing erases these partitions. iPadOS and its data stay as they are.")))
+        .child(crate::screens::paragraph(orchard_flow::erases_text()))
         .child(erase_alert(layout))
         .child(approve(approved, cx))
         .child(
@@ -1495,7 +1495,8 @@ fn installing(percent: u8, shown: f32, streamed: bool, since: Instant, stage: Op
 
 /// 3.5: the system is starting.
 /// 12.3, and 12.3b once the system said it is ready: only the title changes.
-fn starting(took: Option<std::time::Duration>, ready: bool, ssh: Option<String>, cx: &mut Context<Installer>) -> Div {
+/// `whole_ipad`: iPadOS was erased for it, so none starts after a restart.
+fn starting(took: Option<std::time::Duration>, ready: bool, whole_ipad: bool, ssh: Option<String>, cx: &mut Context<Installer>) -> Div {
     // Tighter than column(): the title with its time, then two short sections.
     let section = || div().w(px(342.)).flex().flex_col().gap(px(10.));
     div()
@@ -1518,7 +1519,8 @@ fn starting(took: Option<std::time::Duration>, ready: bool, ssh: Option<String>,
                 .child(heading("Starting it again later"))
                 .child({
                     // "Orchard" in the accent: the app to open.
-                    let text_35 = orchard_flow::for_device(&format!("Your iPad starts iPadOS again after a restart. To get back to {}, open the new Orchard app on this computer and plug in your iPad.", sys())).to_owned();
+                    let restart = if whole_ipad { orchard_flow::RESTART_WITHOUT_IPADOS } else { "Your iPad starts iPadOS again after a restart." };
+                    let text_35 = orchard_flow::for_device(&format!("{restart} To get back to {}, open the new Orchard app on this computer and plug in your iPad.", sys())).to_owned();
                     let at = text_35.find("Orchard").unwrap();
                     let blue = gpui::HighlightStyle { color: Some(c(BLUE)), ..Default::default() };
                     div()
@@ -1678,12 +1680,12 @@ fn not_prepared(cx: &mut Context<Installer>) -> Div {
 }
 
 /// 3.9: the install failed.
-fn install_failed(device: &orchard_flow::Device, untouched: bool, reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
-    // A device whose own system the install erases says what was written; the others keep theirs.
-    let text = match device.whole_device {
-        true => orchard_flow::install_failed_text(Some(device), untouched, false),
-        false => orchard_flow::for_device("Something went wrong while writing it. iPadOS and your data weren't touched. To retry, your iPad restarts and the installer walks you through the next steps again.").to_owned(),
-    };
+fn install_failed(device: &orchard_flow::Device, flow: &Flow, reason: Option<&str>, cx: &mut Context<Installer>) -> Div {
+    let mut text = flow.install_failed_text();
+    // The Fire TV Stick has its own way back, into download mode.
+    if !device.whole_device {
+        text.push_str(orchard_flow::for_device(" To retry, your iPad restarts and the installer walks you through the next steps again."));
+    }
     column()
         .child(header(format!("{} couldn't be installed", sys()), text, RED))
         // What went wrong, in the device's or the installer's own words.
@@ -1896,7 +1898,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         }
         State::InstallFailed { device } => {
             let reason = installer.flow.install_problem.clone();
-            install_failed(device, installer.flow.install_untouched, reason.as_deref(), cx).into_any_element()
+            install_failed(device, &installer.flow, reason.as_deref(), cx).into_any_element()
         }
         // 12.3f: a device that starts by itself where it belongs.
         State::Starting { device, .. } if orchard_flow::after_install(device.model).is_some() => {
@@ -1906,7 +1908,7 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         State::Starting { .. } => {
             let took = crate::install_took();
             let ssh = installer.ssh_chosen.then(|| orchard_flow::ssh_command(&installer.username, installer.flow.ssh_name.as_deref()));
-            starting(took, installer.flow.system_ready, ssh, cx).into_any_element()
+            starting(took, installer.flow.system_ready, installer.flow.whole_ipad, ssh, cx).into_any_element()
         }
         _ => return None,
     })

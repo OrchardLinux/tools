@@ -12,6 +12,7 @@ const STORAGE_INIT: u64 = 0xf08;
 const BOOT_ENTRIES: u64 = 0x1500;
 const BOOT_ENTRIES_FREE: u64 = 0x1501;
 const BOOT_START: u64 = 0x1502;
+const BOOT_PICKING: u64 = 0x1503;
 /// The newest boot contract this host speaks. The launcher must start systems
 /// installed by any older installer, so it reads every contract up to this
 /// one: a new contract adds a case here, it never drops an old one.
@@ -42,6 +43,14 @@ impl Entry {
     pub fn default(&self) -> bool {
         self.get("default") == Some("yes")
     }
+}
+
+/// Whether m1n1 shows its boot picker and waits for a choice by the device's
+/// own keys. Asked before anything else: a write to m1n1's memory, which
+/// [`BootManager::new`] and the listing need, closes the picker. An m1n1
+/// without a picker doesn't know the call.
+pub fn picking(proxy: &mut Proxy) -> bool {
+    proxy.call(BOOT_PICKING, &[], TIMEOUT).is_ok_and(|open| open == 1)
 }
 
 fn failed(detail: impl Into<String>) -> Error {

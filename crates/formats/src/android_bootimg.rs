@@ -1,4 +1,4 @@
-//! Android boot images, version 0: what a Qualcomm phone's bootloader (lk,
+//! Android boot images, versions 0 and 2: what a Qualcomm phone's bootloader (lk,
 //! lk2nd) loads and starts, in a boot partition or sent with fastboot `boot`.
 //!
 //! A header page, then the kernel, the RAM disk and an optional second stage,
@@ -7,6 +7,8 @@
 //! as AOSP's mkbootimg makes it (layout: AOSP `boot_img_hdr_v0`). A mainline
 //! kernel's device tree goes after the kernel (`kernel` = zImage + DTB), where
 //! lk2nd finds it, picks it and fills in memory, command line and RAM disk.
+//! Version 2 has a place of its own for the device tree, after the second
+//! stage (AOSP `boot_img_hdr_v2`): U-Boot takes it only from there.
 use crate::{Error, Result};
 use sha1::{Digest, Sha1};
 
@@ -16,6 +18,9 @@ const CMDLINE: usize = 512;
 const EXTRA_CMDLINE: usize = 1024;
 /// The v0 header's own size: magic, ten words, name, command line, id, extra command line.
 const HEADER: usize = 8 + 10 * 4 + NAME + CMDLINE + 32 + EXTRA_CMDLINE;
+/// What versions 1 and 2 add: the recovery DTBO's size and offset and the
+/// header's size, then the device tree's size and load address.
+const HEADER_V2: usize = HEADER + 4 + 8 + 4 + 4 + 8;
 
 /// Where the bootloader puts each part: a base and the offsets mkbootimg
 /// adds to it, as a board's boot data gives them.
@@ -36,6 +41,8 @@ pub struct BootImage {
     pub kernel: Vec<u8>,
     pub ramdisk: Vec<u8>,
     pub second: Vec<u8>,
+    /// The device tree in its own place, which makes a version 2 image; empty for version 0.
+    pub dtb: Vec<u8>,
     pub cmdline: String,
     pub name: String,
 }
@@ -82,7 +89,7 @@ impl BootImage {
             at(self.layout.second_offset),
             at(self.layout.tags_offset),
             self.layout.page_size,
-            0, // header version
+            if self.dtb.is_empty() { 0 } else { 2 }, // header version
             0, // OS version and patch level
         ] {
             header.extend_from_slice(&word.to_le_bytes());
@@ -90,12 +97,19 @@ impl BootImage {
         header.extend_from_slice(&padded(self.name.as_bytes(), NAME));
         let (first, rest) = cmdline.split_at(cmdline.len().min(CMDLINE - 1));
         header.extend_from_slice(&padded(first, CMDLINE));
-        header.extend_from_slice(&padded(&id(&self.kernel, &self.ramdisk, &self.second), 32));
+        header.extend_from_slice(&padded(&id(&self.kernel, &self.ramdisk, &self.second, &self.dtb), 32));
         header.extend_from_slice(&padded(rest, EXTRA_CMDLINE));
         debug_assert_eq!(header.len(), HEADER);
+        if !self.dtb.is_empty() {
+            header.extend_from_slice(&[0; 12]); // no recovery DTBO
+            header.extend_from_slice(&(HEADER_V2 as u32).to_le_bytes());
+            header.extend_from_slice(&size(&self.dtb)?.to_le_bytes());
+            header.extend_from_slice(&u64::from(at(self.layout.tags_offset)).to_le_bytes());
+            debug_assert_eq!(header.len(), HEADER_V2);
+        }
 
         let mut image = header;
-        for part in [&self.kernel[..], &self.ramdisk, &self.second] {
+        for part in [&self.kernel[..], &self.ramdisk, &self.second, &self.dtb] {
             pad_to(&mut image, page);
             image.extend_from_slice(part);
         }
@@ -103,15 +117,19 @@ impl BootImage {
         Ok(image)
     }
 
-    /// Reads a version 0 image back.
+    /// Reads a version 0 or 2 image back.
     pub fn parse(image: &[u8]) -> Result<BootImage> {
         if image.len() < HEADER || &image[..8] != MAGIC {
             return Err(Error("not an Android boot image"));
         }
         let word = |n: usize| u32::from_le_bytes(image[8 + 4 * n..12 + 4 * n].try_into().unwrap());
-        if word(8) != 0 {
-            return Err(Error("Android boot image of a header version other than 0"));
-        }
+        let dtb_size = match word(8) {
+            0 => 0,
+            2 if image.len() >= HEADER_V2 && image[HEADER..HEADER + 4] == [0; 4] => {
+                u32::from_le_bytes(image[HEADER + 16..HEADER + 20].try_into().unwrap())
+            }
+            _ => return Err(Error("Android boot image of a header version other than 0 and 2, or with a recovery DTBO")),
+        };
         let (kernel_size, kernel_addr, ramdisk_size, ramdisk_addr) =
             (word(0), word(1), word(2), word(3));
         let (second_size, second_addr, tags_addr, page_size) = (word(4), word(5), word(6), word(7));
@@ -140,8 +158,12 @@ impl BootImage {
             offset = end.div_ceil(page) * page;
             Ok(bytes)
         };
-        let (kernel, ramdisk, second) =
-            (part(kernel_size)?, part(ramdisk_size)?, part(second_size)?);
+        let (kernel, ramdisk, second, dtb) = (
+            part(kernel_size)?,
+            part(ramdisk_size)?,
+            part(second_size)?,
+            part(dtb_size)?,
+        );
         // The header holds absolute addresses, not mkbootimg's base and
         // offsets: read back, they are offsets from base 0.
         let layout = Layout {
@@ -157,16 +179,19 @@ impl BootImage {
             kernel,
             ramdisk,
             second,
+            dtb,
             cmdline,
             name,
         })
     }
 }
 
-/// mkbootimg's id: SHA-1 over each part and its little-endian size.
-fn id(kernel: &[u8], ramdisk: &[u8], second: &[u8]) -> Vec<u8> {
+/// mkbootimg's id: SHA-1 over each part and its little-endian size; with a
+/// device tree, over the (absent) recovery DTBO's and the tree's too.
+fn id(kernel: &[u8], ramdisk: &[u8], second: &[u8], dtb: &[u8]) -> Vec<u8> {
     let mut sha = Sha1::new();
-    for part in [kernel, ramdisk, second] {
+    let version_2: &[&[u8]] = if dtb.is_empty() { &[] } else { &[&[], dtb] };
+    for part in [kernel, ramdisk, second].iter().chain(version_2) {
         sha.update(part);
         sha.update((part.len() as u32).to_le_bytes());
     }
@@ -203,6 +228,7 @@ mod tests {
             kernel: vec![0x11; 5000],
             ramdisk: vec![0x22; 3000],
             second: Vec::new(),
+            dtb: Vec::new(),
             cmdline: cmdline.to_string(),
             name: "orchard".to_string(),
         }
@@ -244,6 +270,25 @@ mod tests {
     fn reads_back_what_it_builds() {
         let built = image("console=ttyMSM0,115200n8 msm.allow_vram_carveout=1");
         assert_eq!(BootImage::parse(&built.build().unwrap()).unwrap(), built);
+    }
+
+    #[test]
+    fn a_device_tree_of_its_own_makes_version_2() {
+        let mut built = image("rdinit=/init");
+        built.layout.page_size = 4096;
+        built.dtb = vec![0x33; 700];
+        let bytes = built.build().unwrap();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        // Version, then no recovery DTBO, the header's size and the tree's.
+        assert_eq!(word(8 + 4 * 8), 2);
+        assert_eq!(
+            (word(1632), word(1644), word(1648)),
+            (0, HEADER_V2 as u32, 700)
+        );
+        // Header page, two kernel pages, one RAM disk page, the tree's page.
+        assert_eq!(bytes.len(), 4096 * 5);
+        assert_eq!(bytes[4096 * 4], 0x33);
+        assert_eq!(BootImage::parse(&bytes).unwrap(), built);
     }
 
     #[test]

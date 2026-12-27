@@ -47,7 +47,7 @@ pub fn dev_build(cache: &Path) -> Result<String> {
             return Ok(name.clone());
         }
     }
-    let name = dev_build_with(cache, fetch_pointer, &|line| eprintln!("{line}"))?;
+    let name = dev_build_with(cache, fetch_pointer, &|line| orchard_cache::note!("{line}"))?;
     asked.insert(cache.to_owned(), (Instant::now(), name.clone()));
     Ok(name)
 }
