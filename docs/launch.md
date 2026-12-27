@@ -150,3 +150,15 @@ itself, and the running one, are refused. `orchard kernel list` lists them.
 A system an older installer made, without `/etc/orchard/boot-entry`, is
 found by its entry on the boot partition, and the file is written from it
 once, as `boot-entries` does.
+
+```sh
+orchard kernel update --kernel TREE
+```
+
+replaces the system's own kernel instead, with one built from the kernel tree
+TREE for the connected board, as an install puts it down: its modules, device
+trees and platform files, and the start-up files made from them. The rest of
+the system and its data stay. It starts with the next restart. If the new
+start-up files can't be made, the old kernel goes back. A kernel that a
+package installed under the same release is refused: that one is updated with
+the system.

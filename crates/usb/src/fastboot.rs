@@ -120,6 +120,22 @@ impl Fastboot {
         }
     }
 
+    /// Restarts into what the bootloader calls its own mode
+    /// (`reboot-bootloader`): orchard's U-Boot on a Galaxy, into Samsung's
+    /// download mode. As with [`Fastboot::boot`], it may leave first.
+    pub fn reboot_bootloader(&mut self, timeout: Duration) -> Result<Sent, Error> {
+        let deadline = Deadline::after(timeout);
+        match self.command("reboot-bootloader", &deadline) {
+            Ok(_) => Ok(Sent::Acknowledged),
+            Err(fault)
+                if matches!(fault.kind, Kind::Disconnected | Kind::Fault | Kind::Timeout) =>
+            {
+                Ok(Sent::Unconfirmed)
+            }
+            Err(fault) => Err(fault).during("restart the phone from fastboot"),
+        }
+    }
+
     fn command(&mut self, command: &str, deadline: &Deadline) -> Result<Reply, Fault> {
         if command.len() > COMMAND || !command.is_ascii() {
             return Err(Fault::invalid(format!(
@@ -336,6 +352,15 @@ mod tests {
         assert_eq!(fb.boot(T).unwrap(), Sent::Acknowledged);
         let (mut fb, _) = fastboot(vec![Err(Fault::new(Kind::Disconnected, "gone"))]);
         assert_eq!(fb.boot(T).unwrap(), Sent::Unconfirmed);
+    }
+
+    #[test]
+    fn a_restart_that_is_refused_is_an_error() {
+        let (mut fb, written) = fastboot(vec![Ok(b"OKAY")]);
+        assert_eq!(fb.reboot_bootloader(T).unwrap(), Sent::Acknowledged);
+        assert_eq!(written.lock().unwrap()[0], b"reboot-bootloader");
+        let (mut fb, _) = fastboot(vec![Ok(b"FAILCannot set reboot flag")]);
+        assert!(fb.reboot_bootloader(T).is_err());
     }
 
     #[test]

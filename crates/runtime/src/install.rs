@@ -160,6 +160,8 @@ struct InPlace {
     /// which the RAM boot adds to the image: an installed system's entry
     /// carries them, since nothing adds them there.
     cmdline: Option<String>,
+    /// Where U-Boot unpacks the kernel, on a board that starts from it.
+    kernel_address: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -172,6 +174,8 @@ enum Interrupted {
 const ERASE: &str = "erase";
 /// The receiver's feature for a plan whose partitions stay where they are.
 const IN_PLACE: &str = "in-place";
+/// The receiver's feature for a plan whose entry goes beside U-Boot.
+const U_BOOT: &str = "u-boot";
 /// Why an install into partitions that stay stops on a receiver without it.
 const IN_PLACE_UNSUPPORTED: &str = "This system's install tools can't install into the partitions this device keeps. Nothing was changed; a newer release of the system can.";
 /// Why a whole-disk install stops on an install system without `erase`.
@@ -292,14 +296,15 @@ pub fn in_place_layout(
 /// "no room" or a plan failure is read against.
 fn describe_disk(gpt: &Gpt, layout: &Layout) -> String {
     let gb = |blocks: u64| (blocks * gpt.disk.sector) as f64 / 1e9;
+    let theirs = orchard_flow::device_os();
     let parts: Vec<String> = gpt
         .partitions
         .iter()
-        .map(|p| format!("{} \"{}\" {} {:.1} GB", p.number, p.name, if is_ours(p) { "ours" } else { "iPadOS" }, gb(p.blocks)))
+        .map(|p| format!("{} \"{}\" {} {:.1} GB", p.number, p.name, if is_ours(p) { "ours" } else { theirs }, gb(p.blocks)))
         .collect();
     let free: Vec<String> = gpt.free.iter().map(|f| format!("{:.1} GB", gb(f.blocks))).collect();
     let mut text = format!(
-        "disk {:.1} GB ({}), partitions [{}], free [{}], outside iPadOS {:.1} GB",
+        "disk {:.1} GB ({}), partitions [{}], free [{}], outside {theirs} {:.1} GB",
         gpt.disk.bytes as f64 / 1e9,
         gpt.disk.table.as_deref().unwrap_or("gpt"),
         parts.join(", "),
@@ -815,13 +820,9 @@ impl Worker {
         self.in_place = None;
         if self.disk.is_none() {
             if let Some(found) = self.in_place_data()? {
-                if !self
-                    .session()?
-                    .info()?
-                    .features
-                    .iter()
-                    .any(|f| f == IN_PLACE)
-                {
+                let features = self.session()?.info()?.features;
+                let has = |name: &str| features.iter().any(|f| f == name);
+                if !has(IN_PLACE) || (found.data.boot_image.is_some() && !has(U_BOOT)) {
                     return Err(Fail::Other(Error::new(
                         Code::Unsupported,
                         IN_PLACE_UNSUPPORTED,
@@ -882,7 +883,12 @@ impl Worker {
             .ok()
             .map(|a| a.cmdline)
             .filter(|c| !c.trim().is_empty());
-        Ok(Some(InPlace { data, cmdline }))
+        let kernel_address = catalog.board_chip(&board)?.uboot.map(|u| u.kernel_address);
+        Ok(Some(InPlace {
+            data,
+            cmdline,
+            kernel_address,
+        }))
     }
 
     /// Ahead of Install, while the account is typed: the downloads and the
@@ -1188,6 +1194,12 @@ fn build_plan(
         if let Some(cmdline) = &in_place.cmdline {
             let options = entry["options"].as_str().unwrap_or_default().to_owned();
             entry["options"] = json!(format!("{options} {}", cmdline.trim()));
+        }
+        if in_place.data.boot_image.is_some() {
+            let kernel = in_place.kernel_address.ok_or_else(|| {
+                Error::new(Code::Format, "the board's chip has no U-Boot data")
+            })?;
+            entry["boot_image"] = json!({"kernel": kernel});
         }
         return install_plan::in_place_plan(gpt, &in_place.data, sizes, image, layer_json, entry, Some(firmware), account, &mut uuid4);
     }
@@ -1640,6 +1652,7 @@ mod tests {
             boot: Some("cache".into()),
             boot_fs: Some("ext2".into()),
             loader: Some("extlinux".into()),
+            boot_image: None,
             source: "test".into(),
         };
         let (root, boot) = install_plan::in_place_parts(&gpt, &data).unwrap();

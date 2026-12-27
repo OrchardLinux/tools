@@ -13,6 +13,8 @@ use std::process::{Command, Stdio};
 
 /// The device side, run as root.
 const SCRIPT: &str = include_str!("dev-kernel.sh");
+/// The device side of `orchard kernel update`, run as root.
+const UPDATE: &str = include_str!("update-kernel.sh");
 
 /// What `orchard kernel add` puts on the system.
 pub struct Add<'a> {
@@ -39,6 +41,17 @@ struct Added {
 impl Report for Added {
     fn human(&self) -> Vec<u8> {
         format!("Added {}. Start it with: orchard launch --entry {}\n", self.entry, self.entry).into_bytes()
+    }
+}
+
+#[derive(Serialize)]
+struct Updated {
+    release: String,
+}
+
+impl Report for Updated {
+    fn human(&self) -> Vec<u8> {
+        format!("{} is the system's kernel now. Restart the device to start it.\n", self.release).into_bytes()
     }
 }
 
@@ -404,6 +417,26 @@ pub fn add(global: &Global, reach: &ReachArgs, add: &Add, password: Option<Strin
     Ok(Added { entry, release }.into())
 }
 
+/// Replaces the system's own kernel with the one built from `tree`, as an
+/// install puts it down (the platform layer), and leaves the rest alone.
+pub fn update(global: &Global, reach: &ReachArgs, tree: &Path, password: Option<String>) -> Result<Output> {
+    let (parts, _held) = super::build::local_parts(global, global.device.board.as_deref(), Some(tree), false).map_err(|(_, e)| e)?;
+    let layer = parts.layer.expect("built from the tree");
+    let packed = std::fs::read(&layer.file).context(layer.file.display())?;
+    let system = System::reach(global, reach, password)?;
+    let stage = system.stage()?;
+    let done = (|| {
+        crate::output::progress(global, &format!("Copying the kernel {}", layer.kernel_release));
+        system.write(&format!("{stage}/layer.tar.gz"), &packed)?;
+        system.write(&format!("{stage}/update-kernel.sh"), UPDATE.as_bytes())?;
+        system.output(&format!("mkdir '{stage}/work'"))?;
+        system.as_root(global, &format!("{stage}/update-kernel.sh"), &format!("'{stage}/layer.tar.gz' '{stage}/work'"), true)
+    })();
+    system.clean(&stage);
+    done?.lines().for_each(|l| crate::output::progress(global, l));
+    Ok(Updated { release: layer.kernel_release }.into())
+}
+
 pub fn remove(global: &Global, reach: &ReachArgs, release: &str, password: Option<String>) -> Result<Output> {
     if !valid_release(release) {
         return Err(Error::new(Code::InvalidInput, format!("{release:?} is not a kernel release")));
@@ -498,6 +531,63 @@ mod tests {
         let script = root.join("dev-kernel.sh");
         std::fs::write(&script, SCRIPT).unwrap();
         Command::new("sh").arg(&script).args(args).env("ROOT", root).output().unwrap()
+    }
+
+    /// Runs the update of a system's 6.12.0 with a layer of the same release;
+    /// `sync` is what the system's boot-entries does.
+    #[cfg(unix)]
+    fn updated(name: &str, sync: &str) -> (std::path::PathBuf, std::process::Output) {
+        let root = std::env::temp_dir().join(format!("orchard-update-kernel-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        system(&root);
+        let w = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        w("usr/lib/orchard/boot-entries", sync);
+        w("home/tablet/notes", "MINE");
+        w("layer/usr/lib/modules/6.12.0/vmlinuz", "NEW");
+        w("layer/usr/lib/orchard/platform", "NEW");
+        w("bin/depmod", "#!/bin/sh\n");
+        w("bin/pacman", "#!/bin/sh\nexit 1\n");
+        for tool in ["bin/depmod", "bin/pacman"] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let layer = root.join("layer.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&layer).arg("-C").arg(root.join("layer")).arg("usr").status().unwrap().success());
+        std::fs::create_dir(root.join("work")).unwrap();
+        // The script puts the system's directories first in PATH: the
+        // stand-ins have to come before them.
+        let script = root.join("update-kernel.sh");
+        std::fs::write(&script, UPDATE.replace("export PATH=\"", &format!("export PATH=\"{}:", root.join("bin").display()))).unwrap();
+        let out = Command::new("sh").arg(&script).arg(&layer).arg(root.join("work")).env("ROOT", &root).output().unwrap();
+        (root, out)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_replaces_the_kernel_and_keeps_the_data() {
+        let (root, out) = updated("new", "exit 0\n");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(root.join("usr/lib/modules/6.12.0/vmlinuz")).unwrap(), b"NEW");
+        assert!(!root.join("usr/lib/modules/6.12.0/initrd").exists(), "nothing of the old kernel stays");
+        assert_eq!(std::fs::read(root.join("usr/lib/orchard/platform")).unwrap(), b"NEW");
+        assert_eq!(std::fs::read(root.join("home/tablet/notes")).unwrap(), b"MINE");
+        assert!(!root.join("work").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_cannot_start_puts_the_old_kernel_back() {
+        let (root, out) = updated("back", "exit 1\n");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("the old kernel is back"));
+        assert_eq!(std::fs::read(root.join("usr/lib/modules/6.12.0/vmlinuz")).unwrap(), b"OWN");
+        assert_eq!(std::fs::read(root.join("usr/lib/modules/6.12.0/initrd")).unwrap(), b"INITRD");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

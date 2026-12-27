@@ -3,7 +3,7 @@
 //! producers print to stderr; the result is one document at the end.
 use crate::args::Global;
 use crate::output::{stderr_line as say, Output, Report};
-use orchard_boards::catalog::Catalog;
+use orchard_boards::catalog::{Board, Catalog};
 use orchard_build::components::Given;
 use orchard_build::project::{self, Choice, Release, Tree};
 use orchard_build::{distro, examples, explain, inputs, install_tools, kernel, layer, manage, ram, snapshot, upstream, Build};
@@ -534,6 +534,20 @@ fn make_local_parts(global: &Global, device: Option<&str>, tree: Option<&Path>, 
         local.install_tools = Some(made);
     }
     Ok((local, held))
+}
+
+/// U-Boot for `board` from the tree `source`, for a phone it goes on.
+pub fn uboot(global: &Global, board: &Board, source: &Path) -> Result<Vec<u8>> {
+    orchard_build::catch_interrupts();
+    let store = Store::open(global.cache.as_deref())?;
+    let cache = Components::open(store.dir())?;
+    manage::check_free(&[cache.root(), source])?;
+    let _held = cache.lock(false, &say)?;
+    let root = snapshot::resolve(global.data.as_deref(), &store, &say)?;
+    let build = Build::new(&root, &store, &say)?;
+    let soc = Catalog::open(&root)?.board_chip(board)?.soc;
+    let image = orchard_build::components::uboot_from(&build, &soc, source)?;
+    std::fs::read(&image).context(image.display())
 }
 
 /// Where an inputs document was written.

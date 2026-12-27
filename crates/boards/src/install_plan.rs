@@ -726,27 +726,33 @@ pub fn in_place_parts(
             "partitions that stay are named on GPT disks only",
         ));
     }
-    let named = |name: &str| -> Result<Partition> {
-        let found: Vec<&Partition> = layout
-            .partitions
-            .iter()
-            .filter(|p| p.name.eq_ignore_ascii_case(name))
-            .collect();
-        match found.as_slice() {
-            [one] => Ok((*one).clone()),
-            [] => Err(Error::new(
-                Code::NotFound,
-                format!("the disk has no partition named {name}"),
-            )),
-            _ => Err(Error::new(
-                Code::Format,
-                format!("the disk has more than one partition named {name}"),
-            )),
-        }
-    };
-    let root = named(&data.root)?;
-    let boot = data.boot.as_deref().map(named).transpose()?;
+    let root = in_place_named(layout, &data.root)?;
+    let boot = data
+        .boot
+        .as_deref()
+        .map(|name| in_place_named(layout, name))
+        .transpose()?;
     Ok((root, boot))
+}
+
+/// The one partition of that GPT name (ASCII case ignored).
+fn in_place_named(layout: &Layout, name: &str) -> Result<Partition> {
+    let found: Vec<&Partition> = layout
+        .partitions
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))
+        .collect();
+    match found.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(Error::new(
+            Code::NotFound,
+            format!("the disk has no partition named {name}"),
+        )),
+        _ => Err(Error::new(
+            Code::Format,
+            format!("the disk has more than one partition named {name}"),
+        )),
+    }
 }
 
 /// The plan for a system in partitions that stay (`install.toml`): the
@@ -766,6 +772,10 @@ pub fn in_place_plan(
     uuid: &mut dyn FnMut() -> String,
 ) -> Result<Value> {
     let (root, boot) = in_place_parts(layout, data)?;
+    if let Some(name) = &data.boot_image {
+        // By the name the table has: the installed system finds it by that.
+        entry["boot_image"]["partition"] = json!(in_place_named(layout, name)?.name);
+    }
     let block = layout.disk.sector;
     let bytes = root.blocks * block;
     if bytes < sizes.minimum_bytes {
@@ -1476,6 +1486,7 @@ mod tests {
             boot: Some("cache".into()),
             boot_fs: Some("ext2".into()),
             loader: Some("extlinux".into()),
+            boot_image: None,
             source: "test".into(),
         }
     }
@@ -1530,6 +1541,18 @@ mod tests {
         assert_eq!(plan["entry"]["loader"], "extlinux");
         assert_eq!(plan["disk"]["sector"], 512);
         assert!(plan.get("erase").is_none());
+        // U-Boot's phone: the entry names the partition its kernel goes into.
+        let uboot = InstallData {
+            boot: None,
+            boot_fs: None,
+            loader: Some("u-boot".into()),
+            boot_image: Some("cache".into()),
+            ..klte()
+        };
+        let plan = in_place(&layout, &uboot, 8_000_000_000).unwrap();
+        assert_eq!(plan["boot"], Value::Null);
+        assert_eq!(plan["entry"]["loader"], "u-boot");
+        assert_eq!(plan["entry"]["boot_image"], json!({"partition": "CACHE"}));
         // Without a boot partition the boot files stay in the root.
         let bare = InstallData {
             boot: None,

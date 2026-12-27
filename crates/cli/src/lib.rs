@@ -123,6 +123,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>, program: Program) -> ExitC
                     &commands::kernel::Add { kernel: &kernel, modules: &modules, initrd: initrd.as_deref(), dtb: dtb.as_deref(), options: options.as_deref() },
                     password,
                 ),
+                args::KernelCommand::Update { kernel } => commands::kernel::update(&cli.global, &reach, &kernel, password),
                 args::KernelCommand::Remove { release } => commands::kernel::remove(&cli.global, &reach, &release, password),
                 args::KernelCommand::List => commands::kernel::list(&cli.global, &reach, password),
             },
