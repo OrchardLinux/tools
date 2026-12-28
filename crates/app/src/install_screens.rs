@@ -127,12 +127,12 @@ pub fn ssh_dialog(installer: &Installer, focus: &gpui::FocusHandle, cx: &mut Con
         })))
 }
 
-/// The red list of what the install erases (2.3, 3.6).
-fn erase_alert(layout: &Layout) -> Div {
-    let total: u32 = layout.outside.iter().map(|p| p.gb).sum();
-    let count = layout.outside.len();
+/// The red list of what a split (2.3) or the install (3.6) erases.
+fn erase_alert(erased: &[&orchard_flow::Partition]) -> Div {
+    let total: u32 = erased.iter().map(|p| p.gb).sum();
+    let count = erased.len();
     let mut rows = div().w_full().flex().flex_col().gap(px(3.)).pl(px(23.));
-    for p in &layout.outside {
+    for p in erased {
         rows = rows.child(
             div()
                 .w_full()
@@ -494,7 +494,7 @@ pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuc
     crate::screens::dialog(480.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Before splitting"))
         .child(crate::screens::paragraph(orchard_flow::for_device(&format!("The partitions after iPadOS are erased, and {} gets their space.", sys())).to_owned()))
-        .child(erase_alert(layout))
+        .child(erase_alert(&layout.outside.iter().collect::<Vec<_>>()))
         .child(approve(approved, cx))
         // The companion's connection dropped: its own line above the buttons;
         // Split storage waits for it.
@@ -1426,7 +1426,7 @@ pub fn erase_dialog(layout: &Layout, approved: bool, focus: &gpui::FocusHandle, 
     crate::screens::dialog(480.)
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TITLE)).child("Before installing"))
         .child(crate::screens::paragraph(orchard_flow::erases_text()))
-        .child(erase_alert(layout))
+        .child(erase_alert(&layout.erased()))
         .child(approve(approved, cx))
         .child(
             div()

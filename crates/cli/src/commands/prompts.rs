@@ -126,6 +126,18 @@ fn rich(text: &str, rgb: u32, room: usize) -> Vec<String> {
     rows
 }
 
+/// Steps for the person, with their numbers; `**words**` are bold.
+pub fn numbered(steps: &[String], room: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        for (n, row) in rich(step, SUB, room.saturating_sub(3)).into_iter().enumerate() {
+            let mark = if n == 0 { ink(BLUE, &(i + 1).to_string()) } else { " ".to_owned() };
+            rows.push(format!("{mark}  {row}"));
+        }
+    }
+    rows
+}
+
 /// "2 minutes", as a person says it.
 pub fn spoken(time: Duration) -> String {
     let count = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
@@ -588,6 +600,35 @@ impl Ui {
         screen.tick();
     }
 
+    /// What to do or to know, a paragraph a line; `**words**` are bold.
+    pub fn tell(&self, text: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
+        shown(&text.replace("**", ""));
+        let room = screen.room().saturating_sub(3);
+        let mut lines: Vec<String> = text.lines().flat_map(|line| rich(line, FG, room)).map(|row| format!("{}  {row}", side(TRACK))).collect();
+        lines.push(side(TRACK));
+        let live = screen.live.take();
+        screen.settle(&lines);
+        screen.live = live;
+        screen.tick();
+    }
+
+    /// What the person does away from this computer, and a note under it.
+    pub fn steps(&self, title: &str, steps: &[String], note: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(&format!("{title}: {}. {note}", steps.join("; "))) };
+        shown(title);
+        let room = screen.room().saturating_sub(3);
+        let mut rows = vec![strong(TITLE, title)];
+        rows.extend(numbered(steps, room));
+        rows.extend(rich(note, SUB, room));
+        let mut lines: Vec<String> = rows.into_iter().map(|row| format!("{}  {row}", side(TRACK))).collect();
+        lines.push(side(TRACK));
+        let live = screen.live.take();
+        screen.settle(&lines);
+        screen.live = live;
+        screen.tick();
+    }
+
     /// The run's last line.
     pub fn end(&self, text: &str) {
         let Some(mut screen) = self.screen() else { return self.plain(text) };
@@ -698,7 +739,7 @@ impl Ui {
                         return Placed::Install;
                     }
                 }
-                Key::Char('r' | 'R') => {
+                Key::Char('r' | 'R') if place.resizable && place.now > 0 => {
                     screen.answered("Storage", &format!("Resize {}", place.os));
                     return Placed::Resize;
                 }
@@ -724,6 +765,17 @@ impl Ui {
         let mut ask = cliclack::password(strong(TITLE, title)).mask('•').validate(move |typed: &String| check(typed));
         let given = screen.term.on_stderr(|| ask.interact()).ok();
         shown(&format!("{title}: {}", if given.is_some() { "(hidden)" } else { "left" }));
+        given
+    }
+
+    /// A line of text, typed; as [`Ui::password`].
+    pub fn text(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
+        let mut screen = self.screen()?;
+        screen.settle(&[]);
+        term::forget_typed();
+        let mut ask = cliclack::input(strong(TITLE, title)).validate(move |typed: &String| check(typed));
+        let given: Option<String> = screen.term.on_stderr(|| ask.interact()).ok();
+        shown(&format!("{title}: {}", if given.is_some() { "(typed)" } else { "left" }));
         given
     }
 

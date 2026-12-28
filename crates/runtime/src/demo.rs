@@ -23,6 +23,12 @@ fn ipad() -> Device {
         _ => return device,
     };
     let (model, sequence) = crate::layout(product);
+    // ORCHARD_DEMO_KDFU=1: the iPhone 5 starts from its own iOS, as the real
+    // one does; =password: iOS wants its root password first.
+    let mut device = device;
+    if arm && std::env::var_os("ORCHARD_DEMO_KDFU").is_some() {
+        device.routes = Routes { kdfu: true, boot: vec![Start::Ibss], access: Vec::new() };
+    }
     Device { board: board.into(), name: name.into(), model, sequence, arm, ..device }
 }
 
@@ -171,6 +177,7 @@ fn env_disk(kind: &str) -> Option<Layout> {
     let room = std::env::var("ORCHARD_DEMO_ROOM").ok().and_then(|v| v.parse().ok()).unwrap_or(32u32);
     let part = |name: &str, gb: u32| Partition { name: name.into(), filesystem: "ext4".into(), gb };
     let boot = Partition { name: "BOOT".into(), filesystem: "FAT32".into(), gb: 1 };
+    let (total, room) = if arm() || std::env::var_os("ORCHARD_DEMO_SMALL").is_some() { (16, room.min(10)) } else { (128, room) };
     let (room, outside, replaces) = match kind {
         "fresh" => (room, vec![], None),
         "existing" => (room, vec![boot, part("Debian", room.saturating_sub(1))], Some(1)),
@@ -184,7 +191,7 @@ fn env_disk(kind: &str) -> Option<Layout> {
         replaces,
         boot: (!outside.is_empty()).then_some(0),
     });
-    Some(Layout { total_gb: 128, ipados_gb: 128 - room, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes, outside_bytes: gb(room), stays: vec![] })
+    Some(Layout { total_gb: total, ipados_gb: total - room, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes, outside_bytes: gb(room), stays: vec![] })
 }
 
 /// What the install system reports: empty space after a split, which asked
@@ -194,14 +201,21 @@ fn env_layout(omarchy_gb: u32) -> Layout {
     if let Some(disk) = std::env::var("ORCHARD_DEMO_ENV").ok().as_deref().and_then(env_disk) {
         return disk;
     }
+    let split = SPLIT.load(std::sync::atomic::Ordering::Relaxed);
+    let bytes = u64::from(omarchy_gb) * 1_000_000_000;
+    let goes = match split {
+        true => orchard_flow::Goes { bytes: bytes.saturating_sub(orchard_flow::BOOT_BYTES), replaces: None, boot: None },
+        // The earlier system goes; its boot partition is used on.
+        false => orchard_flow::Goes { bytes: bytes.saturating_sub(1_000_000_000), replaces: Some(1), boot: Some(0) },
+    };
     Layout {
         total_gb: 128,
         ipados_gb: 128 - omarchy_gb,
         ipados_used_gb: 41,
         ipados_floor_gb: 0,
         snapshot: None,
-        outside: if SPLIT.load(std::sync::atomic::Ordering::Relaxed) { Vec::new() } else { earlier_system(omarchy_gb) },
-        goes: None, outside_bytes: 0,
+        outside: if split { Vec::new() } else { earlier_system(omarchy_gb) },
+        goes: Some(goes), outside_bytes: 0,
         stays: vec![],
     }
 }
@@ -393,6 +407,11 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                     due.push((at(1.), Event::Detached { id: ipad().id }));
                     due.push((at(4.), attached(UsbMode::Normal)));
                     due.push((at(5.), Event::IpadosReady { layout: ipados_layout() }));
+                }
+                Effect::EnterKdfu { password: None, .. } if std::env::var("ORCHARD_DEMO_KDFU").as_deref() == Ok("password") => due.push((at(2.), Event::KdfuNeedsPassword)),
+                Effect::EnterKdfu { .. } => {
+                    due.push((at(3.), Event::Detached { id: ipad().id }));
+                    due.push((at(7.), attached(UsbMode::PwnedDfu)));
                 }
                 Effect::RefreshLayout => due.push((at(1.), Event::IpadosReady { layout: ipados_layout() })),
                 // Renamed: the iPad restarts into normal iPadOS; the round into

@@ -226,10 +226,9 @@ fn is_ours(p: &install_plan::Partition) -> bool {
 
 /// Where the plan puts the system ([`install_plan::choose`]): the least it
 /// needs doesn't change which place that is, only whether it is enough.
-/// None on a 32-bit device's LwVM disk, whose plan splits partitions too.
 fn goes(gpt: &Gpt) -> Option<orchard_flow::Goes> {
     if gpt.lwvm() {
-        return None;
+        return lwvm_goes(gpt);
     }
     let target = install_plan::choose(gpt, 0).ok()?;
     let at = |number: u64| gpt.partitions.iter().filter(|p| is_ours(p)).position(|p| p.number == number);
@@ -240,6 +239,28 @@ fn goes(gpt: &Gpt) -> Option<orchard_flow::Goes> {
             install_plan::Kind::Free => None,
         },
         boot: gpt.boot_partition().ok().flatten().and_then(|boot| at(boot.number)),
+    })
+}
+
+/// [`goes`] on a 32-bit device's LwVM disk: a Linux partition is replaced or
+/// free space taken, and every other partition stays. A new boot partition
+/// comes out of the system's own place, but for a replaced partition with a
+/// free run beside it that holds one.
+fn lwvm_goes(gpt: &Gpt) -> Option<orchard_flow::Goes> {
+    let target = install_plan::choose(gpt, 0).ok()?;
+    let sector = gpt.disk.sector;
+    let at = |number: u64| gpt.partitions.iter().filter(|p| is_ours(p)).position(|p| p.number == number);
+    let boot = gpt.partitions.iter().find(|p| p.kind.eq_ignore_ascii_case(XBOOTLDR) && p.attributes == 0);
+    let replaces = matches!(target.kind, install_plan::Kind::Replace(_));
+    let elsewhere = replaces && (gpt.disk.entries.unwrap_or(0) >= 8 || gpt.free.iter().any(|f| f.blocks * sector >= install_plan::LWVM_BOOT_BYTES));
+    let gives = if boot.is_some() || elsewhere { 0 } else { install_plan::LWVM_BOOT_BYTES };
+    Some(orchard_flow::Goes {
+        bytes: target.bytes(sector).saturating_sub(gives),
+        replaces: match &target.kind {
+            install_plan::Kind::Replace(part) => at(part.number),
+            install_plan::Kind::Free => None,
+        },
+        boot: boot.and_then(|boot| at(boot.number)),
     })
 }
 
@@ -1384,6 +1405,47 @@ impl std::fmt::Display for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 32-bit device's disk with Linux partitions of these kinds and GiB
+    /// after iOS's two.
+    fn lwvm_disk(ours: &[(&str, u64)], free: u64) -> Gpt {
+        let header = include_bytes!("../../boards/src/testdata-lwvm-shrunk.bin");
+        let known = orchard_formats::lwvm::parse(header, header, None).unwrap();
+        let kernel: Vec<Value> = known.partitions.iter().map(|p| json!({"number": p.number, "start": p.extents[0].physical / 512, "sectors": p.bytes / 512, "fs": null, "fs_uuid": null, "label": null})).collect();
+        let mut gpt = Gpt::from_inspect(&json!({
+            "disk": {"path": "/dev/applesftl0", "sector": 4096, "bytes": known.media_bytes, "table": "lwvm", "table_sha256": "t",
+                     "chunk_bytes": known.chunk_bytes, "header": header.iter().map(|b| format!("{b:02x}")).collect::<String>()},
+            "kernel": kernel,
+        }))
+        .unwrap();
+        let mut start = gpt.free[0].start;
+        for (kind, gb) in ours {
+            let last = gpt.partitions.last().unwrap().clone();
+            let blocks = (gb << 30) / 4096;
+            gpt.partitions.push(install_plan::Partition { number: last.number + 1, kind: (*kind).into(), attributes: 0, start, blocks, scattered: false, ..last });
+            start += blocks;
+        }
+        gpt.free[0].start = start;
+        gpt.free[0].blocks = (free << 30) / 4096;
+        gpt.free.retain(|f| f.blocks > 0);
+        gpt
+    }
+
+    #[test]
+    fn a_32_bit_disk_says_which_partition_goes() {
+        let boot = install_plan::LWVM_BOOT_BYTES;
+        // Only room: nothing is erased, and the boot partition comes out of it.
+        let layout = flow_layout(&lwvm_disk(&[], 6));
+        assert_eq!(layout.goes, Some(orchard_flow::Goes { bytes: (6 << 30) - boot, replaces: None, boot: None }));
+        assert!(layout.erased().is_empty());
+        // A system and its boot partition: that one goes, this one is used on.
+        let layout = flow_layout(&lwvm_disk(&[(install_plan::LINUX_DATA, 5), (XBOOTLDR, 1)], 0));
+        assert_eq!(layout.goes, Some(orchard_flow::Goes { bytes: 5 << 30, replaces: Some(0), boot: Some(1) }));
+        assert_eq!(layout.erased().len(), 1);
+        // One Linux partition over all of it gives a part to the new boot.
+        let layout = flow_layout(&lwvm_disk(&[(install_plan::LINUX_DATA, 6)], 0));
+        assert_eq!(layout.goes, Some(orchard_flow::Goes { bytes: (6 << 30) - boot, replaces: Some(0), boot: None }));
+    }
 
     #[test]
     fn the_plan_names_the_staged_kernel_package() {

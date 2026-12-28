@@ -79,6 +79,17 @@ fn fresh() -> Layout {
     Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] }
 }
 
+/// The list of what an install erases is what its plan erases.
+#[test]
+fn an_install_erases_only_what_it_replaces() {
+    let on = |replaces| Layout { goes: Some(Goes { bytes: 60_000_000_000, replaces, boot: Some(0) }), ..split_before() };
+    let names = |layout: &Layout| layout.erased().iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&on(Some(1))), ["omarchy-a"]);
+    assert!(names(&on(None)).is_empty());
+    // Taken in place, or not known: all of them.
+    assert_eq!(names(&split_before()), ["BOOT", "omarchy-a"]);
+}
+
 fn split_before() -> Layout {
     Layout {
         total_gb: 128,

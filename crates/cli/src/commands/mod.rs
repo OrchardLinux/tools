@@ -17,6 +17,7 @@ pub mod recovery;
 pub mod remote;
 pub mod resize;
 mod account_step;
+mod install_round;
 mod install_steps;
 mod prompts;
 mod dfu_steps;

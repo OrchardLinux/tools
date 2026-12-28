@@ -142,12 +142,13 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
                     erase_linux: args.erase_linux,
                     remove_snapshot: args.remove_snapshot,
                     adds: None,
+                    erases: None,
                 };
-                let Resized { board, os, changed } = ramdisk(&only, &wanted, &catalog, &ui, &found)?;
+                let Resized { board, os, ended } = ramdisk(&only, &wanted, &catalog, &ui, &found)?;
                 if ui.asks() {
                     ui.end(&format!("Your {} is restarting into {os}", orchard_flow::device_word()));
                 }
-                Ok(Step::Done(Started { board, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: !changed, said: ui.asks() }.into()))
+                Ok(Step::Done(Started { board, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: matches!(ended, Ended::Split(false)), said: ui.asks() }.into()))
             }
             route => Ok(Step::App(route.to_owned(), only)),
         }
@@ -294,7 +295,7 @@ fn left() -> Error {
 }
 
 /// A route's name in the question, and what `--access` takes.
-fn route_names(helper: orchard_flow::Helper) -> (&'static str, &'static str) {
+pub(super) fn route_names(helper: orchard_flow::Helper) -> (&'static str, &'static str) {
     use orchard_flow::Helper;
     match helper {
         Helper::Ramdisk => ("Ramdisk", "ramdisk"),
@@ -546,14 +547,24 @@ pub(super) struct Wanted<'a> {
     pub remove_snapshot: bool,
     /// The system an install puts into the space made.
     pub adds: Option<(&'a str, orchard_flow::Space)>,
+    /// Asks, where the system has no room beside the device's own, whether
+    /// that one is erased; what was named, where it was approved.
+    pub erases: Option<&'a dyn Fn(&orchard_flow::Layout) -> Option<Vec<String>>>,
+}
+
+/// How the storage step ended.
+pub(super) enum Ended {
+    /// Whether anything was done: not where the storage was so already.
+    Split(bool),
+    /// Nothing was: the device's own system is erased instead, as approved.
+    Erase(Vec<String>),
 }
 
 /// How the resize ended; the device restarts into its own system.
 pub(super) struct Resized {
     pub board: String,
     pub os: String,
-    /// Whether anything was done: not where the storage was so already.
-    pub changed: bool,
+    pub ended: Ended,
 }
 
 /// The device in the ramdisk, and the worker that talks to it there.
@@ -578,8 +589,8 @@ pub(super) fn ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &
     // written for an iPad (orchard_flow::for_device).
     orchard_flow::set_device_model(device.model);
     let os = system_of(found);
-    let changed = split(&there, wanted, ui, &os)?;
-    Ok(Resized { board, os, changed })
+    let ended = split(&there, wanted, ui, &os)?;
+    Ok(Resized { board, os, ended })
 }
 
 /// What it runs, as the list of devices said it (an old iPad has iOS).
@@ -705,8 +716,8 @@ fn worker_gone() -> Error {
 }
 
 /// The storage read, the size asked for and made, and the restart into
-/// `os`. Whether anything was done.
-pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result<bool> {
+/// `os`.
+pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result<Ended> {
     use orchard_flow::Event;
     use orchard_runtime::companion::Job;
     let There { jobs, heard, log, cancel } = there;
@@ -767,6 +778,12 @@ pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result
                 if let Some((name, space)) = &wanted.adds {
                     disk.adds = Some(Adds { name: (*name).to_owned(), needs: space.minimum_gb(), recommends: space.recommended_gb(), gets: orchard_flow::suggested_size(&layout, space) });
                     if !disk.has_room() {
+                        if let Some(named) = wanted.erases.and_then(|asks| asks(&layout)) {
+                            let (done, answered) = std::sync::mpsc::channel();
+                            send(Job::Restart(done))?;
+                            let _ = answered.recv_timeout(Duration::from_secs(20));
+                            return Ok(Ended::Erase(named));
+                        }
                         let spare = disk.total.saturating_sub(disk.least(disk.removable));
                         return Err(restart(Error::new(Code::Refused, format!("{name} needs {} GB, and {os} can spare {spare} GB", space.minimum_gb())).hint(named("Delete some apps or files on your iPad, then install again."))));
                     }
@@ -870,12 +887,12 @@ pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result
     let (done, answered) = std::sync::mpsc::channel();
     send(Job::Restart(done))?;
     let _ = answered.recv_timeout(Duration::from_secs(20));
-    Ok(changed)
+    Ok(Ended::Split(changed))
 }
 
 /// The resize with a scripted ramdisk, for the install's demo: the same
 /// screen and the same loop, and nothing on any device.
-pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<()> {
+pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<Ended> {
     use orchard_flow::Event;
     use orchard_runtime::companion::Job;
     let (jobs, asked) = std::sync::mpsc::channel();
@@ -908,7 +925,7 @@ pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<()> {
         }
     });
     let there = There { jobs, heard, log: std::path::PathBuf::new(), cancel: Box::new(|| Ok(true)) };
-    split(&there, wanted, ui, os).map(drop)
+    split(&there, wanted, ui, os)
 }
 
 /// Ctrl-C presses since [`guard_interrupt`]: the split's loop reads them.
@@ -921,7 +938,7 @@ pub(super) static INTERRUPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::
 /// for palera1n there. An iPhone 8 with a passcode set once and removed
 /// came back unharmed from both (2026-12-21); one with years of passcode
 /// use lost its iOS on the ramdisk's earlier direct start (2026-12-20).
-fn a11_passcode_question(now: Option<bool>, ui: &Ui) -> Result<()> {
+pub(super) fn a11_passcode_question(now: Option<bool>, ui: &Ui) -> Result<()> {
     if now == Some(true) {
         return Err(Error::new(Code::Refused, "this can't start on this iPhone while a passcode or Face ID / Touch ID is set").hint("turn it off in Settings (Face ID / Touch ID & Passcode); nothing was changed"));
     }
@@ -988,7 +1005,7 @@ fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, ui: 
 }
 
 /// The storage as the person sees and changes it.
-fn storage(layout: &orchard_flow::Layout, os: &str) -> Storage {
+pub(super) fn storage(layout: &orchard_flow::Layout, os: &str) -> Storage {
     let held = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
     Storage {
         total: layout.total_gb,

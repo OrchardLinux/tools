@@ -428,6 +428,10 @@ pub enum DemoInstall {
     Erase,
     /// The first start doesn't work
     Retry,
+    /// An iPhone 5: 32-bit, started from its own iOS
+    Phone32,
+    /// A Fire TV Stick: all of its storage
+    Firetv,
 }
 
 #[derive(Subcommand)]

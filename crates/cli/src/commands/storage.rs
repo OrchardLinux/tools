@@ -188,6 +188,8 @@ pub struct Place {
     pub others: Vec<(String, u32, bool)>,
     /// The bytes that stay free.
     pub free: u64,
+    /// Its own system can be resized from here.
+    pub resizable: bool,
     /// Its own system can be erased for the new one.
     pub erasable: bool,
 }
@@ -208,7 +210,7 @@ impl Place {
             layout.outside.iter().enumerate().filter(|(i, _)| goes.boot != Some(*i)).map(|(i, p)| (p.name.clone(), p.gb, goes.replaces == Some(i))).collect();
         let stay: u64 = others.iter().filter(|(.., erased)| !erased).map(|(_, gb, _)| u64::from(*gb) * GB).sum();
         let free = layout.outside_bytes.saturating_sub(goes.bytes + orchard_flow::BOOT_BYTES + stay);
-        Some(Place { total: layout.total_gb, os: os.to_owned(), now: layout.ipados_gb, name: name.to_owned(), bytes: goes.bytes, boot_new: goes.boot.is_none(), others, free, erasable: false })
+        Some(Place { total: layout.total_gb, os: os.to_owned(), now: layout.ipados_gb, name: name.to_owned(), bytes: goes.bytes, boot_new: goes.boot.is_none(), others, free, resizable: true, erasable: false })
     }
 
     /// What the install erases, as its question names it.
@@ -260,10 +262,10 @@ impl Place {
         lines.push(Pen::default().done());
         let left = room.saturating_sub(INDENT.len());
         // Named in full where there is room for it.
-        let keys = |os: &str| match (self.now > 0, self.erasable) {
-            (false, _) => "Enter install · Esc cancel".to_owned(),
-            (true, false) => format!("Enter install · r resize{os} · Esc cancel"),
-            (true, true) => format!("Enter install · r resize{os} · e erase{os} · Esc cancel"),
+        let keys = |os: &str| {
+            let resize = if self.now > 0 && self.resizable { format!(" · r resize{os}") } else { String::new() };
+            let erase = if self.now > 0 && self.erasable { format!(" · e erase{os}") } else { String::new() };
+            format!("Enter install{resize}{erase} · Esc cancel")
         };
         let full = keys(&format!(" {}", self.os));
         let keys = if super::term::text_width(&full) <= left { full } else { keys("") };

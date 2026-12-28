@@ -309,6 +309,16 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// What an install on the storage as it is erases: the partition the
+    /// system replaces, and no other. Where nothing says where it goes, or
+    /// the system takes its partitions in place (a Galaxy), all of them.
+    /// A split erases everything in `outside` instead.
+    pub fn erased(&self) -> Vec<&Partition> {
+        match &self.goes {
+            Some(goes) => goes.replaces.and_then(|i| self.outside.get(i)).into_iter().collect(),
+            None => self.outside.iter().collect(),
+        }
+    }
     /// What iPadOS keeps at least: what it uses, or more where APFS can't
     /// shrink that far.
     pub fn ipados_kept_gb(&self) -> u32 {
@@ -3499,7 +3509,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             if !layout.has_room(&ctx.space) {
                 return (S::NotPrepared { device, env: Some(layout) }, none());
             }
-            let effects = if layout.outside.is_empty() { vec![Effect::PrepareInstall] } else { none() };
+            let effects = if layout.erased().is_empty() { vec![Effect::PrepareInstall] } else { none() };
             (S::CreateAccount { device, account: Account::default(), env: Some(layout), erase_approved: false, slow: false }, effects)
         }
         (S::Found { device, mode: UsbMode::Install, .. }, event @ (E::Reconnected { .. } | E::AccountNeeded | E::InstallFinished { .. })) => match event {
@@ -3775,7 +3785,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             if !layout.has_room(&ctx.space) {
                 return (S::NotPrepared { device, env: Some(layout) }, none());
             }
-            if !layout.outside.is_empty() && !erase_approved {
+            if !layout.erased().is_empty() && !erase_approved {
                 // Nothing is written before the erase is approved, which is
                 // asked when the user presses Install (no interruption while
                 // typing).
@@ -3795,7 +3805,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // Install with partitions to erase: confirm first (a dialog over the form).
         // The whole device: its own system goes too, always asked (11.8f).
         (S::CreateAccount { device, account, env: Some(layout), erase_approved: false, .. }, E::Continue)
-            if account.valid() && (!layout.outside.is_empty() || target(&device, ctx.disk) == Target::WholeDevice) =>
+            if account.valid() && (!layout.erased().is_empty() || target(&device, ctx.disk) == Target::WholeDevice) =>
         {
             (S::ConfirmErase { device, account, layout, approved: false }, none())
         }

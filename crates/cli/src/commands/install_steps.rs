@@ -1,24 +1,25 @@
 //! `orchard install` for a person at the terminal, step by step in the look
-//! of `orchard resize` and on its parts: the device, the system, DFU mode,
-//! the account while the device starts, the storage, and the install. A
-//! script, --json and what these steps don't cover go through
+//! of `orchard resize` and on its parts: the device, the system, the way to
+//! where it starts from, the account while it starts, the storage, and the
+//! install. What the flags say is not asked. A script and --json go through
 //! [`super::install::install`]'s own loop.
 use super::account_step::{Ends, Form, Known};
 use super::device_step::{brief, choose_or, Found};
 use super::install::{self, Exit, InstallArgs};
-use super::prompts::{spoken, Key, Placed, Ui, LEFT};
+use super::install_round::{self as round, Goal, Made, Round, Turn};
+use super::prompts::{numbered, spoken, Key, Placed, Ui, LEFT};
 use super::storage::{all_of, Place};
-use super::{dfu_steps, resize};
+use super::{dfu_steps, resize, samsung};
 use crate::args::{DemoDfu, DemoInstall, DeviceArgs, Global};
 use orchard_boards::catalog::Catalog;
 use orchard_cache::{Code, Error, Result};
-use orchard_flow::{for_device, Account, App, Channel, Device, Event, Flow, Layout, Link, Options, Space, State, UsbMode};
-use orchard_runtime::driver::{self, Running};
+use orchard_flow::{for_device, Account, App, Channel, Device, Event, Flow, Helper, Layout, Link, Model, Options, OsVersion, Space, State, Version};
+use orchard_runtime::disk_file::DiskFile;
+use orchard_runtime::driver;
 use orchard_runtime::release::{Platform, Receipt, Release};
 use orchard_usb::{Mode, System};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,32 +43,24 @@ pub struct Given {
     pub tools: Option<(bool, Receipt)>,
 }
 
-pub enum Outcome {
-    Ended(ExitCode),
-    /// These steps are not for this device: the installer's own loop goes on,
-    /// with the steps into download mode where they were asked for.
-    Elsewhere { download: bool },
-}
-
-/// Whether these steps cover what the command line asks for.
-pub fn takes(args: &InstallArgs) -> bool {
-    args.disk.is_none() && args.split.is_none() && !args.yes && !args.remove_snapshot && args.access_route().is_none() && args.ios.is_none() && args.apple_id.is_none() && !args.kdfu.given()
-}
-
-pub fn run(global: &Global, args: &InstallArgs, given: &Given) -> Outcome {
+pub fn run(global: &Global, args: &InstallArgs, given: &Given) -> ExitCode {
     let ui = Ui::logged("orchard install", false, args.log.as_deref());
     resize::end_on_interrupt();
-    let ended = steps(&ui, global, args, given);
-    match ended {
-        Ok(None) => Outcome::Ended(ExitCode::SUCCESS),
-        Ok(Some(download)) => Outcome::Elsewhere { download },
+    match steps(&ui, global, args, given) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if e.message != SAID {
                 ui.failed(&e);
             }
-            Outcome::Ended(ExitCode::from(exit_of(&e) as u8))
+            ExitCode::from(exit_of(&e) as u8)
         }
     }
+}
+
+/// A run that ends before its first step.
+pub fn refused(args: &InstallArgs, e: Error) -> ExitCode {
+    Ui::logged("orchard install", false, args.log.as_deref()).failed(&e);
+    ExitCode::from(if orchard_build::was_interrupted() { Exit::Interrupted } else { exit_of(&e) } as u8)
 }
 
 fn exit_of(e: &Error) -> Exit {
@@ -82,14 +75,14 @@ fn exit_of(e: &Error) -> Exit {
     }
 }
 
-fn left() -> Error {
+pub(super) fn left() -> Error {
     Error::new(Code::Refused, LEFT)
 }
 
 /// The device the run is for.
-struct Unit {
+pub(super) struct Unit {
     /// Its own system: "iOS".
-    os: String,
+    pub os: String,
     /// None until DFU mode says which one it is.
     device: Option<Device>,
     /// The flags, kept to this device's place on USB.
@@ -97,6 +90,11 @@ struct Unit {
     found: Option<Found>,
     /// The install system runs on it already.
     installing: bool,
+    /// The installer's driver takes it on from where it is: no steps into
+    /// DFU mode before it.
+    enters: bool,
+    /// The board whose steps into download mode come first.
+    download: Option<String>,
     /// Its Touch ID calibration is lost with its own system.
     touch_id: bool,
 }
@@ -108,26 +106,54 @@ impl Unit {
 
     /// TEXT, written for an iPad, for this device: the flow of a new start
     /// doesn't know yet which it is.
-    fn says(&self, text: &str) -> String {
+    pub(super) fn says(&self, text: &str) -> String {
         match &self.device {
             Some(device) => orchard_flow::for_model(device.model, text),
             None => for_device(text).to_owned(),
         }
     }
+
+    pub(super) fn version(&self) -> Option<OsVersion> {
+        self.device.as_ref().map(|device| device.os)
+    }
+
+    fn arm(&self) -> bool {
+        self.device.as_ref().is_some_and(|device| device.arm)
+    }
+
+    /// One of Apple's, whose own system stays beside the new one.
+    fn apple(&self) -> bool {
+        self.device.as_ref().is_none_or(|device| !device.whole_device && !orchard_flow::replaces_data(device.model))
+    }
 }
 
-/// The whole run. Some: not for this device (whether download mode was
-/// asked for).
-fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<Option<bool>> {
+/// Whether the driver takes `device`, found in `mode`, on by itself.
+fn enters(device: &Device, mode: Mode, kloader: bool) -> bool {
+    device.whole_device || orchard_flow::replaces_data(device.model) || device.routes.needs_pwned() || (device.routes.kdfu && (kloader || mode != Mode::Normal))
+}
+
+/// What comes next on the storage.
+#[derive(Clone, PartialEq, Eq)]
+enum Next {
+    /// The install system, and the storage as it is there.
+    Install,
+    /// Room is made first.
+    Room,
+    /// The device's own system goes, approved as named.
+    Erase(Vec<String>),
+}
+
+/// The whole run.
+fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<()> {
     if args.demo.is_some() && !cfg!(debug_assertions) {
         return Err(Error::new(Code::Unsupported, "the demo is only in development builds"));
     }
+    args.kdfu.apply().map_err(|why| Error::new(Code::InvalidInput, why))?;
+    // --split is the consent to resize iOS on the 32-bit boards too.
+    orchard_runtime::kloader::set_shrink_allowed(args.split.is_some());
     let mut unit = match args.demo {
         Some(case) => pretend_unit(ui, global, case),
-        None => match unit(ui, global, args.wait)? {
-            Ok(unit) => unit,
-            Err(download) => return Ok(Some(download)),
-        },
+        None => unit(ui, global, args)?,
     };
     if let Some(device) = &unit.device {
         orchard_flow::set_device_model(device.model);
@@ -135,7 +161,7 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
     let system = system(ui, global, args, given, unit.device.as_ref().map(|d| d.arm))?;
     let start = Start { global: unit.global.clone(), args, given, system };
     ui.now("Reading the release");
-    let executor = driver::executor_for(&start.options(), &start.listed(global)?)?;
+    let executor = driver::executor_for(&start.options(None), &start.listed(global)?)?;
     let release = executor.release()?;
     orchard_flow::set_system_name(&release.name);
     if !given.asks_system {
@@ -151,46 +177,59 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
     let ahead = Ahead::start(args.demo.is_none().then(|| (executor.clone(), release.root.clone())));
 
     let space = Space::of(release.minimum_bytes, release.recommended_bytes);
-    let mut account: Option<(Account, String)> = None;
+    let known = || Known {
+        user: release.account_user.clone().unwrap_or_else(|| "user".into()),
+        password: given.password.clone(),
+        wants_pin: release.account_pin,
+        pin: given.pin.clone(),
+        ssh: if args.ssh { Some(true) } else if args.no_ssh { Some(false) } else { None },
+    };
+    let mut account: Option<Account> = None;
     // The room was made by this run: nothing is left to ask.
     let mut made_room = false;
     let mut first_try = true;
     let mut way = Way::Asked;
+    let asks_room = args.split.is_some() || args.access_route().is_some();
+    let mut next = if asks_room && unit.apple() && !unit.arm() && !unit.installing { Next::Room } else { Next::Install };
     loop {
+        if next == Next::Room {
+            let (made, restarts) = make_room(ui, &mut unit, &start, (&release.name, space), way)?;
+            next = match made {
+                Made::Erase(named) => Next::Erase(named),
+                _ => Next::Install,
+            };
+            unit.installing = false;
+            (made_room, way) = (next == Next::Install, if restarts { Way::Restarting } else { Way::Asked });
+        }
         match args.demo {
+            _ if unit.installing || unit.enters => {}
             Some(case) => pretend_dfu(ui, &unit, case, way)?,
-            None if unit.installing => {}
             None => drop(resize::reach_dfu(&unit.global, args.wait, ui)?),
         }
         ahead.stop();
-        let mut round = Round::begin(&start, &space, args.demo.filter(|case| *case == DemoInstall::Retry && std::mem::take(&mut first_try)).is_some())?;
+        let mut round = Round::begin(&start, &space, Goal::Install, unit.version(), args.demo.filter(|case| *case == DemoInstall::Retry && std::mem::take(&mut first_try)).is_some())?;
+        round.download = unit.download.clone();
         ui.now(&unit.says("Starting your iPad"));
-        // An install system that runs already may be past the account.
-        let mut turn = if unit.installing { round.wait(ui)? } else { Turn::Waits };
+        // What the person has to do for the start comes before the account.
+        round.sets_out(ui)?;
+        let mut turn = round.turn();
         if account.is_none() && !matches!(turn, Turn::Writes | Turn::Done) {
-            let known = Known {
-                user: release.account_user.clone().unwrap_or_else(|| "user".into()),
-                password: given.password.clone(),
-                wants_pin: release.account_pin,
-                pin: given.pin.clone(),
-                ssh: if args.ssh { Some(true) } else if args.no_ssh { Some(false) } else { None },
-            };
-            account = Some(ask_account(ui, known, &mut round, &unit)?);
+            account = Some(ask_account(ui, known(), &mut round, &unit)?);
             ui.now(&unit.says("Starting your iPad"));
-        }
-        if matches!(turn, Turn::Waits) {
+            turn = round.wait(ui)?;
+        } else if matches!(turn, Turn::Waits) {
             turn = round.wait(ui)?;
         }
         if let Some(device) = round.flow.as_ref().and_then(|flow| flow.state.device()) {
-            // Named only in DFU mode, or a board other steps are for.
-            if device.arm || device.whole_device {
-                return Ok(Some(false));
-            }
-            if args.demo.is_none() && unit.device.is_none() {
+            if args.demo.is_none() && unit.device.as_ref().is_none_or(|known| known.board != device.board) {
+                // Named only once it started.
                 fits_board(&release, &round.handle.executor.release_for(&device.board)?, device, given)?;
             }
-            unit.touch_id |= Catalog::open(&unit.global.data_dir()?).is_ok_and(|catalog| calibrated(&catalog, device));
+            unit.touch_id |= args.demo.is_none() && Catalog::open(&unit.global.data_dir()?).is_ok_and(|catalog| calibrated(&catalog, device));
             unit.device = Some(Device { os: unit.device.as_ref().map_or(device.os, |known| known.os), ..device.clone() });
+            if unit.found.is_none() && args.demo.is_none() {
+                unit.os = orchard_flow::model_os(device.model).to_owned();
+            }
         }
         let layout = match turn {
             Turn::Waits => unreachable!("waited for"),
@@ -198,7 +237,8 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
                 if let Some(why) = why {
                     ui.say(&why);
                 }
-                let ways = [("Try again".to_owned(), "DFU mode once more".to_owned()), ("Leave".to_owned(), String::new())];
+                let hint = if unit.enters { "" } else { "DFU mode once more" };
+                let ways = [("Try again".to_owned(), hint.to_owned()), ("Leave".to_owned(), String::new())];
                 if ui.choose(&unit.says("Starting your iPad didn't work"), &ways) != Some(0) {
                     return Err(left());
                 }
@@ -209,56 +249,116 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
             Turn::Writes | Turn::Done => None,
             Turn::Ready(layout) => Some(layout),
         };
+        let mut approved = None;
         if let Some(layout) = layout {
-            // An empty one: the plan is on the device from an earlier run.
-            let planned = layout.total_gb == 0;
-            let erasable = round.flow.as_ref().is_some_and(Flow::whole_ipad_from_here);
-            let place = Place::of(&layout, &unit.os, &release.name).filter(|_| layout.goes_in(&space)).map(|place| Place { erasable, ..place });
-            let resize = loop {
-                let placed = match &place {
-                    _ if planned => Placed::Install,
-                    Some(place) if made_room && place.erased().is_empty() => {
-                        ui.answered("Storage", &place.answer());
-                        Placed::Install
-                    }
-                    Some(place) => ui.place(place),
-                    None => no_room(ui, &unit, &release.name, space.minimum_gb(), erasable),
-                };
-                match placed {
-                    Placed::Install => break false,
-                    Placed::Resize => break true,
-                    Placed::Leave => return Err(leave(ui, &unit)),
-                    // Not approved: back to the storage.
-                    Placed::Erase if !ui.erases_all(&all_of(&layout, &unit.os), &erase_notes(&unit)) => {}
-                    Placed::Erase => {
-                        ui.now("Reading the storage");
-                        let whole = round.erase(ui)?;
-                        let Some(place) = Place::of(&whole, &unit.os, &release.name) else {
-                            return Err(Error::new(Code::Unsupported, format!("{} needs {} GB, and this storage has {} GB", release.name, space.minimum_gb(), whole.total_gb)));
-                        };
-                        ui.answered("Storage", &place.answer());
-                        break false;
-                    }
+            approved = Some(match placed(ui, &unit, args, &mut round, &layout, (&release.name, space), made_room, &next)? {
+                Some(layout) => layout,
+                None => {
+                    drop(round);
+                    next = Next::Room;
+                    way = Way::Buttons;
+                    continue;
                 }
-            };
-            if resize {
-                drop(round);
-                make_room(ui, &unit, args, (&release.name, space))?;
-                unit.installing = false;
-                (made_room, way) = (true, Way::Restarting);
-                continue;
-            }
-            let (account, _) = account.as_ref().expect("asked above");
-            round.install(account);
+            });
+            round.install(account.as_ref().expect("asked above"));
         }
-        return finish(ui, round, &release, account.as_ref().map(|(account, _)| account), args.demo.is_some()).map(|()| None);
+        return finish(ui, &unit, args, round, &release, account.as_ref(), approved);
     }
 }
 
+/// Where the system goes on the storage the install system read, and the
+/// approval of what that erases: the storage as approved. None: room is made
+/// first.
+#[allow(clippy::too_many_arguments)]
+fn placed(ui: &Ui, unit: &Unit, args: &InstallArgs, round: &mut Round, layout: &Layout, (name, space): (&str, Space), made_room: bool, next: &Next) -> Result<Option<Layout>> {
+    // A disk file, or an empty one: the plan is on the device from an
+    // earlier run.
+    if args.disk.is_some() || layout.total_gb == 0 {
+        return Ok(Some(layout.clone()));
+    }
+    if !unit.apple() {
+        let device = unit.device.as_ref().expect("known by now");
+        let (things, note) = match device.whole_device {
+            true => (vec![format!("{} ({} GB)", unit.os, layout.total_gb)], orchard_flow::whole_device_body(device, name)),
+            false => (layout.outside.iter().map(|p| format!("{} ({} GB)", p.name, p.gb)).collect(), orchard_flow::erases_text().to_owned()),
+        };
+        return match args.yes || ui.erases_all(&things, &[note]) {
+            true => {
+                if args.yes {
+                    ui.answered("Erases", &things.join(", "));
+                }
+                Ok(Some(layout.clone()))
+            }
+            false => Err(leave(ui, unit)),
+        };
+    }
+    let resizable = !unit.arm() && !args.no_split;
+    let erasable = !args.no_split && round.flow.as_ref().is_some_and(Flow::whole_ipad_from_here);
+    let place = Place::of(layout, &unit.os, name).filter(|_| layout.goes_in(&space)).map(|place| Place { resizable, erasable, ..place });
+    if let Next::Erase(named) = next {
+        let all = all_of(layout, &unit.os);
+        if erasable && same(named, &all) {
+            return erased(ui, unit, round, (name, space)).map(Some);
+        }
+        ui.warn("The storage isn't as it was when you approved it. Nothing was erased yet.");
+    }
+    loop {
+        let placed = match &place {
+            Some(place) if args.yes || ((made_room || args.no_split) && place.erased().is_empty()) => {
+                ui.answered("Storage", &place.answer());
+                Placed::Install
+            }
+            Some(place) => ui.place(place),
+            None if !resizable && !erasable => {
+                let (title, body) = orchard_flow::no_room_text(Some(layout), &space, name, unit.arm());
+                return Err(Error::new(Code::Refused, title).hint(for_device(&body)));
+            }
+            None => no_room(ui, unit, name, space.minimum_gb(), resizable, erasable),
+        };
+        match placed {
+            Placed::Install => return Ok(Some(layout.clone())),
+            Placed::Resize => return Ok(None),
+            Placed::Leave => return Err(leave(ui, unit)),
+            // Not approved: back to the storage.
+            Placed::Erase if !ui.erases_all(&all_of(layout, &unit.os), &erase_notes(unit)) => {}
+            Placed::Erase => return erased(ui, unit, round, (name, space)).map(Some),
+        }
+    }
+}
+
+/// Erases the device's own system, approved before, and says where the new
+/// one goes then.
+fn erased(ui: &Ui, unit: &Unit, round: &mut Round, (name, space): (&str, Space)) -> Result<Layout> {
+    ui.now("Reading the storage");
+    let whole = round.erase(ui)?;
+    let Some(place) = Place::of(&whole, &unit.os, name) else {
+        return Err(Error::new(Code::Unsupported, format!("{name} needs {} GB, and this storage has {} GB", space.minimum_gb(), whole.total_gb)));
+    };
+    ui.answered("Storage", &place.answer());
+    Ok(whole)
+}
+
+/// Whether `now` is what was approved as `named`: the same things, each
+/// within a GB of its size, or approved without one.
+fn same(named: &[String], now: &[String]) -> bool {
+    let read = |thing: &str| {
+        let size = thing.rsplit_once(" (").and_then(|(name, rest)| Some((name.to_owned(), rest.split(' ').next()?.parse::<u32>().ok()?)));
+        size.map_or_else(|| (thing.split(',').next().unwrap_or(thing).to_owned(), None), |(name, gb)| (name, Some(gb)))
+    };
+    named.len() == now.len()
+        && named.iter().zip(now).all(|(a, b)| {
+            let (a, b) = (read(a), read(b));
+            a.0 == b.0 && a.1.zip(b.1).is_none_or(|(a, b)| a.abs_diff(b) <= 1)
+        })
+}
+
 /// No place beside the device's own system: what can be done about it.
-fn no_room(ui: &Ui, unit: &Unit, name: &str, needs: u32, erasable: bool) -> Placed {
+fn no_room(ui: &Ui, unit: &Unit, name: &str, needs: u32, resizable: bool, erasable: bool) -> Placed {
     let title = format!("{name} needs {needs} GB beside {}", unit.os);
-    let mut ways = vec![(format!("Resize {}, your apps and data stay", unit.os), Placed::Resize)];
+    let mut ways = Vec::new();
+    if resizable {
+        ways.push((format!("Resize {}, your apps and data stay", unit.os), Placed::Resize));
+    }
     if erasable {
         ways.push((format!("Erase {}", unit.os), Placed::Erase));
     }
@@ -277,7 +377,7 @@ fn erase_notes(unit: &Unit) -> Vec<String> {
     let (os, word) = (&unit.os, unit.word());
     let mut notes = vec![
         format!("**Back up your {word} first.** To get {os} back, restore it with Finder or Apple Devices."),
-        format!("From then on your {word} starts with a computer: orchard launch."),
+        format!("From then on your {word} only starts with a computer: orchard launch."),
     ];
     if unit.touch_id {
         notes.push(format!("Touch ID in Linux needs this {word}'s **FSCl.bin**. Save it from {os} first: only restoring {os} brings it back."));
@@ -292,9 +392,8 @@ fn has_calibration(chip: &str, model: orchard_flow::Model) -> bool {
     matches!(chip, "A8" | "A9" | "A10") && matches!(model, orchard_flow::Model::IpadHome | orchard_flow::Model::IphoneHome)
 }
 
-/// The connected device; Err: one these steps are not for, and whether the
-/// steps into download mode were asked for.
-fn unit(ui: &Ui, global: &Global, wait: u64) -> Result<std::result::Result<Unit, bool>> {
+/// The connected device, or the one the person is about to connect.
+fn unit(ui: &Ui, global: &Global, args: &InstallArgs) -> Result<Unit> {
     let catalog = Catalog::open(&global.data_dir()?)?;
     // One that waits in m1n1's proxy goes back to its own system first.
     if let Some(usb) = install::running_ours(global).filter(|usb| usb.mode == Mode::M1n1) {
@@ -302,27 +401,110 @@ fn unit(ui: &Ui, global: &Global, wait: u64) -> Result<std::result::Result<Unit,
         orchard_runtime::launcher::restart_at(&usb);
         install::wait_gone(&usb.location, Mode::M1n1, Duration::from_secs(15));
     }
-    let stick = orchard_runtime::download_boards(&catalog).first().map(|d| brief(&d.name).to_owned());
-    let Some(found) = choose_or(global, &catalog, wait, ui, Some(stick.as_deref().unwrap_or("another device")))? else {
-        return Ok(Err(stick.is_some() && !orchard_usb::list().unwrap_or_default().iter().any(|d| !orchard_usb::apple_device(d))));
-    };
-    if found.device.as_ref().is_some_and(|d| d.arm || d.whole_device || d.routes.kdfu) {
-        return Ok(Err(false));
+    let sticks = orchard_runtime::download_boards(&catalog);
+    let named = global.device.board.as_deref().and_then(|board| catalog.board(board).ok());
+    // A board USB shows only in its download mode, named and not there yet.
+    if let Some(stick) = named.as_ref().and_then(|board| sticks.iter().find(|stick| stick.board == board.name)).filter(|_| elsewhere(global).is_none()) {
+        return Ok(downloads(ui, global, stick));
     }
+    let galaxy = named.as_ref().is_some_and(|board| board.maker == "samsung");
+    if galaxy && elsewhere(global).is_none() {
+        into_samsung_download(ui, global)?;
+    }
+    let offered = sticks.first().map(|d| brief(&d.name).to_owned());
+    let found = match elsewhere(global) {
+        Some(_) => None,
+        None => choose_or(global, &catalog, args.wait, ui, Some(offered.as_deref().unwrap_or("another device")))?,
+    };
+    let Some(found) = found else {
+        return match (elsewhere(global), sticks.first()) {
+            (Some(usb), _) => not_apples(ui, global, &catalog, args, usb),
+            (None, Some(stick)) => Ok(downloads(ui, global, stick)),
+            (None, None) => Err(Error::new(Code::NoDevice, "no device is connected").hint("Connect it by USB and run this again.")),
+        };
+    };
     if let Some(device) = &found.device {
         orchard_flow::set_device_model(device.model);
     }
+    let enters = found.device.as_ref().is_some_and(|device| enters(device, found.usb.mode, !args.kdfu.no_kloader));
     let mut only = global.clone();
-    only.device = DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
+    only.device = match (enters, found.ios.as_ref().and_then(|ios| ios.ecid.clone()).or_else(|| found.usb.identity.ecid.clone())) {
+        // It can come back at another port: known by itself, where it said so.
+        (true, Some(ecid)) => DeviceArgs { ecid: Some(ecid), ..Default::default() },
+        (true, None) => global.device.clone(),
+        (false, _) => DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() },
+    };
     let touch_id = found.device.as_ref().is_some_and(|device| calibrated(&catalog, device));
-    Ok(Ok(Unit {
+    Ok(Unit {
         touch_id,
+        enters,
+        download: None,
         os: resize::system_of(&found),
         device: found.device.clone(),
         global: only,
         installing: found.usb.mode == Mode::Linux && found.usb.system == Some(System::Install),
         found: Some(found),
-    }))
+    })
+}
+
+/// The device that is none of Apple's, of those the flags leave.
+fn elsewhere(global: &Global) -> Option<orchard_usb::Device> {
+    let selector = orchard_device::select::Selector { board: None, ..global.selector(None) };
+    orchard_usb::list().unwrap_or_default().into_iter().find(|d| matches!(d.mode, Mode::Brom | Mode::Preloader | Mode::Fastboot | Mode::SamsungDownload) && selector.matches(d))
+}
+
+/// A unit whose steps into download mode come first.
+fn downloads(ui: &Ui, global: &Global, stick: &Device) -> Unit {
+    orchard_flow::set_device_model(stick.model);
+    ui.answered("Device", brief(&stick.name));
+    Unit { os: orchard_flow::model_os(stick.model).to_owned(), device: Some(stick.clone()), global: global.clone(), found: None, installing: false, enters: true, download: Some(stick.board.clone()), touch_id: false }
+}
+
+/// A Fire TV Stick in its boot ROM's download mode, or a Galaxy: one in
+/// Samsung's download mode gets its loader first, as approved.
+fn not_apples(ui: &Ui, global: &Global, catalog: &Catalog, args: &InstallArgs, usb: orchard_usb::Device) -> Result<Unit> {
+    let mut device = None;
+    if usb.mode == Mode::SamsungDownload {
+        orchard_flow::set_device_model(Model::Galaxy);
+        let phone = samsung::download_phone(global)?.ok_or_else(|| Error::new(Code::NoDevice, "the phone left download mode"))?;
+        let board = samsung::board_for(catalog, global.device.board.as_deref())?;
+        let loader = samsung::loader(catalog, &board)?;
+        ui.answered("Device", brief(&board.display_name));
+        let (_, body) = samsung::changes(loader, &board);
+        if !args.yes && !ui.erases_all(&["Android's kernel".to_owned()], &[body]) {
+            return Err(left());
+        }
+        let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+        let say = |text: &str| ui.say(text);
+        ui.now(&format!("Fetching {}", loader.name()));
+        let image = samsung::image(global, catalog, &store, &board, None, &say)?;
+        ui.now(&format!("Putting {} on the phone, hold Volume Down if it doesn't restart into fastboot", loader.name()));
+        samsung::put(loader, &image, &phone, &say)?;
+        ui.done(&format!("{} is on the phone", loader.name()));
+        device = Some(orchard_runtime::describe(catalog, &board, ""));
+    } else if let Some(seen) = orchard_runtime::identify(catalog, &usb) {
+        orchard_flow::set_device_model(seen.device.model);
+        ui.answered("Device", brief(&seen.device.name));
+        device = Some(seen.device).filter(|device| !device.board.is_empty());
+    }
+    let os = device.as_ref().map_or_else(orchard_flow::device_os, |device| orchard_flow::model_os(device.model)).to_owned();
+    Ok(Unit { os, device, global: global.clone(), found: None, installing: false, enters: true, download: None, touch_id: false })
+}
+
+/// The steps into Samsung's download mode, until a phone is there.
+fn into_samsung_download(ui: &Ui, global: &Global) -> Result<()> {
+    const TITLE: &str = "Put your Galaxy in download mode";
+    let steps = samsung::steps();
+    super::term::forget_typed();
+    ui.step(TITLE, |room| numbered(&steps, room));
+    while elsewhere(global).is_none() {
+        if ui.key(Duration::from_millis(250)) == Key::Leave {
+            ui.step_over(TITLE, None);
+            return Err(left());
+        }
+    }
+    ui.step_over(TITLE, Some("Ready"));
+    Ok(())
 }
 
 fn calibrated(catalog: &Catalog, device: &Device) -> bool {
@@ -380,17 +562,17 @@ fn system(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given, arm: Opti
 }
 
 /// What every start of the installer's driver in this run begins with.
-struct Start<'a> {
+pub(super) struct Start<'a> {
     global: Global,
-    args: &'a InstallArgs,
+    pub args: &'a InstallArgs,
     given: &'a Given,
     system: Option<(String, Option<Channel>)>,
 }
 
 impl Start<'_> {
-    fn options(&self) -> driver::Options {
+    pub fn options(&self, disk: Option<DiskFile>) -> driver::Options {
         let (args, given) = (self.args, self.given);
-        install::driver_options(App::Installer, &self.global, Some(given.index.clone()), self.system.clone(), args.boot_route(), args.busy_cpu, args.m1n1.as_deref(), given.platform.clone(), given.tools.clone(), None, given.options.clone())
+        install::driver_options(App::Installer, &self.global, Some(given.index.clone()), self.system.clone(), args.boot_route(), args.busy_cpu, args.m1n1.as_deref(), given.platform.clone(), given.tools.clone(), disk, given.options.clone())
     }
 
     /// orchard's list, where the system is one of it.
@@ -432,191 +614,12 @@ impl Ahead {
     }
 }
 
-/// How far a start got.
-enum Turn {
-    Waits,
-    /// The install system runs and read this storage.
-    Ready(Layout),
-    /// It writes, or finishes, an install begun before.
-    Writes,
-    Done,
-    /// The start didn't work, and why.
-    Failed(Option<String>),
-}
-
-/// The installer's driver from DFU mode to the installed system.
-struct Round {
-    handle: Running,
-    flows: Receiver<Flow>,
-    flow: Option<Flow>,
-    /// The mode a Found was answered for: once each.
-    answered: Option<UsbMode>,
-    said_access: bool,
-    others: usize,
-    stalled: bool,
-    /// The demo's start that doesn't work.
-    fails: bool,
-    since: Instant,
-}
-
-impl Round {
-    fn begin(start: &Start, space: &Space, fails: bool) -> Result<Round> {
-        let demo = start.args.demo.is_some();
-        let (handle, flows) = install::start_with(start.options(), demo).map_err(|e| Error::new(Code::Io, format!("the installer couldn't start: {e}")))?;
-        let handle = Running(handle);
-        let _ = handle.events.send(Event::Space(*space));
-        let args = start.args;
-        if let Some(options) = install::flow_options(None, args.boot_route(), &args.tool, args.orchard.as_ref(), args.busy_cpu, true).map_err(|why| Error::new(Code::Unsupported, why))? {
-            let _ = handle.events.send(Event::SetOptions(options));
-        }
-        Ok(Round { handle, flows, flow: None, answered: None, said_access: false, others: 0, stalled: false, fails, since: Instant::now() })
-    }
-
-    fn send(&self, event: Event) {
-        let _ = self.handle.events.send(event);
-    }
-
-    /// The next change within `wait`; false: none came.
-    fn step(&mut self, ui: Option<&Ui>, wait: Duration) -> Result<bool> {
-        let flow = match self.flows.recv_timeout(wait) {
-            Ok(flow) => flow,
-            Err(RecvTimeoutError::Timeout) => return Ok(false),
-            Err(RecvTimeoutError::Disconnected) => return Err(Error::new(Code::Io, "the installer stopped")),
-        };
-        if let Some((said, why, exit, _)) = install::failed_asset(&flow) {
-            let code = if matches!(exit, Exit::Network) { Code::Network } else { Code::Io };
-            return Err(Error::new(code, said).hint(why));
-        }
-        if let Some(refusal) = &flow.lock_refused {
-            let (said, hint) = refusal.split_once('\n').unwrap_or((refusal, ""));
-            let error = Error::new(Code::Locked, said);
-            return Err(if hint.is_empty() { error } else { error.hint(hint) });
-        }
-        match &flow.state {
-            State::Unsupported { device, not_for } => {
-                return Err(match not_for {
-                    Some(not_for) => Error::new(Code::Unsupported, format!("{} isn't available for the {}", not_for.system, brief(&device.name))).hint(not_for.why.clone()),
-                    None => Error::new(Code::Unsupported, format!("{} isn't supported yet", brief(&device.name))),
-                });
-            }
-            State::UsbAccessNeeded if !self.said_access => {
-                if let Some(ui) = ui {
-                    self.said_access = true;
-                    ui.warn("This computer needs to allow USB access for the device. Approving it asks for your password.");
-                    self.send(Event::Continue);
-                }
-            }
-            State::Found { mode, .. } if !flow.refusing() && self.answered != Some(*mode) => {
-                self.answered = Some(*mode);
-                match mode {
-                    // The install's worker opens it by itself.
-                    UsbMode::Install => {}
-                    UsbMode::PwnedDfu | UsbMode::M1n1 => self.send(Event::Continue),
-                    _ => {
-                        self.send(Event::Skip);
-                        self.send(Event::ConfirmSkip);
-                    }
-                }
-            }
-            _ => {}
-        }
-        // The tool that starts it takes any device: only one may be there.
-        let others = if flow.refusing() { flow.others.len() } else { 0 };
-        if let Some(ui) = ui.filter(|_| others != self.others) {
-            if others > 0 {
-                let names: Vec<String> = flow.others.iter().map(|other| format!("{} · {}", other.name, other.mode)).collect();
-                ui.warn(&format!("{}\n{}", orchard_flow::SEVERAL_TITLE, names.join("\n")));
-                ui.now("Unplug the ones you don't want to install on");
-            } else {
-                ui.now(for_device("Starting your iPad"));
-            }
-            self.others = others;
-        }
-        if let Some(ui) = ui.filter(|_| flow.boot_stalled != self.stalled) {
-            self.stalled = flow.boot_stalled;
-            if self.stalled {
-                ui.warn(for_device("Unplug the cable at your iPad and plug it back in."));
-            }
-        }
-        self.flow = Some(flow);
-        Ok(true)
-    }
-
-    fn turn(&self) -> Turn {
-        let Some(flow) = &self.flow else { return Turn::Waits };
-        if self.fails && self.since.elapsed() > Duration::from_secs(3) {
-            return Turn::Failed(None);
-        }
-        match &flow.state {
-            State::CreateAccount { env: Some(layout), .. } | State::ConfirmErase { layout, .. } | State::NotPrepared { env: Some(layout), .. } => Turn::Ready(layout.clone()),
-            State::Installing { .. } => Turn::Writes,
-            State::Starting { .. } => Turn::Done,
-            State::DfuAgain { .. } => Turn::Failed(flow.start_problem.clone()),
-            State::NotPrepared { .. } => Turn::Failed(None),
-            State::InstallFailed { .. } => Turn::Writes,
-            _ => Turn::Waits,
-        }
-    }
-
-    /// Until the start got somewhere.
-    fn wait(&mut self, ui: &Ui) -> Result<Turn> {
-        let mut told = false;
-        loop {
-            match self.turn() {
-                Turn::Waits => {}
-                turn => return Ok(turn),
-            }
-            self.step(Some(ui), Duration::from_millis(100))?;
-            // macOS holds a new accessory back without a word here.
-            if cfg!(target_os = "macos") && !told && self.since.elapsed() > Duration::from_secs(45) {
-                told = true;
-                ui.warn("If your Mac asks to allow an accessory, click **Allow**.");
-            }
-        }
-    }
-
-    /// The device's own system goes too, as approved: the disk as the
-    /// install system then reads it.
-    fn erase(&mut self, ui: &Ui) -> Result<Layout> {
-        for event in [Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::UseWholeIpad] {
-            self.send(event);
-        }
-        let asked = Instant::now();
-        while !self.flow.as_ref().is_some_and(|flow| flow.whole_ipad) {
-            if asked.elapsed() > Duration::from_secs(10) {
-                return Err(Error::new(Code::Timeout, "the install system didn't take the whole storage").hint("Nothing was changed. Run the install again."));
-            }
-            self.step(Some(ui), Duration::from_millis(100))?;
-        }
-        match self.wait(ui)? {
-            Turn::Ready(layout) if layout.ipados_gb == 0 => Ok(layout),
-            _ => {
-                let flow = self.flow.as_ref();
-                let why = flow.and_then(|flow| flow.install_problem.clone().or(flow.start_problem.clone())).unwrap_or_else(|| "the install system stopped".into());
-                Err(Error::new(Code::Io, why).hint("Nothing was changed. Run the install again."))
-            }
-        }
-    }
-
-    /// The storage and what goes were approved: writes the system.
-    fn install(&self, account: &Account) {
-        self.send(Event::EditAccount(account.clone()));
-        self.send(Event::Continue);
-        // Partitions after the device's own system: the flow wants the word
-        // for them, which the storage step has.
-        if self.flow.as_ref().is_some_and(|flow| matches!(&flow.state, State::CreateAccount { env: Some(layout), erase_approved: false, .. } if !layout.outside.is_empty())) {
-            self.send(Event::Approve(true));
-            self.send(Event::Continue);
-        }
-    }
-}
-
 /// The account, typed while the device starts.
-fn ask_account(ui: &Ui, known: Known, round: &mut Round, unit: &Unit) -> Result<(Account, String)> {
+fn ask_account(ui: &Ui, known: Known, round: &mut Round, unit: &Unit) -> Result<Account> {
     let mut form = Form::new(known);
     if form.answered() {
         ui.answered("Account", &form.answer());
-        return Ok((form.account(), form.answer()));
+        return Ok(form.account());
     }
     super::term::forget_typed();
     let mut redraw = true;
@@ -636,7 +639,7 @@ fn ask_account(ui: &Ui, known: Known, round: &mut Round, unit: &Unit) -> Result<
         match form.press(key) {
             Some(Ends::Done) => {
                 ui.step_over("Account", Some(&form.answer()));
-                return Ok((form.account(), form.answer()));
+                return Ok(form.account());
             }
             Some(Ends::Left) if !form.begun() || ui.leaves(LEAVE, "Leave") => {
                 ui.step_over("Account", None);
@@ -677,37 +680,141 @@ fn leave(ui: &Ui, unit: &Unit) -> Error {
     Error::new(Code::Refused, SAID)
 }
 
-/// Makes the room with the resize's own code; the device restarts into its
-/// own system after it.
-fn make_room(ui: &Ui, unit: &Unit, args: &InstallArgs, adds: (&str, Space)) -> Result<()> {
-    let wanted = resize::Wanted { files: args.ramdisk_files.as_deref(), pongo: args.pongo.clone(), wait: args.wait, timeout: 300, adds: Some(adds), ..Default::default() };
+/// The way to make room: the one named, else the first that fits.
+fn helper_for(ui: &Ui, unit: &Unit, args: &InstallArgs, device: &Device) -> Result<Helper> {
     if args.demo.is_some() {
-        dfu_steps::pretend_buttons(ui, &unit.global, unit.device.as_ref().expect("the demo's"))?;
-        resize::pretend(ui, &wanted, &unit.os)?;
-    } else {
-        let device = unit.device.as_ref().ok_or_else(|| Error::new(Code::NoDevice, "which device it is isn't known"))?;
-        if !resize::route_choices(device).contains(&orchard_flow::Helper::Ramdisk) {
-            return Err(Error::new(Code::Unsupported, format!("{} on this {} is resized by an app", unit.os, orchard_flow::device_word())).hint("Run orchard resize, then install again."));
-        }
-        let first = unit.found.as_ref().ok_or_else(|| Error::new(Code::NoDevice, "the device isn't known"))?;
-        // Its passcode and version as its own system said them.
-        let found = Found { usb: first.usb.clone(), device: Some(device.clone()), ios: first.ios.clone(), ramdisk: None };
-        let catalog = Catalog::open(&unit.global.data_dir()?)?;
-        resize::ramdisk(&unit.global, &wanted, &catalog, ui, &found)?;
-        // Ctrl-C ends the run again.
-        ui.now(&format!("Restarting into {}", unit.os));
-        install::wait_gone(&first.usb.location, Mode::Normal, Duration::from_secs(30));
+        return Ok(args.access_route().and_then(install::access_helper).unwrap_or(Helper::Ramdisk));
     }
-    resize::end_on_interrupt();
-    Ok(())
+    let mut choices = resize::route_choices(device);
+    if let Some(helper) = args.access_route().and_then(install::access_helper) {
+        if choices.contains(&helper) {
+            return Ok(helper);
+        }
+        let name = resize::route_names(helper).0;
+        if helper == Helper::Ramdisk {
+            return Err(Error::new(Code::Unsupported, format!("the ramdisk doesn't start on the {}", brief(&device.name))));
+        }
+        ui.warn(&format!("{name} doesn't work on this {} with its {}, so another way is taken.", unit.word(), unit.os));
+    }
+    // An app is put on a running iOS only.
+    if unit.found.as_ref().is_none_or(|found| found.ios.is_none()) && choices.iter().any(|helper| !helper.is_app()) {
+        choices.retain(|helper| !helper.is_app());
+    }
+    choices.first().copied().ok_or_else(|| Error::new(Code::Unsupported, format!("nothing resizes this {} with the {} it runs", brief(&device.name), unit.os)))
 }
 
-/// The system written, started, and how to get to it.
-fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account>, demo: bool) -> Result<()> {
-    let name = &release.name;
+/// Makes the room, by the ramdisk or by an app on the device; it restarts
+/// into its own system after it, or (false) runs it already.
+fn make_room(ui: &Ui, unit: &mut Unit, start: &Start, (name, space): (&str, Space), way: Way) -> Result<(Made, bool)> {
+    let args = start.args;
+    let size = args.split.flatten();
+    if let Some(gb) = size.filter(|gb| *gb < space.minimum_gb()) {
+        return Err(Error::new(Code::InvalidInput, format!("{name} needs {} GB, not {gb}", space.minimum_gb())).hint("Nothing was changed."));
+    }
+    // Which one it is, where only DFU mode says it.
+    if unit.device.is_none() {
+        let usb = resize::reach_dfu(&unit.global, args.wait, ui)?;
+        let catalog = Catalog::open(&unit.global.data_dir()?)?;
+        let seen = orchard_runtime::identify(&catalog, &usb).filter(|seen| !seen.device.board.is_empty()).ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
+        orchard_flow::set_device_model(seen.device.model);
+        unit.device = Some(seen.device);
+    }
+    let device = unit.device.clone().expect("known by now");
+    let helper = helper_for(ui, unit, args, &device)?;
+    // Everything on it can go instead, where it starts without its own.
+    let whole = orchard_flow::rules::whole_ipad(&device) && !args.no_split;
+    let erases = |layout: &Layout| -> Option<Vec<String>> {
+        let things = all_of(layout, &unit.os);
+        let ways = [format!("Erase {}", unit.os), "Leave".to_owned()];
+        let names: Vec<&str> = ways.iter().map(String::as_str).collect();
+        loop {
+            let title = format!("{name} needs {} GB, more than {} can spare", space.minimum_gb(), unit.os);
+            if !whole || ui.offer(&title, &names) != Some(0) {
+                return None;
+            }
+            if ui.erases_all(&things, &erase_notes(unit)) {
+                return Some(things);
+            }
+        }
+    };
+    if helper != Helper::Ramdisk {
+        return by_app(ui, unit, start, helper, (name, space), way, &erases).map(|made| (made, false));
+    }
+    let wanted = resize::Wanted {
+        files: args.ramdisk_files.as_deref(),
+        pongo: args.pongo.clone(),
+        wait: args.wait,
+        timeout: 300,
+        size,
+        erase_linux: args.yes,
+        remove_snapshot: args.remove_snapshot || (args.yes && size.is_some()),
+        adds: Some((name, space)),
+        erases: Some(&erases),
+    };
+    let ended = if let Some(case) = args.demo {
+        pretend_dfu(ui, unit, case, way)?;
+        resize::pretend(ui, &wanted, &unit.os)?
+    } else {
+        // Its passcode and version as its own system said them; one started
+        // from DFU mode by hand has only what that says.
+        let first = unit.found.as_ref();
+        let usb = first.map(|found| found.usb.clone()).or_else(|| orchard_usb::list().ok()?.into_iter().find(|d| unit.global.selector(None).matches(d)));
+        let usb = usb.ok_or_else(|| Error::new(Code::NoDevice, "the device isn't connected"))?;
+        let location = usb.location.clone();
+        let found = Found { usb, device: Some(device), ios: first.and_then(|found| found.ios.clone()), ramdisk: None };
+        let catalog = Catalog::open(&unit.global.data_dir()?)?;
+        let ended = resize::ramdisk(&unit.global, &wanted, &catalog, ui, &found)?.ended;
+        ui.now(&format!("Restarting into {}", unit.os));
+        install::wait_gone(&location, Mode::Normal, Duration::from_secs(30));
+        ended
+    };
+    // Ctrl-C ends the run again.
+    resize::end_on_interrupt();
+    Ok((match ended {
+        resize::Ended::Split(_) => Made::Room,
+        resize::Ended::Erase(named) => Made::Erase(named),
+    }, true))
+}
+
+/// As [`make_room`], by `helper` in the device's own system.
+fn by_app(ui: &Ui, unit: &Unit, start: &Start, helper: Helper, (name, space): (&str, Space), mut way: Way, erases: &dyn Fn(&Layout) -> Option<Vec<String>>) -> Result<Made> {
+    let args = start.args;
+    let device = unit.device.as_ref().expect("known by now");
+    if helper == Helper::Palera1n && device.a11 && args.demo.is_none() {
+        resize::a11_passcode_question(device.passcode, ui)?;
+    }
+    let wants = round::Room { name, space, size: args.split.flatten(), yes: args.yes, remove_snapshot: args.remove_snapshot || args.yes };
+    loop {
+        match args.demo {
+            Some(_) if helper.is_app() => std::env::remove_var("ORCHARD_DEMO_MODE"),
+            Some(case) => pretend_dfu(ui, unit, case, way)?,
+            // Started from its own system, not from DFU mode.
+            None if helper.is_app() => {}
+            None => drop(resize::reach_dfu(&unit.global, args.wait, ui)?),
+        }
+        match round::by_app(ui, start, unit, helper, &wants, erases)? {
+            Made::Again(why) => {
+                way = Way::Buttons;
+                if let Some(why) = why {
+                    ui.say(&why);
+                    let ways = [("Try again".to_owned(), "DFU mode once more".to_owned()), ("Leave".to_owned(), String::new())];
+                    if ui.choose(&format!("Starting {} didn't work", unit.os), &ways) != Some(0) {
+                        return Err(left());
+                    }
+                }
+            }
+            made => return Ok(made),
+        }
+    }
+}
+
+/// The system written, started, and how to get to it. `approved`: the
+/// storage as it was when what goes was approved.
+fn finish(ui: &Ui, unit: &Unit, args: &InstallArgs, mut round: Round, release: &Release, account: Option<&Account>, approved: Option<Layout>) -> Result<()> {
+    let (name, demo) = (&release.name, args.demo.is_some());
     let writing = format!("Installing {name}");
     let mut since: Option<Instant> = None;
-    let (mut lost, mut warned) = (false, false);
+    let (mut lost, mut warned, mut confirmed) = (false, false, false);
     resize::guard_interrupt();
     loop {
         match resize::INTERRUPTS.load(Ordering::SeqCst) {
@@ -725,22 +832,42 @@ fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account
             ui.percent(said, orchard_runtime::exec::fetch_percent(*asset).into());
         }
         match &flow.state {
+            // Said on the storage step already, for this storage and no other.
+            State::ConfirmErase { layout, .. } if !confirmed => {
+                if approved.as_ref() != Some(layout) {
+                    return Err(Error::new(Code::DeviceChanged, "the storage changed after you approved it").hint("Nothing was written. Run the install again."));
+                }
+                confirmed = true;
+                round.send(Event::Approve(true));
+                round.send(Event::Continue);
+            }
             State::Installing { percent, streamed, link, .. } => {
-                since.get_or_insert_with(Instant::now);
                 let gone = matches!(link, Link::Lost);
                 if gone && !lost {
                     ui.warn(for_device("The connection to your iPad dropped. Plug the cable back in, it goes on where it was."));
                 }
                 lost = gone;
-                if *streamed {
+                if let Some(percent) = flow.backup {
+                    ui.percent(&format!("Backing up the {}", flow.state.device().map_or("device", |d| orchard_flow::whole_word(d.model))), percent.into());
+                } else if *streamed {
                     ui.now(&format!("Finishing {name}"));
                 } else if fetching.is_none() {
+                    since.get_or_insert_with(Instant::now);
                     ui.percent(&writing, (*percent).into());
                 }
             }
             State::InstallFailed { .. } => {
                 let why = flow.install_problem.clone().unwrap_or_else(|| "the install system stopped".into());
-                return Err(Error::new(Code::Io, format!("{name} couldn't be installed: {why}")).hint(flow.install_failed_text()));
+                let failed = Error::new(Code::Io, format!("{name} couldn't be installed: {why}"));
+                // An iPhone 5 goes back to its iOS by itself.
+                if let Some(phone) = install::returning_iphone(&flow.state) {
+                    resize::end_on_interrupt();
+                    ui.now("Waiting for it to start iOS");
+                    let back = round.back_in_ios(&phone.id, Some(Duration::from_secs(if args.wait == 0 { 300 } else { args.wait })));
+                    let now = if back { "It runs iOS again." } else { "It hasn't started iOS yet: hold the Home and power buttons until the Apple logo appears." };
+                    return Err(failed.hint(format!("{} {now}", install::PARTLY_WRITTEN)));
+                }
+                return Err(failed.hint(flow.install_failed_text()));
             }
             State::Starting { .. } => break,
             State::DfuAgain { .. } | State::NotPrepared { .. } => return Err(Error::new(Code::DeviceChanged, for_device("your iPad left the install system")).hint("Run the install again.")),
@@ -753,6 +880,16 @@ fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account
         Some(since) => format!("Installed {name} in {}", spoken(since.elapsed())),
         None => format!("Installed {name}"),
     });
+    let model = unit.device.as_ref().map(|device| device.model);
+    // Its storage is a file here, served until the system lets it go.
+    if let Some(path) = round.flow.as_ref().and_then(|flow| flow.disk_file.clone()) {
+        return serve(ui, name, &path);
+    }
+    // One that starts by itself where it belongs has nothing to wait for.
+    if let Some(line) = model.and_then(orchard_flow::after_install) {
+        ui.end(line);
+        return Ok(());
+    }
     // The system says when it is up, where its release has it do so.
     let wait = orchard_runtime::ready::listen();
     if release.ready.is_some() && !wait.is_zero() {
@@ -779,10 +916,37 @@ fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account
         ui.answered("Sign in", &orchard_flow::ssh_command(&account.username, alias.as_deref()));
     }
     let erased = round.flow.as_ref().is_some_and(|flow| flow.whole_ipad);
-    ui.end(&match erased {
-        true => format!("{} Start it with orchard launch", for_device(orchard_flow::RESTART_WITHOUT_IPADOS)),
-        false => "After a restart, start it with orchard launch".to_owned(),
+    ui.end(&match model.and_then(|model| orchard_flow::starts_by_itself(model, name)) {
+        Some(line) => line,
+        None if erased => format!("{} Start it with orchard launch", for_device(orchard_flow::RESTART_WITHOUT_IPADOS)),
+        None => "After a restart, start it with orchard launch".to_owned(),
     });
+    Ok(())
+}
+
+/// A system installed into a disk file runs from it: served until it shuts
+/// down.
+fn serve(ui: &Ui, name: &str, path: &str) -> Result<()> {
+    ui.answered("Disk file", path);
+    let _awake = orchard_runtime::disk_file::Awake::hold("Serving a running system's disk (orchard install --disk)");
+    ui.now(&format!("{name} runs from this computer, keep this open until it shuts down"));
+    resize::guard_interrupt();
+    let mut warned = false;
+    while orchard_runtime::disk_file::serving() {
+        match resize::INTERRUPTS.load(Ordering::SeqCst) {
+            0 => {}
+            1 | 2 if !warned => {
+                warned = true;
+                ui.warn(&format!("Shut {name} down first. Ctrl-C twice more stops anyway, like pulling the power."));
+            }
+            1 | 2 => {}
+            _ => return Err(Error::new(Code::Refused, format!("{name} lost its disk while it ran"))),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    resize::end_on_interrupt();
+    ui.done(&format!("{name} shut down"));
+    ui.end("Start it again with orchard launch --disk");
     Ok(())
 }
 
@@ -797,24 +961,38 @@ enum Way {
 }
 
 fn pretend_unit(ui: &Ui, global: &Global, case: DemoInstall) -> Unit {
-    let device = orchard_runtime::demo::device();
+    let set = |name: &str, value: &str| std::env::set_var(name, value);
+    match case {
+        DemoInstall::Phone32 => {
+            set("ORCHARD_DEMO_DEVICE", "n42");
+            set("ORCHARD_DEMO_KDFU", "1");
+        }
+        DemoInstall::Firetv => set("ORCHARD_DEMO_DEVICE", "firetv"),
+        _ => {}
+    }
+    let mut device = orchard_runtime::demo::device();
+    if !device.arm {
+        device.os = OsVersion::Exact(Version(16, 5, 0));
+    }
     orchard_flow::set_device_model(device.model);
     let name = brief(&device.name).to_owned();
-    let os = orchard_flow::device_os().to_owned();
-    ui.now("Connect your iPhone or iPad by USB");
+    let os = orchard_flow::model_os(device.model).to_owned();
+    let version = if device.arm { "10.3.4" } else { "16.5" };
+    let stick = device.whole_device;
+    ui.now(&if stick { "Connect your iPhone or iPad by USB (f: Fire TV Stick)".to_owned() } else { "Connect your iPhone or iPad by USB".to_owned() });
     std::thread::sleep(Duration::from_millis(900));
-    let runs = if case == DemoInstall::Existing { "Debian".to_owned() } else { format!("{os} 16.5") };
-    ui.answered("Device", &format!("{name} · {runs}"));
-    std::env::set_var(
+    let runs = if case == DemoInstall::Existing { "Debian".to_owned() } else { format!("{os} {version}") };
+    ui.answered("Device", &if stick { name } else { format!("{name} · {runs}") });
+    set(
         "ORCHARD_DEMO_ENV",
         match case {
-            DemoInstall::Fresh | DemoInstall::Retry => "fresh",
+            DemoInstall::Fresh | DemoInstall::Retry | DemoInstall::Phone32 | DemoInstall::Firetv => "fresh",
             DemoInstall::Existing => "existing",
             DemoInstall::Several => "several",
             DemoInstall::Shrink | DemoInstall::Erase => "full",
         },
     );
-    Unit { os, device: Some(device), global: global.clone(), found: None, installing: false, touch_id: true }
+    Unit { os, touch_id: !device.arm, installing: false, enters: enters(&device, Mode::Normal, true), download: stick.then(|| device.board.clone()), device: Some(device), global: global.clone(), found: None }
 }
 
 fn pretend_dfu(ui: &Ui, unit: &Unit, case: DemoInstall, way: Way) -> Result<()> {
@@ -838,25 +1016,40 @@ fn pretend_dfu(ui: &Ui, unit: &Unit, case: DemoInstall, way: Way) -> Result<()> 
 mod tests {
     use super::*;
 
-    #[derive(clap::Parser)]
-    struct Line {
-        #[command(flatten)]
-        args: InstallArgs,
-    }
-
-    fn args(line: &[&str]) -> InstallArgs {
-        use clap::Parser;
-        Line::try_parse_from(std::iter::once(&"install").chain(line)).unwrap_or_else(|e| panic!("{e}")).args
+    fn device(board: &str) -> Device {
+        Device { board: board.into(), ..orchard_runtime::demo::device() }
     }
 
     #[test]
-    fn what_scripts_and_special_installs_give_keeps_the_old_way() {
-        for line in [&["debian"][..], &[], &["debian", "--no-split"], &["debian", "--ssh"], &["--demo=shrink"], &["debian", "--boot", "ibss"]] {
-            assert!(takes(&args(line)), "{line:?}");
-        }
-        for line in [&["debian", "--split", "20"][..], &["debian", "--disk"], &["debian", "--yes"], &["debian", "--access", "ramdisk"], &["debian", "--no-kloader"], &["debian", "--remove-snapshot"]] {
-            assert!(!takes(&args(line)), "{line:?}");
-        }
+    fn the_driver_takes_on_what_needs_no_buttons() {
+        use orchard_flow::Start::{Ibss, Palera1n};
+        let mut tablet = device("j71b");
+        tablet.routes.boot = vec![Ibss, Palera1n];
+        assert!(!enters(&tablet, Mode::Normal, true));
+        // An iPhone 5 goes to kDFU from its own iOS, unless that is off.
+        let mut phone = device("n42");
+        (phone.arm, phone.routes.kdfu, phone.routes.boot) = (true, true, vec![Ibss]);
+        assert!(enters(&phone, Mode::Normal, true) && enters(&phone, Mode::Dfu, false));
+        // The person's usbliter8 board takes an A12.
+        let mut newer = device("j171");
+        newer.routes.boot = vec![Ibss];
+        assert!(enters(&newer, Mode::Normal, true));
+        let stick = Device { whole_device: true, model: Model::FireTvStick, ..device("tank") };
+        let galaxy = Device { model: Model::Galaxy, ..device("a3") };
+        assert!(enters(&stick, Mode::Brom, true) && enters(&galaxy, Mode::Fastboot, true));
+    }
+
+    #[test]
+    fn an_approval_holds_for_the_same_things_only() {
+        let list = |things: &[&str]| things.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        let read = list(&["iOS (60 GB), your apps and data", "Debian (31 GB)"]);
+        assert!(same(&read, &read));
+        assert!(same(&list(&["iOS (61 GB), your apps and data", "Debian (31 GB)"]), &read));
+        assert!(!same(&list(&["iOS (64 GB), your apps and data", "Debian (31 GB)"]), &read));
+        // Approved before anything read it: only iOS itself was named.
+        assert!(same(&list(&["iOS, your apps and data"]), &read[..1]));
+        assert!(!same(&list(&["iOS, your apps and data"]), &read));
+        assert!(!same(&list(&["iOS (60 GB), your apps and data", "Fedora (31 GB)"]), &read));
     }
 
     #[test]
