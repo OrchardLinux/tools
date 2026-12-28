@@ -217,8 +217,8 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
         observer.system(found);
     }
     let handle = Handle { events: tx.clone(), executor, launcher: None };
-    let (app, one_app, system, wait_for_start) = (options.app, options.one_app, options.system.clone(), options.flow_options.wait_for_start);
-    std::thread::spawn(move || crate::demo::run(app, one_app, system, wait_for_start, observer, rx, tx));
+    let (app, one_app, system, given) = (options.app, options.one_app, options.system.clone(), options.flow_options.clone());
+    std::thread::spawn(move || crate::demo::run(app, one_app, system, given, observer, rx, tx));
     Ok(handle)
 }
 

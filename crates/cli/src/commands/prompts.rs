@@ -68,11 +68,19 @@ impl Theme for Look {
     fn warning_symbol(&self) -> String {
         ink(YELLOW, "▲")
     }
+    fn format_footer_with_message(&self, state: &ThemeState, message: &str) -> String {
+        match state {
+            ThemeState::Submit | ThemeState::Cancel => format!("{}\n", side(TRACK)),
+            _ => format!("{}\n", self.bar_color(state).apply_to(format!("└  {message}").trim_end())),
+        }
+    }
     fn format_select_item(&self, state: &ThemeState, selected: bool, label: &str, hint: &str) -> String {
         let bar = self.bar_color(state).apply_to("│");
         match state {
-            ThemeState::Submit | ThemeState::Cancel if !selected => String::new(),
-            ThemeState::Submit | ThemeState::Cancel => format!("{bar}  {}\n", ink(SUB, label.trim_end().trim_end_matches(RECOMMENDED))),
+            // Left: the title says so alone.
+            ThemeState::Submit if !selected => String::new(),
+            ThemeState::Cancel => String::new(),
+            ThemeState::Submit => format!("{bar}  {}\n", ink(SUB, label.trim_end().trim_end_matches(RECOMMENDED))),
             _ => format!("{bar}  {} {}   {}\n", self.radio_symbol(state, selected), ink(if selected { TITLE } else { SUB }, label), ink(MUTED, hint)),
         }
     }
@@ -243,7 +251,7 @@ impl Ui {
         }
     }
 
-    fn on(mut term: Term, title: &str) -> Ui {
+    pub(super) fn on(mut term: Term, title: &str) -> Ui {
         for set in [console::set_colors_enabled, console::set_colors_enabled_stderr, console::set_true_colors_enabled, console::set_true_colors_enabled_stderr] {
             set(term.coloured());
         }

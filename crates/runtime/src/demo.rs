@@ -237,9 +237,9 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
 }
 
 /// Runs the flow against the script until the receiver closes.
-/// `wait_for_start`: the command line's demo asks for Enter before each
+/// `given`: the run's options; wait_for_start (the command line's) asks for Enter before each
 /// restart into recovery mode, as its real runs do.
-pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
+pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow::Options, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
     // Events due at a time, in order.
     let mut due: Vec<(Instant, Event)> = Vec::new();
     let at = |secs: f32| Instant::now() + Duration::from_secs_f32(secs);
@@ -247,7 +247,8 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
     // The terminal's system, as the driver gives it.
     let named = system.as_deref().filter(|_| !one_app).and_then(|id| crate::distributions::find(&systems, id)).map(|d| vec![d.system.clone()]).unwrap_or_default();
     let mut flow = Flow { one_app, only_system: system, systems: named, download_boards: download_boards(), ..Flow::new() };
-    flow.options.wait_for_start = wait_for_start;
+    flow.options.wait_for_start = given.wait_for_start;
+    flow.options.stop_in_dfu = given.stop_in_dfu;
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.

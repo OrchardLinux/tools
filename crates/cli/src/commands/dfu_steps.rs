@@ -124,7 +124,7 @@ pub fn reach(ui: &Ui, global: &Global) -> Result<()> {
     if cfg!(target_os = "macos") {
         ui.warn(for_device("If your Mac asks to update or restore your iPad, click **Cancel**."));
     }
-    guided(ui, global, running)
+    guided(ui, global, running, false)
 }
 
 /// Which way, asked where there are two: a device that runs its system and
@@ -216,10 +216,10 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence) -> Result<()> {
 }
 
 /// Through recovery mode: the flow restarts the device, twice, and says
-/// which row is lit.
-fn guided(ui: &Ui, global: &Global, mut ask: bool) -> Result<()> {
+/// which row is lit. `demo`: with the scripted stand-in for a device.
+fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, ..Default::default() };
-    let (handle, flows) = install::start(App::Launcher, global, None, None, None, false, None, None, None, None, false, options).map_err(|e| Error::new(Code::Io, format!("couldn't look for the device: {e}")))?;
+    let (handle, flows) = install::start(App::Launcher, global, None, None, None, false, None, None, None, None, demo, options).map_err(|e| Error::new(Code::Io, format!("couldn't look for the device: {e}")))?;
     let send = |event: Event| {
         let _ = handle.events.send(event);
     };
@@ -344,7 +344,7 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool) -> Result<()> {
                 if flow.enter_problem.is_some() && orchard_flow::device_locks() && !std::mem::replace(&mut locked, true) {
                     ui.warn(for_device("Unlock your iPad and tap **Trust**."));
                 }
-                if seen.is_some_and(orchard_flow::rules::user_restarts) && !std::mem::replace(&mut stuck, true) {
+                if *seen != Some(UsbMode::Installed) && seen.is_some_and(orchard_flow::rules::user_restarts) && !std::mem::replace(&mut stuck, true) {
                     ui.warn(&restart_it(sequence));
                 }
                 if *awaits_start && !std::mem::replace(&mut started, true) {
@@ -380,6 +380,20 @@ pub fn shown_for_a_look(ui: &Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole way with the scripted device (ORCHARD_DEMO_RECOVERY=again:
+    /// the first try fails), to go through in a terminal: `cargo test -p
+    /// orchard-cli --lib the_way_there -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "draws on the terminal and waits for keys"]
+    fn the_way_there() {
+        use clap::Parser;
+        let global = crate::args::Cli::try_parse_from(["orchard", "resize"]).ok().unwrap().global;
+        let log = std::env::var_os("LOG").map(std::path::PathBuf::from);
+        let ui = Ui::on(term::Term::new(log.as_deref()), "orchard resize");
+        let ended = guided(&ui, &global, true, true).map_err(|e| e.message);
+        ui.end(&format!("{ended:?}"));
+    }
 
     fn plain(rows: Vec<String>) -> Vec<String> {
         rows.iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect()
