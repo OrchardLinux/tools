@@ -1,7 +1,8 @@
 //! `resize`: gets Resize APFS, the app that resizes iPadOS, onto the device
 //! and running, by an access route. The person does the rest in the app.
 use super::prompts::{spoken, Ui, LEFT, RECOMMENDED};
-use super::storage::Storage;
+use super::split_bar::Chosen;
+use super::storage::{Marked, Storage};
 use crate::args::Global;
 use crate::output::{self, Output, Report};
 use orchard_boards::catalog::Catalog;
@@ -813,32 +814,44 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
                 if let (Some(_), true) = (held.filter(|gb| *gb < disk.least(false)), ui.asks()) {
                     ui.warn(&format!("{os} needs {} GB without its snapshot too: choose its size again.", disk.least(false)));
                 }
-                let (gb, removing) = match (held.filter(|gb| *gb >= disk.least(false) || !ui.asks()), args.size) {
-                    (Some(gb), _) => (gb, false),
-                    (None, Some(free)) => {
-                        let most = disk.total.saturating_sub(if args.remove_snapshot { 0 } else { kept });
-                        if free > most {
-                            return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
+                let held = held.filter(|gb| *gb >= disk.least(false) || !ui.asks());
+                // Esc at the question what goes comes back here, with the
+                // size as it was chosen.
+                let mut back: Option<Marked> = None;
+                let (gb, removing, going) = loop {
+                    let (gb, removing) = match (held, args.size) {
+                        _ if back.is_some() => match ui.storage(&disk, back.take()) {
+                            Some(at) => (at.size.gb, at.removing),
+                            None => return Err(restart(left())),
+                        },
+                        (Some(gb), _) => (gb, false),
+                        (None, Some(free)) => {
+                            let most = disk.total.saturating_sub(if args.remove_snapshot { 0 } else { kept });
+                            if free > most {
+                                return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
+                            }
+                            (disk.total - free, args.remove_snapshot && disk.snapshot && disk.removable)
                         }
-                        (disk.total - free, args.remove_snapshot && disk.snapshot && disk.removable)
+                        (None, None) if ui.asks() => match ui.storage(&disk, None) {
+                            Some(at) => (at.size.gb, at.removing),
+                            None => return Err(restart(left())),
+                        },
+                        (None, None) => return Err(restart(Error::new(Code::InvalidInput, format!("give the GB to free after {os} with --size: nothing was changed")))),
+                    };
+                    // What a resize takes away is approved first, once for all
+                    // of it; the flags approve it for scripts.
+                    let going = disk.erased(removing);
+                    let news = going.iter().filter(|thing| !gone.contains(thing)).count() > 0;
+                    let flagged = (args.erase_linux || disk.parts.is_empty()) && (args.remove_snapshot || !removing);
+                    if news && !flagged && !ui.erases(&going) {
+                        if ui.asks() {
+                            back = Some(Marked { size: Chosen { gb, ..Default::default() }, removing, once: None });
+                            continue;
+                        }
+                        return Err(restart(Error::new(Code::Refused, format!("{} would be erased: nothing was changed", going.join(", "))).hint("--erase-linux allows it")));
                     }
-                    (None, None) if ui.asks() => match ui.storage(&disk) {
-                        Some(marked) => marked,
-                        None => return Err(restart(left())),
-                    },
-                    (None, None) => return Err(restart(Error::new(Code::InvalidInput, format!("give the GB to free after {os} with --size: nothing was changed")))),
+                    break (gb, removing, going);
                 };
-                // What a resize takes away is approved first, once for all
-                // of it; the flags approve it for scripts.
-                let going = disk.erased(removing);
-                let news = going.iter().filter(|thing| !gone.contains(thing)).count() > 0;
-                let flagged = (args.erase_linux || disk.parts.is_empty()) && (args.remove_snapshot || !removing);
-                if news && !flagged && !ui.erases(&going) {
-                    return Err(restart(match ui.asks() {
-                        true => left(),
-                        false => Error::new(Code::Refused, format!("{} would be erased: nothing was changed", going.join(", "))).hint("--erase-linux allows it"),
-                    }));
-                }
                 gone = if gone.is_empty() { going } else { gone };
                 if removing {
                     let Some(snapshot) = &layout.snapshot else { continue };

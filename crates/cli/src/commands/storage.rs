@@ -45,6 +45,15 @@ pub struct Marked {
     pub size: Chosen,
     /// The snapshot goes.
     pub removing: bool,
+    /// The key pressed once that takes a second press.
+    pub once: Option<Once>,
+}
+
+/// What a second press of the same key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Once {
+    Leave,
+    Apply,
 }
 
 impl Storage {
@@ -59,17 +68,21 @@ impl Storage {
         (needs + orchard_flow::HEADROOM_GB).min(self.now)
     }
 
-    /// Why it can't be smaller.
-    fn why(&self, removing: bool) -> String {
-        match self.held(removing) {
-            0 => format!("{} GB is in use", self.used),
-            held => format!("{} GB is in use, the snapshot holds {held} GB", self.used),
-        }
+    /// What the first Esc says: leaving gives up the whole way into the
+    /// ramdisk, so it takes a second one.
+    fn leaving(&self) -> String {
+        format!("Press Esc again to leave. Your {} then restarts into {}.", orchard_flow::device_word(), self.os)
+    }
+
+    /// What the first Enter says where no other question follows: what a
+    /// resize erases is asked for after this screen.
+    fn applying(&self, gb: u32, removing: bool) -> Option<String> {
+        (gb != self.now && self.erased(removing).is_empty()).then(|| format!("Press Enter again to resize {} from {} GB to {gb} GB.", self.os, self.now))
     }
 
     fn range(&self, removing: bool) -> Range {
         let least = self.least(removing);
-        Range { least, most: self.total, under: Some(format!("{} can't go below {least} GB: {}.", self.os, self.why(removing))), over: None, grows_left: false }
+        Range { least, most: self.total, under: Some(format!("{} can't go below {least} GB.", self.os)), over: None, grows_left: false }
     }
 
     /// The size as it goes from `now` to `gb`: "iOS 28 GB → 23 GB".
@@ -91,7 +104,7 @@ impl Storage {
 
     /// As it is, with nothing marked but what every resize erases.
     pub fn start(&self) -> Marked {
-        Marked { size: Chosen { gb: self.now, ..Default::default() }, removing: false }
+        Marked { size: Chosen { gb: self.now, ..Default::default() }, ..Default::default() }
     }
 }
 
@@ -103,18 +116,33 @@ fn width(d: &Storage, room: usize) -> usize {
 /// What a key makes of what is marked. `first` is its first byte, `next`
 /// gives the rest of an arrow key's sequence.
 pub fn press(d: &Storage, at: &Marked, first: u8, next: &mut dyn FnMut() -> Option<u8>, room: usize) -> (Marked, Option<Ends>) {
+    let once = at.once;
+    let at = &Marked { once: None, ..at.clone() };
     match first {
         b's' | b'S' if d.snapshot && d.removable => {
             let removing = !at.removing;
             // Kept again: the size goes back up to what the snapshot needs.
             let gb = at.size.gb.max(d.least(removing));
-            (Marked { size: Chosen { gb, ..Default::default() }, removing }, None)
+            (Marked { size: Chosen { gb, ..Default::default() }, removing, once: None }, None)
         }
         b'm' | b'M' => (Marked { size: Chosen { gb: d.least(at.removing), ..Default::default() }, ..at.clone() }, None),
         _ => {
             let key = split_bar::press(first, next);
             let (size, ends) = split_bar::turn(&d.range(at.removing), &at.size, key, step_of(d.total, width(d, room)));
-            (Marked { size, removing: at.removing }, ends)
+            let (which, note) = match ends {
+                // The terminal is gone (or Ctrl-D): nobody presses again.
+                Some(Ends::Left) if first != 4 => (Once::Leave, Some(d.leaving())),
+                Some(Ends::Taken(gb)) => (Once::Apply, d.applying(gb, at.removing)),
+                _ => return (Marked { size, ..at.clone() }, ends),
+            };
+            match note {
+                Some(note) if once != Some(which) => {
+                    // A typed size counts from here on.
+                    let gb = if let Some(Ends::Taken(gb)) = ends { gb } else { size.gb };
+                    (Marked { size: Chosen { gb, note: Some(note), ..Default::default() }, once: Some(which), ..at.clone() }, None)
+                }
+                _ => (Marked { size, ..at.clone() }, ends),
+            }
         }
     }
 }
@@ -249,13 +277,41 @@ mod tests {
         let small = key(&d, &at, b"m").0;
         assert_eq!((small.size.gb, small.size.note.clone()), (23, None));
         let under = key(&d, &small, b"\x1b[D").0;
-        assert_eq!((under.size.gb, under.size.note.as_deref()), (23, Some("iOS can't go below 23 GB: 21 GB is in use.")));
+        assert_eq!((under.size.gb, under.size.note.as_deref()), (23, Some("iOS can't go below 23 GB.")));
         // A typed size is the system's own.
         let typed = key(&d, &key(&d, &d.start(), b"2").0, b"5").0;
         assert_eq!((typed.size.gb, key(&d, &typed, b"\r").1), (25, Some(Ends::Taken(25))));
         let wrong = key(&d, &d.start(), b"9").0;
-        assert_eq!(key(&d, &wrong, b"\r"), (Marked { size: Chosen { note: Some("Between 23 and 32 GB.".into()), ..wrong.size.clone() }, removing: false }, None));
-        assert_eq!(key(&d, &d.start(), b"\x1b").1, Some(Ends::Left));
+        assert_eq!(key(&d, &wrong, b"\r"), (Marked { size: Chosen { note: Some("Between 23 and 32 GB.".into()), ..wrong.size.clone() }, ..Default::default() }, None));
+    }
+
+    #[test]
+    fn one_key_neither_leaves_nor_resizes() {
+        let d = phone();
+        let small = key(&d, &d.start(), b"m").0;
+        let (once, ends) = key(&d, &small, b"\x1b");
+        assert_eq!((once.size.gb, ends), (23, None));
+        assert!(once.size.note.as_deref().unwrap().starts_with("Press Esc again to leave."));
+        assert_eq!(key(&d, &once, b"\x1b").1, Some(Ends::Left));
+        // Any other key goes on, and Esc asks again after it.
+        let on = key(&d, &once, b"\x1b[C").0;
+        assert_eq!((on.size.gb, on.size.note.clone(), key(&d, &on, b"\x1b").1), (24, None, None));
+        assert_eq!(key(&d, &once, b"\r").1, Some(Ends::Taken(23)));
+        // One Enter is no approval of a leave, nor the other way round.
+        let bare = Storage { parts: vec![], ..phone() };
+        let small = key(&bare, &bare.start(), b"m").0;
+        let (sure, ends) = key(&bare, &small, b"\r");
+        assert_eq!((sure.size.note.as_deref(), ends), (Some("Press Enter again to resize iOS from 28 GB to 23 GB."), None));
+        assert_eq!(key(&bare, &sure, b"\r").1, Some(Ends::Taken(23)));
+        assert_eq!(key(&bare, &sure, b"\x1b").1, None);
+        assert_eq!(key(&bare, &sure, b"\x1b[C").0.once, None);
+        let typed = key(&bare, &key(&bare, &bare.start(), b"2").0, b"5").0;
+        let sure = key(&bare, &typed, b"\r").0;
+        assert_eq!((sure.size.gb, key(&bare, &sure, b"\r").1), (25, Some(Ends::Taken(25))));
+        // The size it has: nothing to approve.
+        assert_eq!(key(&bare, &bare.start(), b"\r").1, Some(Ends::Taken(28)));
+        // Without a terminal nobody can press it again.
+        assert_eq!(key(&bare, &small, &[4]).1, Some(Ends::Left));
     }
 
     #[test]
@@ -269,7 +325,7 @@ mod tests {
     fn the_snapshot_is_marked_on_the_same_screen() {
         let d = tablet();
         let kept = key(&d, &d.start(), b"m").0;
-        assert_eq!(key(&d, &kept, b"\x1b[D").0.size.note.as_deref(), Some("iOS can't go below 22 GB: 14 GB is in use, the snapshot holds 6 GB."));
+        assert_eq!(key(&d, &kept, b"\x1b[D").0.size.note.as_deref(), Some("iOS can't go below 22 GB."));
         let gone = key(&d, &kept, b"s").0;
         assert!(gone.removing && plain(&d, &gone, 80)[4].ends_with("snapshot    6 GB  will be removed"));
         assert!(plain(&d, &gone, 80).last().unwrap().contains("s keep snapshot"));

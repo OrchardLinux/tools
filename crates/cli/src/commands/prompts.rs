@@ -5,7 +5,7 @@
 //!
 //! A person at the terminal gets this look, and every detail goes into the
 //! run log only. A script gets one plain line per step and is asked nothing.
-use super::split_bar::Ends;
+use super::split_bar::{Chosen, Ends};
 use super::storage::{self, Marked, Storage};
 use super::term::{self, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, VIOLET, YELLOW};
 use cliclack::{Theme, ThemeState};
@@ -359,7 +359,11 @@ impl Ui {
         // Left by the person: nothing failed.
         if error.message == LEFT {
             if self.asks() {
-                self.end("Nothing was changed");
+                // The hint is there once the device has left iOS.
+                self.end(&match &error.hint {
+                    Some(_) => format!("Nothing was changed. Your {} is restarting into {}", orchard_flow::device_word(), orchard_flow::device_os()),
+                    None => "Nothing was changed".to_owned(),
+                });
             }
             return;
         }
@@ -408,7 +412,7 @@ impl Ui {
             many => ("This erases".to_owned(), many),
         };
         let named = format!("This erases {}", things.join(", "));
-        let (mut text, mut said) = (String::new(), ink(MUTED, "Esc cancels"));
+        let (mut text, mut said) = (String::new(), ink(MUTED, "Esc goes back"));
         loop {
             let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, thing))).collect();
             rows.push(format!("  {} {} {} {}", ink(FG, "Type"), strong(TITLE, WORD), ink(FG, "to continue:"), ink(TITLE, &text)));
@@ -439,15 +443,13 @@ impl Ui {
                     }
                     Key::Enter => {
                         said = ink(YELLOW, &match text.trim() {
-                            "" => format!("Type {WORD}, or press Esc to cancel"),
+                            "" => format!("Type {WORD}, or press Esc to go back"),
                             typed => format!("\"{typed}\" doesn't match, try again"),
                         });
                         text.clear();
                     }
-                    Key::Leave => {
-                        screen.left(&title);
-                        return false;
-                    }
+                    // The storage screen takes this one's place.
+                    Key::Leave => return false,
                     Key::Other | Key::Nothing => {}
                 },
             }
@@ -456,12 +458,12 @@ impl Ui {
 
     /// The device's storage, and what the person marks on it: the system's
     /// new size and whether its snapshot goes. None where they leave.
-    pub fn storage(&self, disk: &Storage) -> Option<(u32, bool)> {
+    pub fn storage(&self, disk: &Storage, from: Option<Marked>) -> Option<Marked> {
         let mut screen = self.screen()?;
         screen.settle(&[]);
         term::forget_typed();
         let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", disk.total)));
-        let mut at = disk.start();
+        let mut at = from.unwrap_or_else(|| disk.start());
         let coloured = screen.term.coloured();
         let mut drawn: Option<(Marked, usize)> = None;
         loop {
@@ -487,7 +489,7 @@ impl Ui {
             match ends {
                 Some(Ends::Taken(gb)) => {
                     screen.answered("Storage", &disk.change(gb));
-                    return Some((gb, at.removing));
+                    return Some(Marked { size: Chosen { gb, ..Default::default() }, ..at });
                 }
                 Some(Ends::Left) => {
                     screen.left("Storage");
@@ -559,7 +561,7 @@ mod tests {
     #[test]
     fn a_script_is_asked_nothing() {
         let ui = Ui { screen: None, json: true, ended: Default::default() };
-        assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default()).is_none());
+        assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default(), None).is_none());
     }
 
     /// The screens as they are drawn, to look at in a terminal: `cargo test
@@ -584,8 +586,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(900));
         ui.warn("The ramdisk is iOS 15.8.8, installed is 15.3.1. If this fails, try:\nORCHARD_RAMDISK_VERSION=15.3.1 orchard resize");
         let disk = Storage { total: 32, os: "iOS".into(), now: 28, used: 14, floor: 20, snapshot: true, held: Some(6), removable: true, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
-        let marked = ui.storage(&disk);
-        if let Some((gb, _)) = marked.filter(|(_, removing)| ui.erases(&disk.erased(*removing))) {
+        let mut marked = ui.storage(&disk, None);
+        while let Some(at) = marked.clone().filter(|at| !ui.erases(&disk.erased(at.removing))) {
+            marked = ui.storage(&disk, Some(at));
+        }
+        if let Some(gb) = marked.map(|at| at.size.gb) {
             for percent in 0..=100 {
                 ui.percent("Resizing iOS", percent);
                 std::thread::sleep(Duration::from_millis(20));
