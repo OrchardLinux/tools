@@ -568,7 +568,7 @@ impl Plan {
             for step in &stage.steps {
                 let params = serde_json::Value::Object(step.params.clone());
                 let tool = match step.name.as_str() {
-                    "hbootpatcher" => Patcher::Arm64.sha256(),
+                    "hbootpatcher" => format!("{}, reset check 1", Patcher::Arm64.sha256()),
                     "iboot32patcher" => Patcher::Arm32.sha256(),
                     _ => String::new(),
                 };
@@ -743,7 +743,7 @@ fn apply_step(
     bootargs: &str,
 ) -> Result<Vec<u8>> {
     match name {
-        "hbootpatcher" => Patcher::Arm64.patch(data, ""),
+        "hbootpatcher" => Ok(iboot::reset_check::patch(&Patcher::Arm64.patch(data, "")?)?),
         "iboot32patcher" => Patcher::Arm32.patch(data, bootargs),
         "bytes" => bytes_patch(params, data),
         "cascadia-anchor" => {
