@@ -235,7 +235,7 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
             let (account, _) = account.as_ref().expect("asked above");
             round.install(account);
         }
-        return finish(ui, round, &release, account.as_ref().map(|(account, _)| account)).map(|()| None);
+        return finish(ui, round, &release, account.as_ref().map(|(account, _)| account), args.demo.is_some()).map(|()| None);
     }
 }
 
@@ -621,7 +621,7 @@ fn make_room(ui: &Ui, unit: &Unit, args: &InstallArgs, adds: (&str, Space)) -> R
 }
 
 /// The system written, started, and how to get to it.
-fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account>) -> Result<()> {
+fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account>, demo: bool) -> Result<()> {
     let name = &release.name;
     let writing = format!("Installing {name}");
     let mut since: Option<Instant> = None;
@@ -672,11 +672,24 @@ fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account
         None => format!("Installed {name}"),
     });
     // The system says when it is up, where its release has it do so.
-    if release.ready.is_some() {
-        ui.now(&format!("Starting {name}"));
-        let until = Instant::now() + orchard_runtime::ready::listen();
-        while !round.flow.as_ref().is_some_and(|flow| flow.system_ready) && Instant::now() < until {
+    let wait = orchard_runtime::ready::listen();
+    if release.ready.is_some() && !wait.is_zero() {
+        // Its USB network is a new accessory to macOS.
+        ui.now(&format!("Starting {name}{}", if cfg!(target_os = "macos") { " · click Allow if your Mac asks" } else { "" }));
+        let started = Instant::now();
+        if demo {
+            round.send(Event::SshName("ipad".into()));
+        }
+        let ready = |round: &Round| round.flow.as_ref().is_some_and(|flow| flow.system_ready);
+        while !ready(&round) && started.elapsed() < wait {
+            if demo && started.elapsed() > Duration::from_secs(3) {
+                round.send(Event::SystemReady);
+            }
             round.step(None, Duration::from_millis(200))?;
+        }
+        match ready(&round) {
+            true => ui.done(&format!("{name} is running")),
+            false => ui.warn(&format!("{name} hasn't said yet that it is up. Look at the screen of your {}.", orchard_flow::device_word())),
         }
     }
     if let Some(account) = account.filter(|account| account.ssh) {

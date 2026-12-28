@@ -555,7 +555,12 @@ impl Ui {
     pub fn done(&self, text: &str) {
         let Some(mut screen) = self.screen() else { return self.plain(text) };
         shown(text);
-        screen.settle(&[format!("{}  {}", ink(GREEN, "◇"), strong(GREEN, text)), side(TRACK)]);
+        let room = screen.room().saturating_sub(3);
+        let mut rows = term::wrap_spans(&[term::s(text, GREEN)], room, 0).into_iter().map(|row| strong(GREEN, &row.iter().map(|(t, _)| t.as_str()).collect::<String>()));
+        let mut lines = vec![format!("{}  {}", ink(GREEN, "◇"), rows.next().unwrap_or_default())];
+        lines.extend(rows.map(|row| format!("{}  {row}", side(TRACK))));
+        lines.push(side(TRACK));
+        screen.settle(&lines);
     }
 
     /// Something to know, a paragraph a line; `**words**` are bold. What

@@ -8,6 +8,28 @@ installs a distribution on the connected iPad or iPhone. It is the flow of
 Orchard's window (`orchard app`) on a terminal: it shows the same steps, asks the same
 questions, and takes an option where a script cannot answer.
 
+At a terminal the run goes step by step: the device, the system (where none
+is named; one the device can't run says why), DFU mode, the account, which
+is typed while the device starts, and the storage. The storage step shows
+the whole disk: iPadOS, the boot partition, the new system and every other
+system, each with whether it stays, is new or will be erased. Only what is
+really replaced is erased, after typing `erase`. The system is downloaded
+while you put the device into DFU mode. `r` at the storage, or
+"Resize iPadOS" where there is no room, resizes with the code of
+[`orchard resize`](resize.md) from the ramdisk; the device goes into DFU mode
+once more for that, and once more for the install.
+
+The sections below describe the other way through, which these use: a run
+without a terminal, `--json`, `--yes`, `--split`, `--access` (and its short
+forms), `--remove-snapshot`, `--disk`, the Apple ID options, the
+[32-bit boards](#the-32-bit-boards) and the devices that aren't Apple's. The
+sources, options and exit statuses are the same for both.
+
+In a development build `--demo` goes through the steps with a pretend device
+and touches nothing on USB: `--demo=fresh` (the default), `--demo=existing`
+(a running Debian that is replaced), `--demo=several` (two systems, one
+stays), `--demo=shrink` (no room) or `--demo=retry` (the first start fails).
+
 What it prints fits the terminal's width, as it is at that moment (`COLUMNS`
 where it is set, else the terminal's own): long lines are wrapped between
 words under their indent, the storage's bars get shorter or put their
