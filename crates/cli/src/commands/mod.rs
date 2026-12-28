@@ -16,11 +16,13 @@ pub mod ramdisk_shell;
 pub mod recovery;
 pub mod remote;
 pub mod resize;
-mod resize_ui;
+mod prompts;
+mod dfu_steps;
 pub mod run;
 pub mod samsung;
 pub mod session;
 pub mod split_bar;
+mod storage;
 pub mod term;
 pub mod update;
 

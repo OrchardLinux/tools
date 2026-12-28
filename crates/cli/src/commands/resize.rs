@@ -1,6 +1,7 @@
 //! `resize`: gets Resize APFS, the app that resizes iPadOS, onto the device
 //! and running, by an access route. The person does the rest in the app.
-use super::resize_ui::Ui;
+use super::prompts::{spoken, Ui, LEFT, RECOMMENDED};
+use super::storage::Storage;
 use crate::args::Global;
 use crate::output::{self, Output, Report};
 use orchard_boards::catalog::Catalog;
@@ -56,10 +57,12 @@ pub struct Args {
     /// where Xcode has an account (Linux always signs this way)
     #[arg(long, conflicts_with = "team")]
     xtool: bool,
-    /// ramdisk: the GB for Linux after iOS; asked for where not given
+    /// ramdisk: the GB to free after iOS, 0 to give iOS the whole disk;
+    /// asked for where not given
     #[arg(long, value_name = "GB")]
     size: Option<u32>,
-    /// ramdisk: the partitions after iOS (an installed Linux) may be erased
+    /// ramdisk: the partitions after iOS (an installed Linux) may be erased;
+    /// every resize erases them
     #[arg(long)]
     erase_linux: bool,
     /// ramdisk, iOS 12 to 14: remove its system snapshot without asking,
@@ -116,7 +119,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             return Err(Error::new(Code::Unsupported, said));
         }
     }
-    let ui = Ui::start(global.json);
+    let ui = Ui::start("orchard resize", global.json);
     end_on_interrupt();
     let guided = || -> Result<Step> {
         // The routes with an app find their device themselves.
@@ -205,7 +208,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     }
     // palera1n on the A11: the same condition as the ramdisk route's.
     if route == "palera1n" && chip.soc == "t8015" {
-        a11_passcode_question(None, &Ui::start(global.json))?;
+        a11_passcode_question(None, &Ui::start("orchard resize", global.json))?;
     }
     say(&format!("{} at {}", seen.device.name, session.device().location));
     // From here on the lines name the device's own system (iOS on an iPhone).
@@ -392,11 +395,11 @@ fn choose_device(global: &Global, catalog: &Catalog, args: &Args, ui: &Ui) -> Re
             if alone { short } else { &names[i] }.to_owned()
         };
         let rows: Vec<(String, String)> = found.iter().enumerate().map(|(i, f)| (shown(i), f.runs())).collect();
-        let index = ui.choose("Which device?", &rows).ok_or_else(left)?;
+        let index = ui.choose("Device", &rows).ok_or_else(left)?;
         return Ok(found.swap_remove(index));
     }
     let only = found.remove(0);
-    ui.title(brief(&only.name()), &only.runs());
+    ui.answered("Device", &format!("{} · {}", brief(&only.name()), only.runs()));
     Ok(only)
 }
 
@@ -407,7 +410,7 @@ fn brief(name: &str) -> &str {
 
 /// The person left a question.
 fn left() -> Error {
-    Error::new(Code::Refused, super::resize_ui::LEFT)
+    Error::new(Code::Refused, LEFT)
 }
 
 /// A route's name in the question, and what `--access` takes.
@@ -475,7 +478,7 @@ fn choose_route(found: &Found, ui: &Ui) -> Result<&'static str> {
     let rows: Vec<(String, String)> = choices
         .iter()
         .enumerate()
-        .map(|(i, h)| (format!("{}{}", route_names(*h).0, if i == 0 { " (recommended)" } else { "" }), needs(*h).to_owned()))
+        .map(|(i, h)| (format!("{}{}", route_names(*h).0, if i == 0 { RECOMMENDED } else { "" }), needs(*h).to_owned()))
         .collect();
     ui.choose("Access method", &rows).map(|index| route_names(choices[index]).1).ok_or_else(left)
 }
@@ -718,14 +721,12 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             if found.device.is_none() {
                 fetch(global, catalog, &device, ui)?;
             }
-            ui.now("Starting");
+            ui.now("Starting the ramdisk");
             let ramdisk = access::start(&executor, &device, files, Duration::from_secs(args.timeout), &say)?;
             if let Some(hint) = &ramdisk.hint {
                 // In a script `say` has printed it already.
                 if ui.asks() {
-                    let (what, command) = hint.split_once('\n').unwrap_or((hint, ""));
-                    ui.warn(what);
-                    ui.note(command);
+                    ui.warn(hint);
                 }
             }
             let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
@@ -757,15 +758,20 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
         let _ = answered.recv_timeout(Duration::from_secs(20));
         why.hint(format!("{}; the ramdisk's log is {}", named("your iPad restarts into iPadOS"), log.display()))
     };
+    // What it runs, as the list of devices said it (an old iPad has iOS).
+    let os = found.ios.as_ref().map(|_| found.runs()).and_then(|runs| runs.split(' ').next().map(str::to_owned)).unwrap_or_else(|| orchard_flow::device_os().to_owned());
     let mut asked = false;
-    // The split as it will be: the system's GB and Linux's.
-    let mut split = (0, 0);
-    // The system snapshot: its removal was offered, and is under way.
-    let mut snapshot_offered = false;
-    let mut removing = false;
+    // The size approved for iOS, while its snapshot is removed first.
+    let mut approved: Option<u32> = None;
+    let mut removed = false;
+    // What goes, and the size before and after, for the last line.
+    let mut gone: Vec<String> = Vec::new();
+    let mut before: Option<u32> = None;
+    let mut after = 0;
+    let mut resize_started = Instant::now();
     let mut warned = false;
     let mut resizing = String::new();
-    // Whether the split resizes anything: not where it is as chosen already.
+    // Whether anything was done: not where the storage is so already.
     let mut changed = true;
     let mut last = 0u64;
     let until = Instant::now() + Duration::from_secs(3600);
@@ -796,67 +802,60 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
         };
         match event {
             Event::IpadosReady { layout } if !asked => {
-                if std::mem::take(&mut removing) {
-                    ui.done("Removed the system snapshot");
+                let disk = storage(&layout, &os);
+                before.get_or_insert(disk.now);
+                let kept = layout.ipados_kept_gb();
+                say(&format!("Storage {} GB. {os} has {} GB and needs at least {kept} GB: up to {} GB can be freed.", disk.total, disk.now, disk.total.saturating_sub(kept)));
+                // The snapshot's space is known once it is gone: the size
+                // approved before holds where it fits, else it is asked again.
+                let held = approved.take();
+                removed |= held.is_some();
+                if let (Some(_), true) = (held.filter(|gb| *gb < disk.least(false)), ui.asks()) {
+                    ui.warn(&format!("{os} needs {} GB without its snapshot too: choose its size again.", disk.least(false)));
                 }
-                // The system snapshot of iOS 12 to 14, as on the installers'
-                // split screen: asked once, before the size; --remove-snapshot
-                // answers it for scripts; without a terminal or it, it stays.
-                if let Some((snapshot, orchard_flow::SnapshotOffer::Remove)) = layout.snapshot_offer().filter(|_| !snapshot_offered) {
-                    snapshot_offered = true;
-                    let body = format!("{} It can't be brought back.", orchard_flow::snapshot_body(&layout, orchard_flow::SnapshotOffer::Remove));
-                    let approved = args.remove_snapshot || ui.agrees(&orchard_flow::snapshot_title(&layout), &body, "Remove the snapshot");
-                    if approved {
-                        removing = true;
-                        ui.now("Removing the system snapshot");
-                        send(Job::RemoveSnapshot { name: snapshot.name.clone() })?;
-                        continue;
+                let (gb, removing) = match (held.filter(|gb| *gb >= disk.least(false) || !ui.asks()), args.size) {
+                    (Some(gb), _) => (gb, false),
+                    (None, Some(free)) => {
+                        let most = disk.total.saturating_sub(if args.remove_snapshot { 0 } else { kept });
+                        if free > most {
+                            return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
+                        }
+                        (disk.total - free, args.remove_snapshot && disk.snapshot && disk.removable)
                     }
+                    (None, None) if ui.asks() => match ui.storage(&disk) {
+                        Some(marked) => marked,
+                        None => return Err(restart(left())),
+                    },
+                    (None, None) => return Err(restart(Error::new(Code::InvalidInput, format!("give the GB to free after {os} with --size: nothing was changed")))),
+                };
+                // What a resize takes away is approved first, once for all
+                // of it; the flags approve it for scripts.
+                let going = disk.erased(removing);
+                let news = going.iter().filter(|thing| !gone.contains(thing)).count() > 0;
+                let flagged = (args.erase_linux || disk.parts.is_empty()) && (args.remove_snapshot || !removing);
+                if news && !flagged && !ui.erases(&going) {
+                    return Err(restart(match ui.asks() {
+                        true => left(),
+                        false => Error::new(Code::Refused, format!("{} would be erased: nothing was changed", going.join(", "))).hint("--erase-linux allows it"),
+                    }));
+                }
+                gone = if gone.is_empty() { going } else { gone };
+                if removing {
+                    let Some(snapshot) = &layout.snapshot else { continue };
+                    approved = Some(gb);
+                    ui.now("Removing the snapshot");
+                    send(Job::RemoveSnapshot { name: snapshot.name.clone() })?;
+                    continue;
+                }
+                if gb < kept {
+                    return Err(restart(Error::new(Code::InvalidInput, format!("{os} needs at least {kept} GB: its size was not changed"))));
                 }
                 asked = true;
-                let most = layout.total_gb.saturating_sub(layout.ipados_kept_gb());
-                say(named(&format!("Storage {} GB. iPadOS has {} GB and needs at least {} GB: up to {} GB can go to Linux.", layout.total_gb, layout.ipados_gb, layout.ipados_kept_gb(), most)));
-                let gb = match args.size {
-                    Some(gb) => gb,
-                    None if ui.asks() && most >= 1 => {
-                        let view = super::split_bar::View {
-                            total: layout.total_gb,
-                            os: named("iPadOS").to_owned(),
-                            os_now: layout.ipados_gb,
-                            os_used: layout.ipados_used_gb,
-                            name: "Linux".to_owned(),
-                            least: 1,
-                            most,
-                            after: layout.outside.iter().map(|p| (p.name.clone(), p.gb, if p.filesystem.eq_ignore_ascii_case("not inspected") { String::new() } else { p.filesystem.clone() })).collect(),
-                            titled: true,
-                        };
-                        match ui.space(&view, layout.total_gb.saturating_sub(layout.ipados_gb)) {
-                            Some(gb) => gb,
-                            None => return Err(restart(left())),
-                        }
-                    }
-                    None if most == 0 => return Err(restart(Error::new(Code::Refused, named("iPadOS has no space to give up: free some and run this again")))),
-                    None => return Err(restart(Error::new(Code::InvalidInput, "give the GB for Linux with --size: nothing was changed"))),
-                };
-                // What the split removes is approved first, as on the
-                // installers' split screen.
-                if !layout.outside.is_empty() && !args.erase_linux {
-                    let what = named("Erase the installed Linux?");
-                    let names: Vec<String> = layout.outside.iter().map(|p| format!("{} ({} GB)", p.name, p.gb)).collect();
-                    if !ui.agrees(what, &names.join(", "), "Erase it") {
-                        return Err(restart(match ui.asks() {
-                            true => left(),
-                            false => Error::new(Code::Refused, named(&format!("{} partition(s) after iPadOS, an installed Linux, would be erased: nothing was changed", layout.outside.len()))).hint("--erase-linux allows it"),
-                        }));
-                    }
-                }
-                if gb == 0 || gb > most {
-                    return Err(restart(Error::new(Code::InvalidInput, format!("{gb} GB is not between 1 and {most}: nothing was changed"))));
-                }
-                split = (layout.total_gb.saturating_sub(gb), gb);
-                resizing = named("Resizing iPadOS").to_owned();
+                after = gb;
+                resizing = format!("Resizing {os}");
                 ui.now(&resizing);
-                send(Job::Split { omarchy_gb: gb })?;
+                resize_started = Instant::now();
+                send(Job::Split { omarchy_gb: disk.total - gb })?;
                 guard_interrupt();
                 last = 0;
                 let _ = last;
@@ -864,14 +863,15 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             Event::SplitProgress(p) if p.measured_bytes != last => {
                 last = p.measured_bytes;
                 say(named(&format!("iPadOS is {:.2} GB, going to {:.2} GB", p.measured_bytes as f64 / 1e9, p.target_bytes as f64 / 1e9)));
-                split.0 = (p.target_bytes as f64 / 1e9).round() as u32;
-                ui.percent(&resizing, p.percent());
+                // A larger container is there at once: nothing to count.
+                if p.percent() > 0 {
+                    ui.percent(&resizing, p.percent());
+                }
             }
             // A split an earlier run started is still going: watched from here on.
-            Event::SplitRunning { omarchy_gb, .. } if !asked => {
+            Event::SplitRunning { .. } if !asked => {
                 asked = true;
-                split.1 = omarchy_gb;
-                resizing = named("Resizing iPadOS").to_owned();
+                resizing = format!("Resizing {os}");
                 ui.now(&resizing);
                 guard_interrupt();
             }
@@ -883,10 +883,22 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             _ => {}
         }
     }
-    ui.done(&format!("{} {} GB · Linux {} GB", named("iPadOS"), split.0, split.1));
+    let took = spoken(resize_started.elapsed());
+    let erased = gone.join(" and ");
+    ui.done(&match before {
+        Some(before) if before != after => format!("Resized {os} from {before} GB to {after} GB in {took}"),
+        // Its size stays: what went is what was done.
+        Some(_) if !erased.is_empty() && (changed || removed) => format!("Erased {erased}"),
+        Some(_) => format!("{os} has {after} GB already"),
+        // An earlier run's, watched to its end.
+        None => format!("Resized {os}"),
+    });
     let (done, answered) = std::sync::mpsc::channel();
     send(Job::Restart(done))?;
     let _ = answered.recv_timeout(Duration::from_secs(20));
+    if ui.asks() {
+        ui.end(&format!("Your {} is restarting into {os}", orchard_flow::device_word()));
+    }
     Ok(Started { board: board.name, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: !changed, said: ui.asks() }.into())
 }
 
@@ -907,10 +919,11 @@ fn a11_passcode_question(now: Option<bool>, ui: &Ui) -> Result<()> {
     if !ui.asks() {
         return Err(Error::new(Code::InvalidInput, "on this iPhone the command asks about the passcode first, which needs a terminal: nothing was changed"));
     }
-    let risk = "If one was, even once and removed again, iOS may stop starting and need a restore, which erases it.";
-    match ui.agrees("Was no passcode set since the last restore?", risk, "None was set") {
-        true => Ok(()),
-        false => Err(left()),
+    ui.warn("If this iPhone had a passcode since its last restore, even one that was turned off again, iOS may stop starting and need a restore, which erases it.");
+    let answers = [("Yes, or not sure".to_owned(), "leave".to_owned()), ("No, never".to_owned(), "go on".to_owned())];
+    match ui.choose("Was a passcode set since the last restore?", &answers) {
+        Some(1) => Ok(()),
+        _ => Err(left()),
     }
 }
 
@@ -965,6 +978,23 @@ fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, ui: 
     orchard_boards::ramdisk::fetch_url_heard(&store, &catalog.board(&device.board)?, &restore.url, &mut heard).map(drop)
 }
 
+/// The storage as the person sees and changes it.
+fn storage(layout: &orchard_flow::Layout, os: &str) -> Storage {
+    let held = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
+    Storage {
+        total: layout.total_gb,
+        os: os.to_owned(),
+        now: layout.ipados_gb,
+        used: layout.ipados_used_gb.saturating_sub(held.unwrap_or(0)),
+        floor: layout.ipados_kept_gb(),
+        snapshot: layout.snapshot.is_some(),
+        held,
+        removable: matches!(layout.snapshot_offer(), Some((_, orchard_flow::SnapshotOffer::Remove))),
+        parts: layout.outside.iter().map(|p| (p.name.clone(), p.gb)).collect(),
+        stays: layout.stays.iter().map(|(name, bytes)| (name.to_lowercase(), format!("{:.1}", *bytes as f64 / 1e9))).collect(),
+    }
+}
+
 /// The device in DFU mode (or in Pongo): guided there where a person is at
 /// the terminal, waited for in a script.
 fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device> {
@@ -972,14 +1002,8 @@ fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device>
     if !there.as_ref().is_err_and(|e| e.code == Code::NoDevice) {
         return there;
     }
-    // 0 waits for a person without a limit.
-    if let Some(reached) = ui.lend(|term| super::install::guide_within(term, global, wait)) {
-        // The guide takes Ctrl-C for itself.
-        end_on_interrupt();
-        if !reached {
-            // The guide has said why.
-            return Err(left());
-        }
+    if ui.asks() {
+        super::dfu_steps::reach(ui, global)?;
         return super::run::find_in(global, Duration::from_secs(20), true);
     }
     ui.say("Put it into DFU mode now");

@@ -294,9 +294,8 @@ impl StorageLayout {
             runs_from: s.mounted_as_system == Some(true),
             reason: s.reason.clone().filter(|r| !r.trim().is_empty()),
         });
-        let outside = self
-            .split_run()
-            .0
+        let (behind, last) = self.split_run();
+        let outside = behind
             .into_iter()
             .map(|p| Partition {
                 name: p.name.clone(),
@@ -312,6 +311,7 @@ impl StorageLayout {
             snapshot,
             outside,
             outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
+            stays: self.partitions.iter().filter(|p| p.first_lba > last).map(|p| (p.name.clone(), ((p.last_lba - p.first_lba + 1) * self.sector_size).max(0) as u64)).collect(),
         }
     }
 

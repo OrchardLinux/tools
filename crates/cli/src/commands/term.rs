@@ -418,6 +418,67 @@ impl Term {
         let _ = self.out.flush();
     }
 
+    /// Draws ROWS over the last DRAWN ones ([`super::prompts`]), without a cursor.
+    pub fn draw(&mut self, drawn: usize, rows: &[String]) {
+        self.cursor(false);
+        self.redraw(drawn, rows);
+    }
+
+    /// Shows the terminal's own cursor in COLUMN (from 1), UP rows above the
+    /// line under what was drawn, until [`Term::typed`] gives a key; then the
+    /// next row is drawn from that line again.
+    pub fn typed_at(&mut self, up: usize, column: usize, wait: Duration) -> Typed {
+        let _ = write!(self.out, "\x1b[{up}A\x1b[{column}G");
+        self.cursor(true);
+        let _ = self.out.flush();
+        let key = self.typed(wait);
+        self.cursor(false);
+        let _ = write!(self.out, "\x1b[{up}B\r");
+        let _ = self.out.flush();
+        key
+    }
+
+    /// A byte typed within WAIT, in key mode ([`Term::keys`]).
+    pub fn typed(&mut self, wait: Duration) -> Typed {
+        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll on stdin with one descriptor.
+        match unsafe { libc::poll(&mut fd, 1, wait.as_millis().min(i32::MAX as u128) as i32) } {
+            1.. => terminal_byte().map_or(Typed::Gone, Typed::Byte),
+            _ => Typed::Nothing,
+        }
+    }
+
+    /// Whether this terminal shows colours.
+    pub fn coloured(&self) -> bool {
+        self.color
+    }
+
+    /// Runs WITH while stderr is this terminal again, for a prompt that
+    /// draws itself there; the log has it back afterwards. The prompt may
+    /// have shown the cursor.
+    pub fn on_stderr<T>(&mut self, with: impl FnOnce() -> T) -> T {
+        self.cursor(false);
+        let _ = self.out.flush();
+        // SAFETY: duplicates descriptors this process owns, and puts back
+        // the one it kept.
+        let kept = unsafe { libc::dup(2) };
+        if self.fd >= 0 && self.fd != 2 {
+            unsafe { libc::dup2(self.fd, 2) };
+        }
+        let given = with();
+        if kept >= 0 {
+            unsafe {
+                libc::dup2(kept, 2);
+                libc::close(kept);
+            }
+        }
+        if self.hidden {
+            let _ = write!(self.out, "{HIDE}");
+            let _ = self.out.flush();
+        }
+        given
+    }
+
     fn clear_live(&mut self) {
         if self.tty && self.live.is_some() && self.prompt.is_none() {
             let _ = write!(self.out, "\r\x1b[2K");

@@ -1,0 +1,592 @@
+//! What a command shows and asks, in one look: cliclack's, in orchard's
+//! colours. A question shrinks to its answer, what goes on turns on one line
+//! that leaves nothing behind, and every line stands in the frame on the
+//! left. The commands take these pieces and draw nothing of their own.
+//!
+//! A person at the terminal gets this look, and every detail goes into the
+//! run log only. A script gets one plain line per step and is asked nothing.
+use super::split_bar::Ends;
+use super::storage::{self, Marked, Storage};
+use super::term::{self, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, VIOLET, YELLOW};
+use cliclack::{Theme, ThemeState};
+use console::Style;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How a run ends that the person left at a question.
+pub const LEFT: &str = "nothing was changed";
+/// A choice's mark for the one to take, gone once it is chosen.
+pub const RECOMMENDED: &str = " (recommended)";
+/// The cells of a progress bar, where the terminal has the room.
+const BAR: usize = 30;
+const FRAMES: [&str; 4] = ["◒", "◐", "◓", "◑"];
+/// What is typed to erase something.
+const WORD: &str = "erase";
+
+fn style(rgb: u32) -> Style {
+    Style::new().true_color((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// TEXT in a colour.
+pub fn ink(rgb: u32, text: &str) -> String {
+    style(rgb).apply_to(text).to_string()
+}
+
+/// TEXT in a colour, bold.
+pub fn strong(rgb: u32, text: &str) -> String {
+    style(rgb).bold().apply_to(text).to_string()
+}
+
+/// COUNT of WIDTH cells in orchard's gradient.
+pub fn cells(count: usize, width: usize) -> String {
+    term::bar(count.min(width), width).iter().map(|(text, rgb)| ink(*rgb, text)).collect()
+}
+
+/// orchard's colours over cliclack's drawing. The hints always show, in one
+/// column, and an answer drops its "(recommended)".
+struct Look;
+
+impl Theme for Look {
+    fn bar_color(&self, state: &ThemeState) -> Style {
+        style(match state {
+            ThemeState::Active => BLUE,
+            ThemeState::Cancel => RED,
+            ThemeState::Submit => TRACK,
+            ThemeState::Error(_) => YELLOW,
+        })
+    }
+    fn state_symbol_color(&self, state: &ThemeState) -> Style {
+        match state {
+            ThemeState::Submit => style(GREEN),
+            _ => self.bar_color(state),
+        }
+    }
+    fn radio_symbol(&self, _: &ThemeState, selected: bool) -> String {
+        if selected { ink(BLUE, "●") } else { ink(MUTED, "○") }
+    }
+    fn warning_symbol(&self) -> String {
+        ink(YELLOW, "▲")
+    }
+    fn format_select_item(&self, state: &ThemeState, selected: bool, label: &str, hint: &str) -> String {
+        let bar = self.bar_color(state).apply_to("│");
+        match state {
+            ThemeState::Submit | ThemeState::Cancel if !selected => String::new(),
+            ThemeState::Submit | ThemeState::Cancel => format!("{bar}  {}\n", ink(SUB, label.trim_end().trim_end_matches(RECOMMENDED))),
+            _ => format!("{bar}  {} {}   {}\n", self.radio_symbol(state, selected), ink(if selected { TITLE } else { SUB }, label), ink(MUTED, hint)),
+        }
+    }
+}
+
+/// The frame's left edge.
+fn side(rgb: u32) -> String {
+    ink(rgb, "│")
+}
+
+/// The block of a step that waits for the person: its title, its rows in
+/// the frame, and the frame's end.
+fn open(mark: &str, rgb: u32, title: &str, rows: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut block = vec![format!("{}  {title}", ink(rgb, mark))];
+    block.extend(rows.into_iter().map(|row| format!("{}{row}", side(rgb))));
+    block.push(ink(rgb, "└"));
+    block
+}
+
+/// TEXT in rows of at most ROOM columns, `**words**` in bold.
+fn rich(text: &str, rgb: u32, room: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut bold = false;
+    for row in term::wrap_spans(&[term::s(text, rgb)], room, 0) {
+        let row: String = row.into_iter().map(|(text, _)| text).collect();
+        let mut painted = String::new();
+        for (i, part) in row.split("**").enumerate() {
+            if i > 0 {
+                bold = !bold;
+            }
+            if !part.is_empty() {
+                painted += &if bold { strong(rgb, part) } else { ink(rgb, part) };
+            }
+        }
+        rows.push(painted);
+    }
+    rows
+}
+
+/// "2 minutes", as a person says it.
+pub fn spoken(time: Duration) -> String {
+    let count = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match time.as_secs() {
+        secs @ 0..=89 => count(secs.max(1), "second"),
+        secs => count((secs + 30) / 60, "minute"),
+    }
+}
+
+/// A key at a step that is no list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Enter,
+    /// Esc, or the terminal is gone.
+    Leave,
+    Other,
+    /// None within the wait.
+    Nothing,
+}
+
+/// What turns on the last line.
+enum Live {
+    Turning(String),
+    Filling(String, u32),
+}
+
+struct Screen {
+    term: Term,
+    live: Option<Live>,
+    since: Instant,
+    /// The rows of the block that is drawn over itself, the last thing on
+    /// the terminal.
+    drawn: usize,
+}
+
+impl Screen {
+    /// The columns a row may take.
+    fn room(&self) -> usize {
+        self.term.room().unwrap_or(79)
+    }
+
+    fn block(&mut self, rows: &[String]) {
+        self.term.draw(self.drawn, rows);
+        self.drawn = rows.len();
+    }
+
+    /// The block's last state, which stays.
+    fn settle(&mut self, rows: &[String]) {
+        self.live = None;
+        self.block(rows);
+        self.drawn = 0;
+    }
+
+    fn tick(&mut self) {
+        let mark = ink(VIOLET, FRAMES[(self.since.elapsed().as_millis() / 120) as usize % FRAMES.len()]);
+        let room = self.room();
+        let row = match &self.live {
+            None => return,
+            Some(Live::Turning(text)) => format!("{mark}  {}", ink(FG, &term::cut_end(text, room.saturating_sub(3)))),
+            Some(Live::Filling(text, percent)) => {
+                let width = BAR.min(room.saturating_sub(term::text_width(text) + 11));
+                format!("{mark}  {}  {}  {percent:>3}%", strong(TITLE, text), cells(width * *percent as usize / 100, width))
+            }
+        };
+        self.block(&[row]);
+    }
+
+    /// The title and the answer of a step that is over.
+    fn answered(&mut self, title: &str, answer: &str) {
+        shown(&format!("{title}: {answer}"));
+        let answer = term::cut_end(answer, self.room().saturating_sub(3));
+        self.settle(&[format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, title)), format!("{}  {}", side(TRACK), ink(SUB, &answer)), side(TRACK)]);
+    }
+
+    /// A step the person left.
+    fn left(&mut self, title: &str) {
+        shown(&format!("{title}: left"));
+        self.settle(&[format!("{}  {}", ink(RED, "■"), strong(TITLE, title)), side(TRACK)]);
+    }
+
+    /// A key, an arrow key's sequence read to its end.
+    fn key(&mut self, wait: Duration) -> Key {
+        match self.term.typed(wait) {
+            Typed::Nothing => Key::Nothing,
+            Typed::Gone => Key::Leave,
+            Typed::Byte(byte) => self.key_of(byte),
+        }
+    }
+
+    fn key_of(&mut self, byte: u8) -> Key {
+        match byte {
+            b'\r' | b'\n' => Key::Enter,
+            3 | 4 => Key::Leave,
+            0x1b if !self.rest_of_sequence() => Key::Leave,
+            _ => Key::Other,
+        }
+    }
+
+    /// Whether more came with an Esc (an arrow key, not Esc itself): read
+    /// to its end.
+    fn rest_of_sequence(&mut self) -> bool {
+        let mut any = false;
+        while let Typed::Byte(_) = self.term.typed(Duration::from_millis(30)) {
+            any = true;
+        }
+        any
+    }
+}
+
+/// What the person saw, in the run log.
+fn shown(text: &str) {
+    orchard_cache::runlog::line("shown", text);
+}
+
+pub struct Ui {
+    /// None in a script.
+    screen: Option<Arc<Mutex<Screen>>>,
+    json: bool,
+    ended: Arc<AtomicBool>,
+}
+
+impl Ui {
+    /// Takes the terminal over where a person is at it; `title` is the
+    /// command's.
+    pub fn start(title: &str, json: bool) -> Ui {
+        match !json && term::interactive() {
+            true => Ui::on(Term::new(orchard_cache::runlog::default_path(title.rsplit(' ').next().unwrap_or(title)).as_deref()), title),
+            false => Ui { screen: None, json, ended: Default::default() },
+        }
+    }
+
+    fn on(mut term: Term, title: &str) -> Ui {
+        for set in [console::set_colors_enabled, console::set_colors_enabled_stderr, console::set_true_colors_enabled, console::set_true_colors_enabled_stderr] {
+            set(term.coloured());
+        }
+        cliclack::set_theme(Look);
+        // Keys are read one at a time and never show where they are typed.
+        term.keys(true);
+        let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0 };
+        let intro: Vec<String> = Look.format_intro(&strong(TITLE, title)).lines().map(str::to_owned).collect();
+        screen.settle(&intro);
+        let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default() };
+        // The live line turns while a step runs. A question holds the
+        // terminal, so nothing is drawn into it.
+        let (screen, ended) = (ui.screen.clone().expect("just set"), ui.ended.clone());
+        std::thread::spawn(move || {
+            while !ended.load(Ordering::SeqCst) {
+                lock(&screen).tick();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        ui
+    }
+
+    /// Whether a person answers questions here.
+    pub fn asks(&self) -> bool {
+        self.screen.is_some()
+    }
+
+    fn screen(&self) -> Option<MutexGuard<'_, Screen>> {
+        self.screen.as_ref().map(|screen| lock(screen))
+    }
+
+    fn plain(&self, text: &str) {
+        if !self.json {
+            eprintln!("{text}");
+        }
+        orchard_cache::runlog::shown("shown", text);
+    }
+
+    /// A detail: for the log, and for a script's output.
+    pub fn say(&self, text: &str) {
+        match self.asks() {
+            true => orchard_cache::runlog::line("detail", text),
+            false => self.plain(text),
+        }
+    }
+
+    /// What goes on now, until the next step or line.
+    pub fn now(&self, text: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(text) };
+        // Said again, it turns on.
+        if !matches!(&screen.live, Some(Live::Turning(now)) if now == text) {
+            shown(text);
+            screen.live = Some(Live::Turning(text.to_owned()));
+            screen.tick();
+        }
+    }
+
+    /// How far what goes on now is.
+    pub fn percent(&self, text: &str, percent: u32) {
+        if let Some(mut screen) = self.screen() {
+            screen.live = Some(Live::Filling(text.to_owned(), percent.min(100)));
+            screen.tick();
+        }
+    }
+
+    /// A step with nothing to ask: its title and what it is.
+    pub fn answered(&self, title: &str, answer: &str) {
+        match self.screen() {
+            Some(mut screen) => screen.answered(title, answer),
+            None => self.plain(&format!("{title}: {answer}")),
+        }
+    }
+
+    /// What the command was for is done.
+    pub fn done(&self, text: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(text) };
+        shown(text);
+        screen.settle(&[format!("{}  {}", ink(GREEN, "◇"), strong(GREEN, text)), side(TRACK)]);
+    }
+
+    /// Something to know, a paragraph a line; `**words**` are bold. What
+    /// goes on goes on below it.
+    pub fn warn(&self, text: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
+        shown(&text.replace("**", ""));
+        let room = screen.room().saturating_sub(3);
+        let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
+        let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
+        let live = screen.live.take();
+        screen.settle(&block);
+        screen.live = live;
+        screen.tick();
+    }
+
+    /// The run's last line.
+    pub fn end(&self, text: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(text) };
+        shown(text);
+        screen.settle(&[Look.format_outro(&ink(FG, text)).trim_end().to_owned()]);
+    }
+
+    /// The run ends with this error. On the terminal it is said here (stderr
+    /// goes into the log there); a script gets it from `output::finish`.
+    pub fn failed(&self, error: &orchard_cache::Error) {
+        // Left by the person: nothing failed.
+        if error.message == LEFT {
+            if self.asks() {
+                self.end("Nothing was changed");
+            }
+            return;
+        }
+        let Some(mut screen) = self.screen() else { return };
+        let room = screen.room().saturating_sub(3);
+        let mut message = error.message.clone();
+        if let Some(first) = message.get(..1) {
+            message = first.to_uppercase() + &message[1..];
+        }
+        let mut rows: Vec<String> = term::wrap_spans(&[term::s(message, RED)], room, 0).iter().map(|row| strong(RED, &row.iter().map(|(t, _)| t.as_str()).collect::<String>())).collect();
+        if let Some(hint) = &error.hint {
+            rows.extend(hint.lines().flat_map(|line| rich(line, SUB, room)));
+        }
+        if let Some(log) = orchard_cache::runlog::path() {
+            rows.push(ink(MUTED, &format!("Log: {}", log.display())));
+        }
+        let title = rows.remove(0);
+        screen.settle(&open("▲", RED, &title, rows.into_iter().map(|row| format!("  {row}"))));
+    }
+
+    /// One of `rows` (a name, and a hint in its own column); None where the
+    /// person leaves.
+    pub fn choose(&self, title: &str, rows: &[(String, String)]) -> Option<usize> {
+        let mut screen = self.screen()?;
+        screen.settle(&[]);
+        term::forget_typed();
+        let names = rows.iter().map(|(name, _)| term::text_width(name)).max().unwrap_or(0);
+        let left = screen.room().saturating_sub(names + 8);
+        let mut list = cliclack::select(strong(TITLE, title));
+        for (i, (name, hint)) in rows.iter().enumerate() {
+            list = list.item(i, format!("{name}{}", " ".repeat(names - term::text_width(name))), if left < 4 { String::new() } else { term::cut_end(hint, left) });
+        }
+        let chosen = screen.term.on_stderr(|| list.interact()).ok();
+        shown(&format!("{title}: {}", chosen.map_or("left", |i| &rows[i].0)));
+        chosen
+    }
+
+    /// Asks before `things` are erased, once for all of them: true when the
+    /// word was typed.
+    pub fn erases(&self, things: &[String]) -> bool {
+        let Some(mut screen) = self.screen() else { return false };
+        screen.settle(&[]);
+        term::forget_typed();
+        let (title, list): (String, &[String]) = match things {
+            [one] => (format!("This erases {one}"), &[]),
+            many => ("This erases".to_owned(), many),
+        };
+        let named = format!("This erases {}", things.join(", "));
+        let (mut text, mut said) = (String::new(), ink(MUTED, "Esc cancels"));
+        loop {
+            let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, thing))).collect();
+            rows.push(format!("  {} {} {} {}", ink(FG, "Type"), strong(TITLE, WORD), ink(FG, "to continue:"), ink(TITLE, &text)));
+            rows.push(format!("  {said}"));
+            screen.block(&open("▲", RED, &strong(RED, &title), rows));
+            let column = "│  Type  to continue: ".chars().count() + WORD.len() + text.len() + 1;
+            let byte = match screen.term.typed_at(3, column, Duration::from_millis(500)) {
+                Typed::Nothing => continue,
+                Typed::Gone => 4,
+                Typed::Byte(byte) => byte,
+            };
+            match byte {
+                0x7f | 8 => {
+                    text.pop();
+                }
+                b' '..=b'~' if text.len() < 12 => text.push(byte as char),
+                _ => match screen.key_of(byte) {
+                    Key::Enter if text.trim().eq_ignore_ascii_case(WORD) => {
+                        shown(&format!("{named}: approved"));
+                        let mut rows = vec![format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, &title))];
+                        rows.extend(list.iter().map(|thing| format!("{}  {}", side(TRACK), ink(SUB, thing))));
+                        if list.is_empty() {
+                            rows.push(format!("{}  {}", side(TRACK), ink(SUB, WORD)));
+                        }
+                        rows.push(side(TRACK));
+                        screen.settle(&rows);
+                        return true;
+                    }
+                    Key::Enter => {
+                        said = ink(YELLOW, &match text.trim() {
+                            "" => format!("Type {WORD}, or press Esc to cancel"),
+                            typed => format!("\"{typed}\" doesn't match, try again"),
+                        });
+                        text.clear();
+                    }
+                    Key::Leave => {
+                        screen.left(&title);
+                        return false;
+                    }
+                    Key::Other | Key::Nothing => {}
+                },
+            }
+        }
+    }
+
+    /// The device's storage, and what the person marks on it: the system's
+    /// new size and whether its snapshot goes. None where they leave.
+    pub fn storage(&self, disk: &Storage) -> Option<(u32, bool)> {
+        let mut screen = self.screen()?;
+        screen.settle(&[]);
+        term::forget_typed();
+        let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", disk.total)));
+        let mut at = disk.start();
+        let coloured = screen.term.coloured();
+        let mut drawn: Option<(Marked, usize)> = None;
+        loop {
+            let room = screen.room().saturating_sub(1);
+            if drawn.as_ref() != Some(&(at.clone(), room)) {
+                let rows = storage::screen(disk, &at, room).into_iter().map(|line| if coloured { line.painted } else { line.plain });
+                screen.block(&open("◆", BLUE, &title, rows));
+                drawn = Some((at.clone(), room));
+            }
+            let first = match screen.term.typed(Duration::from_millis(200)) {
+                Typed::Byte(byte) => byte,
+                // The window may have another width now.
+                Typed::Nothing => continue,
+                Typed::Gone => 4,
+            };
+            let term = &mut screen.term;
+            let mut next = || match term.typed(Duration::from_millis(30)) {
+                Typed::Byte(byte) => Some(byte),
+                _ => None,
+            };
+            let (marked, ends) = storage::press(disk, &at, first, &mut next, room);
+            at = marked;
+            match ends {
+                Some(Ends::Taken(gb)) => {
+                    screen.answered("Storage", &disk.change(gb));
+                    return Some((gb, at.removing));
+                }
+                Some(Ends::Left) => {
+                    screen.left("Storage");
+                    return None;
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// A step's rows, drawn over the ones before ([`Ui::step_over`] ends it).
+    pub fn step(&self, title: &str, rows: impl FnOnce(usize) -> Vec<String>) {
+        if let Some(mut screen) = self.screen() {
+            screen.live = None;
+            let rows = rows(screen.room().saturating_sub(3));
+            screen.block(&open("◆", BLUE, &strong(TITLE, title), rows.into_iter().map(|row| format!("  {row}"))));
+        }
+    }
+
+    /// The step ends, with its answer; None: the person left it.
+    pub fn step_over(&self, title: &str, answer: Option<&str>) {
+        if let Some(mut screen) = self.screen() {
+            match answer {
+                Some(answer) => screen.answered(title, answer),
+                None => screen.left(title),
+            }
+        }
+    }
+
+    /// The next key at a step, waited for at most this long.
+    pub fn key(&self, wait: Duration) -> Key {
+        self.screen().map_or(Key::Nothing, |mut screen| screen.key(wait))
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::SeqCst);
+        // The ticker may hold the terminal a moment longer than this.
+        if let Some(mut screen) = self.screen() {
+            screen.settle(&[]);
+            screen.term.leave();
+        }
+    }
+}
+
+fn lock(screen: &Mutex<Screen>) -> MutexGuard<'_, Screen> {
+    screen.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_as_a_person_says_it() {
+        for (secs, said) in [(0, "1 second"), (41, "41 seconds"), (89, "89 seconds"), (90, "2 minutes"), (149, "2 minutes"), (150, "3 minutes")] {
+            assert_eq!(spoken(Duration::from_secs(secs)), said);
+        }
+    }
+
+    #[test]
+    fn bold_words_in_wrapped_text() {
+        let plain = |text: &str, room| rich(text, YELLOW, room).iter().map(|row| console::strip_ansi_codes(row).into_owned()).collect::<Vec<_>>();
+        assert_eq!(plain("If your Mac asks, click **Cancel**.", 79), ["If your Mac asks, click Cancel."]);
+        assert_eq!(plain("If your Mac asks, click **Cancel**.", 20), ["If your Mac asks,", "click Cancel."]);
+    }
+
+    #[test]
+    fn a_script_is_asked_nothing() {
+        let ui = Ui { screen: None, json: true, ended: Default::default() };
+        assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default()).is_none());
+    }
+
+    /// The screens as they are drawn, to look at in a terminal: `cargo test
+    /// -p orchard-cli --lib the_screens -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "draws on the terminal and waits for keys"]
+    fn the_screens() {
+        let ui = Ui::on(Term::beside(), "orchard resize");
+        let row = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        ui.now("Connect your iPhone or iPad by USB");
+        std::thread::sleep(Duration::from_millis(900));
+        let _ = ui.choose("Device", &[row("iPhone 6s", "iOS 15.3.1"), row("iPad Air 2", "Linux")]);
+        let _ = ui.choose("Access method", &[row("Ramdisk (recommended)", "DFU"), row("palera1n", "DFU"), row("Dopamine", "Apple ID, app")]);
+        ui.warn("Brave Browser is using your iPhone.");
+        ui.warn("If your Mac asks to update or restore your iPhone, click **Cancel**.");
+        for percent in 0..20 {
+            ui.percent("Downloading", percent * 5);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        super::super::dfu_steps::shown_for_a_look(&ui);
+        ui.now("Starting the ramdisk");
+        std::thread::sleep(Duration::from_millis(900));
+        ui.warn("The ramdisk is iOS 15.8.8, installed is 15.3.1. If this fails, try:\nORCHARD_RAMDISK_VERSION=15.3.1 orchard resize");
+        let disk = Storage { total: 32, os: "iOS".into(), now: 28, used: 14, floor: 20, snapshot: true, held: Some(6), removable: true, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
+        let marked = ui.storage(&disk);
+        if let Some((gb, _)) = marked.filter(|(_, removing)| ui.erases(&disk.erased(*removing))) {
+            for percent in 0..=100 {
+                ui.percent("Resizing iOS", percent);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ui.done(&format!("Resized iOS from 28 GB to {gb} GB in {}", spoken(Duration::from_secs(120))));
+            ui.end("Your iPhone is restarting into iOS");
+        } else {
+            ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, LEFT));
+        }
+        ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, "the split stopped").hint("your iPhone restarts into iOS"));
+    }
+}
