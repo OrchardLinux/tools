@@ -71,13 +71,13 @@ impl Storage {
     /// What the first Esc says: leaving gives up the whole way into the
     /// ramdisk, so it takes a second one.
     fn leaving(&self) -> String {
-        format!("Press Esc again to leave. Your {} then restarts into {}.", orchard_flow::device_word(), self.os)
+        format!("Press Esc again to restart into {}.", self.os)
     }
 
     /// What the first Enter says where no other question follows: what a
     /// resize erases is asked for after this screen.
     fn applying(&self, gb: u32, removing: bool) -> Option<String> {
-        (gb != self.now && self.erased(removing).is_empty()).then(|| format!("Press Enter again to resize {} from {} GB to {gb} GB.", self.os, self.now))
+        (gb != self.now && self.erased(removing).is_empty()).then(|| format!("Press Enter again to resize {} to {gb} GB.", self.os))
     }
 
     fn range(&self, removing: bool) -> Range {
@@ -291,7 +291,7 @@ mod tests {
         let small = key(&d, &d.start(), b"m").0;
         let (once, ends) = key(&d, &small, b"\x1b");
         assert_eq!((once.size.gb, ends), (23, None));
-        assert!(once.size.note.as_deref().unwrap().starts_with("Press Esc again to leave."));
+        assert!(once.size.note.as_deref().unwrap().starts_with("Press Esc again to restart into iOS."));
         assert_eq!(key(&d, &once, b"\x1b").1, Some(Ends::Left));
         // Any other key goes on, and Esc asks again after it.
         let on = key(&d, &once, b"\x1b[C").0;
@@ -301,7 +301,7 @@ mod tests {
         let bare = Storage { parts: vec![], ..phone() };
         let small = key(&bare, &bare.start(), b"m").0;
         let (sure, ends) = key(&bare, &small, b"\r");
-        assert_eq!((sure.size.note.as_deref(), ends), (Some("Press Enter again to resize iOS from 28 GB to 23 GB."), None));
+        assert_eq!((sure.size.note.as_deref(), ends), (Some("Press Enter again to resize iOS to 23 GB."), None));
         assert_eq!(key(&bare, &sure, b"\r").1, Some(Ends::Taken(23)));
         assert_eq!(key(&bare, &sure, b"\x1b").1, None);
         assert_eq!(key(&bare, &sure, b"\x1b[C").0.once, None);
