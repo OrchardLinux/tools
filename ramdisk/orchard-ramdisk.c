@@ -766,8 +766,11 @@ static int inspect(layout *l, int query_minimum) {
         }
 #endif
         if (!strcmp(p->type, APFS_TYPE)) {
-            if (l->apfs >= 0) { snprintf(l->issue, sizeof l->issue, "more than one APFS container on disk0"); close(fd); return -1; }
-            l->apfs = l->count - 1;
+            // tvOS 14 and later keep Apple's recovery system in a second, small
+            // APFS partition at the end of an Apple TV HD's disk: the system's
+            // own is the largest.
+            const part *other = l->apfs >= 0 ? &l->parts[l->apfs] : NULL;
+            if (!other || p->last - p->first > other->last - other->first) l->apfs = l->count - 1;
         }
     }
     if (l->apfs < 0) { snprintf(l->issue, sizeof l->issue, "no APFS container on disk0"); close(fd); return -1; }
@@ -880,7 +883,7 @@ static void layout_json(buf *b, const layout *l, const char *dev) {
          l->container_id, l->parts[l->apfs].id, (long long)l->capacity, (long long)l->allocated);
     if (l->minimum > 0) putf(b, "%lld", (long long)l->minimum);
     else puts_(b, "null");
-    puts_(b, ",\"growthSupported\":false,\"issue\":null");
+    puts_(b, ",\"growthSupported\":true,\"issue\":null");
     if (snapshot_json[0]) {
         puts_(b, ",\"systemSnapshot\":");
         puts_(b, snapshot_json);
@@ -1805,6 +1808,71 @@ static double shrink_fraction(shrink_watch *w) {
     return done > 1 ? 1 : done;
 }
 
+#ifndef ORCHARD_TEST
+// The size in bytes the kernel gives partition `bsd`; 0 where it can't be read.
+static uint64_t partition_bytes(const char *bsd) {
+    char path[48];
+    uint32_t sector = 0;
+    uint64_t blocks = 0;
+    snprintf(path, sizeof path, "/dev/r%s", bsd);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    if (ioctl(fd, GET_BLOCK_SIZE, &sector) || ioctl(fd, GET_BLOCK_COUNT, &blocks)) blocks = 0;
+    close(fd);
+    return blocks * sector;
+}
+
+// Asks the kernel to read the partition table again, as resize-apfs does
+// (raf_reprobe_partitions): the disk's partition scheme, then its media.
+static void reprobe_partitions(void) {
+    // In IOKit on the device, but not in the iOS SDK.
+    kern_return_t (*probe)(io_service_t, uint32_t) = (kern_return_t (*)(io_service_t, uint32_t))dlsym(RTLD_DEFAULT, "IOServiceRequestProbe");
+    if (!probe) { say("reprobe: IOKit has no IOServiceRequestProbe here"); return; }
+    io_service_t media = IOServiceGetMatchingService(MACH_PORT_NULL, IOBSDNameMatching(MACH_PORT_NULL, 0, disk));
+    if (!media) { say("reprobe: no media for %s", disk); return; }
+    io_iterator_t children = 0;
+    kern_return_t scheme = -1;
+    if (IORegistryEntryGetChildIterator(media, "IOService", &children) == KERN_SUCCESS) {
+        io_object_t child;
+        while ((child = IOIteratorNext(children))) {
+            if (scheme == -1 && IOObjectConformsTo(child, "IOPartitionScheme")) scheme = probe(child, 0);
+            IOObjectRelease(child);
+        }
+        IOObjectRelease(children);
+    }
+    kern_return_t whole = scheme == KERN_SUCCESS ? KERN_SUCCESS : probe(media, 0);
+    IOObjectRelease(media);
+    say("reprobe of %s: partition scheme 0x%x, media 0x%x", disk, scheme, whole);
+}
+
+// Grows the container into its partition, whose larger size is in the GPT
+// already. 0, or why not in `why`: iOS then has its size as before, in a
+// larger partition, and the same split asked for again goes on from there.
+static int grow(int index, int64_t bytes, char *why, size_t max) {
+    char bsd[32];
+    snprintf(bsd, sizeof bsd, "%ss%d", disk, index);
+    if (partition_bytes(bsd) < (uint64_t)bytes) {
+        reprobe_partitions();
+        for (int i = 0; i < 40 && partition_bytes(bsd) < (uint64_t)bytes; i++) usleep(250000);
+    }
+    uint64_t seen = partition_bytes(bsd);
+    say("grow: the kernel gives %s %llu bytes, %lld are asked for", bsd, (unsigned long long)seen, (long long)bytes);
+    if (seen < (uint64_t)bytes) {
+        snprintf(why, max, "The partition is larger now, but this start does not see it yet. iOS is as it was; run the resize again to finish it.");
+        return -1;
+    }
+    void *apfs = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_LOCAL | RTLD_LAZY);
+    int (*fn)(const char *, uint64_t) = apfs ? (int (*)(const char *, uint64_t))dlsym(apfs, "APFSContainerResize") : NULL;
+    int status = fn ? fn(bsd, (uint64_t)bytes) : ENOSYS;
+    say("APFSContainerResize(%s, %lld) to grow: %d", bsd, (long long)bytes, status);
+    static layout now;
+    if (!inspect(&now, 0) && now.capacity == bytes) return 0;
+    kernel_said("the refused growth");
+    snprintf(why, max, "iOS's APFS did not grow (status %d); it is %lld bytes, as before.", status, (long long)now.capacity);
+    return -1;
+}
+#endif
+
 // The split itself, in its own process.
 static void split_work(const layout *l, int64_t bytes, const int *gone, int ngone) {
     char why[256] = "", pid[24];
@@ -1903,10 +1971,28 @@ static void split_work(const layout *l, int64_t bytes, const int *gone, int ngon
     release_volumes();
 #endif
     if (gpt_write(l, bytes, gone, ngone, why, sizeof why) || inspect(&now, 0)) {
-        operation_write("stopped", why[0] ? why : now.issue, bytes, before, bytes);
+        operation_write("stopped", why[0] ? why : now.issue, bytes, before, now.capacity ? now.capacity : before);
         return;
     }
+#ifndef ORCHARD_TEST
+    if (bytes > now.capacity) {
+        if (grow(a->index, bytes, why, sizeof why) || inspect(&now, 0)) {
+            operation_write("stopped", why[0] ? why : now.issue, bytes, before, now.capacity ? now.capacity : before);
+            return;
+        }
+    }
+#endif
     operation_write("completed", NULL, bytes, before, now.capacity);
+}
+
+// The last sector iOS's partition may reach: the one before the first
+// partition after it that is no Linux one (tvOS's recovery container), else
+// the disk's last usable one.
+static int64_t split_end(const layout *l) {
+    int64_t after = l->parts[l->apfs].last, end = (int64_t)l->last_usable;
+    for (int i = 0; i < l->count; i++)
+        if (l->parts[i].first > after && !is_linux(l->parts[i].type) && l->parts[i].first - 1 < end) end = l->parts[i].first - 1;
+    return end;
 }
 
 // {"split": {"apfs_bytes": N, "revision": "…", "replacing": ["…"]}}: checks
@@ -1922,15 +2008,15 @@ static int split_start(const char *line, char *why, size_t max) {
     if (strstr(current, "\"status\":\"running\"")) { snprintf(why, max, "A split is running."); return -1; }
     if (text(line, "revision", revision, sizeof revision) || strcmp(revision, l.revision)) { snprintf(why, max, "Storage changed."); return -1; }
     const part *a = &l.parts[l.apfs];
-    int64_t floor = l.minimum > l.allocated ? l.minimum : l.allocated, room = (a->last - a->first + 1) * (int64_t)l.sector;
+    int64_t floor = l.minimum > l.allocated ? l.minimum : l.allocated, room = (split_end(&l) - a->first + 1) * (int64_t)l.sector;
     // A test: APFS itself is asked for less than the minimum it reports, and
     // answers for itself.
     if (boolean(line, "below_minimum")) {
         say("split: below APFS's reported minimum (%lld) on request; what is in use is %lld", (long long)l.minimum, (long long)l.allocated);
         floor = l.allocated;
     }
-    if (bytes <= 0 || bytes % 4096 || bytes % l.sector || bytes > l.capacity || bytes > room || bytes < floor) {
-        snprintf(why, max, "iOS cannot be resized to %lld bytes (between %lld and %lld).", bytes, (long long)floor, (long long)l.capacity);
+    if (bytes <= 0 || bytes % 4096 || bytes % l.sector || bytes > room || bytes < floor) {
+        snprintf(why, max, "iOS cannot be resized to %lld bytes (between %lld and %lld).", bytes, (long long)floor, (long long)room);
         return -1;
     }
     // The Linux partitions right after the container, up to the first of

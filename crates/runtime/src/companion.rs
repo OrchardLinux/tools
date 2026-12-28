@@ -340,7 +340,9 @@ impl StorageLayout {
         if bytes < floor {
             return Err(Error::new(Code::InvalidInput, "iPadOS can't give up that much space"));
         }
-        Ok(bytes / self.sector_size * self.sector_size)
+        // Whole APFS blocks, on a disk with smaller sectors too.
+        let unit = self.sector_size.max(4096);
+        Ok(bytes / unit * unit)
     }
 }
 
