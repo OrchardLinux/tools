@@ -448,6 +448,19 @@ fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
     fitting
 }
 
+/// The iOS versions a route works on: "iOS 12 to 14", "iOS 15 or later".
+fn works_on(versions: &[(orchard_flow::Version, Option<orchard_flow::Version>)]) -> Option<String> {
+    let os = if orchard_flow::device_os() == "tvOS" { "tvOS" } else { "iOS" };
+    let first = versions.iter().map(|v| v.0).min()?.0;
+    // An open end counts as the last.
+    let last = versions.iter().map(|v| v.1.map(|end| end.0)).reduce(|a, b| a.zip(b).map(|(a, b)| a.max(b)))?;
+    Some(match last {
+        None => format!("{os} {first} or later"),
+        Some(last) if last == first => format!("{os} {first}"),
+        Some(last) => format!("{os} {first} to {last}"),
+    })
+}
+
 /// What a person needs for a route, as the question says it.
 fn needs(helper: orchard_flow::Helper) -> &'static str {
     use orchard_flow::Helper;
@@ -476,10 +489,16 @@ fn choose_route(found: &Found, ui: &Ui) -> Result<&'static str> {
         ui.say(&format!("Access by {}", route_names(*first).0));
         return Ok(route_names(*first).1);
     }
+    // One in DFU or recovery mode doesn't say which iOS it has: the person
+    // sees which one each method is for.
+    let hint = |helper: orchard_flow::Helper| {
+        let versions = device.routes.access.iter().find(|a| a.helper == helper).map(|a| a.versions.as_slice()).unwrap_or_default();
+        found.ios.is_none().then(|| works_on(versions)).flatten().unwrap_or_else(|| needs(helper).to_owned())
+    };
     let rows: Vec<(String, String)> = choices
         .iter()
         .enumerate()
-        .map(|(i, h)| (format!("{}{}", route_names(*h).0, if i == 0 { RECOMMENDED } else { "" }), needs(*h).to_owned()))
+        .map(|(i, h)| (format!("{}{}", route_names(*h).0, if i == 0 { RECOMMENDED } else { "" }), hint(*h)))
         .collect();
     ui.choose("Access method", &rows).map(|index| route_names(choices[index]).1).ok_or_else(left)
 }
@@ -869,8 +888,9 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             Event::SplitProgress(p) if p.measured_bytes != last => {
                 last = p.measured_bytes;
                 say(named(&format!("iPadOS is {:.2} GB, going to {:.2} GB", p.measured_bytes as f64 / 1e9, p.target_bytes as f64 / 1e9)));
-                // A larger container is there at once: nothing to count.
-                if p.percent() > 0 {
+                // A larger container is there at once: nothing to count. A
+                // smaller one can stay at 0% for a while.
+                if p.percent() > 0 || before.is_some_and(|before| after < before) {
                     ui.percent(&resizing, p.percent());
                 }
             }
@@ -1058,6 +1078,14 @@ mod route_choice_tests {
 
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_route_says_which_ios_it_is_for() {
+        assert_eq!(super::works_on(&[(v("15.0"), None)]).as_deref(), Some("iOS 15 or later"));
+        assert_eq!(super::works_on(&[(v("12.0"), Some(v("14.8.1")))]).as_deref(), Some("iOS 12 to 14"));
+        assert_eq!(super::works_on(&[(v("12.0"), Some(v("12.5.8"))), (v("14.0"), None)]).as_deref(), Some("iOS 12 or later"));
+        assert_eq!(super::works_on(&[]), None);
     }
 
     /// The access routes as routes.toml gives them to a chip that has them

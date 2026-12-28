@@ -268,13 +268,18 @@ impl Screen {
 
     /// The storage until a size is taken (its GB) or left.
     fn marks(&mut self, disk: &Storage, mut at: Marked) -> (Marked, Result<u32, Left>) {
-        let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", disk.total)));
+        let size = format!("{} GB", disk.total);
         let coloured = self.term.coloured();
         let mut drawn: Option<(Marked, usize)> = None;
         loop {
             let room = self.room().saturating_sub(1);
             if drawn.as_ref() != Some(&(at.clone(), room)) {
                 let rows = storage::screen(disk, &at, room).into_iter().map(|line| if coloured { line.painted } else { line.plain });
+                let mut title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &size));
+                if let Some(note) = &at.size.note {
+                    let left = room.saturating_sub("◆  Storage    ".chars().count() + size.len());
+                    title += &format!("  {}", ink(YELLOW, &term::cut_end(note, left)));
+                }
                 self.block(&open("◆", BLUE, &title, rows));
                 drawn = Some((at.clone(), room));
             }

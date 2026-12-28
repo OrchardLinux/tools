@@ -183,7 +183,8 @@ pub fn screen(d: &Storage, at: &Marked, room: usize) -> Vec<Line> {
         lines.push(row(APPLE, name, size, FG, "Apple's, stays", MUTED));
     }
     let fitted = |text: &str| super::term::cut_end(text, room.saturating_sub(columns(INDENT)));
-    lines.push(Pen::default().text(INDENT, FG).text(&fitted(at.size.note.as_deref().unwrap_or_default()), YELLOW).done());
+    // What the last key couldn't do stands in the title.
+    lines.push(Pen::default().done());
     let snapshot = match (d.snapshot && d.removable, at.removing) {
         (false, _) => "",
         (true, true) => "s keep snapshot · ",
