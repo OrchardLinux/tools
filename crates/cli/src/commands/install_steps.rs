@@ -181,7 +181,7 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
         orchard_flow::set_device_model(device.model);
     }
     // For the whole run: the install system is asked about too.
-    let _allow = args.demo.is_none().then(|| ui.say_allow(unit.global.selector(None)));
+    let _watching = args.demo.is_none().then(|| ui.watch(unit.global.selector(None)));
     let system = system(ui, global, args, given, unit.device.as_ref().map(|d| d.arm))?;
     let start = Start { global: unit.global.clone(), args, given, system };
     ui.now("Reading the release");

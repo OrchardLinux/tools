@@ -2018,7 +2018,7 @@ const USED_AGAIN: Duration = Duration::from_secs(10);
 /// is said again for another program, and for the same one only after the
 /// device was there without it for USED_AGAIN: it went away and came back.
 #[derive(Default)]
-struct UsedNotice {
+pub(super) struct UsedNotice {
     said: Option<String>,
     /// Since when the device is connected with no program using it.
     free_since: Option<Instant>,
@@ -2027,7 +2027,7 @@ struct UsedNotice {
 impl UsedNotice {
     /// Whether to say now that PROGRAM is using the device; CONNECTED:
     /// the device is on USB (off it nobody can tell who would use it).
-    fn say(&mut self, program: Option<&str>, connected: bool, now: Instant) -> bool {
+    pub(super) fn say(&mut self, program: Option<&str>, connected: bool, now: Instant) -> bool {
         let Some(name) = program else {
             match connected {
                 true => self.free_since = self.free_since.or(Some(now)),

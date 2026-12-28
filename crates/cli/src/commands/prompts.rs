@@ -495,7 +495,7 @@ pub struct Ui {
     json: bool,
     ended: Arc<AtomicBool>,
     given: Given,
-    /// What macOS asks was told of, each once a run.
+    /// What was said already of what can come up at any time.
     told: Arc<Told>,
 }
 
@@ -503,6 +503,15 @@ pub struct Ui {
 struct Told {
     allow: AtomicBool,
     restore: AtomicBool,
+    used: Mutex<super::install::UsedNotice>,
+}
+
+impl Told {
+    /// The words for PROGRAM having the device open, unless they stand there.
+    fn used(&self, program: Option<&str>, connected: bool) -> Option<String> {
+        let say = self.used.lock().unwrap_or_else(|e| e.into_inner()).say(program, connected, Instant::now());
+        program.filter(|_| say).map(|name| orchard_flow::for_device(&format!("{name} is using your iPad.")).to_owned())
+    }
 }
 
 /// What the flags of a run say for every step in it.
@@ -645,30 +654,48 @@ impl Ui {
         }
     }
 
-    /// Says to click Allow when macOS asks to connect the device: it holds
-    /// back each mode it hasn't seen until then, up to four on the way into
-    /// the ramdisk. Said once a run, looked for while the result is kept.
-    pub fn say_allow(&self, selector: orchard_device::select::Selector) -> Allow {
+    /// Looks after the device while the result is kept, and says what the
+    /// person has to know, whenever it comes up. On macOS, to click Allow: it
+    /// holds back each mode it hasn't seen until then, up to four on the way
+    /// into the ramdisk (said once a run). And which other program has the
+    /// device open, also one that was opened in the middle of the run.
+    pub fn watch(&self, selector: orchard_device::select::Selector) -> Watching {
         let over = Arc::new(AtomicBool::new(false));
-        if let (true, Some(screen)) = (cfg!(target_os = "macos"), self.screen.clone()) {
+        if let Some(screen) = self.screen.clone() {
             let (over, ended, told) = (over.clone(), self.ended.clone(), self.told.clone());
-            std::thread::spawn(move || loop {
-                let asks = orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d));
-                let mut screen = lock(&screen);
-                if over.load(Ordering::SeqCst) || ended.load(Ordering::SeqCst) {
-                    return;
-                }
-                if asks {
-                    if !told.allow.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(move || {
+                let mut next = Instant::now();
+                loop {
+                    let there: Vec<_> = orchard_usb::list().unwrap_or_default().into_iter().filter(|d| selector.matches(d)).collect();
+                    let asks = cfg!(target_os = "macos") && there.iter().any(|d| d.approval_pending);
+                    // Looked up before the terminal is taken: it runs a tool.
+                    let used = (Instant::now() >= next).then(|| {
+                        next = Instant::now() + Duration::from_secs(1);
+                        there.iter().find_map(|d| orchard_runtime::using::program(&d.location)).map(|(_, name)| name)
+                    });
+                    let mut screen = lock(&screen);
+                    if over.load(Ordering::SeqCst) || ended.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if asks && !told.allow.swap(true, Ordering::SeqCst) {
                         screen.warn(orchard_flow::for_device(ALLOW));
                     }
-                    return;
+                    if let Some(text) = used.and_then(|name| told.used(name.as_deref(), !there.is_empty())) {
+                        screen.warn(&text);
+                    }
+                    drop(screen);
+                    std::thread::sleep(Duration::from_millis(500));
                 }
-                drop(screen);
-                std::thread::sleep(Duration::from_millis(500));
             });
         }
-        Allow(over)
+        Watching(over)
+    }
+
+    /// Which other program has the device open, as looked up just now.
+    pub fn used_by(&self, program: Option<&str>, connected: bool) {
+        if let Some(text) = self.told.used(program, connected) {
+            self.warn(&text);
+        }
     }
 
     /// The same without waiting for macOS to ask.
@@ -961,10 +988,10 @@ impl Ui {
 
 const ALLOW: &str = "If your Mac asks to connect your iPad, click **Allow** each time.";
 
-/// The watch for macOS's question ([`Ui::say_allow`]); ends when dropped.
-pub struct Allow(Arc<AtomicBool>);
+/// The watch over the device ([`Ui::watch`]); ends when dropped.
+pub struct Watching(Arc<AtomicBool>);
 
-impl Drop for Allow {
+impl Drop for Watching {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }

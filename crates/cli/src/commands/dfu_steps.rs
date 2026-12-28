@@ -124,14 +124,15 @@ fn left() -> Error {
 /// Takes the device there with the person at the terminal; it is in DFU
 /// mode when this returns. `global` names the one device it is about.
 pub fn reach(ui: &Ui, global: &Global) -> Result<()> {
-    let _allow = ui.say_allow(global.selector(None));
+    let _watching = ui.watch(global.selector(None));
     go_there(ui, global)?;
     allowed(ui, global);
     Ok(())
 }
 
 /// Waits while macOS holds the device back: no program can open it before
-/// Allow is clicked.
+/// Allow is clicked. Then says who else has it open: a browser takes it the
+/// moment it is back, and the run may end before the watch looks again.
 fn allowed(ui: &Ui, global: &Global) {
     let (selector, since) = (global.selector(None), Instant::now());
     while since.elapsed() < HELD && orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d)) {
@@ -139,15 +140,15 @@ fn allowed(ui: &Ui, global: &Global) {
         ui.now("Waiting for you to click Allow");
         std::thread::sleep(Duration::from_millis(500));
     }
+    if let Some(device) = orchard_usb::list().unwrap_or_default().into_iter().find(|d| selector.matches(d)) {
+        ui.used_by(orchard_runtime::using::program(&device.location).map(|(_, name)| name).as_deref(), true);
+    }
 }
 
 fn go_there(ui: &Ui, global: &Global) -> Result<()> {
     let selector = global.selector(None);
     let there = orchard_usb::list().unwrap_or_default().into_iter().find(|d| selector.matches(d));
     let running = there.as_ref().is_some_and(|d| matches!(d.mode, Mode::Normal | Mode::Linux));
-    if let Some((_, name)) = there.as_ref().and_then(|d| orchard_runtime::using::program(&d.location)) {
-        ui.warn(for_device(&format!("{name} is using your iPad.")));
-    }
     if let Some(usb) = there.filter(|d| d.mode == Mode::Linux) {
         let catalog = Catalog::open(&global.data_dir()?)?;
         let board = orchard_runtime::board_of(&catalog, &usb).and_then(|name| catalog.board(&name).ok());
@@ -549,6 +550,10 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Err(Error::new(Code::Io, "the watch over the device stopped")),
         };
+        // The scripted device has nobody else on USB to look for.
+        if demo {
+            ui.used_by(flow.used_by.as_ref().map(|(_, name)| name.as_str()), flow.at.is_some());
+        }
         if let Some((said, why, ..)) = install::failed_asset(&flow) {
             return Err(Error::new(Code::Io, said).hint(why));
         }
