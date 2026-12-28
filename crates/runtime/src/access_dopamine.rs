@@ -614,12 +614,17 @@ pub fn device(selector: &orchard_device::select::Selector) -> Result<String> {
     }
 }
 
-/// xtool 2.0.0-beta.5, which signs with an Apple ID and installs, with
+/// xtool 2.0.0-beta.6, which signs with an Apple ID and installs, with
 /// the sizes and checksums of its release files. The beta has the fixes
-/// that signing again every 7 days runs into. Before this one, the sign-in
-/// stopped at the device token (`xtool ds anisette`: "Key 'X-Apple-I-MD-M'
-/// not found", 2.0.0-beta.2 on 2026-12-21; this one fetches it).
-const XTOOL: &str = "https://github.com/xtool-org/xtool/releases/download/2.0.0-beta.5";
+/// that signing again every 7 days runs into. 2.0.0-beta.2 stopped at the
+/// device token (`xtool ds anisette`: "Key 'X-Apple-I-MD-M' not found",
+/// 2026-12-21). With 2.0.0-beta.5, Apple refused the sign-in with HTTP
+/// 503: the token server it had built in described its made-up Mac as
+/// running macOS 10.12.6. This one asks a server that describes a current
+/// macOS and sends what Xcode sends with it, which also ends Apple's
+/// -29004 and -20970 errors (xtool#569). A server the person names in
+/// XTL_OMNISETTE_URL still comes first: xtool reads it itself.
+const XTOOL: &str = "https://github.com/xtool-org/xtool/releases/download/2.0.0-beta.6";
 
 struct Xtool {
     asset: &'static str,
@@ -632,13 +637,13 @@ struct Xtool {
 
 fn xtool_pin() -> Option<Xtool> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "aarch64") => Some(Xtool { asset: "xtool-aarch64.AppImage", bytes: 97_360_392, sha256: "7078c51d8e55fc42df406609608a69cd7f6099c485adfd1d6292122d331bca11", member: None }),
-        ("linux", "x86_64") => Some(Xtool { asset: "xtool-x86_64.AppImage", bytes: 101_804_536, sha256: "40f3e09574912254486c3f27456618409e7cb305b1997e59ddbe09b4f42f14b9", member: None }),
+        ("linux", "aarch64") => Some(Xtool { asset: "xtool-aarch64.AppImage", bytes: 97_495_560, sha256: "fbd985cf947f6b1bbd90603bce507a2401caaebb78d64999dbca904c7b726f09", member: None }),
+        ("linux", "x86_64") => Some(Xtool { asset: "xtool-x86_64.AppImage", bytes: 101_951_992, sha256: "3a722e288c298378ca796495f5a50a27f0dc2f39690935d019073b5125a76f39", member: None }),
         ("macos", _) => Some(Xtool {
             asset: "xtool.app.zip",
-            bytes: 55_738_916,
-            sha256: "f3397d46080faf83c4b034e41ce271775c8de60162cc7f7c45ec7f7b71db231e",
-            member: Some(("xtool.app/Contents/MacOS/xtool", "ef0eaaf8e5e87c92140594cad6521e17286212ffa5729300d8f958c10ef1a07d")),
+            bytes: 55_751_244,
+            sha256: "acae26b8cbaf170d8c38d66fe504950936de4ddb9e0ba57a2aecb56abd0f73d9",
+            member: Some(("xtool.app/Contents/MacOS/xtool", "0072a5079542cb3fc3c6e89632701678d17c931aa9de9c02d1477d83964f92f3")),
         }),
         _ => None,
     }
@@ -795,13 +800,8 @@ const XTOOL_ANSWERS: &[crate::chain::Answer<'static>] = &[crate::chain::Answer {
 }];
 
 /// xtool's environment: the macOS app starts its window without XTL_CLI;
-/// the AppImage runs without FUSE when it unpacks itself. Its device
-/// tokens come through the stand-in on this computer, which is what makes
-/// Apple take the sign-in ([`crate::xtool_tokens`]).
+/// the AppImage runs without FUSE when it unpacks itself.
 fn xtool_env(command: &mut Command) -> &mut Command {
-    if let Some(address) = crate::xtool_tokens::address() {
-        command.env("XTL_OMNISETTE_URL", address);
-    }
     command.env("XTL_CLI", "1").env("APPIMAGE_EXTRACT_AND_RUN", "1")
 }
 

@@ -4020,7 +4020,6 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "ureq",
- "webpki-roots",
 ]
 
 [[package]]

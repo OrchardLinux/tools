@@ -1101,6 +1101,22 @@ fn launcher_starts_a_single_entry_immediately() {
 }
 
 #[test]
+fn launcher_is_done_once_m1n1_goes_on_by_itself() {
+    for picker in [false, true] {
+        let flow = Flow { state: launching(), ..Flow::new() };
+        let (flow, e) = step(App::Launcher, flow, Event::StartsByItself { picker });
+        assert!(matches!(flow.state, State::Starting { .. }));
+        assert!(flow.entry_started && flow.picker == picker);
+        assert!(e.is_empty(), "the computer starts nothing more: {e:?}");
+        // The device leaving USB, as it does now, starts nothing again.
+        let (flow, e) = step(App::Launcher, flow, Event::Detached { id: ipad6().id });
+        assert!(flow.entry_started, "still handed over");
+        let starts = |e: &Effect| matches!(e, Effect::ListEntries(_) | Effect::BootEntry(_));
+        assert!(!e.iter().any(starts), "{e:?}");
+    }
+}
+
+#[test]
 fn launcher_asked_to_ask_starts_no_single_entry_by_itself() {
     let (flow, _) = step(App::Launcher, Flow::new(), Event::AskEntry);
     let (flow, _) = step(App::Launcher, flow, dfu(ipad6()));
@@ -3340,6 +3356,28 @@ fn on_a12_the_whole_ipad_takes_the_usbliter8_path_from_ipados() {
     assert!(e.contains(&Effect::RestartIpad), "as after \"Your iPad is ready\": a normal restart for the board");
     assert!(!e.iter().any(|e| matches!(e, Effect::EnterRecovery(_) | Effect::RestartFromRecovery(_) | Effect::PrepareRecovery(_))), "nothing restarts it: {e:?}");
     assert!(!matches!(flow.state, State::DfuAgain { .. }), "no guidance into DFU mode");
+}
+
+#[test]
+fn an_install_that_erased_ipados_never_says_it_is_still_there() {
+    let app = App::Installer;
+    let installing = |whole_ipad: bool| {
+        let state = State::Installing { device: xr(), percent: 40, link: Link::Up, streamed: false, step: None };
+        Flow { state, whole_ipad, ..Flow::new() }
+    };
+    let failed = |whole_ipad: bool, event: Event| {
+        let (flow, _) = step(app, installing(whole_ipad), event);
+        assert!(matches!(flow.state, State::InstallFailed { .. }), "{:?}", flow.state);
+        flow.install_failed_text()
+    };
+    // In the words of the device on the cable, a global other tests change.
+    let refused = || Event::InstallRefused("reads back differently".into());
+    assert!(failed(false, refused()).ends_with(" and your data weren't touched."));
+    assert!(failed(true, refused()).ends_with(" and your data may be erased already."));
+    assert!(failed(true, Event::InstallRefusedUntouched("too small".into())).ends_with(" and your data weren't touched."));
+    // The end still knows it, for what a restart does.
+    let (flow, _) = step(app, installing(true), Event::InstallFinished { ok: true });
+    assert!(flow.whole_ipad && matches!(flow.state, State::Starting { .. }), "{:?}", flow.state);
 }
 
 #[test]
