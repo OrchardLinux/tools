@@ -26,17 +26,20 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   and 13, and `--access dopamine` on Linux or with `--xtool`) uses xtool
   2.0.0-beta.6, which ends Apple's -29004 "possible environment mismatch"
   and -20970 errors. If you signed in to xtool before, sign in again.
-- A key pressed before a question shows no longer answers it. In `orchard
-  resize --ramdisk`, an extra Enter pressed in recovery mode confirmed the
-  size for Linux minutes later, before anyone saw it. Every confirmation,
-  list and size now starts without what was typed earlier.
-- `orchard resize` guides the device into DFU mode with the same steps and
-  countdown as `orchard dfu enter`, `run` and `launch`.
-- `orchard resize --ramdisk` waits for a connected device that doesn't say
-  which iOS it has, and says to replug it, instead of asking for DFU mode.
-  It also says so when the storage was split as chosen already and nothing
-  was changed, and shows the download of Apple's restore system, which
-  looked like a start that hung.
+- `orchard resize` is one guided command with a new look: it asks for the
+  device, the access method and the size, and shows the whole storage, with
+  what is erased, before anything is changed. The last question has a way
+  back, and leaving is asked once more.
+- `orchard resize` makes iOS larger again too, from the ramdisk: up to the
+  whole disk, in seconds. `--size` is now the space to free after iOS, and
+  `--size 0` gives iOS all of it.
+- A resize always erases the partitions after iOS, whatever the size, and
+  asks for the word `erase` first.
+- The ramdisk is the recommended way on every device before the A11. It is
+  always Apple's newest one, whichever iOS is installed.
+- `orchard resize` waits for a person without a time limit, and guides the
+  device into DFU mode through recovery mode or with the buttons only.
+- A key pressed before a question shows no longer answers it.
 - The ibss route no longer stops with "DFU clear status: unknown (error
   0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
   silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to
