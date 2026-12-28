@@ -235,6 +235,17 @@ impl<'a> Plan<'a> {
     /// Makes every buildable output into `root`, checking each against its
     /// hash, and returns what was written.
     pub fn build(&self, inputs: &mut Inputs, root: &Path) -> Result<Vec<Written>> {
+        self.build_heard(inputs, root, &mut |_, _| ())
+    }
+
+    /// [`Plan::build`], telling `heard` how many of how many parts are done:
+    /// the files fetched ahead and the outputs made.
+    pub fn build_heard(
+        &self,
+        inputs: &mut Inputs,
+        root: &Path,
+        heard: &mut dyn FnMut(usize, usize),
+    ) -> Result<Vec<Written>> {
         let mut written = Vec::new();
         // An output already there with the hash the recipe pins is kept:
         // nothing is fetched for it again (the dyld cache's set-files are
@@ -246,6 +257,30 @@ impl<'a> Plan<'a> {
                 None => build.push(entry),
             }
         }
+        // The inputs read whole; the dyld cache ones are read in parts.
+        let whole: Vec<&str> = build
+            .iter()
+            .filter(|(_, steps)| {
+                !matches!(
+                    steps.first(),
+                    Some(Step::H4isp { .. } | Step::IspSetfile { .. })
+                )
+            })
+            .flat_map(|(output, steps)| {
+                let nvram = steps.iter().filter_map(|step| match step {
+                    Step::TrxAddNvram { nvram } => Some(nvram.as_str()),
+                    _ => None,
+                });
+                output.steps[0].input.as_deref().into_iter().chain(nvram)
+            })
+            .collect();
+        let parts = inputs.to_prefetch(&whole)? + build.len();
+        let mut done = 0;
+        heard(done, parts);
+        inputs.prefetch(&whole, MAX_FILE, &mut || {
+            done += 1;
+            heard(done, parts);
+        })?;
         let mut kernels = HashMap::new();
         let mut setfiles = Setfiles::new(&build);
         let mut cameras = HashMap::new();
@@ -264,6 +299,8 @@ impl<'a> Plan<'a> {
                 }
             }
             written.push(write(root, dest, &bytes)?);
+            done += 1;
+            heard(done, parts);
         }
         Ok(written)
     }

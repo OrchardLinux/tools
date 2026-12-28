@@ -1666,9 +1666,9 @@ fn resize_interrupt(presses: usize, warned: Option<Instant>, now: Instant) -> Re
 /// The download the install waits for with the device ready, in words and
 /// as --json names it. Otherwise the step would stand still (the write's
 /// bar at 0%) for as long as the download takes, with nothing saying why.
-fn download_said(flow: &Flow, name: &str) -> Option<(String, String)> {
+fn download_said(flow: &Flow) -> Option<(String, orchard_flow::assets::Asset)> {
     let asset = flow.downloading()?;
-    Some((format!("Still downloading {name}"), kebab(&format!("{asset:?}"))))
+    Some((asset.downloading(), asset))
 }
 
 fn state_name(state: &State) -> String {
@@ -3023,7 +3023,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // Since when the system is written, for its speed, and the download
     // the write waits for, as said last.
     let mut writing_at: Option<Instant> = None;
-    let mut download_shown: Option<String> = None;
+    let mut download_shown: Option<(String, orchard_flow::assets::Asset)> = None;
     let mut reported = 0u8;
     // The split's percent said last without a terminal (every 10).
     let mut split_reported: Option<u32> = None;
@@ -3124,7 +3124,8 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 return code;
             }
             // The download the install waits for, as it goes on.
-            if let (Some(said), Some(percent)) = (&download_shown, orchard_runtime::exec::root_image_percent().filter(|_| out.term.tty)) {
+            if let Some((said, asset)) = download_shown.as_ref().filter(|_| out.term.tty) {
+                let percent = orchard_runtime::exec::fetch_percent(*asset);
                 out.term.live(Some(vec![s(said.clone(), SUB), s(format!("  {percent}%"), MUTED)]));
             }
             continue;
@@ -3779,17 +3780,18 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 }
                 // The device is ready; the install goes on once the
                 // system's files are there too.
-                match download_said(&flow, &name) {
+                match download_said(&flow) {
                     Some((said, asset)) => {
-                        if download_shown.as_ref() != Some(&said) {
-                            out.event(json!({"event": "progress", "waiting_for": asset}));
+                        if download_shown.as_ref().is_none_or(|(_, shown)| *shown != asset) {
+                            out.event(json!({"event": "progress", "waiting_for": kebab(&format!("{asset:?}"))}));
                             if !out.term.tty {
                                 out.sub(said.clone());
                             }
                             out.term.live_restart(vec![s(said.clone(), SUB)]);
-                            download_shown = Some(said.clone());
+                            download_shown = Some((said.clone(), asset));
                         }
-                        if let Some(percent) = orchard_runtime::exec::root_image_percent().filter(|_| out.term.tty) {
+                        if out.term.tty {
+                            let percent = orchard_runtime::exec::fetch_percent(asset);
                             out.term.live(Some(vec![s(said, SUB), s(format!("  {percent}%"), MUTED)]));
                         }
                     }
@@ -3850,18 +3852,19 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         reported = percent;
                         out.sub(format!("{what} {percent}%"));
                     }
-                } else if let Some((said, asset)) = download_said(&flow, &name) {
+                } else if let Some((said, asset)) = download_said(&flow) {
                     // Not writing yet (an install that continues comes
                     // here without the account step's wait).
-                    if download_shown.as_ref() != Some(&said) {
-                        out.event(json!({"event": "progress", "waiting_for": asset}));
+                    if download_shown.as_ref().is_none_or(|(_, shown)| *shown != asset) {
+                        out.event(json!({"event": "progress", "waiting_for": kebab(&format!("{asset:?}"))}));
                         if !out.term.tty {
                             out.sub(said.clone());
                         }
                         out.term.live_restart(vec![s(said.clone(), SUB)]);
-                        download_shown = Some(said.clone());
+                        download_shown = Some((said.clone(), asset));
                     }
-                    if let Some(percent) = orchard_runtime::exec::root_image_percent().filter(|_| out.term.tty) {
+                    if out.term.tty {
+                            let percent = orchard_runtime::exec::fetch_percent(asset);
                         out.term.live(Some(vec![s(said, SUB), s(format!("  {percent}%"), MUTED)]));
                     }
                 } else if !*streamed {
@@ -5646,24 +5649,24 @@ channels = [{ name = "stable" }]
         for asset in [Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage] {
             flow.assets.set(asset, AssetState::Ready);
         }
-        let said = Some(("Still downloading Omarchy A".to_owned(), "root-image".to_owned()));
+        let said = Some((Asset::RootImage.downloading(), Asset::RootImage));
         // Everything is there: nothing to say.
         flow.state = account(Some(layout.clone()));
-        assert_eq!(download_said(&flow, "Omarchy A"), None);
+        assert_eq!(download_said(&flow), None);
         flow.assets.set(Asset::RootImage, AssetState::Fetching);
-        assert_eq!(download_said(&flow, "Omarchy A"), said);
+        assert_eq!(download_said(&flow), said);
         // The device not ready yet: that is said, not the download.
         flow.state = account(None);
-        assert_eq!(download_said(&flow, "Omarchy A"), None);
+        assert_eq!(download_said(&flow), None);
         // An install that began: only before the first byte is written.
         flow.state = installing(0, false);
-        assert_eq!(download_said(&flow, "Omarchy A"), said);
+        assert_eq!(download_said(&flow), said);
         flow.state = installing(3, false);
-        assert_eq!(download_said(&flow, "Omarchy A"), None);
+        assert_eq!(download_said(&flow), None);
         flow.state = installing(0, true);
-        assert_eq!(download_said(&flow, "Omarchy A"), None);
+        assert_eq!(download_said(&flow), None);
         flow.state = State::start();
-        assert_eq!(download_said(&flow, "Omarchy A"), None);
+        assert_eq!(download_said(&flow), None);
     }
 
     #[test]

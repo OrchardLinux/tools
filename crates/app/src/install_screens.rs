@@ -1288,7 +1288,7 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
         });
     let valid = account.valid();
     // The device is ready and a file of the system isn't: Install stays off.
-    let downloading = installer.flow.downloading().is_some();
+    let downloading = installer.flow.downloading();
     // What still keeps "Install" off, once the user has typed something.
     // Well past the usual time without the install system: the safety net
     // for anything that didn't report itself (draft copy).
@@ -1299,11 +1299,11 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
         Some(orchard_flow::for_device(&format!("Starting your iPad: attempt {}. The installer keeps trying while it stays in DFU mode.", installer.flow.start_attempt)))
     } else if valid && !ready {
         Some(orchard_flow::for_device("Your iPad is still getting ready."))
-    } else if valid && downloading {
+    } else if let Some(asset) = downloading.filter(|_| valid) {
         // With how far it is, while the download says.
         Some(orchard_flow::for_device(&match installer.download_percent {
-            Some(percent) => format!("Still downloading {}: {percent}%", sys()),
-            None => format!("Still downloading {}.", sys()),
+            Some(percent) => format!("{}: {percent}%", asset.downloading()),
+            None => format!("{}.", asset.downloading()),
         }))
     } else {
         None
@@ -1354,7 +1354,7 @@ fn create_account(installer: &Installer, account: &Account, ready: bool, cx: &mu
                 .flex_row()
                 .items_center()
                 .gap(px(28.))
-                .child(gated("install", "Install", valid && ready && !downloading, Event::Continue, cx))
+                .child(gated("install", "Install", valid && ready && downloading.is_none(), Event::Continue, cx))
                 .children(slow.then(|| secondary("start-over", "Start over", 16., 9., Event::Retry, cx)))
                 .children(hint),
         )

@@ -250,6 +250,7 @@ impl Executor {
             // keeping what it got (it resumes if that choice comes back), and
             // nothing is reported for it.
             STALE.with(|s| *s.borrow_mut() = Some(Box::new(stale.clone())));
+            FETCHING.with(|f| f.set(Some(asset)));
             // Network trouble is normal: tried again quietly, waiting a
             // little longer each time. Only what retrying can't fix (a file
             // that doesn't match, a board the release lacks) or a network
@@ -312,7 +313,6 @@ impl Executor {
                 // release is read and before its root is downloaded.
                 let _ = self.events.send(Event::Space(orchard_flow::Space::of(rel.minimum_bytes, rel.recommended_bytes)));
                 self.download(&rel.root_map)?;
-                *ROOT_IMAGE.lock().expect("root image lock") = Some((rel.root.sha256.clone(), 0, rel.root.bytes));
                 self.download(&rel.root).map(drop)
             }
             Asset::PlatformLayer => {
@@ -386,7 +386,7 @@ impl Executor {
                 // instead of leaving the device without that firmware.
                 let request = Request::Peripheral { skip_unsupported: false };
                 let store = self.cache.join("store");
-                firmware_build::build(&self.data()?, Some(&store), board, &out, &request).map(drop)
+                firmware_build::build_heard(&self.data()?, Some(&store), board, &out, &request, &mut |done, parts| fetched(done as u64, parts as u64)).map(drop)
             }
             // The tools the helper and the start in effect run: each is
             // also fetched where it is used, so one missing here only
@@ -1033,14 +1033,9 @@ impl Executor {
         // One that does not match is fetched once more before it counts as
         // a file that can't be used (orchard_cache::pinned).
         let pin = orchard_cache::pinned::Pin { url: &receipt.url, bytes: receipt.bytes, sha256: &receipt.sha256 };
-        // Several ranges at once; the system image's percent counts them all.
-        let got = orchard_cache::pinned::fetch(&pin, &dir, TIMEOUT, &mut |done| {
-            if let Some((sha, now, _)) = ROOT_IMAGE.lock().expect("root image lock").as_mut() {
-                if *sha == receipt.sha256 {
-                    *now = done;
-                }
-            }
-        }, &needed, &|line| orchard_cache::note!("{line}"))?;
+        // Several ranges at once; the asset's percent counts them all.
+        fetched(0, receipt.bytes);
+        let got = orchard_cache::pinned::fetch(&pin, &dir, TIMEOUT, &mut |done| fetched(done, receipt.bytes), &needed, &|line| orchard_cache::note!("{line}"))?;
         let Some(got) = got else {
             return Err(Error::new(Code::Io, "stopped: no longer needed"));
         };
@@ -1060,15 +1055,32 @@ fn download_timing(url: &str, fetched: u64, kept: u64, took: Duration) -> String
     format!("timing: download {name}: {mb:.1} MB in {secs:.1} s ({:.1} MB/s){kept}", mb / secs.max(0.001))
 }
 
-/// The system image being downloaded: its SHA-256, the bytes that are in,
-/// and its size.
-static ROOT_IMAGE: std::sync::Mutex<Option<(String, u64, u64)>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// The asset this thread fetches, for [`fetched`].
+    static FETCHING: std::cell::Cell<Option<Asset>> = const { std::cell::Cell::new(None) };
+}
 
-/// How much of the system image is downloaded, in percent, while its
-/// download runs.
-pub fn root_image_percent() -> Option<u8> {
-    let (_, done, total) = ROOT_IMAGE.lock().expect("root image lock").clone()?;
-    (total > 0 && done < total).then(|| (done * 100 / total) as u8)
+/// How far each asset's fetch is: what is in, of how much. An asset of
+/// several files counts the one it is at.
+static PROGRESS: std::sync::Mutex<Vec<(Asset, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes how far the asset this thread fetches is. A download outside an
+/// asset's fetch counts for none.
+fn fetched(done: u64, total: u64) {
+    let Some(asset) = FETCHING.with(|f| f.get()) else { return };
+    let mut progress = PROGRESS.lock().expect("progress lock");
+    progress.retain(|(known, ..)| *known != asset);
+    progress.push((asset, done, total));
+}
+
+/// How far ASSET's fetch is, in percent. Never 100: until the asset is
+/// ready there is something left to do, if only the check of the file.
+pub fn fetch_percent(asset: Asset) -> u8 {
+    let progress = PROGRESS.lock().expect("progress lock");
+    match progress.iter().find(|(known, ..)| *known == asset) {
+        Some((_, done, total)) if *total > 0 => (done * 100 / total).min(99) as u8,
+        _ => 0,
+    }
 }
 
 /// The parts of a board data archive that are board data.
@@ -1346,9 +1358,25 @@ mod tests {
             }
         };
         assert!(matches!(ready, Ok(Event::AssetReady(Asset::RootImage))), "{ready:?}");
-        let armv7 = hex(&Sha256::digest(b"armv7"));
-        assert_eq!(ROOT_IMAGE.lock().unwrap().as_ref().map(|(sha, _, _)| sha.clone()), Some(armv7), "the 32-bit root");
+        assert!(me.verified.lock().unwrap().contains_key(&dir.join("root-armv7")), "the 32-bit root");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every asset has a percent of its own, and none says 100 before it is
+    /// ready; a download outside an asset's fetch counts for none.
+    #[test]
+    fn a_fetch_says_how_far_it_is() {
+        std::thread::spawn(|| {
+            fetched(1, 2);
+            FETCHING.with(|f| f.set(Some(Asset::Overlay)));
+            assert_eq!(fetch_percent(Asset::Overlay), 0);
+            fetched(9, 20);
+            assert_eq!(fetch_percent(Asset::Overlay), 45);
+            fetched(20, 20);
+            assert_eq!(fetch_percent(Asset::Overlay), 99);
+        })
+        .join()
+        .unwrap();
     }
 
     /// Two releases built on different orchard releases each install with

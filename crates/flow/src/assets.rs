@@ -54,6 +54,17 @@ pub enum Cause {
 }
 
 impl Asset {
+    /// What the install says while it waits for the asset: what really
+    /// downloads, not the system whichever file it is.
+    pub fn downloading(self) -> String {
+        match self {
+            Asset::RootImage => format!("Downloading {}", crate::system_name()),
+            Asset::Firmware => crate::for_device("Downloading iPad firmware").to_owned(),
+            Asset::PlatformLayer | Asset::KernelPackage => "Downloading the kernel".to_owned(),
+            Asset::Palera1n | Asset::Chain | Asset::Overlay => crate::for_device("Downloading what starts your iPad").to_owned(),
+        }
+    }
+
     /// How a failure names the asset to the user, for [`Cause::copy`].
     pub fn what(self) -> String {
         match self {

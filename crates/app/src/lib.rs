@@ -130,10 +130,10 @@ fn update_state(started: Instant) -> orchard_cli::UpdateState {
     }
 }
 
-/// The system image's download in percent, while the install waits for a
-/// download (the account step's "Still downloading …: N%").
-fn download_percent(flow: &Flow, percent: Option<u8>) -> Option<u8> {
-    flow.downloading().and(percent)
+/// How far the file the install waits for is, in percent (the account
+/// step's "Downloading …: N%").
+fn download_percent(flow: &Flow, percent: impl Fn(orchard_flow::assets::Asset) -> u8) -> Option<u8> {
+    flow.downloading().map(percent)
 }
 
 impl Observer for Bridge {
@@ -1461,7 +1461,7 @@ pub fn run(app: Kind) {
                             cx.notify();
                         }
                         // A downloaded chunk sends no event: redraw as its percent changes.
-                        let percent = download_percent(&installer.flow, orchard_runtime::exec::root_image_percent());
+                        let percent = download_percent(&installer.flow, orchard_runtime::exec::fetch_percent);
                         if percent != installer.download_percent {
                             installer.download_percent = percent;
                             cx.notify();
@@ -1637,11 +1637,10 @@ mod tests {
         };
         let waiting = account(Some(layout));
         assert!(waiting.downloading().is_some());
-        assert_eq!(download_percent(&waiting, Some(69)), Some(69));
-        assert_eq!(download_percent(&waiting, Some(70)), Some(70));
-        assert_eq!(download_percent(&waiting, None), None);
+        assert_eq!(download_percent(&waiting, |_| 69), Some(69));
+        assert_eq!(download_percent(&waiting, |_| 70), Some(70));
         // The device isn't ready yet: the hint is its, not the download's.
-        assert_eq!(download_percent(&account(None), Some(69)), None);
+        assert_eq!(download_percent(&account(None), |_| 69), None);
     }
 
     /// The account form fading out as the old screen (tools 0.4.3 and

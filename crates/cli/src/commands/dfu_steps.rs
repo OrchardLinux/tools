@@ -364,6 +364,12 @@ fn restart_it(sequence: Sequence) -> String {
     for_device(&format!("Restart your iPad first: {}.", orchard_flow::restart_steps(sequence))).to_owned()
 }
 
+/// The list with its fourth row half over, for a picture.
+#[cfg(test)]
+pub fn half_way(room: usize) -> Vec<String> {
+    list(&by_hand(Sequence::HomePower), Some(3), 0.45, None, room)
+}
+
 /// Both ways as they are drawn, for the screens' own test.
 #[cfg(test)]
 pub fn shown_for_a_look(ui: &Ui) {

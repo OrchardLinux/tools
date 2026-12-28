@@ -13,7 +13,7 @@
 use crate::pack::{self, Linux};
 use orchard_cache::{Code, Context, Error, Result};
 use orchard_formats::cpio::{self, Node};
-use orchard_formats::tar;
+use orchard_formats::{fdt, tar};
 use std::io::Read;
 
 /// The kernel command line of the install environment.
@@ -46,7 +46,8 @@ pub struct BootFiles {
     pub kernel: Vec<u8>,
     pub initrd: Vec<u8>,
     pub tree: Vec<u8>,
-    pub install_args: &'static str,
+    /// What this board's install adds to [`BOOT_ARGS`].
+    pub install_args: String,
 }
 
 /// What the add-on carries for this one device.
@@ -81,9 +82,13 @@ fn gunzip(gz: &[u8], what: &str) -> Result<Vec<u8>> {
 pub fn boot_files(layer: &[u8], devicetree: &str) -> Result<BootFiles> {
     let tar = gunzip(layer, "the platform layer")?;
     let archive = tar::read(&tar).context("the platform layer")?;
-    let (mut kernel, mut initrd, mut tree) = (None, None, None);
+    let (mut kernel, mut initrd, mut tree, mut screens) = (None, None, None, None);
     for file in &archive.files {
         let name = file.path.trim_start_matches("./");
+        if name == "usr/lib/orchard/screens.json" {
+            screens = Some(file.data);
+            continue;
+        }
         let parts: Vec<&str> = name.split('/').collect();
         if parts.len() < 5 || parts[..3] != ["usr", "lib", "modules"] {
             continue;
@@ -104,8 +109,26 @@ pub fn boot_files(layer: &[u8], devicetree: &str) -> Result<BootFiles> {
         return Err(Error::new(Code::NotFound, format!("the platform layer lacks {}", missing.join(", "))));
     }
     // The N42 install has only been proven with one CPU online.
-    let install_args = if devicetree == "s5l8950x-n42.dtb" { "maxcpus=1" } else { "" };
-    Ok(BootFiles { kernel: kernel.unwrap(), initrd: initrd.unwrap(), tree: tree.unwrap(), install_args })
+    let cpus = (devicetree == "s5l8950x-n42.dtb").then_some("maxcpus=1");
+    let tree = tree.unwrap();
+    let install_args: Vec<&str> = cpus.into_iter().chain(screens.and_then(|s| console_font(s, &tree))).collect();
+    Ok(BootFiles { kernel: kernel.unwrap(), initrd: initrd.unwrap(), tree, install_args: install_args.join(" ") })
+}
+
+/// The console font of the board `tree` is for, as orchard's `boot-entries`
+/// puts it into the system's boot entries: the large one from scale 2 on.
+/// The installed system first starts out of the install system, on its kernel
+/// and command line, so without it that start's text is tiny.
+fn console_font(screens: &[u8], tree: &[u8]) -> Option<&'static str> {
+    let screens: serde_json::Value = serde_json::from_slice(screens).ok()?;
+    let tree = fdt::Tree::read(tree).ok()?;
+    let (_, compatible) = tree.root.properties.iter().find(|(name, _)| name == "compatible")?;
+    // The board's own compatible comes first.
+    let scale = compatible.split(|b| *b == 0).find_map(|name| {
+        let screen = screens["screens"].as_array()?.iter().find(|s| s["compatible"].as_str().is_some_and(|c| c.as_bytes() == name))?;
+        screen["scale"].as_f64()
+    })?;
+    (scale >= 2.0).then_some("fbcon=font:TER16x32")
 }
 
 /// Whether the platform layer holds the file `path` (`usr/lib/...`).
@@ -255,7 +278,7 @@ pub fn firmware_mixin_private(profile: &str, files: &[(String, Vec<u8>)], privat
 /// The image Pongo starts: m1n1 with the logo, the kernel command line, the
 /// board's device tree, the kernel and the initrd with the add-on behind it.
 pub fn payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8]) -> Result<Vec<u8>> {
-    pack_payload(m1n1, logo, boot, add_on, boot.install_args)
+    pack_payload(m1n1, logo, boot, add_on, &boot.install_args)
 }
 
 fn pack_payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8], defaults: &str) -> Result<Vec<u8>> {
@@ -269,7 +292,7 @@ fn pack_payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8
 /// and kernel command line, for an m1n1 that already runs: its proxy takes
 /// them with the board's tree and the kernel (`boot.tree`, `boot.kernel`).
 pub fn install_parts(boot: &BootFiles, add_on: &[u8]) -> (Vec<u8>, String) {
-    linux_parts(boot, add_on, boot.install_args)
+    linux_parts(boot, add_on, &boot.install_args)
 }
 
 fn linux_parts(boot: &BootFiles, add_on: &[u8], defaults: &str) -> (Vec<u8>, String) {
@@ -348,6 +371,26 @@ mod tests {
         assert_eq!((files.kernel.as_slice(), files.initrd.as_slice(), files.tree.as_slice()), (&b"KERNEL"[..], &b"INITRD"[..], &b"TREE"[..]));
         let err = boot_files(&layer, "n71.dtb").unwrap_err().to_string();
         assert!(err.contains("n71.dtb"), "{err}");
+    }
+
+    /// An iPhone 6s's first start of Fedora had tiny text: the large font was
+    /// in the boot entry only, which that start doesn't read.
+    #[test]
+    fn a_dense_screen_gets_the_large_console_font() {
+        let screens = br#"{"screens": [{"compatible": "apple,n71", "scale": 2}, {"compatible": "amazon,tank", "scale": 1}]}"#;
+        let args = |compatible: &[u8], screens: Option<&[u8]>| {
+            let mut tree = fdt::Tree { root: fdt::Node::default(), reservations: vec![], boot_cpu: 0 };
+            tree.root.set("compatible", compatible.to_vec());
+            let tree = tree.write();
+            let mut files: Vec<(&str, &[u8])> =
+                vec![("usr/lib/modules/7/vmlinuz", b"K"), ("usr/lib/modules/7/initrd", b"I"), ("usr/lib/modules/7/dtb/b.dtb", &tree)];
+            files.extend(screens.map(|s| ("usr/lib/orchard/screens.json", s)));
+            install_parts(&boot_files(&targz(&files), "b.dtb").unwrap(), b"").1
+        };
+        assert_eq!(args(b"apple,n71\0apple,s8000\0", Some(screens)), format!("{BOOT_ARGS} fbcon=font:TER16x32"));
+        assert_eq!(args(b"amazon,tank\0", Some(screens)), BOOT_ARGS);
+        assert_eq!(args(b"apple,x\0", Some(screens)), BOOT_ARGS);
+        assert_eq!(args(b"apple,n71\0", None), BOOT_ARGS, "a layer from before screens.json");
     }
 
     #[test]
@@ -486,7 +529,7 @@ mod tests {
         let mut tree = vec![0xd0, 0x0d, 0xfe, 0xed];
         tree.extend_from_slice(&40u32.to_be_bytes());
         tree.resize(40, 0);
-        let boot = BootFiles { kernel: b"KERNEL".to_vec(), initrd: b"INI".to_vec(), tree, install_args: "" };
+        let boot = BootFiles { kernel: b"KERNEL".to_vec(), initrd: b"INI".to_vec(), tree, install_args: String::new() };
         let image = payload(b"M1N1", None, &boot, b"ADDON").unwrap();
         let tag = b"m1n1_initramfs";
         let at = image.windows(tag.len()).position(|w| w == tag).expect("initramfs tag") + tag.len();

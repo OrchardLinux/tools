@@ -691,4 +691,47 @@ mod tests {
         }
         ui.failed(&orchard_cache::Error::new(orchard_cache::Code::Refused, "the split stopped").hint("your iPhone restarts into iOS"));
     }
+
+    /// The terminal installer's screens as proposed, for a picture:
+    /// `cargo test -p orchard-cli --lib the_install_proposal -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a design to look at"]
+    fn the_install_proposal() {
+        for set in [console::set_colors_enabled, console::set_true_colors_enabled] {
+            set(true);
+        }
+        let intro = || Look.format_intro(&strong(TITLE, "Install Fedora Remix")).lines().map(str::to_owned).collect::<Vec<_>>();
+        let warn = |text: &str| vec![format!("{}  {}", ink(YELLOW, "▲"), rich(text, YELLOW, 80).concat()), side(TRACK)];
+        let live = |text: &str, percent: usize| vec![format!("{}  {}  {}  {percent:>3}%", ink(VIOLET, "◒"), strong(TITLE, text), cells(BAR * percent / 100, BAR))];
+        let step = |title: &str, rows: Vec<String>| open("◆", BLUE, &strong(TITLE, title), rows.into_iter().map(|row| format!("  {row}")));
+        let show = |name: &str, parts: Vec<Vec<String>>| println!("@@{name}\n{}", parts.concat().join("\n"));
+        let device = || answer_rows("Device", "iPhone 6s, iOS 15.3.1");
+        let browser = || warn("Brave Browser is using your iPhone.");
+        let dfu = || answer_rows("DFU mode", "Ready, let go of the buttons");
+        let account = || answer_rows("Account", "tablet, SSH from this Mac");
+        show("1  DFU mode", vec![intro(), device(), browser(), step("DFU mode", super::super::dfu_steps::half_way(76))]);
+        let field = |name: &str, value: String| format!("{}  {value}", ink(SUB, &format!("{name:<16}")));
+        show("2  Account, while the iPhone starts", vec![intro(), device(), browser(), dfu(), step("Account", vec![
+            field("Username", ink(TITLE, "tablet")),
+            field("Password", ink(BLUE, "••••••••••")),
+            field("Repeat password", format!("{}{}", ink(BLUE, "•••••"), ink(TITLE, "▏"))),
+            field("SSH", format!("{} {}   {} {}", ink(BLUE, "●"), ink(TITLE, "From this Mac"), ink(MUTED, "○"), ink(SUB, "Off"))),
+        ])]);
+        let disk = Storage { total: 32, os: "iOS".into(), now: 27, used: 14, floor: 14, parts: vec![("Fedora Remix".into(), 5)], ..Default::default() };
+        let rows: Vec<String> = storage::screen(&disk, &disk.start(), 88)
+            .into_iter()
+            .map(|line| line.painted)
+            .filter(|row| !console::strip_ansi_codes(row).contains("free"))
+            .map(|row| row.replace(&ink(RED, "will be erased"), &ink(GREEN, "new")).replace("38;2;247;118;142mwill be erased", "38;2;158;206;106mnew"))
+            .map(|row| if console::strip_ansi_codes(&row).contains("Enter apply") { format!("  {}", ink(MUTED, "← → size · m smallest · Enter install · Esc cancel")) } else { row })
+            .collect();
+        show("3  Storage: the whole disk, nothing happens before Enter", vec![intro(), device(), browser(), dfu(), account(), open("◆", BLUE, &format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, "32 GB")), rows)]);
+        let storage = || answer_rows("Storage", "Fedora Remix 5 GB, iOS stays 27 GB");
+        show("4  Only if something is still downloading", vec![intro(), device(), browser(), dfu(), account(), storage(), live("Downloading iPhone firmware", 45)]);
+        show("5  Installing", vec![intro(), device(), browser(), dfu(), account(), storage(), live("Installing Fedora Remix", 62)]);
+        show("6  The whole run, at its end", vec![intro(), device(), browser(), dfu(), account(), storage(),
+            vec![format!("{}  {}", ink(GREEN, "◇"), strong(GREEN, "Installed Fedora Remix in 17 seconds")), side(TRACK)],
+            answer_rows("Sign in", "ssh iphone-2"),
+            vec![format!("{}  {} {}", ink(TRACK, "└"), ink(FG, "After a restart, start it with"), ink(BLUE, "orchard launch"))]]);
+    }
 }
