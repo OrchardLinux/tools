@@ -13,6 +13,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- With an uncompressed ARM64 `Image`, m1n1 now receives the initramfs,
+  including the hook that lets `orchard launch --disk` find the host disk.
 - Signing in with an Apple ID through xtool (`--access amethyst` for iOS 12
   and 13, and `--access dopamine` on Linux or with `--xtool`) uses xtool
   2.0.0-beta.6, which ends Apple's -29004 "possible environment mismatch"
