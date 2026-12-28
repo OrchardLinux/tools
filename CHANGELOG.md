@@ -15,8 +15,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 - `orchard install` goes step by step in the look of `orchard resize`, on
   every device and with every option: the device, the system, the storage,
-  DFU mode and the account, typed while the device starts. The storage comes
-  first, so making room takes two rounds into DFU mode instead of three. It
+  DFU mode and the account, typed while the device starts. On 64-bit
+  devices the storage comes first, so making room takes two rounds into DFU
+  mode instead of three. It
   shows the boot partition, the new system and what stays or is erased.
   Without a terminal and with `--json` it runs as before.
 - `orchard install` can erase iOS and give the system the whole storage, also

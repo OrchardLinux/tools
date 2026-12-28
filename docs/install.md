@@ -12,11 +12,13 @@ At a terminal every run goes step by step, on every device: the device, the
 system (where none is named; one the device can't run says why), the
 storage, DFU mode, the account, which is typed while the device starts, and
 the install. An option answers its question before it is asked. The sections
-below say what each step does; a run without a terminal and one with
-`--json` go the same way and ask nothing.
+below say what each step does. A run without a terminal asks nothing, and
+`--json` keeps its own text and events.
 
-The storage comes before DFU mode, so making room takes two rounds into DFU
-mode (the resize, then the install) and erasing iPadOS one:
+On a 64-bit iPad or iPhone the storage comes before DFU
+mode, so making room takes two rounds into DFU mode (the resize, then the
+install) and erasing iPadOS one. Elsewhere it is asked once the install
+system has read it. The ways:
 
 - **Install beside iPadOS**: into the space after it. Nothing is erased
   without another question.

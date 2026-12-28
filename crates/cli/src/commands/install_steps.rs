@@ -1091,7 +1091,10 @@ fn pretend_unit(ui: &Ui, global: &Global, case: DemoInstall) -> Unit {
     match case {
         DemoInstall::Phone32 => {
             set("ORCHARD_DEMO_DEVICE", "n42");
-            set("ORCHARD_DEMO_KDFU", "1");
+            // =password stays: iOS wants its root password first.
+            if std::env::var_os("ORCHARD_DEMO_KDFU").is_none() {
+                set("ORCHARD_DEMO_KDFU", "1");
+            }
         }
         DemoInstall::Firetv => set("ORCHARD_DEMO_DEVICE", "firetv"),
         _ => {}
