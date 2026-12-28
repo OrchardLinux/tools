@@ -123,6 +123,11 @@ impl Ui {
         self.line("! ", YELLOW, text);
     }
 
+    /// More on the line above it.
+    pub fn note(&self, text: &str) {
+        self.line("  ", SUB, text);
+    }
+
     /// The run ends with this error. On the terminal it is said here (stderr
     /// goes into the log there); a script gets it from `output::finish`.
     pub fn failed(&self, error: &orchard_cache::Error) {

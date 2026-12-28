@@ -70,10 +70,6 @@ pub struct Args {
     /// published ones (ramdisk/build.sh), and optionally kpf.bin
     #[arg(long, hide = true, value_name = "DIR")]
     ramdisk_files: Option<std::path::PathBuf>,
-    /// --ramdisk: start the restore ramdisk of this iOS build (such as
-    /// 21H461) instead of the newest one
-    #[arg(long, hide = true, value_name = "BUILD")]
-    ios_build: Option<String>,
     /// --ramdisk: a Pongo to use instead of the release's, as `orchard run --pongo`
     #[arg(long, hide = true, value_name = "FILE")]
     pongo: Option<std::path::PathBuf>,
@@ -149,7 +145,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         orchard_cache::runlog::shown("shown", message);
     };
     // What only the ramdisk route takes.
-    if args.size.is_some() || args.erase_linux || args.ramdisk_files.is_some() || args.ios_build.is_some() || args.pongo.is_some() {
+    if args.size.is_some() || args.erase_linux || args.ramdisk_files.is_some() || args.pongo.is_some() {
         return Err(Error::new(Code::InvalidInput, format!("--size, --erase-linux and the ramdisk's own options go with --ramdisk: by the {route} route the resize is done in the app")));
     }
     let routes = routes::read(&catalog)?;
@@ -662,7 +658,6 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
     }
     let soc = |device: &orchard_flow::Device| catalog.board(&device.board).and_then(|board| catalog.board_chip(&board)).map(|chip| chip.soc).unwrap_or_default();
 
-    let build = args.ios_build.as_deref();
     let mut going_on = None;
     // A ramdisk of ours still running, from a run that ended or lost its
     // terminal: with the token kept for the device this run goes on there.
@@ -696,7 +691,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
                 }
                 // Downloaded before DFU mode, which some devices leave again
                 // by themselves.
-                fetch(global, catalog, device, build, ui)?;
+                fetch(global, catalog, device, ui)?;
             }
             // A device that already runs Pongo (put there by another loader)
             // is taken as it is: the ramdisk starts from that Pongo.
@@ -719,10 +714,18 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             // The log takes the board into its name here.
             orchard_cache::runlog::device(&device.board, &format!("{}, {:?} at {}", device.board, dfu.mode, dfu.location));
             if found.device.is_none() {
-                fetch(global, catalog, &device, build, ui)?;
+                fetch(global, catalog, &device, ui)?;
             }
             ui.now("Starting");
-            let ramdisk = access::start(&executor, &device, build, files, Duration::from_secs(args.timeout), &say)?;
+            let ramdisk = access::start(&executor, &device, files, Duration::from_secs(args.timeout), &say)?;
+            if let Some(hint) = &ramdisk.hint {
+                // In a script `say` has printed it already.
+                if ui.asks() {
+                    let (what, command) = hint.split_once('\n').unwrap_or((hint, ""));
+                    ui.warn(what);
+                    ui.note(command);
+                }
+            }
             let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
             // orchard ramdisk-shell finds this boot's token there.
             std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk.token)?;
@@ -947,10 +950,9 @@ fn into_dfu(global: &Global, wait: u64, pongo: bool, say: &dyn Fn(&str)) -> Resu
     super::run::find_in(global, Duration::from_secs(wait), pongo)
 }
 
-/// Apple's newest restore system for the device (or the one --ios-build
-/// names) into the cache: downloaded once.
-fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, build: Option<&str>, ui: &Ui) -> Result<()> {
-    let restore = orchard_runtime::ramdisk_access::firmware(catalog, device, build)?;
+/// Apple's restore system for the device into the cache: downloaded once.
+fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, ui: &Ui) -> Result<()> {
+    let restore = orchard_runtime::ramdisk_access::firmware(catalog, device)?;
     let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
     let say = |text: &str| ui.say(text);
     let mut lines = orchard_boards::ramdisk::download_lines(format!("Apple's restore system for iOS {}", restore.version), &say);

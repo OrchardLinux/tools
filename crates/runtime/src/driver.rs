@@ -662,7 +662,7 @@ impl<O: Observer> Driver<O> {
                         std::thread::spawn(move || {
                             let Some(device) = device else { return };
                             let say = |message: &str| orchard_cache::note!("{} ramdisk: {message}", crate::install::stamp());
-                            let started = crate::ramdisk_access::start(&executor, &device, None, files.as_deref(), Duration::from_secs(300), &say);
+                            let started = crate::ramdisk_access::start(&executor, &device, files.as_deref(), Duration::from_secs(300), &say);
                             match started {
                                 Ok(ramdisk) => drop(jobs.send(CompanionJob::Attach { udid: ramdisk.udid, device, token: ramdisk.token, port: orchard_boards::ramdisk::PROBE_PORT })),
                                 Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),

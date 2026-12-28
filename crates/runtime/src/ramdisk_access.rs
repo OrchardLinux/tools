@@ -46,6 +46,9 @@ const FULL: &str = "/mnt10/bin/orchard-ramdisk";
 pub struct Started {
     pub udid: String,
     pub token: String,
+    /// The installed version is another than the ramdisk's: what to try
+    /// should it fail.
+    pub hint: Option<String>,
 }
 
 /// Whether the board's chip can take the route at all.
@@ -72,21 +75,32 @@ pub fn fits(chip: &str) -> bool {
         || (chip == A11 && A11_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+/// Names another ramdisk than the newest, by its iOS version (15.3.1).
+const VERSION: &str = "ORCHARD_RAMDISK_VERSION";
+
 /// The restore firmware whose ramdisk is started: the model's newest,
-/// whatever iOS is installed, or the one `build` names.
-pub fn firmware(catalog: &Catalog, device: &Device, build: Option<&str>) -> Result<restore_firmware::Restore> {
+/// whatever iOS is installed, or the version [`VERSION`] names.
+pub fn firmware(catalog: &Catalog, device: &Device) -> Result<restore_firmware::Restore> {
     let board = catalog.board(&device.board)?;
     let product = board.products.first().ok_or_else(|| Error::new(Code::NotFound, "the board's model identifier is not known"))?;
-    match build {
-        Some(build) => restore_firmware::find(product, Some(build), None),
+    match std::env::var(VERSION).ok().filter(|version| !version.is_empty()) {
+        Some(version) => restore_firmware::find(product, None, Some(&version)),
         None => restore_firmware::newest(product),
     }
 }
 
+/// What to try should the ramdisk of version `ramdisk` fail on a device with
+/// `installed`; None where they are the same.
+fn mismatch(ramdisk: &str, installed: &str) -> Option<String> {
+    (!installed.is_empty() && installed != ramdisk).then(|| {
+        let system = orchard_flow::for_device("iPadOS");
+        format!("The ramdisk is {system} {ramdisk}, installed is {installed}. If this fails, try:\n{VERSION}={installed} orchard resize")
+    })
+}
+
 /// Starts the ramdisk on the device in DFU mode, waits for it on USB and
-/// puts the full program there. `say` gets each step; `build` names another
-/// ramdisk than the newest ([`firmware`]).
-pub fn start(executor: &Executor, device: &Device, build: Option<&str>, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
+/// puts the full program there. `say` gets each step.
+pub fn start(executor: &Executor, device: &Device, files: Option<&Path>, most: Duration, say: &dyn Fn(&str)) -> Result<Started> {
     let (starter, full) = executor.ramdisk_programs(files)?;
     let catalog = Catalog::open(&executor.data()?)?;
     let board = catalog.board(&device.board)?;
@@ -99,7 +113,7 @@ pub fn start(executor: &Executor, device: &Device, build: Option<&str>, files: O
             false => refused,
         });
     }
-    let restore = firmware(&catalog, device, build)?;
+    let restore = firmware(&catalog, device)?;
     say(&format!("Apple's restore ramdisk of iOS {} ({})", restore.version, restore.build));
     let token = crate::overlay::Identity::random().token_hex();
     let trusted = [full.clone()];
@@ -161,7 +175,8 @@ pub fn start(executor: &Executor, device: &Device, build: Option<&str>, files: O
     // An older ramdisk has the whole program in it already (its root takes
     // no files, and the program keeps what it must in memory).
     if whole {
-        return Ok(Started { udid, token });
+        let hint = compare(&mut client, &restore.version, say);
+        return Ok(Started { udid, token, hint });
     }
     say("Sending the split's program");
     let sent = match ram_error {
@@ -169,9 +184,30 @@ pub fn start(executor: &Executor, device: &Device, build: Option<&str>, files: O
         None => client.answer_within(Duration::from_secs(120)).and_then(|()| client.put(&full, FULL, 0o755)),
     };
     match sent {
-        Ok(()) => Ok(Started { udid, token }),
+        Ok(()) => {
+            let hint = compare(&mut client, &restore.version, say);
+            Ok(Started { udid, token, hint })
+        }
         Err(why) => Err(give_up(executor.cache(), socket, &udid, client, why, say)),
     }
+}
+
+/// The installed version, read in the ramdisk from the system volume
+/// (read-only), against the ramdisk's own. One that can't be read stops
+/// nothing.
+fn compare(client: &mut Client, ramdisk: &str, say: &dyn Fn(&str)) -> Option<String> {
+    let read = client.answer_within(Duration::from_secs(60)).and_then(|()| client.call(json!({"installed": {}})));
+    let hint = match read {
+        Ok(has) => mismatch(ramdisk, has["version"].as_str().unwrap_or_default()),
+        Err(why) => {
+            say(&format!("The installed version was not read: {why}"));
+            None
+        }
+    };
+    if let Some(hint) = &hint {
+        say(hint);
+    }
+    hint
 }
 
 /// A start that failed once the ramdisk answered: the program's log is
@@ -344,6 +380,13 @@ fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn another_installed_version_is_named_with_what_to_try() {
+        let hint = super::mismatch("15.8.8", "15.3.1").unwrap();
+        assert!(hint.contains("15.8.8, installed is 15.3.1") && hint.ends_with("\nORCHARD_RAMDISK_VERSION=15.3.1 orchard resize"), "{hint}");
+        assert_eq!((super::mismatch("15.8.8", "15.8.8"), super::mismatch("15.8.8", "")), (None, None));
+    }
+
     #[test]
     fn the_a7_goes_through_pongo_and_the_a8_and_a9_through_the_patched_ibss() {
         assert!(super::fits("s5l8960x") && super::THROUGH_PONGO.contains(&"s5l8960x"));
