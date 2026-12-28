@@ -13,6 +13,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- An install onto the eMMC of a Fire TV Stick (2nd generation) puts its
+  kernel in as a package, as every other install does, so the stick gets
+  kernel updates with its system updates.
 - With an uncompressed ARM64 `Image`, m1n1 now receives the initramfs,
   including the hook that lets `orchard launch --disk` find the host disk.
 - Signing in with an Apple ID through xtool (`--access amethyst` for iOS 12

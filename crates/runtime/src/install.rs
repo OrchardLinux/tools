@@ -57,6 +57,20 @@ const STAGING: &str = "/run/orchard";
 const LAYER: &str = "platform.tar.gz";
 const FIRMWARE: &str = "firmware.tar.gz";
 const SECRETS: &str = "secrets.json";
+
+/// The plan's `kernel_package`: the root's own kernel package, staged by
+/// its file name in /run/orchard, which the install's package manager
+/// installs in place of the layer's files.
+pub(crate) fn kernel_package_plan(pkg: &crate::kernel_package::Package) -> Value {
+    json!({
+        "path": format!("{STAGING}/{}", pkg.file),
+        "base": pkg.base,
+        "bytes": pkg.bytes,
+        "sha256": pkg.sha256,
+        "version": pkg.version,
+    })
+}
+
 /// The 32-bit boards' FunctionFS OUT side (their DWC2 controller) loses
 /// framing after an idle account screen.
 const ARM32_KEEPALIVE: Duration = Duration::from_secs(1);
@@ -922,13 +936,7 @@ impl Worker {
         }
         if let Some((pkg, _)) = &self.executor.kernel_package(&device.board)? {
             orchard_cache::note!("{} install: {} {} with kernel package {} {}", stamp(), release.name, release.version, pkg.name, pkg.version);
-            plan["kernel_package"] = json!({
-                "path": format!("{STAGING}/{}", pkg.file),
-                "base": pkg.base,
-                "bytes": pkg.bytes,
-                "sha256": pkg.sha256,
-                "version": pkg.version,
-            });
+            plan["kernel_package"] = kernel_package_plan(pkg);
         }
         if let Some(a) = plan.get_mut("account").filter(|a| a.is_object()) {
             self.ssh_access(a, account, &device)?;
@@ -1341,6 +1349,24 @@ impl std::fmt::Display for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_names_the_staged_kernel_package() {
+        let pkg = crate::kernel_package::Package {
+            name: "linux-orchard-dev-generic-armv7".into(),
+            base: "pacman".into(),
+            file: "linux-orchard-dev-generic-armv7-20261228.1108-1-armv7h.pkg.tar.zst".into(),
+            version: "20261228.1108-1".into(),
+            sha256: "ab".into(),
+            bytes: 7,
+            url: "https://example.invalid/x".into(),
+        };
+        assert_eq!(
+            kernel_package_plan(&pkg),
+            json!({"path": "/run/orchard/linux-orchard-dev-generic-armv7-20261228.1108-1-armv7h.pkg.tar.zst",
+                   "base": "pacman", "bytes": 7, "sha256": "ab", "version": "20261228.1108-1"})
+        );
+    }
 
     #[test]
     fn the_device_writers_result_becomes_one_log_line() {
