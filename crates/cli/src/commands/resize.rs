@@ -814,44 +814,37 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
                 if let (Some(_), true) = (held.filter(|gb| *gb < disk.least(false)), ui.asks()) {
                     ui.warn(&format!("{os} needs {} GB without its snapshot too: choose its size again.", disk.least(false)));
                 }
-                let held = held.filter(|gb| *gb >= disk.least(false) || !ui.asks());
-                // Esc at the question what goes comes back here, with the
-                // size as it was chosen.
-                let mut back: Option<Marked> = None;
-                let (gb, removing, going) = loop {
-                    let (gb, removing) = match (held, args.size) {
-                        _ if back.is_some() => match ui.storage(&disk, back.take()) {
-                            Some(at) => (at.size.gb, at.removing),
-                            None => return Err(restart(left())),
-                        },
-                        (Some(gb), _) => (gb, false),
-                        (None, Some(free)) => {
-                            let most = disk.total.saturating_sub(if args.remove_snapshot { 0 } else { kept });
-                            if free > most {
-                                return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
-                            }
-                            (disk.total - free, args.remove_snapshot && disk.snapshot && disk.removable)
+                let approves = |removing: bool| (args.erase_linux || disk.parts.is_empty()) && (args.remove_snapshot || !removing);
+                // What a resize takes away is approved first, once for all
+                // of it; the flags approve it for scripts.
+                let known = |going: &[String]| going.iter().all(|thing| gone.contains(thing));
+                let choose = |from: Option<Marked>| ui.storage(&disk, from, |going| known(going));
+                let (mut gb, mut removing) = match (held.filter(|gb| *gb >= disk.least(false) || !ui.asks()), args.size) {
+                    (Some(gb), _) => (gb, false),
+                    (None, Some(free)) => {
+                        let most = disk.total.saturating_sub(if args.remove_snapshot { 0 } else { kept });
+                        if free > most {
+                            return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
                         }
-                        (None, None) if ui.asks() => match ui.storage(&disk, None) {
-                            Some(at) => (at.size.gb, at.removing),
-                            None => return Err(restart(left())),
-                        },
-                        (None, None) => return Err(restart(Error::new(Code::InvalidInput, format!("give the GB to free after {os} with --size: nothing was changed")))),
-                    };
-                    // What a resize takes away is approved first, once for all
-                    // of it; the flags approve it for scripts.
-                    let going = disk.erased(removing);
-                    let news = going.iter().filter(|thing| !gone.contains(thing)).count() > 0;
-                    let flagged = (args.erase_linux || disk.parts.is_empty()) && (args.remove_snapshot || !removing);
-                    if news && !flagged && !ui.erases(&going) {
-                        if ui.asks() {
-                            back = Some(Marked { size: Chosen { gb, ..Default::default() }, removing, once: None });
-                            continue;
-                        }
-                        return Err(restart(Error::new(Code::Refused, format!("{} would be erased: nothing was changed", going.join(", "))).hint("--erase-linux allows it")));
+                        (disk.total - free, args.remove_snapshot && disk.snapshot && disk.removable)
                     }
-                    break (gb, removing, going);
+                    (None, None) if ui.asks() => match choose(None) {
+                        Some(at) => (at.size.gb, at.removing),
+                        None => return Err(restart(left())),
+                    },
+                    (None, None) => return Err(restart(Error::new(Code::InvalidInput, format!("give the GB to free after {os} with --size: nothing was changed")))),
                 };
+                // Asked on the storage screen already, but for a size given
+                // with --size.
+                let asked_there = ui.asks() && args.size.is_none();
+                if !asked_there && !known(&disk.erased(removing)) && !approves(removing) && !ui.erases(&disk.erased(removing)) {
+                    if !ui.asks() {
+                        return Err(restart(Error::new(Code::Refused, format!("{} would be erased: nothing was changed", disk.erased(removing).join(", "))).hint("--erase-linux allows it")));
+                    }
+                    let Some(at) = choose(Some(Marked { size: Chosen { gb, ..Default::default() }, removing })) else { return Err(restart(left())) };
+                    (gb, removing) = (at.size.gb, at.removing);
+                }
+                let going = disk.erased(removing);
                 gone = if gone.is_empty() { going } else { gone };
                 if removing {
                     let Some(snapshot) = &layout.snapshot else { continue };

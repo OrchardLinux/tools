@@ -5,7 +5,7 @@
 //!
 //! A person at the terminal gets this look, and every detail goes into the
 //! run log only. A script gets one plain line per step and is asked nothing.
-use super::split_bar::{Chosen, Ends};
+use super::split_bar::{self, Chosen, Ends, Press};
 use super::storage::{self, Marked, Storage};
 use super::term::{self, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, VIOLET, YELLOW};
 use cliclack::{Theme, ThemeState};
@@ -100,6 +100,11 @@ fn open(mark: &str, rgb: u32, title: &str, rows: impl IntoIterator<Item = String
     block
 }
 
+/// A step that is over: its title and its answer.
+fn answer_rows(title: &str, answer: &str) -> Vec<String> {
+    vec![format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, title)), format!("{}  {}", side(TRACK), ink(SUB, answer)), side(TRACK)]
+}
+
 /// TEXT in rows of at most ROOM columns, `**words**` in bold.
 fn rich(text: &str, rgb: u32, room: usize) -> Vec<String> {
     let mut rows = Vec::new();
@@ -138,6 +143,13 @@ pub enum Key {
     Other,
     /// None within the wait.
     Nothing,
+}
+
+/// How the storage screen was left: with a key, or with its terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Asked,
+    Gone,
 }
 
 /// What turns on the last line.
@@ -190,14 +202,132 @@ impl Screen {
     /// The title and the answer of a step that is over.
     fn answered(&mut self, title: &str, answer: &str) {
         shown(&format!("{title}: {answer}"));
-        let answer = term::cut_end(answer, self.room().saturating_sub(3));
-        self.settle(&[format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, title)), format!("{}  {}", side(TRACK), ink(SUB, &answer)), side(TRACK)]);
+        let rows = answer_rows(title, &term::cut_end(answer, self.room().saturating_sub(3)));
+        self.settle(&rows);
     }
 
     /// A step the person left.
     fn left(&mut self, title: &str) {
         shown(&format!("{title}: left"));
         self.settle(&[format!("{}  {}", ink(RED, "■"), strong(TITLE, title)), side(TRACK)]);
+    }
+
+    /// The word typed for `things` to go, below the rows `above`.
+    fn erases(&mut self, above: &[String], things: &[String]) -> bool {
+        self.live = None;
+        term::forget_typed();
+        let (title, list): (String, &[String]) = match things {
+            [one] => (format!("This erases {one}"), &[]),
+            many => ("This erases".to_owned(), many),
+        };
+        let named = format!("This erases {}", things.join(", "));
+        let (mut text, mut said) = (String::new(), ink(MUTED, "Esc goes back"));
+        loop {
+            let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, thing))).collect();
+            rows.push(format!("  {} {} {} {}", ink(FG, "Type"), strong(TITLE, WORD), ink(FG, "to continue:"), ink(TITLE, &text)));
+            rows.push(format!("  {said}"));
+            self.block(&[above, &open("▲", RED, &strong(RED, &title), rows)].concat());
+            let column = "│  Type  to continue: ".chars().count() + WORD.len() + text.len() + 1;
+            let byte = match self.term.typed_at(3, column, Duration::from_millis(500)) {
+                Typed::Nothing => continue,
+                Typed::Gone => 4,
+                Typed::Byte(byte) => byte,
+            };
+            match byte {
+                0x7f | 8 => {
+                    text.pop();
+                }
+                b' '..=b'~' if text.len() < 12 => text.push(byte as char),
+                _ => match self.key_of(byte) {
+                    Key::Enter if text.trim().eq_ignore_ascii_case(WORD) => {
+                        shown(&format!("{named}: approved"));
+                        let mut rows = above.to_vec();
+                        rows.push(format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, &title)));
+                        rows.extend(list.iter().map(|thing| format!("{}  {}", side(TRACK), ink(SUB, thing))));
+                        if list.is_empty() {
+                            rows.push(format!("{}  {}", side(TRACK), ink(SUB, WORD)));
+                        }
+                        rows.push(side(TRACK));
+                        self.settle(&rows);
+                        return true;
+                    }
+                    Key::Enter => {
+                        said = ink(YELLOW, &match text.trim() {
+                            "" => format!("Type {WORD}, or press Esc to go back"),
+                            typed => format!("\"{typed}\" doesn't match, try again"),
+                        });
+                        text.clear();
+                    }
+                    // The storage screen takes this one's place.
+                    Key::Leave => return false,
+                    Key::Other | Key::Nothing => {}
+                },
+            }
+        }
+    }
+
+    /// The storage until a size is taken (its GB) or left.
+    fn marks(&mut self, disk: &Storage, mut at: Marked) -> (Marked, Result<u32, Left>) {
+        let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", disk.total)));
+        let coloured = self.term.coloured();
+        let mut drawn: Option<(Marked, usize)> = None;
+        loop {
+            let room = self.room().saturating_sub(1);
+            if drawn.as_ref() != Some(&(at.clone(), room)) {
+                let rows = storage::screen(disk, &at, room).into_iter().map(|line| if coloured { line.painted } else { line.plain });
+                self.block(&open("◆", BLUE, &title, rows));
+                drawn = Some((at.clone(), room));
+            }
+            let first = match self.term.typed(Duration::from_millis(200)) {
+                Typed::Byte(byte) => byte,
+                // The window may have another width now.
+                Typed::Nothing => continue,
+                Typed::Gone => return (at, Err(Left::Gone)),
+            };
+            let term = &mut self.term;
+            let mut next = || match term.typed(Duration::from_millis(30)) {
+                Typed::Byte(byte) => Some(byte),
+                _ => None,
+            };
+            let (marked, ends) = storage::press(disk, &at, first, &mut next, room);
+            at = marked;
+            match ends {
+                Some(Ends::Taken(gb)) => return (at, Ok(gb)),
+                Some(Ends::Left) => return (at, Err(Left::Asked)),
+                None => {}
+            }
+        }
+    }
+
+    /// A short list that leaves nothing behind, below the rows `above`; the
+    /// caller settles what stays. None: Esc.
+    fn pick(&mut self, above: &[String], title: &str, names: &[&str]) -> Option<usize> {
+        let mut on = 0;
+        loop {
+            let rows = names.iter().enumerate().map(|(i, name)| format!("  {} {}", Look.radio_symbol(&ThemeState::Active, i == on), ink(if i == on { TITLE } else { SUB }, name)));
+            self.block(&[above, &open("◆", BLUE, &strong(TITLE, title), rows)].concat());
+            let first = match self.term.typed(Duration::from_millis(500)) {
+                Typed::Byte(byte) => byte,
+                Typed::Nothing => continue,
+                Typed::Gone => return None,
+            };
+            let term = &mut self.term;
+            let mut next = || match term.typed(Duration::from_millis(30)) {
+                Typed::Byte(byte) => Some(byte),
+                _ => None,
+            };
+            match split_bar::press(first, &mut next) {
+                Press::Enter => {
+                    shown(&format!("{title} {}", names[on]));
+                    return Some(on);
+                }
+                Press::Leave => return None,
+                // Up and down, as split_bar names them.
+                Press::FarRight | Press::Left => on = on.saturating_sub(1),
+                Press::FarLeft | Press::Right => on = (on + 1).min(names.len() - 1),
+                _ => {}
+            }
+        }
     }
 
     /// A key, an arrow key's sequence read to its end.
@@ -402,100 +532,53 @@ impl Ui {
     }
 
     /// Asks before `things` are erased, once for all of them: true when the
-    /// word was typed.
+    /// word was typed. Esc goes back to what asked.
     pub fn erases(&self, things: &[String]) -> bool {
-        let Some(mut screen) = self.screen() else { return false };
-        screen.settle(&[]);
-        term::forget_typed();
-        let (title, list): (String, &[String]) = match things {
-            [one] => (format!("This erases {one}"), &[]),
-            many => ("This erases".to_owned(), many),
-        };
-        let named = format!("This erases {}", things.join(", "));
-        let (mut text, mut said) = (String::new(), ink(MUTED, "Esc goes back"));
-        loop {
-            let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, thing))).collect();
-            rows.push(format!("  {} {} {} {}", ink(FG, "Type"), strong(TITLE, WORD), ink(FG, "to continue:"), ink(TITLE, &text)));
-            rows.push(format!("  {said}"));
-            screen.block(&open("▲", RED, &strong(RED, &title), rows));
-            let column = "│  Type  to continue: ".chars().count() + WORD.len() + text.len() + 1;
-            let byte = match screen.term.typed_at(3, column, Duration::from_millis(500)) {
-                Typed::Nothing => continue,
-                Typed::Gone => 4,
-                Typed::Byte(byte) => byte,
-            };
-            match byte {
-                0x7f | 8 => {
-                    text.pop();
-                }
-                b' '..=b'~' if text.len() < 12 => text.push(byte as char),
-                _ => match screen.key_of(byte) {
-                    Key::Enter if text.trim().eq_ignore_ascii_case(WORD) => {
-                        shown(&format!("{named}: approved"));
-                        let mut rows = vec![format!("{}  {}", ink(GREEN, "◇"), strong(TITLE, &title))];
-                        rows.extend(list.iter().map(|thing| format!("{}  {}", side(TRACK), ink(SUB, thing))));
-                        if list.is_empty() {
-                            rows.push(format!("{}  {}", side(TRACK), ink(SUB, WORD)));
-                        }
-                        rows.push(side(TRACK));
-                        screen.settle(&rows);
-                        return true;
-                    }
-                    Key::Enter => {
-                        said = ink(YELLOW, &match text.trim() {
-                            "" => format!("Type {WORD}, or press Esc to go back"),
-                            typed => format!("\"{typed}\" doesn't match, try again"),
-                        });
-                        text.clear();
-                    }
-                    // The storage screen takes this one's place.
-                    Key::Leave => return false,
-                    Key::Other | Key::Nothing => {}
-                },
-            }
-        }
+        self.screen().is_some_and(|mut screen| screen.erases(&[], things))
     }
 
-    /// The device's storage, and what the person marks on it: the system's
-    /// new size and whether its snapshot goes. None where they leave.
-    pub fn storage(&self, disk: &Storage, from: Option<Marked>) -> Option<Marked> {
+    /// The device's storage, what the person marks on it, and the last
+    /// question before it is done; None where they leave. Every question
+    /// after the storage goes back to it, with the marks as they were.
+    /// `from`: the marks to begin with. `approved`: what may go already.
+    pub fn storage(&self, disk: &Storage, from: Option<Marked>, approved: impl Fn(&[String]) -> bool) -> Option<Marked> {
         let mut screen = self.screen()?;
         screen.settle(&[]);
         term::forget_typed();
-        let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", disk.total)));
         let mut at = from.unwrap_or_else(|| disk.start());
-        let coloured = screen.term.coloured();
-        let mut drawn: Option<(Marked, usize)> = None;
         loop {
-            let room = screen.room().saturating_sub(1);
-            if drawn.as_ref() != Some(&(at.clone(), room)) {
-                let rows = storage::screen(disk, &at, room).into_iter().map(|line| if coloured { line.painted } else { line.plain });
-                screen.block(&open("◆", BLUE, &title, rows));
-                drawn = Some((at.clone(), room));
-            }
-            let first = match screen.term.typed(Duration::from_millis(200)) {
-                Typed::Byte(byte) => byte,
-                // The window may have another width now.
-                Typed::Nothing => continue,
-                Typed::Gone => 4,
-            };
-            let term = &mut screen.term;
-            let mut next = || match term.typed(Duration::from_millis(30)) {
-                Typed::Byte(byte) => Some(byte),
-                _ => None,
-            };
-            let (marked, ends) = storage::press(disk, &at, first, &mut next, room);
+            let (marked, ends) = screen.marks(disk, at);
             at = marked;
-            match ends {
-                Some(Ends::Taken(gb)) => {
-                    screen.answered("Storage", &disk.change(gb));
-                    return Some(Marked { size: Chosen { gb, ..Default::default() }, ..at });
+            let gb = match ends {
+                Ok(gb) => gb,
+                // Leaving gives up the whole way into the ramdisk: asked
+                // once more, unless nobody is there to answer.
+                Err(why) => {
+                    if why == Left::Gone || screen.pick(&[], "Leave without resizing?", &["Go back", &format!("Restart into {}", disk.os)]) == Some(1) {
+                        screen.left("Storage");
+                        return None;
+                    }
+                    continue;
                 }
-                Some(Ends::Left) => {
-                    screen.left("Storage");
-                    return None;
+            };
+            at.size = Chosen { gb, ..Default::default() };
+            let above = answer_rows("Storage", &disk.change(gb));
+            let going = disk.erased(at.removing);
+            let sure = if !going.is_empty() && !approved(&going) {
+                screen.erases(&above, &going)
+            } else if gb == disk.now && !at.removing && disk.parts.is_empty() {
+                screen.settle(&above);
+                true
+            } else {
+                let sure = screen.pick(&above, &format!("Resize {} to {gb} GB?", disk.os), &["Resize", "Go back"]) == Some(0);
+                if sure {
+                    screen.settle(&above);
                 }
-                None => {}
+                sure
+            };
+            if sure {
+                shown(&format!("Storage: {}", disk.change(gb)));
+                return Some(at);
             }
         }
     }
@@ -561,7 +644,7 @@ mod tests {
     #[test]
     fn a_script_is_asked_nothing() {
         let ui = Ui { screen: None, json: true, ended: Default::default() };
-        assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default(), None).is_none());
+        assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default(), None, |_| false).is_none());
     }
 
     /// The screens as they are drawn, to look at in a terminal: `cargo test
@@ -586,10 +669,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(900));
         ui.warn("The ramdisk is iOS 15.8.8, installed is 15.3.1. If this fails, try:\nORCHARD_RAMDISK_VERSION=15.3.1 orchard resize");
         let disk = Storage { total: 32, os: "iOS".into(), now: 28, used: 14, floor: 20, snapshot: true, held: Some(6), removable: true, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
-        let mut marked = ui.storage(&disk, None);
-        while let Some(at) = marked.clone().filter(|at| !ui.erases(&disk.erased(at.removing))) {
-            marked = ui.storage(&disk, Some(at));
-        }
+        let disk = match std::env::var_os("ORCHARD_LOOK_BARE") {
+            Some(_) => Storage { snapshot: false, held: None, removable: false, parts: vec![], floor: 14, ..disk },
+            None => disk,
+        };
+        let marked = ui.storage(&disk, None, |_| false);
         if let Some(gb) = marked.map(|at| at.size.gb) {
             for percent in 0..=100 {
                 ui.percent("Resizing iOS", percent);
