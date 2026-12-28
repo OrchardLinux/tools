@@ -663,6 +663,7 @@ fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, fo
             }
             // A device that already runs Pongo (put there by another loader)
             // is taken as it is: the ramdisk starts from that Pongo.
+            let _allow = ui.say_allow(global.selector(None));
             let dfu = reach_dfu(global, wanted.wait, ui)?;
             if let (Some(asked), Some(dfu)) = (found.ios.as_ref().and_then(|a| a.ecid.as_deref()), dfu.identity.ecid.as_deref()) {
                 if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
@@ -1027,6 +1028,9 @@ pub(super) fn storage(layout: &orchard_flow::Layout, os: &str) -> Storage {
 pub(super) fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device> {
     let there = super::run::find_in(global, Duration::ZERO, true);
     if !there.as_ref().is_err_and(|e| e.code == Code::NoDevice) {
+        if there.is_ok() && ui.asks() {
+            ui.say_restore();
+        }
         return there;
     }
     if ui.asks() {

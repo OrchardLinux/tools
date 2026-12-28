@@ -496,7 +496,7 @@ impl Round {
             // macOS holds a new accessory back without a word here.
             if cfg!(target_os = "macos") && !told && self.since.elapsed() > Duration::from_secs(45) && self.flow.as_ref().is_some_and(|flow| matches!(flow.state, State::CreateAccount { .. })) {
                 told = true;
-                ui.warn("If your Mac asks to allow an accessory, click **Allow**.");
+                ui.allow_now();
             }
         }
     }

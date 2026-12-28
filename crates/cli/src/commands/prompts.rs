@@ -188,6 +188,18 @@ struct Screen {
 }
 
 impl Screen {
+    /// A warning above the live line, which stays.
+    fn warn(&mut self, text: &str) {
+        shown(&text.replace("**", ""));
+        let room = self.room().saturating_sub(3);
+        let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
+        let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
+        let live = self.live.take();
+        self.settle(&block);
+        self.live = live;
+        self.tick();
+    }
+
     /// The columns a row may take.
     fn room(&self) -> usize {
         self.term.room().unwrap_or(79)
@@ -483,6 +495,14 @@ pub struct Ui {
     json: bool,
     ended: Arc<AtomicBool>,
     given: Given,
+    /// What macOS asks was told of, each once a run.
+    told: Arc<Told>,
+}
+
+#[derive(Default)]
+struct Told {
+    allow: AtomicBool,
+    restore: AtomicBool,
 }
 
 /// What the flags of a run say for every step in it.
@@ -526,7 +546,7 @@ impl Ui {
                 let usual = orchard_cache::runlog::default_path(title.rsplit(' ').next().unwrap_or(title));
                 Ui::on(Term::new(log.or(usual.as_deref())), title)
             }
-            false => Ui { screen: None, json, ended: Default::default(), given: Given::default() },
+            false => Ui { screen: None, json, ended: Default::default(), given: Given::default(), told: Default::default() },
         }
     }
 
@@ -540,7 +560,7 @@ impl Ui {
         let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0 };
         let intro: Vec<String> = Look.format_intro(&strong(TITLE, title)).lines().map(str::to_owned).collect();
         screen.settle(&intro);
-        let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default() };
+        let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default(), told: Default::default() };
         // The live line turns while a step runs. A question holds the
         // terminal, so nothing is drawn into it.
         let (screen, ended) = (ui.screen.clone().expect("just set"), ui.ended.clone());
@@ -619,15 +639,52 @@ impl Ui {
     /// Something to know, a paragraph a line; `**words**` are bold. What
     /// goes on goes on below it.
     pub fn warn(&self, text: &str) {
-        let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
-        shown(&text.replace("**", ""));
-        let room = screen.room().saturating_sub(3);
-        let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
-        let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
-        let live = screen.live.take();
-        screen.settle(&block);
-        screen.live = live;
-        screen.tick();
+        match self.screen() {
+            Some(mut screen) => screen.warn(text),
+            None => self.plain(&text.replace("**", "")),
+        }
+    }
+
+    /// Says to click Allow when macOS asks to connect the device: it holds
+    /// back each mode it hasn't seen until then, up to four on the way into
+    /// the ramdisk. Said once a run, looked for while the result is kept.
+    pub fn say_allow(&self, selector: orchard_device::select::Selector) -> Allow {
+        let over = Arc::new(AtomicBool::new(false));
+        if let (true, Some(screen)) = (cfg!(target_os = "macos"), self.screen.clone()) {
+            let (over, ended, told) = (over.clone(), self.ended.clone(), self.told.clone());
+            std::thread::spawn(move || loop {
+                let asks = orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d));
+                let mut screen = lock(&screen);
+                if over.load(Ordering::SeqCst) || ended.load(Ordering::SeqCst) {
+                    return;
+                }
+                if asks {
+                    if !told.allow.swap(true, Ordering::SeqCst) {
+                        screen.warn(orchard_flow::for_device(ALLOW));
+                    }
+                    return;
+                }
+                drop(screen);
+                std::thread::sleep(Duration::from_millis(500));
+            });
+        }
+        Allow(over)
+    }
+
+    /// The same without waiting for macOS to ask.
+    pub fn allow_now(&self) {
+        if cfg!(target_os = "macos") && !self.told.allow.swap(true, Ordering::SeqCst) {
+            self.warn(orchard_flow::for_device(ALLOW));
+        }
+    }
+
+    /// Says to click Cancel when the Finder offers to update or restore the
+    /// device, as it does for each in recovery or DFU mode: said once a run,
+    /// when the device goes there or is found there.
+    pub fn say_restore(&self) {
+        if cfg!(target_os = "macos") && !self.told.restore.swap(true, Ordering::SeqCst) {
+            self.warn(orchard_flow::for_device("If your Mac asks to update or restore your iPad, click **Cancel**."));
+        }
     }
 
     /// What to do or to know, a paragraph a line; `**words**` are bold.
@@ -902,6 +959,17 @@ impl Ui {
     }
 }
 
+const ALLOW: &str = "If your Mac asks to connect your iPad, click **Allow** each time.";
+
+/// The watch for macOS's question ([`Ui::say_allow`]); ends when dropped.
+pub struct Allow(Arc<AtomicBool>);
+
+impl Drop for Allow {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Drop for Ui {
     fn drop(&mut self) {
         self.ended.store(true, Ordering::SeqCst);
@@ -937,7 +1005,7 @@ mod tests {
 
     #[test]
     fn a_script_is_asked_nothing() {
-        let ui = Ui { screen: None, json: true, ended: Default::default(), given: Given::default() };
+        let ui = Ui { screen: None, json: true, ended: Default::default(), given: Given::default(), told: Default::default() };
         assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default(), None, |_| false).is_none());
     }
 

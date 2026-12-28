@@ -29,6 +29,8 @@ const COUNT: usize = 20;
 /// How long the buttons alone may take beyond their steps.
 const LATE: Duration = Duration::from_secs(6);
 const RESTARTING: &str = "Restarting into recovery";
+/// How long macOS's question may stay open once the device is there.
+const HELD: Duration = Duration::from_secs(120);
 /// How long a device may be off USB before it is asked for.
 const GONE: Duration = Duration::from_secs(20);
 
@@ -122,15 +124,29 @@ fn left() -> Error {
 /// Takes the device there with the person at the terminal; it is in DFU
 /// mode when this returns. `global` names the one device it is about.
 pub fn reach(ui: &Ui, global: &Global) -> Result<()> {
+    let _allow = ui.say_allow(global.selector(None));
+    go_there(ui, global)?;
+    allowed(ui, global);
+    Ok(())
+}
+
+/// Waits while macOS holds the device back: no program can open it before
+/// Allow is clicked.
+fn allowed(ui: &Ui, global: &Global) {
+    let (selector, since) = (global.selector(None), Instant::now());
+    while since.elapsed() < HELD && orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d)) {
+        ui.allow_now();
+        ui.now("Waiting for you to click Allow");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn go_there(ui: &Ui, global: &Global) -> Result<()> {
     let selector = global.selector(None);
     let there = orchard_usb::list().unwrap_or_default().into_iter().find(|d| selector.matches(d));
     let running = there.as_ref().is_some_and(|d| matches!(d.mode, Mode::Normal | Mode::Linux));
     if let Some((_, name)) = there.as_ref().and_then(|d| orchard_runtime::using::program(&d.location)) {
         ui.warn(for_device(&format!("{name} is using your iPad.")));
-    }
-    // The Finder offers it for every device in recovery or DFU mode.
-    if cfg!(target_os = "macos") {
-        ui.warn(for_device("If your Mac asks to update or restore your iPad, click **Cancel**."));
     }
     if let Some(usb) = there.filter(|d| d.mode == Mode::Linux) {
         let catalog = Catalog::open(&global.data_dir()?)?;
@@ -254,6 +270,7 @@ fn from_linux(ui: &Ui, device: &Device, name: &str, reach: impl Fn() -> Result<B
             return buttons(&format!("{name} doesn't let this computer restart it, so the buttons do."));
         }
     }
+    ui.say_restore();
     ui.now(RESTARTING);
     let went = admin.borrow_mut().go();
     match went {
@@ -301,9 +318,12 @@ fn entered(ui: &Ui, global: &Global, wait: u64) -> Result<Option<String>> {
     if found.usb.mode == Mode::Normal && found.device.as_ref().is_some_and(|d| d.routes.kdfu) {
         return Ok(None);
     }
-    if found.usb.mode != Mode::Dfu {
-        let mut only = global.clone();
-        only.device = DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
+    let mut only = global.clone();
+    only.device = DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
+    if found.usb.mode == Mode::Dfu {
+        ui.say_restore();
+        allowed(ui, &only);
+    } else {
         if let Some(device) = &found.device {
             orchard_flow::set_device_model(device.model);
         }
@@ -429,6 +449,7 @@ impl Drop for Watch {
 
 /// The buttons alone, straight from the running system.
 fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()> {
+    ui.say_restore();
     let steps = by_hand(sequence);
     let watch = if demo { Watch { there: Default::default(), over: Default::default() } } else { Watch::start(global) };
     let mut note = None;
@@ -546,6 +567,11 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
             (Some((now, _)), Some(next)) if *now == next => {}
             (now, Some(next)) => {
                 if now.is_none() {
+                    ui.say_restore();
+                    // The scripted device has no Mac that asks.
+                    if demo {
+                        ui.allow_now();
+                    }
                     term::forget_typed();
                 }
                 buttons = next.way() != Way::Cable;
@@ -571,6 +597,7 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                 drop(handle);
                 return alone(ui, global, sequence, demo);
             }
+            ui.say_restore();
         }
         let state = Some((std::mem::discriminant(&flow.state), seen));
         let first = std::mem::replace(&mut last, state) != state;
@@ -581,6 +608,7 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
             }
             State::Found { mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. } => {
                 ui.step_over(TITLE_TEXT, Some(if buttons { REACHED } else { "Ready" }));
+                ui.say_restore();
                 return Ok(());
             }
             State::Found { device, mode, restart, .. } => {
