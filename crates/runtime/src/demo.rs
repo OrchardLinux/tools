@@ -56,6 +56,11 @@ fn download_boards() -> Vec<Device> {
     vec![Device { id: DeviceId(String::new()), ..stick() }]
 }
 
+/// The demo's device.
+pub fn device() -> Device {
+    ipad()
+}
+
 /// Whether the demo's device is a 32-bit board (ORCHARD_DEMO_DEVICE=n42).
 pub fn arm() -> bool {
     ipad().arm

@@ -18,6 +18,7 @@ pub mod remote;
 pub mod resize;
 mod prompts;
 mod dfu_steps;
+mod device_step;
 pub mod run;
 pub mod samsung;
 pub mod session;
@@ -34,6 +35,22 @@ use orchard_device::session::Session;
 use orchard_usb::{Host, Mode, Sent};
 use serde::Serialize;
 use std::path::Path;
+
+/// `orchard dfu enter`: step by step for a person at the terminal, one line
+/// or event at a time for a script.
+pub fn dfu_enter(global: &Global, wait: u64, demo: Option<crate::args::DemoDfu>) -> std::process::ExitCode {
+    if global.json || !term::interactive() {
+        return match demo {
+            Some(_) => crate::output::finish(global, Err(orchard_cache::Error::new(orchard_cache::Code::InvalidInput, "--demo needs a terminal"))),
+            None => install::dfu_enter(global, wait),
+        };
+    }
+    match dfu_steps::enter(global, wait, demo) {
+        Ok(None) => install::dfu_enter(global, wait),
+        Ok(Some(output)) => crate::output::finish(global, Ok(output)),
+        Err(e) => crate::output::finish(global, Err(e)),
+    }
+}
 
 /// A session on the one connected device in `mode` that the device flags
 /// choose. It holds the device's lock for the command's one action, or

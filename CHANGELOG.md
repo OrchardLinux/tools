@@ -13,6 +13,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard dfu enter` goes step by step in the look of `orchard resize`. From
+  a running Linux it asks for the system's password and restarts it into
+  recovery mode, where it used to give up; when the system doesn't answer over
+  USB it says so and lets you replug the cable and try again. `--demo` goes
+  through it with a pretend device.
+- A boot partition that lost its name shows by its partition's name, not as "NO NAME".
 - iPhone 8, 8 Plus and X: the ibss route no longer ends in iOS again about
   20 seconds after the exploit. Apple's iBSS could take the start for one
   after an abnormal reset and restart the phone before it came up on USB;

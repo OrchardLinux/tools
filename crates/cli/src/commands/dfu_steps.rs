@@ -2,14 +2,21 @@
 //! then one list of what to do, the lit row counting down. The steps and
 //! their times are the installers' (`orchard_flow::recovery`), and so is
 //! what restarts the device in between (the launcher's flow).
+use super::device_step::{brief, choose_device, system_on};
 use super::install;
 use super::prompts::{cells, ink, strong, Key, Ui, LEFT};
 use super::term::{self, BLUE, GREEN, MUTED, SUB, TITLE, YELLOW};
-use crate::args::Global;
+use crate::args::{DemoDfu, DeviceArgs, Global};
+use crate::output::{Output, Report};
+use orchard_boards::catalog::Catalog;
 use orchard_cache::{Code, Error, Result};
 use orchard_flow::recovery::{self, Part, Phase, Run, Way};
 use orchard_flow::{for_device, App, Device, Event, Flow, Sequence, State, UsbMode};
+use orchard_remote::recovery::Restart;
 use orchard_usb::Mode;
+use serde::Serialize;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -21,6 +28,7 @@ const REACHED: &str = "Ready, let go of the buttons";
 const COUNT: usize = 20;
 /// How long the buttons alone may take beyond their steps.
 const LATE: Duration = Duration::from_secs(6);
+const RESTARTING: &str = "Restarting into recovery";
 /// How long a device may be off USB before it is asked for.
 const GONE: Duration = Duration::from_secs(20);
 
@@ -124,7 +132,229 @@ pub fn reach(ui: &Ui, global: &Global) -> Result<()> {
     if cfg!(target_os = "macos") {
         ui.warn(for_device("If your Mac asks to update or restore your iPad, click **Cancel**."));
     }
+    if let Some(usb) = there.filter(|d| d.mode == Mode::Linux) {
+        let catalog = Catalog::open(&global.data_dir()?)?;
+        let board = orchard_runtime::board_of(&catalog, &usb).and_then(|name| catalog.board(&name).ok());
+        if let Some(device) = board.map(|board| orchard_runtime::describe(&catalog, &board, "")) {
+            orchard_flow::set_device_model(device.model);
+            let cache = orchard_cache::store::Store::open(global.cache.as_deref())?.dir().to_owned();
+            let one = orchard_device::select::Selector { location: Some(usb.location.clone()), ..Default::default() };
+            let reach = || Restart::reach(&cache, &one).map(|restart| Box::new(restart) as Box<dyn Admin>);
+            return match from_linux(ui, &device, system_on(&usb), reach)? {
+                Next::Buttons => alone(ui, global, device.sequence, false),
+                Next::Recovery => {
+                    if !install::wait_gone(&usb.location, Mode::Linux, Duration::from_secs(90)) {
+                        ui.warn(&format!("{} didn't restart.", system_on(&usb)));
+                        return alone(ui, global, device.sequence, false);
+                    }
+                    guided(ui, global, false, false)
+                }
+            };
+        }
+    }
     guided(ui, global, running, false)
+}
+
+/// A running system that can be restarted into recovery mode.
+trait Admin {
+    /// The user whose password it takes.
+    fn user(&self) -> Option<String>;
+    fn needs_password(&mut self) -> Result<bool>;
+    /// False: not the password.
+    fn unlock(&mut self, password: &str) -> Result<bool>;
+    fn go(&mut self) -> Result<()>;
+}
+
+impl Admin for Restart {
+    fn user(&self) -> Option<String> {
+        Restart::user(self)
+    }
+    fn needs_password(&mut self) -> Result<bool> {
+        Restart::needs_password(self)
+    }
+    fn unlock(&mut self, password: &str) -> Result<bool> {
+        Restart::unlock(self, password)
+    }
+    fn go(&mut self) -> Result<()> {
+        Restart::go(self)
+    }
+}
+
+/// Where a running Linux goes on from.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// It restarts into recovery mode.
+    Recovery,
+    Buttons,
+}
+
+/// The installed system `name` that runs on `device`: restarted into
+/// recovery mode, with its password where it wants one. Whatever keeps it
+/// from that is said once, and the buttons do it.
+fn from_linux(ui: &Ui, device: &Device, name: &str, reach: impl Fn() -> Result<Box<dyn Admin>>) -> Result<Next> {
+    if !through_recovery(ui, device)? {
+        return Ok(Next::Buttons);
+    }
+    let buttons = |why: &str| {
+        ui.warn(why);
+        Ok(Next::Buttons)
+    };
+    let mut admin = loop {
+        ui.now(&format!("Reaching {name}"));
+        match reach() {
+            Ok(admin) => break admin,
+            Err(e) => {
+                ui.say(&format!("{name}: {e}"));
+                if e.to_string().contains("Permission denied") {
+                    return buttons(&format!("This computer can't sign in to {name}, so the buttons restart it."));
+                }
+                let ways = [("Try again".to_owned(), "unplug the cable, wait 5 seconds, plug it back in".to_owned()), ("Buttons only".to_owned(), "by hand".to_owned())];
+                match ui.choose(&format!("{name} doesn't answer over USB"), &ways) {
+                    Some(0) => {}
+                    Some(_) => return Ok(Next::Buttons),
+                    None => return Err(left()),
+                }
+            }
+        }
+    };
+    let locked = match admin.needs_password() {
+        Ok(locked) => locked,
+        Err(e) => {
+            ui.say(&format!("{name}: {e}"));
+            return buttons(&format!("{name} doesn't let this computer restart it, so the buttons do."));
+        }
+    };
+    let title = match admin.user() {
+        Some(user) => format!("Password for {user} on {name}"),
+        None => format!("Password on {name}"),
+    };
+    let admin = Rc::new(RefCell::new(admin));
+    if locked {
+        // Why the system refused altogether, whatever the password.
+        let refused = Rc::new(RefCell::new(None));
+        let (asked, no) = (admin.clone(), refused.clone());
+        let given = ui.password(&title, move |typed| match asked.borrow_mut().unlock(typed) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("That's not the password".to_owned()),
+            Err(e) => {
+                *no.borrow_mut() = Some(e.to_string());
+                Ok(())
+            }
+        });
+        if given.is_none() {
+            return Err(left());
+        }
+        let why = refused.borrow_mut().take();
+        if let Some(why) = why {
+            ui.say(&format!("{name}: {why}"));
+            return buttons(&format!("{name} doesn't let this computer restart it, so the buttons do."));
+        }
+    }
+    ui.now(RESTARTING);
+    let went = admin.borrow_mut().go();
+    match went {
+        Ok(()) => Ok(Next::Recovery),
+        Err(e) => {
+            ui.say(&format!("{name}: {e}"));
+            buttons(&format!("{name} couldn't restart into recovery, so the buttons do it."))
+        }
+    }
+}
+
+/// What `orchard dfu enter` ends with, for a script.
+#[derive(Serialize)]
+struct Entered {
+    device: String,
+    mode: &'static str,
+}
+
+impl Report for Entered {
+    fn human(&self) -> Vec<u8> {
+        // Said on the terminal already.
+        Vec::new()
+    }
+}
+
+/// `orchard dfu enter` for a person at the terminal: the device, then the
+/// way into DFU mode; nothing is started there. None: an old iPhone or iPad
+/// that its own jailbreak takes to kDFU, which the launcher's way does.
+pub fn enter(global: &Global, wait: u64, demo: Option<DemoDfu>) -> Result<Option<Output>> {
+    let ui = Ui::start("orchard dfu enter", global.json);
+    let name = match demo {
+        Some(case) => pretend(&ui, global, case).map(Some),
+        None => entered(&ui, global, wait),
+    }
+    .inspect_err(|e| ui.failed(e))?;
+    let Some(name) = name else { return Ok(None) };
+    ui.end(&format!("{name} is in DFU mode"));
+    Ok(Some(Entered { device: name, mode: "dfu" }.into()))
+}
+
+fn entered(ui: &Ui, global: &Global, wait: u64) -> Result<Option<String>> {
+    let catalog = Catalog::open(&global.data_dir()?)?;
+    let found = choose_device(global, &catalog, wait, ui)?;
+    let name = brief(&found.name()).to_owned();
+    if found.usb.mode == Mode::Normal && found.device.as_ref().is_some_and(|d| d.routes.kdfu) {
+        return Ok(None);
+    }
+    if found.usb.mode != Mode::Dfu {
+        let mut only = global.clone();
+        only.device = DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
+        if let Some(device) = &found.device {
+            orchard_flow::set_device_model(device.model);
+        }
+        reach(ui, &only)?;
+    }
+    Ok(Some(name))
+}
+
+/// The stand-in for a system that wants a password, for the demo.
+struct Pretend;
+
+impl Admin for Pretend {
+    fn user(&self) -> Option<String> {
+        Some("tablet".into())
+    }
+    fn needs_password(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    fn unlock(&mut self, password: &str) -> Result<bool> {
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(password != "wrong")
+    }
+    fn go(&mut self) -> Result<()> {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    }
+}
+
+/// The whole way with scripted devices; nothing on USB is looked at.
+fn pretend(ui: &Ui, global: &Global, case: DemoDfu) -> Result<String> {
+    let device = orchard_runtime::demo::device();
+    orchard_flow::set_device_model(device.model);
+    let name = brief(&device.name).to_owned();
+    let runs = if case == DemoDfu::Ios { "iPadOS 16.5" } else { "Debian" };
+    ui.answered("Device", &format!("{name} · {runs}"));
+    if case == DemoDfu::Ios {
+        return guided(ui, global, true, true).map(|()| name);
+    }
+    let silent = std::cell::Cell::new(case == DemoDfu::NoAnswer);
+    let next = from_linux(ui, &device, "Debian", || {
+        std::thread::sleep(Duration::from_millis(1500));
+        match silent.replace(false) {
+            true => Err(Error::new(Code::Timeout, "the device is on USB, but SSH to it did not get in")),
+            false => Ok(Box::new(Pretend) as Box<dyn Admin>),
+        }
+    })?;
+    match next {
+        Next::Buttons => alone(ui, global, device.sequence, true)?,
+        Next::Recovery => {
+            // The scripted device is found in recovery mode.
+            std::env::set_var("ORCHARD_DEMO_RECOVERY", if case == DemoDfu::Again { "again" } else { "1" });
+            guided(ui, global, false, true)?;
+        }
+    }
+    Ok(name)
 }
 
 /// Which way, asked where there are two: a device that runs its system and
@@ -175,9 +405,9 @@ impl Drop for Watch {
 }
 
 /// The buttons alone, straight from the running system.
-fn alone(ui: &Ui, global: &Global, sequence: Sequence) -> Result<()> {
+fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()> {
     let steps = by_hand(sequence);
-    let watch = Watch::start(global);
+    let watch = if demo { Watch { there: Default::default(), over: Default::default() } } else { Watch::start(global) };
     let mut note = None;
     term::forget_typed();
     // The power cord's steps have nothing to start.
@@ -201,6 +431,10 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence) -> Result<()> {
             while !watch.there() && since.elapsed() < time {
                 let done = if last { 0. } else { since.elapsed().as_secs_f32() / time.as_secs_f32() };
                 ui.step(TITLE_TEXT, |room| list(&steps, Some(i), done, None, room));
+                // The scripted device comes a moment after its last step.
+                if demo && last && since.elapsed() > Duration::from_secs(1) {
+                    watch.there.store(true, Ordering::SeqCst);
+                }
                 if ui.key(Duration::from_millis(50)) == Key::Leave {
                     ui.step_over(TITLE_TEXT, None);
                     return Err(left());
@@ -223,7 +457,6 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     let send = |event: Event| {
         let _ = handle.events.send(event);
     };
-    const RESTARTING: &str = "Restarting into recovery";
     let mut run: Option<(Run, Instant)> = None;
     let mut buttons = true;
     // Said once: a locked device, one only the person restarts.
@@ -296,7 +529,7 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
             let sequence = device.sequence;
             if !through_recovery(ui, device)? {
                 drop(handle);
-                return alone(ui, global, sequence);
+                return alone(ui, global, sequence, demo);
             }
         }
         let state = Some((std::mem::discriminant(&flow.state), seen));
@@ -322,7 +555,7 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                 } else if view.next == orchard_flow::rules::Next::LinuxSteps {
                     let sequence = device.sequence;
                     drop(handle);
-                    return alone(ui, global, sequence);
+                    return alone(ui, global, sequence, demo);
                 } else if !std::mem::replace(&mut stuck, true) {
                     ui.warn(&restart_it(device.sequence));
                 }
@@ -332,14 +565,15 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                 // Linux didn't restart it, or tvOS can't be reached: by hand.
                 if *seen == Some(UsbMode::Installed) {
                     if let Some(problem) = &flow.enter_problem {
-                        ui.warn(&format!("Linux couldn't restart it into recovery: {problem}"));
+                        ui.say(&format!("restart into recovery: {problem}"));
+                        ui.warn("It couldn't restart into recovery, so the buttons do it.");
                         drop(handle);
-                        return alone(ui, global, sequence);
+                        return alone(ui, global, sequence, demo);
                     }
                 }
                 if flow.power_cord && matches!(seen, None | Some(UsbMode::Normal)) {
                     drop(handle);
-                    return alone(ui, global, Sequence::Cable);
+                    return alone(ui, global, Sequence::Cable, demo);
                 }
                 if flow.enter_problem.is_some() && orchard_flow::device_locks() && !std::mem::replace(&mut locked, true) {
                     ui.warn(for_device("Unlock your iPad and tap **Trust**."));

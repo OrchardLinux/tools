@@ -4396,7 +4396,7 @@ fn running_ours(global: &Global) -> Option<orchard_usb::Device> {
 
 /// Waits up to `limit` for the device at `location` to leave USB in `mode`
 /// (a restart under way).
-fn wait_gone(location: &str, mode: orchard_usb::Mode, limit: Duration) -> bool {
+pub(super) fn wait_gone(location: &str, mode: orchard_usb::Mode, limit: Duration) -> bool {
     let until = Instant::now() + limit;
     while Instant::now() < until {
         match orchard_usb::list() {

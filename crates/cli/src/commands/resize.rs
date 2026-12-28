@@ -1,5 +1,6 @@
 //! `resize`: gets Resize APFS, the app that resizes iPadOS, onto the device
 //! and running, by an access route. The person does the rest in the app.
+use super::device_step::{choose_device, Found};
 use super::prompts::{spoken, Ui, LEFT, RECOMMENDED};
 use super::split_bar::Chosen;
 use super::storage::{Marked, Storage};
@@ -127,7 +128,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         if let Some(route) = named.filter(|route| *route != "ramdisk") {
             return Ok(Step::App(route.to_owned(), global.clone()));
         }
-        let found = choose_device(global, &catalog, args, &ui)?;
+        let found = choose_device(global, &catalog, args.wait, &ui)?;
         let mut only = global.clone();
         only.device = crate::args::DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
         match named.map_or_else(|| choose_route(&found, &ui), |_| Ok("ramdisk"))? {
@@ -269,144 +270,6 @@ enum Step {
     /// The named route puts an app on the device, with the global flags
     /// kept to that device.
     App(String, Global),
-}
-
-/// A device a resize can work on.
-struct Found {
-    usb: orchard_usb::Device,
-    /// None where nothing says which device it is: an iPhone that runs iOS
-    /// but doesn't answer this computer tells it in DFU mode.
-    device: Option<orchard_flow::Device>,
-    /// What iOS said, where it runs.
-    ios: Option<orchard_runtime::lockdown::Answers>,
-    /// Our ramdisk runs on it, from an earlier run.
-    ramdisk: Option<orchard_runtime::ramdisk_access::Status>,
-}
-
-impl Found {
-    fn name(&self) -> String {
-        self.device.as_ref().map(|d| d.name.clone()).or_else(|| self.usb.product.clone()).unwrap_or_else(|| "Device".into())
-    }
-
-    /// What it runs, as the list shows it.
-    fn runs(&self) -> String {
-        if self.ramdisk.is_some() {
-            return "Ramdisk".into();
-        }
-        match (self.usb.mode, &self.ios) {
-            (Mode::Normal, Some(a)) => {
-                let product = a.product.as_deref().unwrap_or_default();
-                let version = a.version.as_deref().unwrap_or_default();
-                let major = version.split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
-                let os = match product {
-                    p if p.starts_with("AppleTV") => "tvOS",
-                    p if p.starts_with("iPad") && major >= 13 => "iPadOS",
-                    _ => "iOS",
-                };
-                format!("{os} {version}").trim_end().to_owned()
-            }
-            (Mode::Normal, None) => "iOS".into(),
-            (Mode::Linux, _) => "Linux".into(),
-            (Mode::Dfu, _) => "DFU".into(),
-            (Mode::Recovery, _) => "Recovery".into(),
-            (mode, _) => mode.as_str().to_owned(),
-        }
-    }
-}
-
-/// The connected devices a resize can work on, of those the flags leave.
-fn devices(global: &Global, catalog: &Catalog) -> Vec<Found> {
-    let selector = global.selector(None);
-    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
-    let listed: Vec<orchard_usb::Device> = orchard_usb::list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|d| matches!(d.mode, Mode::Normal | Mode::Recovery | Mode::Dfu | Mode::Pongo) || (d.mode == Mode::Linux && d.system.is_some()))
-        .filter(|d| selector.matches(d))
-        .collect();
-    let told = super::devices::ask(&listed);
-    listed
-        .into_iter()
-        .filter_map(|usb| {
-            let ios = match usb.identity.udid.as_ref().and_then(|udid| told.get(udid)) {
-                Some(super::devices::Told::Ios(answers)) => Some(answers.clone()),
-                _ => None,
-            };
-            let ramdisk = match usb.identity.udid.as_ref().and_then(|udid| told.get(udid)) {
-                Some(super::devices::Told::Ramdisk) => usb.identity.udid.as_deref().and_then(|udid| orchard_runtime::ramdisk_access::status(socket, udid).ok()),
-                _ => None,
-            };
-            let product = ramdisk.as_ref().map(|s| s.machine.clone()).or_else(|| ios.as_ref().and_then(|a| a.product.clone()));
-            let board = orchard_device::select::board_of(catalog, &usb, product.as_deref());
-            // Only Apple's devices have an iOS to resize.
-            if board.as_ref().is_some_and(|b| matches!(b.maker.as_str(), "amazon" | "samsung")) {
-                return None;
-            }
-            let device = board.map(|board| {
-                let ecid = ramdisk.as_ref().map(|s| s.ecid.clone()).or_else(|| ios.as_ref().and_then(|a| a.ecid.clone())).or_else(|| usb.identity.ecid.clone()).unwrap_or_default();
-                let mut device = orchard_runtime::describe(catalog, &board, &ecid);
-                if let Some(version) = ios.as_ref().and_then(|a| a.version.as_deref()).and_then(orchard_flow::Version::parse) {
-                    device.os = orchard_flow::OsVersion::Exact(version);
-                }
-                device.passcode = ios.as_ref().and_then(|a| a.password_protected);
-                device
-            });
-            Some(Found { usb, device, ios, ramdisk })
-        })
-        .collect()
-}
-
-/// The device to resize: the only one there, or the person's choice. With
-/// none connected a person is asked for one, and a script waits `--wait`.
-fn choose_device(global: &Global, catalog: &Catalog, args: &Args, ui: &Ui) -> Result<Found> {
-    // A person at the terminal is waited for without a limit.
-    let patient = ui.asks() && args.wait == 0;
-    let mut until = Instant::now() + Duration::from_secs(args.wait);
-    let mut asked = false;
-    // One that was just connected takes a moment to say who it is.
-    let mut settle = None;
-    let mut found = loop {
-        let found = devices(global, catalog);
-        let silent = found.iter().any(|f| f.usb.mode == Mode::Normal && f.device.is_none());
-        if !found.is_empty() {
-            let since = *settle.get_or_insert_with(Instant::now);
-            if !silent || since.elapsed() >= Duration::from_secs(3) {
-                break found;
-            }
-            until = until.max(Instant::now() + Duration::from_secs(4));
-        }
-        if !patient && Instant::now() >= until {
-            return Err(Error::new(Code::NoDevice, "no iPhone or iPad is connected").hint("connect it by USB and run this again"));
-        }
-        if found.is_empty() && !asked {
-            asked = true;
-            ui.now("Connect your iPhone or iPad by USB");
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    };
-    if found.len() > 1 {
-        if !ui.asks() {
-            return Err(Error::new(Code::Ambiguous, format!("{} iPhones or iPads are connected", found.len())).hint(orchard_device::select::NAME_ONE));
-        }
-        // "(Wi-Fi)" and the like only where it tells two of them apart.
-        let names: Vec<String> = found.iter().map(Found::name).collect();
-        let shown = |i: usize| {
-            let short = brief(&names[i]);
-            let alone = names.iter().filter(|name| brief(name) == short).count() == 1;
-            if alone { short } else { &names[i] }.to_owned()
-        };
-        let rows: Vec<(String, String)> = found.iter().enumerate().map(|(i, f)| (shown(i), f.runs())).collect();
-        let index = ui.choose("Device", &rows).ok_or_else(left)?;
-        return Ok(found.swap_remove(index));
-    }
-    let only = found.remove(0);
-    ui.answered("Device", &format!("{} · {}", brief(&only.name()), only.runs()));
-    Ok(only)
-}
-
-/// A device's name without its variant in brackets.
-fn brief(name: &str) -> &str {
-    name.split(" (").next().unwrap_or(name)
 }
 
 /// The person left a question.

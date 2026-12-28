@@ -71,6 +71,7 @@ impl Theme for Look {
     fn format_footer_with_message(&self, state: &ThemeState, message: &str) -> String {
         match state {
             ThemeState::Submit | ThemeState::Cancel => format!("{}\n", side(TRACK)),
+            ThemeState::Error(why) => format!("{}\n", self.bar_color(state).apply_to(format!("└  {why}"))),
             _ => format!("{}\n", self.bar_color(state).apply_to(format!("└  {message}").trim_end())),
         }
     }
@@ -534,6 +535,18 @@ impl Ui {
         let chosen = screen.term.on_stderr(|| list.interact()).ok();
         shown(&format!("{title}: {}", chosen.map_or("left", |i| &rows[i].0)));
         chosen
+    }
+
+    /// A password, typed unseen; `check` says what is wrong with it, and it
+    /// is asked again. None where the person leaves.
+    pub fn password(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
+        let mut screen = self.screen()?;
+        screen.settle(&[]);
+        term::forget_typed();
+        let mut ask = cliclack::password(strong(TITLE, title)).mask('•').validate(move |typed: &String| check(typed));
+        let given = screen.term.on_stderr(|| ask.interact()).ok();
+        shown(&format!("{title}: {}", if given.is_some() { "(hidden)" } else { "left" }));
+        given
     }
 
     /// Asks before `things` are erased, once for all of them: true when the

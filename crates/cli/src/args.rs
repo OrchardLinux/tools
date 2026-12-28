@@ -380,6 +380,10 @@ pub enum DfuCommand {
         /// Seconds to wait for the device; 0 waits for ever
         #[arg(long, default_value = "0")]
         wait: u64,
+        /// Go through it with a pretend device: linux (its password; "wrong"
+        /// is refused), no-answer, ios or again; touches nothing on USB
+        #[arg(long, value_enum, value_name = "CASE", num_args = 0..=1, require_equals = true, default_missing_value = "linux", conflicts_with = "wait")]
+        demo: Option<DemoDfu>,
     },
     /// Read the DFU status and state
     Status,
@@ -394,6 +398,19 @@ pub enum DfuCommand {
     },
     /// Reset the device's USB port
     Reset,
+}
+
+/// What the pretend device of `orchard dfu enter --demo` does.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoDfu {
+    /// Runs a system that wants its password
+    Linux,
+    /// Runs one that doesn't answer over USB at first
+    NoAnswer,
+    /// Runs its own system
+    Ios,
+    /// Comes back in recovery mode after the first try
+    Again,
 }
 
 #[derive(Subcommand)]

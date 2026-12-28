@@ -8,8 +8,9 @@
 //! device is seen in recovery mode the runtime switches auto-boot on again.
 //!
 //! A RAM payload is root on its USB serial console; an installed system is
-//! reached over SSH and asked through `sudo -n`, which fails rather than ask
-//! for a password. The namespace is chosen by its contents, never by
+//! reached over SSH and asked through sudo: with the password the caller was
+//! given ([`Restart::unlock`]), else `sudo -n`, which fails rather than ask
+//! for one. The namespace is chosen by its contents, never by
 //! number: only an 8 KiB namespace that holds a whole, checked NVRAM bank
 //! is written, and only one. Where the kernel refuses to write it (its
 //! write gate) nothing has changed and the caller shows the button steps.
@@ -61,14 +62,32 @@ impl Root for Serial {
     }
 }
 
-/// An installed system over SSH, root through `sudo -n`.
-struct Sudo(Vec<OsString>);
+/// An installed system over SSH, root through sudo.
+struct Sudo {
+    ssh: Vec<OsString>,
+    /// Its user's password, where sudo asks for one: given on stdin each
+    /// time, ahead of the command's own input, and kept nowhere.
+    password: Option<String>,
+}
 
 impl Sudo {
     fn command(&self, script: &str) -> Command {
-        let mut command = Command::new(&self.0[0]);
-        command.args(&self.0[1..]).arg(format!("sudo -n sh -c {}", quote(script)));
+        let mut command = Command::new(&self.ssh[0]);
+        command.args(&self.ssh[1..]).arg(format!("{} sh -c {}", sudo(self.password.is_some()), quote(script)));
         command
+    }
+
+    /// Runs `script` with the password's line and `input` on stdin.
+    fn ran(&self, script: &str, input: &[u8]) -> Result<std::process::Output> {
+        use std::io::Write;
+        let mut child = self.command(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(ssh_failed)?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let mut given = self.password.as_ref().map(|p| format!("{p}\n").into_bytes()).unwrap_or_default();
+        given.extend_from_slice(input);
+        // A sudo that refuses hangs up without reading: its status says so.
+        let _ = stdin.write_all(&given);
+        drop(stdin);
+        child.wait_with_output().map_err(ssh_failed)
     }
 }
 
@@ -78,13 +97,17 @@ fn ssh_failed(e: std::io::Error) -> Error {
 
 impl Root for Sudo {
     fn run(&mut self, script: &str) -> Result<(i32, String)> {
-        let output = self.command(script).stdin(Stdio::null()).output().map_err(ssh_failed)?;
-        let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+        let output = self.ran(script, b"")?;
+        let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+        // What sudo itself says (its first-time lecture) is no answer.
+        if !output.status.success() {
+            said += &String::from_utf8_lossy(&output.stderr);
+        }
         Ok((output.status.code().unwrap_or(255), said))
     }
 
     fn read(&mut self, path: &str, size: usize) -> Result<Vec<u8>> {
-        let output = self.command(&format!("dd if={} bs={size} count=1 2>/dev/null", quote(path))).stdin(Stdio::null()).output().map_err(ssh_failed)?;
+        let output = self.ran(&format!("dd if={} bs={size} count=1 2>/dev/null", quote(path)), b"")?;
         match output.status.success() {
             true => Ok(output.stdout),
             false => Err(refused(&String::from_utf8_lossy(&output.stderr))),
@@ -92,20 +115,31 @@ impl Root for Sudo {
     }
 
     fn send(&mut self, to: &str, data: &[u8]) -> Result<()> {
-        use std::io::Write;
-        let mut child = self
-            .command(&format!("umask 077; cat > {}", quote(to)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(ssh_failed)?;
-        child.stdin.take().expect("piped").write_all(data).map_err(ssh_failed)?;
-        let output = child.wait_with_output().map_err(ssh_failed)?;
+        let output = self.ran(&format!("umask 077; cat > {}", quote(to)), data)?;
         match output.status.success() {
             true => Ok(()),
             false => Err(refused(&String::from_utf8_lossy(&output.stderr))),
         }
+    }
+}
+
+/// sudo as it is asked: in English, so its answers can be read; with a
+/// password always for it (`-k`: an answer it still remembered would leave
+/// the password's line to the command), without one never.
+fn sudo(password: bool) -> &'static str {
+    match password {
+        true => "LC_ALL=C sudo -k -S -p ''",
+        false => "LC_ALL=C sudo -n",
+    }
+}
+
+/// What sudo made of a password: its exit status and what it said. None:
+/// it is not the password that kept it.
+fn taken(code: i32, said: &str) -> Option<bool> {
+    match code {
+        0 => Some(true),
+        _ if ["incorrect password", "try again", "no password was provided"].iter().any(|no| said.contains(no)) => Some(false),
+        _ => None,
     }
 }
 
@@ -180,15 +214,66 @@ fn restart_with(root: &mut dyn Root) -> Result<()> {
     }
 }
 
-/// Restarts the running RAM payload or installed system that `device`
-/// means into recovery mode.
-pub fn restart_into_recovery(cache: &Path, device: &Selector) -> Result<()> {
-    let target: Target = crate::target(device)?;
-    if target.payload() {
-        return restart_with(&mut Serial(crate::console(&target)?));
+/// A running system that was reached, to be restarted into recovery mode.
+pub struct Restart(By);
+
+enum By {
+    Serial(Serial),
+    Sudo(Sudo),
+}
+
+impl Restart {
+    /// Reaches the RAM payload or installed system that `device` means.
+    pub fn reach(cache: &Path, device: &Selector) -> Result<Restart> {
+        let target: Target = crate::target(device)?;
+        if target.payload() {
+            return Ok(Restart(By::Serial(Serial(crate::console(&target)?))));
+        }
+        let ssh = connect(cache, &Reach { device: device.clone(), ..Reach::default() })?;
+        Ok(Restart(By::Sudo(Sudo { ssh, password: None })))
     }
-    let argv = connect(cache, &Reach { device: device.clone(), ..Reach::default() })?;
-    restart_with(&mut Sudo(argv))
+
+    /// The user it is asked as; None: root already.
+    pub fn user(&self) -> Option<String> {
+        let By::Sudo(sudo) = &self.0 else { return None };
+        sudo.ssh.last().and_then(|address| address.to_str()).and_then(|address| address.split_once('@')).map(|(user, _)| user.to_owned())
+    }
+
+    /// Whether the user's password has to be given first ([`Restart::unlock`]).
+    pub fn needs_password(&mut self) -> Result<bool> {
+        let By::Sudo(sudo) = &mut self.0 else { return Ok(false) };
+        match sudo.run("true")? {
+            (0, _) => Ok(false),
+            (1, _) => Ok(true),
+            (_, said) => Err(refused(&said)),
+        }
+    }
+
+    /// Takes the user's password; false: it is not the one.
+    pub fn unlock(&mut self, password: &str) -> Result<bool> {
+        let By::Sudo(sudo) = &mut self.0 else { return Ok(true) };
+        sudo.password = Some(password.to_owned());
+        let (code, said) = sudo.run("true")?;
+        let taken = taken(code, &said);
+        if taken != Some(true) {
+            sudo.password = None;
+        }
+        taken.ok_or_else(|| Error::new(Code::Refused, format!("the device refused: {}", said.trim())))
+    }
+
+    /// Switches iBoot's auto-boot off and restarts the system.
+    pub fn go(&mut self) -> Result<()> {
+        match &mut self.0 {
+            By::Serial(serial) => restart_with(serial),
+            By::Sudo(sudo) => restart_with(sudo),
+        }
+    }
+}
+
+/// Restarts the running RAM payload or installed system that `device`
+/// means into recovery mode, where that takes no password.
+pub fn restart_into_recovery(cache: &Path, device: &Selector) -> Result<()> {
+    Restart::reach(cache, device)?.go()
 }
 
 #[cfg(test)]
@@ -302,6 +387,39 @@ mod tests {
         let error = restart_with(&mut fake).unwrap_err();
         assert_eq!(error.code, Code::Refused);
         assert!(!fake.ran.iter().any(|s| s == RESTART));
+    }
+
+    /// The command line as a shell runs it, with a sudo that wants "right"
+    /// and one line of stdin for it, as sudo reads it.
+    #[test]
+    fn a_password_goes_to_sudo_and_never_into_what_is_sent() {
+        let dir = std::env::temp_dir().join(format!("orchard-sudo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("sudo");
+        std::fs::write(&fake, "#!/bin/sh\n[ \"$1\" = -n ] && { echo 'sudo: a password is required' >&2; exit 1; }\nshift 4\nIFS= read -r p\necho lecture >&2\n[ \"$p\" = right ] || { echo 'sudo: 1 incorrect password attempt' >&2; exit 1; }\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // In ssh's place: a shell that finds that sudo.
+        let path = format!("PATH={}:/usr/bin:/bin", dir.display());
+        let ssh = ["env", &path, "sh", "-c", "eval \"$1\"", "tablet@172.16.42.1"].map(OsString::from).to_vec();
+        let mut restart = Restart(By::Sudo(Sudo { ssh, password: None }));
+        assert_eq!(restart.user().as_deref(), Some("tablet"));
+        assert!(restart.needs_password().unwrap());
+        assert!(!restart.unlock("wrong").unwrap());
+        assert!(restart.unlock("right").unwrap());
+        let By::Sudo(sudo) = &mut restart.0 else { unreachable!() };
+        assert_eq!(sudo.run("echo nvme0n5").unwrap(), (0, "nvme0n5\n".into()), "the lecture is no answer");
+        let to = dir.join("bank");
+        sudo.send(to.to_str().unwrap(), b"\x5a\n\0bank").unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"\x5a\n\0bank");
+        assert_eq!(sudo.read(to.to_str().unwrap(), 3).unwrap(), b"\x5a\n\0");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_password_is_told_from_a_refusal() {
+        assert_eq!(taken(0, ""), Some(true));
+        assert_eq!(taken(1, "Sorry, try again.\nsudo: no password was provided"), Some(false));
+        assert_eq!(taken(1, "tablet is not in the sudoers file."), None);
     }
 
     #[test]

@@ -241,7 +241,8 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
             name: p
                 .label
                 .clone()
-                .filter(|l| !l.is_empty())
+                // A FAT without a name says so in its name's place.
+                .filter(|l| !l.is_empty() && l != "NO NAME")
                 .or_else(|| Some(p.name.clone()).filter(|n| !n.is_empty()))
                 .unwrap_or_else(|| format!("partition {}", p.number)),
             filesystem: p.fs.clone().unwrap_or_else(|| "unknown".into()),
@@ -1646,7 +1647,7 @@ mod tests {
             "disk": {"path": "/dev/nvme0n1", "sector": 4096, "bytes": 128_000_000_000u64, "table_sha256": "t"},
             "partitions": [
                 {"number": 1, "start": 6, "blocks": 15_625_000, "type": "7c3457ef-0000-11aa-aa11-00306543ecac", "partuuid": "a", "fs": "apfs", "fs_uuid": null, "label": null},
-                {"number": 2, "start": 15_625_006, "blocks": 244_140, "name": "BOOT", "type": XBOOTLDR, "partuuid": "b", "fs": "vfat", "fs_uuid": "1A2B-3C4D", "label": null},
+                {"number": 2, "start": 15_625_006, "blocks": 244_140, "name": "BOOT", "type": XBOOTLDR, "partuuid": "b", "fs": "vfat", "fs_uuid": "1A2B-3C4D", "label": "NO NAME"},
                 {"number": 3, "start": 15_869_146, "blocks": 15_380_854, "name": "omarchy-a", "type": install_plan::ROOT_ARM64, "partuuid": "c", "fs": "ext4", "fs_uuid": "u", "label": "omarchy-a"}
             ],
             "free": []
