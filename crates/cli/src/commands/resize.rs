@@ -355,7 +355,9 @@ fn devices(global: &Global, catalog: &Catalog) -> Vec<Found> {
 /// The device to resize: the only one there, or the person's choice. With
 /// none connected a person is asked for one, and a script waits `--wait`.
 fn choose_device(global: &Global, catalog: &Catalog, args: &Args, ui: &Ui) -> Result<Found> {
-    let mut until = Instant::now() + Duration::from_secs(if ui.asks() && args.wait == 0 { WAIT } else { args.wait });
+    // A person at the terminal is waited for without a limit.
+    let patient = ui.asks() && args.wait == 0;
+    let mut until = Instant::now() + Duration::from_secs(args.wait);
     let mut asked = false;
     // One that was just connected takes a moment to say who it is.
     let mut settle = None;
@@ -369,7 +371,7 @@ fn choose_device(global: &Global, catalog: &Catalog, args: &Args, ui: &Ui) -> Re
             }
             until = until.max(Instant::now() + Duration::from_secs(4));
         }
-        if Instant::now() >= until {
+        if !patient && Instant::now() >= until {
             return Err(Error::new(Code::NoDevice, "no iPhone or iPad is connected").hint("connect it by USB and run this again"));
         }
         if found.is_empty() && !asked {
@@ -970,12 +972,13 @@ fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device>
     if !there.as_ref().is_err_and(|e| e.code == Code::NoDevice) {
         return there;
     }
-    let wait = if ui.asks() && wait == 0 { WAIT } else { wait };
+    // 0 waits for a person without a limit.
     if let Some(reached) = ui.lend(|term| super::install::guide_within(term, global, wait)) {
         // The guide takes Ctrl-C for itself.
         end_on_interrupt();
         if !reached {
-            return Err(Error::new(Code::NoDevice, "the device did not reach DFU mode").hint("nothing was changed"));
+            // The guide has said why.
+            return Err(left());
         }
         return super::run::find_in(global, Duration::from_secs(20), true);
     }
