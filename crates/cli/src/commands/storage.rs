@@ -188,6 +188,15 @@ pub struct Place {
     pub others: Vec<(String, u32, bool)>,
     /// The bytes that stay free.
     pub free: u64,
+    /// Its own system can be erased for the new one.
+    pub erasable: bool,
+}
+
+/// What erasing the device's own system takes, as its question names it:
+/// "iOS (28 GB), your apps and data", then every other partition.
+pub fn all_of(layout: &orchard_flow::Layout, os: &str) -> Vec<String> {
+    let own = format!("{os} ({} GB), your apps and data", layout.ipados_gb);
+    std::iter::once(own).chain(layout.outside.iter().map(|p| format!("{} ({} GB)", p.name, p.gb))).collect()
 }
 
 impl Place {
@@ -199,7 +208,7 @@ impl Place {
             layout.outside.iter().enumerate().filter(|(i, _)| goes.boot != Some(*i)).map(|(i, p)| (p.name.clone(), p.gb, goes.replaces == Some(i))).collect();
         let stay: u64 = others.iter().filter(|(.., erased)| !erased).map(|(_, gb, _)| u64::from(*gb) * GB).sum();
         let free = layout.outside_bytes.saturating_sub(goes.bytes + orchard_flow::BOOT_BYTES + stay);
-        Some(Place { total: layout.total_gb, os: os.to_owned(), now: layout.ipados_gb, name: name.to_owned(), bytes: goes.bytes, boot_new: goes.boot.is_none(), others, free })
+        Some(Place { total: layout.total_gb, os: os.to_owned(), now: layout.ipados_gb, name: name.to_owned(), bytes: goes.bytes, boot_new: goes.boot.is_none(), others, free, erasable: false })
     }
 
     /// What the install erases, as its question names it.
@@ -209,6 +218,9 @@ impl Place {
 
     /// The step's answer: "Fedora Remix 5 GB, iOS stays 27 GB".
     pub fn answer(&self) -> String {
+        if self.now == 0 {
+            return format!("{} {} GB", self.name, shown_gb(self.bytes));
+        }
         format!("{} {} GB, {} stays {} GB", self.name, shown_gb(self.bytes), self.os, self.now)
     }
 
@@ -233,7 +245,9 @@ impl Place {
         let names = self.others.iter().map(|(name, ..)| name.as_str()).chain([self.os.as_str(), self.name.as_str(), "boot"]);
         let rows = Rows::of(room, 5, names);
         let mut lines = vec![bar.done(), Pen::default().done()];
-        lines.push(rows.row(split_bar::mix(FROM, TO, 0.3), &self.os, &self.now.to_string(), FG, "stays", MUTED));
+        if self.now > 0 {
+            lines.push(rows.row(split_bar::mix(FROM, TO, 0.3), &self.os, &self.now.to_string(), FG, "stays", MUTED));
+        }
         lines.push(rows.row(NEW, "boot", BOOT, FG, if self.boot_new { "new" } else { "stays" }, if self.boot_new { NEW } else { MUTED }));
         lines.push(rows.row(NEW, &self.name, &shown_gb(self.bytes), FG, "new", NEW));
         for (name, gb, erased) in &self.others {
@@ -244,8 +258,16 @@ impl Place {
             lines.push(rows.row(SPARE, "free", &shown_gb(self.free), FG, "", MUTED));
         }
         lines.push(Pen::default().done());
-        let keys = format!("Enter install · r resize {} · Esc cancel", self.os);
-        lines.push(Pen::default().text(INDENT, FG).text(&super::term::cut_end(&keys, room.saturating_sub(INDENT.len())), MUTED).done());
+        let left = room.saturating_sub(INDENT.len());
+        // Named in full where there is room for it.
+        let keys = |os: &str| match (self.now > 0, self.erasable) {
+            (false, _) => "Enter install · Esc cancel".to_owned(),
+            (true, false) => format!("Enter install · r resize{os} · Esc cancel"),
+            (true, true) => format!("Enter install · r resize{os} · e erase{os} · Esc cancel"),
+        };
+        let full = keys(&format!(" {}", self.os));
+        let keys = if super::term::text_width(&full) <= left { full } else { keys("") };
+        lines.push(Pen::default().text(INDENT, FG).text(&super::term::cut_end(&keys, left), MUTED).done());
         lines
     }
 }
@@ -488,9 +510,26 @@ mod tests {
         // Into free space beside a system: nothing is erased.
         let beside = place(&[("BOOT", 1), ("Debian", 10)], orchard_flow::Goes { bytes: 21 * GB, replaces: None, boot: Some(0) }, 32);
         assert!(beside.erased().is_empty() && beside.free < GB);
+        // Erasing its own system is a key where it is possible.
+        let keys = |place: &Place, room| place.screen(room).pop().unwrap().plain;
+        assert_eq!(keys(&two, 79), "  Enter install · r resize iOS · Esc cancel");
+        let erasable = Place { erasable: true, ..two.clone() };
+        assert_eq!(keys(&erasable, 79), "  Enter install · r resize iOS · e erase iOS · Esc cancel");
+        assert_eq!(keys(&erasable, 50), "  Enter install · r resize · e erase · Esc cancel");
+        // Erased: nothing of it is left to show, or to resize.
+        let gone = place(&[], orchard_flow::Goes { bytes: 63 * GB, replaces: None, boot: None }, 0);
+        assert_eq!((gone.answer().as_str(), keys(&gone, 79).as_str()), ("Fedora Remix 63 GB", "  Enter install · Esc cancel"));
+        assert!(!gone.screen(79).iter().any(|l| l.plain.contains("iOS")));
         for room in [24usize, 40, 60, 79, 200] {
             assert!(two.screen(room).iter().all(|l| super::super::term::text_width(&l.plain) <= room));
         }
+    }
+
+    #[test]
+    fn erasing_its_own_system_names_everything_on_the_disk() {
+        let outside = vec![orchard_flow::Partition { name: "Debian".into(), filesystem: "ext4".into(), gb: 31 }];
+        let layout = orchard_flow::Layout { total_gb: 64, ipados_gb: 33, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes: None, outside_bytes: 0, stays: vec![] };
+        assert_eq!(all_of(&layout, "iOS"), ["iOS (33 GB), your apps and data", "Debian (31 GB)"]);
     }
 
     #[test]

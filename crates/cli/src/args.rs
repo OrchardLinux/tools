@@ -424,6 +424,8 @@ pub enum DemoInstall {
     Several,
     /// No room: its own system has to get smaller first
     Shrink,
+    /// No room, and its own system is erased instead
+    Erase,
     /// The first start doesn't work
     Retry,
 }

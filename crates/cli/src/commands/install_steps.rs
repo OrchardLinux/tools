@@ -7,7 +7,7 @@ use super::account_step::{Ends, Form, Known};
 use super::device_step::{brief, choose_or, Found};
 use super::install::{self, Exit, InstallArgs};
 use super::prompts::{spoken, Key, Placed, Ui, LEFT};
-use super::storage::Place;
+use super::storage::{all_of, Place};
 use super::{dfu_steps, resize};
 use crate::args::{DemoDfu, DemoInstall, DeviceArgs, Global};
 use orchard_boards::catalog::Catalog;
@@ -97,9 +97,15 @@ struct Unit {
     found: Option<Found>,
     /// The install system runs on it already.
     installing: bool,
+    /// Its Touch ID calibration is lost with its own system.
+    touch_id: bool,
 }
 
 impl Unit {
+    fn word(&self) -> &'static str {
+        self.device.as_ref().map_or_else(orchard_flow::device_word, |device| orchard_flow::model_word(device.model))
+    }
+
     /// TEXT, written for an iPad, for this device: the flow of a new start
     /// doesn't know yet which it is.
     fn says(&self, text: &str) -> String {
@@ -183,6 +189,7 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
             if args.demo.is_none() && unit.device.is_none() {
                 fits_board(&release, &round.handle.executor.release_for(&device.board)?, device, given)?;
             }
+            unit.touch_id |= Catalog::open(&unit.global.data_dir()?).is_ok_and(|catalog| calibrated(&catalog, device));
             unit.device = Some(Device { os: unit.device.as_ref().map_or(device.os, |known| known.os), ..device.clone() });
         }
         let layout = match turn {
@@ -205,24 +212,33 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
         if let Some(layout) = layout {
             // An empty one: the plan is on the device from an earlier run.
             let planned = layout.total_gb == 0;
-            let place = Place::of(&layout, &unit.os, &release.name).filter(|_| layout.goes_in(&space));
-            let resize = match &place {
-                _ if planned => false,
-                Some(place) if made_room && place.erased().is_empty() => {
-                    ui.answered("Storage", &place.answer());
-                    false
-                }
-                Some(place) => match ui.place(place) {
-                    Placed::Install => false,
-                    Placed::Resize => true,
-                    Placed::Leave => return Err(leave(ui, &unit)),
-                },
-                None => {
-                    let ways = [(format!("Resize {}", unit.os), "DFU mode once more".to_owned()), ("Leave".to_owned(), "nothing was changed".to_owned())];
-                    if ui.choose(&format!("{} needs {} GB beside {}", release.name, space.minimum_gb(), unit.os), &ways) != Some(0) {
-                        return Err(leave(ui, &unit));
+            let erasable = round.flow.as_ref().is_some_and(Flow::whole_ipad_from_here);
+            let place = Place::of(&layout, &unit.os, &release.name).filter(|_| layout.goes_in(&space)).map(|place| Place { erasable, ..place });
+            let resize = loop {
+                let placed = match &place {
+                    _ if planned => Placed::Install,
+                    Some(place) if made_room && place.erased().is_empty() => {
+                        ui.answered("Storage", &place.answer());
+                        Placed::Install
                     }
-                    true
+                    Some(place) => ui.place(place),
+                    None => no_room(ui, &unit, &release.name, space.minimum_gb(), erasable),
+                };
+                match placed {
+                    Placed::Install => break false,
+                    Placed::Resize => break true,
+                    Placed::Leave => return Err(leave(ui, &unit)),
+                    // Not approved: back to the storage.
+                    Placed::Erase if !ui.erases_all(&all_of(&layout, &unit.os), &erase_notes(&unit)) => {}
+                    Placed::Erase => {
+                        ui.now("Reading the storage");
+                        let whole = round.erase(ui)?;
+                        let Some(place) = Place::of(&whole, &unit.os, &release.name) else {
+                            return Err(Error::new(Code::Unsupported, format!("{} needs {} GB, and this storage has {} GB", release.name, space.minimum_gb(), whole.total_gb)));
+                        };
+                        ui.answered("Storage", &place.answer());
+                        break false;
+                    }
                 }
             };
             if resize {
@@ -237,6 +253,43 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
         }
         return finish(ui, round, &release, account.as_ref().map(|(account, _)| account), args.demo.is_some()).map(|()| None);
     }
+}
+
+/// No place beside the device's own system: what can be done about it.
+fn no_room(ui: &Ui, unit: &Unit, name: &str, needs: u32, erasable: bool) -> Placed {
+    let title = format!("{name} needs {needs} GB beside {}", unit.os);
+    let mut ways = vec![(format!("Resize {}, your apps and data stay", unit.os), Placed::Resize)];
+    if erasable {
+        ways.push((format!("Erase {}", unit.os), Placed::Erase));
+    }
+    ways.push(("Leave".to_owned(), Placed::Leave));
+    let names: Vec<&str> = ways.iter().map(|(way, _)| way.as_str()).collect();
+    let placed = ui.offer(&title, &names).map_or(Placed::Leave, |i| ways[i].1);
+    // Erasing has its own question, which can lead back here.
+    if placed == Placed::Resize {
+        ui.answered(&title, &format!("Resize {}", unit.os));
+    }
+    placed
+}
+
+/// What to know before the device's own system is erased.
+fn erase_notes(unit: &Unit) -> Vec<String> {
+    let (os, word) = (&unit.os, unit.word());
+    let mut notes = vec![
+        format!("**Back up your {word} first.** To get {os} back, restore it with Finder or Apple Devices."),
+        format!("From then on your {word} starts with a computer: orchard launch."),
+    ];
+    if unit.touch_id {
+        notes.push(format!("Touch ID in Linux needs this {word}'s **FSCl.bin**. Save it from {os} first: only restoring {os} brings it back."));
+    }
+    notes
+}
+
+/// Whether Touch ID's own calibration goes with iOS (orchard
+/// docs/remove-ios.md): A8 to A10, on a model with a home button.
+fn has_calibration(chip: &str, model: orchard_flow::Model) -> bool {
+    let chip = chip.trim_end_matches(|c: char| c.is_ascii_uppercase());
+    matches!(chip, "A8" | "A9" | "A10") && matches!(model, orchard_flow::Model::IpadHome | orchard_flow::Model::IphoneHome)
 }
 
 /// The connected device; Err: one these steps are not for, and whether the
@@ -261,13 +314,19 @@ fn unit(ui: &Ui, global: &Global, wait: u64) -> Result<std::result::Result<Unit,
     }
     let mut only = global.clone();
     only.device = DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
+    let touch_id = found.device.as_ref().is_some_and(|device| calibrated(&catalog, device));
     Ok(Ok(Unit {
+        touch_id,
         os: resize::system_of(&found),
         device: found.device.clone(),
         global: only,
         installing: found.usb.mode == Mode::Linux && found.usb.system == Some(System::Install),
         found: Some(found),
     }))
+}
+
+fn calibrated(catalog: &Catalog, device: &Device) -> bool {
+    catalog.board(&device.board).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| has_calibration(&chip.name, device.model))
 }
 
 /// The release covers this board, and a kernel built here is for it.
@@ -516,6 +575,29 @@ impl Round {
         }
     }
 
+    /// The device's own system goes too, as approved: the disk as the
+    /// install system then reads it.
+    fn erase(&mut self, ui: &Ui) -> Result<Layout> {
+        for event in [Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::UseWholeIpad] {
+            self.send(event);
+        }
+        let asked = Instant::now();
+        while !self.flow.as_ref().is_some_and(|flow| flow.whole_ipad) {
+            if asked.elapsed() > Duration::from_secs(10) {
+                return Err(Error::new(Code::Timeout, "the install system didn't take the whole storage").hint("Nothing was changed. Run the install again."));
+            }
+            self.step(Some(ui), Duration::from_millis(100))?;
+        }
+        match self.wait(ui)? {
+            Turn::Ready(layout) if layout.ipados_gb == 0 => Ok(layout),
+            _ => {
+                let flow = self.flow.as_ref();
+                let why = flow.and_then(|flow| flow.install_problem.clone().or(flow.start_problem.clone())).unwrap_or_else(|| "the install system stopped".into());
+                Err(Error::new(Code::Io, why).hint("Nothing was changed. Run the install again."))
+            }
+        }
+    }
+
     /// The storage and what goes were approved: writes the system.
     fn install(&self, account: &Account) {
         self.send(Event::EditAccount(account.clone()));
@@ -696,7 +778,11 @@ fn finish(ui: &Ui, mut round: Round, release: &Release, account: Option<&Account
         let alias = round.flow.as_ref().and_then(|flow| flow.ssh_name.clone());
         ui.answered("Sign in", &orchard_flow::ssh_command(&account.username, alias.as_deref()));
     }
-    ui.end("After a restart, start it with orchard launch");
+    let erased = round.flow.as_ref().is_some_and(|flow| flow.whole_ipad);
+    ui.end(&match erased {
+        true => format!("{} Start it with orchard launch", for_device(orchard_flow::RESTART_WITHOUT_IPADOS)),
+        false => "After a restart, start it with orchard launch".to_owned(),
+    });
     Ok(())
 }
 
@@ -725,10 +811,10 @@ fn pretend_unit(ui: &Ui, global: &Global, case: DemoInstall) -> Unit {
             DemoInstall::Fresh | DemoInstall::Retry => "fresh",
             DemoInstall::Existing => "existing",
             DemoInstall::Several => "several",
-            DemoInstall::Shrink => "full",
+            DemoInstall::Shrink | DemoInstall::Erase => "full",
         },
     );
-    Unit { os, device: Some(device), global: global.clone(), found: None, installing: false }
+    Unit { os, device: Some(device), global: global.clone(), found: None, installing: false, touch_id: true }
 }
 
 fn pretend_dfu(ui: &Ui, unit: &Unit, case: DemoInstall, way: Way) -> Result<()> {
@@ -771,6 +857,17 @@ mod tests {
         for line in [&["debian", "--split", "20"][..], &["debian", "--disk"], &["debian", "--yes"], &["debian", "--access", "ramdisk"], &["debian", "--no-kloader"], &["debian", "--remove-snapshot"]] {
             assert!(!takes(&args(line)), "{line:?}");
         }
+    }
+
+    #[test]
+    fn calibration_is_kept_in_mind_where_a_device_has_one() {
+        use orchard_flow::Model;
+        for chip in ["A8", "A8X", "A9", "A9X", "A10", "A10X"] {
+            assert!(has_calibration(chip, Model::IpadHome) && has_calibration(chip, Model::IphoneHome), "{chip}");
+        }
+        // No Touch ID on these models, and another kind of sensor data elsewhere.
+        assert!(!has_calibration("A8", Model::Ipod) && !has_calibration("A8", Model::AppleTvRemote));
+        assert!(!has_calibration("A7", Model::IphoneHome) && !has_calibration("A11", Model::IphoneHome) && !has_calibration("A12", Model::IphoneNoHome));
     }
 
     #[test]

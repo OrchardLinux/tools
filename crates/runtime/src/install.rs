@@ -402,8 +402,18 @@ impl Worker {
                 }
                 Job::Restart => self.stream(),
                 Job::WholeDisk(whole) => {
-                    self.whole_disk = whole;
-                    continue;
+                    let changed = std::mem::replace(&mut self.whole_disk, whole) != whole;
+                    // Chosen in the install system: the open session reads
+                    // the disk again, now as all room.
+                    if !changed || !whole || self.session.is_none() {
+                        continue;
+                    }
+                    self.current = None;
+                    match self.session().and_then(|s| Ok(s.info()?.phase)) {
+                        Ok(Phase::Ready) => self.inspect(),
+                        Ok(_) => continue,
+                        Err(e) => Err(e),
+                    }
                 }
             };
             if let Err(e) = result {
@@ -494,6 +504,8 @@ impl Worker {
                     self.send(Event::InstallRefused("The storage changed since it was read. Try again.".into()));
                 }
             }
+            // Refused before any plan: nothing was written.
+            Fail::Other(e) if e.message == WHOLE_DISK_UNSUPPORTED => self.send(Event::InstallRefusedUntouched(e.to_string())),
             e => {
                 orchard_cache::note!("install: {e}");
                 // After a lost session, the first failure is the cause.

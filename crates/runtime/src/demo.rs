@@ -206,6 +206,14 @@ fn env_layout(omarchy_gb: u32) -> Layout {
     }
 }
 
+/// The disk once iPadOS is erased: all of it is room.
+fn erased_layout() -> Layout {
+    let total = ipados_layout().total_gb;
+    let bytes = u64::from(total) * 1_000_000_000;
+    let goes = orchard_flow::Goes { bytes: bytes - orchard_flow::BOOT_BYTES, replaces: None, boot: None };
+    Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: Some(goes), outside_bytes: bytes, stays: vec![] }
+}
+
 /// orchard's list as the demo has it: Omarchy A and Minimal Alpine;
 /// ORCHARD_DEMO_SYSTEMS=N: the first N of fifteen, to see the list scroll.
 /// Fedora Remix has no 32-bit version, as orchard's list says.
@@ -319,8 +327,13 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
     }
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let on_steps = matches!(flow.state, orchard_flow::State::DownloadSteps { .. });
+        let in_env = flow.whole_ipad_from_here();
         let (next, effects) = step(app, flow, event);
         observer.stepped(&next);
+        // Erased from the install system: it reads the disk again.
+        if in_env && next.whole_ipad {
+            due.push((at(1.), Event::EnvReady { layout: erased_layout() }));
+        }
         // 5.23: the stick is opened, its points connected and plugged in;
         // a few seconds later it shows up in download mode.
         if !on_steps && matches!(next.state, orchard_flow::State::DownloadSteps { .. }) {
@@ -451,8 +464,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                     due.push((at(3.), attached(UsbMode::Install)));
                     // iPadOS erased (8.21): the whole disk is room.
                     let layout = if next.whole_ipad {
-                        let total = ipados_layout().total_gb;
-                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }
+                        erased_layout()
                     } else {
                         env_layout(*omarchy_gb)
                     };

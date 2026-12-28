@@ -1858,6 +1858,14 @@ impl Flow {
         matches!(&self.state, State::ChooseSplit { device, .. } if rules::whole_ipad(device))
     }
 
+    /// The install system runs with nothing written, on a board that starts
+    /// without iPadOS: the whole disk can still be chosen there, with no
+    /// second round into DFU mode. The terminal's storage step offers it.
+    pub fn whole_ipad_from_here(&self) -> bool {
+        matches!(&self.state, State::CreateAccount { device, env: Some(layout), .. } | State::NotPrepared { device, env: Some(layout) }
+            if rules::whole_ipad(device) && !device.whole_device && !self.disk_install && layout.total_gb > 0 && layout.ipados_gb > 0)
+    }
+
     /// 3.9's text for this run ([`install_failed_text`]). After "Erase
     /// iPadOS" it promises nothing: how far the install got isn't known here.
     pub fn install_failed_text(&self) -> String {
@@ -2832,7 +2840,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             return (flow, out);
         }
         Event::AskWholeIpad(ask) => {
-            flow.confirming_whole = ask && flow.whole_ipad_offered() && !flow.snapshot_busy() && !flow.confirming_split;
+            flow.confirming_whole = ask && (flow.whole_ipad_offered() || flow.whole_ipad_from_here()) && !flow.snapshot_busy() && !flow.confirming_split;
             flow.whole_approved = false;
             return (flow, out);
         }
@@ -2851,6 +2859,17 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 let (state, effects) = to_install(&ctx, device);
                 flow.state = state;
                 out.extend(effects);
+            } else if flow.confirming_whole && flow.whole_approved && flow.whole_ipad_from_here() {
+                // In the install system already: its worker reads the disk
+                // again as all room, and EnvReady brings that.
+                flow.confirming_whole = false;
+                flow.whole_approved = false;
+                flow.whole_ipad = true;
+                flow.state = match flow.state {
+                    State::CreateAccount { device, account, .. } => State::CreateAccount { device, account, env: None, erase_approved: false, slow: false },
+                    State::NotPrepared { device, .. } => State::CreateAccount { device, account: Account::default(), env: None, erase_approved: false, slow: false },
+                    other => other,
+                };
             }
             return (flow, out);
         }
@@ -3001,9 +3020,11 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     ) {
         flow.whole_ipad = false;
     }
-    if !matches!(flow.state, State::ChooseSplit { .. }) {
+    if !matches!(flow.state, State::ChooseSplit { .. }) && !flow.whole_ipad_from_here() {
         flow.confirming_whole = false;
         flow.whole_approved = false;
+    }
+    if !matches!(flow.state, State::ChooseSplit { .. }) {
         flow.confirming_split = false;
         flow.removing_snapshot = false;
         flow.confirming_snapshot = false;

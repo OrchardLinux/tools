@@ -221,7 +221,8 @@ impl Screen {
     }
 
     /// The word typed for `things` to go, below the rows `above`.
-    fn erases(&mut self, above: &[String], things: &[String]) -> bool {
+    /// `notes`: what to know before, in rows of their own.
+    fn erases(&mut self, above: &[String], things: &[String], notes: &[String]) -> bool {
         self.live = None;
         term::forget_typed();
         let (title, list): (String, &[String]) = match things {
@@ -231,7 +232,15 @@ impl Screen {
         let named = format!("This erases {}", things.join(", "));
         let (mut text, mut said) = (String::new(), ink(MUTED, "Esc goes back"));
         loop {
-            let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, thing))).collect();
+            let room = self.room().saturating_sub(4);
+            let mut rows: Vec<String> = list.iter().map(|thing| format!("  {}", ink(RED, &term::cut_end(thing, room)))).collect();
+            for note in notes {
+                rows.push(String::new());
+                rows.extend(rich(note, FG, room).into_iter().map(|row| format!("  {row}")));
+            }
+            if !notes.is_empty() {
+                rows.push(String::new());
+            }
             rows.push(format!("  {} {} {} {}", ink(FG, "Type"), strong(TITLE, WORD), ink(FG, "to continue:"), ink(TITLE, &text)));
             rows.push(format!("  {said}"));
             self.block(&[above, &open("▲", RED, &strong(RED, &title), rows)].concat());
@@ -449,6 +458,8 @@ pub enum Placed {
     Install,
     /// The device's own system gets another size first.
     Resize,
+    /// The device's own system goes too: asked with [`Ui::erases_all`].
+    Erase,
     Leave,
 }
 
@@ -644,6 +655,15 @@ impl Ui {
         screen.list(title, rows)
     }
 
+    /// One of `names`, leaving nothing behind: what comes of it says the
+    /// answer. None: Esc.
+    pub fn offer(&self, title: &str, names: &[&str]) -> Option<usize> {
+        let mut screen = self.screen()?;
+        screen.settle(&[]);
+        term::forget_typed();
+        screen.pick(&[], title, names)
+    }
+
     /// Whether the person really leaves, asked before long work is given up;
     /// what was drawn last gives way to the question.
     pub fn leaves(&self, question: &str, leave: &str) -> bool {
@@ -668,7 +688,7 @@ impl Ui {
                     let going = place.erased();
                     let sure = match going.is_empty() {
                         true => screen.pick(&above, &format!("Install {}?", place.name), &["Install", "Go back"]) == Some(0),
-                        false => screen.erases(&above, &going),
+                        false => screen.erases(&above, &going, &[]),
                     };
                     if sure {
                         if going.is_empty() {
@@ -682,6 +702,8 @@ impl Ui {
                     screen.answered("Storage", &format!("Resize {}", place.os));
                     return Placed::Resize;
                 }
+                // Its question is the caller's, over this screen.
+                Key::Char('e' | 'E') if place.erasable && place.now > 0 => return Placed::Erase,
                 Key::Leave => {
                     if screen.pick(&[], "Leave without installing?", &["Go back", "Leave"]) == Some(1) {
                         screen.left("Storage");
@@ -708,7 +730,13 @@ impl Ui {
     /// Asks before `things` are erased, once for all of them: true when the
     /// word was typed. Esc goes back to what asked.
     pub fn erases(&self, things: &[String]) -> bool {
-        self.screen().is_some_and(|mut screen| screen.erases(&[], things))
+        self.screen().is_some_and(|mut screen| screen.erases(&[], things, &[]))
+    }
+
+    /// As [`Ui::erases`], for everything on the device, with what to know
+    /// before it (`notes`).
+    pub fn erases_all(&self, things: &[String], notes: &[String]) -> bool {
+        self.screen().is_some_and(|mut screen| screen.erases(&[], things, notes))
     }
 
     /// The device's storage, what the person marks on it, and the last
@@ -739,7 +767,7 @@ impl Ui {
             let above = answer_rows("Storage", &disk.change(gb));
             let going = disk.erased(at.removing);
             let sure = if !going.is_empty() && !approved(&going) {
-                screen.erases(&above, &going)
+                screen.erases(&above, &going, &[])
             } else if gb == disk.now && !at.removing && disk.parts.is_empty() {
                 screen.settle(&above);
                 true

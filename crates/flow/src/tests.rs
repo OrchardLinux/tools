@@ -3322,6 +3322,35 @@ fn erasing_ipados_for_the_whole_ipad_needs_its_own_approval_then_installs_from_d
     assert!(!e.iter().any(|e| matches!(e, Effect::StartSplit { .. })));
 }
 
+/// Chosen in the install system, where the terminal's storage step asks: no
+/// second round into DFU mode, and other events in between don't undo it.
+#[test]
+fn the_whole_ipad_can_be_chosen_in_the_install_system() {
+    let full = Layout { outside: vec![], outside_bytes: 0, goes: None, ..too_small() };
+    let account = Account { username: "me".into(), ..Default::default() };
+    for state in [
+        State::NotPrepared { device: ipad6(), env: Some(full.clone()) },
+        State::CreateAccount { device: ipad6(), account: account.clone(), env: Some(full.clone()), erase_approved: false, slow: false },
+    ] {
+        let typed = matches!(state, State::CreateAccount { .. });
+        let flow = Flow { state, ..Flow::new() };
+        assert!(flow.whole_ipad_from_here() && !flow.whole_ipad_offered(), "the app's button stays where it was");
+        let (flow, _) = step(App::Installer, flow, Event::UseWholeIpad);
+        assert!(!flow.whole_ipad, "not without its approval");
+        let (flow, _) = steps_from(flow, vec![Event::AskWholeIpad(true), Event::AssetReady(Asset::RootImage), Event::ApproveWholeIpad(true), Event::UseWholeIpad]);
+        assert!(flow.whole_ipad && !flow.confirming_whole);
+        assert!(matches!(&flow.state, State::CreateAccount { env: None, account: kept, .. } if !typed || *kept == account));
+        let all = Layout { ipados_gb: 0, ..full.clone() };
+        let (flow, _) = step(App::Installer, flow, Event::EnvReady { layout: all });
+        assert!(flow.whole_ipad && !flow.whole_ipad_from_here());
+    }
+    // Not where the board can't start without iPadOS, and not on a disk
+    // that wasn't read.
+    let state = |device: Device, layout: Layout| Flow { state: State::NotPrepared { device, env: Some(layout) }, ..Flow::new() };
+    assert!(!state(Device { arm: true, ..ipad6() }, full.clone()).whole_ipad_from_here());
+    assert!(!state(ipad6(), Layout { total_gb: 0, ipados_gb: 0, ..full }).whole_ipad_from_here());
+}
+
 #[test]
 fn the_whole_ipad_lasts_through_the_round_into_dfu_and_not_beyond_the_run() {
     let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue, Event::IpadosReady { layout: too_small() }]);
