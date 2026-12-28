@@ -3,7 +3,7 @@
 use super::device_step::{choose_device, Found};
 use super::prompts::{spoken, Ui, LEFT, RECOMMENDED};
 use super::split_bar::Chosen;
-use super::storage::{Marked, Storage};
+use super::storage::{Adds, Marked, Storage};
 use crate::args::Global;
 use crate::output::{self, Output, Report};
 use orchard_boards::catalog::Catalog;
@@ -132,7 +132,23 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         let mut only = global.clone();
         only.device = crate::args::DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
         match named.map_or_else(|| choose_route(&found, &ui), |_| Ok("ramdisk"))? {
-            "ramdisk" => ramdisk(&only, args, &catalog, &ui, found, started).map(Step::Done),
+            "ramdisk" => {
+                let wanted = Wanted {
+                    files: args.ramdisk_files.as_deref(),
+                    pongo: args.pongo.clone(),
+                    wait: args.wait,
+                    timeout: args.timeout,
+                    size: args.size,
+                    erase_linux: args.erase_linux,
+                    remove_snapshot: args.remove_snapshot,
+                    adds: None,
+                };
+                let Resized { board, os, changed } = ramdisk(&only, &wanted, &catalog, &ui, &found)?;
+                if ui.asks() {
+                    ui.end(&format!("Your {} is restarting into {os}", orchard_flow::device_word()));
+                }
+                Ok(Step::Done(Started { board, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: !changed, said: ui.asks() }.into()))
+            }
             route => Ok(Step::App(route.to_owned(), only)),
         }
     };
@@ -293,7 +309,7 @@ fn route_names(helper: orchard_flow::Helper) -> (&'static str, &'static str) {
 /// ramdisk, except on the A11 (the installer's own rule there,
 /// `rules::default_helper`). The others follow in the data's order. On the A11 the ramdisk route is among them though the data
 /// doesn't list it there: it asks about the passcode before it starts.
-fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
+pub(super) fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
     use orchard_flow::rules::{self, Fit};
     use orchard_flow::Helper;
     let mut fitting: Vec<Helper> = device.routes.access.iter().map(|a| a.helper).filter(|h| rules::helper_fit(device, *h) != Fit::No).collect();
@@ -515,12 +531,65 @@ pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
     std::process::exit(0)
 }
 
+/// What the ramdisk route is asked for.
+#[derive(Default)]
+pub(super) struct Wanted<'a> {
+    /// `--ramdisk-files` and `--pongo`.
+    pub files: Option<&'a std::path::Path>,
+    pub pongo: Option<std::path::PathBuf>,
+    /// Seconds to wait for DFU mode, and for the ramdisk to start.
+    pub wait: u64,
+    pub timeout: u64,
+    /// The answers a script gives: the GB to free, and what may go.
+    pub size: Option<u32>,
+    pub erase_linux: bool,
+    pub remove_snapshot: bool,
+    /// The system an install puts into the space made.
+    pub adds: Option<(&'a str, orchard_flow::Space)>,
+}
+
+/// How the resize ended; the device restarts into its own system.
+pub(super) struct Resized {
+    pub board: String,
+    pub os: String,
+    /// Whether anything was done: not where the storage was so already.
+    pub changed: bool,
+}
+
+/// The device in the ramdisk, and the worker that talks to it there.
+pub(super) struct There {
+    pub jobs: std::sync::mpsc::Sender<orchard_runtime::companion::Job>,
+    pub heard: std::sync::mpsc::Receiver<orchard_flow::Event>,
+    /// The ramdisk's own log, on this computer.
+    pub log: std::path::PathBuf,
+    /// Gives the resize up; false where the device wasn't found.
+    pub cancel: Box<dyn Fn() -> Result<bool>>,
+}
+
 /// The ramdisk route: starts Apple's restore ramdisk with our program and
 /// runs the installer's split on it (the companion worker, as the installers
 /// drive it), then restarts the device into iOS. `global` is kept to the
-/// device's place on USB.
-fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Found, started: Instant) -> Result<Output> {
-    use orchard_flow::Event;
+/// device's place on USB. `orchard install` makes its room the same way.
+pub(super) fn ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, found: &Found) -> Result<Resized> {
+    let (there, device) = into_ramdisk(global, wanted, catalog, ui, found)?;
+    let board = catalog.board(&device.board)?.name;
+    // From here on the lines name the device as it is: an iPad with iPadOS,
+    // an iPhone or iPod touch with iOS, an Apple TV with tvOS. They are
+    // written for an iPad (orchard_flow::for_device).
+    orchard_flow::set_device_model(device.model);
+    let os = system_of(found);
+    let changed = split(&there, wanted, ui, &os)?;
+    Ok(Resized { board, os, changed })
+}
+
+/// What it runs, as the list of devices said it (an old iPad has iOS).
+pub(super) fn system_of(found: &Found) -> String {
+    found.ios.as_ref().map(|_| found.runs()).and_then(|runs| runs.split(' ').next().map(str::to_owned)).unwrap_or_else(|| orchard_flow::device_os().to_owned())
+}
+
+/// Takes the device into the ramdisk, or goes on in the one an earlier run
+/// started.
+fn into_ramdisk(global: &Global, wanted: &Wanted, catalog: &Catalog, ui: &Ui, found: &Found) -> Result<(There, orchard_flow::Device)> {
     use orchard_runtime::companion::{self, Job};
     use orchard_runtime::ramdisk_access as access;
     // The run log: this command's lines, the start's steps and what USB
@@ -529,7 +598,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
         orchard_runtime::session_log::computer();
     }
     let say = |text: &str| ui.say(text);
-    let files = args.ramdisk_files.as_deref();
+    let files = wanted.files;
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
     let (quiet, _log) = std::sync::mpsc::channel();
     let mut options = Options::new(orchard_flow::App::Installer);
@@ -537,8 +606,8 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
     if let Some(cache) = &global.cache {
         options.cache = cache.clone();
     }
-    if args.pongo.is_some() {
-        options.pongo = args.pongo.clone();
+    if wanted.pongo.is_some() {
+        options.pongo = wanted.pongo.clone();
     }
     let executor = options.executor(quiet)?;
     if let Some(device) = &found.device {
@@ -583,7 +652,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             }
             // A device that already runs Pongo (put there by another loader)
             // is taken as it is: the ramdisk starts from that Pongo.
-            let dfu = reach_dfu(global, args.wait, ui)?;
+            let dfu = reach_dfu(global, wanted.wait, ui)?;
             if let (Some(asked), Some(dfu)) = (found.ios.as_ref().and_then(|a| a.ecid.as_deref()), dfu.identity.ecid.as_deref()) {
                 if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
                     return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));
@@ -605,7 +674,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
                 fetch(global, catalog, &device, ui)?;
             }
             ui.now("Starting the ramdisk");
-            let ramdisk = access::start(&executor, &device, files, Duration::from_secs(args.timeout), &say)?;
+            let ramdisk = access::start(&executor, &device, files, Duration::from_secs(wanted.timeout), &say)?;
             if let Some(hint) = &ramdisk.hint {
                 // In a script `say` has printed it already.
                 if ui.asks() {
@@ -618,21 +687,32 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             (ramdisk.udid, ramdisk.token, device)
         }
     };
-    let board = catalog.board(&device.board)?;
     let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
-    // From here on the lines name the device as it is: an iPad with iPadOS,
-    // an iPhone or iPod touch with iOS, an Apple TV with tvOS. They are
-    // written for an iPad (orchard_flow::for_device).
-    orchard_flow::set_device_model(device.model);
-    let named = orchard_flow::for_device;
     ui.now("Reading the storage");
 
     let (events, heard) = std::sync::mpsc::channel();
     let logs = store.dir().join("logs");
     let jobs = companion::spawn(events, logs.clone());
-    let send = |job: Job| jobs.send(job).map_err(|_| Error::new(Code::Io, "the split's worker stopped"));
-    send(Job::Attach { udid: udid.clone(), device: device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT })?;
+    jobs.send(Job::Attach { udid: udid.clone(), device: device.clone(), token, port: orchard_boards::ramdisk::PROBE_PORT }).map_err(|_| worker_gone())?;
     let log = companion::log_file(&logs, &device.board, &udid);
+    let (cache, ecid) = (executor.cache().to_owned(), device.id.0.clone());
+    let cancel = Box::new(move || access::cancel(std::path::Path::new(orchard_runtime::usbmux::SOCKET), &cache, &ecid, Duration::from_secs(90)));
+    Ok((There { jobs, heard, log, cancel }, device))
+}
+
+fn worker_gone() -> Error {
+    Error::new(Code::Io, "the split's worker stopped")
+}
+
+/// The storage read, the size asked for and made, and the restart into
+/// `os`. Whether anything was done.
+pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result<bool> {
+    use orchard_flow::Event;
+    use orchard_runtime::companion::Job;
+    let There { jobs, heard, log, cancel } = there;
+    let named = orchard_flow::for_device;
+    let say = |text: &str| ui.say(text);
+    let send = |job: Job| jobs.send(job).map_err(|_| worker_gone());
     let restart = |why: Error| -> Error {
         let (done, answered) = std::sync::mpsc::channel();
         // Time for the worker to save the program's log first.
@@ -641,8 +721,6 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
         let _ = answered.recv_timeout(Duration::from_secs(20));
         why.hint(format!("{}; the ramdisk's log is {}", named("your iPad restarts into iPadOS"), log.display()))
     };
-    // What it runs, as the list of devices said it (an old iPad has iOS).
-    let os = found.ios.as_ref().map(|_| found.runs()).and_then(|runs| runs.split(' ').next().map(str::to_owned)).unwrap_or_else(|| orchard_flow::device_os().to_owned());
     let mut asked = false;
     // The size approved for iOS, while its snapshot is removed first.
     let mut approved: Option<u32> = None;
@@ -671,7 +749,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             // the container back, and the device restarts into iOS.
             _ => {
                 ui.now("Cancelling");
-                return match orchard_runtime::ramdisk_access::cancel(socket, executor.cache(), &device.id.0, Duration::from_secs(90)) {
+                return match cancel() {
                     Ok(true) => Err(Error::new(Code::Refused, named("the resize was cancelled: iPadOS is as it was, and your iPad restarts"))),
                     Ok(false) => Err(Error::new(Code::NoDevice, named("your iPad wasn't found to cancel the resize: it goes on by itself")).hint("run orchard resize --ramdisk again to see how it ends")),
                     Err(e) => Err(e.context(named("the resize couldn't be cancelled and goes on on your iPad"))),
@@ -685,7 +763,14 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
         };
         match event {
             Event::IpadosReady { layout } if !asked => {
-                let disk = storage(&layout, &os);
+                let mut disk = storage(&layout, os);
+                if let Some((name, space)) = &wanted.adds {
+                    disk.adds = Some(Adds { name: (*name).to_owned(), needs: space.minimum_gb(), recommends: space.recommended_gb(), gets: orchard_flow::suggested_size(&layout, space) });
+                    if !disk.has_room() {
+                        let spare = disk.total.saturating_sub(disk.least(disk.removable));
+                        return Err(restart(Error::new(Code::Refused, format!("{name} needs {} GB, and {os} can spare {spare} GB", space.minimum_gb())).hint(named("Delete some apps or files on your iPad, then install again."))));
+                    }
+                }
                 before.get_or_insert(disk.now);
                 let kept = layout.ipados_kept_gb();
                 say(&format!("Storage {} GB. {os} has {} GB and needs at least {kept} GB: up to {} GB can be freed.", disk.total, disk.now, disk.total.saturating_sub(kept)));
@@ -696,19 +781,19 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
                 if let (Some(_), true) = (held.filter(|gb| *gb < disk.least(false)), ui.asks()) {
                     ui.warn(&format!("{os} needs {} GB without its snapshot too: choose its size again.", disk.least(false)));
                 }
-                let approves = |removing: bool| (args.erase_linux || disk.parts.is_empty()) && (args.remove_snapshot || !removing);
+                let approves = |removing: bool| (wanted.erase_linux || disk.parts.is_empty()) && (wanted.remove_snapshot || !removing);
                 // What a resize takes away is approved first, once for all
                 // of it; the flags approve it for scripts.
                 let known = |going: &[String]| going.iter().all(|thing| gone.contains(thing));
                 let choose = |from: Option<Marked>| ui.storage(&disk, from, |going| known(going));
-                let (mut gb, mut removing) = match (held.filter(|gb| *gb >= disk.least(false) || !ui.asks()), args.size) {
+                let (mut gb, mut removing) = match (held.filter(|gb| *gb >= disk.least(false) || !ui.asks()), wanted.size) {
                     (Some(gb), _) => (gb, false),
                     (None, Some(free)) => {
-                        let most = disk.total.saturating_sub(if args.remove_snapshot { 0 } else { kept });
+                        let most = disk.total.saturating_sub(if wanted.remove_snapshot { 0 } else { kept });
                         if free > most {
                             return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
                         }
-                        (disk.total - free, args.remove_snapshot && disk.snapshot && disk.removable)
+                        (disk.total - free, wanted.remove_snapshot && disk.snapshot && disk.removable)
                     }
                     (None, None) if ui.asks() => match choose(None) {
                         Some(at) => (at.size.gb, at.removing),
@@ -718,7 +803,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
                 };
                 // Asked on the storage screen already, but for a size given
                 // with --size.
-                let asked_there = ui.asks() && args.size.is_none();
+                let asked_there = ui.asks() && wanted.size.is_none();
                 if !asked_there && !known(&disk.erased(removing)) && !approves(removing) && !ui.erases(&disk.erased(removing)) {
                     if !ui.asks() {
                         return Err(restart(Error::new(Code::Refused, format!("{} would be erased: nothing was changed", disk.erased(removing).join(", "))).hint("--erase-linux allows it")));
@@ -785,14 +870,49 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
     let (done, answered) = std::sync::mpsc::channel();
     send(Job::Restart(done))?;
     let _ = answered.recv_timeout(Duration::from_secs(20));
-    if ui.asks() {
-        ui.end(&format!("Your {} is restarting into {os}", orchard_flow::device_word()));
-    }
-    Ok(Started { board: board.name, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: !changed, said: ui.asks() }.into())
+    Ok(changed)
+}
+
+/// The resize with a scripted ramdisk, for the install's demo: the same
+/// screen and the same loop, and nothing on any device.
+pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<()> {
+    use orchard_flow::Event;
+    use orchard_runtime::companion::Job;
+    let (jobs, asked) = std::sync::mpsc::channel();
+    let (events, heard) = std::sync::mpsc::channel();
+    ui.now("Starting the ramdisk");
+    std::thread::sleep(Duration::from_secs(3));
+    ui.now("Reading the storage");
+    std::thread::spawn(move || {
+        let (total, now, gb) = (128u32, 128u32, 1_000_000_000u64);
+        std::thread::sleep(Duration::from_secs(1));
+        let layout = orchard_flow::Layout { total_gb: total, ipados_gb: now, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
+        let _ = events.send(Event::IpadosReady { layout });
+        while let Ok(job) = asked.recv() {
+            match job {
+                Job::Split { omarchy_gb } => {
+                    let (before, target) = (u64::from(now) * gb, u64::from(total - omarchy_gb) * gb);
+                    for step in 0..=50u64 {
+                        let measured = before - (before - target) * step / 50;
+                        let _ = events.send(Event::SplitProgress(orchard_flow::SplitProgress { before_bytes: before, target_bytes: target, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None }));
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    // The install finds the room that was made.
+                    std::env::set_var("ORCHARD_DEMO_ENV", "fresh");
+                    std::env::set_var("ORCHARD_DEMO_ROOM", omarchy_gb.to_string());
+                    let _ = events.send(Event::SplitFinished { ok: true });
+                }
+                Job::Restart(done) => drop(done.send(true)),
+                _ => {}
+            }
+        }
+    });
+    let there = There { jobs, heard, log: std::path::PathBuf::new(), cancel: Box::new(|| Ok(true)) };
+    split(&there, wanted, ui, os).map(drop)
 }
 
 /// Ctrl-C presses since [`guard_interrupt`]: the split's loop reads them.
-static INTERRUPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) static INTERRUPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The A11 (iPhone 8, 8 Plus, X): its Secure Enclave unlocks the data volume
 /// in a boot of ours only when no passcode was set since the last restore.
@@ -881,12 +1001,13 @@ fn storage(layout: &orchard_flow::Layout, os: &str) -> Storage {
         removable: matches!(layout.snapshot_offer(), Some((_, orchard_flow::SnapshotOffer::Remove))),
         parts: layout.outside.iter().map(|p| (p.name.clone(), p.gb)).collect(),
         stays: layout.stays.iter().map(|(name, bytes)| (name.to_lowercase(), format!("{:.1}", *bytes as f64 / 1e9))).collect(),
+        adds: None,
     }
 }
 
 /// The device in DFU mode (or in Pongo): guided there where a person is at
 /// the terminal, waited for in a script.
-fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device> {
+pub(super) fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device> {
     let there = super::run::find_in(global, Duration::ZERO, true);
     if !there.as_ref().is_err_and(|e| e.code == Code::NoDevice) {
         return there;
@@ -900,7 +1021,7 @@ fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device>
 }
 
 /// Ctrl-C ends the run at once, with the terminal as it was before.
-fn end_on_interrupt() {
+pub(super) fn end_on_interrupt() {
     extern "C" fn end(_signal: libc::c_int) {
         const SAID: &[u8] = b"\x1b[0m\x1b[?25h\n  Stopped by Ctrl-C.\n";
         super::term::restore_on_signal();
@@ -927,7 +1048,7 @@ extern "C" fn on_interrupt(_signal: libc::c_int) {
 /// From here on Ctrl-C does not end the run at once: while the storage is
 /// resized, the first one is answered with what is going on, and only a
 /// second one quits (the device finishes the resize by itself either way).
-fn guard_interrupt() {
+pub(super) fn guard_interrupt() {
     INTERRUPTS.store(0, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);

@@ -137,6 +137,10 @@ pub fn reach(ui: &Ui, global: &Global) -> Result<()> {
         let board = orchard_runtime::board_of(&catalog, &usb).and_then(|name| catalog.board(&name).ok());
         if let Some(device) = board.map(|board| orchard_runtime::describe(&catalog, &board, "")) {
             orchard_flow::set_device_model(device.model);
+            // The install system restarts for nobody: the buttons do it.
+            if usb.system == Some(orchard_usb::System::Install) {
+                return alone(ui, global, device.sequence, false);
+            }
             let cache = orchard_cache::store::Store::open(global.cache.as_deref())?.dir().to_owned();
             let one = orchard_device::select::Selector { location: Some(usb.location.clone()), ..Default::default() };
             let reach = || Restart::reach(&cache, &one).map(|restart| Box::new(restart) as Box<dyn Admin>);
@@ -335,11 +339,16 @@ fn pretend(ui: &Ui, global: &Global, case: DemoDfu) -> Result<String> {
     let name = brief(&device.name).to_owned();
     let runs = if case == DemoDfu::Ios { "iPadOS 16.5" } else { "Debian" };
     ui.answered("Device", &format!("{name} · {runs}"));
+    pretend_way(ui, global, &device, case).map(|()| name)
+}
+
+/// The scripted way into DFU mode alone, for a command that goes on there.
+pub fn pretend_way(ui: &Ui, global: &Global, device: &Device, case: DemoDfu) -> Result<()> {
     if case == DemoDfu::Ios {
-        return guided(ui, global, true, true).map(|()| name);
+        return guided(ui, global, true, true);
     }
     let silent = std::cell::Cell::new(case == DemoDfu::NoAnswer);
-    let next = from_linux(ui, &device, "Debian", || {
+    let next = from_linux(ui, device, "Debian", || {
         std::thread::sleep(Duration::from_millis(1500));
         match silent.replace(false) {
             true => Err(Error::new(Code::Timeout, "the device is on USB, but SSH to it did not get in")),
@@ -354,7 +363,17 @@ fn pretend(ui: &Ui, global: &Global, case: DemoDfu) -> Result<String> {
             guided(ui, global, false, true)?;
         }
     }
-    Ok(name)
+    Ok(())
+}
+
+/// The scripted device after a resize: it restarts, and comes by itself.
+pub fn pretend_restarted(ui: &Ui, global: &Global) -> Result<()> {
+    guided(ui, global, false, true)
+}
+
+/// The scripted buttons alone, as from the install system.
+pub fn pretend_buttons(ui: &Ui, global: &Global, device: &Device) -> Result<()> {
+    alone(ui, global, device.sequence, true)
 }
 
 /// Which way, asked where there are two: a device that runs its system and
@@ -454,6 +473,8 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()>
 fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     let options = orchard_flow::Options { stop_in_dfu: true, wait_for_start: true, ..Default::default() };
     let (handle, flows) = install::start(App::Launcher, global, None, None, None, false, None, None, None, None, demo, options).map_err(|e| Error::new(Code::Io, format!("couldn't look for the device: {e}")))?;
+    // Ends with this step: what comes next has the device to itself.
+    let handle = orchard_runtime::driver::Running(handle);
     let send = |event: Event| {
         let _ = handle.events.send(event);
     };

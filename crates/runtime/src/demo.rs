@@ -150,24 +150,50 @@ fn ipados_layout() -> Layout {
                 reason: None,
             }),
             outside: Vec::new(),
-            outside_bytes: 0,
+            goes: None, outside_bytes: 0,
             stays: vec![],
         };
     }
     // ORCHARD_DEMO_SMALL=1: the 16 GB iPad of the design (8.3, 8.20), 14 GB used.
     if std::env::var_os("ORCHARD_DEMO_SMALL").is_some() {
-        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
+        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] };
     }
     if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0, stays: vec![] };
+        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), goes: None, outside_bytes: 0, stays: vec![] };
     }
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }
+}
+
+/// ORCHARD_DEMO_ENV: the disk the install system finds. `fresh`: 32 GB free
+/// (ORCHARD_DEMO_ROOM: how many); `existing`: a system to replace; `several`:
+/// two, of which one stays; `full`: iPadOS has all of it.
+fn env_disk(kind: &str) -> Option<Layout> {
+    let room = std::env::var("ORCHARD_DEMO_ROOM").ok().and_then(|v| v.parse().ok()).unwrap_or(32u32);
+    let part = |name: &str, gb: u32| Partition { name: name.into(), filesystem: "ext4".into(), gb };
+    let boot = Partition { name: "BOOT".into(), filesystem: "FAT32".into(), gb: 1 };
+    let (room, outside, replaces) = match kind {
+        "fresh" => (room, vec![], None),
+        "existing" => (room, vec![boot, part("Debian", room.saturating_sub(1))], Some(1)),
+        "several" => (room, vec![boot, part("Omarchy A", 11), part("Debian", room.saturating_sub(12))], Some(2)),
+        "full" => (0, vec![], None),
+        _ => return None,
+    };
+    let gb = |gb: u32| u64::from(gb) * 1_000_000_000;
+    let goes = (room > 0).then(|| orchard_flow::Goes {
+        bytes: replaces.map_or(gb(room) - orchard_flow::BOOT_BYTES, |i: usize| gb(outside[i].gb)),
+        replaces,
+        boot: (!outside.is_empty()).then_some(0),
+    });
+    Some(Layout { total_gb: 128, ipados_gb: 128 - room, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes, outside_bytes: gb(room), stays: vec![] })
 }
 
 /// What the install system reports: empty space after a split, which asked
 /// about erasing by itself; the earlier system where the split was skipped,
 /// so the install asks.
 fn env_layout(omarchy_gb: u32) -> Layout {
+    if let Some(disk) = std::env::var("ORCHARD_DEMO_ENV").ok().as_deref().and_then(env_disk) {
+        return disk;
+    }
     Layout {
         total_gb: 128,
         ipados_gb: 128 - omarchy_gb,
@@ -175,7 +201,7 @@ fn env_layout(omarchy_gb: u32) -> Layout {
         ipados_floor_gb: 0,
         snapshot: None,
         outside: if SPLIT.load(std::sync::atomic::Ordering::Relaxed) { Vec::new() } else { earlier_system(omarchy_gb) },
-        outside_bytes: 0,
+        goes: None, outside_bytes: 0,
         stays: vec![],
     }
 }
@@ -413,7 +439,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                 Effect::BootInstallEnv(_) if firetv() => {
                     due.push((at(1.5), Event::Detached { id: stick().id }));
                     due.push((at(15.), attached(UsbMode::Install)));
-                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
+                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] };
                     due.push((at(17.), Event::EnvReady { layout }));
                 }
                 Effect::BootInstallEnv(_) => {
@@ -426,7 +452,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                     // iPadOS erased (8.21): the whole disk is room.
                     let layout = if next.whole_ipad {
                         let total = ipados_layout().total_gb;
-                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
+                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }
                     } else {
                         env_layout(*omarchy_gb)
                     };

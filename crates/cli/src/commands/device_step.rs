@@ -1,6 +1,6 @@
 //! Which device a command is about, as its first step: the one that is
 //! connected, or the person's choice.
-use super::prompts::{Ui, LEFT};
+use super::prompts::{Key, Ui, LEFT};
 use crate::args::Global;
 use orchard_boards::catalog::Catalog;
 use orchard_cache::{Code, Error, Result};
@@ -100,6 +100,13 @@ fn devices(global: &Global, catalog: &Catalog) -> Vec<Found> {
 /// The device to work on: the only one there, or the person's choice. With
 /// none connected a person is asked for one, and a script waits `wait` seconds.
 pub fn choose_device(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui) -> Result<Found> {
+    choose_or(global, catalog, wait, ui, None).map(|found| found.expect("nothing else was offered"))
+}
+
+/// As [`choose_device`], where one of the devices that are no iPhone or iPad
+/// will do too (`other`: its name, offered with a key while none is there).
+/// None: such a one is connected, or was asked for.
+pub fn choose_or(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui, other: Option<&str>) -> Result<Option<Found>> {
     // A person at the terminal is waited for without a limit.
     let patient = ui.asks() && wait == 0;
     let mut until = Instant::now() + Duration::from_secs(wait);
@@ -107,6 +114,17 @@ pub fn choose_device(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui) -> 
     // One that was just connected takes a moment to say who it is.
     let mut settle = None;
     let mut found = loop {
+        if other.is_some() {
+            let not_apple = |d: &orchard_usb::Device| matches!(d.mode, Mode::Brom | Mode::Preloader | Mode::Fastboot | Mode::SamsungDownload);
+            if orchard_usb::list().unwrap_or_default().iter().any(not_apple) {
+                return Ok(None);
+            }
+            match ui.key(Duration::ZERO) {
+                Key::Char('f' | 'F') if asked => return Ok(None),
+                Key::Leave => return Err(Error::new(Code::Refused, LEFT)),
+                _ => {}
+            }
+        }
         let found = devices(global, catalog);
         let silent = found.iter().any(|f| f.usb.mode == Mode::Normal && f.device.is_none());
         if !found.is_empty() {
@@ -121,7 +139,10 @@ pub fn choose_device(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui) -> 
         }
         if found.is_empty() && !asked {
             asked = true;
-            ui.now("Connect your iPhone or iPad by USB");
+            match other {
+                Some(other) => ui.now(&format!("Connect your iPhone or iPad by USB (f: {other})")),
+                None => ui.now("Connect your iPhone or iPad by USB"),
+            }
         }
         std::thread::sleep(Duration::from_millis(300));
     };
@@ -138,11 +159,11 @@ pub fn choose_device(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui) -> 
         };
         let rows: Vec<(String, String)> = found.iter().enumerate().map(|(i, f)| (shown(i), f.runs())).collect();
         let index = ui.choose("Device", &rows).ok_or_else(|| Error::new(Code::Refused, LEFT))?;
-        return Ok(found.swap_remove(index));
+        return Ok(Some(found.swap_remove(index)));
     }
     let only = found.remove(0);
     ui.answered("Device", &format!("{} · {}", brief(&only.name()), only.runs()));
-    Ok(only)
+    Ok(Some(only))
 }
 
 /// A device's name without its variant in brackets.

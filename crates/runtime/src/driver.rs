@@ -180,9 +180,40 @@ pub struct Handle {
     pub events: Sender<Event>,
     pub executor: Executor,
     launcher: Option<Sender<crate::launcher::Job>>,
+    /// Asks the driver's thread to end, and whether it has.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A driver that ends with this value: it no longer watches USB, and what
+/// it held (the device's lock, the install system's session) is free for
+/// what comes next in the same run.
+pub struct Running(pub Handle);
+
+impl std::ops::Deref for Running {
+    type Target = Handle;
+    fn deref(&self) -> &Handle {
+        &self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 impl Handle {
+    /// Ends the driver's thread; returns once it is over (or after 5 s).
+    pub fn stop(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.stop.store(true, SeqCst);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !self.ended.load(SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The launcher ends without starting an entry: a device that m1n1 holds
     /// with its entries listed restarts into its own system instead of
     /// waiting in the proxy. Returns once the restart is out (or after 10 s).
@@ -216,10 +247,25 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
         orchard_flow::set_system_name(&found.system.name);
         observer.system(found);
     }
-    let handle = Handle { events: tx.clone(), executor, launcher: None };
+    // Its script touches nothing that would have to end.
+    let handle = Handle { events: tx.clone(), executor, launcher: None, stop: Default::default(), ended: std::sync::Arc::new(true.into()) };
     let (app, one_app, system, given) = (options.app, options.one_app, options.system.clone(), options.flow_options.clone());
     std::thread::spawn(move || crate::demo::run(app, one_app, system, given, observer, rx, tx));
     Ok(handle)
+}
+
+/// The executor of a run that starts later with these options: its release
+/// is the one that run installs. `listed`: orchard's list of systems.
+pub fn executor_for(options: &Options, listed: &[crate::distributions::Distribution]) -> Result<Executor> {
+    let (events, _) = mpsc::channel();
+    let executor = options.executor(events)?;
+    if let Some(id) = &options.system {
+        let found = take_system(&executor, listed, id, options.channel)?;
+        if !options.orchard_pinned {
+            executor.set_orchard(&found.system.orchard_of(found.system.pick(options.channel)));
+        }
+    }
+    Ok(executor)
 }
 
 /// The system `id` of `listed`, in `channel` (its default where None), as
@@ -262,7 +308,8 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
     let catalog = Catalog::open(&executor.data()?)?;
     executor.check_boot()?;
     let launcher_jobs = crate::launcher::spawn(executor.clone(), tx.clone());
-    let handle = Handle { events: tx.clone(), executor: executor.clone(), launcher: Some(launcher_jobs.clone()) };
+    let handle = Handle { events: tx.clone(), executor: executor.clone(), launcher: Some(launcher_jobs.clone()), stop: Default::default(), ended: Default::default() };
+    let (stop, ended) = (handle.stop.clone(), handle.ended.clone());
     let driver = Driver {
         app: options.app,
         one_app: options.one_app,
@@ -292,7 +339,10 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         events: tx,
         observer,
     };
-    std::thread::spawn(move || driver.run(catalog, rx));
+    std::thread::spawn(move || {
+        driver.run(catalog, rx, &stop);
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
     Ok(handle)
 }
 
@@ -821,7 +871,7 @@ impl<O: Observer> Driver<O> {
         next
     }
 
-    fn run(mut self, catalog: Catalog, rx: Receiver<Event>) {
+    fn run(mut self, catalog: Catalog, rx: Receiver<Event>, stop: &std::sync::atomic::AtomicBool) {
         let mut watcher = Watcher::default();
         // Devices whose lockdown failure was already logged (it retries every poll).
         let mut lockdown_logged = std::collections::BTreeSet::new();
@@ -890,7 +940,7 @@ impl<O: Observer> Driver<O> {
         let mut ios_since: Option<Instant> = None;
         let mut muxd_next = Instant::now();
         let mut muxd_said: Option<orchard_flow::Usbmuxd> = None;
-        loop {
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             let await_ios = self.observer.await_ios(&flow.state).cloned();
             let kind = wait_key(&flow);
             if kind != waiting.0 {

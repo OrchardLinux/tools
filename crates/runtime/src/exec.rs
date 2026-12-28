@@ -1046,6 +1046,18 @@ impl Executor {
     }
 }
 
+impl Executor {
+    /// Gets as much of `receipt` as comes while `needed` says so; what came
+    /// is kept, and [`Executor::download`] goes on from there.
+    pub fn download_ahead(&self, receipt: &Receipt, needed: &dyn Fn() -> bool) -> Result<()> {
+        if receipt.url.starts_with("file://") {
+            return Ok(());
+        }
+        let pin = orchard_cache::pinned::Pin { url: &receipt.url, bytes: receipt.bytes, sha256: &receipt.sha256 };
+        orchard_cache::pinned::fetch(&pin, &self.cache.join("files"), TIMEOUT, &mut |_| {}, needed, &|line| orchard_cache::note!("{line}")).map(drop)
+    }
+}
+
 /// How long a download took, for the run log: the file's name, what came
 /// over the network and at what rate, and what an earlier run had kept.
 fn download_timing(url: &str, fetched: u64, kept: u64, took: Duration) -> String {

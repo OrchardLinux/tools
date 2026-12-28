@@ -583,7 +583,7 @@ mod tests {
     }
 
     fn storage(ios: u64, outside: u64) -> Storage {
-        Storage { revision: "r1".into(), sector: 4096, ios_bytes: ios * GB, ios_used_bytes: 41 * GB, ios_min_bytes: Some(44 * GB), outside_bytes: outside * GB, outside: vec![], issue: None }
+        Storage { revision: "r1".into(), sector: 4096, ios_bytes: ios * GB, ios_used_bytes: 41 * GB, ios_min_bytes: Some(44 * GB), goes: None, outside_bytes: outside * GB, outside: vec![], issue: None }
     }
 
     fn operation(status: OperationStatus) -> Operation {
@@ -845,7 +845,7 @@ mod tests {
         let mut flow = Flow::new(device());
         let target = Target { needed_bytes: needed_bytes(3_339_198_464, 26_815_994, Some(6_000_000_000)), recommended_bytes: Some(16 * GB), ..target() };
         flow.handle(Event::Target(target)).unwrap();
-        let storage = Storage { ios_bytes: 16 * GB, ios_used_bytes: 6 * GB, ios_min_bytes: Some(7 * GB), outside_bytes: 0, ..storage(16, 0) };
+        let storage = Storage { ios_bytes: 16 * GB, ios_used_bytes: 6 * GB, ios_min_bytes: Some(7 * GB), goes: None, outside_bytes: 0, ..storage(16, 0) };
         flow.handle(Event::Storage { storage, operation: None }).unwrap();
         flow.handle(Event::Continue).unwrap();
         let split = flow.view()["split"].clone();

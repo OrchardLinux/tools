@@ -310,7 +310,7 @@ impl StorageLayout {
             ipados_floor_gb: up(floor),
             snapshot,
             outside,
-            outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
+            goes: None, outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
             stays: self.partitions.iter().filter(|p| p.first_lba > last).map(|p| (p.name.clone(), ((p.last_lba - p.first_lba + 1) * self.sector_size).max(0) as u64)).collect(),
         }
     }

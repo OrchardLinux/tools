@@ -413,6 +413,21 @@ pub enum DemoDfu {
     Again,
 }
 
+/// What the pretend device of `orchard install --demo` has on its storage.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoInstall {
+    /// Room beside its own system
+    Fresh,
+    /// A running Debian, which is replaced
+    Existing,
+    /// Two installed systems, of which one stays
+    Several,
+    /// No room: its own system has to get smaller first
+    Shrink,
+    /// The first start doesn't work
+    Retry,
+}
+
 #[derive(Subcommand)]
 pub enum RecoveryCommand {
     /// Upload a file into iBoot's load buffer

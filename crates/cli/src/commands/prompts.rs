@@ -6,7 +6,7 @@
 //! A person at the terminal gets this look, and every detail goes into the
 //! run log only. A script gets one plain line per step and is asked nothing.
 use super::split_bar::{self, Chosen, Ends, Press};
-use super::storage::{self, Marked, Storage};
+use super::storage::{self, Marked, Place, Storage};
 use super::term::{self, Term, Typed, BLUE, FG, GREEN, MUTED, RED, SUB, TITLE, TRACK, VIOLET, YELLOW};
 use cliclack::{Theme, ThemeState};
 use console::Style;
@@ -141,6 +141,13 @@ pub enum Key {
     Enter,
     /// Esc, or the terminal is gone.
     Leave,
+    Up,
+    Down,
+    Left,
+    Right,
+    /// A character typed, and one taken back.
+    Char(char),
+    Back,
     Other,
     /// None within the wait.
     Nothing,
@@ -261,7 +268,7 @@ impl Screen {
                     }
                     // The storage screen takes this one's place.
                     Key::Leave => return false,
-                    Key::Other | Key::Nothing => {}
+                    _ => {}
                 },
             }
         }
@@ -349,25 +356,100 @@ impl Screen {
         match byte {
             b'\r' | b'\n' => Key::Enter,
             3 | 4 => Key::Leave,
-            0x1b if !self.rest_of_sequence() => Key::Leave,
+            0x1b => match self.rest_of_sequence().as_slice() {
+                [] => Key::Leave,
+                [b'[' | b'O', b'A'] => Key::Up,
+                [b'[' | b'O', b'B'] => Key::Down,
+                [b'[' | b'O', b'C'] => Key::Right,
+                [b'[' | b'O', b'D'] => Key::Left,
+                _ => Key::Other,
+            },
+            b'\t' => Key::Down,
+            0x7f | 8 => Key::Back,
+            b' '..=b'~' => Key::Char(byte as char),
+            // A character of several bytes, all of which are there.
+            0xc2..=0xf4 => {
+                let mut bytes = vec![byte];
+                bytes.extend(self.rest_of(match byte { 0xf0.. => 3, 0xe0.. => 2, _ => 1 }));
+                std::str::from_utf8(&bytes).ok().and_then(|text| text.chars().next()).map_or(Key::Other, Key::Char)
+            }
             _ => Key::Other,
         }
     }
 
-    /// Whether more came with an Esc (an arrow key, not Esc itself): read
-    /// to its end.
-    fn rest_of_sequence(&mut self) -> bool {
-        let mut any = false;
-        while let Typed::Byte(_) = self.term.typed(Duration::from_millis(30)) {
-            any = true;
+    /// What came with an Esc (an arrow key, not Esc itself), read to its end.
+    fn rest_of_sequence(&mut self) -> Vec<u8> {
+        self.rest_of(usize::MAX)
+    }
+
+    /// The bytes that are there already, `most` of them.
+    fn rest_of(&mut self, most: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while bytes.len() < most {
+            match self.term.typed(Duration::from_millis(30)) {
+                Typed::Byte(byte) => bytes.push(byte),
+                _ => break,
+            }
         }
-        any
+        bytes
+    }
+
+    /// The systems or the like of a step: `rows` are a name, a hint and why
+    /// it can't be taken. None: Esc.
+    fn list(&mut self, title: &str, rows: &[(String, String, Option<String>)]) -> Option<usize> {
+        /// Rows shown at once; a longer list moves under the mark.
+        const SHOWN: usize = 12;
+        let can = |i: &usize| rows[*i].2.is_none();
+        let mut on = (0..rows.len()).find(can)?;
+        let names = rows.iter().map(|(name, ..)| term::text_width(name)).max().unwrap_or(0);
+        loop {
+            let left = self.room().saturating_sub(names + 8);
+            let from = on.saturating_sub(SHOWN / 2).min(rows.len().saturating_sub(SHOWN));
+            let shown_rows: Vec<String> = rows
+                .iter()
+                .enumerate()
+                .skip(from)
+                .take(SHOWN)
+                .map(|(i, (name, hint, off))| {
+                    let hint = term::cut_end(off.as_ref().unwrap_or(hint), left);
+                    let name = format!("{name}{}", " ".repeat(names - term::text_width(name)));
+                    let (mark, name) = match (off, i == on) {
+                        (Some(_), _) => (ink(TRACK, "·"), ink(MUTED, &name)),
+                        (None, on) => (Look.radio_symbol(&ThemeState::Active, on), ink(if on { TITLE } else { SUB }, &name)),
+                    };
+                    format!("  {mark} {name}   {}", ink(MUTED, &hint))
+                })
+                .collect();
+            self.block(&open("◆", BLUE, &strong(TITLE, title), shown_rows));
+            match self.key(Duration::from_millis(500)) {
+                Key::Up => on = (0..on).rev().find(can).unwrap_or(on),
+                Key::Down => on = (on + 1..rows.len()).find(can).unwrap_or(on),
+                Key::Enter => {
+                    self.answered(title, &rows[on].0);
+                    return Some(on);
+                }
+                Key::Leave => {
+                    self.left(title);
+                    return None;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
 /// What the person saw, in the run log.
 fn shown(text: &str) {
     orchard_cache::runlog::line("shown", text);
+}
+
+/// How the question where a system goes was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placed {
+    Install,
+    /// The device's own system gets another size first.
+    Resize,
+    Leave,
 }
 
 pub struct Ui {
@@ -381,8 +463,16 @@ impl Ui {
     /// Takes the terminal over where a person is at it; `title` is the
     /// command's.
     pub fn start(title: &str, json: bool) -> Ui {
+        Ui::logged(title, json, None)
+    }
+
+    /// As [`Ui::start`], with the run log in the file `log`.
+    pub fn logged(title: &str, json: bool, log: Option<&std::path::Path>) -> Ui {
         match !json && term::interactive() {
-            true => Ui::on(Term::new(orchard_cache::runlog::default_path(title.rsplit(' ').next().unwrap_or(title)).as_deref()), title),
+            true => {
+                let usual = orchard_cache::runlog::default_path(title.rsplit(' ').next().unwrap_or(title));
+                Ui::on(Term::new(log.or(usual.as_deref())), title)
+            }
             false => Ui { screen: None, json, ended: Default::default() },
         }
     }
@@ -486,7 +576,10 @@ impl Ui {
     pub fn end(&self, text: &str) {
         let Some(mut screen) = self.screen() else { return self.plain(text) };
         shown(text);
-        screen.settle(&[Look.format_outro(&ink(FG, text)).trim_end().to_owned()]);
+        let room = screen.room().saturating_sub(3);
+        let rows = term::wrap_spans(&[term::s(text, FG)], room, 0).into_iter().map(|row| ink(FG, &row.iter().map(|(t, _)| t.as_str()).collect::<String>()));
+        let text = rows.collect::<Vec<_>>().join("\n   ");
+        screen.settle(&[Look.format_outro(&text).trim_end().to_owned()]);
     }
 
     /// The run ends with this error. On the terminal it is said here (stderr
@@ -535,6 +628,64 @@ impl Ui {
         let chosen = screen.term.on_stderr(|| list.interact()).ok();
         shown(&format!("{title}: {}", chosen.map_or("left", |i| &rows[i].0)));
         chosen
+    }
+
+    /// One of `rows`: a name, a hint, and why it can't be chosen, where it
+    /// can't. None where the person leaves.
+    pub fn choose_among(&self, title: &str, rows: &[(String, String, Option<String>)]) -> Option<usize> {
+        let mut screen = self.screen()?;
+        screen.settle(&[]);
+        term::forget_typed();
+        screen.list(title, rows)
+    }
+
+    /// Whether the person really leaves, asked before long work is given up;
+    /// what was drawn last gives way to the question.
+    pub fn leaves(&self, question: &str, leave: &str) -> bool {
+        self.screen().is_none_or(|mut screen| screen.pick(&[], question, &["Go back", leave]) == Some(1))
+    }
+
+    /// Where a system goes, with what stays and what is erased, and the last
+    /// question before it is installed.
+    pub fn place(&self, place: &Place) -> Placed {
+        let Some(mut screen) = self.screen() else { return Placed::Leave };
+        screen.settle(&[]);
+        term::forget_typed();
+        let title = format!("{}  {}", strong(TITLE, "Storage"), ink(MUTED, &format!("{} GB", place.total)));
+        let coloured = screen.term.coloured();
+        loop {
+            let room = screen.room().saturating_sub(1);
+            let rows = place.screen(room).into_iter().map(|line| if coloured { line.painted } else { line.plain });
+            screen.block(&open("◆", BLUE, &title, rows));
+            let above = answer_rows("Storage", &place.answer());
+            match screen.key(Duration::from_millis(500)) {
+                Key::Enter => {
+                    let going = place.erased();
+                    let sure = match going.is_empty() {
+                        true => screen.pick(&above, &format!("Install {}?", place.name), &["Install", "Go back"]) == Some(0),
+                        false => screen.erases(&above, &going),
+                    };
+                    if sure {
+                        if going.is_empty() {
+                            screen.settle(&above);
+                        }
+                        shown(&format!("Storage: {}", place.answer()));
+                        return Placed::Install;
+                    }
+                }
+                Key::Char('r' | 'R') => {
+                    screen.answered("Storage", &format!("Resize {}", place.os));
+                    return Placed::Resize;
+                }
+                Key::Leave => {
+                    if screen.pick(&[], "Leave without installing?", &["Go back", "Leave"]) == Some(1) {
+                        screen.left("Storage");
+                        return Placed::Leave;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// A password, typed unseen; `check` says what is wrong with it, and it

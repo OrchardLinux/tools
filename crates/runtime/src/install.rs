@@ -224,6 +224,25 @@ fn is_ours(p: &install_plan::Partition) -> bool {
     kind == install_plan::ROOT_ARM64 || kind == install_plan::LINUX_DATA || kind == XBOOTLDR
 }
 
+/// Where the plan puts the system ([`install_plan::choose`]): the least it
+/// needs doesn't change which place that is, only whether it is enough.
+/// None on a 32-bit device's LwVM disk, whose plan splits partitions too.
+fn goes(gpt: &Gpt) -> Option<orchard_flow::Goes> {
+    if gpt.lwvm() {
+        return None;
+    }
+    let target = install_plan::choose(gpt, 0).ok()?;
+    let at = |number: u64| gpt.partitions.iter().filter(|p| is_ours(p)).position(|p| p.number == number);
+    Some(orchard_flow::Goes {
+        bytes: target.bytes(gpt.disk.sector).saturating_sub(if target.creates_boot { install_plan::BOOT_BYTES } else { 0 }),
+        replaces: match &target.kind {
+            install_plan::Kind::Replace(part) => at(part.number),
+            install_plan::Kind::Free => None,
+        },
+        boot: gpt.boot_partition().ok().flatten().and_then(|boot| at(boot.number)),
+    })
+}
+
 /// The flow's view of the disk: iPadOS is what the installer never touches;
 /// everything else, free space included, becomes Omarchy's.
 pub fn flow_layout(gpt: &Gpt) -> Layout {
@@ -251,11 +270,12 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
         .collect();
     // In bytes too: whether the system fits is not a matter of rounding.
     let blocks = |all: u64| all * gpt.disk.sector;
+    let goes = goes(gpt);
     let disk = match gpt.disk.bytes {
         0 => blocks(gpt.partitions.iter().map(|p| p.blocks).sum::<u64>() + gpt.free.iter().map(|f| f.blocks).sum::<u64>()),
         bytes => bytes,
     };
-    Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, outside_bytes: disk.saturating_sub(blocks(ipados)), stays: vec![] }
+    Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes, outside_bytes: disk.saturating_sub(blocks(ipados)), stays: vec![] }
 }
 
 /// The flow's view of a whole eMMC the system takes (11.8f): all of it,
@@ -268,7 +288,7 @@ pub fn emmc_layout(bytes: u64) -> Layout {
         ipados_floor_gb: 0,
         snapshot: None,
         outside: Vec::new(),
-        outside_bytes: bytes,
+        goes: None, outside_bytes: bytes,
         stays: vec![],
     }
 }
@@ -304,7 +324,7 @@ pub fn in_place_layout(
                 gb: gb(p.blocks),
             })
             .collect(),
-        outside_bytes: ours.iter().map(|p| bytes(p.blocks)).sum(),
+        goes: None, outside_bytes: ours.iter().map(|p| bytes(p.blocks)).sum(),
         stays: vec![],
     }
 }
@@ -1716,6 +1736,40 @@ mod tests {
         assert_eq!(orchard_flow::BOOT_BYTES, install_plan::BOOT_BYTES);
         assert_eq!(orchard_flow::Space::default().needed_bytes(), install_plan::DEFAULT_MINIMUM_BYTES + install_plan::BOOT_BYTES);
         assert_eq!(orchard_flow::Space::of(Some(6_000_000_000), None).minimum_bytes, install_plan::root_floor(Some(6_000_000_000)));
+    }
+
+    /// What the storage screen says goes and stays is what the plan does:
+    /// the largest place is taken, and nothing beside it is erased.
+    #[test]
+    fn the_layout_says_what_the_plan_replaces() {
+        const GB: u64 = 1_000_000_000 / 4096;
+        let disk = |parts: &[(u64, &str, u64, u64)], free: &[(u64, u64)]| {
+            let parts: Vec<_> = parts.iter().map(|(number, kind, start, gb)| json!({"number": number, "type": kind, "name": format!("p{number}"), "start": start * GB, "blocks": gb * GB, "partuuid": format!("g{number}")})).collect();
+            let free: Vec<_> = free.iter().map(|(start, gb)| json!({"start": start * GB, "blocks": gb * GB})).collect();
+            Gpt::from_inspect(&json!({"disk": {"path": "/dev/nvme0n1", "sector": 4096, "bytes": 128_000_000_000u64, "table_sha256": "t"}, "partitions": parts, "free": free})).unwrap()
+        };
+        const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
+        let goes = |gpt: &Gpt| {
+            let layout = flow_layout(gpt);
+            let goes = layout.goes.clone().expect("a plan");
+            let name = |i: Option<usize>| i.map(|i| layout.outside[i].name.clone());
+            // As the plan itself, which removes what it replaces and no other.
+            let replaced = match install_plan::choose(gpt, 0).unwrap().kind {
+                install_plan::Kind::Replace(part) => Some(format!("p{}", part.number)),
+                install_plan::Kind::Free => None,
+            };
+            assert_eq!(name(goes.replaces), replaced);
+            (name(goes.replaces), name(goes.boot))
+        };
+        let root = install_plan::ROOT_ARM64;
+        // Room beside iPadOS: nothing is replaced.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 90)], &[(91, 30)])), (None, None));
+        // One system with its boot partition: replaced, the boot stays.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 90), (2, XBOOTLDR, 91, 1), (3, root, 92, 30)], &[])), (Some("p3".into()), Some("p2".into())));
+        // Two systems: the larger is replaced, the other stays.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 80), (2, XBOOTLDR, 81, 1), (3, root, 82, 10), (4, root, 92, 30)], &[])), (Some("p4".into()), Some("p2".into())));
+        // More room beside a small system: that one stays.
+        assert_eq!(goes(&disk(&[(1, APFS, 1, 80), (2, XBOOTLDR, 81, 1), (3, root, 82, 10)], &[(92, 30)])), (None, Some("p2".into())));
     }
 
     fn read_disk(path: &str, bytes: u64) -> Gpt {

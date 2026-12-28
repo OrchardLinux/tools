@@ -56,7 +56,7 @@ fn record(restarts: u32, route: CopyRoute) -> SplitRecord {
 }
 
 fn layout() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] }
 }
 
 /// A run of the installer with split checks, its device found running iPadOS.

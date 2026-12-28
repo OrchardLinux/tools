@@ -144,8 +144,8 @@ pub struct InstallArgs {
     #[arg(long)]
     pub log: Option<PathBuf>,
     /// A scripted device instead of USB (development, tests)
-    #[arg(long, hide = true)]
-    pub demo: bool,
+    #[arg(long, hide = true, value_enum, value_name = "CASE", num_args = 0..=1, require_equals = true, default_missing_value = "fresh")]
+    pub demo: Option<crate::args::DemoInstall>,
     /// A local m1n1 instead of the published one: the plain build for
     /// palera1n and checkra1n, the Mach-O build for ibss
     #[arg(long, value_name = "FILE")]
@@ -223,6 +223,11 @@ pub struct KdfuFlags {
 }
 
 impl KdfuFlags {
+    /// Whether any of them is given.
+    pub(crate) fn given(&self) -> bool {
+        self.no_kloader || self.kloader.is_some() || self.ios_password_file.is_some() || self.ios_password.is_some() || self.ios_key.is_some() || self.ios_resize.is_some()
+    }
+
     /// Hands the flags to the runtime.
     pub(crate) fn apply(&self) -> Result<(), String> {
         use orchard_runtime::kloader;
@@ -310,7 +315,7 @@ fn helper_steps(helper: Option<orchard_flow::Helper>) -> (&'static [&'static str
 
 /// The flow's Options from the flags; None when none of them was given, so
 /// the environment's switches count as before.
-fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool, kloader: bool) -> Result<Option<orchard_flow::Options>, String> {
+pub(super) fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, orchard: Option<&orchard_flow::Orchard>, busy_cpu: bool, kloader: bool) -> Result<Option<orchard_flow::Options>, String> {
     use orchard_flow::Palera1n;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let orchard = match (orchard, env("ORCHARD_VERSION")) {
@@ -478,6 +483,11 @@ impl AccessOnlyFlags {
 }
 
 impl InstallArgs {
+    /// The boot route: `--boot`, or one of its short forms.
+    pub(super) fn boot_route(&self) -> Option<&str> {
+        self.boot.as_deref().or(self.short.route())
+    }
+
     /// The access route named: `--access`, or its short form.
     pub fn access_route(&self) -> Option<&str> {
         self.access.as_deref().or(self.access_short.route())
@@ -596,7 +606,7 @@ fn named_system(args: &InstallArgs) -> Option<String> {
 
 /// orchard's list of systems, from ORCHARD's build (the demo's own with
 /// --demo). None where it can't be read.
-fn systems(global: &Global, orchard: &orchard_flow::Orchard, demo: bool) -> Option<Vec<orchard_runtime::distributions::Distribution>> {
+pub(super) fn systems(global: &Global, orchard: &orchard_flow::Orchard, demo: bool) -> Option<Vec<orchard_runtime::distributions::Distribution>> {
     // A release carries no demo: there, --demo stops at the start.
     #[cfg(debug_assertions)]
     if demo {
@@ -642,7 +652,7 @@ fn device_arm(global: &Global, demo: bool) -> Option<bool> {
 }
 
 /// Why a system can't be installed on a device of this architecture, if it can't.
-fn unavailable_on(system: &orchard_flow::System, arm: Option<bool>) -> Option<&str> {
+pub(super) fn unavailable_on(system: &orchard_flow::System, arm: Option<bool>) -> Option<&str> {
     system.unavailable.why(arm?)
 }
 
@@ -1666,7 +1676,7 @@ fn resize_interrupt(presses: usize, warned: Option<Instant>, now: Instant) -> Re
 /// The download the install waits for with the device ready, in words and
 /// as --json names it. Otherwise the step would stand still (the write's
 /// bar at 0%) for as long as the download takes, with nothing saying why.
-fn download_said(flow: &Flow) -> Option<(String, orchard_flow::assets::Asset)> {
+pub(super) fn download_said(flow: &Flow) -> Option<(String, orchard_flow::assets::Asset)> {
     let asset = flow.downloading()?;
     Some((asset.downloading(), asset))
 }
@@ -1720,7 +1730,12 @@ impl Observer for Relay {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
-    let (tx, rx) = mpsc::channel();
+    start_with(driver_options(app, global, index, system, boot, busy_cpu, m1n1, platform, install_tools, disk, flow_options), demo)
+}
+
+/// What a driver starts with, from the command line.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn driver_options(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, flow_options: orchard_flow::Options) -> Options {
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
     }
@@ -1750,6 +1765,11 @@ pub(super) fn start(app: App, global: &Global, index: Option<String>, system: Op
         options.only = Some(orchard_runtime::Only { ecid: device.ecid.clone(), location: device.location.clone(), board: device.board.clone() });
     }
     options.live = true;
+    options
+}
+
+pub(super) fn start_with(options: Options, demo: bool) -> Result<(driver::Handle, Receiver<Flow>), String> {
+    let (tx, rx) = mpsc::channel();
     let started = if demo { driver::start_demo(options, Relay(tx)) } else { driver::start(options, Relay(tx)) };
     started.map(|h| (h, rx)).map_err(|e| e.to_string())
 }
@@ -2053,6 +2073,8 @@ struct Shared {
     /// download mode, and its question ("Installing on a Fire TV Stick?");
     /// f opens its steps.
     download: Option<(String, String)>,
+    /// Its steps were asked for already: they open as soon as Connect shows.
+    download_asked: bool,
 }
 
 /// How long a program must have let go of the connected device before its
@@ -2119,7 +2141,7 @@ impl Shared {
             (None, None, Some(board)) => Some(format!("--device {board}")),
             (None, None, None) => None,
         };
-        Shared { named, restarting: None, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new(), download: None }
+        Shared { named, restarting: None, app, last: String::new(), waiting: Waiting::new(), stalled: false, used: None, usbmuxd: None, usbmuxd_fix: None, used_notice: UsedNotice::default(), others_said: Vec::new(), attempt_said: 1, stage_said: None, wait, guided: None, guide_ended: false, phase_said: None, retry_key: false, slow_said: false, unresponsive_said: false, trust_said: false, stuck_said: false, kdfu: KdfuSaid::default(), start_said: false, start_key: false, yes: false, pending: Vec::new(), download: None, download_asked: false }
     }
 
     /// The keys typed since the last call: the guided run's (returned as
@@ -2144,7 +2166,7 @@ impl Shared {
         }
         // f: the steps into download mode, from Connect.
         if let Some((board, _)) = self.download.as_ref().filter(|_| self.last == "connect") {
-            if typed.iter().any(|k| matches!(k, 'f' | 'F')) {
+            if std::mem::take(&mut self.download_asked) || typed.iter().any(|k| matches!(k, 'f' | 'F')) {
                 events.push(Event::DownloadSteps(board.clone()));
             }
         }
@@ -2825,10 +2847,13 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // ours (below). Where it can't be asked (no terminal, --json, --yes,
     // which never chooses a system, or no list) the run ends at once,
     // saying the names it takes.
-    let unnamed = args.source.is_none() && args.index.is_none() && last_build().is_none();
-    let list = if unnamed { systems(global, &first.orchard, args.demo).filter(|l| !l.is_empty()) } else { None };
-    let answers = match unnamed {
+    let unnamed = args.source.is_none() && args.index.is_none() && (args.demo.is_some() || last_build().is_none());
+    // A person at the terminal goes step by step (install_steps).
+    let guided = super::term::interactive() && !global.json && super::install_steps::takes(args);
+    let mut list = if unnamed && !guided { systems(global, &first.orchard, args.demo.is_some()).filter(|l| !l.is_empty()) } else { None };
+    let mut answers = match unnamed {
         false => answers(args),
+        true if guided => answers_besides_index(args).map(|(password, pin)| (String::new(), password, pin)),
         true if list.is_some() && super::term::interactive() && !global.json && !args.yes => answers_besides_index(args).map(|(password, pin)| (String::new(), password, pin)),
         true => Err((no_system_said(list.as_deref()), "no distribution given".to_owned())),
     };
@@ -2843,6 +2868,32 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         }
         _ => None,
     };
+    let mut download = false;
+    if let (true, Ok((index, password, pin)), false) = (guided && tools_from.is_ok(), &answers, matches!(built, Some(Err(_)))) {
+        let local = built.as_ref().and_then(|built| built.as_ref().ok()).map(|(local, _)| local);
+        let given = super::install_steps::Given {
+            index: index.clone(),
+            named: named_system(args),
+            asks_system: unnamed,
+            password: password.clone(),
+            pin: pin.clone(),
+            options: first.clone(),
+            platform: local.and_then(|local| local.layer.as_ref()).map(local_platform),
+            kernel: local.and_then(|local| local.layer.as_ref()).map(|layer| (layer.platform.to_string(), layer.boards.clone())),
+            tools: local.and_then(|local| local.install_tools.as_ref()).map(local_install_tools),
+        };
+        match super::install_steps::run(global, args, &given) {
+            super::install_steps::Outcome::Ended(code) => return code,
+            super::install_steps::Outcome::Elsewhere { download: asked } => download = asked,
+        }
+        // Another device: its own way, which asks for the system itself.
+        if unnamed {
+            list = systems(global, &first.orchard, args.demo.is_some()).filter(|l| !l.is_empty());
+            if list.is_none() {
+                answers = Err((no_system_said(None), "no distribution given".to_owned()));
+            }
+        }
+    }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     let (index, password, pin) = match answers {
         Ok(answers) => answers,
@@ -2886,7 +2937,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // An install starts from the device's own iOS: a device that runs
     // m1n1's proxy (where a start ended) or the installed system goes back
     // there first, instead of the run waiting for someone to restart it.
-    if args.disk.is_none() && !args.demo {
+    if args.disk.is_none() && args.demo.is_none() {
         if let Some(usb) = running_ours(global) {
             if let Some(code) = restart_running(global, &mut out, &usb, "the install") {
                 return code;
@@ -2896,7 +2947,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     catch_interrupts();
     // A 32-bit device, where known now: a system without a 32-bit version
     // is shown so, and isn't installed on it.
-    let arm = if named_system(args).is_some() || list.is_some() { device_arm(global, args.demo) } else { None };
+    let arm = if named_system(args).is_some() || list.is_some() { device_arm(global, args.demo.is_some()) } else { None };
     let named = match &list {
         Some(list) => match choose_system(&mut out, list, arm) {
             Ok(id) => Some(id),
@@ -2906,7 +2957,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     };
     // A system by its name: which of its channels, chosen where it has more than one.
     let list = match &named {
-        Some(_) if list.is_none() => systems(global, &first.orchard, args.demo),
+        Some(_) if list.is_none() => systems(global, &first.orchard, args.demo.is_some()),
         _ => list,
     };
     // Not available for this device: said before anything is downloaded.
@@ -2925,7 +2976,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     };
     // A Galaxy in Samsung's download mode: lk2nd goes onto it first,
     // approved as erasing is, and the install starts it from lk2nd.
-    if args.disk.is_none() && !args.demo {
+    if args.disk.is_none() && args.demo.is_none() {
         if let Some(code) = galaxy_lk2nd(global, args, &mut out) {
             return code;
         }
@@ -2938,7 +2989,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
         answers: Some(std::sync::Arc::new(std::sync::Mutex::new(answers))),
     });
-    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo, first) {
+    let (handle, rx) = match start(App::Installer, global, Some(index), system, args.boot.as_deref().or(args.short.route()), args.busy_cpu, args.m1n1.as_deref(), kernel.as_ref().map(local_platform), local_tools.as_ref().map(local_install_tools), disk, args.demo.is_some(), first) {
         Ok(h) => h,
         Err(e) => {
             out.fail(format!("Couldn't start: {e}"));
@@ -2994,6 +3045,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
     let mut shared = Shared::new(App::Installer, args.wait, global);
     shared.yes = args.yes;
+    shared.download_asked = download;
     let mut found: Option<UsbMode> = None;
     let mut resize_chosen: Option<bool> = None;
     let mut sign_in = Asked::default();
@@ -4376,7 +4428,7 @@ fn launch_connected(global: &Global, args: &LaunchArgs, out: &mut Out) -> Option
 /// The one device the run means (all of them without --ecid or --location)
 /// that runs something of ours already: m1n1's proxy, where an earlier
 /// start ended, or the installed system. None when there is not exactly one.
-fn running_ours(global: &Global) -> Option<orchard_usb::Device> {
+pub(super) fn running_ours(global: &Global) -> Option<orchard_usb::Device> {
     use orchard_usb::{Mode, System};
     let listed = orchard_usb::list().ok()?;
     let selector = global.selector(None);
@@ -5643,7 +5695,7 @@ channels = [{ name = "stable" }]
         use orchard_flow::assets::{Asset, AssetState};
         let device = run(Sequence::HomePower, Phase::ready()).device;
         let installing = |percent, streamed| State::Installing { device: device.clone(), percent, link: Link::Up, streamed, step: None };
-        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] };
+        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
         let account = |env| State::CreateAccount { device: device.clone(), account: Default::default(), env, erase_approved: false, slow: false };
         let mut flow = Flow::new();
         for asset in [Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage] {
@@ -5922,7 +5974,7 @@ channels = [{ name = "stable" }]
     /// earlier Debian after it.
     fn split_layout() -> Layout {
         let part = |name: &str, filesystem: &str, gb| orchard_flow::Partition { name: name.into(), filesystem: filesystem.into(), gb };
-        Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], outside_bytes: 0, stays: vec![] }
+        Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], goes: None, outside_bytes: 0, stays: vec![] }
     }
 
     /// The long lines of that run, which the terminal broke mid-word
@@ -6365,7 +6417,7 @@ channels = [{ name = "stable" }]
 
     #[test]
     fn the_layout_bars_fill_their_width() {
-        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] };
+        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);

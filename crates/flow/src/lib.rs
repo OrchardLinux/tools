@@ -269,6 +269,19 @@ pub struct HeldSnapshot {
     pub reason: Option<String>,
 }
 
+/// Where an install goes on the storage as it is: the largest free space or
+/// Linux partition after iPadOS. Every other partition stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Goes {
+    /// What the system's own partition gets.
+    pub bytes: u64,
+    /// The partition it replaces, by its place in [`Layout::outside`].
+    pub replaces: Option<usize>,
+    /// The boot partition that is there and is used on, likewise; None: a
+    /// new one is made.
+    pub boot: Option<usize>,
+}
+
 /// The storage as iPadOS (split) or the install environment (install) reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -287,6 +300,9 @@ pub struct Layout {
     /// The bytes after iPadOS, where they were read off the disk; 0 where
     /// only whole GB are known.
     pub outside_bytes: u64,
+    /// What an install does with that space as it is, where it was read off
+    /// the disk and there is a place for a system.
+    pub goes: Option<Goes>,
     /// The partitions after that space, which no split touches (tvOS's
     /// recovery container): name and bytes.
     pub stays: Vec<(String, u64)>,
@@ -324,6 +340,11 @@ impl Layout {
     }
     pub fn outside_gb(&self) -> u32 {
         self.total_gb - self.ipados_gb
+    }
+    /// Whether the place an install takes holds the system as it is; where
+    /// the space is in several pieces, all of it may and no piece does.
+    pub fn goes_in(&self, space: &Space) -> bool {
+        self.goes.is_some_and(|goes| goes.bytes >= space.minimum_bytes)
     }
     /// Whether the space after iPadOS, as it is, holds the system, as its
     /// release states the space it needs. In real bytes where they are
@@ -3471,7 +3492,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 S::CreateAccount {
                     device,
                     account: Account::default(),
-                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }),
+                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), goes: None, outside_bytes: 0, stays: vec![] }),
                     erase_approved: true,
                     slow: false,
                 },
@@ -4154,7 +4175,7 @@ fn install_from_dfu(device: Device) -> (State, Vec<Effect>) {
 /// Where the divider starts: the existing split when there is one; else half
 /// the storage, leaving iPadOS what it uses plus [`SUGGESTED_BUFFER_GB`], and
 /// never below the minimum (within what fits at all).
-fn suggested_size(layout: &Layout, space: &Space) -> u32 {
+pub fn suggested_size(layout: &Layout, space: &Space) -> u32 {
     let max = layout.max_omarchy_gb();
     if layout.outside_gb() > 0 {
         return layout.outside_gb().min(max);
