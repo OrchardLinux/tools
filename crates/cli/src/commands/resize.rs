@@ -720,6 +720,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Foun
             }
             // A device that already runs Pongo (put there by another loader)
             // is taken as it is: the ramdisk starts from that Pongo.
+            let _allow = ui.say_allow(global.selector(None));
             let dfu = reach_dfu(global, args.wait, ui)?;
             if let (Some(asked), Some(dfu)) = (found.ios.as_ref().and_then(|a| a.ecid.as_deref()), dfu.identity.ecid.as_deref()) {
                 if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {

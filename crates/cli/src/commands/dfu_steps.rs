@@ -141,45 +141,6 @@ fn through_recovery(ui: &Ui, device: &Device) -> Result<bool> {
     }
 }
 
-/// Whether macOS asks to connect the device: it holds one it hasn't seen in
-/// this mode back until then. Looked for beside the countdown, said once.
-struct Held {
-    asks: Arc<AtomicBool>,
-    over: Arc<AtomicBool>,
-    said: bool,
-}
-
-impl Held {
-    fn start(global: &Global) -> Held {
-        let held = Held { asks: Default::default(), over: Default::default(), said: false };
-        if cfg!(target_os = "macos") {
-            let (selector, asks, over) = (global.selector(None), held.asks.clone(), held.over.clone());
-            std::thread::spawn(move || {
-                while !over.load(Ordering::SeqCst) {
-                    if orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d)) {
-                        asks.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            });
-        }
-        held
-    }
-
-    fn say(&mut self, ui: &Ui) {
-        if self.asks.load(Ordering::SeqCst) && !std::mem::replace(&mut self.said, true) {
-            ui.warn(for_device("Your Mac asks to connect your iPad: click **Allow**."));
-        }
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.over.store(true, Ordering::SeqCst);
-    }
-}
-
 /// Whether the device is in DFU mode, looked for beside the countdown.
 struct Watch {
     there: Arc<AtomicBool>,
@@ -217,7 +178,6 @@ impl Drop for Watch {
 fn alone(ui: &Ui, global: &Global, sequence: Sequence) -> Result<()> {
     let steps = by_hand(sequence);
     let watch = Watch::start(global);
-    let mut held = Held::start(global);
     let mut note = None;
     term::forget_typed();
     // The power cord's steps have nothing to start.
@@ -225,7 +185,6 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence) -> Result<()> {
     loop {
         ui.step(TITLE_TEXT, |room| list(&steps, (!waits).then_some(0), 0., note, room));
         while !watch.there() {
-            held.say(ui);
             match ui.key(Duration::from_millis(100)) {
                 Key::Enter if !waits => break,
                 Key::Leave => {
@@ -240,7 +199,6 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence) -> Result<()> {
             let last = i + 1 == steps.len();
             let time = if last { LATE } else { Duration::from_secs(row.secs.into()) };
             while !watch.there() && since.elapsed() < time {
-                held.say(ui);
                 let done = if last { 0. } else { since.elapsed().as_secs_f32() / time.as_secs_f32() };
                 ui.step(TITLE_TEXT, |room| list(&steps, Some(i), done, None, room));
                 if ui.key(Duration::from_millis(50)) == Key::Leave {
@@ -266,7 +224,6 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
         let _ = handle.events.send(event);
     };
     const RESTARTING: &str = "Restarting into recovery";
-    let mut held = Held::start(global);
     let mut run: Option<(Run, Instant)> = None;
     let mut buttons = true;
     // Said once: a locked device, one only the person restarts.
@@ -278,7 +235,6 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     // would start the countdown.
     let mut last = None;
     loop {
-        held.say(ui);
         if let Some((run, since)) = &run {
             ui.step(TITLE_TEXT, |room| guided_list(run, since.elapsed().as_secs_f32(), room));
             match ui.key(Duration::ZERO) {

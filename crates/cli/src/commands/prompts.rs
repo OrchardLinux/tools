@@ -168,6 +168,18 @@ struct Screen {
 }
 
 impl Screen {
+    /// A warning above the live line, which stays.
+    fn warn(&mut self, text: &str) {
+        shown(&text.replace("**", ""));
+        let room = self.room().saturating_sub(3);
+        let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
+        let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
+        let live = self.live.take();
+        self.settle(&block);
+        self.live = live;
+        self.tick();
+    }
+
     /// The columns a row may take.
     fn room(&self) -> usize {
         self.term.room().unwrap_or(79)
@@ -470,15 +482,33 @@ impl Ui {
     /// Something to know, a paragraph a line; `**words**` are bold. What
     /// goes on goes on below it.
     pub fn warn(&self, text: &str) {
-        let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
-        shown(&text.replace("**", ""));
-        let room = screen.room().saturating_sub(3);
-        let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
-        let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
-        let live = screen.live.take();
-        screen.settle(&block);
-        screen.live = live;
-        screen.tick();
+        match self.screen() {
+            Some(mut screen) => screen.warn(text),
+            None => self.plain(&text.replace("**", "")),
+        }
+    }
+
+    /// Says to click Allow when macOS asks to connect the device: it holds
+    /// back each mode it hasn't seen until then, up to four on the way into
+    /// the ramdisk. Said once, for as long as the result is kept.
+    pub fn say_allow(&self, selector: orchard_device::select::Selector) -> Allow {
+        let over = Arc::new(AtomicBool::new(false));
+        if let (true, Some(screen)) = (cfg!(target_os = "macos"), self.screen.clone()) {
+            let (over, ended) = (over.clone(), self.ended.clone());
+            std::thread::spawn(move || loop {
+                let asks = orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d));
+                let mut screen = lock(&screen);
+                if over.load(Ordering::SeqCst) || ended.load(Ordering::SeqCst) {
+                    return;
+                }
+                if asks {
+                    return screen.warn(orchard_flow::for_device("If your Mac asks to connect your iPad, click **Allow** each time."));
+                }
+                drop(screen);
+                std::thread::sleep(Duration::from_millis(500));
+            });
+        }
+        Allow(over)
     }
 
     /// The run's last line.
@@ -610,6 +640,15 @@ impl Ui {
     /// The next key at a step, waited for at most this long.
     pub fn key(&self, wait: Duration) -> Key {
         self.screen().map_or(Key::Nothing, |mut screen| screen.key(wait))
+    }
+}
+
+/// The watch for macOS's question ([`Ui::say_allow`]); ends when dropped.
+pub struct Allow(Arc<AtomicBool>);
+
+impl Drop for Allow {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
