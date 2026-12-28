@@ -44,7 +44,7 @@ pub struct Given {
 }
 
 pub fn run(global: &Global, args: &InstallArgs, given: &Given) -> ExitCode {
-    let ui = Ui::logged("orchard install", false, args.log.as_deref());
+    let ui = Ui::logged("orchard install", false, args.log.as_deref()).with(args.yes, args.wait);
     resize::end_on_interrupt();
     match steps(&ui, global, args, given) {
         Ok(()) => ExitCode::SUCCESS,
@@ -143,6 +143,28 @@ enum Next {
     Erase(Vec<String>),
 }
 
+/// What of the storage was agreed on before the install system read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Agreed {
+    /// Nothing: asked there.
+    No,
+    /// Beside the device's own system, where that erases nothing.
+    Beside,
+    /// This place, and what it erases.
+    As(Place),
+}
+
+impl Agreed {
+    /// Whether `place`, as the install system read it, is what was agreed.
+    fn holds(&self, place: &Place) -> bool {
+        match self {
+            Agreed::No => false,
+            Agreed::Beside => place.erased().is_empty(),
+            Agreed::As(then) => same(&then.erased(), &place.erased()) && then.now.abs_diff(place.now) <= 1 && then.bytes.abs_diff(place.bytes) <= 1_000_000_000,
+        }
+    }
+}
+
 /// The whole run.
 fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<()> {
     if args.demo.is_some() && !cfg!(debug_assertions) {
@@ -185,12 +207,17 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
         ssh: if args.ssh { Some(true) } else if args.no_ssh { Some(false) } else { None },
     };
     let mut account: Option<Account> = None;
-    // The room was made by this run: nothing is left to ask.
-    let mut made_room = false;
     let mut first_try = true;
     let mut way = Way::Asked;
     let asks_room = args.split.is_some() || args.access_route().is_some();
-    let mut next = if asks_room && unit.apple() && !unit.arm() && !unit.installing { Next::Room } else { Next::Install };
+    let ours = unit.apple() && !unit.arm() && !unit.installing && args.disk.is_none();
+    let (mut next, mut agreed) = match () {
+        _ if ours && asks_room => (Next::Room, Agreed::No),
+        _ if args.no_split => (Next::Install, Agreed::Beside),
+        // The storage is settled before the first way into DFU mode.
+        _ if ours && !args.yes => before(ui, &unit, args, (&release.name, space))?,
+        _ => (Next::Install, Agreed::No),
+    };
     loop {
         if next == Next::Room {
             let (made, restarts) = make_room(ui, &mut unit, &start, (&release.name, space), way)?;
@@ -199,7 +226,9 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
                 _ => Next::Install,
             };
             unit.installing = false;
-            (made_room, way) = (next == Next::Install, if restarts { Way::Restarting } else { Way::Asked });
+            // The room was made by this run: nothing is left to ask.
+            agreed = if next == Next::Install { Agreed::Beside } else { Agreed::No };
+            way = if restarts { Way::Restarting } else { Way::Asked };
         }
         match args.demo {
             _ if unit.installing || unit.enters => {}
@@ -251,7 +280,7 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
         };
         let mut approved = None;
         if let Some(layout) = layout {
-            approved = Some(match placed(ui, &unit, args, &mut round, &layout, (&release.name, space), made_room, &next)? {
+            approved = Some(match placed(ui, &unit, args, &mut round, &layout, (&release.name, space), &agreed, &next)? {
                 Some(layout) => layout,
                 None => {
                     drop(round);
@@ -266,11 +295,97 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
     }
 }
 
+/// Where the system goes, asked before the device leaves its system, so that
+/// making room or erasing comes first: on the real storage where a Linux of
+/// ours runs and lists it, else by what the person wants. The install system
+/// reads the storage again before anything is written.
+fn before(ui: &Ui, unit: &Unit, args: &InstallArgs, (name, space): (&str, Space)) -> Result<(Next, Agreed)> {
+    let device = unit.device.as_ref();
+    let resizable = device.is_none_or(|device| args.demo.is_some() || !resize::route_choices(device).is_empty());
+    let erasable = device.is_some_and(orchard_flow::rules::whole_ipad);
+    if !resizable && !erasable {
+        return Ok((Next::Install, Agreed::No));
+    }
+    ui.now("Reading the storage");
+    if let Some(layout) = listed(unit, args) {
+        if let Some(place) = Place::of(&layout, &unit.os, name).filter(|_| layout.goes_in(&space)) {
+            let place = Place { resizable, erasable, ..place };
+            loop {
+                return Ok(match ui.place(&place) {
+                    Placed::Install => (Next::Install, Agreed::As(place)),
+                    Placed::Resize => (Next::Room, Agreed::No),
+                    Placed::Leave => return Err(left()),
+                    Placed::Erase => {
+                        let things = all_of(&layout, &unit.os);
+                        if !ui.erases_all(&things, &erase_notes(unit)) {
+                            continue;
+                        }
+                        (Next::Erase(things), Agreed::No)
+                    }
+                });
+            }
+        }
+    }
+    let (rows, ways) = wishes(&unit.os, seems_free(unit, args), resizable, erasable, space.minimum_gb());
+    loop {
+        return Ok(match ways[ui.choose_or_ask("Storage", &rows, ways.iter().position(|way| *way == Placed::Erase)).ok_or_else(left)?] {
+            Placed::Resize => (Next::Room, Agreed::No),
+            Placed::Erase => {
+                let things = vec![format!("{}, your apps and data", unit.os)];
+                if !ui.erases_all(&things, &erase_notes(unit)) {
+                    continue;
+                }
+                (Next::Erase(things), Agreed::No)
+            }
+            _ => (Next::Install, Agreed::Beside),
+        });
+    }
+}
+
+/// The ways to a place for the system where the storage can't be read yet,
+/// the likely one first: beside the device's own only where room seems to be
+/// there (`free` GB).
+fn wishes(os: &str, free: Option<u32>, resizable: bool, erasable: bool, needs: u32) -> (Vec<(String, String)>, Vec<Placed>) {
+    let free = free.filter(|gb| *gb >= needs);
+    let hint = free.map_or_else(|| "if you made room before".to_owned(), |gb| format!("about {gb} GB seem free"));
+    let beside = ((format!("Install beside {os}"), hint), Placed::Install);
+    let mut ways = Vec::new();
+    if resizable {
+        ways.push(((format!("Resize {os} first"), "your apps and data stay".to_owned()), Placed::Resize));
+    }
+    ways.insert(if free.is_some() { 0 } else { ways.len() }, beside);
+    if erasable {
+        ways.push(((format!("Erase {os}"), "everything on it goes".to_owned()), Placed::Erase));
+    }
+    ways.into_iter().unzip()
+}
+
+/// The storage as a Linux of ours that runs on the device lists it.
+fn listed(unit: &Unit, args: &InstallArgs) -> Option<Layout> {
+    if let Some(case) = args.demo {
+        std::thread::sleep(Duration::from_secs(1));
+        return (case == DemoInstall::Existing).then(orchard_runtime::demo::storage).flatten();
+    }
+    let usb = &unit.found.as_ref().filter(|found| found.usb.mode == Mode::Linux && found.usb.system == Some(System::Installed))?.usb;
+    let store = orchard_cache::store::Store::open(unit.global.cache.as_deref()).ok()?;
+    let one = orchard_device::select::Selector { location: Some(usb.location.clone()), ..Default::default() };
+    orchard_runtime::storage_now::of_linux(store.dir(), &one).inspect_err(|e| orchard_cache::note!("the storage as it runs: {e}")).ok()
+}
+
+/// The GB that seem to be free after iOS while it runs; a hint, no more.
+fn seems_free(unit: &Unit, args: &InstallArgs) -> Option<u32> {
+    if let Some(case) = args.demo {
+        return (!matches!(case, DemoInstall::Shrink | DemoInstall::Erase)).then_some(32);
+    }
+    let found = unit.found.as_ref().filter(|found| found.ios.is_some())?;
+    orchard_runtime::storage_now::free_beside_ios(found.usb.identity.udid.as_deref()?)
+}
+
 /// Where the system goes on the storage the install system read, and the
 /// approval of what that erases: the storage as approved. None: room is made
 /// first.
 #[allow(clippy::too_many_arguments)]
-fn placed(ui: &Ui, unit: &Unit, args: &InstallArgs, round: &mut Round, layout: &Layout, (name, space): (&str, Space), made_room: bool, next: &Next) -> Result<Option<Layout>> {
+fn placed(ui: &Ui, unit: &Unit, args: &InstallArgs, round: &mut Round, layout: &Layout, (name, space): (&str, Space), agreed: &Agreed, next: &Next) -> Result<Option<Layout>> {
     // A disk file, or an empty one: the plan is on the device from an
     // earlier run.
     if args.disk.is_some() || layout.total_gb == 0 {
@@ -300,12 +415,23 @@ fn placed(ui: &Ui, unit: &Unit, args: &InstallArgs, round: &mut Round, layout: &
         if erasable && same(named, &all) {
             return erased(ui, unit, round, (name, space)).map(Some);
         }
-        ui.warn("The storage isn't as it was when you approved it. Nothing was erased yet.");
+        // Gone already, from a run before this one.
+        if layout.ipados_gb > 0 {
+            ui.warn("The storage isn't as it was when you approved it. Nothing was erased yet.");
+        }
+    }
+    if let (Agreed::As(_), Some(place)) = (agreed, &place) {
+        if !agreed.holds(place) {
+            ui.warn("The storage isn't as it was read before. Nothing was erased yet.");
+        }
     }
     loop {
         let placed = match &place {
-            Some(place) if args.yes || ((made_room || args.no_split) && place.erased().is_empty()) => {
-                ui.answered("Storage", &place.answer());
+            Some(place) if args.yes || agreed.holds(place) => {
+                // Said already where it was agreed on.
+                if args.yes || *agreed == Agreed::Beside {
+                    ui.answered("Storage", &place.answer());
+                }
                 Placed::Install
             }
             Some(place) => ui.place(place),
@@ -1037,6 +1163,28 @@ mod tests {
         let stick = Device { whole_device: true, model: Model::FireTvStick, ..device("tank") };
         let galaxy = Device { model: Model::Galaxy, ..device("a3") };
         assert!(enters(&stick, Mode::Brom, true) && enters(&galaxy, Mode::Fastboot, true));
+    }
+
+    #[test]
+    fn a_place_agreed_on_before_is_asked_again_once_it_differs() {
+        let then = Place { now: 32, bytes: 31_000_000_000, others: vec![("Debian".into(), 31, true)], ..Default::default() };
+        let agreed = Agreed::As(then.clone());
+        assert!(agreed.holds(&then) && agreed.holds(&Place { now: 33, bytes: 30_500_000_000, ..then.clone() }));
+        assert!(!agreed.holds(&Place { others: vec![("Fedora".into(), 31, true)], ..then.clone() }));
+        assert!(!agreed.holds(&Place { bytes: 20_000_000_000, ..then.clone() }) && !agreed.holds(&Place { now: 40, ..then.clone() }));
+        // Beside means that nothing goes.
+        assert!(!Agreed::Beside.holds(&then) && !Agreed::No.holds(&then));
+        assert!(Agreed::Beside.holds(&Place { others: vec![("Debian".into(), 31, false)], ..then }));
+    }
+
+    #[test]
+    fn the_likely_way_comes_first() {
+        let order = |free, resizable, erasable| wishes("iOS", free, resizable, erasable, 3).1;
+        assert_eq!(order(None, true, true), [Placed::Resize, Placed::Install, Placed::Erase]);
+        assert_eq!(order(Some(32), true, true), [Placed::Install, Placed::Resize, Placed::Erase]);
+        // Too little counts as none, and what doesn't work isn't offered.
+        assert_eq!(order(Some(1), true, false), [Placed::Resize, Placed::Install]);
+        assert_eq!(order(None, false, true), [Placed::Install, Placed::Erase]);
     }
 
     #[test]

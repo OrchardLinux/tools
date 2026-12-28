@@ -8,27 +8,41 @@ installs a distribution on the connected iPad or iPhone. It is the flow of
 Orchard's window (`orchard app`) on a terminal: it shows the same steps, asks the same
 questions, and takes an option where a script cannot answer.
 
-At a terminal the run goes step by step: the device, the system (where none
-is named; one the device can't run says why), DFU mode, the account, which
-is typed while the device starts, and the storage. The storage step shows
-the whole disk: iPadOS, the boot partition, the new system and every other
-system, each with whether it stays, is new or will be erased. Only what is
-really replaced is erased, after typing `erase`. The system is downloaded
-while you put the device into DFU mode. `r` at the storage, or
-"Resize iPadOS" where there is no room, resizes with the code of
-[`orchard resize`](resize.md) from the ramdisk; the device goes into DFU mode
-once more for that, and once more for the install.
+At a terminal every run goes step by step, on every device: the device, the
+system (where none is named; one the device can't run says why), the
+storage, DFU mode, the account, which is typed while the device starts, and
+the install. An option answers its question before it is asked. The sections
+below say what each step does; a run without a terminal and one with
+`--json` go the same way and ask nothing.
 
-The sections below describe the other way through, which these use: a run
-without a terminal, `--json`, `--yes`, `--split`, `--access` (and its short
-forms), `--remove-snapshot`, `--disk`, the Apple ID options, the
-[32-bit boards](#the-32-bit-boards) and the devices that aren't Apple's. The
-sources, options and exit statuses are the same for both.
+The storage comes before DFU mode, so making room takes two rounds into DFU
+mode (the resize, then the install) and erasing iPadOS one:
+
+- **Install beside iPadOS**: into the space after it. Nothing is erased
+  without another question.
+- **Resize iPadOS first**: with the code of [`orchard resize`](resize.md)
+  from the ramdisk, or with an app where the ramdisk doesn't start
+  ([The helper that resizes](#the-helper-that-resizes)). The run goes on with
+  the install by itself.
+- **Erase iPadOS**: the system gets the whole storage
+  ([Erasing iPadOS](#erasing-ipados)).
+
+A device that runs an Orchard system lists its partitions over SSH, and the
+step shows the whole disk at once: iPadOS, the boot partition, the new system
+and every other system, each with whether it stays, is new or will be erased.
+iPadOS doesn't say how the disk is split; where this computer is trusted and
+iPadOS gives a smaller total than the device has, the step says how much
+seems to be free. What counts is the disk as the install system reads it:
+it is compared with what you approved, and where it differs you are asked
+again. Only what is really replaced is erased, after typing `erase`. The
+system is downloaded while you put the device into DFU mode.
 
 In a development build `--demo` goes through the steps with a pretend device
 and touches nothing on USB: `--demo=fresh` (the default), `--demo=existing`
 (a running Debian that is replaced), `--demo=several` (two systems, one
-stays), `--demo=shrink` (no room) or `--demo=retry` (the first start fails).
+stays), `--demo=shrink` (no room), `--demo=erase` (no room, iPadOS is erased),
+`--demo=retry` (the first start fails), `--demo=phone32` (an iPhone 5, from
+its own iOS) or `--demo=firetv` (a Fire TV Stick).
 
 What it prints fits the terminal's width, as it is at that moment (`COLUMNS`
 where it is set, else the terminal's own): long lines are wrapped between
@@ -83,8 +97,9 @@ the release. Each file is checked before it is used.
 3. **DFU mode.** To start the install system, the device goes into DFU
    mode: put it there with its buttons, or press Enter and orchard restarts
    it into recovery mode and guides it from there ([DFU mode](#dfu-mode)).
-4. **Erasing.** Partitions after iPadOS are erased. They are listed, and the
-   run goes on after a typed `yes`, or with `--yes`.
+4. **Erasing.** The system that is replaced is erased, and no other. A
+   resize erases every partition after iPadOS. What goes is listed, and the
+   run goes on after a typed `erase`, or with `--yes`.
 5. **The account.** The user's password (8 characters or more) and the lock
    screen PIN (6 digits) are asked twice each, or read from
    `--password-file FILE` and `--pin-file FILE` (`-`: the next line of
@@ -96,6 +111,21 @@ the release. Each file is checked before it is used.
 
 A storage that is not split, with no `--split`, ends the run with exit
 status 5 and says so.
+
+## Erasing iPadOS
+
+Where a device starts by the ibss route, its own system can be erased for
+the new one, at a terminal: "Erase iPadOS" at the storage, also when there is
+no room beside it. Every 64-bit device the installer starts that way offers
+it; the 32-bit boards don't. `--yes` never answers it.
+
+- iPadOS, your apps and your data go, and every other partition. Back up
+  first. To get iPadOS back, restore the device with Finder or Apple Devices.
+- After a restart the device comes up in recovery mode; `orchard launch`
+  starts the system from there.
+- Touch ID on an A8 to A10 device with a home button needs that device's own
+  calibration (`FSCl.bin`). Save it first: only restoring iPadOS brings it
+  back (orchard's `docs/remove-ios.md`).
 
 ## Into a disk file
 

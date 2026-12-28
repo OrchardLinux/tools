@@ -417,7 +417,7 @@ impl Screen {
 
     /// The systems or the like of a step: `rows` are a name, a hint and why
     /// it can't be taken. None: Esc.
-    fn list(&mut self, title: &str, rows: &[(String, String, Option<String>)]) -> Option<usize> {
+    fn list(&mut self, title: &str, rows: &[(String, String, Option<String>)], open_end: Option<usize>) -> Option<usize> {
         /// Rows shown at once; a longer list moves under the mark.
         const SHOWN: usize = 12;
         let can = |i: &usize| rows[*i].2.is_none();
@@ -446,7 +446,9 @@ impl Screen {
                 Key::Up => on = (0..on).rev().find(can).unwrap_or(on),
                 Key::Down => on = (on + 1..rows.len()).find(can).unwrap_or(on),
                 Key::Enter => {
-                    self.answered(title, &rows[on].0);
+                    if open_end != Some(on) {
+                        self.answered(title, &rows[on].0);
+                    }
                     return Some(on);
                 }
                 Key::Leave => {
@@ -480,9 +482,37 @@ pub struct Ui {
     screen: Option<Arc<Mutex<Screen>>>,
     json: bool,
     ended: Arc<AtomicBool>,
+    given: Given,
+}
+
+/// What the flags of a run say for every step in it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Given {
+    /// --yes: what has a recommended answer takes it.
+    pub yes: bool,
+    /// --wait: how long the person is waited for at a step; None: no limit.
+    pub wait: Option<Duration>,
 }
 
 impl Ui {
+    /// As this one, in a run with these flags.
+    pub fn with(mut self, yes: bool, wait: u64) -> Ui {
+        self.given = Given { yes, wait: (wait > 0).then(|| Duration::from_secs(wait)) };
+        self
+    }
+
+    pub fn yes(&self) -> bool {
+        self.given.yes
+    }
+
+    /// Ends a step the person was waited for too long, by --wait.
+    pub fn waited(&self, since: Instant) -> orchard_cache::Result<()> {
+        match self.given.wait.filter(|limit| since.elapsed() > *limit) {
+            Some(limit) => Err(orchard_cache::Error::new(orchard_cache::Code::NoDevice, format!("the device wasn't there within {}", spoken(limit))).hint("Give --wait more seconds, or leave it out to wait without a limit.")),
+            None => Ok(()),
+        }
+    }
+
     /// Takes the terminal over where a person is at it; `title` is the
     /// command's.
     pub fn start(title: &str, json: bool) -> Ui {
@@ -496,7 +526,7 @@ impl Ui {
                 let usual = orchard_cache::runlog::default_path(title.rsplit(' ').next().unwrap_or(title));
                 Ui::on(Term::new(log.or(usual.as_deref())), title)
             }
-            false => Ui { screen: None, json, ended: Default::default() },
+            false => Ui { screen: None, json, ended: Default::default(), given: Given::default() },
         }
     }
 
@@ -510,7 +540,7 @@ impl Ui {
         let mut screen = Screen { term, live: None, since: Instant::now(), drawn: 0 };
         let intro: Vec<String> = Look.format_intro(&strong(TITLE, title)).lines().map(str::to_owned).collect();
         screen.settle(&intro);
-        let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default() };
+        let ui = Ui { screen: Some(Arc::new(Mutex::new(screen))), json: false, ended: Default::default(), given: Given::default() };
         // The live line turns while a step runs. A question holds the
         // terminal, so nothing is drawn into it.
         let (screen, ended) = (ui.screen.clone().expect("just set"), ui.ended.clone());
@@ -693,7 +723,17 @@ impl Ui {
         let mut screen = self.screen()?;
         screen.settle(&[]);
         term::forget_typed();
-        screen.list(title, rows)
+        screen.list(title, rows, None)
+    }
+
+    /// As [`Ui::choose`], where row `asks` has a question of its own, which
+    /// can lead back here: choosing it leaves nothing behind.
+    pub fn choose_or_ask(&self, title: &str, rows: &[(String, String)], asks: Option<usize>) -> Option<usize> {
+        let mut screen = self.screen()?;
+        screen.settle(&[]);
+        term::forget_typed();
+        let rows: Vec<(String, String, Option<String>)> = rows.iter().map(|(name, hint)| (name.clone(), hint.clone(), None)).collect();
+        screen.list(title, &rows, asks)
     }
 
     /// One of `names`, leaving nothing behind: what comes of it says the
@@ -897,7 +937,7 @@ mod tests {
 
     #[test]
     fn a_script_is_asked_nothing() {
-        let ui = Ui { screen: None, json: true, ended: Default::default() };
+        let ui = Ui { screen: None, json: true, ended: Default::default(), given: Given::default() };
         assert!(!ui.asks() && ui.choose("Device", &[("iPhone".into(), String::new())]).is_none() && !ui.erases(&["it".into()]) && ui.storage(&Storage::default(), None, |_| false).is_none());
     }
 

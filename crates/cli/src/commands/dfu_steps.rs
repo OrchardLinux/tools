@@ -383,6 +383,10 @@ fn through_recovery(ui: &Ui, device: &Device) -> Result<bool> {
         // Its remote's own steps restart it, and it has no recovery screen.
         Way::Remote => Ok(false),
         Way::Cable => Ok(true),
+        Way::Buttons if ui.yes() => {
+            ui.answered("How to enter DFU mode", "Through recovery");
+            Ok(true)
+        }
         Way::Buttons => {
             let ways = [(format!("Through recovery{}", super::prompts::RECOMMENDED), "guided".to_owned()), ("Buttons only".to_owned(), "by hand".to_owned())];
             ui.choose("How to enter DFU mode", &ways).map(|way| way == 0).ok_or_else(left)
@@ -431,9 +435,14 @@ fn alone(ui: &Ui, global: &Global, sequence: Sequence, demo: bool) -> Result<()>
     term::forget_typed();
     // The power cord's steps have nothing to start.
     let waits = sequence == Sequence::Cable;
+    let began = Instant::now();
     loop {
         ui.step(TITLE_TEXT, |room| list(&steps, (!waits).then_some(0), 0., note, room));
         while !watch.there() {
+            if let Err(e) = ui.waited(began) {
+                ui.step_over(TITLE_TEXT, None);
+                return Err(e);
+            }
             match ui.key(Duration::from_millis(100)) {
                 Key::Enter if !waits => break,
                 Key::Leave => {
@@ -488,7 +497,17 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     // The state answered last: each is answered once, or a second Continue
     // would start the countdown.
     let mut last = None;
+    let began = Instant::now();
     loop {
+        // Not while the buttons are held.
+        if run.as_ref().is_none_or(|(run, _)| matches!(run.phase, Phase::Ready { .. })) {
+            if let Err(e) = ui.waited(began) {
+                if run.is_some() {
+                    ui.step_over(TITLE_TEXT, None);
+                }
+                return Err(e);
+            }
+        }
         if let Some((run, since)) = &run {
             ui.step(TITLE_TEXT, |room| guided_list(run, since.elapsed().as_secs_f32(), room));
             match ui.key(Duration::ZERO) {

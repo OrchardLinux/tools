@@ -428,7 +428,12 @@ impl Round {
             .collect();
         term::forget_typed();
         ui.step(&title, |room| numbered(&steps, room));
+        let began = Instant::now();
         loop {
+            if let Err(e) = ui.waited(began) {
+                ui.step_over(&title, None);
+                return Err(e);
+            }
             if self.step(None, Duration::from_millis(100))? && !self.flow.as_ref().is_some_and(|flow| matches!(flow.state, State::DownloadSteps { .. })) {
                 ui.step_over(&title, Some("Ready"));
                 return self.attend(ui);
@@ -468,7 +473,9 @@ impl Round {
     /// Until the start goes on without the person, or got somewhere.
     pub fn sets_out(&mut self, ui: &Ui) -> Result<()> {
         self.attend(ui)?;
+        let began = Instant::now();
         while !self.goes_on() {
+            ui.waited(began)?;
             self.step(Some(ui), Duration::from_millis(100))?;
         }
         Ok(())

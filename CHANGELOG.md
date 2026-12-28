@@ -13,13 +13,17 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
-- `orchard install` goes step by step in the look of `orchard resize`, on the
-  same steps: the device, the system, DFU mode, the account (typed while the
-  device starts) and the storage, which shows the boot partition, the new
-  system and what stays or is erased. Only the system that is replaced is
-  listed as erased; others stay, as they always did. Where there is no room
-  it resizes from the ramdisk and goes on with the install. Scripts and
-  `--json` are unchanged.
+- `orchard install` goes step by step in the look of `orchard resize`, on
+  every device and with every option: the device, the system, the storage,
+  DFU mode and the account, typed while the device starts. The storage comes
+  first, so making room takes two rounds into DFU mode instead of three. It
+  shows the boot partition, the new system and what stays or is erased.
+  Without a terminal and with `--json` it runs as before.
+- `orchard install` can erase iOS and give the system the whole storage, also
+  where there is no room beside iOS. It takes one round into DFU mode and
+  asks for `erase` after naming what goes.
+- What an install lists as erased is now only what it replaces, in scripts
+  and in the app too. Other systems were listed although they always stayed.
 - `orchard dfu enter` goes step by step in the look of `orchard resize`. From
   a running Linux it asks for the system's password and restarts it into
   recovery mode, where it used to give up; when the system doesn't answer over

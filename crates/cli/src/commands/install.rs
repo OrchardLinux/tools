@@ -5388,10 +5388,6 @@ channels = [{ name = "stable" }]
         .unwrap()
     }
 
-    fn texts(rows: &[Vec<Span>]) -> Vec<String> {
-        rows.iter().map(|row| row.iter().map(|(text, _)| text.as_str()).collect()).collect()
-    }
-
     #[test]
     fn a_system_without_a_32_bit_version_says_so_on_a_32_bit_device() {
         let mut list = listed();

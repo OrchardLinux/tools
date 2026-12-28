@@ -38,6 +38,7 @@ pub mod ssh_config;
 pub mod ssh_keys;
 pub mod timezone;
 pub mod session_log;
+pub mod storage_now;
 pub mod lockdown;
 pub mod overlay;
 pub mod proxy_linux;

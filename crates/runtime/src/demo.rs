@@ -194,6 +194,11 @@ fn env_disk(kind: &str) -> Option<Layout> {
     Some(Layout { total_gb: total, ipados_gb: total - room, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, goes, outside_bytes: gb(room), stays: vec![] })
 }
 
+/// The disk ORCHARD_DEMO_ENV names, as a running Linux lists it.
+pub fn storage() -> Option<Layout> {
+    env_disk(&std::env::var("ORCHARD_DEMO_ENV").ok()?)
+}
+
 /// What the install system reports: empty space after a split, which asked
 /// about erasing by itself; the earlier system where the split was skipped,
 /// so the install asks.
