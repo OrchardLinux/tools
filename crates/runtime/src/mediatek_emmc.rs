@@ -19,7 +19,8 @@
 //! 7. our boot image to `boot`, the install system to `recovery`, each
 //!    behind the fake header;
 //! 8. the root into `userdata` as an install writes it (orchard-write, then
-//!    the finishing program), and MISC cleared; the root gets
+//!    the finishing program, which installs the root's kernel package where
+//!    OrchardLinux/packages publishes one), and MISC cleared; the root gets
 //!    /etc/orchard/android-boot first ([`boot_config`]), so its
 //!    `boot-entries sync` makes the boot image again on the stick (orchard's
 //!    android-boot, with the splash), at the install and on every kernel
@@ -1131,6 +1132,15 @@ pub fn run(
     if let Some(secrets) = secrets {
         job_files.push(("secrets.json".to_owned(), secrets));
     }
+    // The root's own kernel package, as any install's: the system then owns
+    // its kernel through its package manager and gets kernel updates.
+    let kernel = match executor.kernel_package(&device.board)? {
+        Some((pkg, path)) => {
+            job_files.push((pkg.file.clone(), std::fs::read(path)?));
+            Some(pkg)
+        }
+        None => None,
+    };
     let image = json!({"bytes": release.root.bytes, "sha256": release.root.sha256, "expanded_bytes": release.root.expanded_bytes,
                        "map": serde_json::from_slice::<Value>(&map).map_err(|_| Error::new(Code::Format, "the root map is not JSON"))?});
     let layer_json = json!({"path": "/run/orchard/platform.tar.gz", "bytes": platform.layer.bytes, "sha256": platform.layer.sha256, "expanded_bytes": platform.layer.expanded_bytes});
@@ -1147,6 +1157,9 @@ pub fn run(
     // This computer's time zone, as any install's plan has it.
     if let Some(zone) = crate::timezone::here() {
         plan["timezone"] = json!(zone);
+    }
+    if let Some(pkg) = &kernel {
+        plan["kernel_package"] = crate::install::kernel_package_plan(pkg);
     }
     let job = RootJob {
         node: format!("/dev/mmcblk0p{}", root.number),
