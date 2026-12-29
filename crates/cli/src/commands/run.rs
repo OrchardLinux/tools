@@ -824,7 +824,13 @@ fn append_firmware(
                 .iter()
                 .map(|(path, data)| cpio::File { path, data })
                 .collect();
-            let layer = cpio::write(&files)?;
+            // Compressed: iBoot refuses a payload that grew too large.
+            let mut layer = Vec::new();
+            {
+                let mut encoder = flate2::write::GzEncoder::new(&mut layer, flate2::Compression::default());
+                std::io::Write::write_all(&mut encoder, &cpio::write(&files)?)?;
+                encoder.finish()?;
+            }
             store.put(&made, &layer)?;
             layer
         }
@@ -839,7 +845,7 @@ fn append_firmware(
 /// hashes, outputs and steps). FORMAT changes when the way the files are
 /// made does.
 fn firmware_origin(board: &str, recipe: &orchard_boards::catalog::Recipe) -> orchard_cache::store::Key {
-    const FORMAT: u32 = 1;
+    const FORMAT: u32 = 3;
     let recipe = orchard_build::json::sha256(format!("{recipe:?}").as_bytes());
     orchard_cache::store::Key::Origin(format!("peripheral firmware {FORMAT}, board {board}, recipe {recipe}"))
 }
