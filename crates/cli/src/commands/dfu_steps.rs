@@ -173,6 +173,18 @@ fn go_there(ui: &Ui, global: &Global) -> Result<()> {
             };
         }
     }
+    // Which device it is takes a moment to ask. The flow's own watch hears it
+    // a look or two later, which held the question back for most of a second.
+    let known = running.then(|| Catalog::open(&global.data_dir().ok()?).ok()).flatten().and_then(|catalog| super::device_step::known(global, &catalog));
+    if let Some(device) = known {
+        orchard_flow::set_device_model(device.model);
+        if !through_recovery(ui, &device)? {
+            return alone(ui, global, device.sequence, false);
+        }
+        ui.say_restore();
+        ui.now(RESTARTING);
+        return guided(ui, global, false, false);
+    }
     guided(ui, global, running, false)
 }
 

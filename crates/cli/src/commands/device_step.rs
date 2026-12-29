@@ -97,6 +97,14 @@ fn devices(global: &Global, catalog: &Catalog) -> Vec<Found> {
         .collect()
 }
 
+/// The one device `global` names, where it says which it is and Linux
+/// supports it.
+pub fn known(global: &Global, catalog: &Catalog) -> Option<orchard_flow::Device> {
+    let mut found = devices(global, catalog);
+    let only = if found.len() == 1 { found.remove(0) } else { return None };
+    only.device.filter(|device| device.support != orchard_flow::Support::Unsupported)
+}
+
 /// The device to work on: the only one there, or the person's choice. With
 /// none connected a person is asked for one, and a script waits `wait` seconds.
 pub fn choose_device(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui) -> Result<Found> {
