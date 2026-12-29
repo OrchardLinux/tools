@@ -13,6 +13,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- `orchard devices` shows the ECID and board of an iPhone or iPad that has
+  just been unlocked after a restart. It gave the device 0.3 seconds to
+  answer and showed a dash after that; now it waits until the device
+  answers, and says "still starting" if that takes longer than 5 seconds.
+  `--device` and `--ecid` find such a device too.
 - Run logs and the logs of the tools Orchard runs no longer contain your
   Apple ID, its password or the code Apple sends, nor the password and PIN
   you choose for the installed system or iOS's root password. They are
