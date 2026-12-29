@@ -21,7 +21,7 @@ pub struct Cli {
 }
 
 /// Options every command takes.
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Global {
     /// Print one JSON document instead of text
     #[arg(long, global = true)]
@@ -54,7 +54,7 @@ pub struct ReachArgs {
 
 /// Which device to work on. Every command uses these same flags, and
 /// chooses its device with [`Global::selector`].
-#[derive(Args, Default)]
+#[derive(Args, Default, Clone)]
 pub struct DeviceArgs {
     /// Only devices of this board, as `orchard devices` names them (e.g.
     /// j71b, tank); for build, run and install also the board to build for

@@ -146,16 +146,17 @@ fn ipados_layout() -> Layout {
             }),
             outside: Vec::new(),
             outside_bytes: 0,
+            stays: vec![],
         };
     }
     // ORCHARD_DEMO_SMALL=1: the 16 GB iPad of the design (8.3, 8.20), 14 GB used.
     if std::env::var_os("ORCHARD_DEMO_SMALL").is_some() {
-        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
     }
     if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0 };
+        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0, stays: vec![] };
     }
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
 }
 
 /// What the install system reports: empty space after a split, which asked
@@ -170,6 +171,7 @@ fn env_layout(omarchy_gb: u32) -> Layout {
         snapshot: None,
         outside: if SPLIT.load(std::sync::atomic::Ordering::Relaxed) { Vec::new() } else { earlier_system(omarchy_gb) },
         outside_bytes: 0,
+        stays: vec![],
     }
 }
 
@@ -235,9 +237,9 @@ fn demo_systems() -> Vec<crate::distributions::Distribution> {
 }
 
 /// Runs the flow against the script until the receiver closes.
-/// `wait_for_start`: the command line's demo asks for Enter before each
+/// `given`: the run's options; wait_for_start (the command line's) asks for Enter before each
 /// restart into recovery mode, as its real runs do.
-pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
+pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow::Options, mut observer: impl Observer, input: Receiver<Event>, _events: Sender<Event>) {
     // Events due at a time, in order.
     let mut due: Vec<(Instant, Event)> = Vec::new();
     let at = |secs: f32| Instant::now() + Duration::from_secs_f32(secs);
@@ -245,7 +247,8 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
     // The terminal's system, as the driver gives it.
     let named = system.as_deref().filter(|_| !one_app).and_then(|id| crate::distributions::find(&systems, id)).map(|d| vec![d.system.clone()]).unwrap_or_default();
     let mut flow = Flow { one_app, only_system: system, systems: named, download_boards: download_boards(), ..Flow::new() };
-    flow.options.wait_for_start = wait_for_start;
+    flow.options.wait_for_start = given.wait_for_start;
+    flow.options.stop_in_dfu = given.stop_in_dfu;
     let mut omarchy_gb = 32;
     // The opening: plugged in running iPadOS.
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
@@ -405,7 +408,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
                 Effect::BootInstallEnv(_) if firetv() => {
                     due.push((at(1.5), Event::Detached { id: stick().id }));
                     due.push((at(15.), attached(UsbMode::Install)));
-                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
                     due.push((at(17.), Event::EnvReady { layout }));
                 }
                 Effect::BootInstallEnv(_) => {
@@ -418,7 +421,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, wait_for_start: bool
                     // iPadOS erased (8.21): the whole disk is room.
                     let layout = if next.whole_ipad {
                         let total = ipados_layout().total_gb;
-                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
                     } else {
                         env_layout(*omarchy_gb)
                     };

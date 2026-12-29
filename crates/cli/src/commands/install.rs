@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 /// Outcomes, as the exit status.
 #[derive(Clone, Copy)]
-enum Exit {
+pub(super) enum Exit {
     Done = 0,
     Usage = 2,
     NoDevice = 3,
@@ -1488,7 +1488,7 @@ fn phase_name(phase: &Phase) -> &'static str {
 /// recovery_screen::note): the last attempt came back in recovery mode, the
 /// device is restarting after one that didn't work, or why the installer
 /// couldn't reach it (muted).
-fn recovery_note(run: &Run) -> Option<Span> {
+pub(super) fn recovery_note(run: &Run) -> Option<Span> {
     let cable = run.way() == recovery::Way::Cable;
     if run.phase == Phase::Waiting {
         let said = if cable {
@@ -1724,7 +1724,7 @@ impl Observer for Relay {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
+pub(super) fn start(app: App, global: &Global, index: Option<String>, system: Option<(String, Option<orchard_flow::Channel>)>, boot: Option<&str>, busy_cpu: bool, m1n1: Option<&Path>, platform: Option<Platform>, install_tools: Option<(bool, Receipt)>, disk: Option<DiskFile>, demo: bool, flow_options: orchard_flow::Options) -> Result<(driver::Handle, Receiver<Flow>), String> {
     let (tx, rx) = mpsc::channel();
     if busy_cpu {
         orchard_runtime::flags::set_busy_cpu();
@@ -1822,7 +1822,7 @@ fn wait_for_ios(rx: &Receiver<Flow>, id: &orchard_flow::DeviceId, limit: Option<
 /// An asset that failed for good (after the runtime's own retries), if any:
 /// the words the windows say for it, the error itself, and how to end. Only
 /// a network failure is a download problem.
-fn failed_asset(flow: &Flow) -> Option<(String, String, Exit, &'static str)> {
+pub(super) fn failed_asset(flow: &Flow) -> Option<(String, String, Exit, &'static str)> {
     let (asset, cause, why) = flow.assets.failed()?;
     let (title, text) = cause.copy(&asset.what());
     let (exit, code) = match cause {
@@ -4870,7 +4870,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
 /// the device, where it waits in m1n1's proxy or in iBoot's recovery mode,
 /// back to iOS, and says so. None where it is somewhere else (iOS already,
 /// or a mode only the buttons leave).
-fn back_to_ios(global: &Global, ecid: &str) -> Option<&'static str> {
+pub(super) fn back_to_ios(global: &Global, ecid: &str) -> Option<&'static str> {
     use orchard_usb::Mode;
     let listed = orchard_usb::list().ok()?;
     let mut selector = global.selector(None);
@@ -5648,7 +5648,7 @@ channels = [{ name = "stable" }]
         use orchard_flow::assets::{Asset, AssetState};
         let device = run(Sequence::HomePower, Phase::ready()).device;
         let installing = |percent, streamed| State::Installing { device: device.clone(), percent, link: Link::Up, streamed, step: None };
-        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let layout = Layout { total_gb: 128, ipados_gb: 58, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] };
         let account = |env| State::CreateAccount { device: device.clone(), account: Default::default(), env, erase_approved: false, slow: false };
         let mut flow = Flow::new();
         for asset in [Asset::Palera1n, Asset::Chain, Asset::RootImage, Asset::PlatformLayer, Asset::Firmware, Asset::KernelPackage] {
@@ -5927,7 +5927,7 @@ channels = [{ name = "stable" }]
     /// earlier Debian after it.
     fn split_layout() -> Layout {
         let part = |name: &str, filesystem: &str, gb| orchard_flow::Partition { name: name.into(), filesystem: filesystem.into(), gb };
-        Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], outside_bytes: 0 }
+        Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 54, ipados_floor_gb: 0, snapshot: None, outside: vec![part("boot", "Not inspected", 1), part("debian", "Not inspected", 63)], outside_bytes: 0, stays: vec![] }
     }
 
     /// The long lines of that run, which the terminal broke mid-word
@@ -6350,7 +6350,7 @@ channels = [{ name = "stable" }]
             let screen = Screen::default();
             let mut out = Out { term: Term::wide(Box::new(screen.clone()), columns), json: false };
             say(&mut out);
-            screen.take().replace("\r\x1b[2K", "\n")
+            screen.take().replace("\r\x1b[2K", "\n").replace("\x1b[K", "").replace('\r', "\n")
         };
         for columns in [80, 60, 40] {
             let text = said(Some(columns));
@@ -6370,7 +6370,7 @@ channels = [{ name = "stable" }]
 
     #[test]
     fn the_layout_bars_fill_their_width() {
-        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let layout = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] };
         let width = |row: Vec<Span>| row.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
         assert_eq!(width(layout_bar(&layout, 128, None, 40)), 40);
         assert_eq!(width(layout_bar(&layout, 58, Some(70), 40)), 40);

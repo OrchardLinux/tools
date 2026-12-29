@@ -431,6 +431,8 @@ fn ask_setup(known: &[Check], names: &[String]) -> ! {
     }
     let answer = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok().and_then(|mut tty| {
         use std::io::{BufRead, Write};
+        // SAFETY: drops what was typed at the terminal before the question.
+        unsafe { libc::tcflush(std::os::fd::AsRawFd::as_raw_fd(&tty), libc::TCIFLUSH) };
         write!(tty, "Install it now with: {line}  [Y/n] ").ok()?;
         tty.flush().ok()?;
         let mut reply = String::new();
@@ -460,6 +462,8 @@ fn ask_usbipd(check: &Check) {
     let _ = writeln!(std::io::stderr(), "usbipd is missing: needed for {}.", check.needed_for);
     let answer = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok().and_then(|mut tty| {
         use std::io::{BufRead, Write};
+        // SAFETY: drops what was typed at the terminal before the question.
+        unsafe { libc::tcflush(std::os::fd::AsRawFd::as_raw_fd(&tty), libc::TCIFLUSH) };
         write!(tty, "Install it now with: {line}  [Y/n] ").ok()?;
         tty.flush().ok()?;
         let mut reply = String::new();

@@ -47,22 +47,22 @@ impl View {
     }
 }
 
-type Rgb = (u8, u8, u8);
-const FG: Rgb = (192, 202, 245);
+pub type Rgb = (u8, u8, u8);
+pub const FG: Rgb = (192, 202, 245);
 const SUB: Rgb = (169, 177, 214);
-const MUTED: Rgb = (86, 95, 137);
-const YELLOW: Rgb = (224, 175, 104);
+pub const MUTED: Rgb = (86, 95, 137);
+pub const YELLOW: Rgb = (224, 175, 104);
 /// iPadOS: what it uses, and the rest of its share.
 const USED: Rgb = (130, 136, 170);
-const SPARE: Rgb = (65, 72, 104);
+pub const SPARE: Rgb = (65, 72, 104);
 /// What is there after iPadOS now, one shade a partition; then free space.
 const THERE: [Rgb; 3] = [(92, 99, 150), (112, 104, 168), (78, 86, 128)];
-const EMPTY: Rgb = (32, 35, 52);
+pub const EMPTY: Rgb = (32, 35, 52);
 /// The new system's share, and the handle.
-const FROM: Rgb = (122, 162, 247);
-const TO: Rgb = (187, 154, 247);
-const HANDLE: Rgb = (255, 255, 255);
-const INDENT: &str = "  ";
+pub const FROM: Rgb = (122, 162, 247);
+pub const TO: Rgb = (187, 154, 247);
+pub const HANDLE: Rgb = (255, 255, 255);
+pub const INDENT: &str = "  ";
 
 /// A line: as the terminal takes it, and as plain text (the run log, and
 /// a terminal without colours).
@@ -74,13 +74,13 @@ pub struct Line {
 
 /// Builds a line from pieces of text with a colour and maybe a background.
 #[derive(Default)]
-struct Pen {
+pub struct Pen {
     painted: String,
     plain: String,
 }
 
 impl Pen {
-    fn text(mut self, text: &str, colour: Rgb) -> Pen {
+    pub fn text(mut self, text: &str, colour: Rgb) -> Pen {
         self.painted += &format!("\x1b[38;2;{};{};{}m{text}\x1b[0m", colour.0, colour.1, colour.2);
         self.plain += text;
         self
@@ -91,7 +91,7 @@ impl Pen {
         self
     }
     /// A cell of a bar: `ch` in `ink` on `paper`; in plain text `stands`.
-    fn cell(mut self, ch: char, ink: Rgb, paper: Option<Rgb>, stands: char) -> Pen {
+    pub fn cell(mut self, ch: char, ink: Rgb, paper: Option<Rgb>, stands: char) -> Pen {
         if let Some(p) = paper {
             self.painted += &format!("\x1b[48;2;{};{};{}m", p.0, p.1, p.2);
         }
@@ -99,12 +99,12 @@ impl Pen {
         self.plain.push(stands);
         self
     }
-    fn done(self) -> Line {
+    pub fn done(self) -> Line {
         Line { painted: self.painted, plain: self.plain }
     }
 }
 
-fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
+pub fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
     let m = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as u8;
     (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
@@ -122,8 +122,8 @@ pub fn step_of(total: u32, width: usize) -> u32 {
 
 /// Where the handle starts, in half cells: centred on the boundary between
 /// the two systems and kept inside the bar.
-fn handle_at(v: &View, os: u32, width: usize) -> usize {
-    let boundary = ((f64::from(os) / f64::from(v.total.max(1))) * (width * 2) as f64).round() as usize;
+pub fn handle_at(total: u32, os: u32, width: usize) -> usize {
+    let boundary = ((f64::from(os) / f64::from(total.max(1))) * (width * 2) as f64).round() as usize;
     boundary.saturating_sub(1).min(width * 2 - 2)
 }
 
@@ -179,8 +179,8 @@ pub fn there(v: &View, room: usize) -> Vec<Line> {
 }
 
 /// The row above (or below) the bar: the handle's end, half a row tall.
-fn handle_row(v: &View, os: u32, width: usize, above: bool) -> Line {
-    let at = handle_at(v, os, width);
+pub fn handle_row(total: u32, os: u32, width: usize, above: bool) -> Line {
+    let at = handle_at(total, os, width);
     let (cell, shifted) = (at / 2, at % 2 == 1);
     let mut pen = Pen::default().text(INDENT, FG);
     for i in 0..width {
@@ -207,7 +207,7 @@ fn split_bar(v: &View, os: u32, width: usize) -> Line {
     let cell = |gb: u32| ((f64::from(gb) / f64::from(v.total.max(1))) * width as f64).round() as usize;
     let used_end = cell(v.os_used).max(1);
     let first = cell(v.os_floor()).min(width);
-    let at = handle_at(v, os, width);
+    let at = handle_at(v.total, os, width);
     let (start, shifted) = (at / 2, at % 2 == 1);
     let mut pen = Pen::default().text(INDENT, FG);
     for i in 0..width {
@@ -236,7 +236,8 @@ fn split_bar(v: &View, os: u32, width: usize) -> Line {
 pub fn chooser(v: &View, gb: u32, typed: &str, note: Option<&str>, room: usize) -> Vec<Line> {
     let width = bar_width(room);
     let os = v.total.saturating_sub(gb);
-    let mut lines = vec![Pen::default().text(INDENT, FG).bold("New split", FG).done(), handle_row(v, os, width, true), split_bar(v, os, width), handle_row(v, os, width, false)];
+    let mut lines = vec![Pen::default().text(INDENT, FG).bold("New split", FG).done()];
+    lines.extend([handle_row(v.total, os, width, true), split_bar(v, os, width), handle_row(v.total, os, width, false)]);
     // The change against now, in a column as wide as its widest value.
     let change = |now: u32, then: u32| match then.cmp(&now) {
         std::cmp::Ordering::Greater => format!("{:>7}", format!("+{} GB", then - now)),
@@ -351,33 +352,47 @@ pub enum Ends {
     Left,
 }
 
-/// What `key` makes of the state, in a bar `width` cells wide.
-pub fn apply(v: &View, at: &Chosen, key: Press, width: usize) -> (Chosen, Option<Ends>) {
+/// The sizes a bar's handle moves between, and what is said at their ends.
+pub struct Range {
+    pub least: u32,
+    pub most: u32,
+    /// Said where a key asks for less, and for more.
+    pub under: Option<String>,
+    pub over: Option<String>,
+    /// Left makes the size larger: it is the part right of the handle.
+    pub grows_left: bool,
+}
+
+/// What `key` makes of a size in `range`, `step` GB a press.
+pub fn turn(range: &Range, at: &Chosen, key: Press, step: u32) -> (Chosen, Option<Ends>) {
     let mut now = Chosen { gb: at.gb, typed: at.typed.clone(), note: None };
-    let step = i64::from(step_of(v.total, width));
-    let between = format!("Between {} and {} GB.", v.least, v.most);
+    let left = if range.grows_left { i64::from(step) } else { -i64::from(step) };
+    let fits = range.least..=range.most;
+    let between = format!("Between {} and {} GB.", range.least, range.most);
+    // Further than any disk: to the end on that side.
+    let end = left.signum() * i64::from(u32::MAX);
     let moved = |by: i64, now: &mut Chosen| {
         now.typed.clear();
         let wanted = i64::from(now.gb) + by;
-        if wanted > i64::from(v.most) {
-            now.note = Some(format!("{} can't go below {} GB: it uses {} GB.", v.os, v.os_floor(), v.os_used));
-        } else if wanted < i64::from(v.least) {
-            now.note = Some(format!("{} needs at least {} GB.", v.name, v.least));
+        if wanted > i64::from(range.most) {
+            now.note = range.over.clone();
+        } else if wanted < i64::from(range.least) {
+            now.note = range.under.clone();
         }
-        now.gb = wanted.clamp(i64::from(v.least), i64::from(v.most)) as u32;
+        now.gb = wanted.clamp(i64::from(range.least), i64::from(range.most)) as u32;
     };
     match key {
-        Press::Left => moved(step, &mut now),
-        Press::Right => moved(-step, &mut now),
-        Press::FarLeft => moved(10 * step, &mut now),
-        Press::FarRight => moved(-10 * step, &mut now),
-        Press::Most => moved(i64::from(v.total), &mut now),
-        Press::Least => moved(-i64::from(v.total), &mut now),
+        Press::Left => moved(left, &mut now),
+        Press::Right => moved(-left, &mut now),
+        Press::FarLeft => moved(10 * left, &mut now),
+        Press::FarRight => moved(-10 * left, &mut now),
+        Press::Most => moved(end, &mut now),
+        Press::Least => moved(-end, &mut now),
         Press::Digit(c) if now.typed.len() < 4 => {
             now.typed.push(c);
             // The bar follows what is typed as far as it is a size that fits.
             match now.typed.parse::<u32>() {
-                Ok(gb) if (v.least..=v.most).contains(&gb) => now.gb = gb,
+                Ok(gb) if fits.contains(&gb) => now.gb = gb,
                 _ => now.note = Some(between),
             }
         }
@@ -386,12 +401,24 @@ pub fn apply(v: &View, at: &Chosen, key: Press, width: usize) -> (Chosen, Option
             now.typed.pop();
         }
         Press::Enter => match now.typed.parse::<u32>() {
-            Ok(gb) if !(v.least..=v.most).contains(&gb) => now.note = Some(between),
+            Ok(gb) if !fits.contains(&gb) => now.note = Some(between),
             _ => return (now.clone(), Some(Ends::Taken(now.gb))),
         },
         Press::Leave => return (now, Some(Ends::Left)),
     }
     (now, None)
+}
+
+/// What `key` makes of the state, in a bar `width` cells wide.
+pub fn apply(v: &View, at: &Chosen, key: Press, width: usize) -> (Chosen, Option<Ends>) {
+    let range = Range {
+        least: v.least,
+        most: v.most,
+        under: Some(format!("{} needs at least {} GB.", v.name, v.least)),
+        over: Some(format!("{} can't go below {} GB: it uses {} GB.", v.os, v.os_floor(), v.os_used)),
+        grows_left: true,
+    };
+    turn(&range, at, key, step_of(v.total, width))
 }
 
 #[cfg(test)]

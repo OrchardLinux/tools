@@ -57,13 +57,34 @@ pub struct RamdiskBoot {
 /// The components as Apple ships them (IM4P), from the cache where they
 /// were fetched before, else from `ipsw` (only the members read).
 pub fn fetch(store: &Store, board: &Board, ipsw: &Ipsw) -> Result<Vec<Vec<u8>>> {
-    fetch_from(store, board, &ipsw.sha256, || Firmware::open_ipsw(ipsw))
+    fetch_from(store, board, &ipsw.sha256, || Firmware::open_ipsw(ipsw), &mut |_, _| {})
 }
 
 /// The same from another firmware, by URL (such as an older iOS's restore
 /// ramdisk and kernel, while the patched iBoot stays the board's).
 pub fn fetch_url(store: &Store, board: &Board, url: &str) -> Result<Vec<Vec<u8>>> {
-    fetch_from(store, board, url, || Firmware::open(url))
+    fetch_url_heard(store, board, url, &mut |_, _| {})
+}
+
+/// As [`fetch_url`]; `heard` gets the bytes in so far and all there are to
+/// download, from 0 on. Nothing where everything is on this computer.
+pub fn fetch_url_heard(store: &Store, board: &Board, url: &str, heard: &mut dyn FnMut(u64, u64)) -> Result<Vec<Vec<u8>>> {
+    fetch_from(store, board, url, || Firmware::open(url), heard)
+}
+
+/// The lines of a download: its size, then each quarter that is in.
+pub fn download_lines<'a>(what: String, say: &'a dyn Fn(&str)) -> impl FnMut(u64, u64) + 'a {
+    let mut quarter = None;
+    move |done, total| {
+        let mb = |bytes: u64| (bytes + 500_000) / 1_000_000;
+        let now = (done * 4).checked_div(total).unwrap_or(4);
+        match quarter {
+            None => say(&format!("Downloading {what} ({} MB), kept on this computer for the next time", mb(total))),
+            Some(before) if now > before => say(&format!("Downloaded {} of {} MB", mb(done), mb(total))),
+            _ => return,
+        }
+        quarter = Some(now);
+    }
 }
 
 fn fetch_from(
@@ -71,7 +92,9 @@ fn fetch_from(
     board: &Board,
     origin: &str,
     open: impl FnOnce() -> Result<Firmware>,
+    heard: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<Vec<u8>>> {
+    let (mut done, mut total) = (0, 0);
     let mut open = Some(open);
     let mut firmware: Option<Firmware> = None;
     let mut paths = None;
@@ -94,6 +117,10 @@ fn fetch_from(
                 .update_identity_for(board.chip, board.board)
                 .map_err(Error::from)
                 .context(origin)?;
+            // What is still missing from here on.
+            let missing = COMPONENTS.iter().skip_while(|(known, _)| *known != name);
+            total = missing.filter_map(|(name, _)| identity.components.get(*name)).filter_map(|path| opened.member_size(path).ok()).sum();
+            heard(0, total);
             paths = Some(identity.components.clone());
             firmware = Some(opened);
         }
@@ -110,7 +137,10 @@ fn fetch_from(
         let bytes = firmware
             .as_mut()
             .expect("opened above")
-            .member(&path, MAX_COMPONENT)
+            .member_heard(&path, MAX_COMPONENT, &mut |more| {
+                done += more;
+                heard(done.min(total), total);
+            })
             .context(&path)?;
         store.put(&key, &bytes)?;
         out.push(bytes);
@@ -340,6 +370,21 @@ fn with_probe_apfs(raw: &[u8], probe: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use orchard_formats::der::{self, IA5_STRING, OCTET_STRING, SEQUENCE};
+
+    #[test]
+    fn a_download_says_its_size_and_each_quarter() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let mut heard = super::download_lines("Apple's restore system".into(), &say);
+        for done in [0, 10, 49, 50, 60, 100, 199, 200] {
+            heard(done * 1_000_000, 200_000_000);
+        }
+        drop(heard);
+        assert_eq!(
+            said.into_inner(),
+            ["Downloading Apple's restore system (200 MB), kept on this computer for the next time", "Downloaded 50 of 200 MB", "Downloaded 100 of 200 MB", "Downloaded 199 of 200 MB", "Downloaded 200 of 200 MB"]
+        );
+    }
 
     fn im4p(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut body = der::write(IA5_STRING, b"IM4P");

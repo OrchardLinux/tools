@@ -4,19 +4,13 @@
 orchard resize
 ```
 
-shrinks iOS or iPadOS on the connected iPad or iPhone to make room for
-Linux, by the access route that fits the device. In a terminal it asks which,
-where several fit:
+changes the size of iOS or iPadOS on the connected iPad or iPhone: smaller, to
+make room after it, or larger again. In a terminal it asks for everything it
+needs, one question at a time: the device where several are connected, the
+access method where several fit, and the size.
 
-```
-How should Resize APFS get access to this iPad 6?
-> Ramdisk (recommended)
-  palera1n
-  Dopamine
-```
-
-On A7 to A10X devices with iOS 12 or later the first is the
-[ramdisk route](#without-starting-ios-ramdisk): the computer does the resize
+On A7 to A10X devices with iOS 12 or later the recommended method is the
+[ramdisk](#without-starting-ios-ramdisk): the computer does the resize
 from Apple's restore system, and no app is put on the device.
 
 By the other routes it gets **Resize APFS** onto the device and running.
@@ -173,25 +167,36 @@ phone, so the command asks, for this route and for `--palera1n` alike. With
 one set before, even once and removed again, it fails, and iOS may stop
 starting and need a restore, which erases it.
 
-1. Connect the device running iOS, unlocked: the command reads which iOS it
-   has, and fetches that version's restore ramdisk and kernel from Apple.
-2. Press Enter when asked: the device restarts into recovery mode. Put it
-   into DFU mode from there (entered by hand from a running iOS, the start
-   is lost more often). Putting it into DFU mode by hand right away works
-   too.
-3. The command shows the storage and asks for the GB for Linux after iOS,
-   on a bar moved with the arrow keys (as the installer does); `--size GB`
-   answers it. It then shrinks iOS and restarts into it.
+1. Connect the device, in iOS or in DFU mode already. The command fetches
+   Apple's newest restore ramdisk and kernel for it, whichever iOS version is
+   installed. Once started, the ramdisk reads the installed version; where it
+   is another, the command names it, with the line that starts that version's
+   own ramdisk instead (`ORCHARD_RAMDISK_VERSION=15.3.1 orchard resize`).
+2. Choose how to enter DFU mode: through recovery mode (recommended; the
+   command restarts the device into it) or with the buttons only. The steps
+   show with a countdown. DFU mode entered at any point of them is taken.
+3. The storage shows as it is: iOS, what it uses, its system snapshot, the
+   partitions after it and the free space. The arrow keys, a typed number or
+   `m` (the smallest) set the size of iOS, and Enter takes it. One more
+   question follows before anything is changed, with a way back to the
+   storage. The command then resizes iOS and restarts the device into it.
 
-The resize removes the Linux partitions after iOS, as the installer's split
-does. Where there are some, the command asks first; `--erase-linux` answers
-that.
+`--size GB` is the space to free after iOS, for a script; `--size 0` gives
+iOS the whole disk.
+
+Every resize erases the partitions after iOS, whatever the size. Where there
+are some, the last question names them, and the word `erase` is typed to go
+on; `--erase-linux` answers that. What Apple keeps at the end of an Apple
+TV's disk stays.
+
+To make iOS larger, the partition table is written first and APFS then takes
+the space, in seconds.
 
 iOS 12 to 14: a restore leaves a snapshot of the system volume, and iOS
 can't shrink past it, even with nearly all of the storage free (an iPhone 6
-Plus with 7 of 128 GB used could give up 2 GB). The command says so and
-offers to remove the snapshot before it asks for the size;
-`--remove-snapshot` answers that. iOS isn't running, so it goes at once,
+Plus with 7 of 128 GB used could give up 2 GB). The storage
+shows the snapshot, and `s` marks it for removal; `--remove-snapshot` does that
+in a script. iOS isn't running, so it goes at once,
 without the restart the app routes need. It takes about half a minute, and
 it can't be brought back. iOS then starts without it. `orchard install
 --ramdisk` offers the same on its split screen.
@@ -200,7 +205,7 @@ The resize is one call to Apple's own resize, and the command shows APFS's
 progress while it runs. It runs on the device by itself: a lost cable or a
 closed terminal doesn't stop it. Run again, the command finds the device
 still in Apple's restore system and goes on there: it shows the resize that
-is running, or asks for the size again. Ctrl-C during the resize asks once
+is running, or the storage again. Ctrl-C during the resize asks once
 more; the second press cancels it: APFS gives the shrink up and puts iOS back
 at the size it had, and the device restarts into iOS.
 The installer does the same. A computer that didn't start it can only

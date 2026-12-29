@@ -171,7 +171,7 @@ pub(crate) fn ask(devices: &[Device]) -> HashMap<String, Told> {
             let socket = std::path::Path::new(usbmux::SOCKET);
             let said = match lockdown::ask(socket, &udid) {
                 Ok(answers) => Some(Told::Ios(answers)),
-                Err(_) if lockdown::in_restore(socket, &udid) => Some(Told::Ramdisk),
+                Err(_) if orchard_runtime::ramdisk_access::is_ramdisk(socket, &udid) => Some(Told::Ramdisk),
                 Err(_) => None,
             };
             let _ = sender.send((udid, said));

@@ -170,6 +170,7 @@ pub(crate) fn approved(yes: bool, loader: Loader, board: &Board, say: &dyn Fn(&s
         )
         .hint("run again with --yes"));
     }
+    super::term::forget_typed();
     eprint!("  Type yes to approve: ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();

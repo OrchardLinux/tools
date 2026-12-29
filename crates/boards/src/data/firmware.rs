@@ -360,6 +360,24 @@ pub struct Firmware {
     keys: BTreeMap<String, PublicKey>,
 }
 
+/// Keeps what is written and says how much came.
+struct Heard<'a> {
+    bytes: Vec<u8>,
+    heard: &'a mut dyn FnMut(u64),
+}
+
+impl std::io::Write for Heard<'_> {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(piece);
+        (self.heard)(piece.len() as u64);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Firmware {
     /// Opens a firmware from an `https://` URL or a local file.
     pub fn open(location: &str) -> Result<Firmware> {
@@ -489,6 +507,22 @@ impl Firmware {
     /// A member of the archive, refusing members larger than `limit`.
     pub fn member(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
         self.archive.read(name, limit)
+    }
+
+    /// The size of an archive member once it is read.
+    pub fn member_size(&self, name: &str) -> Result<u64> {
+        Ok(self.archive.entry(name)?.size)
+    }
+
+    /// As [`Firmware::member`]; `heard` gets the size of each piece as it
+    /// is in.
+    pub fn member_heard(&mut self, name: &str, limit: u64, heard: &mut dyn FnMut(u64)) -> Result<Vec<u8>> {
+        if self.member_size(name)? > limit {
+            return self.archive.read(name, limit);
+        }
+        let mut out = Heard { bytes: Vec::new(), heard };
+        self.archive.copy(name, &mut out)?;
+        Ok(out.bytes)
     }
 
     /// A file inside a disk image, refusing files larger than `limit`.

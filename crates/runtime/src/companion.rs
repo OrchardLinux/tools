@@ -294,9 +294,8 @@ impl StorageLayout {
             runs_from: s.mounted_as_system == Some(true),
             reason: s.reason.clone().filter(|r| !r.trim().is_empty()),
         });
-        let outside = self
-            .split_run()
-            .0
+        let (behind, last) = self.split_run();
+        let outside = behind
             .into_iter()
             .map(|p| Partition {
                 name: p.name.clone(),
@@ -312,6 +311,7 @@ impl StorageLayout {
             snapshot,
             outside,
             outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
+            stays: self.partitions.iter().filter(|p| p.first_lba > last).map(|p| (p.name.clone(), ((p.last_lba - p.first_lba + 1) * self.sector_size).max(0) as u64)).collect(),
         }
     }
 
@@ -340,7 +340,9 @@ impl StorageLayout {
         if bytes < floor {
             return Err(Error::new(Code::InvalidInput, "iPadOS can't give up that much space"));
         }
-        Ok(bytes / self.sector_size * self.sector_size)
+        // Whole APFS blocks, on a disk with smaller sectors too.
+        let unit = self.sector_size.max(4096);
+        Ok(bytes / unit * unit)
     }
 }
 
@@ -618,6 +620,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     // Already split exactly so (only free space after APFS, the
                     // same size, e.g. after an accidental close): nothing to do.
                     if s.layout.split_as(bytes) {
+                        let _ = events.send(Event::SplitUnchanged);
                         let _ = events.send(Event::SplitFinished { ok: true });
                         return Ok(());
                     }
@@ -658,6 +661,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         return Err(changed("iPadOS can no longer shrink to the approved size."));
                     }
                     if s.layout.split_as(bytes) {
+                        let _ = events.send(Event::SplitUnchanged);
                         let _ = events.send(Event::SplitFinished { ok: true });
                         return Ok(());
                     }

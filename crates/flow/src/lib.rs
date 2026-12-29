@@ -287,6 +287,9 @@ pub struct Layout {
     /// The bytes after iPadOS, where they were read off the disk; 0 where
     /// only whole GB are known.
     pub outside_bytes: u64,
+    /// The partitions after that space, which no split touches (tvOS's
+    /// recovery container): name and bytes.
+    pub stays: Vec<(String, u64)>,
 }
 
 impl Layout {
@@ -1105,6 +1108,9 @@ pub enum Event {
     /// It is back.
     CompanionBack,
     SplitFinished { ok: bool },
+    /// The storage was split exactly so already: nothing is resized, and
+    /// SplitFinished follows.
+    SplitUnchanged,
     /// How far the running split's shrink has got (the companion's
     /// operation record, every few seconds).
     SplitProgress(SplitProgress),
@@ -3521,7 +3527,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 S::CreateAccount {
                     device,
                     account: Account::default(),
-                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }),
+                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }),
                     erase_approved: true,
                     slow: false,
                 },

@@ -76,7 +76,7 @@ fn ipad8() -> Device {
 }
 
 fn fresh() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] }
 }
 
 fn split_before() -> Layout {
@@ -91,6 +91,7 @@ fn split_before() -> Layout {
             Partition { name: "omarchy-a".into(), filesystem: "ext4".into(), gb: 63 },
         ],
         outside_bytes: 0,
+        stays: vec![],
     }
 }
 
@@ -879,7 +880,7 @@ fn create_account() -> State {
 }
 
 fn installed_layout() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] }
 }
 
 #[test]
@@ -1543,7 +1544,7 @@ fn an_install_system_found_at_start_continues_by_its_phase() {
 
 #[test]
 fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
-    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
     let (flow, e) = step(App::Installer, with_install_system(), Event::EnvReady { layout: free });
     assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }));
     // Preparing starts once the files it needs are in (they were started
@@ -1553,7 +1554,7 @@ fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
     let (flow, _) = step(App::Installer, flow, Event::Continue);
     assert!(matches!(flow.state, State::Installing { .. }));
     // Too little room: not prepared.
-    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
     let (flow, _) = step(App::Installer, with_install_system(), Event::EnvReady { layout: small });
     assert!(matches!(flow.state, State::NotPrepared { .. }));
 }
@@ -1625,7 +1626,7 @@ fn a_split_that_erases_partitions_is_confirmed_in_a_dialog() {
 // ---- Suggested split and resume ----
 
 fn layout_of(total: u32, used: u32) -> Layout {
-    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
 }
 
 #[test]
@@ -1641,7 +1642,7 @@ fn the_suggested_split_is_half_with_room_for_ipados_and_the_minimum_for_omarchy(
 
 /// A 16 GB iPad whose iPadOS can spare 8 GB, with Omarchy A's release.
 fn sixteen_gb() -> Layout {
-    Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 6, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0 }
+    Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 6, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
 }
 
 #[test]
@@ -1923,7 +1924,7 @@ fn a_device_other_work_holds_is_waited_for_not_unplugged() {
 
 #[test]
 fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
-    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: bytes };
+    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: bytes, stays: vec![] };
     // 9.5 GB reads as 10 GB and is less than the 10 GB a release that declares nothing needs.
     let space = crate::Space::default();
     assert_eq!(layout(0).outside_gb(), 10);
@@ -1934,7 +1935,7 @@ fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
     assert!(layout(9_500_000_000).has_room(&crate::Space::of(Some(6_000_000_000), None)));
     // Where only whole GB are known, they decide.
     assert!(layout(0).has_room(&space));
-    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] };
     assert!(!small.has_room(&space));
 }
 
@@ -2154,6 +2155,7 @@ fn snapshot_layout(removable: bool) -> Layout {
         snapshot: Some(HeldSnapshot { name: "com.apple.os.update-AB".into(), frees_gb: Some(18), removable, runs_from: !removable, reason: None }),
         outside: vec![],
         outside_bytes: 0,
+        stays: vec![],
     }
 }
 
@@ -2162,7 +2164,7 @@ fn a_held_floor_limits_the_split_not_the_used_space() {
     let l = snapshot_layout(true);
     assert_eq!((l.ipados_kept_gb(), l.max_omarchy_gb()), (32, 0));
     // The suggestion leaves iPadOS what it keeps, not only what it uses.
-    let roomy = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 20, ipados_floor_gb: 60, snapshot: None, outside: vec![], outside_bytes: 0 };
+    let roomy = Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 20, ipados_floor_gb: 60, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] };
     assert!(matches!(choose_split(roomy), State::ChooseSplit { omarchy_gb: 58, .. }), "128 - 60 - 10");
     assert_eq!(kind(App::Installer, &choose_split(snapshot_layout(true))), ScreenKind::ChooseSplitNoRoom);
 }
@@ -2205,7 +2207,7 @@ fn a_refused_removal_says_why_in_the_box_and_a_running_snapshot_is_not_removed_d
 #[test]
 fn the_offer_does_not_depend_on_the_room() {
     // Room enough as it is: the snapshot is still offered.
-    let roomy = Layout { total_gb: 64, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 39, snapshot: Some(HeldSnapshot { name: "u".into(), frees_gb: Some(19), removable: true, runs_from: false, reason: None }), outside: vec![], outside_bytes: 0 };
+    let roomy = Layout { total_gb: 64, ipados_gb: 64, ipados_used_gb: 20, ipados_floor_gb: 39, snapshot: Some(HeldSnapshot { name: "u".into(), frees_gb: Some(19), removable: true, runs_from: false, reason: None }), outside: vec![], outside_bytes: 0, stays: vec![] };
     assert_eq!(roomy.max_omarchy_gb(), 23);
     assert_eq!(roomy.snapshot_offer().map(|(_, o)| o), Some(SnapshotOffer::Remove));
     let (title, body) = snapshot_confirm(SnapshotOffer::Remove);
@@ -3278,7 +3280,7 @@ fn a_named_64_bit_only_system_stops_on_a_32_bit_device_before_its_root_is_downlo
 
 /// The 16 GB iPad of the design: iPadOS can't spare 10 GB.
 fn too_small() -> Layout {
-    Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] }
 }
 
 #[test]
@@ -3823,7 +3825,7 @@ fn tank_seen() -> Device {
 
 /// What the install system reads off the stick: an 8 GB eMMC.
 fn emmc() -> Layout {
-    Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] }
 }
 
 /// What the install system reads off a disk file this computer serves: 32 GB, empty.

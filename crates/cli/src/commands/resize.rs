@@ -1,5 +1,8 @@
 //! `resize`: gets Resize APFS, the app that resizes iPadOS, onto the device
 //! and running, by an access route. The person does the rest in the app.
+use super::prompts::{spoken, Ui, LEFT, RECOMMENDED};
+use super::split_bar::Chosen;
+use super::storage::{Marked, Storage};
 use crate::args::Global;
 use crate::output::{self, Output, Report};
 use orchard_boards::catalog::Catalog;
@@ -55,10 +58,12 @@ pub struct Args {
     /// where Xcode has an account (Linux always signs this way)
     #[arg(long, conflicts_with = "team")]
     xtool: bool,
-    /// ramdisk: the GB for Linux after iOS; asked for where not given
+    /// ramdisk: the GB to free after iOS, 0 to give iOS the whole disk;
+    /// asked for where not given
     #[arg(long, value_name = "GB")]
     size: Option<u32>,
-    /// ramdisk: the partitions after iOS (an installed Linux) may be erased
+    /// ramdisk: the partitions after iOS (an installed Linux) may be erased;
+    /// every resize erases them
     #[arg(long)]
     erase_linux: bool,
     /// ramdisk, iOS 12 to 14: remove its system snapshot without asking,
@@ -69,10 +74,6 @@ pub struct Args {
     /// published ones (ramdisk/build.sh), and optionally kpf.bin
     #[arg(long, hide = true, value_name = "DIR")]
     ramdisk_files: Option<std::path::PathBuf>,
-    /// --ramdisk: the installed iOS's build (such as 21H461), where it is
-    /// known and the device can't be asked: saves reading it from the ramdisk
-    #[arg(long, hide = true, value_name = "BUILD")]
-    ios_build: Option<String>,
     /// --ramdisk: a Pongo to use instead of the release's, as `orchard run --pongo`
     #[arg(long, hide = true, value_name = "FILE")]
     pongo: Option<std::path::PathBuf>,
@@ -105,10 +106,6 @@ fn system() -> &'static str {
 
 pub fn run(global: &Global, args: &Args) -> Result<Output> {
     let started = Instant::now();
-    let say = |message: &str| {
-        output::progress(global, &format!("[{:.3}s] {message}", started.elapsed().as_secs_f64()));
-        orchard_cache::runlog::shown("shown", message);
-    };
     let short = [(args.short.palera1n, "palera1n"), (args.short.checkra1n, "checkra1n"), (args.short.dopamine, "dopamine"), (args.short.amethyst, "amethyst"), (args.short.ramdisk, "ramdisk")];
     let named = args.access.as_deref().or(short.into_iter().find_map(|(set, name)| set.then_some(name)));
 
@@ -123,16 +120,36 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
             return Err(Error::new(Code::Unsupported, said));
         }
     }
-    // No route named: the connected device's own, asked for where several fit.
-    let route = match named {
-        Some(route) => route,
-        None => choose_route(&catalog, &global.selector(None), &say)?,
+    let ui = Ui::start("orchard resize", global.json);
+    end_on_interrupt();
+    let guided = || -> Result<Step> {
+        // The routes with an app find their device themselves.
+        if let Some(route) = named.filter(|route| *route != "ramdisk") {
+            return Ok(Step::App(route.to_owned(), global.clone()));
+        }
+        let found = choose_device(global, &catalog, args, &ui)?;
+        let mut only = global.clone();
+        only.device = crate::args::DeviceArgs { location: Some(found.usb.location.clone()), ..Default::default() };
+        match named.map_or_else(|| choose_route(&found, &ui), |_| Ok("ramdisk"))? {
+            "ramdisk" => ramdisk(&only, args, &catalog, &ui, found, started).map(Step::Done),
+            route => Ok(Step::App(route.to_owned(), only)),
+        }
     };
-    if route == "ramdisk" {
-        return ramdisk(global, args, &catalog, &say, started);
-    }
+    let step = guided().inspect_err(|e| ui.failed(e))?;
+    let (route, global) = match step {
+        Step::Done(output) => return Ok(output),
+        Step::App(route, global) => (route, global),
+    };
+    // From here on the route prints its own lines.
+    drop(ui);
+    orchard_cache::runlog::release_stderr();
+    let (route, global) = (route.as_str(), &global);
+    let say = |message: &str| {
+        output::progress(global, message);
+        orchard_cache::runlog::shown("shown", message);
+    };
     // What only the ramdisk route takes.
-    if args.size.is_some() || args.erase_linux || args.ramdisk_files.is_some() || args.ios_build.is_some() || args.pongo.is_some() {
+    if args.size.is_some() || args.erase_linux || args.ramdisk_files.is_some() || args.pongo.is_some() {
         return Err(Error::new(Code::InvalidInput, format!("--size, --erase-linux and the ramdisk's own options go with --ramdisk: by the {route} route the resize is done in the app")));
     }
     let routes = routes::read(&catalog)?;
@@ -173,34 +190,8 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     if route == "amethyst" {
         return amethyst(&executor, &app, args, &global.selector(None), &say, started);
     }
-    // No device in DFU mode yet and one runs iOS: the ramdisk route's own
-    // step. Enter restarts it into recovery mode, from where DFU mode is
-    // entered; DFU mode by hand right away is taken as well. The restart
-    // follows a key press, never by itself.
-    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
-    let running = match listed.iter().any(|d| d.mode == Mode::Dfu) {
-        true => None,
-        false => orchard_runtime::usbmux::devices(socket).ok().and_then(|all| all.into_iter().find(|d| d.usb)).map(|d| d.udid),
-    };
-    let mut recovery = None;
-    let wait = match (running, args.wait) {
-        (Some(udid), 0) if std::io::stdin().is_terminal() => {
-            say("Press Enter to restart it into recovery mode, then put it into DFU mode from there. Or put it into DFU mode now");
-            recovery = Some(enter_recovery_on_enter(udid, socket.to_owned()));
-            600
-        }
-        (Some(_), 0) => {
-            say("Put it into DFU mode now");
-            600
-        }
-        (_, wait) => wait,
-    };
-    let found = super::run::find(global, Duration::from_secs(wait));
-    if let Some((stop, waiting)) = recovery.take() {
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = waiting.join();
-    }
-    let found = found?;
+    // No device in DFU mode yet: the guided way there, as for the ramdisk.
+    let found = into_dfu(global, args.wait, false, &say)?;
     // DFU mode names its board: one whose system takes all of it is refused
     // before the session starts.
     if let Some(said) = orchard_runtime::identify(&catalog, &found).and_then(|seen| whole_device_refusal(std::slice::from_ref(&seen.device), system())) {
@@ -218,7 +209,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     }
     // palera1n on the A11: the same condition as the ramdisk route's.
     if route == "palera1n" && chip.soc == "t8015" {
-        a11_passcode_question(None)?;
+        a11_passcode_question(None, &Ui::start("orchard resize", global.json))?;
     }
     say(&format!("{} at {}", seen.device.name, session.device().location));
     // From here on the lines name the device's own system (iOS on an iPhone).
@@ -228,7 +219,7 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
         say(orchard_flow::for_device("Starting iPadOS with Resize APFS"));
         orchard_runtime::chain::boot_ipados_with(&executor, &mut session, overlay)?;
         session.wait_for(Mode::Normal, Duration::from_secs(args.timeout))?;
-        return Ok(Started { board: board.name, route: route.to_owned(), version: app.version, seconds: started.elapsed().as_secs_f64(), removed: false }.into());
+        return Ok(Started { board: board.name, route: route.to_owned(), version: app.version, seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: false, said: false }.into());
     }
     // checkra1n: the session holds the device while checkra1n and iOS run;
     // the app is there until the person says they are done.
@@ -269,38 +260,158 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     };
     orchard_runtime::access_checkra1n::run(&executor, &chip.soc, older, &say, &mut done)?;
     drop(session);
-    Ok(Started { board: board.name, route: route.to_owned(), version: app.version, seconds: started.elapsed().as_secs_f64(), removed: true }.into())
+    Ok(Started { board: board.name, route: route.to_owned(), version: app.version, seconds: started.elapsed().as_secs_f64(), removed: true, unchanged: false, said: false }.into())
 }
 
-/// The device a resize with no route named works on, as far as it tells:
-/// one running iOS (with its version and whether a passcode is set), or in
-/// DFU or recovery mode (its iOS is not known). Where several are
-/// connected, the one the device flags name or the person chooses
-/// (`Selector::choose`, as every command does); None with none connected.
-fn connected(catalog: &Catalog, selector: &Selector) -> Result<Option<orchard_flow::Device>> {
-    use orchard_device::select::Choice;
+/// How a run goes on once the device and the access method are chosen.
+enum Step {
+    Done(Output),
+    /// The named route puts an app on the device, with the global flags
+    /// kept to that device.
+    App(String, Global),
+}
+
+/// A device a resize can work on.
+struct Found {
+    usb: orchard_usb::Device,
+    /// None where nothing says which device it is: an iPhone that runs iOS
+    /// but doesn't answer this computer tells it in DFU mode.
+    device: Option<orchard_flow::Device>,
+    /// What iOS said, where it runs.
+    ios: Option<orchard_runtime::lockdown::Answers>,
+    /// Our ramdisk runs on it, from an earlier run.
+    ramdisk: Option<orchard_runtime::ramdisk_access::Status>,
+}
+
+impl Found {
+    fn name(&self) -> String {
+        self.device.as_ref().map(|d| d.name.clone()).or_else(|| self.usb.product.clone()).unwrap_or_else(|| "Device".into())
+    }
+
+    /// What it runs, as the list shows it.
+    fn runs(&self) -> String {
+        if self.ramdisk.is_some() {
+            return "Ramdisk".into();
+        }
+        match (self.usb.mode, &self.ios) {
+            (Mode::Normal, Some(a)) => {
+                let product = a.product.as_deref().unwrap_or_default();
+                let version = a.version.as_deref().unwrap_or_default();
+                let major = version.split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+                let os = match product {
+                    p if p.starts_with("AppleTV") => "tvOS",
+                    p if p.starts_with("iPad") && major >= 13 => "iPadOS",
+                    _ => "iOS",
+                };
+                format!("{os} {version}").trim_end().to_owned()
+            }
+            (Mode::Normal, None) => "iOS".into(),
+            (Mode::Linux, _) => "Linux".into(),
+            (Mode::Dfu, _) => "DFU".into(),
+            (Mode::Recovery, _) => "Recovery".into(),
+            (mode, _) => mode.as_str().to_owned(),
+        }
+    }
+}
+
+/// The connected devices a resize can work on, of those the flags leave.
+fn devices(global: &Global, catalog: &Catalog) -> Vec<Found> {
+    let selector = global.selector(None);
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
-    let running: Vec<String> = orchard_runtime::usbmux::devices(socket).unwrap_or_default().into_iter().filter(|d| d.usb).map(|d| d.udid).collect();
-    let runs_ios = |d: &orchard_usb::Device| d.mode == Mode::Normal && d.identity.udid.as_ref().is_some_and(|u| running.iter().any(|v| v.eq_ignore_ascii_case(u)));
-    let listed = orchard_usb::list().unwrap_or_default();
-    let candidates: Vec<&orchard_usb::Device> = listed.iter().filter(|d| (runs_ios(d) || matches!(d.mode, Mode::Dfu | Mode::Recovery)) && selector.matches(d)).collect();
-    let usb = match selector.choose(&candidates)? {
-        Choice::One(i) => candidates[i],
-        Choice::Nothing => return Ok(None),
-        Choice::Several(n) => return Err(Error::new(Code::Ambiguous, format!("{n} iPhones or iPads are connected")).hint(orchard_device::select::NAME_ONE)),
+    let listed: Vec<orchard_usb::Device> = orchard_usb::list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| matches!(d.mode, Mode::Normal | Mode::Recovery | Mode::Dfu | Mode::Pongo) || (d.mode == Mode::Linux && d.system.is_some()))
+        .filter(|d| selector.matches(d))
+        .collect();
+    let told = super::devices::ask(&listed);
+    listed
+        .into_iter()
+        .filter_map(|usb| {
+            let ios = match usb.identity.udid.as_ref().and_then(|udid| told.get(udid)) {
+                Some(super::devices::Told::Ios(answers)) => Some(answers.clone()),
+                _ => None,
+            };
+            let ramdisk = match usb.identity.udid.as_ref().and_then(|udid| told.get(udid)) {
+                Some(super::devices::Told::Ramdisk) => usb.identity.udid.as_deref().and_then(|udid| orchard_runtime::ramdisk_access::status(socket, udid).ok()),
+                _ => None,
+            };
+            let product = ramdisk.as_ref().map(|s| s.machine.clone()).or_else(|| ios.as_ref().and_then(|a| a.product.clone()));
+            let board = orchard_device::select::board_of(catalog, &usb, product.as_deref());
+            // Only Apple's devices have an iOS to resize.
+            if board.as_ref().is_some_and(|b| matches!(b.maker.as_str(), "amazon" | "samsung")) {
+                return None;
+            }
+            let device = board.map(|board| {
+                let ecid = ramdisk.as_ref().map(|s| s.ecid.clone()).or_else(|| ios.as_ref().and_then(|a| a.ecid.clone())).or_else(|| usb.identity.ecid.clone()).unwrap_or_default();
+                let mut device = orchard_runtime::describe(catalog, &board, &ecid);
+                if let Some(version) = ios.as_ref().and_then(|a| a.version.as_deref()).and_then(orchard_flow::Version::parse) {
+                    device.os = orchard_flow::OsVersion::Exact(version);
+                }
+                device.passcode = ios.as_ref().and_then(|a| a.password_protected);
+                device
+            });
+            Some(Found { usb, device, ios, ramdisk })
+        })
+        .collect()
+}
+
+/// The device to resize: the only one there, or the person's choice. With
+/// none connected a person is asked for one, and a script waits `--wait`.
+fn choose_device(global: &Global, catalog: &Catalog, args: &Args, ui: &Ui) -> Result<Found> {
+    // A person at the terminal is waited for without a limit.
+    let patient = ui.asks() && args.wait == 0;
+    let mut until = Instant::now() + Duration::from_secs(args.wait);
+    let mut asked = false;
+    // One that was just connected takes a moment to say who it is.
+    let mut settle = None;
+    let mut found = loop {
+        let found = devices(global, catalog);
+        let silent = found.iter().any(|f| f.usb.mode == Mode::Normal && f.device.is_none());
+        if !found.is_empty() {
+            let since = *settle.get_or_insert_with(Instant::now);
+            if !silent || since.elapsed() >= Duration::from_secs(3) {
+                break found;
+            }
+            until = until.max(Instant::now() + Duration::from_secs(4));
+        }
+        if !patient && Instant::now() >= until {
+            return Err(Error::new(Code::NoDevice, "no iPhone or iPad is connected").hint("connect it by USB and run this again"));
+        }
+        if found.is_empty() && !asked {
+            asked = true;
+            ui.now("Connect your iPhone or iPad by USB");
+        }
+        std::thread::sleep(Duration::from_millis(300));
     };
-    if !runs_ios(usb) {
-        return Ok(orchard_runtime::identify(catalog, usb).map(|seen| seen.device).filter(|device| !device.board.is_empty()));
+    if found.len() > 1 {
+        if !ui.asks() {
+            return Err(Error::new(Code::Ambiguous, format!("{} iPhones or iPads are connected", found.len())).hint(orchard_device::select::NAME_ONE));
+        }
+        // "(Wi-Fi)" and the like only where it tells two of them apart.
+        let names: Vec<String> = found.iter().map(Found::name).collect();
+        let shown = |i: usize| {
+            let short = brief(&names[i]);
+            let alone = names.iter().filter(|name| brief(name) == short).count() == 1;
+            if alone { short } else { &names[i] }.to_owned()
+        };
+        let rows: Vec<(String, String)> = found.iter().enumerate().map(|(i, f)| (shown(i), f.runs())).collect();
+        let index = ui.choose("Device", &rows).ok_or_else(left)?;
+        return Ok(found.swap_remove(index));
     }
-    let udid = usb.identity.udid.as_deref().unwrap_or_default();
-    let Ok(told) = orchard_runtime::lockdown::ask(socket, udid) else { return Ok(None) };
-    let Some(board) = told.product.as_deref().and_then(|product| catalog.board_for_product(product).ok()) else { return Ok(None) };
-    let mut device = orchard_runtime::describe(catalog, &board, told.ecid.as_deref().unwrap_or_default());
-    if let Some(version) = told.version.as_deref().and_then(orchard_flow::Version::parse) {
-        device.os = orchard_flow::OsVersion::Exact(version);
-    }
-    device.passcode = told.password_protected;
-    Ok(Some(device))
+    let only = found.remove(0);
+    ui.answered("Device", &format!("{} · {}", brief(&only.name()), only.runs()));
+    Ok(only)
+}
+
+/// A device's name without its variant in brackets.
+fn brief(name: &str) -> &str {
+    name.split(" (").next().unwrap_or(name)
+}
+
+/// The person left a question.
+fn left() -> Error {
+    Error::new(Code::Refused, LEFT)
 }
 
 /// A route's name in the question, and what `--access` takes.
@@ -315,9 +426,9 @@ fn route_names(helper: orchard_flow::Helper) -> (&'static str, &'static str) {
     }
 }
 
-/// The routes that can resize `device`, the one taken by default first
-/// (the installer's own rule, `rules::default_helper`), the others in the
-/// data's order. On the A11 the ramdisk route is among them though the data
+/// The routes that can resize `device`, the recommended one first: the
+/// ramdisk, except on the A11 (the installer's own rule there,
+/// `rules::default_helper`). The others follow in the data's order. On the A11 the ramdisk route is among them though the data
 /// doesn't list it there: it asks about the passcode before it starts.
 fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
     use orchard_flow::rules::{self, Fit};
@@ -326,54 +437,70 @@ fn route_choices(device: &orchard_flow::Device) -> Vec<orchard_flow::Helper> {
     if device.a11 && !fitting.contains(&Helper::Ramdisk) {
         fitting.push(Helper::Ramdisk);
     }
-    if let Some(default) = rules::default_helper(device).filter(|d| fitting.contains(d)) {
+    let first = match fitting.contains(&Helper::Ramdisk) && !device.a11 {
+        true => Some(Helper::Ramdisk),
+        false => rules::default_helper(device),
+    };
+    if let Some(default) = first.filter(|d| fitting.contains(d)) {
         fitting.retain(|h| *h != default);
         fitting.insert(0, default);
     }
     fitting
 }
 
-/// The access route for a resize that names none: the connected device's
-/// default, or in a terminal the one chosen among those that fit it.
-fn choose_route(catalog: &Catalog, selector: &Selector, say: &dyn Fn(&str)) -> Result<&'static str> {
-    let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
-    // A ramdisk of ours still running from an earlier run: that run goes on.
-    if orchard_runtime::usbmux::devices(socket).unwrap_or_default().iter().any(|d| d.usb && orchard_runtime::ramdisk_access::status(socket, &d.udid).is_ok()) {
-        return Ok("ramdisk");
+/// The iOS versions a route works on: "iOS 12 to 14", "iOS 15 or later".
+fn works_on(versions: &[(orchard_flow::Version, Option<orchard_flow::Version>)]) -> Option<String> {
+    let os = if orchard_flow::device_os() == "tvOS" { "tvOS" } else { "iOS" };
+    let first = versions.iter().map(|v| v.0).min()?.0;
+    // An open end counts as the last.
+    let last = versions.iter().map(|v| v.1.map(|end| end.0)).reduce(|a, b| a.zip(b).map(|(a, b)| a.max(b)))?;
+    Some(match last {
+        None => format!("{os} {first} or later"),
+        Some(last) if last == first => format!("{os} {first}"),
+        Some(last) => format!("{os} {first} to {last}"),
+    })
+}
+
+/// What a person needs for a route, as the question says it.
+fn needs(helper: orchard_flow::Helper) -> &'static str {
+    use orchard_flow::Helper;
+    match helper {
+        Helper::Ramdisk | Helper::Palera1n | Helper::Checkra1n => "DFU",
+        Helper::Dopamine | Helper::Amethyst => "Apple ID, app",
     }
-    let device = connected(catalog, selector)?.ok_or_else(|| {
-        Error::new(Code::NotFound, "no iPhone or iPad is connected").hint("connect it by USB, running iOS or in DFU mode, and run this again")
-    })?;
+}
+
+/// The access route for a resize that names none: the one chosen among
+/// those that fit the device, or its default where nobody is asked.
+fn choose_route(found: &Found, ui: &Ui) -> Result<&'static str> {
+    // One that doesn't say what it is can only be started from DFU mode,
+    // where it does; one in our ramdisk goes on there.
+    let Some(device) = found.device.as_ref().filter(|_| found.ramdisk.is_none()) else { return Ok("ramdisk") };
     orchard_flow::set_device_model(device.model);
-    let choices = route_choices(&device);
+    let mut choices = route_choices(device);
+    if found.ios.is_none() {
+        // An app is put on a running iOS only.
+        choices.retain(|h| needs(*h) == "DFU");
+    }
     let Some(first) = choices.first() else {
         return Err(Error::new(Code::Unsupported, format!("nothing resizes this {} with the iOS it runs", device.name)));
     };
-    if choices.len() == 1 || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        say(&format!("{}: access by {}", device.name, route_names(*first).0));
+    if choices.len() == 1 || !ui.asks() {
+        ui.say(&format!("Access by {}", route_names(*first).0));
         return Ok(route_names(*first).1);
     }
-    use super::term::{s, Term, FG, MUTED, TITLE};
-    let mut term = Term::new(None);
-    term.line(vec![s(format!("How should Resize APFS get access to this {}?", device.name), TITLE)]);
-    let rows: Vec<Vec<super::term::Span>> = choices
+    // One in DFU or recovery mode doesn't say which iOS it has: the person
+    // sees which one each method is for.
+    let hint = |helper: orchard_flow::Helper| {
+        let versions = device.routes.access.iter().find(|a| a.helper == helper).map(|a| a.versions.as_slice()).unwrap_or_default();
+        found.ios.is_none().then(|| works_on(versions)).flatten().unwrap_or_else(|| needs(helper).to_owned())
+    };
+    let rows: Vec<(String, String)> = choices
         .iter()
         .enumerate()
-        .map(|(i, h)| {
-            let mut row = vec![s(route_names(*h).0, FG)];
-            if i == 0 {
-                row.push(s(" (recommended)", MUTED));
-            }
-            row
-        })
+        .map(|(i, h)| (format!("{}{}", route_names(*h).0, if i == 0 { RECOMMENDED } else { "" }), hint(*h)))
         .collect();
-    match term.pick(&rows, 0, "↑ ↓ choose · Enter continue · Esc leave") {
-        Some(index) => {
-            orchard_cache::runlog::shown("shown", &format!("{}: access by {}", device.name, route_names(choices[index]).0));
-            Ok(route_names(choices[index]).1)
-        }
-        None => Err(Error::new(Code::Refused, "nothing was changed")),
-    }
+    ui.choose("Access method", &rows).map(|index| route_names(choices[index]).1).ok_or_else(left)
 }
 
 #[derive(Serialize)]
@@ -384,14 +511,25 @@ struct Started {
     seconds: f64,
     /// The checkra1n session is over and the app is off the device again.
     removed: bool,
+    /// ramdisk: the storage was split as chosen already.
+    unchanged: bool,
+    /// The terminal showed how it ended already.
+    #[serde(skip)]
+    said: bool,
 }
 
 impl Report for Started {
     fn human(&self) -> Vec<u8> {
+        if self.said {
+            return Vec::new();
+        }
         if self.removed {
             return format!("Resize APFS {} is off {} again ({}).\n", self.version, self.board, self.route).into_bytes();
         }
         // The ramdisk route puts no app on the device.
+        if self.route == "ramdisk" && self.unchanged {
+            return format!("Nothing was changed on {}: it was split like this already. iOS is starting again.\n", self.board).into_bytes();
+        }
         if self.route == "ramdisk" {
             return format!("iOS on {} was resized from Apple's restore ramdisk ({:.0} s) and is starting again.\n", self.board, self.seconds).into_bytes();
         }
@@ -514,17 +652,20 @@ pub fn usbmux_proxy(port: u16, udid: &str) -> Result<Output> {
     std::process::exit(0)
 }
 
-/// `resize --ramdisk`: starts Apple's restore ramdisk with our program and
+/// The ramdisk route: starts Apple's restore ramdisk with our program and
 /// runs the installer's split on it (the companion worker, as the installers
-/// drive it), then restarts the device into iOS.
-fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), started: Instant) -> Result<Output> {
+/// drive it), then restarts the device into iOS. `global` is kept to the
+/// device's place on USB.
+fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, ui: &Ui, found: Found, started: Instant) -> Result<Output> {
     use orchard_flow::Event;
     use orchard_runtime::companion::{self, Job};
+    use orchard_runtime::ramdisk_access as access;
     // The run log: this command's lines, the start's steps and what USB
-    // shows meanwhile. stderr stays the terminal's, for the size's bar.
-    if orchard_cache::runlog::start("resize", &super::run_title()).is_some() {
+    // shows meanwhile.
+    if !ui.asks() && orchard_cache::runlog::start("resize", &super::run_title()).is_some() {
         orchard_runtime::session_log::computer();
     }
+    let say = |text: &str| ui.say(text);
     let files = args.ramdisk_files.as_deref();
     let socket = std::path::Path::new(orchard_runtime::usbmux::SOCKET);
     let (quiet, _log) = std::sync::mpsc::channel();
@@ -537,122 +678,81 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         options.pongo = args.pongo.clone();
     }
     let executor = options.executor(quiet)?;
+    if let Some(device) = &found.device {
+        orchard_flow::set_device_model(device.model);
+    }
+    let soc = |device: &orchard_flow::Device| catalog.board(&device.board).and_then(|board| catalog.board_chip(&board)).map(|chip| chip.soc).unwrap_or_default();
+
+    let mut going_on = None;
     // A ramdisk of ours still running, from a run that ended or lost its
-    // terminal: it says who it is without the boot's token, and with the
-    // token kept for the device this run goes on there, without a new start.
-    let still = orchard_runtime::usbmux::devices(socket)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|d| d.usb)
-        .find_map(|d| orchard_runtime::ramdisk_access::status(socket, &d.udid).ok().map(|s| (d.udid, s)));
-    let (udid, token, device) = match still {
-        Some((udid, status)) => {
-            let board = catalog.board_for_product(&status.machine)?;
-            let device = orchard_runtime::describe(catalog, &board, &status.ecid);
-            let working = status.operation.as_deref() == Some("running");
-            match orchard_runtime::ramdisk_access::saved_token(executor.cache(), &status.ecid) {
-                Some(token) => {
-                    say(&format!("{} is still in Apple's restore system from an earlier run{}: going on there", device.name, if working { ", resizing" } else { "" }));
-                    (udid, token, device)
-                }
-                // Another computer started it: nothing there can be changed from here.
-                None if working => {
-                    return Err(Error::new(Code::Locked, format!("{} is in Apple's restore system, resizing, started from another computer", device.name)).hint("leave it connected; it can be restarted into iOS when the resize is over"));
-                }
-                None => {
-                    orchard_runtime::ramdisk_access::restart(socket, &udid)?;
-                    return Err(Error::new(Code::Refused, format!("{} was in Apple's restore system from a run this computer has no key for: it restarts into iOS now", device.name)).hint("run the command again when iOS is up"));
-                }
+    // terminal: with the token kept for the device this run goes on there.
+    if let (Some(status), Some(device), Some(udid)) = (&found.ramdisk, &found.device, &found.usb.identity.udid) {
+        let working = status.operation.as_deref() == Some("running");
+        match access::saved_token(executor.cache(), &status.ecid) {
+            // Another computer started it: nothing there can be changed from here.
+            None if working => {
+                return Err(Error::new(Code::Locked, format!("{} is being resized, started from another computer", device.name)).hint("leave it connected; it can be restarted into iOS when the resize is over"));
+            }
+            None => {
+                access::restart(socket, udid)?;
+                return Err(Error::new(Code::Refused, format!("{} was in a ramdisk another computer started: it restarts into iOS now", device.name)).hint("run the command again when iOS is up"));
+            }
+            Some(token) => {
+                say(&format!("{} is still in the ramdisk of an earlier run", device.name));
+                going_on = Some((udid.clone(), token, device.clone()));
             }
         }
+    }
+    let (udid, token, device) = match going_on {
+        Some(there) => there,
         None => {
-        // The restore ramdisk has to be the installed iOS's own: the device says
-        // which that is while iOS runs, not in DFU mode.
-        let running = orchard_runtime::usbmux::devices(socket)
-            .ok()
-            .and_then(|all| all.into_iter().find(|d| d.usb))
-            .and_then(|d| orchard_runtime::lockdown::ask(socket, &d.udid).ok().map(|a| (d.udid, a)))
-            .filter(|(_, a)| a.product.is_some() && (a.build.is_some() || a.version.is_some()));
-        let running_udid = running.as_ref().map(|(udid, _)| udid.clone());
-        let running = running.map(|(_, a)| a);
-        // Enter restarts the device into recovery mode; a device put into
-        // DFU mode by hand meanwhile ends the wait for Enter.
-        let mut recovery: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> = None;
-        // The A11's question is asked once, as early as the chip is known.
-        let mut a11_asked = false;
-        if let Some(a) = &running {
-            say(&format!("{} runs iOS {} ({})", a.product.as_deref().unwrap_or_default(), a.version.as_deref().unwrap_or("?"), a.build.as_deref().unwrap_or("build not told")));
-            let a11 = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| catalog.board_chip(&board).ok()).is_some_and(|chip| chip.soc == "t8015");
-            if a11 {
-                a11_passcode_question(a.password_protected)?;
-                orchard_runtime::ramdisk_access::confirm_a11();
-                a11_asked = true;
-            }
-            // Its download runs while iOS is still up, before the device is asked for.
-            let early = a.product.as_deref().and_then(|p| catalog.board_for_product(p).ok()).and_then(|board| {
-                let found = orchard_runtime::restore_firmware::find(a.product.as_deref()?, a.build.as_deref(), a.version.as_deref()).ok()?;
-                say(&format!("Fetching Apple's restore ramdisk and kernel of iOS {} ({})", found.version, found.build));
-                let store = orchard_cache::store::Store::open(global.cache.as_deref()).ok()?;
-                Some(orchard_boards::ramdisk::fetch_url(&store, &board, &found.url).map(drop))
-            });
-            if let Some(Err(e)) = early {
-                return Err(e);
-            }
-            // DFU mode is entered from recovery mode: entered by hand from
-            // iOS, the start is lost more often (an iPhone 8 restarted into
-            // iOS right after the first stage, 6 of 6 times, and started
-            // from recovery mode, 2026-12-21). The restart follows a key
-            // press, never by itself, and DFU mode by hand stays possible.
-            match running_udid.clone().filter(|_| std::io::stdin().is_terminal()) {
-                Some(udid) => {
-                    say("Press Enter to restart it into recovery mode, then put it into DFU mode from there. Or put it into DFU mode now");
-                    recovery = Some(enter_recovery_on_enter(udid, socket.to_owned()));
+            // The A11's question is asked once, as early as the chip is known.
+            let mut a11_asked = false;
+            if let Some(device) = &found.device {
+                if soc(device) == "t8015" {
+                    a11_passcode_question(device.passcode, ui)?;
+                    access::confirm_a11();
+                    a11_asked = true;
                 }
-                None => say("Put it into DFU mode now"),
+                // Downloaded before DFU mode, which some devices leave again
+                // by themselves.
+                fetch(global, catalog, device, ui)?;
             }
-        } else if args.ios_build.is_none() {
-            // Not seen running iOS, or it does not answer there: our program
-            // reads which iOS it has, in Apple's restore ramdisk.
-            say("No device tells which iOS it has: that is read once it is started from DFU mode");
-            say("Put it into DFU mode now");
-        }
-        let wait = if (running.is_some() || args.ios_build.is_none()) && args.wait == 0 { 600 } else { args.wait };
-        // A device that already runs Pongo (put there by another loader) is
-        // taken as it is: the ramdisk starts from that Pongo.
-        let found = super::run::find_in(global, Duration::from_secs(wait), true);
-        if let Some((stop, waiting)) = recovery.take() {
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = waiting.join();
-        }
-        let found = found?;
-        if let (Some(asked), Some(dfu)) = (running.as_ref().and_then(|a| a.ecid.as_deref()), found.identity.ecid.as_deref()) {
-            if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
-                return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));
+            // A device that already runs Pongo (put there by another loader)
+            // is taken as it is: the ramdisk starts from that Pongo.
+            let dfu = reach_dfu(global, args.wait, ui)?;
+            if let (Some(asked), Some(dfu)) = (found.ios.as_ref().and_then(|a| a.ecid.as_deref()), dfu.identity.ecid.as_deref()) {
+                if orchard_runtime::ecid_key(asked) != orchard_runtime::ecid_key(dfu) {
+                    return Err(Error::new(Code::DeviceChanged, "the device in DFU mode is not the one that ran iOS"));
+                }
             }
-        }
-        let seen = orchard_runtime::identify(catalog, &found)
-            .filter(|seen| !seen.device.board.is_empty())
-            .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?;
-        say(&format!("{} ({})", seen.device.name, seen.device.board));
-        let a11 = catalog.board(&seen.device.board).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| chip.soc == "t8015");
-        if a11 && !a11_asked {
-            a11_passcode_question(None)?;
-            orchard_runtime::ramdisk_access::confirm_a11();
-        }
-        // The log takes the board into its name here: said once it has it.
-        orchard_cache::runlog::device(&seen.device.board, &format!("{}, {:?} at {}", seen.device.board, found.mode, found.location));
-        if let Some(log) = orchard_cache::runlog::path() {
-            say(&format!("Log: {}", log.display()));
-        }
-        let mut installed = running.as_ref().map(orchard_runtime::ramdisk_access::Installed::from).unwrap_or_default();
-        if args.ios_build.is_some() {
-            installed.build = args.ios_build.clone();
-        }
-        let ramdisk = orchard_runtime::ramdisk_access::start(&executor, &seen.device, &installed, files, Duration::from_secs(args.timeout), say)?;
-        let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
-        // orchard ramdisk-shell finds this boot's token there.
-        std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk.token)?;
-        (ramdisk.udid, ramdisk.token, seen.device.clone())
+            let device = orchard_runtime::identify(catalog, &dfu)
+                .filter(|seen| !seen.device.board.is_empty())
+                .ok_or_else(|| Error::new(Code::Unsupported, "the device in DFU mode is no board the data knows"))?
+                .device;
+            orchard_flow::set_device_model(device.model);
+            say(&format!("{} ({})", device.name, device.board));
+            if soc(&device) == "t8015" && !a11_asked {
+                a11_passcode_question(None, ui)?;
+                access::confirm_a11();
+            }
+            // The log takes the board into its name here.
+            orchard_cache::runlog::device(&device.board, &format!("{}, {:?} at {}", device.board, dfu.mode, dfu.location));
+            if found.device.is_none() {
+                fetch(global, catalog, &device, ui)?;
+            }
+            ui.now("Starting the ramdisk");
+            let ramdisk = access::start(&executor, &device, files, Duration::from_secs(args.timeout), &say)?;
+            if let Some(hint) = &ramdisk.hint {
+                // In a script `say` has printed it already.
+                if ui.asks() {
+                    ui.warn(hint);
+                }
+            }
+            let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+            // orchard ramdisk-shell finds this boot's token there.
+            std::fs::write(super::ramdisk_shell::token_file(&store), &ramdisk.token)?;
+            (ramdisk.udid, ramdisk.token, device)
         }
     };
     let board = catalog.board(&device.board)?;
@@ -662,6 +762,7 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
     // written for an iPad (orchard_flow::for_device).
     orchard_flow::set_device_model(device.model);
     let named = orchard_flow::for_device;
+    ui.now("Reading the storage");
 
     let (events, heard) = std::sync::mpsc::channel();
     let logs = store.dir().join("logs");
@@ -677,27 +778,36 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         let _ = answered.recv_timeout(Duration::from_secs(20));
         why.hint(format!("{}; the ramdisk's log is {}", named("your iPad restarts into iPadOS"), log.display()))
     };
+    // What it runs, as the list of devices said it (an old iPad has iOS).
+    let os = found.ios.as_ref().map(|_| found.runs()).and_then(|runs| runs.split(' ').next().map(str::to_owned)).unwrap_or_else(|| orchard_flow::device_os().to_owned());
     let mut asked = false;
-    // The system snapshot: its removal was offered, and is under way.
-    let mut snapshot_offered = false;
-    let mut removing = false;
+    // The size approved for iOS, while its snapshot is removed first.
+    let mut approved: Option<u32> = None;
+    let mut removed = false;
+    // What goes, and the size before and after, for the last line.
+    let mut gone: Vec<String> = Vec::new();
+    let mut before: Option<u32> = None;
+    let mut after = 0;
+    let mut resize_started = Instant::now();
     let mut warned = false;
+    let mut resizing = String::new();
+    // Whether anything was done: not where the storage is so already.
+    let mut changed = true;
     let mut last = 0u64;
     let until = Instant::now() + Duration::from_secs(3600);
-    let gb = loop {
+    loop {
         // Ctrl-C while the storage is resized: once is a slip.
         match INTERRUPTS.load(std::sync::atomic::Ordering::SeqCst) {
             0 => {}
             1 if !warned => {
                 warned = true;
-                eprintln!();
-                say(named("iPadOS is being resized. Press Ctrl-C again to cancel the resize and end orchard resize: iPadOS is put back as it was, and your iPad restarts."));
+                ui.warn(named("Press Ctrl-C again to cancel: iPadOS is put back as it was"));
             }
             1 => {}
             // The second press cancels: APFS gives the shrink up and puts
             // the container back, and the device restarts into iOS.
             _ => {
-                say("Cancelling the resize");
+                ui.now("Cancelling");
                 return match orchard_runtime::ramdisk_access::cancel(socket, executor.cache(), &device.id.0, Duration::from_secs(90)) {
                     Ok(true) => Err(Error::new(Code::Refused, named("the resize was cancelled: iPadOS is as it was, and your iPad restarts"))),
                     Ok(false) => Err(Error::new(Code::NoDevice, named("your iPad wasn't found to cancel the resize: it goes on by itself")).hint("run orchard resize --ramdisk again to see how it ends")),
@@ -712,90 +822,65 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
         };
         match event {
             Event::IpadosReady { layout } if !asked => {
-                if std::mem::take(&mut removing) {
-                    say("Removed the system snapshot");
+                let disk = storage(&layout, &os);
+                before.get_or_insert(disk.now);
+                let kept = layout.ipados_kept_gb();
+                say(&format!("Storage {} GB. {os} has {} GB and needs at least {kept} GB: up to {} GB can be freed.", disk.total, disk.now, disk.total.saturating_sub(kept)));
+                // The snapshot's space is known once it is gone: the size
+                // approved before holds where it fits, else it is asked again.
+                let held = approved.take();
+                removed |= held.is_some();
+                if let (Some(_), true) = (held.filter(|gb| *gb < disk.least(false)), ui.asks()) {
+                    ui.warn(&format!("{os} needs {} GB without its snapshot too: choose its size again.", disk.least(false)));
                 }
-                // The system snapshot of iOS 12 to 14, as on the installers'
-                // split screen: asked once, before the size; --remove-snapshot
-                // answers it for scripts; without a terminal or it, it stays.
-                if let Some((snapshot, orchard_flow::SnapshotOffer::Remove)) = layout.snapshot_offer().filter(|_| !snapshot_offered) {
-                    snapshot_offered = true;
-                    eprintln!();
-                    say(&orchard_flow::snapshot_title(&layout));
-                    say(&format!("{} It can't be brought back.", orchard_flow::snapshot_body(&layout, orchard_flow::SnapshotOffer::Remove)));
-                    let approved = args.remove_snapshot
-                        || (std::io::stdin().is_terminal() && {
-                            eprint!("Remove the snapshot? Type yes to remove it, or press Enter to keep it: ");
-                            let mut typed = String::new();
-                            std::io::stdin().read_line(&mut typed)?;
-                            matches!(typed.trim(), "yes" | "y" | "Y" | "YES" | "Yes")
-                        });
-                    if approved {
-                        removing = true;
-                        say("Removing the system snapshot");
-                        send(Job::RemoveSnapshot { name: snapshot.name.clone() })?;
-                        continue;
+                let approves = |removing: bool| (args.erase_linux || disk.parts.is_empty()) && (args.remove_snapshot || !removing);
+                // What a resize takes away is approved first, once for all
+                // of it; the flags approve it for scripts.
+                let known = |going: &[String]| going.iter().all(|thing| gone.contains(thing));
+                let choose = |from: Option<Marked>| ui.storage(&disk, from, |going| known(going));
+                let (mut gb, mut removing) = match (held.filter(|gb| *gb >= disk.least(false) || !ui.asks()), args.size) {
+                    (Some(gb), _) => (gb, false),
+                    (None, Some(free)) => {
+                        let most = disk.total.saturating_sub(if args.remove_snapshot { 0 } else { kept });
+                        if free > most {
+                            return Err(restart(Error::new(Code::InvalidInput, format!("{free} GB is not between 0 and {most}: nothing was changed"))));
+                        }
+                        (disk.total - free, args.remove_snapshot && disk.snapshot && disk.removable)
                     }
+                    (None, None) if ui.asks() => match choose(None) {
+                        Some(at) => (at.size.gb, at.removing),
+                        None => return Err(restart(left())),
+                    },
+                    (None, None) => return Err(restart(Error::new(Code::InvalidInput, format!("give the GB to free after {os} with --size: nothing was changed")))),
+                };
+                // Asked on the storage screen already, but for a size given
+                // with --size.
+                let asked_there = ui.asks() && args.size.is_none();
+                if !asked_there && !known(&disk.erased(removing)) && !approves(removing) && !ui.erases(&disk.erased(removing)) {
+                    if !ui.asks() {
+                        return Err(restart(Error::new(Code::Refused, format!("{} would be erased: nothing was changed", disk.erased(removing).join(", "))).hint("--erase-linux allows it")));
+                    }
+                    let Some(at) = choose(Some(Marked { size: Chosen { gb, ..Default::default() }, removing })) else { return Err(restart(left())) };
+                    (gb, removing) = (at.size.gb, at.removing);
+                }
+                let going = disk.erased(removing);
+                gone = if gone.is_empty() { going } else { gone };
+                if removing {
+                    let Some(snapshot) = &layout.snapshot else { continue };
+                    approved = Some(gb);
+                    ui.now("Removing the snapshot");
+                    send(Job::RemoveSnapshot { name: snapshot.name.clone() })?;
+                    continue;
+                }
+                if gb < kept {
+                    return Err(restart(Error::new(Code::InvalidInput, format!("{os} needs at least {kept} GB: its size was not changed"))));
                 }
                 asked = true;
-                let most = layout.total_gb.saturating_sub(layout.ipados_kept_gb());
-                say(named(&format!("Storage {} GB. iPadOS has {} GB and needs at least {} GB: up to {} GB can go to Linux.", layout.total_gb, layout.ipados_gb, layout.ipados_kept_gb(), most)));
-                let mut term = super::term::Term::beside();
-                let gb = match args.size {
-                    Some(gb) => gb,
-                    // On a terminal with colours: on the bar, as in the installer.
-                    None if term.can_choose() && most >= 1 => {
-                        let view = super::split_bar::View {
-                            total: layout.total_gb,
-                            os: orchard_flow::for_device("iPadOS").to_owned(),
-                            os_now: layout.ipados_gb,
-                            os_used: layout.ipados_used_gb,
-                            name: "Linux".to_owned(),
-                            least: 1,
-                            most,
-                            after: layout.outside.iter().map(|p| (p.name.clone(), p.gb, if p.filesystem.eq_ignore_ascii_case("not inspected") { String::new() } else { p.filesystem.clone() })).collect(),
-                        };
-                        eprintln!();
-                        term.drawn(&super::split_bar::there(&view, term.room().unwrap_or(79)));
-                        eprintln!();
-                        match term.choose_split(&view, layout.total_gb.saturating_sub(layout.ipados_gb)) {
-                            Some(gb) => {
-                                eprintln!();
-                                gb
-                            }
-                            None => return Err(restart(Error::new(Code::InvalidInput, "no size chosen: nothing was changed"))),
-                        }
-                    }
-                    None if std::io::stdin().is_terminal() => {
-                        eprint!("GB for Linux (Enter to leave everything as it is): ");
-                        let mut typed = String::new();
-                        std::io::stdin().read_line(&mut typed)?;
-                        match typed.trim().parse::<u32>() {
-                            Ok(gb) => gb,
-                            Err(_) => return Err(restart(Error::new(Code::InvalidInput, "no size given: nothing was changed"))),
-                        }
-                    }
-                    None => return Err(restart(Error::new(Code::InvalidInput, "give the GB for Linux with --size: nothing was changed"))),
-                };
-                // What the split removes is approved first, as on the
-                // installers' split screen.
-                if !layout.outside.is_empty() && !args.erase_linux {
-                    let what = named(&format!("{} partition(s) after iPadOS, an installed Linux, would be erased", layout.outside.len())).to_owned();
-                    let agreed = std::io::stdin().is_terminal() && {
-                        eprint!("{what}. Type yes to go on: ");
-                        let mut typed = String::new();
-                        std::io::stdin().read_line(&mut typed)?;
-                        typed.trim() == "yes"
-                    };
-                    if !agreed {
-                        return Err(restart(Error::new(Code::Refused, format!("{what}: nothing was changed")).hint("--erase-linux allows it")));
-                    }
-                }
-                if gb == 0 || gb > most {
-                    return Err(restart(Error::new(Code::InvalidInput, format!("{gb} GB is not between 1 and {most}: nothing was changed"))));
-                }
-                say(named(&format!("Shrinking iPadOS to leave {gb} GB for Linux")));
-                send(Job::Split { omarchy_gb: gb })?;
+                after = gb;
+                resizing = format!("Resizing {os}");
+                ui.now(&resizing);
+                resize_started = Instant::now();
+                send(Job::Split { omarchy_gb: disk.total - gb })?;
                 guard_interrupt();
                 last = 0;
                 let _ = last;
@@ -803,26 +888,44 @@ fn ramdisk(global: &Global, args: &Args, catalog: &Catalog, say: &dyn Fn(&str), 
             Event::SplitProgress(p) if p.measured_bytes != last => {
                 last = p.measured_bytes;
                 say(named(&format!("iPadOS is {:.2} GB, going to {:.2} GB", p.measured_bytes as f64 / 1e9, p.target_bytes as f64 / 1e9)));
+                // A larger container is there at once: nothing to count. A
+                // smaller one can stay at 0% for a while.
+                if p.percent() > 0 || before.is_some_and(|before| after < before) {
+                    ui.percent(&resizing, p.percent());
+                }
             }
             // A split an earlier run started is still going: watched from here on.
-            Event::SplitRunning { omarchy_gb, .. } if !asked => {
+            Event::SplitRunning { .. } if !asked => {
                 asked = true;
-                say(named(&format!("iPadOS is being resized to leave {omarchy_gb} GB for Linux")));
+                resizing = format!("Resizing {os}");
+                ui.now(&resizing);
                 guard_interrupt();
             }
             Event::SnapshotRefused(why) => return Err(restart(Error::new(Code::Refused, format!("{}: {why}", named("your iPad didn't remove the snapshot"))))),
             Event::SplitRefused(why) => return Err(restart(Error::new(Code::Refused, why))),
+            Event::SplitUnchanged => changed = false,
             Event::SplitFinished { ok: false } => return Err(restart(Error::new(Code::Refused, "the split stopped"))),
-            Event::SplitFinished { ok: true } => break args.size,
+            Event::SplitFinished { ok: true } => break,
             _ => {}
         }
-    };
-    say(named("Done. Restarting into iPadOS"));
+    }
+    let took = spoken(resize_started.elapsed());
+    let erased = gone.join(" and ");
+    ui.done(&match before {
+        Some(before) if before != after => format!("Resized {os} from {before} GB to {after} GB in {took}"),
+        // Its size stays: what went is what was done.
+        Some(_) if !erased.is_empty() && (changed || removed) => format!("Erased {erased}"),
+        Some(_) => format!("{os} has {after} GB already"),
+        // An earlier run's, watched to its end.
+        None => format!("Resized {os}"),
+    });
     let (done, answered) = std::sync::mpsc::channel();
     send(Job::Restart(done))?;
     let _ = answered.recv_timeout(Duration::from_secs(20));
-    let _ = gb;
-    Ok(Started { board: board.name, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false }.into())
+    if ui.asks() {
+        ui.end(&format!("Your {} is restarting into {os}", orchard_flow::device_word()));
+    }
+    Ok(Started { board: board.name, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: !changed, said: ui.asks() }.into())
 }
 
 /// Ctrl-C presses since [`guard_interrupt`]: the split's loop reads them.
@@ -835,49 +938,123 @@ static INTERRUPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// for palera1n there. An iPhone 8 with a passcode set once and removed
 /// came back unharmed from both (2026-12-21); one with years of passcode
 /// use lost its iOS on the ramdisk's earlier direct start (2026-12-20).
-fn a11_passcode_question(now: Option<bool>) -> Result<()> {
+fn a11_passcode_question(now: Option<bool>, ui: &Ui) -> Result<()> {
     if now == Some(true) {
         return Err(Error::new(Code::Refused, "this can't start on this iPhone while a passcode or Face ID / Touch ID is set").hint("turn it off in Settings (Face ID / Touch ID & Passcode); nothing was changed"));
     }
-    if !std::io::stdin().is_terminal() {
+    if !ui.asks() {
         return Err(Error::new(Code::InvalidInput, "on this iPhone the command asks about the passcode first, which needs a terminal: nothing was changed"));
     }
-    eprintln!("On this iPhone this works only if no passcode was set since it was last restored. If one was set, even once and removed again, it fails, and iOS may stop starting and need a restore, which erases it.");
-    eprint!("Type yes if no passcode was set since the last restore: ");
-    let mut typed = String::new();
-    std::io::stdin().read_line(&mut typed)?;
-    match matches!(typed.trim(), "yes" | "y" | "Y" | "YES" | "Yes") {
-        true => Ok(()),
-        false => Err(Error::new(Code::Refused, "nothing was changed")),
+    ui.warn("If this iPhone had a passcode since its last restore, even one that was turned off again, iOS may stop starting and need a restore, which erases it.");
+    let answers = [("Yes, or not sure".to_owned(), "leave".to_owned()), ("No, never".to_owned(), "go on".to_owned())];
+    match ui.choose("Was a passcode set since the last restore?", &answers) {
+        Some(1) => Ok(()),
+        _ => Err(left()),
     }
 }
 
-/// Waits for Enter on the terminal and then restarts the device running
-/// iOS into recovery mode. Ends without reading anything once the flag is
-/// set (the device is in DFU mode): a later question finds its answer.
-fn enter_recovery_on_enter(udid: String, socket: std::path::PathBuf) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
-    use std::sync::atomic::Ordering;
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
-    let waiting = std::thread::spawn(move || {
-        while !flag.load(Ordering::SeqCst) {
-            let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-            // SAFETY: one valid pollfd, for the time given.
-            if unsafe { libc::poll(&mut fd, 1, 200) } <= 0 || fd.revents & libc::POLLIN == 0 {
-                continue;
-            }
-            let mut typed = String::new();
-            if std::io::stdin().read_line(&mut typed).is_err() {
-                return;
-            }
-            match orchard_runtime::lockdown::enter_recovery(&socket, &udid) {
-                Ok(()) => eprintln!("It restarts into recovery mode. Put it into DFU mode when its screen shows the cable"),
-                Err(e) => eprintln!("It couldn't be restarted into recovery mode ({e}). Put it into DFU mode now"),
-            }
-            return;
+/// How long a device is waited for where --wait doesn't say.
+const WAIT: u64 = 600;
+
+/// The one device on USB that runs iOS or waits in recovery mode, of those
+/// the device flags leave.
+fn to_enter(global: &Global) -> Result<Option<orchard_usb::Device>> {
+    let listed = orchard_usb::list().map_err(orchard_device::usb::error)?;
+    let selector = global.selector(None);
+    let fit: Vec<&orchard_usb::Device> = listed.iter().filter(|d| matches!(d.mode, Mode::Normal | Mode::Recovery) && selector.matches(d)).collect();
+    match selector.choose(&fit)? {
+        orchard_device::select::Choice::One(i) => Ok(Some(fit[i].clone())),
+        orchard_device::select::Choice::Nothing => Ok(None),
+        orchard_device::select::Choice::Several(n) => Err(Error::new(Code::Ambiguous, format!("{n} devices match")).hint(orchard_device::select::NAME_ONE)),
+    }
+}
+
+/// The device in DFU mode (with `pongo`, or in Pongo), taken there first by
+/// the guided steps of `orchard dfu enter` where it is on USB otherwise and
+/// a person is at the terminal. The guide is kept to that one device:
+/// another one connected (a tablet running Linux) is left alone.
+fn into_dfu(global: &Global, wait: u64, pongo: bool, say: &dyn Fn(&str)) -> Result<orchard_usb::Device> {
+    let there = super::run::find_in(global, Duration::ZERO, pongo);
+    if !there.as_ref().is_err_and(|e| e.code == Code::NoDevice) {
+        return there;
+    }
+    let mut wait = wait;
+    if let Some(device) = to_enter(global)? {
+        let mut only = global.clone();
+        only.device.location = Some(device.location);
+        super::run::guide_first(&only, wait, false)?;
+        wait = if wait == 0 { WAIT } else { wait };
+    }
+    if super::run::find_in(global, Duration::ZERO, pongo).is_err() {
+        say("Put it into DFU mode now");
+    }
+    super::run::find_in(global, Duration::from_secs(wait), pongo)
+}
+
+/// Apple's restore system for the device into the cache: downloaded once.
+fn fetch(global: &Global, catalog: &Catalog, device: &orchard_flow::Device, ui: &Ui) -> Result<()> {
+    let restore = orchard_runtime::ramdisk_access::firmware(catalog, device)?;
+    let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+    let say = |text: &str| ui.say(text);
+    let mut lines = orchard_boards::ramdisk::download_lines(format!("Apple's restore system for iOS {}", restore.version), &say);
+    let mut heard = |done: u64, total: u64| {
+        lines(done, total);
+        ui.percent("Downloading", (done * 100).checked_div(total).unwrap_or(100) as u32);
+    };
+    orchard_boards::ramdisk::fetch_url_heard(&store, &catalog.board(&device.board)?, &restore.url, &mut heard).map(drop)
+}
+
+/// The storage as the person sees and changes it.
+fn storage(layout: &orchard_flow::Layout, os: &str) -> Storage {
+    let held = layout.snapshot.as_ref().and_then(|s| s.frees_gb);
+    Storage {
+        total: layout.total_gb,
+        os: os.to_owned(),
+        now: layout.ipados_gb,
+        used: layout.ipados_used_gb.saturating_sub(held.unwrap_or(0)),
+        floor: layout.ipados_kept_gb(),
+        snapshot: layout.snapshot.is_some(),
+        held,
+        removable: matches!(layout.snapshot_offer(), Some((_, orchard_flow::SnapshotOffer::Remove))),
+        parts: layout.outside.iter().map(|p| (p.name.clone(), p.gb)).collect(),
+        stays: layout.stays.iter().map(|(name, bytes)| (name.to_lowercase(), format!("{:.1}", *bytes as f64 / 1e9))).collect(),
+    }
+}
+
+/// The device in DFU mode (or in Pongo): guided there where a person is at
+/// the terminal, waited for in a script.
+fn reach_dfu(global: &Global, wait: u64, ui: &Ui) -> Result<orchard_usb::Device> {
+    let there = super::run::find_in(global, Duration::ZERO, true);
+    if !there.as_ref().is_err_and(|e| e.code == Code::NoDevice) {
+        return there;
+    }
+    if ui.asks() {
+        super::dfu_steps::reach(ui, global)?;
+        return super::run::find_in(global, Duration::from_secs(20), true);
+    }
+    ui.say("Put it into DFU mode now");
+    super::run::find_in(global, Duration::from_secs(wait), true)
+}
+
+/// Ctrl-C ends the run at once, with the terminal as it was before.
+fn end_on_interrupt() {
+    extern "C" fn end(_signal: libc::c_int) {
+        const SAID: &[u8] = b"\x1b[0m\x1b[?25h\n  Stopped by Ctrl-C.\n";
+        super::term::restore_on_signal();
+        let to = match super::term::TTY_FD.load(std::sync::atomic::Ordering::SeqCst) {
+            fd if fd >= 0 => fd,
+            _ => 2,
+        };
+        // SAFETY: write and _exit are async-signal-safe.
+        unsafe {
+            libc::write(to, SAID.as_ptr().cast(), SAID.len());
+            libc::_exit(130);
         }
-    });
-    (stop, waiting)
+    }
+    // SAFETY: a handler of async-signal-safe calls only.
+    unsafe {
+        libc::signal(libc::SIGINT, end as *const () as libc::sighandler_t);
+    }
 }
 
 extern "C" fn on_interrupt(_signal: libc::c_int) {
@@ -903,6 +1080,14 @@ mod route_choice_tests {
         Version::parse(text).unwrap()
     }
 
+    #[test]
+    fn a_route_says_which_ios_it_is_for() {
+        assert_eq!(super::works_on(&[(v("15.0"), None)]).as_deref(), Some("iOS 15 or later"));
+        assert_eq!(super::works_on(&[(v("12.0"), Some(v("14.8.1")))]).as_deref(), Some("iOS 12 to 14"));
+        assert_eq!(super::works_on(&[(v("12.0"), Some(v("12.5.8"))), (v("14.0"), None)]).as_deref(), Some("iOS 12 or later"));
+        assert_eq!(super::works_on(&[]), None);
+    }
+
     /// The access routes as routes.toml gives them to a chip that has them
     /// all but the ramdisk, which `ramdisk` adds first.
     fn device(os: &str, a11: bool, ramdisk: bool) -> Device {
@@ -923,9 +1108,13 @@ mod route_choice_tests {
     }
 
     #[test]
-    fn the_ramdisk_route_is_offered_first_where_the_data_puts_it_first() {
+    fn the_ramdisk_route_is_recommended_before_the_a11() {
         assert_eq!(names(&device("17.7.11", false, true)), ["ramdisk", "palera1n", "dopamine"]);
         assert_eq!(names(&device("12.5.8", false, true)), ["ramdisk", "amethyst", "checkra1n"]);
+        // Wherever the data puts it.
+        let mut last = device("15.3.1", false, true);
+        last.routes.access.rotate_left(1);
+        assert_eq!(names(&last), ["ramdisk", "palera1n", "dopamine"]);
         // Board data from before: the routes it has, its default first.
         assert_eq!(names(&device("17.7.11", false, false)), ["palera1n", "dopamine"]);
     }

@@ -254,7 +254,7 @@ pub fn flow_layout(gpt: &Gpt) -> Layout {
         0 => blocks(gpt.partitions.iter().map(|p| p.blocks).sum::<u64>() + gpt.free.iter().map(|f| f.blocks).sum::<u64>()),
         bytes => bytes,
     };
-    Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, outside_bytes: disk.saturating_sub(blocks(ipados)) }
+    Layout { total_gb: total, ipados_gb: gb(ipados), ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside, outside_bytes: disk.saturating_sub(blocks(ipados)), stays: vec![] }
 }
 
 /// The flow's view of a whole eMMC the system takes (11.8f): all of it,
@@ -268,6 +268,7 @@ pub fn emmc_layout(bytes: u64) -> Layout {
         snapshot: None,
         outside: Vec::new(),
         outside_bytes: bytes,
+        stays: vec![],
     }
 }
 
@@ -303,6 +304,7 @@ pub fn in_place_layout(
             })
             .collect(),
         outside_bytes: ours.iter().map(|p| bytes(p.blocks)).sum(),
+        stays: vec![],
     }
 }
 

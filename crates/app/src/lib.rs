@@ -1630,7 +1630,7 @@ mod tests {
     /// while the install waits for a download, gone once nothing does.
     #[test]
     fn the_download_percent_shows_while_the_install_waits_for_a_download() {
-        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0 };
+        let layout = orchard_flow::Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: vec![], outside_bytes: 0, stays: vec![] };
         let account = |env| Flow {
             state: State::CreateAccount { device: ipad(), account: Default::default(), env, erase_approved: false, slow: false },
             ..Flow::new()
