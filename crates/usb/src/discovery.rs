@@ -114,6 +114,11 @@ fn parent_location(at: &str) -> Option<String> {
     Some(format!("{bus}-{up}"))
 }
 
+/// Whether macOS holds a device back until Allow is clicked.
+pub fn holds_back() -> bool {
+    cfg!(target_os = "macos") && list().unwrap_or_default().iter().any(|d| d.approval_pending)
+}
+
 /// How many connected devices are in a known mode, without reading them.
 pub(crate) fn count() -> usize {
     nusb::list_devices().wait().map_or(0, |all| all.filter(|i| classify_with_serial(i.vendor_id(), i.product_id(), i.serial_number()).is_some()).count())

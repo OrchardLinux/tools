@@ -1970,9 +1970,11 @@ impl Flow {
     /// The install system should long be there, and nothing is on USB: its
     /// start may have left the device's port off USB, which only the plug
     /// put in again at the device undoes. Not for the devices that run on
-    /// the cable's power, or go from it into another start.
-    pub fn start_lost(&self) -> bool {
-        self.at.is_none() && matches!(&self.state, State::CreateAccount { device, env: None, slow: true, .. } if !device.whole_device && !replaces_data(device.model))
+    /// the cable's power, or go from it into another start. `held`: macOS
+    /// holds a device back until Allow is clicked. It is on USB then, also
+    /// where it couldn't say yet which one it is.
+    pub fn start_lost(&self, held: bool) -> bool {
+        !held && self.at.is_none() && matches!(&self.state, State::CreateAccount { device, env: None, slow: true, .. } if !device.whole_device && !replaces_data(device.model))
     }
 }
 

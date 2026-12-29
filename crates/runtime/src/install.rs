@@ -1351,6 +1351,16 @@ fn add_disk_interface(executor: &Executor, usb: &orchard_usb::Device, device: &D
 
 fn wait_for_approval(usb: &orchard_usb::Device) -> std::result::Result<orchard_usb::Device, Fail> {
     eprintln!("Click Allow on this Mac's prompt for \"{}\": it holds the device until then.", usb.product.as_deref().unwrap_or("Orchard Install"));
+    orchard_cache::note!("{} install: this Mac holds the install system back until Allow is clicked", stamp());
+    let ended = approval(usb);
+    match &ended {
+        Ok(_) => orchard_cache::note!("{} install: allowed", stamp()),
+        Err(e) => orchard_cache::note!("{} install: not allowed: {e}", stamp()),
+    }
+    ended
+}
+
+fn approval(usb: &orchard_usb::Device) -> std::result::Result<orchard_usb::Device, Fail> {
     let start = std::time::Instant::now();
     while start.elapsed() < APPROVAL_WAIT {
         if let Ok(devices) = orchard_usb::list() {

@@ -6,7 +6,7 @@
 use super::account_step::{Ends, Form, Known};
 use super::device_step::{brief, choose_or, Found};
 use super::install::{self, Exit, InstallArgs};
-use super::install_round::{self as round, Goal, Made, Round, Turn};
+use super::install_round::{self as round, Goal, Made, Round, Stuck, Turn};
 use super::prompts::{numbered, spoken, Key, Placed, Ui, LEFT};
 use super::storage::{all_of, Place};
 use super::{dfu_steps, resize, samsung};
@@ -785,7 +785,7 @@ fn meanwhile(round: &Round, unit: &Unit) -> (String, bool) {
     if flow.is_some_and(|flow| matches!(flow.state, State::UsbAccessNeeded)) {
         return ("Then this computer asks to allow USB access".into(), false);
     }
-    if flow.is_some_and(|flow| flow.boot_stalled) || round.lost() {
+    if flow.is_some_and(|flow| flow.boot_stalled) || round.stuck() == Some(Stuck::Plug) {
         return (unit.says("Unplug the cable at your iPad and plug it back in"), true);
     }
     if flow.is_some_and(Flow::refusing) {

@@ -36,6 +36,15 @@ pub enum Goal {
     Room(Helper),
 }
 
+/// What a start that takes too long needs from the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stuck {
+    /// Nothing is on USB: the plug put in again at the device.
+    Plug,
+    /// macOS holds it back until Allow is clicked.
+    Allow,
+}
+
 /// How far a start got.
 pub enum Turn {
     Waits,
@@ -67,7 +76,7 @@ struct Told {
     stalled: bool,
     locked: bool,
     slow: bool,
-    lost: bool,
+    stuck: Option<Stuck>,
     unresponsive: bool,
     usbmuxd: Option<Usbmuxd>,
     disk: bool,
@@ -94,6 +103,8 @@ pub struct Round {
     told: Told,
     /// Since when the device is off USB.
     off: Option<Instant>,
+    /// Whether macOS holds a device back, looked up once a second.
+    held: std::cell::Cell<Option<(Instant, bool)>>,
     /// The demo's start that doesn't work.
     fails: bool,
     since: Instant,
@@ -132,6 +143,7 @@ impl Round {
             }),
             told: Told::default(),
             off: None,
+            held: Default::default(),
             fails,
             since: Instant::now(),
             demo: args.demo.is_some(),
@@ -151,12 +163,21 @@ impl Round {
     /// person has to do is left for [`Round::attend`].
     pub fn step(&mut self, ui: Option<&Ui>, wait: Duration) -> Result<bool> {
         if let Some(ui) = ui {
-            let lost = self.lost();
-            if lost && !self.told.lost {
-                ui.warn(for_device(orchard_flow::START_LOST));
-                ui.now(for_device("Waiting for your iPad"));
+            let stuck = self.stuck();
+            if stuck != self.told.stuck {
+                match stuck {
+                    Some(Stuck::Plug) => {
+                        ui.warn(for_device(orchard_flow::START_LOST));
+                        ui.now(for_device("Waiting for your iPad"));
+                    }
+                    Some(Stuck::Allow) => {
+                        ui.allow_now();
+                        ui.now("Waiting for you to click Allow");
+                    }
+                    None => ui.now(for_device("Starting your iPad")),
+                }
+                self.told.stuck = stuck;
             }
-            self.told.lost = lost;
         }
         let flow = match self.flows.recv_timeout(wait) {
             Ok(flow) => flow,
@@ -205,10 +226,24 @@ impl Round {
         Ok(true)
     }
 
-    /// The device never came back from its start (`Flow::start_lost`).
-    pub fn lost(&self) -> bool {
+    /// The device never came back from its start (`Flow::start_lost`), and
+    /// what it needs.
+    pub fn stuck(&self) -> Option<Stuck> {
         let long = if self.demo { Duration::from_secs(3) } else { OFF_USB };
-        self.flow.as_ref().is_some_and(Flow::start_lost) && self.off.is_some_and(|since| since.elapsed() >= long)
+        if !self.flow.as_ref().is_some_and(|flow| flow.start_lost(false)) || self.off.is_none_or(|since| since.elapsed() < long) {
+            return None;
+        }
+        // The demo's device is on no USB.
+        let held = !self.demo
+            && match self.held.get() {
+                Some((at, held)) if at.elapsed() < Duration::from_secs(1) => held,
+                _ => {
+                    let held = orchard_usb::holds_back();
+                    self.held.set(Some((Instant::now(), held)));
+                    held
+                }
+            };
+        Some(if held { Stuck::Allow } else { Stuck::Plug })
     }
 
     /// Shows what the flow is at, and asks what it needs from the person;

@@ -4288,14 +4288,14 @@ fn a_start_that_never_came_back_is_lost() {
     let mut flow = Flow::new();
     let waits = |device: Device, slow| State::CreateAccount { device, account: Account::default(), env: None, erase_approved: false, slow };
     flow.state = waits(ipad6(), true);
-    assert!(flow.start_lost());
+    assert!(flow.start_lost(false));
     flow.at = Some((ipad6().id, UsbMode::Dfu));
-    assert!(!flow.start_lost(), "still there: the exploit is at work");
+    assert!(!flow.start_lost(false), "still there: the exploit is at work");
     flow.at = None;
     flow.state = waits(ipad6(), false);
-    assert!(!flow.start_lost());
+    assert!(!flow.start_lost(false));
     flow.state = waits(Device { whole_device: true, ..ipad6() }, true);
-    assert!(!flow.start_lost());
+    assert!(!flow.start_lost(false));
 }
 
 /// A real run on an iPad Pro 10.5" (2026-12-29): the exploit's own restarts,
@@ -4308,11 +4308,13 @@ fn an_ipad_gone_after_m1n1_started_is_lost_until_it_is_back() {
     let mut flow = Flow { state: State::CreateAccount { device: ipad.clone(), account: Account::default(), env: None, erase_approved: false, slow: false }, at: Some((ipad.id.clone(), UsbMode::Dfu)), ..Flow::new() };
     for event in [gone(), seen(ipad6(), UsbMode::PwnedDfu), gone(), seen(ipad6(), UsbMode::Recovery), gone()] {
         flow = step(App::Installer, flow, event).0;
-        assert!(!flow.start_lost(), "{:?}", flow.state);
+        assert!(!flow.start_lost(false), "{:?}", flow.state);
     }
     assert_eq!(timer(&flow.state).map(|(_, after)| after), Some(std::time::Duration::from_secs(150)), "{:?}", flow.state);
     flow = step(App::Installer, flow, Event::Timeout).0;
-    assert!(flow.start_lost(), "{:?}", flow.state);
+    assert!(flow.start_lost(false), "{:?}", flow.state);
+    // The same with macOS's prompt open: it is there, and Allow is what it needs.
+    assert!(!flow.start_lost(true), "{:?}", flow.state);
     flow = step(App::Installer, flow, seen(ipad6(), UsbMode::Install)).0;
-    assert!(!flow.start_lost() && matches!(flow.state, State::CreateAccount { .. }), "{:?}", flow.state);
+    assert!(!flow.start_lost(false) && matches!(flow.state, State::CreateAccount { .. }), "{:?}", flow.state);
 }

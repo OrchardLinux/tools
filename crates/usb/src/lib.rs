@@ -29,7 +29,7 @@ pub mod pongo;
 pub mod recovery;
 pub mod wsl;
 
-pub use discovery::{list, unavailable, Device, Discovery, Host};
+pub use discovery::{holds_back, list, unavailable, Device, Discovery, Host};
 pub use error::{Error, Kind};
 pub use identity::{classify, Identity, Mode, System};
 pub use network::{interface_name as network_interface_name, network_interfaces};

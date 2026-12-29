@@ -935,6 +935,8 @@ impl<O: Observer> Driver<O> {
         let (using_tx, using_rx) = mpsc::channel::<Option<(u32, String)>>();
         let mut using_next = Instant::now();
         let mut using_asked = false;
+        // What macOS held back when it was last looked at, for the run log.
+        let mut held_back = String::new();
         // usbmuxd while a device running iOS is on USB: since when one is,
         // when it was last asked, and what the flow was told.
         let mut ios_since: Option<Instant> = None;
@@ -958,6 +960,11 @@ impl<O: Observer> Driver<O> {
                     Ok(devices) => {
                         let in_ios = devices.iter().filter(|d| d.mode == orchard_usb::Mode::Normal).map(|d| d.location.clone()).collect();
                         settled = Some(still_settled(settled.take(), in_ios));
+                        let now = held_back_line(&devices);
+                        if now != held_back {
+                            orchard_cache::note!("{} usb: {}", crate::install::stamp(), if now.is_empty() { "this Mac holds nothing back any more" } else { &now });
+                            held_back = now;
+                        }
                         // Answers that came in since the last poll.
                         while let Ok((udid, answers)) = asked_rx.try_recv() {
                             asking.remove(&udid);
@@ -1390,9 +1397,23 @@ fn listed_devices(
         .collect()
 }
 
+/// The devices macOS holds back until Allow is clicked, for the run log;
+/// empty where there are none.
+fn held_back_line(devices: &[orchard_usb::Device]) -> String {
+    let held: Vec<String> = devices.iter().filter(|d| d.approval_pending).map(|d| format!("{:?} at {}", d.mode, d.location)).collect();
+    if held.is_empty() { String::new() } else { format!("this Mac holds back until Allow is clicked: {}", held.join(", ")) }
+}
+
 #[cfg(test)]
 mod settled_tests {
-    use super::still_settled;
+    use super::{held_back_line, still_settled};
+
+    #[test]
+    fn a_device_macos_holds_back_is_named_in_the_log() {
+        let device = |approval_pending| orchard_usb::Device { mode: orchard_usb::Mode::M1n1, system: None, location: "0x1130000".into(), address: 1, product: None, identity: Default::default(), approval_pending };
+        assert_eq!(held_back_line(&[device(false)]), "");
+        assert_eq!(held_back_line(&[device(false), device(true)]), "this Mac holds back until Allow is clicked: M1n1 at 0x1130000");
+    }
 
     #[test]
     fn only_a_device_in_ios_since_the_first_look_is_settled() {
