@@ -370,14 +370,18 @@ fn pretend(ui: &Ui, global: &Global, case: DemoDfu) -> Result<String> {
     let device = orchard_runtime::demo::device();
     orchard_flow::set_device_model(device.model);
     let name = brief(&device.name).to_owned();
-    let runs = if matches!(case, DemoDfu::Ios | DemoDfu::Back) { "iPadOS 16.5" } else { "Debian" };
+    if case == DemoDfu::Locked {
+        super::device_step::ask_to_unlock(ui, Some(orchard_flow::device_word()));
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    let runs = if matches!(case, DemoDfu::Ios | DemoDfu::Back | DemoDfu::Locked) { "iPadOS 16.5" } else { "Debian" };
     ui.answered("Device", &format!("{name} · {runs}"));
     pretend_way(ui, global, &device, case).map(|()| name)
 }
 
 /// The scripted way into DFU mode alone, for a command that goes on there.
 pub fn pretend_way(ui: &Ui, global: &Global, device: &Device, case: DemoDfu) -> Result<()> {
-    if matches!(case, DemoDfu::Ios | DemoDfu::Back) {
+    if matches!(case, DemoDfu::Ios | DemoDfu::Back | DemoDfu::Locked) {
         if case == DemoDfu::Back {
             std::env::set_var("ORCHARD_DEMO_FAILS", "1");
         }

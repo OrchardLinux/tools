@@ -33,7 +33,8 @@ button steps show.
 
 `dfu enter --demo` goes through it with a pretend device and touches nothing
 on USB: `--demo=linux` (the default; the password `wrong` is refused),
-`--demo=no-answer`, `--demo=ios` or `--demo=again`.
+`--demo=no-answer`, `--demo=ios`, `--demo=again`, `--demo=back` or
+`--demo=locked`.
 
 ## recovery
 

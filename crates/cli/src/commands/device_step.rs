@@ -167,14 +167,68 @@ pub fn choose_or(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui, other: 
         };
         let rows: Vec<(String, String)> = found.iter().enumerate().map(|(i, f)| (shown(i), f.runs())).collect();
         let index = ui.choose("Device", &rows).ok_or_else(|| Error::new(Code::Refused, LEFT))?;
-        return Ok(Some(found.swap_remove(index)));
+        return unlocked(found.swap_remove(index), global, catalog, ui).map(Some);
     }
-    let only = found.remove(0);
+    let only = unlocked(found.remove(0), global, catalog, ui)?;
     ui.answered("Device", &format!("{} · {}", brief(&only.name()), only.runs()));
     Ok(Some(only))
+}
+
+/// Whether it runs iOS and doesn't say which device it is, as a locked one.
+fn silent(found: &Found) -> bool {
+    found.usb.mode == Mode::Normal && found.device.is_none() && found.ios.is_none() && found.ramdisk.is_none()
+}
+
+/// `found` once it says which device it is: a locked one doesn't, and what
+/// comes next depends on it. A person is asked to unlock it; taken into DFU
+/// mode by hand it goes on too.
+fn unlocked(found: Found, global: &Global, catalog: &Catalog, ui: &Ui) -> Result<Found> {
+    if !ui.asks() || !silent(&found) {
+        return Ok(found);
+    }
+    let at = found.usb.location.clone();
+    ask_to_unlock(ui, found.usb.product.as_deref());
+    let began = Instant::now();
+    loop {
+        // Not more often: each question it leaves open stays one for a while.
+        let next = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < next {
+            ui.waited(began)?;
+            if ui.key(Duration::from_millis(100)) == Key::Leave {
+                return Err(Error::new(Code::Refused, LEFT));
+            }
+        }
+        if let Some(found) = devices(global, catalog).into_iter().find(|f| f.usb.location == at && !silent(f)) {
+            return Ok(found);
+        }
+    }
+}
+
+/// Asks for the device `product` ("iPhone") to be unlocked.
+pub fn ask_to_unlock(ui: &Ui, product: Option<&str>) {
+    let word = product.map(str::trim).filter(|p| matches!(*p, "iPhone" | "iPod")).unwrap_or("iPad");
+    ui.warn(&format!("Unlock your {word} and tap **Trust**."));
+    ui.now(&format!("Waiting for your {word}"));
 }
 
 /// A device's name without its variant in brackets.
 pub fn brief(name: &str) -> &str {
     name.split(" (").next().unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_device_that_says_nothing_in_ios_is_silent() {
+        let usb = |mode| orchard_usb::Device { mode, system: None, location: "0x1130000".into(), address: 1, product: Some("iPhone".into()), identity: Default::default(), approval_pending: false };
+        let found = |mode, ios| Found { usb: usb(mode), device: None, ios, ramdisk: None };
+        assert!(silent(&found(Mode::Normal, None)));
+        // In DFU mode by hand it goes on, and so does one that answered.
+        assert!(!silent(&found(Mode::Dfu, None)));
+        assert!(!silent(&found(Mode::Recovery, None)));
+        let answers = orchard_runtime::lockdown::Answers { ecid: None, product: Some("iPhone9,3".into()), version: None, build: None, password_protected: None };
+        assert!(!silent(&found(Mode::Normal, Some(answers))));
+    }
 }

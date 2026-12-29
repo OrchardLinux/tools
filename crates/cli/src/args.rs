@@ -413,6 +413,8 @@ pub enum DemoDfu {
     Again,
     /// Starts its own system again after the first try
     Back,
+    /// Runs its own system and is locked
+    Locked,
 }
 
 /// What the pretend device of `orchard install --demo` has on its storage.
