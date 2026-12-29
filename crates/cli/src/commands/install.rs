@@ -242,7 +242,10 @@ impl KdfuFlags {
             kloader::set_resize_helper(Some(path.clone()));
         }
         let password = match (&self.ios_password, &self.ios_password_file) {
-            (Some(p), _) => Some(p.clone()),
+            (Some(p), _) => {
+                orchard_cache::runlog::secret(p);
+                Some(p.clone())
+            }
             (None, Some(file)) => Some(read_secret(file)?),
             (None, None) => None,
         };
@@ -842,7 +845,9 @@ fn read_secret(path: &PathBuf) -> Result<String, String> {
     } else {
         std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
     };
-    Ok(text.lines().next().unwrap_or("").to_owned())
+    let secret = text.lines().next().unwrap_or("").to_owned();
+    orchard_cache::runlog::secret(&secret);
+    Ok(secret)
 }
 
 /// The DFU steps: words with the buttons in blue, and how long each takes.
@@ -2297,7 +2302,7 @@ impl Shared {
                     out.fail("iOS turned down its default root password (alpine) and no key signs in. Run again with --ios-password-file FILE (or - for stdin), or add Orchard's key to root's authorized_keys");
                     return Some(finish(out, Exit::NeedsInput, "needs-input", "--ios-password-file"));
                 };
-                send(Event::EditIosPassword(password));
+                send(Event::EditIosPassword(password.into()));
                 send(Event::Continue);
             }
             _ => {}
@@ -3000,6 +3005,9 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let mut code = Asked::default();
     let mut pwned_failed = 0u32;
     // --apple-password-file, read when the sign-in asks.
+    if let Some(apple_id) = &args.apple_id {
+        orchard_cache::runlog::secret(apple_id);
+    }
     let mut apple_password = args.apple_password_file.as_ref().map(read_secret);
     let mut split_done = false;
     // The reason a split was refused, as last said (it is asked again after it),
@@ -3256,7 +3264,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                     // The flags answer once; after a refusal it is asked.
                     let given = !sign_in.asked;
                     sign_in = Asked { asked: true, busy: false };
-                    let apple_id = args.apple_id.clone().filter(|_| given).or_else(|| out.term.ask(vec![s(format!("  {:<19}", "Apple ID"), SUB)], false)).filter(|v| !v.trim().is_empty());
+                    let apple_id = args.apple_id.clone().filter(|_| given).or_else(|| out.term.ask_private(vec![s(format!("  {:<19}", "Apple ID"), SUB)])).filter(|v| !v.trim().is_empty());
                     let password = match (&apple_id, apple_password.take().filter(|_| given)) {
                         (None, _) => None,
                         (Some(_), Some(Ok(password))) => Some(password),
@@ -3271,7 +3279,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.fail("Run again with --apple-id ID and --apple-password-file FILE (or - for stdin)");
                         return finish(&mut out, Exit::Usage, "input", "no Apple ID");
                     };
-                    send(Event::EditSignIn { apple_id: apple_id.trim().to_owned(), password });
+                    send(Event::EditSignIn { apple_id: apple_id.trim().into(), password: password.into() });
                     send(Event::Continue);
                 }
             }
@@ -3290,12 +3298,12 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                         out.warn(problem);
                     }
                     code = Asked { asked: true, busy: false };
-                    let Some(typed) = out.term.ask(vec![s(format!("  {:<19}", "Code"), SUB)], false).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else {
+                    let Some(typed) = out.term.ask_private(vec![s(format!("  {:<19}", "Code"), SUB)]).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else {
                         out.event(json!({"event": "needs", "action": "input", "what": "apple-code"}));
                         out.fail("Apple asks for a code it sent to your devices: run this in a terminal to type it");
                         return finish(&mut out, Exit::Usage, "input", "no code");
                     };
-                    send(Event::EditCode(typed));
+                    send(Event::EditCode(typed.into()));
                     send(Event::Continue);
                 }
             }

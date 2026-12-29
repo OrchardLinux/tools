@@ -547,7 +547,7 @@ fn dopamine_signs_in_only_when_needed_then_waits_for_the_helper_app() {
     assert_eq!(e, vec![Effect::SignIn { apple_id: "me@example.com".into(), password: "secret".into() }]);
     assert!(update(app, s.clone(), Event::Continue).1.is_empty(), "one sign-in at a time");
     let (refused, _) = update(app, s.clone(), Event::SignInRefused("Apple didn't accept this Apple ID or password.".into()));
-    assert!(matches!(&refused, State::HelperSignIn { problem: Some(_), busy: false, apple_id, .. } if apple_id == "me@example.com"));
+    assert!(matches!(&refused, State::HelperSignIn { problem: Some(_), busy: false, apple_id, .. } if apple_id.expose() == "me@example.com"));
     let (s, _) = update(app, s, Event::SignInNeedsCode);
     assert_eq!(kind(app, &s), ScreenKind::HelperCode);
     let (s, e) = run(app, s, vec![Event::EditCode("482913".into()), Event::Continue]);
@@ -3037,7 +3037,7 @@ fn kdfu_asks_for_the_root_password_when_no_key_signs_in() {
     let phone = n42();
     let (s, e) = update(App::Installer, entering(phone.clone()), Event::KdfuNeedsPassword);
     assert!(e.is_empty());
-    assert_eq!(s, State::KdfuPassword { device: phone.clone(), why: Again::Install, password: String::new(), problem: None });
+    assert_eq!(s, State::KdfuPassword { device: phone.clone(), why: Again::Install, password: Secret::default(), problem: None });
     assert_eq!(kind(App::Installer, &s), ScreenKind::KdfuPassword);
     // Empty: nothing to send.
     let (s, e) = update_with(App::Installer, &at_ios(), s, Event::Continue);
@@ -4237,4 +4237,27 @@ fn a_list_coming_after_the_screen_selects_the_first_channel() {
     let flow = step(App::Installer, flow, Event::SetChannel(Channel::Stable)).0;
     let flow = step(App::Installer, flow, Event::Systems(edge_first)).0;
     assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Stable, .. }), "{:?}", flow.state);
+}
+
+/// The installers log every effect with `{:?}` (the run log): a sign-in,
+/// its code, iOS's root password and the account formatted so carry none
+/// of their secrets.
+#[test]
+fn secrets_never_show_in_a_formatted_effect_state_or_event() {
+    let account = Account { username: "me".into(), password: "hunter2-pass".into(), password_again: "hunter2-pass".into(), pin: "246810".into(), pin_again: "246810".into(), ssh: false, pin_asked: true };
+    let said = [
+        format!("{:?}", Effect::SignIn { apple_id: "me@example.com".into(), password: "hunter2-pass".into() }),
+        format!("{:?}", Effect::SubmitCode("246810".into())),
+        format!("{:?}", Effect::EnterKdfu { id: DeviceId("e".into()), password: Some("hunter2-pass".into()) }),
+        format!("{:?}", Effect::StartInstall(account.clone())),
+        format!("{:?}", Event::EditSignIn { apple_id: "me@example.com".into(), password: "hunter2-pass".into() }),
+        format!("{:?}", Event::EditCode("246810".into())),
+        format!("{:?}", Event::EditIosPassword("hunter2-pass".into())),
+        format!("{account:#?}"),
+    ];
+    for said in &said {
+        assert!(!said.contains("hunter2") && !said.contains("me@example") && !said.contains("246810"), "{said}");
+    }
+    assert_eq!(said[0], "SignIn { apple_id: (hidden), password: (hidden) }");
+    assert!(said[3].contains("username: \"me\""), "{}", said[3]);
 }
