@@ -269,6 +269,19 @@ pub struct HeldSnapshot {
     pub reason: Option<String>,
 }
 
+/// A layout's figures in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exact {
+    /// What iPadOS and the space after it share.
+    pub total: u64,
+    /// iPadOS's partition now.
+    pub ipados: u64,
+    /// What iPadOS uses.
+    pub used: u64,
+    /// What it can't shrink below now: APFS's own minimum.
+    pub floor: u64,
+}
+
 /// The storage as iPadOS (split) or the install environment (install) reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -280,6 +293,8 @@ pub struct Layout {
     /// that is more than it uses: a snapshot can hold it up. 0 where only
     /// the used space limits it.
     pub ipados_floor_gb: u32,
+    /// The same in bytes, where the device told them.
+    pub exact: Option<Exact>,
     /// The system snapshot that holds space, if there is one.
     pub snapshot: Option<HeldSnapshot>,
     /// Everything after iPadOS; overwritten by the install.
@@ -298,9 +313,19 @@ impl Layout {
     pub fn ipados_kept_gb(&self) -> u32 {
         self.ipados_used_gb.max(self.ipados_floor_gb)
     }
-    /// The most iPadOS can give up while keeping its used space.
+    /// The figures in bytes; from the whole GB where only those are known.
+    pub fn bytes(&self) -> Exact {
+        self.exact.unwrap_or_else(|| {
+            let gb = |gb: u32| u64::from(gb) * 1_000_000_000;
+            Exact { total: gb(self.total_gb), ipados: gb(self.ipados_gb), used: gb(self.ipados_used_gb), floor: gb(self.ipados_kept_gb()) }
+        })
+    }
+    /// The most iPadOS can give up, in whole GB: all but its smallest size
+    /// ([`smallest_ipados`]).
     pub fn max_omarchy_gb(&self) -> u32 {
-        self.total_gb.saturating_sub(self.ipados_kept_gb() + HEADROOM_GB)
+        let exact = self.bytes();
+        // The disk's own size is a few blocks short of whole GB.
+        ((exact.total + 50_000_000).saturating_sub(smallest_ipados(exact.floor)) / 1_000_000_000) as u32
     }
     /// What the split screens show about the system snapshot, whatever the
     /// room, whenever the companion reports one: remove it now, or (iPadOS
@@ -656,8 +681,15 @@ pub fn no_room_hint(layout: &Layout) -> Option<String> {
     Some(for_device("Delete some apps or files on your iPad, then check again.").to_owned())
 }
 
-/// Space iPadOS keeps free on top of what it uses.
-pub const HEADROOM_GB: u32 = 2;
+/// Space iPadOS keeps on top of what it needs, to start and run in. The one
+/// rule for its smallest size, in every program ([`smallest_ipados`]).
+pub const HEADROOM_BYTES: u64 = 500_000_000;
+
+/// The smallest size iPadOS gets where it needs `floor` bytes.
+pub fn smallest_ipados(floor: u64) -> u64 {
+    floor + HEADROOM_BYTES
+}
+
 /// Below this much room the split screen says there is little room (a
 /// screen of its own); the system's own recommendation is [`Space`]'s.
 pub const RECOMMENDED_OMARCHY_GB: u32 = 32;
@@ -728,7 +760,7 @@ pub struct SpaceCheck {
     pub below_recommended: bool,
 }
 /// Room iPadOS keeps beyond what it uses, in the suggested split (the hard
-/// limit is [`HEADROOM_GB`]).
+/// limit is [`HEADROOM_BYTES`]).
 pub const SUGGESTED_BUFFER_GB: u32 = 10;
 
 /// A boot entry, as the launcher lists it; grouped by system, newest kernel first.
@@ -3527,7 +3559,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 S::CreateAccount {
                     device,
                     account: Account::default(),
-                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }),
+                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }),
                     erase_approved: true,
                     slow: false,
                 },

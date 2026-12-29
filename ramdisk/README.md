@@ -17,9 +17,6 @@ The route taken when none is named on A7 to A10X with iOS 12 or later
 | A11 | through Pongo | An iPhone 8 (iOS 16.7.16) was resized, with no passcode ever set since its restore. With one set once and removed, the data volume stays locked and iOS comes back unchanged. `orchard resize --ramdisk` asks first. Never started by the patched iBSS: that way one iPhone 8 lost its iOS. |
 | A12 and later | | Not offered. |
 
-Only iOS 16 and later: older restore ramdisks are HFS+, which the tool
-can't put the program into yet. It says so before the device is touched.
-
 ## What it writes
 
 The split shrinks the APFS container and writes the partition table (GPT),

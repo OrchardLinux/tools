@@ -168,6 +168,18 @@ struct Screen {
 }
 
 impl Screen {
+    /// A warning above the live line, which stays.
+    fn warn(&mut self, text: &str) {
+        shown(&text.replace("**", ""));
+        let room = self.room().saturating_sub(3);
+        let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
+        let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
+        let live = self.live.take();
+        self.settle(&block);
+        self.live = live;
+        self.tick();
+    }
+
     /// The columns a row may take.
     fn room(&self) -> usize {
         self.term.room().unwrap_or(79)
@@ -267,8 +279,8 @@ impl Screen {
     }
 
     /// The storage until a size is taken (its GB) or left.
-    fn marks(&mut self, disk: &Storage, mut at: Marked) -> (Marked, Result<u32, Left>) {
-        let size = format!("{} GB", disk.total);
+    fn marks(&mut self, disk: &Storage, mut at: Marked) -> (Marked, Result<u64, Left>) {
+        let size = format!("{} GB", split_bar::in_gb(disk.total));
         let coloured = self.term.coloured();
         let mut drawn: Option<(Marked, usize)> = None;
         loop {
@@ -294,10 +306,10 @@ impl Screen {
                 Typed::Byte(byte) => Some(byte),
                 _ => None,
             };
-            let (marked, ends) = storage::press(disk, &at, first, &mut next, room);
+            let (marked, ends) = storage::press(disk, &at, first, &mut next);
             at = marked;
             match ends {
-                Some(Ends::Taken(gb)) => return (at, Ok(gb)),
+                Some(Ends::Taken(bytes)) => return (at, Ok(bytes)),
                 Some(Ends::Left) => return (at, Err(Left::Asked)),
                 None => {}
             }
@@ -470,15 +482,33 @@ impl Ui {
     /// Something to know, a paragraph a line; `**words**` are bold. What
     /// goes on goes on below it.
     pub fn warn(&self, text: &str) {
-        let Some(mut screen) = self.screen() else { return self.plain(&text.replace("**", "")) };
-        shown(&text.replace("**", ""));
-        let room = screen.room().saturating_sub(3);
-        let rows: Vec<String> = text.lines().flat_map(|line| rich(line, YELLOW, room)).collect();
-        let block: Vec<String> = Look.format_log(&rows.join("\n"), &Look.warning_symbol()).lines().map(str::to_owned).collect();
-        let live = screen.live.take();
-        screen.settle(&block);
-        screen.live = live;
-        screen.tick();
+        match self.screen() {
+            Some(mut screen) => screen.warn(text),
+            None => self.plain(&text.replace("**", "")),
+        }
+    }
+
+    /// Says to click Allow when macOS asks to connect the device: it holds
+    /// back each mode it hasn't seen until then, up to four on the way into
+    /// the ramdisk. Said once, for as long as the result is kept.
+    pub fn say_allow(&self, selector: orchard_device::select::Selector) -> Allow {
+        let over = Arc::new(AtomicBool::new(false));
+        if let (true, Some(screen)) = (cfg!(target_os = "macos"), self.screen.clone()) {
+            let (over, ended) = (over.clone(), self.ended.clone());
+            std::thread::spawn(move || loop {
+                let asks = orchard_usb::list().unwrap_or_default().iter().any(|d| d.approval_pending && selector.matches(d));
+                let mut screen = lock(&screen);
+                if over.load(Ordering::SeqCst) || ended.load(Ordering::SeqCst) {
+                    return;
+                }
+                if asks {
+                    return screen.warn(orchard_flow::for_device("If your Mac asks to connect your iPad, click **Allow** each time."));
+                }
+                drop(screen);
+                std::thread::sleep(Duration::from_millis(500));
+            });
+        }
+        Allow(over)
     }
 
     /// The run's last line.
@@ -554,8 +584,8 @@ impl Ui {
         loop {
             let (marked, ends) = screen.marks(disk, at);
             at = marked;
-            let gb = match ends {
-                Ok(gb) => gb,
+            let bytes = match ends {
+                Ok(bytes) => bytes,
                 // Leaving gives up the whole way into the ramdisk: asked
                 // once more, unless nobody is there to answer.
                 Err(why) => {
@@ -566,23 +596,23 @@ impl Ui {
                     continue;
                 }
             };
-            at.size = Chosen { gb, ..Default::default() };
-            let above = answer_rows("Storage", &disk.change(gb));
+            at.size = Chosen { bytes, ..Default::default() };
+            let above = answer_rows("Storage", &disk.change(bytes));
             let going = disk.erased(at.removing);
             let sure = if !going.is_empty() && !approved(&going) {
                 screen.erases(&above, &going)
-            } else if gb == disk.now && !at.removing && disk.parts.is_empty() {
+            } else if bytes == disk.now && !at.removing && disk.parts.is_empty() {
                 screen.settle(&above);
                 true
             } else {
-                let sure = screen.pick(&above, &format!("Resize {} to {gb} GB?", disk.os), &["Resize", "Go back"]) == Some(0);
+                let sure = screen.pick(&above, &disk.question(bytes), &["Resize", "Go back"]) == Some(0);
                 if sure {
                     screen.settle(&above);
                 }
                 sure
             };
             if sure {
-                shown(&format!("Storage: {}", disk.change(gb)));
+                shown(&format!("Storage: {}", disk.change(bytes)));
                 return Some(at);
             }
         }
@@ -610,6 +640,15 @@ impl Ui {
     /// The next key at a step, waited for at most this long.
     pub fn key(&self, wait: Duration) -> Key {
         self.screen().map_or(Key::Nothing, |mut screen| screen.key(wait))
+    }
+}
+
+/// The watch for macOS's question ([`Ui::say_allow`]); ends when dropped.
+pub struct Allow(Arc<AtomicBool>);
+
+impl Drop for Allow {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -673,13 +712,13 @@ mod tests {
         ui.now("Starting the ramdisk");
         std::thread::sleep(Duration::from_millis(900));
         ui.warn("The ramdisk is iOS 15.8.8, installed is 15.3.1. If this fails, try:\nORCHARD_RAMDISK_VERSION=15.3.1 orchard resize");
-        let disk = Storage { total: 32, os: "iOS".into(), now: 28, used: 14, floor: 20, snapshot: true, held: Some(6), removable: true, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
+        let disk = Storage { total: 32 * split_bar::GB, os: "iOS".into(), now: 28 * split_bar::GB, used: 14_300_000_000, floor: 20 * split_bar::GB, snapshot: true, held: Some(6), removable: true, parts: vec![("omarchy-a".into(), 4)], ..Default::default() };
         let disk = match std::env::var_os("ORCHARD_LOOK_BARE") {
-            Some(_) => Storage { snapshot: false, held: None, removable: false, parts: vec![], floor: 14, ..disk },
+            Some(_) => Storage { snapshot: false, held: None, removable: false, parts: vec![], floor: 14_300_000_000, ..disk },
             None => disk,
         };
         let marked = ui.storage(&disk, None, |_| false);
-        if let Some(gb) = marked.map(|at| at.size.gb) {
+        if let Some(gb) = marked.map(|at| split_bar::in_gb(at.size.bytes)) {
             for percent in 0..=100 {
                 ui.percent("Resizing iOS", percent);
                 std::thread::sleep(Duration::from_millis(20));

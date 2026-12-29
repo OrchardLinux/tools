@@ -48,6 +48,12 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 - `orchard resize` waits for a person without a time limit, and guides the
   device into DFU mode through recovery mode or with the buttons only.
 - A key pressed before a question shows no longer answers it.
+- `orchard resize` and the installer let iOS go down to what it really needs
+  plus 0.5 GB, not rounded up by gigabytes: the leftmost size is that exact
+  minimum, the rightmost the whole disk, and between them the arrows go in
+  steps of 1 and 10 GB.
+- On iOS 12 to 14 a system snapshot that will be removed no longer holds the
+  smallest size at nearly the whole disk.
 - The ibss route no longer stops with "DFU clear status: unknown (error
   0xe00002ed)" right after gaster on an iPad Pro 12.9-inch from an Apple
   silicon Mac. When the boot ROM's answer to the clear is lost, it gets up to

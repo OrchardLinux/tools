@@ -137,6 +137,7 @@ fn ipados_layout() -> Layout {
             ipados_gb: total,
             ipados_used_gb: used,
             ipados_floor_gb: if gone { used } else { used + held },
+            exact: None,
             snapshot: (!gone).then(|| orchard_flow::HeldSnapshot {
                 name: if renamed { "orig-fs".into() } else { "com.apple.os.update-70289BA1F6D56969172F9644158091682F160483".into() },
                 frees_gb: Some(held),
@@ -151,12 +152,12 @@ fn ipados_layout() -> Layout {
     }
     // ORCHARD_DEMO_SMALL=1: the 16 GB iPad of the design (8.3, 8.20), 14 GB used.
     if std::env::var_os("ORCHARD_DEMO_SMALL").is_some() {
-        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
+        return Layout { total_gb: 16, ipados_gb: 16, ipados_used_gb: 14, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
     }
     if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: earlier_system(32), outside_bytes: 0, stays: vec![] };
+        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: earlier_system(32), outside_bytes: 0, stays: vec![] };
     }
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
 }
 
 /// What the install system reports: empty space after a split, which asked
@@ -168,6 +169,7 @@ fn env_layout(omarchy_gb: u32) -> Layout {
         ipados_gb: 128 - omarchy_gb,
         ipados_used_gb: 41,
         ipados_floor_gb: 0,
+        exact: None,
         snapshot: None,
         outside: if SPLIT.load(std::sync::atomic::Ordering::Relaxed) { Vec::new() } else { earlier_system(omarchy_gb) },
         outside_bytes: 0,
@@ -408,7 +410,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                 Effect::BootInstallEnv(_) if firetv() => {
                     due.push((at(1.5), Event::Detached { id: stick().id }));
                     due.push((at(15.), attached(UsbMode::Install)));
-                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
+                    let layout = Layout { total_gb: 8, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] };
                     due.push((at(17.), Event::EnvReady { layout }));
                 }
                 Effect::BootInstallEnv(_) => {
@@ -421,7 +423,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                     // iPadOS erased (8.21): the whole disk is room.
                     let layout = if next.whole_ipad {
                         let total = ipados_layout().total_gb;
-                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
+                        Layout { total_gb: total, ipados_gb: 0, ipados_used_gb: 0, ipados_floor_gb: 0, exact: None, snapshot: None, outside: Vec::new(), outside_bytes: 0, stays: vec![] }
                     } else {
                         env_layout(*omarchy_gb)
                     };

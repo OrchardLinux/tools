@@ -139,8 +139,8 @@ fn handle_at(s: &Storage, ios: u32, width: usize) -> usize {
 
 /// How many GB one key press moves: one, or as many as half a cell stands
 /// for where that is more, so that every press moves the handle.
-fn step_of(total: u32, width: usize) -> u32 {
-    (f64::from(total) / (width * 2) as f64).ceil().max(1.0) as u32
+fn step_of(_total: u32, _width: usize) -> u32 {
+    1
 }
 
 /// The row above (or below) the bar: the handle's end, half a row tall.

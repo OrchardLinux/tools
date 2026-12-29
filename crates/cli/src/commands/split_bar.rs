@@ -114,16 +114,27 @@ pub fn bar_width(room: usize) -> usize {
     room.saturating_sub(2 * INDENT.len()).clamp(16, 160)
 }
 
-/// How many GB one key press moves: one, or as many as half a cell stands
-/// for where that is more, so that every press moves the handle.
-pub fn step_of(total: u32, width: usize) -> u32 {
-    (f64::from(total.max(1)) / (width * 2) as f64).ceil().max(1.0) as u32
+/// The bytes of a GB, as every size here is said.
+pub const GB: u64 = 1_000_000_000;
+/// This close to a whole GB a size is that many GB: a disk or a partition
+/// is never exactly whole.
+const NEAR: u64 = GB / 20;
+
+/// The whole GB `bytes` is, where it is that.
+fn whole(bytes: u64) -> Option<u64> {
+    let gb = (bytes + GB / 2) / GB;
+    (gb * GB).abs_diff(bytes).le(&NEAR).then_some(gb)
+}
+
+/// A size in GB: "16", "5.3".
+pub fn in_gb(bytes: u64) -> String {
+    whole(bytes).map_or_else(|| format!("{:.1}", bytes as f64 / GB as f64), |gb| gb.to_string())
 }
 
 /// Where the handle starts, in half cells: centred on the boundary between
 /// the two systems and kept inside the bar.
-pub fn handle_at(total: u32, os: u32, width: usize) -> usize {
-    let boundary = ((f64::from(os) / f64::from(total.max(1))) * (width * 2) as f64).round() as usize;
+pub fn handle_at(total: u64, os: u64, width: usize) -> usize {
+    let boundary = ((os as f64 / total.max(1) as f64) * (width * 2) as f64).round() as usize;
     boundary.saturating_sub(1).min(width * 2 - 2)
 }
 
@@ -179,7 +190,7 @@ pub fn there(v: &View, room: usize) -> Vec<Line> {
 }
 
 /// The row above (or below) the bar: the handle's end, half a row tall.
-pub fn handle_row(total: u32, os: u32, width: usize, above: bool) -> Line {
+pub fn handle_row(total: u64, os: u64, width: usize, above: bool) -> Line {
     let at = handle_at(total, os, width);
     let (cell, shifted) = (at / 2, at % 2 == 1);
     let mut pen = Pen::default().text(INDENT, FG);
@@ -207,7 +218,7 @@ fn split_bar(v: &View, os: u32, width: usize) -> Line {
     let cell = |gb: u32| ((f64::from(gb) / f64::from(v.total.max(1))) * width as f64).round() as usize;
     let used_end = cell(v.os_used).max(1);
     let first = cell(v.os_floor()).min(width);
-    let at = handle_at(v.total, os, width);
+    let at = handle_at(v.total.into(), os.into(), width);
     let (start, shifted) = (at / 2, at % 2 == 1);
     let mut pen = Pen::default().text(INDENT, FG);
     for i in 0..width {
@@ -237,7 +248,8 @@ pub fn chooser(v: &View, gb: u32, typed: &str, note: Option<&str>, room: usize) 
     let width = bar_width(room);
     let os = v.total.saturating_sub(gb);
     let mut lines = vec![Pen::default().text(INDENT, FG).bold("New split", FG).done()];
-    lines.extend([handle_row(v.total, os, width, true), split_bar(v, os, width), handle_row(v.total, os, width, false)]);
+    let (total, handle) = (v.total.into(), os.into());
+    lines.extend([handle_row(total, handle, width, true), split_bar(v, os, width), handle_row(total, handle, width, false)]);
     // The change against now, in a column as wide as its widest value.
     let change = |now: u32, then: u32| match then.cmp(&now) {
         std::cmp::Ordering::Greater => format!("{:>7}", format!("+{} GB", then - now)),
@@ -258,8 +270,7 @@ pub fn chooser(v: &View, gb: u32, typed: &str, note: Option<&str>, room: usize) 
     // The message's own line: there whether it says something or not.
     lines.push(Pen::default().text(INDENT, FG).text(note.unwrap_or_default(), YELLOW).done());
     // The keys, as many as fit.
-    let step = step_of(v.total, width);
-    let keys = [format!("← → {step} GB"), format!("↑ ↓ {} GB", step * 10), "type a size".to_owned(), "Enter takes it".to_owned(), "Esc leaves".to_owned()];
+    let keys = ["← → 1 GB".to_owned(), "↑ ↓ 10 GB".to_owned(), "type a size".to_owned(), "Enter takes it".to_owned(), "Esc leaves".to_owned()];
     let mut hint = String::new();
     for key in &keys {
         if hint.chars().count() + key.chars().count() + 3 > width {
@@ -338,24 +349,33 @@ pub fn press(first: u8, next: &mut dyn FnMut() -> Option<u8>) -> Press {
 /// The chooser's state between keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Chosen {
-    pub gb: u32,
+    pub bytes: u64,
     /// A size being typed.
     pub typed: String,
     /// Why the last key did not do what it asked.
     pub note: Option<String>,
 }
 
-/// What a key ends the choosing with.
+impl Chosen {
+    /// The size in whole GB, where only those are chosen.
+    pub fn gb(&self) -> u32 {
+        ((self.bytes + GB / 2) / GB) as u32
+    }
+}
+
+/// What a key ends the choosing with: the bytes taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ends {
-    Taken(u32),
+    Taken(u64),
     Left,
 }
 
-/// The sizes a bar's handle moves between, and what is said at their ends.
+/// The sizes a bar's handle moves between, in bytes, and what is said at
+/// their ends. The handle stops at whole GB between them and at both ends
+/// exactly: the smallest size, and the disk to its last block.
 pub struct Range {
-    pub least: u32,
-    pub most: u32,
+    pub least: u64,
+    pub most: u64,
     /// Said where a key asks for less, and for more.
     pub under: Option<String>,
     pub over: Option<String>,
@@ -363,36 +383,43 @@ pub struct Range {
     pub grows_left: bool,
 }
 
-/// What `key` makes of a size in `range`, `step` GB a press.
-pub fn turn(range: &Range, at: &Chosen, key: Press, step: u32) -> (Chosen, Option<Ends>) {
-    let mut now = Chosen { gb: at.gb, typed: at.typed.clone(), note: None };
-    let left = if range.grows_left { i64::from(step) } else { -i64::from(step) };
-    let fits = range.least..=range.most;
-    let between = format!("Between {} and {} GB.", range.least, range.most);
-    // Further than any disk: to the end on that side.
-    let end = left.signum() * i64::from(u32::MAX);
-    let moved = |by: i64, now: &mut Chosen| {
-        now.typed.clear();
-        let wanted = i64::from(now.gb) + by;
-        if wanted > i64::from(range.most) {
-            now.note = range.over.clone();
-        } else if wanted < i64::from(range.least) {
-            now.note = range.under.clone();
-        }
-        now.gb = wanted.clamp(i64::from(range.least), i64::from(range.most)) as u32;
+/// What `key` makes of a size in `range`: a GB a press, ten with up and down.
+pub fn turn(range: &Range, at: &Chosen, key: Press) -> (Chosen, Option<Ends>) {
+    let mut now = Chosen { bytes: at.bytes, typed: at.typed.clone(), note: None };
+    let left: i64 = if range.grows_left { 1 } else { -1 };
+    // A whole GB as the size it stands for: an end where that is one.
+    let stop = |gb: u64| match gb * GB {
+        bytes if bytes <= range.least + NEAR => range.least,
+        bytes if bytes + NEAR >= range.most => range.most,
+        bytes => bytes,
     };
+    let fits = |gb: u64| gb * GB + NEAR >= range.least && gb * GB <= range.most + NEAR;
+    let between = format!("Between {} and {} GB.", in_gb(range.least), in_gb(range.most));
+    let to = |bytes: u64, larger: bool, now: &mut Chosen| {
+        now.typed.clear();
+        if bytes == now.bytes {
+            now.note = if larger { range.over.clone() } else { range.under.clone() };
+        }
+        now.bytes = bytes;
+    };
+    let moved = |by: i64, now: &mut Chosen| {
+        // From between two whole GB: to the next of them on that side.
+        let from = whole(now.bytes).unwrap_or(if by < 0 { now.bytes.div_ceil(GB) } else { now.bytes / GB });
+        to(stop(from.saturating_add_signed(by)), by > 0, now);
+    };
+    let end = |larger: bool, now: &mut Chosen| to(if larger { range.most } else { range.least }, larger, now);
     match key {
         Press::Left => moved(left, &mut now),
         Press::Right => moved(-left, &mut now),
         Press::FarLeft => moved(10 * left, &mut now),
         Press::FarRight => moved(-10 * left, &mut now),
-        Press::Most => moved(end, &mut now),
-        Press::Least => moved(-end, &mut now),
+        Press::Most => end(left > 0, &mut now),
+        Press::Least => end(left < 0, &mut now),
         Press::Digit(c) if now.typed.len() < 4 => {
             now.typed.push(c);
             // The bar follows what is typed as far as it is a size that fits.
-            match now.typed.parse::<u32>() {
-                Ok(gb) if fits.contains(&gb) => now.gb = gb,
+            match now.typed.parse::<u64>() {
+                Ok(gb) if fits(gb) => now.bytes = stop(gb),
                 _ => now.note = Some(between),
             }
         }
@@ -400,25 +427,25 @@ pub fn turn(range: &Range, at: &Chosen, key: Press, step: u32) -> (Chosen, Optio
         Press::Backspace => {
             now.typed.pop();
         }
-        Press::Enter => match now.typed.parse::<u32>() {
-            Ok(gb) if !fits.contains(&gb) => now.note = Some(between),
-            _ => return (now.clone(), Some(Ends::Taken(now.gb))),
+        Press::Enter => match now.typed.parse::<u64>() {
+            Ok(gb) if !fits(gb) => now.note = Some(between),
+            _ => return (now.clone(), Some(Ends::Taken(now.bytes))),
         },
         Press::Leave => return (now, Some(Ends::Left)),
     }
     (now, None)
 }
 
-/// What `key` makes of the state, in a bar `width` cells wide.
-pub fn apply(v: &View, at: &Chosen, key: Press, width: usize) -> (Chosen, Option<Ends>) {
+/// What `key` makes of the state.
+pub fn apply(v: &View, at: &Chosen, key: Press) -> (Chosen, Option<Ends>) {
     let range = Range {
-        least: v.least,
-        most: v.most,
+        least: u64::from(v.least) * GB,
+        most: u64::from(v.most) * GB,
         under: Some(format!("{} needs at least {} GB.", v.name, v.least)),
         over: Some(format!("{} can't go below {} GB: it uses {} GB.", v.os, v.os_floor(), v.os_used)),
         grows_left: true,
     };
-    turn(&range, at, key, step_of(v.total, width))
+    turn(&range, at, key)
 }
 
 #[cfg(test)]
@@ -435,17 +462,16 @@ mod tests {
     }
 
     #[test]
-    fn every_press_moves_the_handle_at_any_width_and_size() {
+    fn a_press_is_one_gb_at_any_width_and_size() {
         for total in [16u32, 64, 128, 512, 2048] {
             for room in [24usize, 40, 80, 132, 200] {
                 let v = View { total, os_now: total / 2, os_used: total / 4, least: 1, most: total - total / 4 - 1, after: vec![], ..ipad() };
-                let width = bar_width(room);
-                let mut at = Chosen { gb: v.total - v.os_now, ..Default::default() };
+                let mut at = Chosen { bytes: u64::from(v.total - v.os_now) * GB, ..Default::default() };
                 for key in [Press::Left, Press::Left, Press::Left, Press::Right, Press::Right] {
-                    let (next, _) = apply(&v, &at, key, width);
-                    if next.gb != at.gb {
-                        let (before, after) = (chooser(&v, at.gb, "", None, room), chooser(&v, next.gb, "", None, room));
-                        assert_ne!(before[2].plain, after[2].plain, "{total} GB at {room} columns: {} -> {} GB left the bar as it was", at.gb, next.gb);
+                    let (next, _) = apply(&v, &at, key);
+                    assert!(next.gb().abs_diff(at.gb()) == 1 || next.note.is_some(), "{total} GB at {room} columns: {} -> {} GB", at.gb(), next.gb());
+                    if next != at {
+                        let after = chooser(&v, next.gb(), "", None, room);
                         // The handle's three rows are in the same columns.
                         let column = |l: &Line| l.plain.chars().position(|c| "▄▀▗▝▐┃".contains(c));
                         assert_eq!(column(&after[1]), column(&after[3]));
@@ -494,27 +520,26 @@ mod tests {
     #[test]
     fn the_keys_choose_within_the_limits() {
         let v = ipad();
-        let start = Chosen { gb: 68, ..Default::default() };
-        let go = |at: &Chosen, key| apply(&v, at, key, bar_width(100)).0;
+        let start = Chosen { bytes: 68 * GB, ..Default::default() };
+        let go = |at: &Chosen, key| apply(&v, at, key).0;
         // Left gives the system more; up goes the way right does.
-        assert_eq!(go(&start, Press::Left).gb, 69);
-        assert_eq!(go(&start, Press::Right).gb, 67);
-        assert_eq!(go(&start, Press::FarRight).gb, 58);
-        assert_eq!(go(&start, Press::FarLeft).gb, 72);
-        assert!(go(&start, Press::FarLeft).note.unwrap().contains("can't go below 56 GB"));
-        assert_eq!(go(&start, Press::Least).gb, 3);
+        assert_eq!(go(&start, Press::Left).gb(), 69);
+        assert_eq!(go(&start, Press::Right).gb(), 67);
+        assert_eq!(go(&start, Press::FarRight).gb(), 58);
+        assert_eq!(go(&start, Press::FarLeft).gb(), 72);
+        // The end says so only once a key can't go on.
+        let end = go(&start, Press::FarLeft);
+        assert!(end.note.is_none() && go(&end, Press::Left).note.unwrap().contains("can't go below 56 GB"));
+        assert_eq!(go(&start, Press::Least).gb(), 3);
         // A typed size moves the bar while it fits, and Enter takes it.
         let typed = go(&go(&start, Press::Digit('4')), Press::Digit('0'));
-        assert_eq!((typed.gb, typed.typed.as_str()), (40, "40"));
-        assert_eq!(apply(&v, &typed, Press::Enter, 96).1, Some(Ends::Taken(40)));
+        assert_eq!((typed.gb(), typed.typed.as_str()), (40, "40"));
+        assert_eq!(apply(&v, &typed, Press::Enter).1, Some(Ends::Taken(40 * GB)));
         // One that doesn't fit is not taken.
         let over = go(&go(&start, Press::Digit('9')), Press::Digit('9'));
-        assert_eq!(over.gb, 9);
-        assert_eq!(apply(&v, &over, Press::Enter, 96), (Chosen { note: Some("Between 3 and 72 GB.".into()), ..over.clone() }, None));
-        assert_eq!(apply(&v, &start, Press::Leave, 96).1, Some(Ends::Left));
-        // A large disk in a narrow window: a press is more than a GB.
-        assert_eq!(step_of(1024, bar_width(44)), 13);
-        assert_eq!(step_of(128, bar_width(133)), 1);
+        assert_eq!(over.gb(), 9);
+        assert_eq!(apply(&v, &over, Press::Enter), (Chosen { note: Some("Between 3 and 72 GB.".into()), ..over.clone() }, None));
+        assert_eq!(apply(&v, &start, Press::Leave).1, Some(Ends::Left));
     }
 
     #[test]

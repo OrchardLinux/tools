@@ -857,7 +857,7 @@ impl Term {
     /// GB for the system, or None when the person left (or this is no
     /// terminal with colours to draw it on: the caller asks in words then).
     pub fn choose_split(&mut self, view: &super::split_bar::View, start: u32) -> Option<u32> {
-        use super::split_bar::{apply, bar_width, chooser, press, Chosen, Ends};
+        use super::split_bar::{apply, chooser, press, Chosen, Ends, GB};
         if !self.tty || !self.color {
             return None;
         }
@@ -867,19 +867,19 @@ impl Term {
         let live = self.live.take();
         let saved = cbreak()?;
         forget_typed();
-        let mut at = Chosen { gb: start.clamp(view.least, view.most), ..Default::default() };
+        let mut at = Chosen { bytes: u64::from(start.clamp(view.least, view.most)) * GB, ..Default::default() };
         let mut drawn = 0;
         ASKING.store(true, Ordering::SeqCst);
         self.cursor(false);
         let ended = loop {
             let room = self.room().unwrap_or(79);
-            let lines = chooser(view, at.gb, &at.typed, at.note.as_deref(), room);
+            let lines = chooser(view, at.gb(), &at.typed, at.note.as_deref(), room);
             let screen: Vec<String> = lines.into_iter().map(|line| line.painted).collect();
             self.redraw(drawn, &screen);
             drawn = screen.len();
             let Some(first) = terminal_byte() else { break Ends::Left };
             let key = press(first, &mut || if waiting_byte() { terminal_byte() } else { None });
-            let (next, ends) = apply(view, &at, key, bar_width(room));
+            let (next, ends) = apply(view, &at, key);
             at = next;
             if let Some(ends) = ends {
                 break ends;
@@ -887,7 +887,7 @@ impl Term {
         };
         // What was chosen stays; the message's line and the keys go.
         let room = self.room().unwrap_or(79);
-        let last = chooser(view, at.gb, "", None, room);
+        let last = chooser(view, at.gb(), "", None, room);
         let keep = last.len() - 2;
         let screen: Vec<String> = last[..keep].iter().map(|line| line.painted.clone()).collect();
         self.redraw(drawn, &screen);
@@ -900,7 +900,7 @@ impl Term {
         }
         self.live = live;
         match ended {
-            Ends::Taken(gb) => Some(gb),
+            Ends::Taken(_) => Some(at.gb()),
             Ends::Left => None,
         }
     }
