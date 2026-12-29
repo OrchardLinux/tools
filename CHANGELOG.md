@@ -34,6 +34,10 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   USB it says so and lets you replug the cable and try again. `--demo` goes
   through it with a pretend device.
 - A boot partition that lost its name shows by its partition's name, not as "NO NAME".
+- The warning that another program, such as Brave or ChatGPT, is using your
+  iPhone or iPad now also appears when it is connected through a USB hub.
+  Orchard only looked at devices plugged straight into the computer (on a
+  Mac).
 - iPhone 8, 8 Plus and X: the ibss route no longer ends in iOS again about
   20 seconds after the exploit. Apple's iBSS could take the start for one
   after an abnormal reset and restart the phone before it came up on USB;
