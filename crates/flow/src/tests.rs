@@ -4297,3 +4297,22 @@ fn a_start_that_never_came_back_is_lost() {
     flow.state = waits(Device { whole_device: true, ..ipad6() }, true);
     assert!(!flow.start_lost());
 }
+
+/// A real run on an iPad Pro 10.5" (2026-12-29): the exploit's own restarts,
+/// the patched iBoot, off USB two seconds after m1n1 started, and nothing for
+/// 79 minutes until the plug was put in again.
+#[test]
+fn an_ipad_gone_after_m1n1_started_is_lost_until_it_is_back() {
+    let ipad = ipad6();
+    let gone = || Event::Detached { id: ipad6().id };
+    let mut flow = Flow { state: State::CreateAccount { device: ipad.clone(), account: Account::default(), env: None, erase_approved: false, slow: false }, at: Some((ipad.id.clone(), UsbMode::Dfu)), ..Flow::new() };
+    for event in [gone(), seen(ipad6(), UsbMode::PwnedDfu), gone(), seen(ipad6(), UsbMode::Recovery), gone()] {
+        flow = step(App::Installer, flow, event).0;
+        assert!(!flow.start_lost(), "{:?}", flow.state);
+    }
+    assert_eq!(timer(&flow.state).map(|(_, after)| after), Some(std::time::Duration::from_secs(150)), "{:?}", flow.state);
+    flow = step(App::Installer, flow, Event::Timeout).0;
+    assert!(flow.start_lost(), "{:?}", flow.state);
+    flow = step(App::Installer, flow, seen(ipad6(), UsbMode::Install)).0;
+    assert!(!flow.start_lost() && matches!(flow.state, State::CreateAccount { .. }), "{:?}", flow.state);
+}
