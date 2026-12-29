@@ -13,6 +13,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Run logs and the logs of the tools Orchard runs no longer contain your
+  Apple ID, its password or the code Apple sends, nor the password and PIN
+  you choose for the installed system or iOS's root password. They are
+  hidden from the moment you type or give them, so a log can be shared as
+  it is. Your Apple ID also no longer appears on xtool's command line.
 - `orchard run` compresses the firmware it adds to a RAM payload. A payload
   that grew too large was refused by iBoot on the ibss route, and the
   device started iOS instead: a J317's with its camera firmware, 39 MiB.
@@ -241,6 +246,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Installer and launcher
 
+- The installer's run log no longer contains your Apple ID, its password or
+  the code Apple sends, nor the system's password and PIN or iOS's root
+  password: a log can be shared as it is.
 - The launcher starts the device the same way: several installed systems are
   chosen on the device's own screen, no longer in the window.
 - After "Use the whole iPad instead" the end no longer says that iPadOS

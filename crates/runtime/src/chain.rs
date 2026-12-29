@@ -412,6 +412,12 @@ pub(crate) fn run_followed(command: crate::terminal::Terminal, log: (std::fs::Fi
     };
     drop(child);
     follow.finish();
+    // The tool's own file, kept next to the run log, as the run log has
+    // its lines: without what `watch.clean` leaves out (xtool's Apple ID)
+    // and without the run's secrets.
+    if let Ok(raw) = std::fs::read(&path) {
+        let _ = std::fs::write(&path, orchard_cache::runlog::clean(&(watch.clean)(&String::from_utf8_lossy(&raw))));
+    }
     let ended = ended?;
     let (mut lines, rest) = split_lines(&read());
     lines.extend((!rest.is_empty()).then_some(rest));

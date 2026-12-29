@@ -10,7 +10,8 @@
 //! Each line has the seconds since the run started and who said it. A line is
 //! written to the file the moment it is said, at the file's end, so a run
 //! that is cancelled or killed leaves its log up to there. An ECID is never
-//! written: the log can be posted as it is.
+//! written, nor a secret ([`secret`]: an Apple ID, a password, a code, a
+//! PIN): the log can be posted as it is.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -26,6 +27,8 @@ struct Log {
 static LOG: OnceLock<Log> = OnceLock::new();
 /// Values never written (the device's ECID, in the spellings tools print).
 static HIDDEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Secrets never written, in every spelling [`secret`] knows, longest first.
+static SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Starts this process's run log at `path` (added to, where it exists), with
 /// `title` in its first line. Once per process: a second start keeps the
@@ -115,10 +118,68 @@ pub fn hide(value: &str) {
     }
 }
 
-/// `text` as it is written: without the hidden values, and without the hex
-/// number behind any "ECID".
+/// Never writes `value` from here on: an Apple ID, a password, a code or
+/// a PIN, the moment it is known. Every spelling a tool or a formatter
+/// gives it is hidden: as it is, trimmed, escaped as Rust's `{:?}` and JSON
+/// write it, and percent-encoded; letters in any case. Values shorter than
+/// four characters are no secret anything could be told from.
+pub fn secret(value: &str) {
+    let mut forms = Vec::new();
+    for value in [value, value.trim()] {
+        let debug = format!("{value:?}");
+        let json = serde_json::to_string(value).unwrap_or_default();
+        for form in [value.to_owned(), debug[1..debug.len() - 1].to_owned(), json.get(1..json.len().saturating_sub(1)).unwrap_or("").to_owned(), percent_encoded(value)] {
+            let form = form.to_ascii_lowercase();
+            if form.chars().count() >= 4 && !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    if let Ok(mut secrets) = SECRETS.lock() {
+        for form in forms {
+            if !secrets.contains(&form) {
+                secrets.push(form);
+            }
+        }
+        // Longest first: a form inside a longer one leaves none of it behind.
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    }
+}
+
+/// `value` as a URL's query writes it: every byte but A-Z, a-z, 0-9 and
+/// `-._~` as %XX.
+fn percent_encoded(value: &str) -> String {
+    value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// `text` as the log writes it: without the secrets and the ECIDs. For a
+/// file of a tool's own output, kept next to the log.
+pub fn clean(text: &str) -> String {
+    cleaned(text)
+}
+
+/// Every place `value` (lower case) stands in `text`, in any case, as
+/// "(hidden)".
+fn replace_any_case(out: &mut String, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    let mut from = 0;
+    while let Some(at) = out[from..].to_ascii_lowercase().find(value).map(|i| from + i) {
+        out.replace_range(at..at + value.len(), "(hidden)");
+        from = at + "(hidden)".len();
+    }
+}
+
+/// `text` as it is written: without the secrets, the hidden values, and the
+/// hex number behind any "ECID".
 fn cleaned(text: &str) -> String {
     let mut out = text.to_owned();
+    if let Ok(secrets) = SECRETS.lock() {
+        for value in secrets.iter() {
+            replace_any_case(&mut out, value);
+        }
+    }
     if let Ok(hidden) = HIDDEN.lock() {
         for value in hidden.iter() {
             while let Some(at) = out.to_ascii_lowercase().find(value.as_str()) {
@@ -276,6 +337,18 @@ pub fn capture_stderr(echo: bool) -> bool {
     true
 }
 
+/// Where stderr went before the log took it, for a child that must write
+/// to the person's terminal and never into the log (a sign-in that asks
+/// for a password). None while stderr is not captured: it is that already.
+pub fn terminal_stderr() -> Option<std::process::Stdio> {
+    use std::os::fd::FromRawFd;
+    let captured = CAPTURED.lock().ok()?;
+    let terminal = captured.as_ref()?.terminal;
+    // SAFETY: a new descriptor of our own, the copy of one that stays open.
+    let fd = unsafe { libc::dup(terminal) };
+    (fd >= 0).then(|| unsafe { std::process::Stdio::from(std::os::fd::OwnedFd::from_raw_fd(fd)) })
+}
+
 /// Gives stderr back and waits (briefly) until what was written to it has
 /// reached the log and the terminal: before the process ends.
 pub fn release_stderr() {
@@ -334,6 +407,55 @@ mod tests {
         assert_eq!(cleaned("found 0x1A2B3C4D5E6F"), "found 0x(hidden)");
         assert_eq!(cleaned("CPID:8015 ECID:00AABBCCDDEEFF11 IBFL:3C"), "CPID:8015 ECID:(hidden) IBFL:3C");
         assert_eq!(cleaned("ecid = 0xAABBCCDDEEFF11, ECID unknown"), "ecid = (hidden), ECID unknown");
+    }
+
+    #[test]
+    fn a_secret_is_never_written_in_any_spelling() {
+        secret("Some.One+ios@iCloud.com");
+        secret("pa\"ss wörd&1");
+        assert_eq!(cleaned("Logged in as some.one+ios@icloud.com."), "Logged in as (hidden).");
+        assert_eq!(cleaned("SignIn { apple_id: \"Some.One+ios@iCloud.com\", password: \"pa\\\"ss wörd&1\" }"), "SignIn { apple_id: \"(hidden)\", password: \"(hidden)\" }");
+        assert_eq!(cleaned("{\"password\":\"pa\\\"ss wörd&1\"}"), "{\"password\":\"(hidden)\"}");
+        assert_eq!(cleaned("?u=Some.One%2Bios%40iCloud.com&p=pa%22ss%20w%C3%B6rd%261"), "?u=(hidden)&p=(hidden)");
+        assert_eq!(cleaned("SOME.ONE+IOS@ICLOUD.COM twice: some.one+ios@icloud.com"), "(hidden) twice: (hidden)");
+        // Too short to be told from anything: the log stays readable.
+        secret("ab");
+        assert_eq!(cleaned("ab abc"), "ab abc");
+    }
+
+    /// In a child process: a secret registered once is in none of the log's
+    /// lines, whether said, printed to stderr or formatted with `{:?}`.
+    #[test]
+    fn a_secret_reaches_the_file_through_no_door() {
+        if let Some(path) = std::env::var_os("ORCHARD_RUNLOG_SECRET_CHILD") {
+            let path = PathBuf::from(path);
+            start_at(&path, "test").expect("started");
+            secret("hunter2-secret");
+            secret("person@example.com");
+            #[derive(Debug)]
+            #[allow(dead_code)]
+            struct SignIn {
+                apple_id: String,
+                password: String,
+            }
+            line("orchard", &format!("{:?}", SignIn { apple_id: "person@example.com".into(), password: "hunter2-secret".into() }));
+            assert!(capture_stderr(false));
+            eprintln!("effect: SignIn {{ apple_id: \"person@example.com\", password: \"hunter2-secret\" }}");
+            release_stderr();
+            assert!(line_urgent("panic", "at hunter2-secret"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("hunter2") && !text.contains("person@"), "{text}");
+            assert_eq!(text.matches("(hidden)").count(), 5, "{text}");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("orchard-runlog-secret-{}.log", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runlog::tests::a_secret_reaches_the_file_through_no_door", "--nocapture", "--test-threads=1"])
+            .env("ORCHARD_RUNLOG_SECRET_CHILD", &path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
     }
 
     /// In a child process (the log and stderr are the process's own): lines

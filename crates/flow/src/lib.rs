@@ -737,7 +737,46 @@ pub struct Entry {
     pub default: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What must never be shown or written: an Apple ID, a password, a code.
+/// Its `{:?}` is `(hidden)`, so a state, event or effect formatted for a
+/// log carries none of it; [`Secret::expose`] gives it to where it goes.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+
+    /// The value itself, for the one place it goes (Apple, the device).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for Secret {
+    fn from(value: String) -> Secret {
+        Secret(value)
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(value: &str) -> Secret {
+        Secret(value.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(hidden)")
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Account {
     pub username: String,
     pub password: String,
@@ -748,6 +787,23 @@ pub struct Account {
     pub ssh: bool,
     /// The release asks for a lock screen PIN (`pin` under `[install.account]`).
     pub pin_asked: bool,
+}
+
+/// The password and the PIN as `(hidden)`: an account formatted for a log
+/// carries neither.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hidden = |value: &str| if value.is_empty() { "" } else { "(hidden)" };
+        f.debug_struct("Account")
+            .field("username", &self.username)
+            .field("password", &format_args!("{}", hidden(&self.password)))
+            .field("password_again", &format_args!("{}", hidden(&self.password_again)))
+            .field("pin", &format_args!("{}", hidden(&self.pin)))
+            .field("pin_again", &format_args!("{}", hidden(&self.pin_again)))
+            .field("ssh", &self.ssh)
+            .field("pin_asked", &self.pin_asked)
+            .finish()
+    }
 }
 
 impl Account {
@@ -816,8 +872,8 @@ pub enum State {
     /// The helper app is signed and installed (Dopamine, Amethyst): the first try
     /// finds out whether an Apple sign-in is needed.
     HelperInstalling { device: Device },
-    HelperSignIn { device: Device, apple_id: String, password: String, problem: Option<String>, busy: bool },
-    HelperCode { device: Device, code: String, problem: Option<String>, busy: bool },
+    HelperSignIn { device: Device, apple_id: Secret, password: Secret, problem: Option<String>, busy: bool },
+    HelperCode { device: Device, code: Secret, problem: Option<String>, busy: bool },
     HelperInstallFailed { device: Device, reason: String },
     /// The helper app is on the device: the user turns on Developer Mode,
     /// trusts it and opens it. No time limit; the device restarts in between.
@@ -869,7 +925,7 @@ pub enum State {
     EnteringKdfu { device: Device, why: Again, left: bool, problem: Option<String> },
     /// iOS's root password, for the sign-in over the cable ("alpine" unless
     /// it was changed). `problem`: why the last one was not taken.
-    KdfuPassword { device: Device, why: Again, password: String, problem: Option<String> },
+    KdfuPassword { device: Device, why: Again, password: Secret, problem: Option<String> },
     // Install
     CreateAccount {
         device: Device,
@@ -977,8 +1033,8 @@ pub enum Event {
     SetOptions(Options),
     /// The Options dialog was closed with Done: what was chosen is fetched.
     OptionsDone,
-    EditSignIn { apple_id: String, password: String },
-    EditCode(String),
+    EditSignIn { apple_id: Secret, password: Secret },
+    EditCode(Secret),
     SetOmarchySize(u32),
     Approve(bool),
     EditAccount(Account),
@@ -1144,7 +1200,7 @@ pub enum Event {
     SignedIn,
     // kDFU from the device's own iOS (kloader)
     /// The user typed iOS's root password.
-    EditIosPassword(String),
+    EditIosPassword(Secret),
     /// No key of ours signs in as root, and no password was given.
     KdfuNeedsPassword,
     /// iOS didn't take the password, with why.
@@ -1213,15 +1269,15 @@ pub enum Effect {
     /// The same, also where a copy that is still good should be there: the
     /// user asked for it again.
     InstallHelperAgain(DeviceId),
-    SignIn { apple_id: String, password: String },
-    SubmitCode(String),
+    SignIn { apple_id: Secret, password: Secret },
+    SubmitCode(Secret),
     /// Take the helper app off the device again (checkra1n's sessions).
     RemoveHelper(DeviceId),
     /// On a device running its own jailbroken iOS: copy kloader and the
     /// patched iBSS, schedule the wakes and run kloader, so it comes back in
     /// kDFU. `password`: iOS's root password the user typed; None: a key of
     /// ours, else the password given earlier (the command line's).
-    EnterKdfu { id: DeviceId, password: Option<String> },
+    EnterKdfu { id: DeviceId, password: Option<Secret> },
 }
 
 /// The whole state: the flow's screen state and the asset lane.
@@ -3498,7 +3554,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
 
         // ---- The helper app (Dopamine, Amethyst) ----
         (S::HelperInstalling { device }, E::HelperNeedsSignIn) => {
-            (S::HelperSignIn { device, apple_id: String::new(), password: String::new(), problem: None, busy: false }, none())
+            (S::HelperSignIn { device, apple_id: Secret::default(), password: Secret::default(), problem: None, busy: false }, none())
         }
         (S::HelperInstalling { device }, E::HelperInstalled) => (S::HelperSteps { device }, none()),
         (S::HelperInstalling { device }, E::HelperFailed(reason)) => (S::HelperInstallFailed { device, reason }, none()),
@@ -3516,7 +3572,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             let effect = Effect::SignIn { apple_id: apple_id.clone(), password: password.clone() };
             (S::HelperSignIn { device, apple_id, password, problem: None, busy: true }, vec![effect])
         }
-        (S::HelperSignIn { device, .. }, E::SignInNeedsCode) => (S::HelperCode { device, code: String::new(), problem: None, busy: false }, none()),
+        (S::HelperSignIn { device, .. }, E::SignInNeedsCode) => (S::HelperCode { device, code: Secret::default(), problem: None, busy: false }, none()),
         (S::HelperSignIn { device, apple_id, password, .. }, E::SignInRefused(why)) => {
             (S::HelperSignIn { device, apple_id, password, problem: Some(why), busy: false }, none())
         }
@@ -3608,7 +3664,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // 8.17: the helper app is there (or put there again); the user opens it.
         (state @ S::SplitInterrupted { .. }, E::HelperInstalled) => (state, none()),
         (S::SplitInterrupted { device, .. }, E::HelperNeedsSignIn) => {
-            (S::HelperSignIn { device, apple_id: String::new(), password: String::new(), problem: None, busy: false }, none())
+            (S::HelperSignIn { device, apple_id: Secret::default(), password: Secret::default(), problem: None, busy: false }, none())
         }
         (S::SplitInterrupted { device, .. }, E::HelperFailed(reason)) => (S::HelperInstallFailed { device, reason }, none()),
         // Into DFU mode by hand from 8.16: the round that starts the helper.
@@ -3697,8 +3753,8 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (S::EnteringKdfu { device: d, why, problem, .. }, E::Attached { device, .. }) if d.id == device.id => {
             (S::EnteringKdfu { device: carried(&d, device), why, left: true, problem }, none())
         }
-        (S::EnteringKdfu { device, why, .. }, E::KdfuNeedsPassword) => (S::KdfuPassword { device, why, password: String::new(), problem: None }, none()),
-        (S::EnteringKdfu { device, why, .. }, E::KdfuRefused(problem)) => (S::KdfuPassword { device, why, password: String::new(), problem: Some(problem) }, none()),
+        (S::EnteringKdfu { device, why, .. }, E::KdfuNeedsPassword) => (S::KdfuPassword { device, why, password: Secret::default(), problem: None }, none()),
+        (S::EnteringKdfu { device, why, .. }, E::KdfuRefused(problem)) => (S::KdfuPassword { device, why, password: Secret::default(), problem: Some(problem) }, none()),
         (S::EnteringKdfu { device, why, left, .. }, E::KdfuFailed(problem)) => (S::EnteringKdfu { device, why, left, problem: Some(problem) }, none()),
         (S::EnteringKdfu { device, why, left, problem: None }, E::Timeout) => {
             let problem = "It didn't show up in kDFU mode in time.".to_owned();
