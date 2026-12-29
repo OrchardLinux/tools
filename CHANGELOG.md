@@ -18,6 +18,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   `dev` and `nightly` tags move with every dev build). It said it could not
   reach GitHub, although the network worked, and built from the copy it
   had fetched before; it now takes the newest `main`.
+- iPhone 5: a storage shrink that iOS confirmed on one phone no longer lets
+  the install release the storage of another phone in the same run.
 - Run logs and the logs of the tools Orchard runs no longer contain your
   Apple ID, its password or the code Apple sends, nor the password and PIN
   you choose for the installed system or iOS's root password. They are

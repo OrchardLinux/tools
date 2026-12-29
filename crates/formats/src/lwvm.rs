@@ -162,20 +162,23 @@ pub fn release_tail(header: &[u8], end: u64) -> Result<Vec<u8>> {
     Ok(next)
 }
 
-static N42_RELEASE_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static N42_RELEASE_ALLOWED: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 
-/// Whether iOS has confirmed, in this run, that Data's filesystem is 3 GiB
-/// (resize-hfs-n42 `verify-shrink`): Linux can't read it, iOS encrypts it.
-/// Only then does an install plan iOS's release of Data's tail.
-pub fn allow_n42_release(allowed: bool) {
-    N42_RELEASE_ALLOWED.store(allowed, std::sync::atomic::Ordering::SeqCst);
+/// The table (its header, as iOS read it) of the one phone whose iOS has
+/// confirmed, in this run, that Data's filesystem is 3 GiB (resize-hfs-n42
+/// `verify-shrink`): Linux can't read it, iOS encrypts it. Only for this very
+/// table does an install plan iOS's release of Data's tail: every restore
+/// makes new GUIDs, so another phone's, or the same phone's after a restore,
+/// is never taken for it. None: forgotten, as every new try starts.
+pub fn allow_n42_release(table: Option<&[u8]>) {
+    *N42_RELEASE_ALLOWED.lock().unwrap_or_else(|e| e.into_inner()) = table.map(<[u8]>::to_vec);
 }
 
 /// The released header on an iPhone 5 whose table is still the restore's
 /// (two entries, Data ending at [`N42_DATA_ORIGINAL_END`]) and whose shrink
 /// iOS has confirmed ([`allow_n42_release`]); None otherwise.
 pub fn n42_released(header: &[u8]) -> Option<Vec<u8>> {
-    if !N42_RELEASE_ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
+    if N42_RELEASE_ALLOWED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(header) {
         return None;
     }
     let s = parse(header, header, None).ok()?;
