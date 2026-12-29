@@ -677,12 +677,11 @@ fn system(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given, arm: Opti
     if let Some(why) = install::unavailable_on(system, arm) {
         return Err(Error::new(Code::Unsupported, format!("{} isn't available for this device", system.name)).hint(why));
     }
-    let channel = match args.channel.as_deref().and_then(Channel::parse) {
+    let channel = match install::channel_given(args, system)? {
         Some(channel) => channel,
         None if system.channels.len() < 2 => system.pick(None),
         None => {
-            let rows: Vec<(String, String)> =
-                system.channels.iter().map(|offer| (offer.channel.label().to_string(), if offer.channel.is_newest() { "its newest build" } else { "its latest release" }.to_owned())).collect();
+            let rows: Vec<(String, String)> = system.channels.iter().map(|offer| (offer.title.clone(), offer.description.clone().unwrap_or_default())).collect();
             system.channels[ui.choose("Version", &rows).ok_or_else(left)?].channel
         }
     };

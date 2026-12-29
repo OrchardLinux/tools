@@ -59,7 +59,7 @@ nothing is wrapped or cut.
 
 | SOURCE | Is |
 | --- | --- |
-| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them; a name it had before, its `formerly`, still finds it): its first channel, or `--channel stable\|edge` (asked where it has both); stable is its latest release, edge its newest build of main (called dev by systems that name it so; either name works). The channel names the orchard the device gets |
+| a system's name | a system of orchard's list (`distributions.toml`, as the Orchard app lists them; a name it had before, its `formerly`, still finds it): its first channel, or `--channel NAME` (asked where it has several). A system names its channels as it likes; the list says what is behind each, its latest release or its newest build of main, and may give it a title and a description, shown as they are (`edge` and `dev` stand in for each other). The channel names the orchard the device gets |
 | an `https://` URL | a release index, or one release's manifest |
 | a file | the same, with the files it names read from beside it |
 | nothing, in a distribution checkout | the release its last `orchard build` made |

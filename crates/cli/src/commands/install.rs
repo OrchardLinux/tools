@@ -42,10 +42,10 @@ pub struct InstallArgs {
     /// The release index to install from (instead of SOURCE)
     #[arg(long)]
     pub index: Option<String>,
-    /// With a system's name: which of its builds, stable (its latest
-    /// release) or dev/edge (its newest build of main, by either name);
-    /// asked where it has both, else its first
-    #[arg(long, value_name = "CHANNEL", value_parser = ["stable", "dev", "edge"], requires = "source")]
+    /// With a system's name: which of its channels, by the name the system
+    /// gives it (Omarchy A: edge or stable); asked where it has several,
+    /// else its first
+    #[arg(long, value_name = "CHANNEL", requires = "source")]
     pub channel: Option<String>,
     /// Resize iPadOS first (opt-in): the system's space in GB, or leave the
     /// number out to see the storage and choose. Without --split the system
@@ -660,11 +660,23 @@ fn no_system_said(list: Option<&[orchard_runtime::distributions::Distribution]>)
     }
 }
 
+/// The system's channel that --channel names, where it is given.
+pub(super) fn channel_given(args: &InstallArgs, system: &orchard_flow::System) -> orchard_cache::Result<Option<orchard_flow::Channel>> {
+    let Some(name) = args.channel.as_deref() else { return Ok(None) };
+    let own = orchard_flow::Channel::parse(name).and_then(|wanted| system.named(wanted));
+    own.map(Some).ok_or_else(|| {
+        let has: Vec<&str> = system.channels.iter().map(|o| o.channel.name()).collect();
+        orchard_cache::Error::new(orchard_cache::Code::InvalidInput, format!("{} has no channel {name}", system.name)).hint(format!("It has: {}", has.join(", ")))
+    })
+}
+
 /// Which of a named system's channels: --channel, else its first. None: the
 /// system isn't in orchard's list (the run says so when it starts).
-fn which_channel(args: &InstallArgs, system: &str, list: Option<&[orchard_runtime::distributions::Distribution]>) -> Option<orchard_flow::Channel> {
-    let given = args.channel.as_deref().and_then(orchard_flow::Channel::parse);
-    given.or_else(|| Some(orchard_runtime::distributions::find(list?, system)?.system.pick(None)))
+fn which_channel(args: &InstallArgs, system: &str, list: Option<&[orchard_runtime::distributions::Distribution]>) -> orchard_cache::Result<Option<orchard_flow::Channel>> {
+    match list.and_then(|list| orchard_runtime::distributions::find(list, system)) {
+        Some(d) => Ok(channel_given(args, &d.system)?.or_else(|| Some(d.system.pick(None)))),
+        None => Ok(args.channel.as_deref().and_then(orchard_flow::Channel::parse)),
+    }
 }
 
 /// The distribution's release index for SOURCE: a URL or file as it is, else
@@ -2891,8 +2903,15 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     }
     let system = match named {
         Some(id) => {
-            let channel = which_channel(args, &id, list.as_deref());
-            Some((id, channel))
+            match which_channel(args, &id, list.as_deref()) {
+                Ok(channel) => Some((id, channel)),
+                Err(e) => {
+                    out.fail(e.to_string());
+                    let hint = e.hint.unwrap_or_default();
+                    out.muted(&hint);
+                    return finish(&mut out, Exit::Usage, "no-such-channel", &hint);
+                }
+            }
         }
         None => None,
     };
@@ -5407,7 +5426,7 @@ channels = [{ name = "stable" }]
 
     #[test]
     fn a_script_gets_the_channel_it_names_or_the_first() {
-        let channel = |given: &[&str]| which_channel(&install_args(given).unwrap(), given[0], Some(&listed()));
+        let channel = |given: &[&str]| which_channel(&install_args(given).unwrap(), given[0], Some(&listed())).unwrap();
         assert_eq!(channel(&["omarchy-a"]), Some(orchard_flow::Channel::Stable));
         assert_eq!(channel(&["omarchy-a", "--channel", "dev"]), Some(orchard_flow::Channel::Dev));
         // Not in the list: the run says so when it starts.
@@ -5430,7 +5449,10 @@ channels = [{ name = "stable" }]
         // edge, as Omarchy A names its newest build, is taken as dev is.
         let args = install_args(&["omarchy-a", "--channel", "edge"]).unwrap();
         assert_eq!(args.channel.as_deref().and_then(orchard_flow::Channel::parse), Some(orchard_flow::Channel::Edge));
-        assert!(install_args(&["omarchy-a", "--channel", "beta"]).is_none());
+        // A channel it doesn't have is never another one instead.
+        let args = install_args(&["omarchy-a", "--channel", "beta"]).unwrap();
+        let refused = which_channel(&args, "omarchy-a", Some(&listed())).unwrap_err();
+        assert_eq!((refused.to_string().contains("Omarchy A has no channel beta"), refused.hint.as_deref()), (true, Some("It has: stable, dev")));
     }
 
     #[test]

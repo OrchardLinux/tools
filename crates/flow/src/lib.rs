@@ -1432,58 +1432,77 @@ pub struct Flow {
     pub answered: Option<(Device, Account)>,
 }
 
-/// A system's channel: its latest release, or its newest build of main.
-/// The newest build goes by the name the system gives it: `dev`, or `edge`
-/// (upstream Omarchy's word, as Omarchy A calls it); both are the same
-/// build and stand in for each other where a system has only one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Channel {
-    Stable,
-    Dev,
-    /// Where nothing else was asked for: the newest build. A system that
-    /// has only its latest release still gets that ([`System::pick`]).
-    #[default]
-    Edge,
+/// A system's channel, by the name the system gives it. The name says
+/// nothing about the build behind it: orchard's list does (`from`), so one
+/// system's "stable" can be what another calls "edge".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Channel {
+    name: &'static str,
+    /// The newest build of the system's main; else its latest release.
+    newest: bool,
+}
+
+/// The names of the lists that give no `from`.
+#[allow(non_upper_case_globals)]
+impl Channel {
+    pub const Stable: Channel = Channel { name: "stable", newest: false };
+    pub const Dev: Channel = Channel { name: "dev", newest: true };
+    pub const Edge: Channel = Channel { name: "edge", newest: true };
+}
+
+/// Where nothing else was asked for. A system without it gets its first
+/// channel ([`System::pick`]).
+impl Default for Channel {
+    fn default() -> Channel {
+        Channel::Edge
+    }
 }
 
 impl Channel {
-    /// `stable`, `dev` or `edge`.
+    /// The channel called NAME (lowercase letters, digits, dots and dashes),
+    /// and whether it is the newest build of main.
+    pub fn new(name: &str, newest: bool) -> Option<Channel> {
+        let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
+        plain.then(|| Channel { name: kept(name), newest })
+    }
+
+    /// The one a person or a link names. What is behind it only the system
+    /// it is picked from says ([`System::named`]).
     pub fn parse(text: &str) -> Option<Channel> {
         match text.trim() {
-            "stable" | "latest" => Some(Channel::Stable),
             "dev" => Some(Channel::Dev),
             "edge" => Some(Channel::Edge),
-            _ => None,
+            name => Channel::new(name, false),
         }
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Channel::Stable => "stable",
-            Channel::Dev => "dev",
-            Channel::Edge => "edge",
-        }
+        self.name
     }
 
-    /// The system's name for it as the app and the terminal show it:
-    /// "Stable", "Dev", "Edge".
-    pub fn label(self) -> &'static str {
-        match self {
-            Channel::Stable => "Stable",
-            Channel::Dev => "Dev",
-            Channel::Edge => "Edge",
-        }
-    }
-
-    /// Whether it is the system's newest build of main (dev or edge).
+    /// Whether it is the system's newest build of main.
     pub fn is_newest(self) -> bool {
-        matches!(self, Channel::Dev | Channel::Edge)
+        self.newest
     }
 
-    /// The same build: equal, or both the newest build under either name.
+    /// The same name; dev and edge stand in for each other, as links and
+    /// scripts written before a system renamed its own say either.
     pub fn same(self, other: Channel) -> bool {
-        self == other || (self.is_newest() && other.is_newest())
+        let either = |c: Channel| matches!(c.name, "dev" | "edge");
+        self.name == other.name || (either(self) && either(other))
     }
+}
+
+/// A channel's name for as long as the program runs: lists hold few.
+fn kept(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = names.iter().find(|known| **known == name) {
+        return known;
+    }
+    let new: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.push(new);
+    new
 }
 
 /// A system that isn't available for a device: its name and why (orchard's
@@ -1549,6 +1568,18 @@ pub struct System {
 pub struct Offer {
     pub channel: Channel,
     pub orchard: Orchard,
+    /// What it is shown as: the list's `title`, else its name, capitalised.
+    pub title: String,
+    /// What the system says about it, where it does (`description`).
+    pub description: Option<String>,
+}
+
+impl Offer {
+    pub fn new(channel: Channel, orchard: Orchard) -> Offer {
+        let mut title = channel.name().to_owned();
+        title[..1].make_ascii_uppercase();
+        Offer { channel, orchard, title, description: None }
+    }
 }
 
 impl System {
@@ -1563,16 +1594,16 @@ impl System {
         self.id == id || self.formerly.iter().any(|f| f == id)
     }
 
-    /// Whether it has `channel`.
-    pub fn has(&self, channel: Channel) -> bool {
-        self.channels.iter().any(|o| o.channel.same(channel))
+    /// Its own channel for the one asked for, if it has it.
+    pub fn named(&self, wanted: Channel) -> Option<Channel> {
+        let all = || self.channels.iter().map(|o| o.channel);
+        all().find(|c| c.name() == wanted.name()).or_else(|| all().find(|c| c.same(wanted)))
     }
 
     /// `wanted` where it has it (under the system's own name for it), else
     /// its first channel.
     pub fn pick(&self, wanted: Option<Channel>) -> Channel {
-        let own = |w: Channel| self.channels.iter().find(|o| o.channel == w).or_else(|| self.channels.iter().find(|o| o.channel.same(w)));
-        wanted.and_then(own).or_else(|| self.channels.first()).map(|o| o.channel).unwrap_or_default()
+        wanted.and_then(|w| self.named(w)).or_else(|| self.channels.first().map(|o| o.channel)).unwrap_or_default()
     }
 
     /// The orchard of its `channel` (dev where it says nothing).
@@ -2462,7 +2493,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
                 State::ChooseSystem { selected, .. } => *selected,
                 _ => return (flow, out),
             };
-            if !flow.systems.get(at).is_some_and(|s| s.has(wanted)) {
+            if !flow.systems.get(at).is_some_and(|s| s.named(wanted).is_some()) {
                 return (flow, out);
             }
             if let State::ChooseSystem { channel, .. } = &mut flow.state {

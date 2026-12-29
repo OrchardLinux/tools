@@ -20,6 +20,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   mode instead of three. It
   shows the boot partition, the new system and what stays or is erased.
   Without a terminal and with `--json` it runs as before.
+- A system names its channels as it likes: the installers show its own names
+  and descriptions, and `--channel` takes them. A name the system doesn't have
+  is refused with the ones it has.
 - `orchard install` can erase iOS and give the system the whole storage, also
   where there is no room beside iOS. It takes one round into DFU mode and
   asks for `erase` after naming what goes.

@@ -2455,7 +2455,7 @@ fn without_dfu_enter_orchard_linux_is_left_running() {
 // ---- The one app: Install or Start, Choose a system ----
 
 fn offer(channel: Channel, orchard: Orchard) -> Offer {
-    Offer { channel, orchard }
+    Offer::new(channel, orchard)
 }
 
 fn systems() -> Vec<System> {
