@@ -207,8 +207,9 @@ fn unlocked(found: Found, there: &[String], global: &Global, catalog: &Catalog, 
     }
     let at = found.usb.location.clone();
     // The Mac's usbmuxd gives up on a device that stays locked for some
-    // minutes: it is on USB, and no unlocking is heard before a replug.
-    let mut dropped = dropped(&found.usb);
+    // minutes: it is on USB, and no unlocking is heard before a replug, which
+    // orchard does itself where it can.
+    let mut dropped = dropped(&found.usb) && !reconnected(ui, &found.usb);
     match dropped {
         true => ask_to_replug(ui, found.usb.product.as_deref()),
         false => ask_to_unlock(ui, found.usb.product.as_deref()),
@@ -229,12 +230,15 @@ fn unlocked(found: Found, there: &[String], global: &Global, catalog: &Catalog, 
         }
         match now.into_iter().find(|f| f.usb.location == at) {
             Some(found) if !silent(&found) => return Ok(Some(found)),
-            Some(found) => {
-                let before = std::mem::replace(&mut dropped, self::dropped(&found.usb));
-                if dropped && !before {
-                    ask_to_replug(ui, found.usb.product.as_deref());
+            // Tried once each time it is given up on.
+            Some(found) if !dropped && self::dropped(&found.usb) => {
+                dropped = !reconnected(ui, &found.usb);
+                match dropped {
+                    true => ask_to_replug(ui, found.usb.product.as_deref()),
+                    false => ui.now(&waiting(found.usb.product.as_deref())),
                 }
             }
+            Some(found) => dropped = dropped && self::dropped(&found.usb),
             None => {}
         }
     }
@@ -247,18 +251,53 @@ fn came(there: &[String], now: &[Found]) -> bool {
 }
 
 /// Whether usbmuxd answers and doesn't have `usb`, a device in iOS that is
-/// on USB: a moment after it was plugged in, or because it gave up on it.
+/// on USB.
+fn unlisted(usb: &orchard_usb::Device) -> bool {
+    let Some(udid) = usb.identity.udid.as_deref().filter(|_| !usb.approval_pending) else { return false };
+    let plain = |udid: &str| udid.replace('-', "").to_ascii_lowercase();
+    orchard_runtime::usbmux::devices(std::path::Path::new(orchard_runtime::usbmux::SOCKET)).is_ok_and(|all| !all.iter().any(|d| d.usb && plain(&d.udid) == plain(udid)))
+}
+
+/// Whether usbmuxd gave up on it: one that was just plugged in gets the time
+/// to be listed.
 fn dropped(usb: &orchard_usb::Device) -> bool {
-    let missing = || {
-        let Some(udid) = usb.identity.udid.as_deref() else { return false };
-        let plain = |udid: &str| udid.replace('-', "").to_ascii_lowercase();
-        orchard_runtime::usbmux::devices(std::path::Path::new(orchard_runtime::usbmux::SOCKET)).is_ok_and(|all| !all.iter().any(|d| d.usb && plain(&d.udid) == plain(udid)))
-    };
-    // One that was just replugged gets the time to be listed.
-    missing() && {
+    unlisted(usb) && {
         std::thread::sleep(Duration::from_secs(2));
-        missing()
+        unlisted(usb)
     }
+}
+
+/// Replugs a device usbmuxd gave up on without a hand on the cable: its hub
+/// switches the port off and on, or it is reset where no hub can. Whether
+/// usbmuxd has it again.
+fn reconnected(ui: &Ui, usb: &orchard_usb::Device) -> bool {
+    ui.now(&format!("Reconnecting your {}", word(usb.product.as_deref())));
+    let how = match orchard_usb::replug(&usb.location) {
+        Ok(true) => "port switched off and on".to_owned(),
+        Ok(false) => match orchard_usb::reset_device(usb) {
+            Ok(()) => "reset".to_owned(),
+            Err(e) => format!("reset: {e}"),
+        },
+        Err(e) => format!("port: {e}"),
+    };
+    let since = Instant::now();
+    let back = loop {
+        // A hub can take ten seconds to have it on USB again.
+        std::thread::sleep(Duration::from_millis(500));
+        let there = orchard_usb::list().unwrap_or_default().into_iter().find(|d| d.location == usb.location);
+        if there.is_some_and(|d| d.mode != Mode::Normal || !unlisted(&d)) {
+            break true;
+        }
+        if since.elapsed() > Duration::from_secs(20) {
+            break false;
+        }
+    };
+    orchard_cache::note!("usbmuxd gave up on the device at {}: {how}; {} after {:.1} s", usb.location, if back { "back" } else { "not back" }, since.elapsed().as_secs_f32());
+    back
+}
+
+fn waiting(product: Option<&str>) -> String {
+    format!("Waiting for your {}", word(product))
 }
 
 fn word(product: Option<&str>) -> &str {
@@ -268,14 +307,14 @@ fn word(product: Option<&str>) -> &str {
 fn ask_to_replug(ui: &Ui, product: Option<&str>) {
     let word = word(product);
     ui.warn(&format!("Unlock your {word}, then unplug the cable at the {word} and plug it back in."));
-    ui.now(&format!("Waiting for your {word}"));
+    ui.now(&waiting(product));
 }
 
 /// Asks for the device `product` ("iPhone") to be unlocked.
 pub fn ask_to_unlock(ui: &Ui, product: Option<&str>) {
     let word = word(product);
     ui.warn(&format!("Unlock your {word} and tap **Trust**."));
-    ui.now(&format!("Waiting for your {word}"));
+    ui.now(&waiting(product));
 }
 
 /// A device's name without its variant in brackets.
