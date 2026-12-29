@@ -115,6 +115,24 @@ pub fn choose_device(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui) -> 
 /// will do too (`other`: its name, offered with a key while none is there).
 /// None: such a one is connected, or was asked for.
 pub fn choose_or(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui, other: Option<&str>) -> Result<Option<Found>> {
+    loop {
+        match choose_once(global, catalog, wait, ui, other)? {
+            Choice::Device(found) => return Ok(Some(*found)),
+            Choice::Other => return Ok(None),
+            Choice::Again => {}
+        }
+    }
+}
+
+enum Choice {
+    Device(Box<Found>),
+    /// One that is no iPhone or iPad.
+    Other,
+    /// Another device was connected meanwhile: the choice is a new one.
+    Again,
+}
+
+fn choose_once(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui, other: Option<&str>) -> Result<Choice> {
     // A person at the terminal is waited for without a limit.
     let patient = ui.asks() && wait == 0;
     let mut until = Instant::now() + Duration::from_secs(wait);
@@ -125,10 +143,10 @@ pub fn choose_or(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui, other: 
         if other.is_some() {
             let not_apple = |d: &orchard_usb::Device| matches!(d.mode, Mode::Brom | Mode::Preloader | Mode::Fastboot | Mode::SamsungDownload);
             if orchard_usb::list().unwrap_or_default().iter().any(not_apple) {
-                return Ok(None);
+                return Ok(Choice::Other);
             }
             match ui.key(Duration::ZERO) {
-                Key::Char('f' | 'F') if asked => return Ok(None),
+                Key::Char('f' | 'F') if asked => return Ok(Choice::Other),
                 Key::Leave => return Err(Error::new(Code::Refused, LEFT)),
                 _ => {}
             }
@@ -154,6 +172,7 @@ pub fn choose_or(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui, other: 
         }
         std::thread::sleep(Duration::from_millis(300));
     };
+    let there: Vec<String> = found.iter().map(|f| f.usb.location.clone()).collect();
     if found.len() > 1 {
         if !ui.asks() {
             return Err(Error::new(Code::Ambiguous, format!("{} iPhones or iPads are connected", found.len())).hint(orchard_device::select::NAME_ONE));
@@ -167,11 +186,11 @@ pub fn choose_or(global: &Global, catalog: &Catalog, wait: u64, ui: &Ui, other: 
         };
         let rows: Vec<(String, String)> = found.iter().enumerate().map(|(i, f)| (shown(i), f.runs())).collect();
         let index = ui.choose("Device", &rows).ok_or_else(|| Error::new(Code::Refused, LEFT))?;
-        return unlocked(found.swap_remove(index), global, catalog, ui).map(Some);
+        return Ok(unlocked(found.swap_remove(index), &there, global, catalog, ui)?.map_or(Choice::Again, |found| Choice::Device(Box::new(found))));
     }
-    let only = unlocked(found.remove(0), global, catalog, ui)?;
+    let Some(only) = unlocked(found.remove(0), &there, global, catalog, ui)? else { return Ok(Choice::Again) };
     ui.answered("Device", &format!("{} · {}", brief(&only.name()), only.runs()));
-    Ok(Some(only))
+    Ok(Choice::Device(Box::new(only)))
 }
 
 /// Whether it runs iOS and doesn't say which device it is, as a locked one.
@@ -181,10 +200,10 @@ fn silent(found: &Found) -> bool {
 
 /// `found` once it says which device it is: a locked one doesn't, and what
 /// comes next depends on it. A person is asked to unlock it; taken into DFU
-/// mode by hand it goes on too.
-fn unlocked(found: Found, global: &Global, catalog: &Catalog, ui: &Ui) -> Result<Found> {
+/// mode by hand it goes on too. None: a device came that wasn't `there`.
+fn unlocked(found: Found, there: &[String], global: &Global, catalog: &Catalog, ui: &Ui) -> Result<Option<Found>> {
     if !ui.asks() || !silent(&found) {
-        return Ok(found);
+        return Ok(Some(found));
     }
     let at = found.usb.location.clone();
     ask_to_unlock(ui, found.usb.product.as_deref());
@@ -198,10 +217,20 @@ fn unlocked(found: Found, global: &Global, catalog: &Catalog, ui: &Ui) -> Result
                 return Err(Error::new(Code::Refused, LEFT));
             }
         }
-        if let Some(found) = devices(global, catalog).into_iter().find(|f| f.usb.location == at && !silent(f)) {
-            return Ok(found);
+        let now = devices(global, catalog);
+        if came(there, &now) {
+            return Ok(None);
+        }
+        if let Some(found) = now.into_iter().find(|f| f.usb.location == at && !silent(f)) {
+            return Ok(Some(found));
         }
     }
+}
+
+/// Whether a device is connected that wasn't `there`. One that left changes
+/// nothing: the person chose the locked one, and it may only be replugged.
+fn came(there: &[String], now: &[Found]) -> bool {
+    now.iter().any(|f| !there.contains(&f.usb.location))
 }
 
 /// Asks for the device `product` ("iPhone") to be unlocked.
@@ -219,6 +248,21 @@ pub fn brief(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_device_opens_the_choice_again_and_one_that_left_does_not() {
+        let at = |location: &str| {
+            let usb = orchard_usb::Device { mode: Mode::Linux, system: None, location: location.into(), address: 1, product: None, identity: Default::default(), approval_pending: false };
+            Found { usb, device: None, ios: None, ramdisk: None }
+        };
+        let locked = ["0x1130000".to_owned()];
+        assert!(!came(&locked, &[at("0x1130000")]));
+        assert!(came(&locked, &[at("0x1130000"), at("0x100000")]));
+        assert!(came(&locked, &[at("0x100000")]));
+        // Both were there: the locked one is replugged, the other isn't taken for it.
+        let both = ["0x1130000".to_owned(), "0x100000".to_owned()];
+        assert!(!came(&both, &[at("0x100000")]) && !came(&both, &[]));
+    }
 
     #[test]
     fn only_a_device_that_says_nothing_in_ios_is_silent() {
