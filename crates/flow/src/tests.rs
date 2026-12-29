@@ -4280,3 +4280,20 @@ fn a_list_coming_after_the_screen_selects_the_first_channel() {
     let flow = step(App::Installer, flow, Event::Systems(edge_first)).0;
     assert!(matches!(flow.state, State::ChooseSystem { channel: Channel::Stable, .. }), "{:?}", flow.state);
 }
+
+/// The plug is asked for once a start took too long with nothing on USB, and
+/// never where the cable is the device's power.
+#[test]
+fn a_start_that_never_came_back_is_lost() {
+    let mut flow = Flow::new();
+    let waits = |device: Device, slow| State::CreateAccount { device, account: Account::default(), env: None, erase_approved: false, slow };
+    flow.state = waits(ipad6(), true);
+    assert!(flow.start_lost());
+    flow.at = Some((ipad6().id, UsbMode::Dfu));
+    assert!(!flow.start_lost(), "still there: the exploit is at work");
+    flow.at = None;
+    flow.state = waits(ipad6(), false);
+    assert!(!flow.start_lost());
+    flow.state = waits(Device { whole_device: true, ..ipad6() }, true);
+    assert!(!flow.start_lost());
+}

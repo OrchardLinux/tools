@@ -785,7 +785,7 @@ fn meanwhile(round: &Round, unit: &Unit) -> (String, bool) {
     if flow.is_some_and(|flow| matches!(flow.state, State::UsbAccessNeeded)) {
         return ("Then this computer asks to allow USB access".into(), false);
     }
-    if flow.is_some_and(|flow| flow.boot_stalled) {
+    if flow.is_some_and(|flow| flow.boot_stalled) || round.lost() {
         return (unit.says("Unplug the cable at your iPad and plug it back in"), true);
     }
     if flow.is_some_and(Flow::refusing) {
@@ -1099,6 +1099,7 @@ fn pretend_unit(ui: &Ui, global: &Global, case: DemoInstall) -> Unit {
             }
         }
         DemoInstall::Firetv => set("ORCHARD_DEMO_DEVICE", "firetv"),
+        DemoInstall::Lost => set("ORCHARD_DEMO_LOST", "1"),
         _ => {}
     }
     let mut device = orchard_runtime::demo::device();
@@ -1117,7 +1118,7 @@ fn pretend_unit(ui: &Ui, global: &Global, case: DemoInstall) -> Unit {
     set(
         "ORCHARD_DEMO_ENV",
         match case {
-            DemoInstall::Fresh | DemoInstall::Retry | DemoInstall::Phone32 | DemoInstall::Firetv => "fresh",
+            DemoInstall::Fresh | DemoInstall::Retry | DemoInstall::Lost | DemoInstall::Phone32 | DemoInstall::Firetv => "fresh",
             DemoInstall::Existing => "existing",
             DemoInstall::Several => "several",
             DemoInstall::Shrink | DemoInstall::Erase => "full",

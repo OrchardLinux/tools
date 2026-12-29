@@ -3711,6 +3711,10 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
                 return finish(&mut out, Exit::NeedsInput, "not-split", "--split");
             }
             State::CreateAccount { account, env, .. } => {
+                if flow.start_lost() && !slow_said {
+                    slow_said = true;
+                    out.warn(orchard_flow::for_device(orchard_flow::START_LOST));
+                }
                 if !account_sent {
                     account_sent = true;
                     out.term.live(None);

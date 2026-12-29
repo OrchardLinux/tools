@@ -23,6 +23,10 @@ use std::time::{Duration, Instant};
 /// How often iOS's root password is asked for.
 const PASSWORDS: u32 = 3;
 
+/// How long the device is off USB before the plug is asked for: between two
+/// tries of the exploit it is gone for a moment, and must not be touched.
+const OFF_USB: Duration = Duration::from_secs(20);
+
 /// What a round is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Goal {
@@ -63,6 +67,7 @@ struct Told {
     stalled: bool,
     locked: bool,
     slow: bool,
+    lost: bool,
     unresponsive: bool,
     usbmuxd: Option<Usbmuxd>,
     disk: bool,
@@ -87,6 +92,8 @@ pub struct Round {
     /// The iOS version the device said while it ran it, or the flags give.
     ios: Option<OsVersion>,
     told: Told,
+    /// Since when the device is off USB.
+    off: Option<Instant>,
     /// The demo's start that doesn't work.
     fails: bool,
     since: Instant,
@@ -124,6 +131,7 @@ impl Round {
                 answered => answered,
             }),
             told: Told::default(),
+            off: None,
             fails,
             since: Instant::now(),
             demo: args.demo.is_some(),
@@ -142,6 +150,14 @@ impl Round {
     /// The next change within `wait`; false: none came. Without `ui` what a
     /// person has to do is left for [`Round::attend`].
     pub fn step(&mut self, ui: Option<&Ui>, wait: Duration) -> Result<bool> {
+        if let Some(ui) = ui {
+            let lost = self.lost();
+            if lost && !self.told.lost {
+                ui.warn(for_device(orchard_flow::START_LOST));
+                ui.now(for_device("Waiting for your iPad"));
+            }
+            self.told.lost = lost;
+        }
         let flow = match self.flows.recv_timeout(wait) {
             Ok(flow) => flow,
             Err(RecvTimeoutError::Timeout) => return Ok(false),
@@ -181,11 +197,18 @@ impl Round {
             }
             _ => {}
         }
+        self.off = if flow.at.is_none() { self.off.or(Some(Instant::now())) } else { None };
         self.flow = Some(flow);
         if let Some(ui) = ui {
             self.attend(ui)?;
         }
         Ok(true)
+    }
+
+    /// The device never came back from its start (`Flow::start_lost`).
+    pub fn lost(&self) -> bool {
+        let long = if self.demo { Duration::from_secs(3) } else { OFF_USB };
+        self.flow.as_ref().is_some_and(Flow::start_lost) && self.off.is_some_and(|since| since.elapsed() >= long)
     }
 
     /// Shows what the flow is at, and asks what it needs from the person;

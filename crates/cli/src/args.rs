@@ -430,6 +430,8 @@ pub enum DemoInstall {
     Erase,
     /// The first start doesn't work
     Retry,
+    /// It doesn't come back on USB until its plug is put in again
+    Lost,
     /// An iPhone 5: 32-bit, started from its own iOS
     Phone32,
     /// A Fire TV Stick: all of its storage

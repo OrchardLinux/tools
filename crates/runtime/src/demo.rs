@@ -487,14 +487,20 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                         due.push((at(2.5), Event::BootResumed));
                     }
                     due.push((at(1.), Event::Detached { id: ipad().id }));
-                    due.push((at(3.), attached(UsbMode::Install)));
+                    // ORCHARD_DEMO_LOST=1: it comes back only once its plug
+                    // was put in again.
+                    let lost = if std::env::var_os("ORCHARD_DEMO_LOST").is_some() { 22. } else { 0. };
+                    if lost > 0. {
+                        due.push((at(5.), Event::Timeout));
+                    }
+                    due.push((at(3. + lost), attached(UsbMode::Install)));
                     // iPadOS erased (8.21): the whole disk is room.
                     let layout = if next.whole_ipad {
                         erased_layout()
                     } else {
                         env_layout(*omarchy_gb)
                     };
-                    due.push((at(5.), Event::EnvReady { layout }));
+                    due.push((at(5. + lost), Event::EnvReady { layout }));
                 }
                 // The stick: its backup to this computer first, then the eMMC;
                 // it finishes in its install system and is unplugged.

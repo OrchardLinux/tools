@@ -44,7 +44,8 @@ In a development build `--demo` goes through the steps with a pretend device
 and touches nothing on USB: `--demo=fresh` (the default), `--demo=existing`
 (a running Debian that is replaced), `--demo=several` (two systems, one
 stays), `--demo=shrink` (no room), `--demo=erase` (no room, iPadOS is erased),
-`--demo=retry` (the first start fails), `--demo=phone32` (an iPhone 5, from
+`--demo=retry` (the first start fails), `--demo=lost` (it doesn't come back on
+USB until its plug is put in again), `--demo=phone32` (an iPhone 5, from
 its own iOS) or `--demo=firetv` (a Fire TV Stick).
 
 What it prints fits the terminal's width, as it is at that moment (`COLUMNS`

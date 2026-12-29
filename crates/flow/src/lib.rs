@@ -1963,6 +1963,19 @@ pub fn timeout(state: &State) -> Option<std::time::Duration> {
     timer(state).map(|(_, after)| after)
 }
 
+/// What to do where [`Flow::start_lost`] holds.
+pub const START_LOST: &str = "Your iPad is taking longer than usual. Unplug the cable at the iPad, wait 5 seconds, plug it back in.";
+
+impl Flow {
+    /// The install system should long be there, and nothing is on USB: its
+    /// start may have left the device's port off USB, which only the plug
+    /// put in again at the device undoes. Not for the devices that run on
+    /// the cable's power, or go from it into another start.
+    pub fn start_lost(&self) -> bool {
+        self.at.is_none() && matches!(&self.state, State::CreateAccount { device, env: None, slow: true, .. } if !device.whole_device && !replaces_data(device.model))
+    }
+}
+
 /// The current wait's timer: a name that changes whenever the wait does (so
 /// the driver starts it anew), and how long it runs before
 /// [`Event::Timeout`]. The flow keeps no clock.
