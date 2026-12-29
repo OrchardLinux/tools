@@ -34,7 +34,9 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   USB it says so and lets you replug the cable and try again. `--demo` goes
   through it with a pretend device.
 - `orchard dfu enter`, `resize` and `install` ask you to unlock a locked iPhone
-  or iPad and go on once it is, instead of waiting without a word.
+  or iPad and go on once it is, instead of waiting without a word. After some
+  minutes locked, a Mac stops talking to the device: then they ask you to
+  replug the cable too.
 - A boot partition that lost its name shows by its partition's name, not as "NO NAME".
 - When an iPhone or iPad doesn't come back on USB after `orchard install`
   started it, the install says so and asks you to unplug the cable at the
