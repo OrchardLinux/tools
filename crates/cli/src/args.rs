@@ -411,6 +411,8 @@ pub enum DemoDfu {
     Ios,
     /// Comes back in recovery mode after the first try
     Again,
+    /// Starts its own system again after the first try
+    Back,
 }
 
 /// What the pretend device of `orchard install --demo` has on its storage.

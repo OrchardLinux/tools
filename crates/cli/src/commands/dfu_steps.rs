@@ -370,14 +370,17 @@ fn pretend(ui: &Ui, global: &Global, case: DemoDfu) -> Result<String> {
     let device = orchard_runtime::demo::device();
     orchard_flow::set_device_model(device.model);
     let name = brief(&device.name).to_owned();
-    let runs = if case == DemoDfu::Ios { "iPadOS 16.5" } else { "Debian" };
+    let runs = if matches!(case, DemoDfu::Ios | DemoDfu::Back) { "iPadOS 16.5" } else { "Debian" };
     ui.answered("Device", &format!("{name} · {runs}"));
     pretend_way(ui, global, &device, case).map(|()| name)
 }
 
 /// The scripted way into DFU mode alone, for a command that goes on there.
 pub fn pretend_way(ui: &Ui, global: &Global, device: &Device, case: DemoDfu) -> Result<()> {
-    if case == DemoDfu::Ios {
+    if matches!(case, DemoDfu::Ios | DemoDfu::Back) {
+        if case == DemoDfu::Back {
+            std::env::set_var("ORCHARD_DEMO_FAILS", "1");
+        }
         return guided(ui, global, true, true);
     }
     let silent = std::cell::Cell::new(case == DemoDfu::NoAnswer);
@@ -528,6 +531,11 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
     let mut away: Option<Instant> = None;
     // The round's start was approved by the choice of the way.
     let mut started = false;
+    // Whether the next restart into recovery is approved: by the choice of the
+    // way, once. After a try each one waits for Enter; `back`: it does now,
+    // and whether that is at the round's start.
+    let mut go = true;
+    let mut back: Option<bool> = None;
     // The state answered last: each is answered once, or a second Continue
     // would start the countdown.
     let mut last = None;
@@ -552,6 +560,16 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                     return Err(left());
                 }
                 Key::Leave if run.stoppable() => send(Event::Cancel),
+                _ => {}
+            }
+        } else if let Some(at_start) = back {
+            match ui.key(Duration::ZERO) {
+                Key::Enter => {
+                    (go, back, started) = (true, None, at_start);
+                    ui.now(RESTARTING);
+                    send(Event::Continue);
+                }
+                Key::Leave => return Err(left()),
                 _ => {}
             }
         } else if away.is_some_and(|since| since.elapsed() > GONE) {
@@ -593,6 +611,7 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                 }
                 buttons = next.way() != Way::Cable;
                 started = false;
+                go = ui.yes();
                 *now = Some((next, Instant::now()));
             }
             (now, None) => {
@@ -615,6 +634,26 @@ fn guided(ui: &Ui, global: &Global, mut ask: bool, demo: bool) -> Result<()> {
                 return alone(ui, global, sequence, demo);
             }
             ui.say_restore();
+        }
+        // Its system started again after a try: nothing restarts it before
+        // Enter. Meanwhile it can go into DFU mode by hand.
+        let waits = match &flow.state {
+            _ if go || !matches!(seen, Some(UsbMode::Normal | UsbMode::Installed)) => None,
+            State::Found { device, mode, restart, .. } => orchard_flow::rules::found(App::Launcher, &flow.options, device, *mode, *restart).can_continue.then_some(false),
+            State::DfuAgain { recovery: None, awaits_start: true, .. } => Some(true),
+            _ => None,
+        };
+        if waits.is_some() {
+            if back.is_none() {
+                ui.warn(for_device(if seen == Some(UsbMode::Normal) { "That didn't work: your iPad started iPadOS again." } else { "That didn't work: your iPad started again." }));
+                term::forget_typed();
+                ui.now("Press Enter to try again");
+            }
+            back = waits;
+            continue;
+        }
+        if back.take().is_some() {
+            ui.now(for_device("Waiting for your iPad"));
         }
         let state = Some((std::mem::discriminant(&flow.state), seen));
         let first = std::mem::replace(&mut last, state) != state;

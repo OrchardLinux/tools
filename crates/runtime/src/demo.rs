@@ -312,11 +312,13 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
     // ORCHARD_DEMO_UNPLUGGED=1: nothing is connected at first.
     // ORCHARD_DEMO_RECOVERY=1: plugged in in recovery mode; =again: the
     // first run into DFU mode comes back in recovery.
+    // ORCHARD_DEMO_FAILS=1: the first run into DFU mode ends in iPadOS.
     // ORCHARD_DEMO_MODE=dfu|pwned|pongo|linux: found in that mode.
     // ORCHARD_DEMO_SIGNIN=1: the helper app (Dopamine in the Options) asks
     // for an Apple sign-in first.
     let recovery = std::env::var("ORCHARD_DEMO_RECOVERY").ok();
     let mut recovery_fails = recovery.as_deref() == Some("again");
+    let mut starts_ipados = std::env::var_os("ORCHARD_DEMO_FAILS").is_some();
     let opening = match std::env::var("ORCHARD_DEMO_MODE").ok().as_deref() {
         Some("dfu") => UsbMode::Dfu,
         Some("pwned") => UsbMode::PwnedDfu,
@@ -365,7 +367,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, given: orchard_flow:
                 // long as on the iPad 6 (or recovery again).
                 Effect::RestartFromRecovery(_) => {
                     due.push((at(0.4), Event::Detached { id: ipad().id }));
-                    let mode = if std::mem::take(&mut recovery_fails) { UsbMode::Recovery } else { UsbMode::Dfu };
+                    let mode = if std::mem::take(&mut recovery_fails) { UsbMode::Recovery } else if std::mem::take(&mut starts_ipados) { UsbMode::Normal } else { UsbMode::Dfu };
                     due.push((at(7.), attached(mode)));
                 }
                 // Into recovery mode: off USB, then there.
