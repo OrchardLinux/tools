@@ -18,6 +18,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   answer and showed a dash after that; now it waits until the device
   answers, and says "still starting" if that takes longer than 5 seconds.
   `--device` and `--ecid` find such a device too.
+- When a start stops while the device unwraps the firmware keys, `orchard`
+  says at which step, instead of "tool exited with exit status: 1".
 - Run logs and the logs of the tools Orchard runs no longer contain your
   Apple ID, its password or the code Apple sends, nor the password and PIN
   you choose for the installed system or iOS's root password. They are

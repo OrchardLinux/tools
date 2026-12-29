@@ -59,6 +59,21 @@ fn patch_not_run(message: &str) -> bool {
     message.ends_with("tool exited with exit status: 4")
 }
 
+/// The step a key operation stopped at (exit statuses 10 to 16, worker
+/// 0.1.7): the worker prints nothing there, since its output could hold keys.
+fn unwrap_step(message: &str) -> Option<&'static str> {
+    Some(match message.rsplit_once("tool exited with exit status: ")?.1 {
+        "10" => "it could not be opened over USB",
+        "11" => "it is no longer in the state gaster left it in",
+        "12" => "it did not take the command",
+        "13" => "it did not answer",
+        "14" => "its answer was not gaster's",
+        "15" => "its AES engine reported an error",
+        "16" => "the keys could not be handed over on this computer",
+        _ => return None,
+    })
+}
+
 const ABORT_MAX: &str = "ORCHARD_GASTER_ABORT_MAX";
 
 /// The longest wait before the worker aborts a setup transfer, unless the
@@ -306,6 +321,9 @@ impl Connect for orchard_usb::Host {
             } else if patch_not_run(&e.message) {
                 orchard_cache::Error::new(orchard_cache::Code::Io, "the boot ROM did not run gaster's patch after the USB reset")
                     .hint("the device is still in DFU mode, but the exploit can't start over on it: enter DFU mode again; if it happens again, plug the cable straight into the computer, without a hub")
+            } else if let Some(step) = unwrap_step(&e.message) {
+                orchard_cache::Error::new(orchard_cache::Code::Io, format!("the device did not unwrap the firmware keys: {step}"))
+                    .hint("enter DFU mode again to start over")
             } else {
                 e
             }
@@ -349,6 +367,10 @@ mod tests {
         }
         assert!(left_dfu("gaster: tool exited with exit status: 3"));
         assert!(patch_not_run("gaster: tool exited with exit status: 4"));
+        assert_eq!(unwrap_step("gaster: tool exited with exit status: 13"), Some("it did not answer"));
+        for other in ["1", "3", "4", "130"] {
+            assert_eq!(unwrap_step(&format!("gaster: tool exited with exit status: {other}")), None);
+        }
         assert!(!left_dfu("gaster: tool exited with exit status: 4") && !patch_not_run("gaster: tool exited with exit status: 3"));
     }
 }
