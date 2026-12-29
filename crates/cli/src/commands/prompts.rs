@@ -348,10 +348,17 @@ impl Screen {
     /// A short list that leaves nothing behind, below the rows `above`; the
     /// caller settles what stays. None: Esc.
     fn pick(&mut self, above: &[String], title: &str, names: &[&str]) -> Option<usize> {
+        self.pick_told(above, title, &[], names)
+    }
+
+    /// As [`Screen::pick`], with paragraphs under the question.
+    fn pick_told(&mut self, above: &[String], title: &str, told: &[String], names: &[&str]) -> Option<usize> {
         let mut on = 0;
         loop {
+            let room = self.room().saturating_sub(4);
+            let told = told.iter().flat_map(|text| rich(text, FG, room).into_iter().map(|row| format!("  {row}")).chain([String::new()]));
             let rows = names.iter().enumerate().map(|(i, name)| format!("  {} {}", Look.radio_symbol(&ThemeState::Active, i == on), ink(if i == on { TITLE } else { SUB }, name)));
-            self.block(&[above, &open("◆", BLUE, &strong(TITLE, title), rows)].concat());
+            self.block(&[above, &open("◆", BLUE, &strong(TITLE, title), told.chain(rows))].concat());
             let first = match self.term.typed(Duration::from_millis(500)) {
                 Typed::Byte(byte) => byte,
                 Typed::Nothing => continue,
@@ -429,7 +436,7 @@ impl Screen {
 
     /// The systems or the like of a step: `rows` are a name, a hint and why
     /// it can't be taken. None: Esc.
-    fn list(&mut self, title: &str, rows: &[(String, String, Option<String>)], open_end: Option<usize>) -> Option<usize> {
+    fn list(&mut self, title: &str, rows: &[(String, String, Option<String>)], open_ends: &[usize]) -> Option<usize> {
         /// Rows shown at once; a longer list moves under the mark.
         const SHOWN: usize = 12;
         let can = |i: &usize| rows[*i].2.is_none();
@@ -458,7 +465,7 @@ impl Screen {
                 Key::Up => on = (0..on).rev().find(can).unwrap_or(on),
                 Key::Down => on = (on + 1..rows.len()).find(can).unwrap_or(on),
                 Key::Enter => {
-                    if open_end != Some(on) {
+                    if !open_ends.contains(&on) {
                         self.answered(title, &rows[on].0);
                     }
                     return Some(on);
@@ -807,12 +814,12 @@ impl Ui {
         let mut screen = self.screen()?;
         screen.settle(&[]);
         term::forget_typed();
-        screen.list(title, rows, None)
+        screen.list(title, rows, &[])
     }
 
-    /// As [`Ui::choose`], where row `asks` has a question of its own, which
-    /// can lead back here: choosing it leaves nothing behind.
-    pub fn choose_or_ask(&self, title: &str, rows: &[(String, String)], asks: Option<usize>) -> Option<usize> {
+    /// As [`Ui::choose`], where the rows `asks` have a question of their own,
+    /// which can lead back here: choosing it leaves nothing behind.
+    pub fn choose_or_ask(&self, title: &str, rows: &[(String, String)], asks: &[usize]) -> Option<usize> {
         let mut screen = self.screen()?;
         screen.settle(&[]);
         term::forget_typed();
@@ -827,6 +834,19 @@ impl Ui {
         screen.settle(&[]);
         term::forget_typed();
         screen.pick(&[], title, names)
+    }
+
+    /// Whether the person really skips a step nearly everybody needs, with
+    /// what speaks against it; `answer` then stands as the step's.
+    pub fn skips(&self, (title, answer): (&str, &str), told: &[String]) -> bool {
+        self.screen().is_some_and(|mut screen| {
+            term::forget_typed();
+            let sure = screen.pick_told(&[], "Skip this step?", told, &["Don't skip", "Skip"]) == Some(1);
+            if sure {
+                screen.answered(title, answer);
+            }
+            sure
+        })
     }
 
     /// Whether the person really leaves, asked before long work is given up;

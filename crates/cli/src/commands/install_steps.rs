@@ -297,6 +297,9 @@ fn steps(ui: &Ui, global: &Global, args: &InstallArgs, given: &Given) -> Result<
     }
 }
 
+/// The way for a device whose storage was split by an earlier install.
+const SKIP: &str = "Skip this step";
+
 /// Where the system goes, asked before the device leaves its system, so that
 /// making room or erasing comes first: on the real storage where a Linux of
 /// ours runs and lists it, else by what the person wants. The install system
@@ -328,9 +331,10 @@ fn before(ui: &Ui, unit: &Unit, args: &InstallArgs, (name, space): (&str, Space)
             }
         }
     }
-    let (rows, ways) = wishes(&unit.os, seems_free(unit, args), resizable, erasable, space.minimum_gb());
+    let (rows, ways) = wishes(&unit.os, name, resizable, erasable);
+    let asks: Vec<usize> = (0..ways.len()).filter(|i| ways[*i] != Placed::Resize).collect();
     loop {
-        return Ok(match ways[ui.choose_or_ask("Storage", &rows, ways.iter().position(|way| *way == Placed::Erase)).ok_or_else(left)?] {
+        return Ok(match ways[ui.choose_or_ask("Storage", &rows, &asks).ok_or_else(left)?] {
             Placed::Resize => (Next::Room, Agreed::No),
             Placed::Erase => {
                 let things = vec![format!("{}, your apps and data", unit.os)];
@@ -339,26 +343,32 @@ fn before(ui: &Ui, unit: &Unit, args: &InstallArgs, (name, space): (&str, Space)
                 }
                 (Next::Erase(things), Agreed::No)
             }
-            _ => (Next::Install, Agreed::Beside),
+            _ => {
+                let why = [
+                    format!("{name} can only be installed into storage that has been split off for it. That happens once, during the first install."),
+                    for_device("Only skip it if this iPad has been set up before.").to_string(),
+                ];
+                if !ui.skips(("Storage", SKIP), &why) {
+                    continue;
+                }
+                (Next::Install, Agreed::Beside)
+            }
         });
     }
 }
 
-/// The ways to a place for the system where the storage can't be read yet,
-/// the likely one first: beside the device's own only where room seems to be
-/// there (`free` GB).
-fn wishes(os: &str, free: Option<u32>, resizable: bool, erasable: bool, needs: u32) -> (Vec<(String, String)>, Vec<Placed>) {
-    let free = free.filter(|gb| *gb >= needs);
-    let hint = free.map_or_else(|| "if you made room before".to_owned(), |gb| format!("about {gb} GB seem free"));
-    let beside = ((format!("Install beside {os}"), hint), Placed::Install);
+/// The ways to a place for the system where the storage can't be read yet.
+/// Nothing says then whether it was split before, so none is guessed: a
+/// first install makes room, and skipping that is asked once more.
+fn wishes(os: &str, name: &str, resizable: bool, erasable: bool) -> (Vec<(String, String)>, Vec<Placed>) {
     let mut ways = Vec::new();
     if resizable {
-        ways.push(((format!("Resize {os} first"), "your apps and data stay".to_owned()), Placed::Resize));
+        ways.push((("Split the storage".to_owned(), format!("{os} gives up space for {name}")), Placed::Resize));
     }
-    ways.insert(if free.is_some() { 0 } else { ways.len() }, beside);
     if erasable {
         ways.push(((format!("Erase {os}"), "everything on it goes".to_owned()), Placed::Erase));
     }
+    ways.push(((SKIP.to_owned(), for_device("only if this iPad has been set up before").to_string()), Placed::Install));
     ways.into_iter().unzip()
 }
 
@@ -372,15 +382,6 @@ fn listed(unit: &Unit, args: &InstallArgs) -> Option<Layout> {
     let store = orchard_cache::store::Store::open(unit.global.cache.as_deref()).ok()?;
     let one = orchard_device::select::Selector { location: Some(usb.location.clone()), ..Default::default() };
     orchard_runtime::storage_now::of_linux(store.dir(), &one).inspect_err(|e| orchard_cache::note!("the storage as it runs: {e}")).ok()
-}
-
-/// The GB that seem to be free after iOS while it runs; a hint, no more.
-fn seems_free(unit: &Unit, args: &InstallArgs) -> Option<u32> {
-    if let Some(case) = args.demo {
-        return (!matches!(case, DemoInstall::Shrink | DemoInstall::Erase)).then_some(32);
-    }
-    let found = unit.found.as_ref().filter(|found| found.ios.is_some())?;
-    orchard_runtime::storage_now::free_beside_ios(found.usb.identity.udid.as_deref()?)
 }
 
 /// Where the system goes on the storage the install system read, and the
@@ -1182,13 +1183,12 @@ mod tests {
     }
 
     #[test]
-    fn the_likely_way_comes_first() {
-        let order = |free, resizable, erasable| wishes("iOS", free, resizable, erasable, 3).1;
-        assert_eq!(order(None, true, true), [Placed::Resize, Placed::Install, Placed::Erase]);
-        assert_eq!(order(Some(32), true, true), [Placed::Install, Placed::Resize, Placed::Erase]);
-        // Too little counts as none, and what doesn't work isn't offered.
-        assert_eq!(order(Some(1), true, false), [Placed::Resize, Placed::Install]);
-        assert_eq!(order(None, false, true), [Placed::Install, Placed::Erase]);
+    fn making_room_comes_first_and_skipping_it_last() {
+        let order = |resizable, erasable| wishes("iOS", "Debian", resizable, erasable).1;
+        assert_eq!(order(true, true), [Placed::Resize, Placed::Erase, Placed::Install]);
+        // What doesn't work isn't offered.
+        assert_eq!(order(true, false), [Placed::Resize, Placed::Install]);
+        assert_eq!(order(false, true), [Placed::Erase, Placed::Install]);
     }
 
     #[test]

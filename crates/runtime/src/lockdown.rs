@@ -97,19 +97,6 @@ pub fn ask(socket: &Path, udid: &str) -> Result<Answers> {
     Ok(Answers { ecid, product, version, build, password_protected })
 }
 
-/// iOS's `TotalDiskCapacity` in bytes (domain `com.apple.disk_usage`), from
-/// a device that trusts this computer. Apple documents neither the key nor
-/// whether it follows a container that was made smaller.
-pub fn disk_total(socket: &Path, udid: &str) -> Result<Option<u64>> {
-    let mut session = session(socket, udid)?;
-    let mut body = Dictionary::new();
-    body.insert("Label".into(), "orchard-installer".into());
-    body.insert("Request".into(), "GetValue".into());
-    body.insert("Domain".into(), "com.apple.disk_usage".into());
-    body.insert("Key".into(), "TotalDiskCapacity".into());
-    Ok(request(&mut session, body)?.get("Value").and_then(Value::as_unsigned_integer))
-}
-
 /// The device's own certificate, as the pair record has it, is the one it
 /// must show: nothing else is asked of it. (Its key is too short for the
 /// signature checks of today's TLS libraries; the connection is the cable.)

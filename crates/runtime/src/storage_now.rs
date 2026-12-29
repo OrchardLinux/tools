@@ -2,7 +2,6 @@
 //! read only, before anything restarts. The install system reads the real
 //! layout again, and only that one is ever written to.
 use crate::install::flow_layout;
-use crate::{lockdown, usbmux};
 use orchard_boards::install_plan::Layout as Gpt;
 use orchard_cache::{Code, Error, Result};
 use orchard_device::select::Selector;
@@ -12,7 +11,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const GB: u64 = 1_000_000_000;
 /// A gap smaller than this is alignment, no room.
 const GAP: u64 = 1 << 20;
 const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
@@ -86,29 +84,11 @@ fn from_lsblk(list: &[u8]) -> Option<Layout> {
     Some(flow_layout(&gpt))
 }
 
-/// The GB that seem to be free after iOS, by its total alone: None where the
-/// total is a whole flash's (or nothing was said). Only a hint, never what
-/// an install goes by: Apple documents none of these values.
-pub fn seems_free(total: u64) -> Option<u32> {
-    let flash = [8u64, 16, 32, 64, 128, 256, 512, 1000, 2000].into_iter().map(|gb| gb * GB).find(|flash| total <= flash + flash / 20)?;
-    // A whole one says a few percent less than its name.
-    (total < flash - flash / 14).then(|| ((flash - total) / GB) as u32)
-}
-
-/// [`seems_free`] of the device with this UDID, where it trusts this
-/// computer already: it isn't asked to.
-pub fn free_beside_ios(udid: &str) -> Option<u32> {
-    let socket = Path::new(usbmux::SOCKET);
-    usbmux::pair_record(socket, udid).ok()?;
-    let total = lockdown::disk_total(socket, udid).inspect_err(|e| orchard_cache::note!("iOS's storage: {e}")).ok()??;
-    orchard_cache::note!("iOS's storage: TotalDiskCapacity {total}");
-    seems_free(total)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const GB: u64 = 1_000_000_000;
     const ROOT: &str = "b921b045-1df0-41c3-af44-4c6f280d3fae";
     const BOOT: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 
@@ -140,14 +120,5 @@ mod tests {
         assert_eq!(from_lsblk(&list(&[(1, APFS, 0, 32, ""), (2, "", 32, 32, "")])), None);
         assert_eq!(from_lsblk(&list(&[(1, ROOT, 0, 32, "")])), None);
         assert_eq!(from_lsblk(b"lsblk: unknown column"), None);
-    }
-
-    #[test]
-    fn a_whole_flash_says_nothing_about_room() {
-        for total in [63_989_493_760u64, 127_989_493_760, 31_989_469_184, 255_989_469_184] {
-            assert_eq!(seems_free(total), None, "{total}");
-        }
-        assert_eq!(seems_free(96 * GB), Some(32));
-        assert_eq!(seems_free(28 * GB), Some(4));
     }
 }

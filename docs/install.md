@@ -20,21 +20,22 @@ mode, so making room takes two rounds into DFU mode (the resize, then the
 install) and erasing iPadOS one. Elsewhere it is asked once the install
 system has read it. The ways:
 
-- **Install beside iPadOS**: into the space after it. Nothing is erased
-  without another question.
-- **Resize iPadOS first**: with the code of [`orchard resize`](resize.md)
+- **Split the storage**, the first install's way: iPadOS gives up space, with the code of [`orchard resize`](resize.md)
   from the ramdisk, or with an app where the ramdisk doesn't start
   ([The helper that resizes](#the-helper-that-resizes)). The run goes on with
   the install by itself.
 - **Erase iPadOS**: the system gets the whole storage
   ([Erasing iPadOS](#erasing-ipados)).
+- **Skip this step**, only for a device that has been set up before: into the
+  space that was split off then. It is asked once more, as nothing tells
+  before DFU mode whether there is any. Nothing is erased without another
+  question.
 
 A device that runs an Orchard system lists its partitions over SSH, and the
 step shows the whole disk at once: iPadOS, the boot partition, the new system
 and every other system, each with whether it stays, is new or will be erased.
-iPadOS doesn't say how the disk is split; where this computer is trusted and
-iPadOS gives a smaller total than the device has, the step says how much
-seems to be free. What counts is the disk as the install system reads it:
+iPadOS doesn't say how the disk is split, so nothing is said about it there.
+What counts is the disk as the install system reads it:
 it is compared with what you approved, and where it differs you are asked
 again. Only what is really replaced is erased, after typing `erase`. The
 system is downloaded while you put the device into DFU mode.
