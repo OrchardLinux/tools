@@ -153,9 +153,28 @@ pub struct Assets {
     /// No system is chosen yet (the one app): what comes from its release
     /// waits.
     pub held: bool,
+    /// How often each asset was asked for (`Effect::Fetch`), in [`ALL`]'s
+    /// order: what a fetch reports counts only for the asking it was
+    /// started by ([`Assets::asked`]).
+    pub asked_times: [u32; ALL.len()],
 }
 
 impl Assets {
+    /// The number of the latest `Effect::Fetch` of `asset`: the runtime
+    /// hands it back with what came of that fetch
+    /// (`Event::AssetReadyAt`, `Event::AssetFailedAt`), and an answer to
+    /// an earlier asking (the root of the system chosen before) is dropped.
+    pub fn asked(&self, asset: Asset) -> u32 {
+        ALL.iter().position(|a| *a == asset).map_or(0, |at| self.asked_times[at])
+    }
+
+    /// `asset` is asked for once more.
+    pub(crate) fn ask(&mut self, asset: Asset) {
+        if let Some(at) = ALL.iter().position(|a| *a == asset) {
+            self.asked_times[at] += 1;
+        }
+    }
+
     pub fn get(&self, asset: Asset) -> &AssetState {
         match asset {
             Asset::RootImage => &self.root_image,

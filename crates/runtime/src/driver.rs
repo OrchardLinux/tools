@@ -637,7 +637,7 @@ impl<O: Observer> Driver<O> {
 
     fn feed(&mut self, flow: Flow, event: Event) -> Flow {
         // Failures carry their reason only in the event: keep it.
-        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallRefusedUntouched(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
+        if matches!(event, Event::ChainFailed(_) | Event::AssetFailed(..) | Event::AssetFailedAt(..) | Event::SplitRefused(_) | Event::InstallRefused(_) | Event::InstallRefusedUntouched(_) | Event::InstallFinished { ok: false } | Event::SplitFinished { ok: false }) {
             self.observer.problem(&format!("failed: {event:?}"));
         }
         // A link's system: its name and wordmark as soon as the list is in.
@@ -649,7 +649,7 @@ impl<O: Observer> Driver<O> {
             }
         }
         let starting = flow.start_under_way();
-        let (mut next, effects) = step(self.app, flow, event);
+        let (mut next, mut effects) = step(self.app, flow, event);
         // What the install may do to the storage reaches its worker as the
         // flow has it, before this step's effects: the approval itself
         // (the device, what goes, the layout written on), never a switch.
@@ -678,7 +678,11 @@ impl<O: Observer> Driver<O> {
         let said = self.hold(&next);
         let refused = said.is_some() && next.state.working().is_some();
         if said != next.lock_refused {
-            next = step(self.app, next, Event::LockRefused(said)).0;
+            // (What that step asks to be fetched is fetched: the flow
+            // counts every asking, and holds the asset as under way.)
+            let (after, more) = step(self.app, next, Event::LockRefused(said));
+            next = after;
+            effects.extend(more.into_iter().filter(|e| matches!(e, Effect::Fetch(_))));
         }
         // A start the flow no longer waits for (given up, gone on, Back,
         // Quit): the tool still running for it (gaster's entry) is ended
@@ -1102,7 +1106,12 @@ impl<O: Observer> Driver<O> {
                     if effect == Effect::Fetch(orchard_flow::Asset::Chain) {
                         self.executor.want_chain(next.chain());
                     }
-                    self.executor.run(&effect, next.state.device())
+                    // What comes of a fetch is for this asking of it.
+                    let asked = match &effect {
+                        Effect::Fetch(asset) => Some(next.assets.asked(*asset)),
+                        _ => None,
+                    };
+                    self.executor.run_asked(&effect, next.state.device(), asked)
                 }
                 _ => {}
             }
@@ -1146,6 +1155,8 @@ impl<O: Observer> Driver<O> {
         let mut beside_told: Vec<orchard_flow::Other> = Vec::new();
         // The device picked among several that the run was narrowed to.
         let mut chosen: Option<orchard_flow::DeviceId> = None;
+        // The device the run was started for, before one was picked.
+        let only_given = self.only.clone();
         // Sightings in normal or recovery mode wait a moment: a device passes
         // through them on its way to DFU, and screens shouldn't flicker.
         let mut pending: std::collections::BTreeMap<orchard_flow::DeviceId, (Event, Instant)> = std::collections::BTreeMap::new();
@@ -1269,6 +1280,13 @@ impl<O: Observer> Driver<O> {
                         // its ECID, or (one that tells none) by its port.
                         if flow.chosen != chosen {
                             chosen = flow.chosen.clone();
+                            // It left before anything was begun with it: the
+                            // run is for the devices it was started for again.
+                            if chosen.is_none() {
+                                orchard_cache::note!("{} chosen: the device picked is gone; the run is for every device it was started for", crate::install::stamp());
+                                self.only = only_given.clone();
+                                named_at = None;
+                            }
                             if let Some(id) = &chosen {
                                 let mut only = self.only.clone().unwrap_or_default();
                                 match id.0.contains('-') {

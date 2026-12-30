@@ -504,3 +504,124 @@ fn the_install_says_a_failed_file_it_waits_for() {
     assert_eq!(flow.waited_failure().map(|(a, ..)| a), Some(Asset::RootImage));
     assert_eq!(flow.failed_asset().map(|(a, ..)| a), Some(Asset::RootImage));
 }
+
+/// 13. What a fetch reports counts for the asking it answers: the root of
+/// the system chosen before, finished a moment after another was chosen,
+/// doesn't mark the new one's as here.
+#[test]
+fn a_late_answer_of_a_fetch_counts_for_no_later_asking() {
+    let app = App::Installer;
+    let flow = Flow { options: installs(), asks_system: true, ..Flow::new() };
+    let (flow, _) = run(app, flow, vec![Event::Started, Event::Systems(systems(Orchard::Dev)), seen(ipad6(), UsbMode::Normal)]);
+    assert_eq!(flow.assets.root_image, AssetState::Fetching);
+    let first = flow.assets.asked(Asset::RootImage);
+    assert!(first > 0);
+    let (flow, e) = step(app, flow, Event::SelectSystem(1));
+    assert!(fetches(&e).contains(&Asset::RootImage), "{e:?}");
+    let second = flow.assets.asked(Asset::RootImage);
+    assert_eq!(second, first + 1);
+    // The first system's root, ready or failed: for nothing.
+    let (flow, _) = step(app, flow, Event::AssetReadyAt(Asset::RootImage, first));
+    assert_eq!(flow.assets.root_image, AssetState::Fetching);
+    let (flow, _) = step(app, flow, Event::AssetFailedAt(Asset::RootImage, first, Cause::Network, "down".into()));
+    assert_eq!(flow.assets.root_image, AssetState::Fetching);
+    // The one asked for now.
+    let (failed, _) = step(app, flow.clone(), Event::AssetFailedAt(Asset::RootImage, second, Cause::Network, "down".into()));
+    assert!(matches!(failed.assets.root_image, AssetState::Failed(Cause::Network, _)));
+    let (flow, _) = step(app, flow, Event::AssetReadyAt(Asset::RootImage, second));
+    assert_eq!(flow.assets.root_image, AssetState::Ready);
+    // Every fetch that goes out is counted, and no other asset's.
+    let (again, e) = step(app, flow.clone(), Event::SelectSystem(0));
+    assert_eq!(again.assets.asked(Asset::RootImage), second + u32::from(fetches(&e).contains(&Asset::RootImage)));
+    assert_eq!(again.assets.asked(Asset::Firmware), flow.assets.asked(Asset::Firmware));
+}
+
+/// 13. The ramdisk route's tools go by the chip: gaster where the patched
+/// iBSS starts the ramdisk, palera1n where Pongo does, and both only
+/// while the runtime hasn't said which boards go which way.
+#[test]
+fn the_ramdisk_route_fetches_the_tools_its_start_runs() {
+    use assets::Tool;
+    let app = App::Installer;
+    let tools = |through_pongo: Option<Vec<String>>, start| {
+        let flow = Flow { options: Options { start, ..installs() }, ramdisk_through_pongo: through_pongo, ..Flow::new() };
+        let (flow, _) = run(app, flow, vec![Event::Started, seen(ipad6(), UsbMode::Normal)]);
+        assert_eq!(flow.helper(), Some(Helper::Ramdisk));
+        flow.tools(app)
+    };
+    // By iBSS, and the install's start by iBSS too: gaster alone.
+    assert_eq!(tools(Some(Vec::new()), None), [Tool::Gaster]);
+    // Through Pongo: palera1n, and gaster for the install's start by iBSS.
+    assert_eq!(tools(Some(vec!["j71b".into()]), None), [Tool::Palera1n { two: false }, Tool::Gaster]);
+    assert_eq!(tools(Some(vec!["j71b".into()]), Some(Start::Palera1n)), [Tool::Palera1n { two: false }]);
+    // By iBSS with palera1n as the install's start: both, each for its own.
+    assert_eq!(tools(Some(Vec::new()), Some(Start::Palera1n)), [Tool::Gaster, Tool::Palera1n { two: false }]);
+    // Not told: both.
+    assert_eq!(tools(None, None), [Tool::Palera1n { two: false }, Tool::Gaster]);
+}
+
+/// The Fire TV Stick as the flow's tests have it.
+fn tank() -> Device {
+    Device { id: DeviceId("me-1f2e".into()), board: "tank".into(), name: "Fire TV Stick (2nd generation)".into(), model: Model::FireTvStick, sequence: Sequence::Cable, routes: Routes::default(), arm: true, whole_device: true, os: OsVersion::Unknown, ..ipad6() }
+}
+
+/// 13. A device no start of ours takes (the Fire TV Stick) fetches no
+/// boot files and no tools; nothing waits for them either.
+#[test]
+fn a_device_without_a_start_fetches_no_boot_files_and_no_tools() {
+    for app in [App::Installer, App::Launcher] {
+        let (flow, e) = run(app, Flow { options: installs(), ..Flow::new() }, vec![Event::Started, seen(tank(), UsbMode::Dfu)]);
+        assert_eq!(flow.chain(), None, "{app:?} {:?}", flow.state);
+        assert!(flow.tools(app).is_empty());
+        let fetched = fetches(&e);
+        // The launcher fetches for no start in particular before a device
+        // is there (once); with the stick known, nothing more.
+        let before_device = fetches(&step(app, Flow { options: installs(), ..Flow::new() }, Event::Started).1);
+        let with_device: Vec<Asset> = fetched[before_device.len()..].to_vec();
+        assert!(!with_device.contains(&Asset::Chain) && !with_device.contains(&Asset::Palera1n), "{app:?}: {with_device:?}");
+        if app == App::Installer {
+            assert_eq!((&flow.assets.chain, &flow.assets.palera1n), (&AssetState::Ready, &AssetState::Ready), "nothing to wait for");
+            assert!(with_device.contains(&Asset::PlatformLayer), "its board's files are fetched: {with_device:?}");
+        }
+    }
+}
+
+/// 13. `orchard dfu enter` starts nothing in DFU mode: it fetches neither
+/// the boot files nor the tools of a start.
+#[test]
+fn dfu_enter_fetches_nothing_a_start_sends() {
+    let options = Options { stop_in_dfu: true, wait_for_start: true, restart_linux: true, asks_linux_password: true, leaves_recovery: true, ..Options::default() };
+    let (flow, e) = run(App::Launcher, Flow { options, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Normal)]);
+    assert_eq!(fetches(&e), []);
+    assert_eq!((&flow.assets.chain, &flow.assets.palera1n), (&AssetState::Ready, &AssetState::Ready));
+    // A launch does, as before.
+    let (_, e) = run(App::Launcher, Flow { options: Options { wait_for_start: true, ..Options::default() }, ..Flow::new() }, vec![Event::Started, seen(ipad6(), UsbMode::Normal)]);
+    assert!(fetches(&e).contains(&Asset::Chain) && fetches(&e).contains(&Asset::Palera1n), "{e:?}");
+}
+
+/// 13. The device picked among several is the run's until it leaves
+/// before anything was begun with it: then the run is for whichever comes
+/// next, and the others are no longer "beside" it.
+#[test]
+fn a_picked_device_that_leaves_on_found_is_no_longer_the_runs() {
+    let app = App::Installer;
+    let other = Device { id: DeviceId("0x9999".into()), ..ipad6() };
+    let several = vec![Seen { device: ipad6(), mode: UsbMode::Normal }, Seen { device: other.clone(), mode: UsbMode::Normal }];
+    let mut flow = Flow { options: installs(), state: State::Several { devices: several }, ..Flow::new() };
+    flow.others = vec![Other { name: "iPad".into(), mode: "ios".into(), held_by: None }];
+    let (flow, _) = step(app, flow, Event::ChooseDevice(ipad6().id));
+    assert_eq!(flow.chosen, Some(ipad6().id));
+    assert!(matches!(flow.state, State::Found { .. }) && !flow.beside.is_empty());
+    // Still the run's while it is worked on, off USB or not.
+    let round = Flow { state: State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: true }, ..flow.clone() };
+    let (round, _) = step(app, round, Event::Detached { id: ipad6().id });
+    assert_eq!(round.chosen, Some(ipad6().id));
+    // Unplugged on Found: back to Connect, and nobody's.
+    let (flow, _) = step(app, flow, Event::Detached { id: ipad6().id });
+    assert!(matches!(flow.state, State::Connect), "{:?}", flow.state);
+    assert_eq!(flow.chosen, None);
+    assert!(flow.beside.is_empty());
+    // The other one is found as any device is.
+    let (flow, _) = step(app, flow, seen(other.clone(), UsbMode::Normal));
+    assert!(matches!(&flow.state, State::Found { device, .. } if device.id == other.id), "{:?}", flow.state);
+}
