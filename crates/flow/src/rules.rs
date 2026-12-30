@@ -160,6 +160,14 @@ pub struct Options {
     /// back. Off, such a device is only said not to respond, as in the
     /// window. The program's; SetOptions keeps it.
     pub reconnects: bool,
+    /// The program has a picker for several devices ("Device", the command
+    /// line): the flow settles on none while another device on USB has
+    /// yet to say which one it is ([`crate::Flow::reading_devices`]), asks
+    /// once with every device in it, and a device plugged in after one was
+    /// settled on never takes the run from it. Off, several devices are
+    /// the screen that asks to unplug all but one (the window). The
+    /// program's; SetOptions keeps it.
+    pub picks_device: bool,
     /// The launcher's run is at home in m1n1's proxy. A device found
     /// waiting there (an earlier start ended in it) has its entries read
     /// through the m1n1 that runs, in place of a restart by hand. And
@@ -193,6 +201,7 @@ impl Options {
         self.settles_storage = before.settles_storage;
         self.leaves_recovery = before.leaves_recovery;
         self.reconnects = before.reconnects;
+        self.picks_device = before.picks_device;
         self.leaves_proxy = before.leaves_proxy;
         self.quiet_fetches = before.quiet_fetches;
     }
@@ -200,7 +209,7 @@ impl Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false, reconnects: false, leaves_proxy: false, quiet_fetches: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false, reconnects: false, picks_device: false, leaves_proxy: false, quiet_fetches: false }
     }
 }
 
