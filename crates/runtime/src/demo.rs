@@ -15,6 +15,11 @@ fn ipad() -> Device {
     if firetv() {
         return stick();
     }
+    // ORCHARD_DEMO_SECOND: the other device was picked, and is the
+    // scripted one from then on.
+    if PHONE_PICKED.load(std::sync::atomic::Ordering::Relaxed) {
+        return phone();
+    }
     let device = ipad6();
     let (board, name, product, arm) = match std::env::var("ORCHARD_DEMO_DEVICE").ok().as_deref() {
         Some("appletv-hd") => ("j42d", "Apple TV HD", "AppleTV5,3", false),
@@ -31,6 +36,29 @@ fn ipad() -> Device {
         device.routes = Routes { kdfu: true, boot: vec![Start::Ibss], access: Vec::new() };
     }
     Device { board: board.into(), name: name.into(), model, sequence, arm, ..device }
+}
+
+/// The second device of ORCHARD_DEMO_SECOND was picked.
+static PHONE_PICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ORCHARD_DEMO_SECOND=1: a second device on USB, an iPhone 4s running an
+/// Omarchy A of ours. It says which one it is at once; the iPad, in
+/// iPadOS, three seconds later, as usbmuxd and lockdown take.
+fn phone() -> Device {
+    Device {
+        id: DeviceId("4594".into()),
+        board: "n94".into(),
+        name: "iPhone 4s".into(),
+        model: Model::IphoneHome,
+        sequence: Sequence::HomePower,
+        support: Support::Supported,
+        os: OsVersion::Unknown,
+        routes: Routes { kdfu: true, boot: vec![Start::Ibss], access: Vec::new() },
+        arm: true,
+        a11: false,
+        passcode: None,
+        whole_device: false,
+    }
 }
 
 /// ORCHARD_DEMO_DEVICE=firetv: the Fire TV Stick.
@@ -84,6 +112,13 @@ pub fn seal() {
 /// The demo's device.
 pub fn device() -> Device {
     ipad()
+}
+
+/// The demo's iPad, whatever case is played: for tests that want a device
+/// and run beside one that plays another (the cases are switches of the
+/// whole process).
+pub fn the_ipad() -> Device {
+    ipad6()
 }
 
 /// Whether the demo's device is a 32-bit board (ORCHARD_DEMO_DEVICE=n42).
@@ -146,6 +181,8 @@ thread_local! {
 /// - `unreadable`: an iPhone 4s in pwned DFU mode whose install system
 ///   can't read its storage; a disk file takes the system instead, after
 ///   a fresh start;
+/// - `devices`: two devices on USB, an iPhone 4s running Omarchy A and
+///   the iPad, which says which one it is three seconds after the phone;
 /// - `firetv`: a Fire TV Stick in download mode;
 /// - `no-account`, `usb-debugging`, `own-kernel`: the system sets no
 ///   account; lets this computer in by USB debugging; brings its own
@@ -172,6 +209,7 @@ pub fn play(case: &str) -> bool {
             set("ORCHARD_DEMO_MODE", "pwned");
             set("ORCHARD_DEMO_STORAGE", "unreadable");
         }
+        "devices" => set("ORCHARD_DEMO_SECOND", "1"),
         "firetv" => set("ORCHARD_DEMO_DEVICE", "firetv"),
         "no-account" | "usb-debugging" | "own-kernel" => set("ORCHARD_DEMO_RELEASE", case),
         "android" => set("ORCHARD_DEMO_RELEASE", "no-account usb-debugging own-kernel"),
@@ -638,6 +676,16 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         for (after, event) in locked(how) {
             due.push((at(0.2 + after), event));
         }
+    } else if std::env::var_os("ORCHARD_DEMO_SECOND").is_some() && !firetv() {
+        // Two devices: USB lists both from the start, the phone says which
+        // one it is at once, the iPad three seconds later.
+        PHONE_PICKED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let other = |name: &str, mode: &str| orchard_flow::Other { name: name.into(), mode: mode.into(), held_by: None };
+        due.push((at(wait - 0.1), Event::Others(vec![other("iPad", "ipados"), other("iPhone 4s", "linux")])));
+        due.push((at(wait), Event::Attached { device: phone(), mode: UsbMode::Installed }));
+        due.push((at(wait), Event::RunsOn { device: phone().id, name: Some("Omarchy A".into()) }));
+        due.push((at(wait + 3.), Event::Others(vec![other(&ipad6().name, "ipados"), other("iPhone 4s", "linux")])));
+        due.push((at(wait + 3.), attached(opening)));
     } else if !firetv() {
         due.push((at(wait), attached(opening)));
         // The demo's running Linux is a Debian.
@@ -664,6 +712,7 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     let mut feed = |flow: Flow, event: Event, due: &mut Vec<(Instant, Event)>, omarchy_gb: &mut u32| -> Flow {
         let on_steps = matches!(flow.state, orchard_flow::State::DownloadSteps { .. });
         let waited_pwned = matches!(flow.state, orchard_flow::State::WaitPwned { .. });
+        let (picked, refused) = (flow.chosen.clone(), flow.refusing());
         let was_whole = flow.whole_ipad;
         let hand = flow.hand;
         let (next, effects) = step(app, flow, event);
@@ -680,6 +729,17 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
         // it started): it reads the disk again.
         if !was_whole && next.whole_ipad && matches!(next.state, orchard_flow::State::CreateAccount { .. }) {
             due.push((at(1.), Event::EnvReady { layout: erased_layout() }));
+        }
+        // The second device was picked: it is the scripted one from here,
+        // and runs its Linux.
+        if picked.is_none() && next.chosen.as_ref() == Some(&phone().id) {
+            PHONE_PICKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // A tool that takes any device is next, and the other one is still
+        // plugged in: the scripted person unplugs it a few seconds after
+        // being asked to.
+        if next.chosen.is_some() && !refused && next.refusing() {
+            due.push((at(5.), Event::Beside(Vec::new())));
         }
         // The fresh start for a disk file chosen since: the scripted person
         // brings the device into pwned DFU mode again.

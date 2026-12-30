@@ -1779,7 +1779,15 @@ impl<O: Observer> Driver<O> {
                                 Event::Attached { device, mode: UsbMode::Installed } => runs.iter().find(|(id, _)| *id == device.id).map(|(_, name)| name.clone()),
                                 _ => None,
                             };
+                            // (Of any device on USB, for the picker.)
+                            let ran_on = match &event {
+                                Event::Attached { device, mode: UsbMode::Installed } => runs.iter().find(|(id, _)| *id == device.id).map(|(id, name)| (id.clone(), name.clone())),
+                                _ => None,
+                            };
                             flow = self.feed(flow, event);
+                            if let Some((device, name)) = ran_on.filter(|(device, name)| flow.runs_on(device) != name.as_deref()) {
+                                flow = self.feed(flow, Event::RunsOn { device, name });
+                            }
                             if let Some(name) = ran.filter(|name| *name != flow.runs && flow.ctx().at == Some(UsbMode::Installed)) {
                                 flow = self.feed(flow, Event::Runs(name));
                             }
