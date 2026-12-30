@@ -74,6 +74,10 @@ pub struct Answers {
     pub entry: Option<String>,
     /// resize --erase-linux: the partitions after the own system may go.
     pub erase_linux: bool,
+    /// `launch`: this computer can sign in to an installed system with
+    /// `orchard shell` (an install of its own left it the user and the
+    /// key). Not an answer: what the command found before the run.
+    pub signs_in: bool,
     /// Nobody is at a terminal: what the flags don't answer can't be asked.
     pub script: bool,
 }
