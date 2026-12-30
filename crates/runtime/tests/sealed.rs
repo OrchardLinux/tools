@@ -27,6 +27,17 @@ fn a_demo_touches_no_usb_no_usbmuxd_and_no_network() {
     assert!(orchard_runtime::silent::Host.replug("0x1130000").is_err());
     assert_eq!(orchard_runtime::silent::Host.listed("00008030-AB"), None, "usbmuxd is not asked");
 
+    // Every way of opening a device, also those that go by other paths
+    // (Samsung's download mode, m1n1's proxy).
+    let odin = orchard_usb::odin::Odin::open(&device).err().expect("refused");
+    assert!(odin.detail.contains("a demo is running") && odin.detail.contains(here), "{odin}");
+    let proxy = orchard_usb::m1n1::Proxy::open(&device).err().expect("refused");
+    assert!(proxy.detail.contains("a demo is running") && proxy.detail.contains(here), "{proxy}");
+    // The programs a start runs on this computer (palera1n, gaster,
+    // checkra1n) go against a device on USB: none is started.
+    let tool = orchard_device::host::refused_in_demo("gaster").unwrap_err();
+    assert_eq!((tool.code, tool.message.as_str()), (orchard_cache::Code::Refused, "a demo is running: gaster is not started on this computer"));
+
     // usbmuxd, the system's.
     let socket = Path::new(orchard_runtime::usbmux::SOCKET);
     let asked = orchard_runtime::usbmux::devices(socket).unwrap_err();

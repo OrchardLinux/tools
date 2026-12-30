@@ -103,6 +103,15 @@ fn timing_set() -> bool {
     ["ORCHARD_GASTER_USB_TIMEOUT", "ORCHARD_GASTER_ABORT_MIN", ABORT_MAX, ABORT_RAISE].iter().any(|name| std::env::var_os(name).is_some())
 }
 
+/// Refuses to start a program of a start while a demo is on
+/// (`orchard_usb::guard`): the tools go against a device on USB.
+pub fn refused_in_demo(name: &str) -> orchard_cache::Result<()> {
+    match orchard_usb::guard::sealed() {
+        true => Err(orchard_cache::Error::new(orchard_cache::Code::Refused, format!("a demo is running: {name} is not started on this computer"))),
+        false => Ok(()),
+    }
+}
+
 /// An outside tool and what it is run with. The entry that uses the tool
 /// decides all of it; the host writes the files out and runs the tool.
 pub struct Tool<'a> {
