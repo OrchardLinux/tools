@@ -352,7 +352,14 @@ fn by_flow(global: &Global, args: &Args, ramdisk: bool, started: Instant) -> Res
         quiet_fetches: true,
         ..Default::default()
     };
-    let driver = super::install::driver_options(App::Installer, global, None, None, None, false, None, None, None, None, options);
+    let mut driver = super::install::driver_options(App::Installer, global, None, None, None, false, None, None, None, None, options);
+    // --timeout bounds the ramdisk's start, and `orchard ramdisk-shell`
+    // finds the token of the ramdisk this run starts.
+    driver.ramdisk_start = Duration::from_secs(args.timeout);
+    if args.demo.is_none() {
+        let store = orchard_cache::store::Store::open(global.cache.as_deref())?;
+        driver.ramdisk_token = Some(super::ramdisk_shell::token_file(&store));
+    }
     let answers = Answers { split: args.size.map(Some), remove_snapshot: args.remove_snapshot, erase_linux: args.erase_linux, access: ramdisk.then_some(Helper::Ramdisk), script: !person, ..Default::default() };
     let program = Program { app: App::Installer, answers, ends: EndsAt::Room, demo: args.demo.is_some(), ready: 0 };
     let (ended, flow) = flow_loop::play(&ui, &program, driver, args.wait);
