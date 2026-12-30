@@ -277,7 +277,7 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
             true => session.device(),
             false => {
                 say("Waiting for the iBSS");
-                if unconfirmed { session.wait_for(Mode::Dfu, Duration::from_secs(30))? } else { session.wait_again(Duration::from_secs(30))? }
+                back_or_replugged(executor, session, unconfirmed)?
             }
         };
         if let Some(mark) = &back.identity.pwned {
@@ -306,6 +306,27 @@ fn start_with(executor: &Executor, session: &mut Session<Host>, board: &str, key
     }
 
     send_kernel(session, &restore, &mut say)
+}
+
+/// The device in DFU mode again after the iBSS's upload. It can stay off USB
+/// until its cable is plugged in again (j71, 2026-12-30): said after a while,
+/// with the time to do it.
+fn back_or_replugged<'a>(executor: &Executor, session: &'a mut Session<Host>, unconfirmed: bool) -> Result<&'a orchard_usb::Device> {
+    use orchard_flow::Event;
+    let first = match unconfirmed {
+        true => session.wait_for(Mode::Dfu, crate::chain::STALLED).map(drop),
+        false => session.wait_again(crate::chain::STALLED).map(drop),
+    };
+    match first {
+        Err(e) if e.code == Code::Timeout => {
+            let _ = executor.events().send(Event::BootStalled);
+            let back = session.wait_for(Mode::Dfu, crate::chain::REPLUG_WAIT).map(drop);
+            let _ = executor.events().send(Event::BootResumed);
+            back?;
+        }
+        other => other?,
+    }
+    Ok(session.device())
 }
 
 /// Whether the device in DFU mode is a running iBSS: it names neither its

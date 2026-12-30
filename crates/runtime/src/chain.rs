@@ -813,9 +813,9 @@ fn into_pongo(executor: &Executor, session: &mut Session<Host>, pongo_image: &st
 /// while Linux's port resets still run (a device that comes back by itself
 /// takes 7 to 8 s; a host that never brings it back needs the replug,
 /// orchard#686).
-const STALLED: Duration = Duration::from_secs(15);
+pub(crate) const STALLED: Duration = Duration::from_secs(15);
 /// How long Pongo is waited for once the person was asked to replug.
-const REPLUG_WAIT: Duration = Duration::from_secs(180);
+pub(crate) const REPLUG_WAIT: Duration = Duration::from_secs(180);
 /// A stall this old belongs to an earlier start.
 const STALL_FORGOTTEN: Duration = Duration::from_secs(180);
 static STALLED_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
