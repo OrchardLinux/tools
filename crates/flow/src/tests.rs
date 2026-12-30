@@ -6143,3 +6143,43 @@ fn a_failed_start_keeps_every_asset() {
         }
     }
 }
+
+// ---- Quit in recovery mode ----
+
+#[test]
+fn quit_in_recovery_mode_restarts_the_device_for_a_program_whose_run_ends_there() {
+    let ipad = on(ipad6(), "16.5");
+    let leaving = |leaves_recovery| Flow { options: Options { leaves_recovery, wait_for_start: true, ..Options::default() }, ..Flow::new() };
+    // The round for the install: Start sent it into recovery mode, where
+    // the guided run waits at Ready.
+    let in_recovery = |flow: Flow| steps_in(App::Installer, flow, vec![Event::Started, seen(ipad.clone(), UsbMode::Normal), Event::Skip, Event::ConfirmSkip, Event::Continue, Event::Detached { id: ipad.id.clone() }, seen(ipad6(), UsbMode::Recovery)]).0;
+    let flow = in_recovery(leaving(true));
+    assert!(matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Recovery), recovery: Some(_), .. }), "{:?}", flow.state);
+    let (after, e) = step(App::Installer, flow.clone(), Event::Quit);
+    assert_eq!(e, vec![Effect::RestartFromRecovery(ipad.id.clone()), Effect::Quit]);
+    assert_eq!(after.state, flow.state);
+    // The window's Quit leaves it as it is.
+    let (_, e) = step(App::Installer, in_recovery(leaving(false)), Event::Quit);
+    assert_eq!(e, vec![Effect::Quit]);
+    // Found in recovery mode with nothing begun: nothing of ours put it there.
+    let (found, _) = steps_in(App::Installer, leaving(true), vec![Event::Started, seen(ipad6(), UsbMode::Recovery)]);
+    assert_eq!(step(App::Installer, found, Event::Quit).1, vec![Effect::Quit]);
+    // In iOS, off USB, in DFU mode: nothing to restart.
+    let (round, _) = steps_in(App::Installer, leaving(true), vec![Event::Started, seen(ipad.clone(), UsbMode::Normal), Event::Skip, Event::ConfirmSkip]);
+    assert_eq!(step(App::Installer, round.clone(), Event::Quit).1, vec![Effect::Quit]);
+    let (away, _) = steps_in(App::Installer, round, vec![Event::Continue, Event::Detached { id: ipad.id.clone() }]);
+    assert_eq!(step(App::Installer, away, Event::Quit).1, vec![Effect::Quit]);
+    // The run restarted it with the buttons held: it is off USB on its way
+    // into DFU mode, and Quit sends nothing after it.
+    let (held, _) = steps_in(App::Installer, flow, vec![Event::Continue]);
+    let mut held = held;
+    while held.state.recovery().is_some_and(|run| !run.phase.restarting()) {
+        held = step(App::Installer, held, Event::Timeout).0;
+    }
+    let (held, _) = step(App::Installer, held, Event::Detached { id: ipad.id.clone() });
+    assert_eq!(step(App::Installer, held, Event::Quit).1, vec![Effect::Quit]);
+    // The launcher's round and `dfu enter` leave it the same way.
+    let launcher = steps_in(App::Launcher, leaving(true), vec![Event::Started, seen(ipad.clone(), UsbMode::Normal), Event::Continue, Event::Continue, Event::Detached { id: ipad.id.clone() }, seen(ipad6(), UsbMode::Recovery)]).0;
+    assert!(matches!(launcher.state, State::DfuAgain { seen: Some(UsbMode::Recovery), .. }), "{:?}", launcher.state);
+    assert_eq!(step(App::Launcher, launcher, Event::Quit).1, vec![Effect::RestartFromRecovery(ipad.id.clone()), Effect::Quit]);
+}

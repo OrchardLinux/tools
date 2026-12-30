@@ -5263,6 +5263,16 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         (state @ S::Starting { .. }, E::Continue) => (state, vec![Effect::Quit]),
         // Quitting from the temporary iPadOS restarts the iPad into normal iPadOS.
         (state @ (S::WaitingForIpados { .. } | S::ChooseSplit { .. } | S::SplitDone { .. }), E::Quit) => (state, vec![Effect::RestartIpad, Effect::Quit]),
+        // Quit on a round's screen with the device in recovery mode, for a
+        // program whose run ends there (the command line): it is restarted
+        // into its own system first, rather than left in recovery mode.
+        // (Auto-boot is back on since it was seen there, PrepareRecovery.)
+        // Not once its run restarted it with the buttons held: it is on its
+        // way into DFU mode then, and off USB.
+        (state @ S::DfuAgain { seen: Some(UsbMode::Recovery), .. }, E::Quit) if ctx.options.leaves_recovery => {
+            let id = state.device().expect("a round's device").id.clone();
+            (state, vec![Effect::RestartFromRecovery(id), Effect::Quit])
+        }
         (state, E::Quit) => (state, vec![Effect::Quit]),
 
         // Anything else leaves the state as it is.

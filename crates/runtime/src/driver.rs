@@ -657,6 +657,9 @@ impl<O: Observer> Driver<O> {
         self.observer.stepped(&next);
         // The list that was read before the start, for the flow's question.
         let mut systems_here = None;
+        // The run ends with this step: what it still sends a device goes
+        // out before it does.
+        let quitting = effects.contains(&Effect::Quit);
         for effect in effects {
             hide_secrets(&effect);
             let acts_on_device = matches!(
@@ -821,6 +824,7 @@ impl<O: Observer> Driver<O> {
                 Effect::RemoveSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RemoveSnapshot { name: name.clone() })),
                 Effect::RenameSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RenameSnapshot { name: name.clone() })),
                 Effect::PrepareRecovery(id) => crate::recovery_mode::spawn(id, false, self.events.clone()),
+                Effect::RestartFromRecovery(id) if quitting => crate::recovery_mode::restart_before_quit(id, Duration::from_secs(6)),
                 Effect::RestartFromRecovery(id) => crate::recovery_mode::spawn(id, true, self.events.clone()),
                 Effect::BootInstallEnv(_) | Effect::BootIpadosWithOverlay(_) => {
                     self.choose(&next, matches!(effect, Effect::BootInstallEnv(_)));
