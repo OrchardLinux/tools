@@ -125,6 +125,10 @@ pub fn around(cx: &Cx, step: &mut Step) {
     if cfg!(target_os = "macos") && (flow.held_back || (cx.program.demo && guided)) {
         step.said.push(Said { key: "allow".into(), what: What::Warn(says(ALLOW)) });
     }
+    // Held back for long: macOS asks again when it is plugged in again.
+    if cfg!(target_os = "macos") && flow.held_long {
+        step.said.push(Said { key: "replug".into(), what: What::Warn(says(REPLUG)) });
+    }
     if let Some((_, name)) = &flow.used_by {
         step.notices.push(Said { key: format!("used by {name}"), what: What::Warn(says(&format!("{name} is using your iPad."))) });
     }

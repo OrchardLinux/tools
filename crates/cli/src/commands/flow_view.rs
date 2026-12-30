@@ -584,6 +584,10 @@ fn fetch_failed(cx: &Cx) -> Option<(Error, &'static str, String)> {
 fn screen(cx: &Cx) -> Step {
     // DFU mode is where a run that only goes there ends.
     if let (EndsAt::Dfu, State::Found { device, mode: UsbMode::Dfu | UsbMode::PwnedDfu, .. }) = (cx.program.ends, &cx.flow.state) {
+        // No program can open it before Allow is clicked: not over yet.
+        if cx.flow.waits_for_allow() {
+            return Step::waiting("dfu allow", step_device::ALLOWING);
+        }
         return Step::ends(End::Reached(format!("{} is in DFU mode", short(device))));
     }
     // The account is typed while the device starts, whatever that takes.

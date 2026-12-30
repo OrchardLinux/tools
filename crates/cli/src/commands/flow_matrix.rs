@@ -158,10 +158,14 @@ fn splitting(layout: Layout, only_room: bool) -> Flow {
 }
 
 /// The flow after `events`, and what it started.
-fn sent(mut flow: Flow, events: &[Event]) -> (Flow, Vec<Effect>) {
+fn sent(flow: Flow, events: &[Event]) -> (Flow, Vec<Effect>) {
+    sent_as(App::Installer, flow, events)
+}
+
+fn sent_as(app: App, mut flow: Flow, events: &[Event]) -> (Flow, Vec<Effect>) {
     let mut effects = Vec::new();
     for event in events {
-        let (next, out) = step(App::Installer, flow, event.clone());
+        let (next, out) = step(app, flow, event.clone());
         effects.extend(out.into_iter().filter(|e| !matches!(e, Effect::Fetch(_))));
         flow = next;
     }
@@ -335,4 +339,34 @@ fn where_nothing_would_start_the_buttons_steps_are_drawn() {
         let (flow, _) = sent(flow, &[Event::Detached { id: dev().id }, Event::Attached { device: dev(), mode: UsbMode::Dfu }]);
         assert!(!matches!(flow.state, State::DfuAgain { why: Again::RetryPrepare, seen: Some(UsbMode::PwnedDfu), .. }), "{}", kind(&flow.state));
     }
+}
+
+/// Held back by macOS for long: the plug put in again brings its question
+/// back, and that is said. A run that ends in DFU mode waits there for
+/// Allow, since no program can open the device before, and ends once the
+/// flow says the wait is over.
+#[test]
+fn a_device_held_back_is_asked_to_be_replugged_and_waited_for() {
+    let app = App::Launcher;
+    let program = Program { app, answers: Answers::default(), ends: EndsAt::Dfu, demo: false, ready: 0 };
+    let mut flow = flow_of(State::Found { device: dev(), mode: UsbMode::Dfu, confirm_skip: false, restart: false }, Some(UsbMode::Dfu), None);
+    flow.options.stop_in_dfu = true;
+    let local = Local::default();
+    assert!(matches!(view(&flow, &program, &local).end, Some(End::Reached(_))));
+    let (flow, _) = sent_as(app, flow, &[Event::HeldBack(true)]);
+    assert!(flow.waits_for_allow());
+    let held = view(&flow, &program, &local);
+    assert_eq!((held.end.is_none(), held.live.clone()), (true, Some(Live::Now(step_device::ALLOWING.into()))));
+    let said = |step: &Step| step.notices.iter().chain(&step.said).any(|said| matches!(&said.what, What::Warn(text) if text.contains("plug it back in")));
+    assert!(!said(&held));
+    let (flow, _) = sent_as(app, flow, &[Event::HeldLong]);
+    let long = view(&flow, &program, &local);
+    assert_eq!((long.end.is_none(), said(&long)), (true, cfg!(target_os = "macos")));
+    // Esc leaves the wait.
+    assert!(act(&flow, &program, &local, &long, Answer::Left).end.is_some());
+    // The wait is over, or Allow was clicked: the run ends as reached.
+    let (over, _) = sent_as(app, flow.clone(), &[Event::HeldLong]);
+    assert!(!over.waits_for_allow() && matches!(view(&over, &program, &local).end, Some(End::Reached(_))));
+    let (allowed, _) = sent_as(app, flow, &[Event::HeldBack(false)]);
+    assert!(matches!(view(&allowed, &program, &local).end, Some(End::Reached(_))));
 }
