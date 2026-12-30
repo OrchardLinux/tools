@@ -2790,7 +2790,19 @@ fn local_install_tools(tools: &orchard_build::install_tools::InstallTools) -> (b
     (tools.arm(), receipt)
 }
 
+/// Whether a kernel of the person's own or install tools from a checkout
+/// are built before the run: never for a demo, which builds, fetches and
+/// touches nothing.
+fn builds_first(demo: bool, kernel: bool, local_tools: bool) -> bool {
+    !demo && (kernel || local_tools)
+}
+
 pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
+    // A demo is sealed from its first line: nothing below it reaches USB,
+    // usbmuxd or the network, whatever the other options ask for.
+    if args.demo.is_some() {
+        orchard_runtime::demo::seal();
+    }
     // The ramdisk route's programs from a folder: the run's driver reads
     // it from the environment (driver::Options::new).
     if let Some(files) = &args.ramdisk_files {
@@ -2823,7 +2835,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     // as they do for `build`, and stdout stays the events'.
     let local_tools = tools_from == Ok(ToolsFrom::Checkout);
     let built = match (&answers, &tools_from) {
-        (Ok(_), Ok(_)) if args.kernel.is_some() || local_tools => {
+        (Ok(_), Ok(_)) if builds_first(args.demo.is_some(), args.kernel.is_some(), local_tools) => {
             Some(super::build::local_parts(global, global.device.board.as_deref(), args.kernel.as_deref(), local_tools))
         }
         _ => None,
@@ -5027,6 +5039,20 @@ fn installed_record(name: &str, version: &str, kernel: Option<&orchard_runtime::
         "release": {"name": name, "version": version},
         "kernel_package": kernel.map(|k| json!({"name": k.name, "version": k.version})),
     })
+}
+
+#[cfg(test)]
+mod demo_tests {
+    /// `--demo` with `--kernel` or the install tools of a checkout starts
+    /// no build: only a real run builds them before its first step.
+    #[test]
+    fn a_demo_builds_nothing() {
+        for (kernel, tools) in [(true, false), (false, true), (true, true)] {
+            assert!(!super::builds_first(true, kernel, tools));
+            assert!(super::builds_first(false, kernel, tools));
+        }
+        assert!(!super::builds_first(false, false, false));
+    }
 }
 
 #[cfg(test)]
