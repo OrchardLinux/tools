@@ -3060,9 +3060,12 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     let screen = flow.screen(app);
     let on_form = matches!(flow.state, State::CreateAccount { .. } | State::ConfirmErase { .. });
     let options_done = matches!(event, Event::OptionsDone);
-    // A sighting can change the route in effect (the device turns up in
-    // pwned DFU mode, or says which iOS it runs): what it was before.
-    let sighted = matches!(event, Event::Attached { .. }).then(|| flow.route_key(app));
+    let options_open = matches!(event, Event::SetOptions(_));
+    // A step can change the route in effect (the device turns up in
+    // pwned DFU mode, or says which iOS it runs; the launcher goes on
+    // from recovery mode by the patched iBSS): what it was before. The
+    // Options' own changes wait for their Done.
+    let sighted = (!options_open).then(|| flow.route_key(app));
     let approved_before = ApprovedBefore::of(&flow, &event);
     let (flow, mut effects) = step_screens(app, flow, event);
     // Skip recovery is the Options' of one screen: it goes with it.
@@ -3070,7 +3073,7 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     settle_storage(app, &mut flow, &mut effects);
     approved_before.settle(&mut flow, &mut effects);
     let route_changed = options_done || sighted.is_some_and(|before| before != flow.route_key(app));
-    route_files(app, &mut flow, &mut effects, route_changed);
+    route_files(app, &mut flow, &mut effects, route_changed, !options_open);
     if flow.options.skip_recovery && flow.screen(app) != screen {
         flow.options.skip_recovery = false;
     }
@@ -4438,7 +4441,7 @@ fn first_route_files(app: App, flow: &mut Flow, out: &mut Vec<Effect>) {
 ///
 /// A round into DFU mode for the split begins: the overlay, which the
 /// start of iPadOS waits for.
-fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, route_changed: bool) {
+fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, route_changed: bool, settle_ramdisk: bool) {
     if flow.assets.tools_for.is_none() || flow.state.device().is_none() || matches!(flow.state, State::Unsupported { .. }) {
         return;
     }
@@ -4471,6 +4474,13 @@ fn route_files(app: App, flow: &mut Flow, effects: &mut Vec<Effect>, route_chang
         }
     }
     let mut fetch = |flow: &mut Flow, asset: Asset| effects.extend(flow.assets.start(&[asset]).into_iter().map(Effect::Fetch));
+    // The ramdisk route's files are under way for as long as it is the
+    // helper in effect: put back by whatever replaced what they were for
+    // (the unit as another board, a channel with another orchard), they
+    // are asked for again here. Not while the Options are open: Done does.
+    if settle_ramdisk && helper == Some(Helper::Ramdisk) {
+        fetch(flow, Asset::Ramdisk);
+    }
     // (An app is on the device while iOS runs: no round, no overlay.)
     let splits = matches!(&flow.state, State::DfuAgain { why, .. } if !why.installs());
     if splits && matches!(helper, Some(Helper::Palera1n | Helper::Checkra1n)) {
