@@ -111,8 +111,10 @@ pub struct Options {
     pub wait_for_start: bool,
     /// A device waiting in m1n1's proxy is installed from there: the
     /// install system goes through the proxy, with no boot route and no
-    /// DFU round. The command line only for now (the installer app asks
-    /// for a restart there); not a choice in the Options either.
+    /// DFU round, and the launcher lists what is installed from there
+    /// (an earlier start ended in the proxy). The command line only for
+    /// now (the installer app asks for a restart there); not a choice in
+    /// the Options either.
     pub from_proxy: bool,
     /// The run only makes room (`orchard resize`): no system is installed.
     /// The split has no least size for one and no "Use the whole iPad",
@@ -159,6 +161,21 @@ pub struct Options {
     /// back. Off, such a device is only said not to respond, as in the
     /// window. The program's; SetOptions keeps it.
     pub reconnects: bool,
+    /// Quit where m1n1 holds the device in its proxy with the entries
+    /// listed, or with nothing to start ("Choose what to start", "Nothing
+    /// installed"), restarts it into its own system first
+    /// ([`crate::Effect::LeaveProxy`]): the command line, whose run ends
+    /// there. Off, Quit leaves it as it is (the window). The program's;
+    /// SetOptions keeps it.
+    pub leaves_proxy: bool,
+    /// A file fetched ahead that fails while no step waits for it says
+    /// nothing: it is fetched again once a step does wait for it, and only
+    /// a failure then is the person's (`Flow::waited_failure`). The command
+    /// line, whose run an error ends. Off, every failed file shows at once
+    /// with Try again (`Flow::failed_asset`, the window); the ramdisk
+    /// route's files are quiet in every program. The program's; SetOptions
+    /// keeps it.
+    pub quiet_fetches: bool,
 }
 
 impl Options {
@@ -174,12 +191,14 @@ impl Options {
         self.settles_storage = before.settles_storage;
         self.leaves_recovery = before.leaves_recovery;
         self.reconnects = before.reconnects;
+        self.leaves_proxy = before.leaves_proxy;
+        self.quiet_fetches = before.quiet_fetches;
     }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false, reconnects: false }
+        Options { helper: None, start: None, palera1n: Palera1n::Three, port_reset: Some(10), busy_cpu: false, stop_in_dfu: false, restart_linux: false, orchard: Orchard::Dev, kloader: true, skip_recovery: false, wait_for_start: false, from_proxy: false, only_room: false, asks_linux_password: false, recommend_named: false, asks_passcode_history: false, settles_storage: false, leaves_recovery: false, reconnects: false, leaves_proxy: false, quiet_fetches: false }
     }
 }
 

@@ -1249,6 +1249,12 @@ pub enum Event {
     /// macOS holds a device back until Allow is clicked, or no longer does.
     /// Such a device is on USB, though it can't say yet which one it is.
     HeldBack(bool),
+    /// The device has been held back for as long as [`Flow::held_timer`]
+    /// said (the runtime's clock): first [`HELD_REPLUG`], after which the
+    /// plug put in again is what brings macOS's question back
+    /// (`Flow::held_long`), then [`HELD_ALLOW`] in all, after which a run
+    /// that waited for Allow goes on without it (`Flow::held_over`).
+    HeldLong,
     /// The device has been off USB for [`AWAY_LONG`] while its start is
     /// under way ([`Flow::away_timer`]; the runtime's clock).
     AwayLong,
@@ -1488,6 +1494,10 @@ pub enum Effect {
     PrepareRecovery(DeviceId),
     /// In recovery mode: restart the device, while the user holds the buttons.
     RestartFromRecovery(DeviceId),
+    /// The device that m1n1 holds in its proxy for this run restarts into
+    /// its own system: nothing is started after all
+    /// ([`Options::leaves_proxy`]).
+    LeaveProxy(DeviceId),
     /// Send a device running iOS into recovery mode.
     /// Start (or install and start) usbmuxd, with the password prompt.
     FixUsbmuxd,
@@ -1686,6 +1696,23 @@ pub struct Flow {
     pub start_note: Option<String>,
     /// macOS holds a device back until Allow is clicked ([`Event::HeldBack`]).
     pub held_back: bool,
+    /// It has been held back for [`HELD_REPLUG`]: macOS asks again once
+    /// the cable is put in again, and the program says so. Over with the
+    /// holding back.
+    pub held_long: bool,
+    /// It has been held back for [`HELD_ALLOW`]: nothing waits for Allow
+    /// any longer ([`Flow::waits_for_allow`]). Over with the holding back.
+    pub held_over: bool,
+    /// The running Linux took the restart into recovery mode and is still
+    /// up [`LINUX_RESTART`] later: the round is the buttons' from here
+    /// (its `by_hand`), and the program says that it didn't restart. Over
+    /// when the round is, or the device leaves Linux.
+    pub linux_stayed: bool,
+    /// The files that failed while no step waited for them
+    /// ([`Options::quiet_fetches`]; the ramdisk route's in every program):
+    /// nothing is said of them, and each is fetched again once a step
+    /// waits for it.
+    pub quiet_failed: Vec<Asset>,
     /// The device has been off USB for [`AWAY_LONG`] during its start; over
     /// once it is back, or the start is.
     pub away_long: bool,
@@ -2540,7 +2567,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, held_back: false, held_long: false, held_over: false, linux_stayed: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2627,6 +2654,16 @@ pub fn timeout(state: &State) -> Option<std::time::Duration> {
 /// not be touched.
 pub const AWAY_LONG: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long macOS may hold a device back before the program says that the
+/// plug put in again brings its question back (`Flow::held_long`).
+pub const HELD_REPLUG: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long a run that ends with the device in DFU mode waits there for
+/// Allow ([`Flow::waits_for_allow`]).
+pub const HELD_ALLOW: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a running Linux that took the restart into recovery mode may
+/// stay on USB before the round is the buttons' (`Flow::linux_stayed`).
+pub const LINUX_RESTART: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// What a start that got stuck needs from the person ([`Flow::stuck`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stuck {
@@ -2682,6 +2719,47 @@ impl Flow {
         self.options.wait_for_start
             && !self.hand.is_some_and(|h| h.running())
             && matches!(&self.state, State::DfuAgain { device, by_hand: true, recovery: None, seen, .. } if *seen != Some(UsbMode::Dfu) && device.sequence != Sequence::Cable)
+    }
+
+    /// How long macOS may go on holding a device back from now before the
+    /// runtime says so ([`Event::HeldLong`]), with a name that changes
+    /// with the wait: [`HELD_REPLUG`] first, then the rest of
+    /// [`HELD_ALLOW`]. None while nothing is held back, and once both are
+    /// over. The flow keeps no clock; the runtime starts this one whenever
+    /// its name changes, and drops it when it is None.
+    pub fn held_timer(&self) -> Option<(&'static str, std::time::Duration)> {
+        None
+    }
+
+    /// `orchard dfu enter` got the device into DFU mode and macOS holds it
+    /// back: no program can open it before Allow is clicked, so the run
+    /// isn't over yet. It waits for [`HELD_ALLOW`] at most, and then ends
+    /// all the same. A program that ends in DFU mode asks this before it
+    /// does, and names who else has the device open (`Flow::used_by`).
+    pub fn waits_for_allow(&self) -> bool {
+        false
+    }
+
+    /// "Try again" (Continue) on the screen of a start that didn't work
+    /// starts again right where the device is: it is still in DFU mode, or
+    /// in pwned DFU mode where the round installs or starts a system.
+    /// Elsewhere the round goes through recovery mode or the buttons first.
+    pub fn tries_again(&self, program: App) -> bool {
+        let _ = program;
+        false
+    }
+
+    /// The file that failed and that the present step waits for, with its
+    /// cause and reason: the start under way or the install can't go on
+    /// without it, so the program says so and offers Try again
+    /// ([`Event::RetryAssets`]) or leaving. None for a file that failed
+    /// with nothing waiting for it (another route's, one fetched ahead
+    /// for a later step): that one is fetched again by the flow once a
+    /// step waits for it (`Flow::quiet_failed`). A program with
+    /// [`Options::quiet_fetches`] asks this in place of
+    /// [`Flow::failed_asset`].
+    pub fn waited_failure(&self) -> Option<(assets::Asset, Cause, &str)> {
+        None
     }
 
     /// How long the device may stay off USB from now before the runtime
