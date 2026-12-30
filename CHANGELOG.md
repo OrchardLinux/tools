@@ -53,6 +53,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   through DFU mode once more for an install system that takes the file, and
   a failure of the install system while the system is chosen is shown
   instead of lost.
+- On the 32-bit boards, a start of the patched iBSS from a boot ROM that
+  checkm8 entered is no longer taken for failed when a Mac loses the reply
+  to it ("DFU start on a pwned boot ROM: unknown (error 0xe00002ed)", then
+  "Put your iPhone in kDFU mode"): the run looks whether the iBSS runs and
+  goes on with the iBEC.
 - "Google Chrome is using your iPhone." is said once per program in a run,
   not each time the device comes back on USB.
 - A download that was cut off by Ctrl-C, a failure or a kill goes on from

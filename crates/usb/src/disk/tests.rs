@@ -47,6 +47,11 @@ fn request(kind: u16, handle: u64, offset: u64, length: u32, flags: u16) -> Vec<
     out
 }
 
+thread_local! {
+    /// How often the last session of this thread said the disk was taken.
+    static ATTACHED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Runs a session against what the fake sends after its Hello answer
 /// (status STATUS); returns how it ended and everything the host sent.
 fn session(disk: &Disk, status: u32, sends: Vec<Vec<u8>>, close: bool) -> (End, Vec<u8>) {
@@ -92,7 +97,8 @@ fn session_transfers(
         }
         seen
     });
-    let end = serve_link(disk, FakeOut(host_tx, packet), FakeIn(host_rx));
+    ATTACHED.with(|told| told.set(0));
+    let end = serve_link_told(disk, FakeOut(host_tx, packet), FakeIn(host_rx), &|| ATTACHED.with(|told| told.set(told.get() + 1)));
     (end, device.join().unwrap())
 }
 
@@ -145,6 +151,19 @@ fn another_disk_is_reported_and_nothing_served() {
     let (end, seen) = session(&disk, 1, vec![], true);
     assert!(matches!(end, End::Refused(Status::OtherDisk)), "{end:?}");
     assert_eq!(seen.len(), HELLO);
+}
+
+/// "Served again" is said once the device took the disk in a session, and
+/// never for one it refused.
+#[test]
+fn a_session_says_once_when_the_device_took_the_disk() {
+    let (_dir, disk) = disk_file();
+    let (end, _) = session(&disk, 0, vec![request(2, 1, 0, 0, 0)], false);
+    assert!(matches!(end, End::Detached), "{end:?}");
+    assert_eq!(ATTACHED.with(|told| told.get()), 1);
+    let (end, _) = session(&disk, 1, vec![], true);
+    assert!(matches!(end, End::Refused(_)), "{end:?}");
+    assert_eq!(ATTACHED.with(|told| told.get()), 0);
 }
 
 #[test]
