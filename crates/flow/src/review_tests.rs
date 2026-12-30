@@ -949,3 +949,22 @@ fn a_silent_device_out_of_sight_is_kept_only_while_it_is_reconnected() {
     let (found, _) = run(app, flow, vec![seen(ipad6(), UsbMode::Normal), Event::Silent(None)]);
     assert_eq!(found.silent, None, "a device answered: the flow is on it");
 }
+
+/// Recheck 3. A reconnect that was not done (another orchard works on the
+/// device) ends the entry without a word to the person, and is not asked
+/// for again while usbmuxd stays without the device.
+#[test]
+fn a_reconnect_that_was_skipped_asks_nothing_of_the_person() {
+    let app = App::Installer;
+    let (flow, effects) = run(app, started(), vec![silent_at(false), silent_at(true)]);
+    assert_eq!(reconnects(&effects), 1);
+    let (flow, effects) = step(app, flow, Event::ReconnectSkipped { port: "0x1130000".into() });
+    assert!(effects.is_empty());
+    assert_eq!(flow.silent, None);
+    let (flow, effects) = run(app, flow, vec![Event::Silent(None), silent_at(true), silent_at(true)]);
+    assert_eq!(reconnects(&effects), 0);
+    assert!(flow.silent.as_ref().is_some_and(|s| s.what == Silent::Unlock));
+    // Another port's is not this one's.
+    let (flow, _) = run(app, started(), vec![silent_at(false), silent_at(true), Event::ReconnectSkipped { port: "0x2".into() }]);
+    assert_eq!(flow.silent.as_ref().map(|s| s.what), Some(Silent::Reconnecting));
+}

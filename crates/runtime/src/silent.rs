@@ -119,6 +119,28 @@ pub fn may_reconnect(usb: &dyn Usb, device: Option<&Device>, held_elsewhere: boo
     !held_elsewhere && device.is_some_and(|device| unlisted(usb, device))
 }
 
+/// What becomes of a reconnect the flow asked for.
+pub enum Begun {
+    /// It goes out: the device, and its lock for as long as it runs.
+    Go(Device, crate::held::Lent),
+    /// Other work holds the device: nothing is done to it, and why.
+    Skip(String),
+    /// It is gone, in another mode, or listed by now: nothing to do.
+    Nothing,
+}
+
+/// Before a reconnect at `port`: the device is looked at again (only one
+/// still there in iOS and unlisted), and its lock is taken before
+/// anything is switched. Another orchard that works on a device in iOS
+/// holds that lock, also where this run never heard of its work.
+pub fn begin(usb: &dyn Usb, held: &mut crate::held::Held, port: &str) -> Begun {
+    let Some(device) = usb.at(port).filter(|device| may_reconnect(usb, Some(device), false)) else { return Begun::Nothing };
+    match held.lend(port) {
+        crate::held::Borrowed::Free(lent) => Begun::Go(device, lent),
+        crate::held::Borrowed::InUse(who) => Begun::Skip(who),
+    }
+}
+
 /// Replugs `device` without a hand on the cable: its hub switches the port
 /// off and on, or it is reset where no hub can (never both). What was
 /// done, for the log, and whether it is back: in another mode, or in
@@ -323,7 +345,7 @@ mod tests {
         drop(look);
         assert_eq!(reconnects, [4], "once, when it was given up on");
         // Replugged and listed, then given up on again minutes later: anew.
-        let mut look = |half_seconds: u64, usb: &Scripted, flow: Flow, given_up: &mut GivenUp| {
+        let look = |half_seconds: u64, usb: &Scripted, flow: Flow, given_up: &mut GivenUp| {
             let device = ios("0x11");
             let now = given_up.seen(usb, Some(&device), start + Duration::from_millis(500 * half_seconds));
             let (flow, effects) = step(App::Installer, flow, Event::Silent(now));
@@ -336,5 +358,43 @@ mod tests {
         assert!(!again, "two seconds to be listed, as for one just plugged in");
         let (_, again) = look(176, &unlisted_usb, flow, &mut given_up);
         assert!(again);
+    }
+
+    /// Recheck 3. A reconnect takes the device's lock before anything is
+    /// switched: one another orchard works on is skipped and nothing is
+    /// asked of USB for it; a free one is held for as long as it runs.
+    #[test]
+    fn a_reconnect_never_goes_out_under_another_orchards_work() {
+        use orchard_cache::lock::Lock;
+        let dir = std::env::temp_dir().join(format!("orchard-silent-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let usb = Scripted::new(Ok(true), None);
+        let mut held = crate::held::Held::in_dir(&dir);
+        let other = Lock::acquire_in(&dir, "0x11").unwrap();
+        assert!(matches!(begin(&usb, &mut held, "0x11"), Begun::Skip(_)));
+        assert!(usb.did.borrow().is_empty(), "nothing was switched or reset");
+        drop(other);
+        // Free now: it goes out, and no other work gets the device meanwhile.
+        let begun = (0..200).find_map(|_| match begin(&usb, &mut held, "0x11") {
+            Begun::Go(device, lent) => Some((device, lent)),
+            _ => {
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            }
+        });
+        let (device, lent) = begun.expect("free");
+        assert!(Lock::acquire_in(&dir, "0x11").is_err(), "held while the reconnect runs");
+        assert_eq!(reconnect(&usb, &device, Duration::from_secs(1)).0, "port switched off and on");
+        drop(lent);
+        assert!((0..200).any(|_| Lock::acquire_in(&dir, "0x11").is_ok() || {
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        }));
+        // Listed by now, in another mode, or gone: nothing to do, no lock taken.
+        let listed = Scripted::new(Ok(true), Some(0));
+        assert!(matches!(begin(&listed, &mut held, "0x11"), Begun::Nothing));
+        let gone = Scripted { gone: true, ..Scripted::new(Ok(true), None) };
+        assert!(matches!(begin(&gone, &mut held, "0x11"), Begun::Nothing));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

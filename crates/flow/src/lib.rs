@@ -1256,6 +1256,10 @@ pub enum Event {
     /// macOS holds a device back until Allow is clicked, or no longer does.
     /// Such a device is on USB, though it can't say yet which one it is.
     HeldBack(bool),
+    /// The reconnect the flow asked for at this port was not done: other
+    /// work holds the device there (or the program acts on no device).
+    /// Nothing is said of that device, and nothing asked for it.
+    ReconnectSkipped { port: String },
     /// The device has been held back for as long as [`Flow::held_timer`]
     /// said (the runtime's clock): first [`HELD_REPLUG`], after which the
     /// plug put in again is what brings macOS's question back
@@ -4417,6 +4421,12 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
             if let Some(known) = flow.silent.as_mut().filter(|known| known.port == port && known.what == Silent::Reconnecting) {
                 // Back: unlocked, it answers. Not back: only the plug does it.
                 (known.what, known.tried) = if back { (Silent::Unlock, false) } else { (Silent::Replug, true) };
+            }
+            Ok((flow, Vec::new()))
+        }
+        Event::ReconnectSkipped { port } => {
+            if flow.silent.as_ref().is_some_and(|known| known.port == port && known.what == Silent::Reconnecting) {
+                flow.silent = None;
             }
             Ok((flow, Vec::new()))
         }

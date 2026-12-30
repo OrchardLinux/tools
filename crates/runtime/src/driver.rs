@@ -388,7 +388,6 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         linux_at: Default::default(),
         cache: options.cache.clone(),
         app_options: flow_options,
-        held_elsewhere: Vec::new(),
         given_up: crate::silent::GivenUp::default(),
         approval: None,
         split_approval: None,
@@ -575,9 +574,6 @@ struct Driver<O: Observer> {
     /// The Options as they start; the environment's switches count until
     /// the user changes one.
     app_options: orchard_flow::Options,
-    /// The ports other work holds, as last looked: nothing there is
-    /// reconnected.
-    held_elsewhere: Vec<String>,
     /// Since when usbmuxd is without each silent device, and where a
     /// reconnect was tried (`silent::GivenUp`).
     given_up: crate::silent::GivenUp,
@@ -744,13 +740,22 @@ impl<O: Observer> Driver<O> {
                     | Effect::EnterKdfu { .. }
                     | Effect::Reconnect { .. }
             );
+            // (A reconnect that doesn't go out says so: the flow waits
+            // for its end.)
+            let skipped = |effect: &Effect, events: &Sender<Event>| {
+                if let Effect::Reconnect { port } = effect {
+                    let _ = events.send(Event::ReconnectSkipped { port: port.clone() });
+                }
+            };
             if acts_on_device && refused {
                 self.observer.problem(&format!("device lock: skipped {effect:?}"));
+                skipped(&effect, &self.events);
                 continue;
             }
             self.observer.effect(&effect);
             if acts_on_device && !self.live {
                 self.observer.problem(&format!("not live: skipped {effect:?} (run with --live to act on the device)"));
+                skipped(&effect, &self.events);
                 continue;
             }
             match effect {
@@ -834,7 +839,7 @@ impl<O: Observer> Driver<O> {
                         // its entries are read through the m1n1 that runs.
                         let parked = next.at.as_ref().is_some_and(|(id, mode)| *id == device.id && *mode == orchard_flow::UsbMode::M1n1);
                         let job = match (parked, next.ask_entry) {
-                            (true, _) => crate::launcher::Job::Parked,
+                            (true, _) => crate::launcher::Job::Parked(self.ports.get(&device.id).cloned()),
                             (false, true) => crate::launcher::Job::List(device.clone()),
                             (false, false) => crate::launcher::Job::Start(device.clone()),
                         };
@@ -856,28 +861,28 @@ impl<O: Observer> Driver<O> {
                 // still there in iOS, unlisted, and nobody else's.
                 Effect::Reconnect { port } => {
                     self.given_up.tried(&port);
-                    let (events, held) = (self.events.clone(), self.held_elsewhere.contains(&port));
-                    std::thread::spawn(move || {
-                        use crate::silent::{self, Usb};
-                        let usb = silent::Host;
-                        let device = usb.at(&port);
-                        let back = match silent::may_reconnect(&usb, device.as_ref(), held) {
-                            true => {
-                                let device = device.expect("checked");
-                                let since = Instant::now();
-                                let (how, back) = silent::reconnect(&usb, &device, silent::BACK_WITHIN);
-                                orchard_cache::note!("{} usbmuxd gave up on the device at {port}: {how}; {} after {:.1} s", crate::install::stamp(), if back { "back" } else { "not back" }, since.elapsed().as_secs_f32());
-                                back
-                            }
-                            // No longer silent, gone, or someone else's:
-                            // nothing is done, and nothing is to replug.
-                            false => {
-                                orchard_cache::note!("{} the device at {port} is not reconnected: it is no longer silent in iOS, or other work holds it", crate::install::stamp());
-                                true
-                            }
-                        };
-                        let _ = events.send(Event::ReconnectEnded { port, back });
-                    });
+                    let events = self.events.clone();
+                    match crate::silent::begin(&crate::silent::Host, &mut self.held, &port) {
+                        // Its lock is this run's while the port is switched.
+                        crate::silent::Begun::Go(device, lent) => drop(std::thread::spawn(move || {
+                            let since = Instant::now();
+                            let (how, back) = crate::silent::reconnect(&crate::silent::Host, &device, crate::silent::BACK_WITHIN);
+                            orchard_cache::note!("{} usbmuxd gave up on the device at {port}: {how}; {} after {:.1} s", crate::install::stamp(), if back { "back" } else { "not back" }, since.elapsed().as_secs_f64());
+                            drop(lent);
+                            let _ = events.send(Event::ReconnectEnded { port, back });
+                        })),
+                        // Another orchard works on it: left alone, and
+                        // nothing is asked of the person for it.
+                        crate::silent::Begun::Skip(who) => {
+                            orchard_cache::note!("{} the device at {port} is not reconnected: {}", crate::install::stamp(), who.lines().next().unwrap_or_default());
+                            let _ = events.send(Event::ReconnectSkipped { port });
+                        }
+                        // No longer silent, or gone: nothing is to replug.
+                        crate::silent::Begun::Nothing => {
+                            orchard_cache::note!("{} the device at {port} is not reconnected: it is no longer silent in iOS", crate::install::stamp());
+                            let _ = events.send(Event::ReconnectEnded { port, back: true });
+                        }
+                    }
                 }
                 // The storage of a running Linux of ours, as it lists it:
                 // read only, over the sign-in its restart uses. One that
@@ -1386,7 +1391,6 @@ impl<O: Observer> Driver<O> {
                                 d.identity.udid.as_ref().is_some_and(|u| plugged.contains(u) && !watcher.knows(u) && failed.contains(u) && !self.in_ramdisk(u))
                             });
                             let now = self.given_up.seen(&crate::silent::Host, quiet, Instant::now());
-                            self.held_elsewhere = elsewhere;
                             if now != silent_told {
                                 silent_told = now.clone();
                                 flow = self.feed(flow, Event::Silent(now));
