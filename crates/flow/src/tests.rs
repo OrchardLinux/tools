@@ -6183,3 +6183,41 @@ fn quit_in_recovery_mode_restarts_the_device_for_a_program_whose_run_ends_there(
     assert!(matches!(launcher.state, State::DfuAgain { seen: Some(UsbMode::Recovery), .. }), "{:?}", launcher.state);
     assert_eq!(step(App::Launcher, launcher, Event::Quit).1, vec![Effect::RestartFromRecovery(ipad.id.clone()), Effect::Quit]);
 }
+
+// ---- Which starts take any device ----
+
+#[test]
+fn the_ramdisk_route_takes_any_device_only_where_it_starts_through_pongo() {
+    let ipad = with_ramdisk_route;
+    let beside = beside_ipad();
+    let round = |through_pongo: Option<Vec<String>>| Flow {
+        state: State::DfuAgain { device: ipad(), why: Again::Prepare, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: false },
+        options: recommending(),
+        ramdisk_through_pongo: through_pongo,
+        chosen: Some(ipad().id),
+        beside: beside.clone(),
+        ..Flow::new()
+    };
+    assert_eq!(round(None).helper(), Some(Helper::Ramdisk));
+    // Not told which boards: every one is taken to go through Pongo.
+    assert!(round(None).takes_any_device() && round(None).refusing());
+    // This board's chip starts it through Pongo: the others have to go.
+    let pongo = round(Some(vec!["j71b".into(), "d201".into()]));
+    assert!(pongo.takes_any_device() && pongo.refusing());
+    assert_eq!(pongo.in_the_way(), &beside[..]);
+    // Another chip, by the patched iBSS: addressed to the device, and
+    // nobody is asked to unplug anything.
+    let ibss = round(Some(vec!["d201".into()]));
+    assert!(!ibss.takes_any_device() && !ibss.refusing() && ibss.in_the_way().is_empty());
+    // Its start goes out with the others plugged in, and is held where
+    // it goes through Pongo.
+    let (flow, e) = step(App::Installer, ibss, dfu(ipad()));
+    assert!(e.contains(&Effect::BootIpadosWithOverlay(ipad().id)) && flow.held.is_empty(), "{e:?}");
+    let (flow, e) = step(App::Installer, pongo, dfu(ipad()));
+    assert!(!e.contains(&Effect::BootIpadosWithOverlay(ipad().id)) && flow.held == vec![Effect::BootIpadosWithOverlay(ipad().id)]);
+    let (_, e) = step(App::Installer, flow, Event::Beside(Vec::new()));
+    assert!(e.contains(&Effect::BootIpadosWithOverlay(ipad().id)));
+    // palera1n's start of the helper takes any device, whatever the chip.
+    let palera1n = Flow { options: Options { helper: Some(Helper::Palera1n), ..recommending() }, ..round(Some(Vec::new())) };
+    assert!(palera1n.takes_any_device() && palera1n.refusing());
+}

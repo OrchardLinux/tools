@@ -343,7 +343,9 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
     // that named one and doesn't ask has read the list before it started
     // (driver::start_named), so its flow has it at once.
     let listed = !one_app && !asks_system && system.is_some();
-    let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ..Flow::new() };
+    // (The iPad 6 and the Apple TV 4K start their ramdisk through Pongo.)
+    let through_pongo = Some(vec!["j71b".to_owned(), "j105a".to_owned()]);
+    let mut flow = Flow { one_app, only_system: system, asks_system: asks_system && !one_app, channel, download_boards: download_boards(), ramdisk_through_pongo: through_pongo, ..Flow::new() };
     // What is the program's in the Options, as the driver hands it on.
     flow.options.keep_program(&given);
     RAMDISK_ROUTE.store(given.recommend_named, std::sync::atomic::Ordering::Relaxed);

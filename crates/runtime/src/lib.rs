@@ -349,6 +349,14 @@ pub fn download_boards(catalog: &Catalog) -> Vec<Device> {
         .collect()
 }
 
+/// The boards whose ramdisk starts through Pongo, which takes the first
+/// device it finds (`ramdisk_access::through_pongo`, by the chip): the flow
+/// asks for the other devices to be unplugged only there.
+pub fn ramdisk_through_pongo(catalog: &Catalog) -> Vec<String> {
+    let names = catalog.boards().unwrap_or_default();
+    names.into_iter().filter(|name| catalog.board(name).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| ramdisk_access::through_pongo(&chip.soc))).collect()
+}
+
 /// A device no board of the data is known for: shown, never installed on.
 fn unknown(id: &str, name: &str) -> Device {
     Device {

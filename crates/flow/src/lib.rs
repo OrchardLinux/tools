@@ -2053,16 +2053,30 @@ impl Flow {
 
     /// Whether the helper's start is addressed to the device itself:
     /// checkra1n's start of iOS, which waits by itself for the devices
-    /// checkra1n could take (access_checkra1n::start_ios).
+    /// checkra1n could take (access_checkra1n::start_ios); and the ramdisk
+    /// route's on a chip whose ramdisk the patched iBSS starts (gaster's
+    /// worker matches the device). Through Pongo it is not: what brings a
+    /// device there takes the first one it finds
+    /// ([`Flow::ramdisk_through_pongo`]; not told, every board's is taken
+    /// to go that way).
     fn own_helper(&self) -> bool {
-        self.helper() == Some(Helper::Checkra1n)
+        match self.helper() {
+            Some(Helper::Checkra1n) => true,
+            Some(Helper::Ramdisk) => match (&self.ramdisk_through_pongo, self.state.device()) {
+                (Some(boards), Some(device)) => !boards.contains(&device.board),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Whether the tool that starts the device next, or is starting it,
     /// takes the first device it finds instead of this one: palera1n and
-    /// checkra1n as boot routes, and palera1n's and the ramdisk's start of
-    /// the helper. From the round into DFU mode until the start is over;
-    /// before that nothing of theirs runs.
+    /// checkra1n as boot routes, and palera1n's start of the helper and the
+    /// ramdisk's where it goes through Pongo. From the round into DFU mode
+    /// until the start is over; before that nothing of theirs runs.
+    /// Where it holds, other devices have to be unplugged, and only there:
+    /// the screens ask for it by this (with [`Flow::in_the_way`]).
     pub fn takes_any_device(&self) -> bool {
         match &self.state {
             State::WaitingForIpados { .. } => !self.own_helper(),
