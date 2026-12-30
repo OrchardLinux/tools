@@ -740,6 +740,109 @@ pub fn run(app: App, one_app: bool, system: Option<String>, asks_system: bool, c
 
 
 #[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    use orchard_flow::recovery::Phase;
+    use orchard_flow::{Options, State};
+
+    /// The terminal as the demo's frontend: every flow and every effect.
+    struct Told(Sender<Result<Flow, Effect>>);
+    impl Observer for Told {
+        fn changed(&mut self, flow: &Flow) {
+            let _ = self.0.send(Ok(flow.clone()));
+        }
+        fn effect(&mut self, effect: &Effect) {
+            let _ = self.0.send(Err(effect.clone()));
+        }
+        fn problem(&mut self, _message: &str) {}
+        // The demo's thread outlives the test: it never ends the test run.
+        fn quit(&mut self) {}
+    }
+
+    /// One run of the script as the terminal's install drives it, with
+    /// nothing but the flow's events: the ramdisk route recommended and
+    /// fetched ahead, the round into DFU mode, the resize to a size in
+    /// bytes, the restart into iOS for the install's round, the room it
+    /// made as the install system finds it, and Quit in recovery mode.
+    /// (About 40 s: the script's pauses are the real ones.)
+    #[test]
+    fn the_terminals_resize_by_the_ramdisk_route_plays_to_its_end() {
+        const GB: u64 = 1_000_000_000;
+        let given = Options { wait_for_start: true, recommend_named: true, settles_storage: true, leaves_recovery: true, ..Options::default() };
+        let (events, input) = std::sync::mpsc::channel();
+        let (told, heard) = std::sync::mpsc::channel();
+        let back = events.clone();
+        std::thread::spawn(move || run(App::Installer, false, Some("omarchy-a".into()), false, None, given, Told(told), input, back));
+        let mut effects: Vec<Effect> = Vec::new();
+        // Waits for a flow `there` holds for; at Ready of a guided run it
+        // presses Start, as the person does.
+        let mut until = |what: &str, most: u64, effects: &mut Vec<Effect>, there: &dyn Fn(&Flow) -> bool| -> Flow {
+            let deadline = Instant::now() + Duration::from_secs(most);
+            let mut pressed = false;
+            loop {
+                let left = deadline.checked_duration_since(Instant::now()).unwrap_or_else(|| panic!("{what}: not within {most} s"));
+                match heard.recv_timeout(left) {
+                    Ok(Err(effect)) => effects.push(effect),
+                    Ok(Ok(flow)) if there(&flow) => return flow,
+                    Ok(Ok(flow)) => {
+                        let ready = flow.state.recovery().is_some_and(|run| matches!(run.phase, Phase::Ready { .. }));
+                        if ready && !std::mem::replace(&mut pressed, true) {
+                            events.send(Event::Continue).unwrap();
+                        }
+                    }
+                    Err(_) => panic!("{what}: not within {most} s"),
+                }
+            }
+        };
+        // Found in iOS: the ramdisk is the helper, and its files are on
+        // their way before anything is asked.
+        let found = until("found", 10, &mut effects, &|flow| matches!(flow.state, State::Found { .. }) && !flow.system_open());
+        assert_eq!(found.helper(), Some(Helper::Ramdisk));
+        assert!(found.erase_offered(App::Installer));
+        assert!(effects.contains(&Effect::Fetch(orchard_flow::Asset::Ramdisk)) && effects.contains(&Effect::Fetch(orchard_flow::Asset::Chain)), "{effects:?}");
+        // Make room: the round waits for Start, then recovery mode, the
+        // guided run, DFU mode, the ramdisk, the storage.
+        events.send(Event::Continue).unwrap();
+        let round = until("the round", 10, &mut effects, &|flow| matches!(flow.state, State::DfuAgain { awaits_start: true, .. }));
+        assert!(!round.refusing());
+        events.send(Event::Continue).unwrap();
+        let split = until("the storage", 45, &mut effects, &|flow| matches!(flow.state, State::ChooseSplit { .. }) && flow.companion);
+        let State::ChooseSplit { layout, .. } = &split.state else { unreachable!() };
+        assert_eq!((layout.bytes().total, layout.least_ipados(false)), (128 * GB, 41 * GB + orchard_flow::HEADROOM_BYTES));
+        assert!(effects.iter().any(|e| matches!(e, Effect::BootIpadosWithOverlay(_))) && !effects.contains(&Effect::Fetch(orchard_flow::Asset::Overlay)));
+        // 63.5 GB for iOS, exactly.
+        for event in [Event::SetIpadosBytes(63_500_000_000), Event::Approve(true), Event::Continue] {
+            events.send(event).unwrap();
+        }
+        let done = until("the resize", 20, &mut effects, &|flow| matches!(flow.state, State::SplitDone { .. }));
+        assert!(effects.contains(&Effect::Resize { ipados_bytes: 63_500_000_000 }) && !effects.iter().any(|e| matches!(e, Effect::StartSplit { .. })));
+        assert!(!done.split_unchanged && done.unasked(App::Installer) == Some(Event::Continue));
+        // On to the install: out of the ramdisk into iOS, and its round.
+        events.send(Event::Continue).unwrap();
+        until("back in iOS", 15, &mut effects, &|flow| matches!(flow.state, State::DfuAgain { why: orchard_flow::Again::Install, seen: Some(UsbMode::Normal), awaits_start: true, .. }));
+        assert!(effects.contains(&Effect::RestartIpad));
+        // The install system will find the room that was made.
+        let env = env_layout(64);
+        assert_eq!((env.total_gb, env.ipados_gb, env.outside_bytes), (128, 63, 64_500_000_000));
+        assert!(env.goes.is_some() && env.erased().is_empty() && env.has_room(&orchard_flow::Space::default()));
+        // Start, and then Quit with it in recovery mode: restarted first.
+        events.send(Event::Continue).unwrap();
+        until("recovery mode", 15, &mut effects, &|flow| matches!(flow.state, State::DfuAgain { seen: Some(UsbMode::Recovery), recovery: Some(_), .. }));
+        effects.clear();
+        events.send(Event::Quit).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.contains(&Effect::Quit) {
+            match heard.recv_timeout(deadline.checked_duration_since(Instant::now()).expect("Quit: not within 5 s")) {
+                Ok(Err(effect)) => effects.push(effect),
+                Ok(Ok(_)) => {}
+                Err(_) => panic!("Quit: not within 5 s"),
+            }
+        }
+        assert!(matches!(effects[..], [Effect::RestartFromRecovery(_), Effect::Quit]), "{effects:?}");
+    }
+}
+
+#[cfg(test)]
 mod list_tests {
     /// The demo's offline list is orchard's: the same systems in the same
     /// order, with the same channels (Omarchy A starting on edge) and the
