@@ -62,6 +62,18 @@ fn download_boards() -> Vec<Device> {
     vec![Device { id: DeviceId(String::new()), ..stick() }]
 }
 
+/// A demo is on, before anything else runs: from here to the end of the
+/// process nothing lists, opens, resets or switches a USB device, asks
+/// usbmuxd, or reads from the network (`orchard_usb::guard`,
+/// `orchard_cache::guard`; the two bottom crates share none, so each has
+/// its switch and this sets both). Whatever asks all the same gets an
+/// error that names what it asked for and from where. The demo's own
+/// data and the files of this computer are read as ever.
+pub fn seal() {
+    orchard_usb::guard::seal_for_demo();
+    orchard_cache::guard::seal_for_demo();
+}
+
 /// The demo's device.
 pub fn device() -> Device {
     ipad()
@@ -126,6 +138,8 @@ thread_local! {
 /// - `phone32`: an iPhone 5 on its own iOS, taken into kDFU from there;
 /// - `firetv`: a Fire TV Stick in download mode.
 pub fn play(case: &str) -> bool {
+    // A demo is on: nothing real is touched from here.
+    seal();
     let set = |name: &str, value: &str| std::env::set_var(name, value);
     match case {
         "fresh" | "several" | "shrink" | "erase" => {}

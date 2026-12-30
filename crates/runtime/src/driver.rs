@@ -270,6 +270,8 @@ pub fn start_demo(_options: Options, _observer: impl Observer) -> Result<Handle>
 
 #[cfg(debug_assertions)]
 pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
+    // Before anything else: a demo touches no device and no network.
+    crate::demo::seal();
     let (tx, rx) = mpsc::channel();
     let executor = options.executor(tx.clone())?;
     // The terminal's system, chosen from the demo's list: its release is

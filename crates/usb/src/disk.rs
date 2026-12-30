@@ -473,7 +473,9 @@ mod usb_link {
         }
     }
 
+    #[track_caller]
     pub fn has_interface(device: &Device) -> Result<bool, Fault> {
+        crate::guard::fault("looking at a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|i| location(i) == device.location)
@@ -482,7 +484,9 @@ mod usb_link {
         Ok(has)
     }
 
+    #[track_caller]
     pub fn open(device: &Device) -> Result<(UsbOut, UsbIn), Fault> {
+        crate::guard::fault("opening a USB device")?;
         let info = nusb::list_devices()
             .wait()?
             .find(|i| location(i) == device.location)

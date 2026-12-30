@@ -139,7 +139,9 @@ const NOTES: usize = 8;
 
 impl Http {
     /// `timeout` bounds connecting, the response headers and each body read.
+    #[track_caller]
     pub fn new(url: &str, size: u64, timeout: Duration) -> Result<Http> {
+        crate::guard::refuse(&format!("reading {url}"))?;
         Ok(Http {
             go: needed_here(),
             agent: agent(url, timeout)?,
@@ -155,7 +157,9 @@ impl Http {
 
     /// Opens a remote file whose size is not known in advance, asking the
     /// server for it. Its redirect is resolved on the way.
+    #[track_caller]
     pub fn probe(url: &str, timeout: Duration) -> Result<Http> {
+        crate::guard::refuse(&format!("reading {url}"))?;
         // Nothing is asked of a server for a file nobody needs.
         let go = needed_here();
         if go.as_ref().is_some_and(|go| !go()) {
@@ -750,7 +754,9 @@ fn parts(body: &[u8], boundary: &str, ranges: &[(u64, usize)], size: u64) -> Res
         .ok_or_else(|| bad("multipart range response misses a range"))
 }
 
+#[track_caller]
 pub fn agent(url: &str, timeout: Duration) -> Result<ureq::Agent> {
+    crate::guard::refuse(&format!("reading {url}"))?;
     // The tests serve files over plain HTTP from this machine.
     let local_test = cfg!(test) && url.starts_with("http://127.0.0.1:");
     if !url.starts_with("https://") && !local_test {

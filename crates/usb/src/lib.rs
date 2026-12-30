@@ -7,6 +7,7 @@
 //! waiting for a device to come back and decisions belong to the layers
 //! above.
 mod discovery;
+pub mod guard;
 mod error;
 mod identity;
 mod m1n1_bulk;

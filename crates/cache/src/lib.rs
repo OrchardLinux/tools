@@ -2,6 +2,7 @@
 //! store, byte-range sources, HTTPS downloads, and the lock on a device.
 pub mod component;
 pub mod error;
+pub mod guard;
 pub mod http;
 pub mod inherit;
 pub mod lock;

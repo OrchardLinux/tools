@@ -41,7 +41,9 @@ impl Discovery for Host {
 }
 
 /// Every connected device in a known mode, sorted by location.
+#[track_caller]
 pub fn list() -> Result<Vec<Device>, Error> {
+    crate::guard::refuse("listing USB devices")?;
     // WSL: Windows hands each of the device's USB identities over first.
     crate::wsl::prepare();
     if let Some(why) = unavailable() {
@@ -121,6 +123,9 @@ pub fn holds_back() -> bool {
 
 /// How many connected devices are in a known mode, without reading them.
 pub(crate) fn count() -> usize {
+    if crate::guard::sealed() {
+        return 0;
+    }
     nusb::list_devices().wait().map_or(0, |all| all.filter(|i| classify_with_serial(i.vendor_id(), i.product_id(), i.serial_number()).is_some()).count())
 }
 

@@ -306,6 +306,8 @@ enum Flowed {
 
 /// The scripted device of a case, set before the driver starts.
 fn demo_case(case: crate::args::DemoResize) {
+    // A demo is on: nothing real is touched from here.
+    orchard_runtime::demo::seal();
     use crate::args::DemoResize::*;
     match case {
         Ramdisk => {}

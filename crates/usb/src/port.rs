@@ -32,7 +32,9 @@ fn switches(descriptor: &[u8], port: u16) -> bool {
 /// Switches the port of the device at `location` off and on again. False
 /// where nothing can: no hub in between, or one that can't switch a port by
 /// itself. Every other device keeps its connection.
+#[track_caller]
 pub fn replug(location: &str) -> Result<bool, Error> {
+    crate::guard::refuse("switching a USB port")?;
     if !cfg!(target_os = "macos") {
         return Ok(false);
     }
