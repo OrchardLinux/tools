@@ -55,6 +55,42 @@ fn a_demo_touches_no_usb_no_usbmuxd_and_no_network() {
     let Err(probed) = orchard_cache::http::Http::probe(url, Duration::from_secs(1)) else { panic!("refused") };
     assert!(probed.message.contains(here), "{probed}");
 
+    // The release a program reads from the executor itself (the command
+    // line's loop for scripts: no terminal, --json, --yes): the demo's
+    // own, with the facts its flow shows, nothing read and nothing cached.
+    let cache = std::env::temp_dir().join(format!("orchard-sealed-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let mut options = orchard_runtime::driver::Options::new(orchard_flow::App::Installer);
+    options.cache = cache.clone();
+    options.system = Some("omarchy-a".into());
+    let (tx, _heard) = std::sync::mpsc::channel();
+    let executor = options.executor(tx).unwrap();
+    assert!(executor.index().is_empty(), "no system set yet: the list's first");
+    let release = executor.release().unwrap();
+    assert_eq!((release.name.as_str(), release.version.as_str()), ("Omarchy A", orchard_runtime::demo::RELEASE_VERSION));
+    assert_eq!((release.account_user.as_deref(), release.account_pin, release.ready.is_some()), (Some("tablet"), true, true));
+    let space = orchard_flow::Space::of(release.minimum_bytes, release.recommended_bytes);
+    assert_eq!((space.minimum_gb(), space.recommended_gb()), (8, 16));
+    assert!(release.install_tools.is_none(), "the tools' source is \"the chosen Orchard\": no URL of a build");
+    // The 32-bit boards' release, and the one a board installed: the same facts.
+    assert_eq!(executor.release_for("j71b").unwrap().name, "Omarchy A");
+    assert_eq!(executor.resolved_kernel_package("j71b"), None);
+    // The system chosen from the demo's list is the release's.
+    let listed = orchard_runtime::demo::systems();
+    let other = listed.iter().find(|d| d.system.id != "omarchy-a").expect("the demo lists several");
+    executor.set_system(&other.repository, other.tags.as_deref(), other.system.pick(None));
+    assert_eq!(executor.release().unwrap().name, other.system.name);
+    // The whole demo driver starts under the seal, its system taken by name.
+    struct Quiet;
+    impl orchard_runtime::driver::Observer for Quiet {
+        fn changed(&mut self, _flow: &orchard_flow::Flow) {}
+    }
+    let handle = orchard_runtime::driver::start_demo(options, Quiet).unwrap();
+    assert_eq!(handle.executor.release().unwrap().name, "Omarchy A");
+    let written: Vec<_> = walk(&cache);
+    assert!(written.is_empty(), "nothing is cached: {written:?}");
+    let _ = std::fs::remove_dir_all(&cache);
+
     // The files of this computer are read and written as ever.
     let dir = std::env::temp_dir().join(format!("orchard-sealed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -64,4 +100,16 @@ fn a_demo_touches_no_usb_no_usbmuxd_and_no_network() {
     // And the demo's own data.
     assert!(!orchard_runtime::demo::device().board.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every file under `dir`.
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.path() {
+            path if path.is_dir() => found.extend(walk(&path)),
+            path => found.push(path),
+        }
+    }
+    found
 }

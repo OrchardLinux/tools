@@ -187,6 +187,45 @@ fn space() -> orchard_flow::Space {
     orchard_flow::Space::of(Some(NEEDS_GB * 1_000_000_000 - orchard_flow::BOOT_BYTES), Some(RECOMMENDS_GB * 1_000_000_000))
 }
 
+/// The demo's release as an executor hands it out (`Executor::release`),
+/// for a program that reads the release itself (the command line's loop
+/// for scripts): the same facts [`release_of`] gives the flow, the
+/// system's name from the demo's list by the index the executor was set
+/// to (`index`; the list's first where none was), the version, the user
+/// `tablet`, a PIN, a "ready" file, and the space it needs and
+/// recommends. Its files are named and never fetched: a demo downloads
+/// nothing.
+pub fn release(index: &str, arm: bool) -> orchard_boards::release::Release {
+    use orchard_boards::release::{Receipt, Release};
+    let systems = demo_systems();
+    let system = systems.iter().find(|d| !d.repository.is_empty() && index.contains(d.repository.as_str())).or(systems.first());
+    let name = system.map_or_else(|| "Omarchy A".to_owned(), |d| d.system.name.clone());
+    let file = |name: &str| Receipt { url: format!("demo:{name}"), bytes: 0, sha256: String::new(), expanded_bytes: None };
+    Release {
+        name,
+        version: RELEASE_VERSION.to_owned(),
+        account_user: Some("tablet".into()),
+        account_pin: true,
+        account: None,
+        ready: Some("/run/demo-ready".into()),
+        cmdline: None,
+        base: "pacman".into(),
+        // As `space` has them for the flow.
+        minimum_bytes: Some(NEEDS_GB * 1_000_000_000 - orchard_flow::BOOT_BYTES),
+        recommended_bytes: Some(RECOMMENDS_GB * 1_000_000_000),
+        root: file("root"),
+        root_map: file("root-map"),
+        pongo: None,
+        m1n1: None,
+        m1n1_armv7: Default::default(),
+        install_tools: None,
+        logo: None,
+        board_data: None,
+        platforms: Vec::new(),
+        architecture: Some(if arm { "armv7" } else { "aarch64" }.into()),
+    }
+}
+
 /// The device as it is seen in a mode: it tells its version only in its
 /// own system (the iPad iPadOS 16.5, the iPhone 5 its iOS 10.3.4).
 fn seen(mode: UsbMode) -> Device {

@@ -1302,6 +1302,15 @@ impl Executor {
             return Ok(rel.clone());
         }
         let index_ref = self.index();
+        // In a demo the release is the demo's own, for the system that was
+        // chosen from its list: the facts its flow shows, with nothing
+        // read from the network and nothing written to the cache.
+        #[cfg(debug_assertions)]
+        if orchard_cache::guard::sealed() {
+            let rel = crate::demo::release(&index_ref, arm);
+            *slot = Some(rel.clone());
+            return Ok(rel);
+        }
         if index_ref.is_empty() {
             return Err(Error::new(Code::InvalidInput, "no system is chosen to install"));
         }
