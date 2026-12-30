@@ -964,7 +964,7 @@ impl Worker {
 
     fn inspect(&mut self) -> std::result::Result<(), Fail> {
         let value = self.session()?.inspect()?;
-        let mut gpt = Gpt::from_inspect(&value)?;
+        let gpt = Gpt::from_inspect(&value)?;
         check_disk_file(&gpt, self.disk_file())?;
         // A phone whose table stays: the system takes the partitions its
         // board data names, in place (not a disk file, which is Orchard's own).
