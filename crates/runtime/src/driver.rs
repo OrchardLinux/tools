@@ -233,6 +233,23 @@ impl Handle {
 /// Starts the demo script instead of the driver: no USB, no work, no device
 /// (see demo.rs). Its handle has an executor only for the release's name.
 /// In development builds only: a release carries no demo.
+/// The stack of a thread that steps the flow. The step function's frame is
+/// some 700 KB in a development build (the flow is moved in each of its
+/// arms), and steps taken from within a step nest: the flow's tests need
+/// 1.5 MB of a thread's default 2 MB. A main thread's 8 MB, which the
+/// window steps on, leaves room for the flow to grow.
+pub const STEP_STACK: usize = 8 << 20;
+
+/// Starts a thread that steps the flow (the driver, the demo's script).
+fn stepper(name: &str, run: impl FnOnce() + Send + 'static) -> Result<()> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(STEP_STACK)
+        .spawn(run)
+        .map(drop)
+        .map_err(|e| orchard_cache::Error::new(orchard_cache::Code::Io, format!("the installer's thread couldn't start: {e}")))
+}
+
 #[cfg(not(debug_assertions))]
 pub fn start_demo(_options: Options, _observer: impl Observer) -> Result<Handle> {
     Err(orchard_cache::Error::new(orchard_cache::Code::Unsupported, "the demo is only in development builds"))
@@ -255,7 +272,7 @@ pub fn start_demo(options: Options, observer: impl Observer) -> Result<Handle> {
     let handle = Handle { events: tx.clone(), executor, launcher: None, stop: Default::default(), ended: std::sync::Arc::new(true.into()) };
     let (app, one_app, system, given) = (options.app, options.one_app, options.system.clone(), options.flow_options.clone());
     let (asks_system, channel) = (options.asks_system, options.channel);
-    std::thread::spawn(move || crate::demo::run(app, one_app, system, asks_system, channel, given, observer, rx, tx));
+    stepper("orchard-demo", move || crate::demo::run(app, one_app, system, asks_system, channel, given, observer, rx, tx))?;
     Ok(handle)
 }
 
@@ -366,10 +383,10 @@ fn start_on(options: Options, flow_options: orchard_flow::Options, observer: imp
         events: tx,
         observer,
     };
-    std::thread::spawn(move || {
+    stepper("orchard-driver", move || {
         driver.run(catalog, rx, &stop);
         ended.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
+    })?;
     Ok(handle)
 }
 
@@ -1677,6 +1694,19 @@ mod demo_tests {
         // The demo's thread outlives the test: it never ends the test run.
         fn quit(&mut self) {}
         fn problem(&mut self, _message: &str) {}
+    }
+
+    /// A thread that steps the flow has room for more than a thread's
+    /// default 2 MB: frames of over 3 MB fit.
+    #[test]
+    fn a_thread_that_steps_the_flow_has_a_main_threads_stack() {
+        fn deep(left: usize) -> usize {
+            let frame = std::hint::black_box([1u8; 64 << 10]);
+            if left == 0 { frame[0] as usize } else { deep(left - 1) + frame[left % frame.len()] as usize }
+        }
+        let (done, heard) = mpsc::channel();
+        stepper("test-stepper", move || drop(done.send((deep(3 * 16), std::thread::current().name().map(str::to_owned))))).unwrap();
+        assert_eq!(heard.recv_timeout(Duration::from_secs(10)), Ok((49, Some("test-stepper".to_owned()))));
     }
 
     /// The terminal's `install --demo` with a system picked from the list
