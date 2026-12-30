@@ -23,7 +23,7 @@ pub fn step(cx: &Cx) -> Step {
         return Step::ends(end);
     }
     if flow.system_open() {
-        return Step::waiting("systems", "Reading the list of systems");
+        return Step::reading("systems", "Reading the list of systems");
     }
     // A run that only makes room installs no system.
     if flow.options.only_room {
@@ -31,7 +31,7 @@ pub fn step(cx: &Cx) -> Step {
     }
     // The system's name, what it needs and its account come with its release.
     if flow.release.is_none() {
-        let mut step = Step::waiting("release", "Reading the release");
+        let mut step = Step::reading("release", "Reading the release");
         if let Some(system) = named(cx) {
             step = step.answered("system named", "System", system);
         }
@@ -455,5 +455,13 @@ mod tests {
         // In an install the same answer is the flow's.
         let cx = Cx { flow: &flow, program: &program(App::Installer), local: &Local::default() };
         assert!(act(&cx, &step, Answer::Row(app)).end.is_none());
+    }
+
+    #[test]
+    fn what_is_usually_there_at_once_is_said_late() {
+        let mut flow = found(UsbMode::Normal);
+        flow.release = None;
+        let step = view(&flow, &program(App::Installer), &Local::default());
+        assert!(step.late && step.live == Some(super::super::flow_view::Live::Now("Reading the release".into())), "{step:?}");
     }
 }

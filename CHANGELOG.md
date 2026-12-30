@@ -60,6 +60,8 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   any. `orchard resize --demo` goes through the ramdisk's way with a pretend
   device (`ramdisk`, `snapshot`, `linux`, `full`). The ways with an app and
   a run without a terminal work as before.
+- A list of systems or a release that takes more than half a second to come
+  says that it is being read; where it is there at once, nothing flickers.
 - `orchard launch` goes step by step in the look of `orchard install` for a
   person at the terminal: the device, the way into DFU mode and its steps,
   and the start, with how to sign in over USB below the finished steps. It

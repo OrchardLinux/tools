@@ -28,6 +28,8 @@ static PRESSES: AtomicUsize = AtomicUsize::new(0);
 /// The drivers this process started (a run has one).
 pub static STARTS: AtomicUsize = AtomicUsize::new(0);
 const STOPPED: &str = "Stopped by Ctrl-C.";
+/// How long nothing may show before a run says what it waits for.
+const LATE: Duration = Duration::from_millis(500);
 /// How long the flow gets to leave the device as it should before a run
 /// that was left or stopped ends.
 const LEAVING: Duration = Duration::from_secs(2);
@@ -106,6 +108,23 @@ pub struct Driven {
 }
 
 /// Starts the run's driver; `effects`: where each of its effects is noted.
+/// As [`start`], saying what it waits for once that takes: the board data
+/// is read before the driver runs, and comes over the network where this
+/// computer doesn't have it yet.
+pub fn start_shown(ui: &Ui, options: driver::Options, demo: bool, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> orchard_cache::Result<Driven> {
+    let (done, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || drop(done.send(start(options, demo, effects))));
+    let since = Instant::now();
+    loop {
+        match started.recv_timeout(Duration::from_millis(50)) {
+            Ok(driven) => return driven,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if since.elapsed() >= LATE => ui.now("Reading the board data"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Error::new(Code::Io, "the installer stopped")),
+        }
+    }
+}
+
 pub fn start(options: driver::Options, demo: bool, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> orchard_cache::Result<Driven> {
     let (flows, received) = std::sync::mpsc::channel();
     let quit = Arc::new(AtomicBool::new(false));
@@ -429,6 +448,8 @@ pub struct Loop<'a> {
     ending: Option<Ended>,
     /// How a disk file's taken name is settled.
     clash: Option<Sender<Clash>>,
+    /// The step that is voiced, and since when.
+    since: (String, Instant),
     /// The question whose answer went to the flow, and when: it doesn't
     /// open again on the flow as it was before that answer reached it.
     answered: Option<(String, Instant)>,
@@ -455,6 +476,7 @@ impl<'a> Loop<'a> {
             ending: None,
             clash,
             answered: None,
+            since: (String::new(), Instant::now()),
         }
     }
 
@@ -567,8 +589,13 @@ impl<'a> Loop<'a> {
             true => self.waits.or(Some(Instant::now())),
             false => None,
         };
-        // What turns is seen at least once, however short it stands.
-        if step.ask == Ask::Nothing && step.end.is_none() {
+        if self.since.0 != step.key {
+            self.since = (step.key.clone(), Instant::now());
+        }
+        // What turns is seen at least once, however short it stands; what
+        // is usually there at once, only when it isn't.
+        let shown = !step.late || self.since.1.elapsed() >= LATE;
+        if step.ask == Ask::Nothing && step.end.is_none() && shown {
             self.live(step);
         }
     }
@@ -998,7 +1025,7 @@ pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::Install
         }
     }
     catch_interrupts();
-    let driven = match start(driver, demo, effects) {
+    let driven = match start_shown(ui, driver, demo, effects) {
         Ok(driven) => driven,
         Err(e) => return Ended::Failed(start_error(e, demo)),
     };
@@ -1070,7 +1097,7 @@ pub fn launch(global: &crate::args::Global, args: &install::LaunchArgs) -> ExitC
         };
         let demo = args.demo.is_some();
         catch_interrupts();
-        let driven = match start(driver, demo, None) {
+        let driven = match start_shown(&ui, driver, demo, None) {
             Ok(driven) => driven,
             Err(e) => return Ended::Failed(start_error(e, demo)),
         };
@@ -1130,7 +1157,7 @@ pub fn dfu_enter(global: &crate::args::Global, wait: u64, demo: Option<crate::ar
 /// ended, and the flow as it was then.
 pub fn play(ui: &Ui, program: &Program, options: driver::Options, wait: u64) -> (Ended, Flow) {
     catch_interrupts();
-    let driven = match start(options, program.demo, None) {
+    let driven = match start_shown(ui, options, program.demo, None) {
         Ok(driven) => driven,
         Err(e) => return (Ended::Failed(start_error(e, program.demo)), Flow::new()),
     };

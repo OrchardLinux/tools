@@ -392,16 +392,27 @@ pub struct Step {
     pub clock: Option<String>,
     /// What is kept beside the flow from this step on.
     pub local: Option<Local>,
+    /// What turns says what the run waits for that is usually there at
+    /// once (a list, a release): said only once it has been half a second.
+    pub late: bool,
 }
 
 impl Step {
     pub fn new(id: StepId, key: impl Into<String>) -> Step {
-        Step { id, key: key.into(), ask: Ask::Nothing, live: None, notices: Vec::new(), said: Vec::new(), send: Vec::new(), keys: Vec::new(), end: None, waits: false, guard: None, passed: None, clock: None, local: None }
+        Step { id, key: key.into(), ask: Ask::Nothing, live: None, notices: Vec::new(), said: Vec::new(), send: Vec::new(), keys: Vec::new(), end: None, waits: false, guard: None, passed: None, clock: None, local: None, late: false }
     }
 
     /// Nothing is asked: this turns on the last line.
     pub fn waiting(key: impl Into<String>, now: impl Into<String>) -> Step {
         Step::new(StepId::Wait, key).now(now)
+    }
+
+    /// Nothing is asked while something is read that is usually there at
+    /// once: said once the person would look at nothing for half a second.
+    pub fn reading(key: impl Into<String>, what: impl Into<String>) -> Step {
+        let mut step = Step::waiting(key, what);
+        step.late = true;
+        step
     }
 
     pub fn now(mut self, text: impl Into<String>) -> Step {

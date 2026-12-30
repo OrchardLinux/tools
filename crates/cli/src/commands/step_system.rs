@@ -8,15 +8,15 @@ const READING: &str = "Reading the list of systems";
 
 pub fn step(cx: &Cx) -> Step {
     let flow = cx.flow;
-    let State::ChooseSystem { device, selected, channel, .. } = &flow.state else { return Step::waiting("system", READING) };
+    let State::ChooseSystem { device, selected, channel, .. } = &flow.state else { return Step::reading("system", READING) };
     if let Some(end) = problem(cx) {
         return Step::ends(end);
     }
     if flow.systems.is_empty() {
-        return Step::waiting("systems", READING);
+        return Step::reading("systems", READING);
     }
     let named = flow.only_system.is_some();
-    let Some(system) = flow.systems.get(*selected) else { return Step::waiting("systems", READING) };
+    let Some(system) = flow.systems.get(*selected) else { return Step::reading("systems", READING) };
     // A system that was named is no question: only its version is.
     if named || cx.local.version {
         let rows: Vec<(String, String)> = system.channels.iter().map(|offer| (offer.title.clone(), offer.description.clone().unwrap_or_default())).collect();
