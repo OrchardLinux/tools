@@ -13,6 +13,11 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
 
 ### Command line
 
+- Recovery-mode uploads (`DeviceTree`, `m1n1`, restore images) no longer
+  silently lose their first 512 bytes on Linux xHCI hosts when iBoot's DWC2
+  data toggle disagrees with the host's after `SET_CONFIGURATION(1)`:
+  `Recovery::send` checks iBoot's `filesize` and resends once without
+  reopening when it is short by 512 bytes.
 - `orchard build` in a Mesa tree no longer falls back to an old copy of
   Omarchy A or the package repository when one of their tags moved (the
   `dev` and `nightly` tags move with every dev build). It said it could not
