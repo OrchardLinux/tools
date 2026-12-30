@@ -57,12 +57,19 @@ pub fn step(cx: &Cx) -> Step {
             step
         }
         State::SplitDone { .. } => {
+            // The snapshot went first, by itself: said by itself, also where
+            // nothing else was left to do.
+            let removing = cx.local.split.marked.as_ref().is_some_and(|marked| marked.removing);
+            let (snapshot, erased) = match removing {
+                true => (cx.local.split.named.first().cloned(), cx.local.split.named.get(1..).unwrap_or_default().to_vec()),
+                false => (None, cx.local.split.named.clone()),
+            };
             let (said, timed) = match cx.local.split.change {
                 _ if flow.split_unchanged && cx.local.split.change.is_none() => (format!("Resized {os}"), false),
                 // Watched to its end from an earlier run.
                 None => (format!("Resized {os}"), false),
                 // Its size stays: what went is what was done.
-                Some((before, after)) if in_gb(before) == in_gb(after) && !cx.local.split.named.is_empty() && !flow.split_unchanged => (format!("Erased {}", cx.local.split.named.join(" and ")), false),
+                Some((before, after)) if in_gb(before) == in_gb(after) && !erased.is_empty() && !flow.split_unchanged => (format!("Erased {}", erased.join(" and ")), false),
                 Some((before, after)) if in_gb(before) == in_gb(after) => (format!("{os} has {} GB already", in_gb(after)), false),
                 Some((before, after)) => (format!("Resized {os} from {} GB to {} GB", in_gb(before), in_gb(after)), true),
             };
@@ -70,6 +77,10 @@ pub fn step(cx: &Cx) -> Step {
             let step = match flow.options.only_room {
                 true => Step::new(StepId::Wait, "split done"),
                 false => Step::waiting("split done", cx.says("Waiting for your iPad")),
+            };
+            let step = match snapshot {
+                Some(snapshot) => step.says("snapshot removed", What::Done(format!("Removed {snapshot}"), false)),
+                None => step,
             };
             step.says("resized", What::Done(said, timed)).sends(flow.unasked(cx.program.app))
         }
