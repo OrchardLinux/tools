@@ -980,9 +980,14 @@ fn a_reconnect_that_was_skipped_asks_nothing_of_the_person() {
     let (flow, effects) = step(app, flow, Event::ReconnectSkipped { port: "0x1130000".into() });
     assert!(effects.is_empty());
     assert_eq!(flow.silent, None);
-    let (flow, effects) = run(app, flow, vec![Event::Silent(None), silent_at(true), silent_at(true)]);
+    assert!(flow.reconnect_tried.is_empty(), "nothing was done: not tried");
+    // While the other holds the device the runtime tells of nothing there.
+    // Told of again (it is free): done once, and not again when it didn't help.
+    let (flow, effects) = run(app, flow, vec![Event::Silent(None), silent_at(true)]);
+    assert_eq!(reconnects(&effects), 1);
+    let (flow, effects) = run(app, flow, vec![Event::ReconnectEnded { port: "0x1130000".into(), back: false }, Event::Silent(None), silent_at(true), silent_at(true)]);
     assert_eq!(reconnects(&effects), 0);
-    assert!(flow.silent.as_ref().is_some_and(|s| s.what == Silent::Unlock));
+    assert!(flow.silent.as_ref().is_some_and(|s| s.what != Silent::Reconnecting && s.tried));
     // Another port's is not this one's.
     let (flow, _) = run(app, started(), vec![silent_at(false), silent_at(true), Event::ReconnectSkipped { port: "0x2".into() }]);
     assert_eq!(flow.silent.as_ref().map(|s| s.what), Some(Silent::Reconnecting));
@@ -1085,4 +1090,51 @@ fn a_partition_is_named_as_its_system_where_that_is_known() {
     let layout = Layout { outside: vec![part("BOOT", "FAT32"), part("omarchy-a", "ext4"), part("Debian", "ext4")], ..layout() };
     let names: Vec<(String, bool)> = layout.outside.iter().map(|p| listed.shown(p)).map(|p| (p.name, p.helper)).collect();
     assert_eq!(names, [("BOOT".into(), true), ("Omarchy A".into(), false), ("Debian".into(), false)]);
+}
+
+/// Third round, 1. A pick that told no ECID where it was picked (a running
+/// Linux of ours names its board only) comes back under its ECID: known
+/// again by its board, taken, and the pick is that device from here on.
+#[test]
+fn a_pick_without_an_ecid_is_known_again_under_its_ecid() {
+    let app = App::Installer;
+    let linux = Device { id: DeviceId("board-j71b".into()), ..ipad6() };
+    let other = Device { id: DeviceId("0xbbbb".into()), board: "j72b".into(), name: "iPad (6th generation) Cellular".into(), ..ipad6() };
+    let unit = Device { id: DeviceId("0xaaaa".into()), ..ipad6() };
+    let (flow, _) = run(app, started(), vec![seen(linux.clone(), UsbMode::Installed), seen(other.clone(), UsbMode::Normal), Event::ChooseDevice(linux.id.clone()), Event::Detached { id: linux.id.clone() }]);
+    assert_eq!(flow.awaits_chosen().map(|d| d.id.clone()), Some(linux.id.clone()));
+    // Another board's device is not it.
+    let (flow, _) = step(app, flow, seen(other.clone(), UsbMode::Dfu));
+    assert!(matches!(flow.state, State::Connect) && flow.chosen == Some(linux.id.clone()));
+    // The same unit, restarted into DFU mode, where the boot ROM names it.
+    let (back, _) = step(app, flow.clone(), seen(unit.clone(), UsbMode::Dfu));
+    assert!(matches!(&back.state, State::Found { device, mode: UsbMode::Dfu, .. } if device.id == unit.id), "{:?}", back.state);
+    assert_eq!((back.chosen.clone(), back.awaits_chosen()), (Some(unit.id.clone()), None), "the pick is the unit, for the runtime to narrow by");
+    // Two of that kind could be meant (one beside the pick is told of as
+    // the same device): nothing tells them apart, and the person chooses again.
+    let mut two = flow.clone();
+    two.beside = vec![Other { name: unit.name.clone(), mode: "ios".into(), held_by: None }];
+    let (two, _) = step(app, two, seen(unit.clone(), UsbMode::Dfu));
+    assert!(matches!(two.state, State::Connect) && two.awaits_chosen().is_some(), "{:?}", two.state);
+    let (two, _) = run(app, two, vec![Event::ChooseAgain, seen(unit.clone(), UsbMode::Dfu)]);
+    assert!(two.chosen.is_none() && matches!(&two.state, State::Found { device, .. } if device.id == unit.id));
+    // A pick that told its ECID is only ever itself, whatever its board.
+    let (named, _) = run(app, started(), vec![seen(unit.clone(), UsbMode::Normal), seen(other, UsbMode::Normal), Event::ChooseDevice(unit.id.clone()), Event::Detached { id: unit.id.clone() }, seen(Device { id: DeviceId("0xcccc".into()), ..ipad6() }, UsbMode::Dfu)]);
+    assert!(matches!(named.state, State::Connect) && named.chosen == Some(unit.id));
+}
+
+/// Third round, 1 (the reviewer's other test, which held): the picked
+/// device is waited for and taken when it is back, and never the other.
+#[test]
+fn the_picked_device_is_waited_for_and_taken_when_it_is_back() {
+    let app = App::Installer;
+    let (a, b) = (Device { id: DeviceId("aaaa".into()), ..ipad6() }, Device { id: DeviceId("bbbb".into()), ..ipad6() });
+    let (flow, _) = run(app, started(), vec![seen(a.clone(), UsbMode::Recovery), seen(b.clone(), UsbMode::Normal), Event::ChooseDevice(a.id.clone()), Event::Detached { id: a.id.clone() }]);
+    assert_eq!(flow.awaits_chosen().map(|d| d.id.clone()), Some(a.id.clone()));
+    let (flow, _) = step(app, flow, seen(b.clone(), UsbMode::Normal));
+    assert!(matches!(flow.state, State::Connect));
+    let (back, _) = step(app, flow.clone(), seen(a.clone(), UsbMode::Normal));
+    assert!(matches!(&back.state, State::Found { device, .. } if device.id == a.id));
+    let (again, _) = run(app, flow, vec![Event::ChooseAgain, seen(b.clone(), UsbMode::Normal)]);
+    assert!(again.chosen.is_none() && matches!(&again.state, State::Found { device, .. } if device.id == b.id));
 }

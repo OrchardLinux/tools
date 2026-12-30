@@ -2875,6 +2875,17 @@ impl Flow {
         self.chosen_device.as_deref().filter(|_| self.chosen.is_some() && matches!(self.state, State::Connect))
     }
 
+    /// Whether `device` is the awaited pick under another id: the pick
+    /// told no ECID (its id is a name with a dash: "board-j71b",
+    /// "udid-..."), `device` is of its board, and none of the devices
+    /// beside the pick is one of that kind too.
+    fn pick_is(&self, device: &Device) -> bool {
+        let Some(picked) = self.awaits_chosen() else { return false };
+        let nameless = picked.id.0.contains('-') || picked.id.0.is_empty();
+        let alike = |other: &Other| other.name == picked.name || other.name == device.name;
+        nameless && !picked.board.is_empty() && picked.board == device.board && !self.beside.iter().chain(&self.others).any(alike)
+    }
+
     /// How long macOS may go on holding a device back from now before the
     /// runtime says so ([`Event::HeldLong`]), with a name that changes
     /// with the wait: [`HELD_REPLUG`] first, then the rest of
@@ -3201,7 +3212,23 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Event::AssetFailedAt(asset, _, cause, reason) => Event::AssetFailed(asset, cause, reason),
         // The run waits for the device that was picked: another one that
         // is told of is not taken in its place.
-        Event::Attached { ref device, .. } if flow.awaits_chosen().is_some_and(|picked| picked.id != device.id) => return (flow, Vec::new()),
+        Event::Attached { ref device, .. } if flow.awaits_chosen().is_some_and(|picked| picked.id != device.id) => {
+            // Unless it is the pick itself under another id: picked where
+            // it told no ECID (a running Linux of ours names its board
+            // only), it comes back in recovery or DFU mode under its ECID.
+            // It is known again by its board, as `same_unit` knows a
+            // device iOS named by its UDID, where no other device beside
+            // it could be meant too; then the pick is that device from
+            // here on. Else nothing tells them apart, and the person
+            // chooses again.
+            if !flow.pick_is(device) {
+                return (flow, Vec::new());
+            }
+            let mut flow = flow;
+            flow.chosen = Some(device.id.clone());
+            flow.chosen_device = Some(Box::new(device.clone()));
+            return step(app, flow, event);
+        }
         Event::ChooseAgain => {
             let mut flow = flow;
             if flow.awaits_chosen().is_some() {
@@ -4488,6 +4515,10 @@ fn agreed_storage(app: App, mut flow: Flow, event: Event) -> Result<(Flow, Vec<E
             Ok((flow, Vec::new()))
         }
         Event::ReconnectSkipped { port } => {
+            // Nothing was done: it is not "tried", and may be done once
+            // the device is nobody else's (the runtime tells of it again
+            // then), still only once.
+            flow.reconnect_tried.retain(|tried| *tried != port);
             if flow.silent.as_ref().is_some_and(|known| known.port == port && known.what == Silent::Reconnecting) {
                 flow.silent = None;
             }
