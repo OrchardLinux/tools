@@ -1306,32 +1306,19 @@ impl<O: Observer> Driver<O> {
                         // One of several was picked: the run is for it from
                         // here on, as for a device named at the start, by
                         // its ECID, or (one that tells none) by its port.
+                        // It stays so while the device is off USB or comes
+                        // back elsewhere; given back by the person
+                        // (Event::ChooseAgain), the run is for the devices
+                        // it was started for again.
                         if flow.chosen != chosen {
                             chosen = flow.chosen.clone();
-                            // It left before anything was begun with it: the
-                            // run is for the devices it was started for again.
-                            if chosen.is_none() {
-                                orchard_cache::note!("{} chosen: the device picked is gone; the run is for every device it was started for", crate::install::stamp());
-                                self.only = only_given.clone();
-                                named_at = None;
-                            }
-                            if let Some(id) = &chosen {
-                                let mut only = self.only.clone().unwrap_or_default();
-                                match id.0.contains('-') {
-                                    false => only.ecid = Some(id.0.clone()),
-                                    true => only.location = watcher.location(id).map(str::to_owned),
+                            let port = chosen.as_ref().and_then(|id| watcher.location(id)).map(str::to_owned);
+                            match narrowed(&only_given, chosen.as_ref(), port.as_deref()) {
+                                Some(only) => {
+                                    named_at = if chosen.is_some() { port } else { None };
+                                    self.only = only;
                                 }
-                                // One that tells no ECID and whose port isn't
-                                // known can't be told from the others: the
-                                // run is not narrowed to "any device" for it,
-                                // and the flow keeps hearing of them all.
-                                match only.ecid.is_some() || only.location.is_some() {
-                                    true => {
-                                        named_at = watcher.location(id).map(str::to_owned);
-                                        self.only = Some(only);
-                                    }
-                                    false => orchard_cache::note!("{} chosen: {} is not on a known port; the run stays for every device", crate::install::stamp(), id.0),
-                                }
+                                None => orchard_cache::note!("{} chosen: the device is not on a known port; the run stays for every device", crate::install::stamp()),
                             }
                         }
                         // A fixed port is known before lockdown supplies an ECID.
@@ -1841,6 +1828,22 @@ mod settled_tests {
     }
 }
 
+/// Which device the run is for once one of several was picked
+/// (`Flow::chosen`): the one it was started for (`given`), narrowed to the
+/// pick by its ECID, or by its port (`port`) for one that tells none (an
+/// id with a dash). The pick given back (`chosen` None): as it was
+/// started. None: a pick that tells no ECID and whose port isn't known
+/// can't be told from the others, and nothing changes.
+fn narrowed(given: &Option<crate::Only>, chosen: Option<&orchard_flow::DeviceId>, port: Option<&str>) -> Option<Option<crate::Only>> {
+    let Some(id) = chosen else { return Some(given.clone()) };
+    let mut only = given.clone().unwrap_or_default();
+    match id.0.contains('-') {
+        false => only.ecid = Some(id.0.clone()),
+        true => only.location = Some(port?.to_owned()),
+    }
+    Some(Some(only))
+}
+
 /// Whether the ramdisk route's files are wanted: for as long as the flow
 /// holds them as asked for (under way, here, or failed), and not by
 /// whether a helper is in effect at this moment. A device that drops off
@@ -1876,6 +1879,46 @@ fn named_timer_due(running: &mut Option<(&'static str, Instant)>, timer: Option<
 #[cfg(test)]
 mod timer_tests {
     use super::*;
+
+    /// Recheck 2, the driver's half. The run is narrowed to the picked
+    /// device by its ECID on whatever port, and stays so with the device
+    /// off USB (nothing asks again until the flow's pick changes); the
+    /// other device on USB is not the run's. Given back, the run is as it
+    /// was started.
+    #[test]
+    fn the_run_stays_narrowed_to_the_picked_device_until_it_is_given_back() {
+        use orchard_flow::DeviceId;
+        let usb = |location: &str| orchard_usb::Device { mode: orchard_usb::Mode::Normal, system: None, location: location.into(), address: 1, product: None, identity: Default::default(), approval_pending: false };
+        let picked = DeviceId("0x1A2B".into());
+        let only = narrowed(&None, Some(&picked), Some("0x11")).unwrap().unwrap();
+        assert_eq!((only.ecid.as_deref(), only.location.as_deref()), (Some("0x1A2B"), None));
+        // Its own ECID on any port; never the other device, nor one that
+        // hasn't told its ECID yet.
+        assert!(only.is(&usb("0x11"), Some("0x1A2B")) && only.is(&usb("0x22"), Some("0x1A2B")), "back on another port");
+        assert!(!only.is(&usb("0x22"), Some("0x9999")) && !only.is(&usb("0x11"), None));
+        // One that tells no ECID is the device at its port: another port's
+        // is not it.
+        let by_port = narrowed(&None, Some(&DeviceId("me-1f2e".into())), Some("0x11")).unwrap().unwrap();
+        assert!(by_port.is(&usb("0x11"), None) && !by_port.is(&usb("0x22"), None));
+        assert_eq!(narrowed(&None, Some(&DeviceId("me-1f2e".into())), None), None, "no port known: not narrowed to nothing");
+        // A run started for a board keeps that with the pick.
+        let board = Some(crate::Only { board: Some("j71b".into()), ..Default::default() });
+        assert_eq!(narrowed(&board, Some(&picked), None).unwrap().unwrap().board.as_deref(), Some("j71b"));
+        // Given back: as it was started.
+        assert_eq!(narrowed(&None, None, None), Some(None));
+        assert_eq!(narrowed(&board, None, Some("0x11")), Some(board.clone()));
+        // With the flow: the pick outlives the device leaving USB on Found,
+        // so the driver has nothing to un-narrow; ChooseAgain gives it back.
+        let app = App::Installer;
+        let device = |id: &str| orchard_flow::Device { id: DeviceId(id.into()), ..crate::demo::device() };
+        let mut flow = Flow::new();
+        for event in [Event::Started, Event::Attached { device: device("0x1A2B"), mode: UsbMode::Normal }, Event::Attached { device: device("0x9999"), mode: UsbMode::Normal }, Event::ChooseDevice(picked.clone()), Event::Detached { id: picked.clone() }] {
+            flow = orchard_flow::step(app, flow, event).0;
+        }
+        assert_eq!(flow.chosen, Some(picked));
+        flow = orchard_flow::step(app, flow, Event::ChooseAgain).0;
+        assert_eq!(flow.chosen, None);
+    }
 
     /// The ramdisk route's files stay wanted across a drop-off on Found
     /// (no helper for a step), and are dropped with another helper chosen.

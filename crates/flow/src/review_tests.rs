@@ -599,31 +599,54 @@ fn dfu_enter_fetches_nothing_a_start_sends() {
     assert!(fetches(&e).contains(&Asset::Chain) && fetches(&e).contains(&Asset::Palera1n), "{e:?}");
 }
 
-/// 13. The device picked among several is the run's until it leaves
-/// before anything was begun with it: then the run is for whichever comes
-/// next, and the others are no longer "beside" it.
+/// Recheck 2 (in place of 13's "given back on Found"). The device picked
+/// among several stays the run's when it goes off USB, on Found too: the
+/// run waits for it and takes no other, the flow says which one it waits
+/// for, and only the person gives it back.
 #[test]
-fn a_picked_device_that_leaves_on_found_is_no_longer_the_runs() {
+fn a_picked_device_stays_the_runs_until_the_person_chooses_again() {
     let app = App::Installer;
     let other = Device { id: DeviceId("0x9999".into()), ..ipad6() };
-    let several = vec![Seen { device: ipad6(), mode: UsbMode::Normal }, Seen { device: other.clone(), mode: UsbMode::Normal }];
-    let mut flow = Flow { options: installs(), state: State::Several { devices: several }, ..Flow::new() };
-    flow.others = vec![Other { name: "iPad".into(), mode: "ios".into(), held_by: None }];
+    let (flow, _) = run(app, started(), vec![seen(ipad6(), UsbMode::Recovery), seen(other.clone(), UsbMode::Normal)]);
+    assert!(matches!(flow.state, State::Several { .. }), "{:?}", flow.state);
+    assert_eq!(flow.awaits_chosen(), None);
     let (flow, _) = step(app, flow, Event::ChooseDevice(ipad6().id));
     assert_eq!(flow.chosen, Some(ipad6().id));
-    assert!(matches!(flow.state, State::Found { .. }) && !flow.beside.is_empty());
-    // Still the run's while it is worked on, off USB or not.
-    let round = Flow { state: State::DfuAgain { device: ipad6(), why: Again::Install, seen: None, recovery: None, again: false, awaits_start: false, by_hand: false, started: true }, ..flow.clone() };
-    let (round, _) = step(app, round, Event::Detached { id: ipad6().id });
-    assert_eq!(round.chosen, Some(ipad6().id));
-    // Unplugged on Found: back to Connect, and nobody's.
+    assert!(matches!(&flow.state, State::Found { device, .. } if device.id == ipad6().id));
+    assert_eq!(flow.awaits_chosen(), None, "it is there");
+    // ChooseAgain is for the wait alone.
+    let (same, _) = step(app, flow.clone(), Event::ChooseAgain);
+    assert_eq!(same.chosen, Some(ipad6().id));
+    // It restarts (off USB for the seconds that takes), or is replugged.
     let (flow, _) = step(app, flow, Event::Detached { id: ipad6().id });
     assert!(matches!(flow.state, State::Connect), "{:?}", flow.state);
-    assert_eq!(flow.chosen, None);
-    assert!(flow.beside.is_empty());
-    // The other one is found as any device is.
+    assert_eq!(flow.chosen, Some(ipad6().id));
+    assert_eq!(flow.awaits_chosen().map(|d| d.name.as_str()), Some("iPad (6th generation)"));
+    // The other one is not taken in its place, whatever is told of it.
+    let (flow, effects) = run(app, flow, vec![Event::Others(vec![]), seen(other.clone(), UsbMode::Normal), seen(other.clone(), UsbMode::Dfu)]);
+    assert!(matches!(flow.state, State::Connect) && acts(&effects).is_empty(), "{:?}", flow.state);
+    // The picked one is back: found again, in whatever mode.
+    let (back, _) = step(app, flow.clone(), seen(ipad6(), UsbMode::Normal));
+    assert!(matches!(&back.state, State::Found { device, mode: UsbMode::Normal, .. } if device.id == ipad6().id), "{:?}", back.state);
+    assert_eq!((back.chosen.clone(), back.awaits_chosen()), (Some(ipad6().id), None));
+    // The person chooses again: the run is for whichever device is there.
+    let (flow, _) = step(app, flow, Event::ChooseAgain);
+    assert_eq!((flow.chosen.clone(), flow.awaits_chosen(), flow.beside.len()), (None, None, 0));
     let (flow, _) = step(app, flow, seen(other.clone(), UsbMode::Normal));
     assert!(matches!(&flow.state, State::Found { device, .. } if device.id == other.id), "{:?}", flow.state);
+}
+
+/// Recheck 2. Through its round the picked device is the run's whatever
+/// it does, as before.
+#[test]
+fn a_picked_device_stays_the_runs_through_its_round() {
+    let app = App::Installer;
+    let other = Device { id: DeviceId("0x9999".into()), ..ipad6() };
+    let (flow, _) = run(app, started(), vec![seen(ipad6(), UsbMode::Normal), seen(other, UsbMode::Normal), Event::ChooseDevice(ipad6().id)]);
+    let round = Flow { state: State::DfuAgain { device: ipad6(), why: Again::Install, seen: Some(UsbMode::Normal), recovery: None, again: false, awaits_start: false, by_hand: false, started: true }, ..flow };
+    let (round, _) = run(app, round, vec![Event::Detached { id: ipad6().id }, seen(ipad6(), UsbMode::Recovery), Event::Detached { id: ipad6().id }]);
+    assert_eq!(round.chosen, Some(ipad6().id));
+    assert_eq!(round.awaits_chosen(), None, "the round's own screens say where it is");
 }
 
 // ---- 19. Every state x every USB event ----

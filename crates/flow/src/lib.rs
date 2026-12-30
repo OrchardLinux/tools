@@ -1191,6 +1191,11 @@ pub enum Event {
     /// The device at this place of "more than one device" is the one to
     /// work on: the others may stay plugged in ([`Flow::chosen`]).
     ChooseDevice(DeviceId),
+    /// The picked device is given back while the run waits for it
+    /// ([`Flow::awaits_chosen`]): the run is for whichever device is
+    /// there, as before the choice, and the runtime tells of them all
+    /// again (several: the choice is asked anew).
+    ChooseAgain,
     /// The Apple devices on USB beside the run's own, which is named or
     /// was chosen, and that one with them; empty once there are none.
     Beside(Vec<Other>),
@@ -1735,7 +1740,13 @@ pub struct Flow {
     /// The device picked among several ([`Event::ChooseDevice`]): the run
     /// is for it from then on, as for one named when it started; the
     /// runtime tells the flow of no other.
+    /// It stays the run's when it goes off USB, also on Found (it
+    /// restarts, it is plugged in elsewhere): only the person gives it
+    /// back ([`Event::ChooseAgain`], or leaving).
     pub chosen: Option<DeviceId>,
+    /// The picked device as it was when it was picked, for the screen
+    /// that waits for it ([`Flow::awaits_chosen`]).
+    pub chosen_device: Option<Box<Device>>,
     /// The Apple devices on USB beside the run's own, named or chosen
     /// ([`Event::Beside`]). They are in the way only of a tool that takes
     /// the first device it finds ([`Flow::takes_any_device`]).
@@ -2627,7 +2638,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
+        Flow { used_by: None, usbmuxd: None, usbmuxd_fix: None, lock_refused: None, ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, split_bytes: None, snapshot_marked: false, split_after_snapshot: None, split_unchanged: false, split_smallest: false, split_cancelling: false, confirming_a11: false, a11_confirmed: None, a11_waiting: false, storage: None, reading_storage: false, agreed: None, agreed_holds: false, approval: None, split_approval: None, erase_for: None, storage_changed: false, ramdisk_through_pongo: None, silent: None, touch_id_boards: None, storage_for: None, removing_snapshot: false, confirming_snapshot: false, confirming_restart: false, renaming_snapshot: false, snapshot_approved: false, snapshot_problem: None, install_problem: None, install_untouched: false, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, disk_install: false, restarting: None, system_ready: false, ssh_name: None, confirming_split: false, confirming_whole: false, whole_approved: false, whole_ipad: false, entry_started: false, picker: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), start_tool: String::new(), start_note: None, reconnect_tried: Vec::new(), held_back: false, held_long: false, held_over: false, linux_stayed: false, quiet_failed: Vec::new(), away_long: false, others: Vec::new(), chosen: None, chosen_device: None, beside: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None, runs: None, linux_password: None, linux_refusal: None, power_cord: false, hand: None, one_app: false, app: None, systems: Vec::new(), systems_problem: None, only_system: None, asks_system: false, system_chosen: false, channel: None, system: None, orchard_pinned: false, split_checks: false, split_check: None, continue_waiting: false, resume: None, continuing: None, space: Space::default(), release: None, left_for_dfu: None, after_system: None, download_boards: Vec::new(), backup: None, answered: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -2793,6 +2804,15 @@ impl Flow {
         self.options.wait_for_start
             && !self.hand.is_some_and(|h| h.running())
             && matches!(&self.state, State::DfuAgain { device, by_hand: true, recovery: None, seen, .. } if *seen != Some(UsbMode::Dfu) && device.sequence != Sequence::Cable)
+    }
+
+    /// The device picked among several is off USB and the run waits for
+    /// it, and for no other: the device, for the screen to name ("Waiting
+    /// for your iPad (6th generation)"), where it also offers choosing
+    /// again ([`Event::ChooseAgain`]). None while it is there, and where
+    /// nothing was picked.
+    pub fn awaits_chosen(&self) -> Option<&Device> {
+        self.chosen_device.as_deref().filter(|_| self.chosen.is_some() && matches!(self.state, State::Connect))
     }
 
     /// How long macOS may go on holding a device back from now before the
@@ -3116,6 +3136,17 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
         Event::AssetReadyAt(asset, asked) | Event::AssetFailedAt(asset, asked, ..) if asked != flow.assets.asked(asset) => return (flow, Vec::new()),
         Event::AssetReadyAt(asset, _) => Event::AssetReady(asset),
         Event::AssetFailedAt(asset, _, cause, reason) => Event::AssetFailed(asset, cause, reason),
+        // The run waits for the device that was picked: another one that
+        // is told of is not taken in its place.
+        Event::Attached { ref device, .. } if flow.awaits_chosen().is_some_and(|picked| picked.id != device.id) => return (flow, Vec::new()),
+        Event::ChooseAgain => {
+            let mut flow = flow;
+            if flow.awaits_chosen().is_some() {
+                (flow.chosen, flow.chosen_device) = (None, None);
+                flow.beside.clear();
+            }
+            return (flow, Vec::new());
+        }
         event => event,
     };
     let screen = flow.screen(app);
@@ -3157,13 +3188,6 @@ pub fn step(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if flow.at.as_ref().is_some_and(|(_, mode)| *mode != UsbMode::Installed) {
         flow.linux_stayed = false;
-    }
-    // The device picked among several left before anything was begun
-    // with it: the run is for whichever device comes next, as before the
-    // choice, and the runtime tells of them all again.
-    if flow.chosen.is_some() && matches!(flow.state, State::Connect) {
-        flow.chosen = None;
-        flow.beside.clear();
     }
     // Back on USB, or no start to wait for: it is no longer away.
     if flow.at.is_some() || !flow.start_under_way() {
@@ -3755,6 +3779,7 @@ fn step_arms(app: App, flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             };
             let Some(Seen { device, mode }) = picked else { return (flow, out) };
             flow.chosen = Some(device.id.clone());
+            flow.chosen_device = Some(Box::new(device.clone()));
             flow.beside = std::mem::take(&mut flow.others);
             flow.at = Some((device.id.clone(), mode));
             flow.state = found(device, mode).0;
