@@ -216,10 +216,11 @@ fn space() -> orchard_flow::Space {
 /// recommends. Its files are named and never fetched: a demo downloads
 /// nothing.
 pub fn release(index: &str, arm: bool) -> orchard_boards::release::Release {
-    use orchard_boards::release::{Receipt, Release};
+    use orchard_boards::release::{Access, Receipt, Release};
     let systems = demo_systems();
     let system = systems.iter().find(|d| !d.repository.is_empty() && index.contains(d.repository.as_str())).or(systems.first());
     let name = system.map_or_else(|| "Omarchy A".to_owned(), |d| d.system.name.clone());
+    let says = declares;
     let file = |name: &str| Receipt { url: format!("demo:{name}"), bytes: 0, sha256: String::new(), expanded_bytes: None };
     Release {
         name,
@@ -229,7 +230,10 @@ pub fn release(index: &str, arm: bool) -> orchard_boards::release::Release {
         account: None,
         ready: Some("/run/demo-ready".into()),
         cmdline: None,
-        base: "pacman".into(),
+        base: if says("own-kernel") { "none" } else { "pacman" }.into(),
+        no_account: says("no-account"),
+        access: if says("usb-debugging") { Access::Adb } else { Access::Ssh },
+        boards: Vec::new(),
         // As `space` has them for the flow.
         minimum_bytes: Some(NEEDS_GB * 1_000_000_000 - orchard_flow::BOOT_BYTES),
         recommended_bytes: Some(RECOMMENDS_GB * 1_000_000_000),
@@ -468,9 +472,7 @@ fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution], termi
         None => flow.systems.first(),
     }?;
     let version = if terminal { RELEASE_VERSION.to_owned() } else { String::new() };
-    // ORCHARD_DEMO_RELEASE: what the release declares ([`play`]).
-    let declared = std::env::var("ORCHARD_DEMO_RELEASE").unwrap_or_default();
-    let says = |what: &str| declared.split_whitespace().any(|word| word == what);
+    let says = declares;
     let own_kernel = says("own-kernel");
     Some(orchard_flow::ReleaseInfo {
         name: system.name.clone(),
@@ -483,6 +485,11 @@ fn release_of(flow: &Flow, systems: &[crate::distributions::Distribution], termi
         own_kernel,
         ..Default::default()
     })
+}
+
+/// ORCHARD_DEMO_RELEASE: whether the demo's release declares `what` ([`play`]).
+fn declares(what: &str) -> bool {
+    std::env::var("ORCHARD_DEMO_RELEASE").unwrap_or_default().split_whitespace().any(|word| word == what)
 }
 
 /// ORCHARD_DEMO_SPLIT=interrupted: whether this resize is the one a

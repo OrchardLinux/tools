@@ -218,11 +218,11 @@ const IN_PLACE: &str = "in-place";
 const U_BOOT: &str = "u-boot";
 /// Why an install into partitions that stay stops on a receiver without it.
 const IN_PLACE_UNSUPPORTED: &str = "This system's install tools can't install into the partitions this device keeps. Nothing was changed; a newer release of the system can.";
-/// Why a whole-disk install stops on an install system without `erase`.
 /// The receiver's feature: a plan whose `finish` is `own` (a system that
 /// brings its own kernel and finishing program, [`Release::finishes_itself`]).
 const OWN_FINISH: &str = "own-finish";
 const OWN_FINISH_UNSUPPORTED: &str = "This Orchard build's install tools can't install a system that brings its own kernel. Nothing was changed; a newer Orchard build can.";
+/// Why a whole-disk install stops on an install system without `erase`.
 const WHOLE_DISK_UNSUPPORTED: &str = "This system's install tools can't erase iPadOS yet. Nothing was changed; a newer release of the system can.";
 
 /// An install into a disk file (`--disk`) goes only into that file. The
