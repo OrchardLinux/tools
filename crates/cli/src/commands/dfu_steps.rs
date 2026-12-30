@@ -36,12 +36,12 @@ const GONE: Duration = Duration::from_secs(20);
 
 /// A row: what to do, and for how many seconds (0: no time of its own).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Row {
-    text: String,
-    secs: u32,
+pub struct Row {
+    pub text: String,
+    pub secs: u32,
 }
 
-fn rows(of: Vec<(Vec<Part>, Option<&'static str>)>) -> Vec<Row> {
+pub(super) fn rows(of: Vec<(Vec<Part>, Option<&'static str>)>) -> Vec<Row> {
     of.into_iter()
         .map(|(parts, time)| {
             let text: String = parts
@@ -59,7 +59,7 @@ fn rows(of: Vec<(Vec<Part>, Option<&'static str>)>) -> Vec<Row> {
 
 /// The buttons alone: the same list as the guided way, with a start and a
 /// moment to get ready. Every row between them has a time to be lit for.
-fn by_hand(sequence: Sequence) -> Vec<Row> {
+pub(super) fn by_hand(sequence: Sequence) -> Vec<Row> {
     let steps = rows(recovery::by_hand_rows(sequence));
     if sequence == Sequence::Cable {
         return steps;
@@ -71,7 +71,7 @@ fn by_hand(sequence: Sequence) -> Vec<Row> {
 
 /// The list: row `at` is lit, `done` of its time over (0 to 1). Only
 /// colours, the seconds and the bar change; a note has its own row below.
-fn list(steps: &[Row], at: Option<usize>, done: f32, note: Option<&str>, room: usize) -> Vec<String> {
+pub(super) fn list(steps: &[Row], at: Option<usize>, done: f32, note: Option<&str>, room: usize) -> Vec<String> {
     let wide = steps.iter().map(|row| term::text_width(&row.text)).max().unwrap_or(0).min(room.saturating_sub(3));
     let mut shown: Vec<String> = steps
         .iter()
@@ -406,18 +406,6 @@ pub fn pretend_way(ui: &Ui, global: &Global, device: &Device, case: DemoDfu) -> 
         }
     }
     Ok(())
-}
-
-/// The scripted device after a resize: it restarts into its system.
-pub fn pretend_restarted(ui: &Ui, global: &Global) -> Result<()> {
-    ui.now(for_device("Waiting for your iPad"));
-    std::thread::sleep(Duration::from_secs(3));
-    guided(ui, global, true, true)
-}
-
-/// The scripted buttons alone, as from the install system.
-pub fn pretend_buttons(ui: &Ui, global: &Global, device: &Device) -> Result<()> {
-    alone(ui, global, device.sequence, true)
 }
 
 /// Which way, asked where there are two: a device that runs its system and

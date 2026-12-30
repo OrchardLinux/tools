@@ -2823,7 +2823,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
         _ => None,
     };
     if guided {
-        use super::install_steps::refused;
+        use super::flow_loop::refused;
         let usage = |why: &str| refused(args, orchard_cache::Error::new(orchard_cache::Code::InvalidInput, why));
         let (index, password, pin) = match &answers {
             Ok(answers) => answers,
@@ -2838,7 +2838,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             return refused(args, match &e.hint { Some(hint) => error.hint(hint.clone()), None => error });
         }
         let local = built.as_ref().and_then(|built| built.as_ref().ok()).map(|(local, _)| local);
-        let given = super::install_steps::Given {
+        let given = super::flow_loop::Given {
             index: index.clone(),
             named: named_system(args),
             asks_system: unnamed,
@@ -2849,7 +2849,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             kernel: local.and_then(|local| local.layer.as_ref()).map(|layer| (layer.platform.to_string(), layer.boards.clone())),
             tools: local.and_then(|local| local.install_tools.as_ref()).map(local_install_tools),
         };
-        return super::install_steps::run(global, args, &given);
+        return super::flow_loop::install(global, args, &given);
     }
     let mut out = Out { term: Term::new(args.log.as_deref()), json: global.json };
     let (index, password, pin) = match answers {
@@ -4183,7 +4183,7 @@ fn distinguishing(release: &str, others: &[&str]) -> String {
 /// Each entry's name, the title once: with the word of its release that
 /// tells it apart from entries of the same title ("Omarchy A dev-flip2"),
 /// and with its ID where that still leaves two the same.
-fn entry_labels(entries: &[orchard_flow::Entry]) -> Vec<String> {
+pub(super) fn entry_labels(entries: &[orchard_flow::Entry]) -> Vec<String> {
     let titles: Vec<&str> = entries.iter().map(shown_title).collect();
     let labels: Vec<String> = entries
         .iter()

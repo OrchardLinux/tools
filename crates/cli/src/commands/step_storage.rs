@@ -1,0 +1,195 @@
+//! The device's storage while its own system is resized: the size on the
+//! bar, what goes with it, the resize, and what a restart in its middle
+//! leaves. The marks are the flow's events; nothing here resizes.
+use super::flow_view::{Act, Answer, Ask, Cx, Guard, Live, Local, SplitAt, Step, StepId, What};
+use super::resize::storage;
+use super::split_bar::{in_gb, GB};
+use super::step_device::leave;
+use super::step_found::erase_notes;
+use super::storage::{all_of, Adds, Storage};
+use orchard_cache::{Code, Error};
+use orchard_flow::{Event, Helper, Layout, Link, SnapshotOffer, State};
+
+pub fn step(cx: &Cx) -> Step {
+    let flow = cx.flow;
+    let (os, word, name) = (cx.os(), cx.word(), cx.system());
+    let resizing = format!("Resizing {os}");
+    let app = flow.helper().is_some_and(Helper::is_app);
+    match &flow.state {
+        State::ChooseSplit { layout, .. } => choose(cx, layout),
+        State::Splitting { link, progress, .. } => {
+            let live = match (link, progress) {
+                (Link::Lost, _) => Live::Now(format!("{resizing}, reconnecting to your {word}")),
+                (_, Some(progress)) => Live::Percent(resizing.clone(), progress.percent()),
+                _ => Live::Now(resizing.clone()),
+            };
+            let mut step = Step::new(StepId::Wait, "splitting").live(live);
+            step.clock = Some("splitting".into());
+            step.guard = Some(match flow.helper() {
+                Some(Helper::Ramdisk) => Guard {
+                    warns: format!("Press Ctrl-C again to cancel: {os} is put back as it was"),
+                    send: vec![Event::CancelSplit],
+                    now: Some("Cancelling".into()),
+                    fails: Some(Error::new(Code::Refused, format!("the resize was cancelled: {os} is as it was, and your {word} restarts"))),
+                },
+                _ => Guard {
+                    warns: format!("{os} is being resized. Press Ctrl-C again to leave anyway."),
+                    send: Vec::new(),
+                    now: None,
+                    fails: Some(Error::new(Code::Refused, format!("{os} is still being resized on your {word}")).hint("Leave it connected and run the install again to see how it ends.")),
+                },
+            });
+            step
+        }
+        State::SplitDone { .. } => {
+            let (said, timed) = match cx.local.split.change {
+                _ if flow.split_unchanged && cx.local.split.change.is_none() => (format!("Resized {os}"), false),
+                // Watched to its end from an earlier run.
+                None => (format!("Resized {os}"), false),
+                Some((before, after)) if in_gb(before) == in_gb(after) => (format!("{os} has {} GB already", in_gb(after)), false),
+                Some((before, after)) => (format!("Resized {os} from {} GB to {} GB", in_gb(before), in_gb(after)), true),
+            };
+            let step = Step::waiting("split done", cx.says("Waiting for your iPad")).says("resized", What::Done(said, timed));
+            step.sends(flow.unasked(cx.program.app))
+        }
+        State::SplitInterrupted { record, .. } => {
+            let text = cx.says(&format!("Your iPad restarted while iPadOS was being resized.\n{}", orchard_flow::resume::interrupted_terminal_text(record, app, &name)));
+            match app {
+                true => Step::waiting("split interrupted", cx.says("Waiting for Orchard Installer on your iPad")).notice("interrupted", text),
+                // From DFU mode the helper looks at it again.
+                false => Step::waiting("split interrupted", cx.says("Waiting for your iPad")).notice("interrupted", text).sends([Event::Continue]),
+            }
+        }
+        State::SplitStopped { record, .. } => {
+            let text = orchard_flow::resume::stopped_text(record, false, orchard_flow::resume::LogWord::Send, &name);
+            Step::fails(Error::new(Code::Io, format!("{os} couldn't be resized")).hint(cx.says(&text)))
+        }
+        _ => unreachable!("a storage state"),
+    }
+}
+
+/// The storage as the person sees and changes it on the split screen.
+fn disk(cx: &Cx, layout: &Layout) -> Storage {
+    let flow = cx.flow;
+    let mut disk = storage(layout, cx.os());
+    disk.removable = matches!(layout.snapshot_offer().map(|(_, offer)| offer), Some(SnapshotOffer::Remove | SnapshotOffer::RestartAndRemove));
+    // An app on the device is told whole GB.
+    disk.whole = flow.helper() != Some(Helper::Ramdisk);
+    if !flow.options.only_room {
+        disk.adds = Some(Adds { name: cx.system(), needs: flow.space.minimum_gb(), recommends: flow.space.recommended_gb(), gets: orchard_flow::suggested_size(layout, &flow.space) });
+    }
+    disk
+}
+
+fn choose(cx: &Cx, layout: &Layout) -> Step {
+    let (flow, answers) = (cx.flow, &cx.program.answers);
+    let (os, name) = (cx.os(), cx.system());
+    if flow.snapshot_busy() || flow.split_after_snapshot.is_some() {
+        let now = if flow.renaming_snapshot { cx.says("Restarting your iPad without the snapshot") } else { "Removing the snapshot".to_owned() };
+        return Step::waiting("snapshot", now);
+    }
+    let disk = disk(cx, layout);
+    let asked = |mut step: Step| {
+        if let Some(why) = &flow.snapshot_problem {
+            step = step.notice(&format!("snapshot {why}"), format!("The snapshot wasn't removed: {why}"));
+        }
+        if let Some(why) = &flow.split_problem {
+            step = step.notice(&format!("split {why}"), format!("{os} wasn't resized: {why}"));
+        }
+        step
+    };
+    // A size from the flags that was refused is no question to ask again.
+    if let (Some(why), Some(Some(_))) = (&flow.split_problem, answers.split) {
+        return Step::fails(Error::new(Code::Refused, format!("{os} wasn't resized: {why}")));
+    }
+    // Everything on it can go instead, where it starts without its own.
+    if cx.local.split.erase {
+        return Step::new(StepId::SplitErase, "split erase").ask(Ask::Erase { things: all_of(layout, os), notes: erase_notes(cx), above: None });
+    }
+    if !disk.has_room() {
+        if flow.whole_ipad_offered() && !answers.no_split {
+            let title = format!("{name} needs {} GB, more than {os} can spare", flow.space.minimum_gb());
+            return Step::new(StepId::NoRoomToSplit, "split no room").ask(Ask::Pick { title, told: Vec::new(), names: vec![format!("Erase {os}"), "Leave".into()] });
+        }
+        let spare = disk.total.saturating_sub(disk.least(disk.removable));
+        return Step::fails(Error::new(Code::Refused, format!("{name} needs {} GB, and {os} can spare {} GB", flow.space.minimum_gb(), in_gb(spare))).hint(cx.says("Delete some apps or files on your iPad, then install again.")));
+    }
+    // The size the flags give: no screen, only what it erases is asked.
+    if let (Some(Some(new)), None) = (answers.split, &cx.local.split.marked) {
+        let bytes = disk.total.saturating_sub(u64::from(new) * GB);
+        let removing = disk.removable && (answers.remove_snapshot || (answers.yes) || bytes < disk.least(false));
+        if bytes < disk.least(removing) {
+            return Step::fails(Error::new(Code::InvalidInput, format!("{os} can spare {} GB, not {new}", in_gb(disk.total - disk.least(removing)))).hint("Nothing was changed."));
+        }
+        let going = disk.erased(removing);
+        let named = answers.yes || going.is_empty() || (going.len() == 1 && removing && answers.remove_snapshot);
+        if !named {
+            return asked(Step::new(StepId::Split, "split named").ask(Ask::Erase { things: going, notes: Vec::new(), above: None }));
+        }
+        let mut step = Step::waiting("split given", format!("Resizing {os}")).sends(marks(cx, &disk, layout, bytes, removing));
+        // The size as it was and as it goes, for what is said of it after.
+        step.local = Some(Local { split: SplitAt { change: Some((disk.now, bytes)), ..cx.local.split.clone() }, ..cx.local.clone() });
+        // Its own step where an app does it; the ramdisk's has none.
+        if disk.whole {
+            step = step.answered("split storage", "Storage", disk.change(bytes));
+        }
+        return step;
+    }
+    if cx.local.split.marked.is_some() && flow.split_problem.is_none() && flow.snapshot_problem.is_none() {
+        // Approved: the flow does what the marks say.
+        return Step::waiting("split approved", format!("Resizing {os}"));
+    }
+    asked(Step::new(StepId::Split, "split").ask(Ask::Storage { disk, from: cx.local.split.marked.clone(), approved: cx.local.split.named.clone(), yes: answers.yes }))
+}
+
+/// The events of an approved size: the mark, what goes with it, and on.
+fn marks(cx: &Cx, disk: &Storage, layout: &Layout, bytes: u64, removing: bool) -> Vec<Event> {
+    let mut events = vec![match disk.whole {
+        true => Event::SetOmarchySize(disk.new_whole(bytes)),
+        false => Event::SetIpadosBytes(bytes),
+    }];
+    if disk.removable {
+        events.push(Event::MarkSnapshot(removing));
+    }
+    events.extend([Event::Approve(true), Event::Continue]);
+    // Partitions after it: the flow asks once more for them.
+    if !layout.outside.is_empty() && !removing {
+        events.push(Event::Continue);
+    }
+    let _ = cx;
+    events
+}
+
+pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
+    let flow = cx.flow;
+    let State::ChooseSplit { layout, .. } = &flow.state else {
+        return if answer == Answer::Left { leave(cx) } else { Act::default() };
+    };
+    let disk = disk(cx, layout);
+    let split = |split: SplitAt| Local { split, ..cx.local.clone() };
+    match (step.id, answer) {
+        (StepId::Split, Answer::Marked(at)) => {
+            let events = marks(cx, &disk, layout, at.size.bytes, at.removing);
+            let named = disk.erased(at.removing);
+            let change = Some((disk.now, at.size.bytes));
+            Act::send(events).with(split(SplitAt { marked: Some(at), named, change, ..cx.local.split.clone() }))
+        }
+        // The word for what a size from the flags erases.
+        (StepId::Split, Answer::Word) => {
+            let Some(Some(new)) = cx.program.answers.split else { return Act::default() };
+            let bytes = disk.total.saturating_sub(u64::from(new) * GB);
+            let removing = disk.removable && (cx.program.answers.remove_snapshot || bytes < disk.least(false));
+            let marked = super::storage::Marked { size: super::split_bar::Chosen { bytes, ..Default::default() }, removing };
+            let mut act = Act::send(marks(cx, &disk, layout, bytes, removing)).with(split(SplitAt { marked: Some(marked), named: disk.erased(removing), change: Some((disk.now, bytes)), ..cx.local.split.clone() }));
+            if disk.whole {
+                act = act.says("split storage", "Storage", &disk.change(bytes));
+            }
+            act
+        }
+        (StepId::NoRoomToSplit, Answer::Row(0)) => Act::local(split(SplitAt { erase: true, ..cx.local.split.clone() })),
+        (StepId::SplitErase, Answer::Word) => Act::send([Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::UseWholeIpad]),
+        (StepId::SplitErase, Answer::Left) => Act::local(split(SplitAt { erase: false, ..cx.local.split.clone() })),
+        (_, Answer::Left) | (StepId::NoRoomToSplit, _) => leave(cx),
+        _ => Act::default(),
+    }
+}

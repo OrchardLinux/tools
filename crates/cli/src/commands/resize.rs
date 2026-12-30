@@ -569,7 +569,8 @@ pub(super) enum Ended {
     /// Whether anything was done: not where the storage was so already.
     Split(bool),
     /// Nothing was: the device's own system is erased instead, as approved.
-    Erase(Vec<String>),
+    // What was named: read by the install while it ran this itself.
+    Erase(#[allow(dead_code)] Vec<String>),
 }
 
 /// How the resize ended; the device restarts into its own system.
@@ -950,44 +951,6 @@ pub(super) fn split(there: &There, wanted: &Wanted, ui: &Ui, os: &str) -> Result
     Ok(Ended::Split(changed))
 }
 
-/// The resize with a scripted ramdisk, for the install's demo: the same
-/// screen and the same loop, and nothing on any device.
-pub(super) fn pretend(ui: &Ui, wanted: &Wanted, os: &str) -> Result<Ended> {
-    use orchard_flow::Event;
-    use orchard_runtime::companion::Job;
-    let (jobs, asked) = std::sync::mpsc::channel();
-    let (events, heard) = std::sync::mpsc::channel();
-    ui.now("Starting the ramdisk");
-    std::thread::sleep(Duration::from_secs(3));
-    ui.now("Reading the storage");
-    std::thread::spawn(move || {
-        let (total, now, gb) = (128u32, 128u32, 1_000_000_000u64);
-        std::thread::sleep(Duration::from_secs(1));
-        let layout = orchard_flow::Layout { total_gb: total, ipados_gb: now, ipados_used_gb: 41, ipados_floor_gb: 0, exact: None, snapshot: None, outside: vec![], goes: None, outside_bytes: 0, stays: vec![] };
-        let _ = events.send(Event::IpadosReady { layout });
-        while let Ok(job) = asked.recv() {
-            match job {
-                Job::Resize { ipados } => {
-                    let (before, target) = (u64::from(now) * gb, ipados);
-                    for step in 0..=50u64 {
-                        let measured = before - (before - target) * step / 50;
-                        let _ = events.send(Event::SplitProgress(orchard_flow::SplitProgress { before_bytes: before, target_bytes: target, measured_bytes: measured, step_target_bytes: None, confirmed_at: None, started_at: None }));
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    // The install finds the room that was made.
-                    std::env::set_var("ORCHARD_DEMO_ENV", "fresh");
-                    std::env::set_var("ORCHARD_DEMO_ROOM", ((u64::from(total) * gb - target) / gb).to_string());
-                    let _ = events.send(Event::SplitFinished { ok: true });
-                }
-                Job::Restart(done) => drop(done.send(true)),
-                _ => {}
-            }
-        }
-    });
-    let there = There { jobs, heard, log: std::path::PathBuf::new(), cancel: Box::new(|| Ok(true)) };
-    split(&there, wanted, ui, os)
-}
-
 /// Ctrl-C presses since [`guard_interrupt`]: the split's loop reads them.
 pub(super) static INTERRUPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1141,20 +1104,6 @@ pub(super) fn guard_interrupt() {
 mod route_choice_tests {
     use super::{route_choices, route_names};
     use orchard_flow::{Access, Device, DeviceId, Helper, Model, OsVersion, Routes, Sequence, Start, Support, Version};
-    /// The demo's device knows the jobs the resize sends: it stood at
-    /// "Resizing" for good when one was new to it.
-    #[test]
-    fn the_demo_resizes_to_the_end() {
-        let ui = super::Ui::start("orchard install", true);
-        let (done, ended) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let wanted = super::Wanted { files: None, pongo: None, wait: 0, timeout: 0, size: Some(64), erase_linux: false, remove_snapshot: false, adds: None, erases: None };
-            done.send(super::pretend(&ui, &wanted, "iPadOS").is_ok())
-        });
-        assert!(ended.recv_timeout(std::time::Duration::from_secs(40)).expect("it stands still"));
-    }
-
-
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
     }

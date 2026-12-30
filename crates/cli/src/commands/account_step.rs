@@ -14,7 +14,7 @@ enum Question {
 }
 
 /// What is known before anything is typed: a file or a flag answered it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Known {
     pub user: String,
     pub password: Option<String>,
@@ -22,6 +22,15 @@ pub struct Known {
     pub wants_pin: bool,
     pub pin: Option<String>,
     pub ssh: Option<bool>,
+    /// What letting this computer in is called ([`access_title`]).
+    pub access: &'static str,
+}
+
+/// What a release calls "let this computer in": the one place that says
+/// so, for the question's title (a release may let it in by other means
+/// than SSH).
+pub fn access_title(_release: Option<&orchard_flow::ReleaseInfo>) -> &'static str {
+    "SSH"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +182,7 @@ impl Form {
         match question {
             Question::Password => format!("{}{}{}", strong(TITLE, "Password for the "), strong(BLUE, &self.known.user), strong(TITLE, " user")),
             Question::Pin => strong(TITLE, "Lock screen PIN"),
-            Question::Ssh => strong(TITLE, "SSH"),
+            Question::Ssh => strong(TITLE, if self.known.access.is_empty() { access_title(None) } else { self.known.access }),
         }
     }
 
@@ -331,7 +340,6 @@ mod tests {
         write(&mut f, "er one\nshorter two\n");
         assert_eq!((f.repeating, f.password[0].as_str(), f.password[1].as_str()), (false, "", ""));
         assert_eq!(plain(&f, 60), ["◆  Password for the tablet user", "│  Password", "└  The passwords don't match, type it again"]);
-        // Back to the first row: repeated again.
         write(&mut f, "shorter one\nshorter");
         f.press(Key::Up);
         f.press(Key::Back);

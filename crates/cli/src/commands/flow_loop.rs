@@ -1,0 +1,1302 @@
+//! A command for a person at the terminal, on one driver from its launch
+//! to its end: the loop takes every flow that comes, draws the one step
+//! [`super::flow_view`] makes of it, and sends the events of each answer.
+//! It never waits for an answer: a question the flow makes moot ends, and
+//! what is said meanwhile goes above the open one.
+//!
+//! Nothing here downloads, looks at USB or touches a device: that is the
+//! driver's, started once the terminal is taken and stopped before it is
+//! given back.
+use super::account_step::{Ends, Form};
+use super::flow_view::{self, act, view, Act, Answer, Ask, End, Live, Local, Program, Step, What};
+use super::install::{self, Exit};
+use super::prompts::{answer_rows, failed_rows, left_rows, numbered, spoken, Erase, Key, Line, List, Pick, PlaceAsk, Placed, Pump, Select, Steps, StorageAsk, Ui, Widget};
+use super::term;
+use orchard_cache::{Code, Error};
+use orchard_flow::{Effect, Event, Flow, State};
+use orchard_runtime::disk_file::Clash;
+use orchard_runtime::driver::{self, Observer, Running};
+use std::collections::{HashMap, HashSet};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Ctrl-C, counted: the loop sees it at its next look.
+static PRESSES: AtomicUsize = AtomicUsize::new(0);
+/// The drivers this process started (a run has one).
+pub static STARTS: AtomicUsize = AtomicUsize::new(0);
+const STOPPED: &str = "Stopped by Ctrl-C.";
+/// How long the flow gets to leave the device as it should before a run
+/// that was left or stopped ends.
+const LEAVING: Duration = Duration::from_secs(2);
+
+extern "C" fn on_interrupt(_signal: libc::c_int) {
+    // The third one ends the run whatever the loop does.
+    if PRESSES.fetch_add(1, Ordering::SeqCst) >= 2 {
+        const SAID: &[u8] = b"\x1b[0m\x1b[?25h\n  Stopped by Ctrl-C.\n";
+        term::restore_on_signal();
+        let to = match term::TTY_FD.load(Ordering::SeqCst) {
+            fd if fd >= 0 => fd,
+            _ => 2,
+        };
+        // SAFETY: write and _exit are async-signal-safe.
+        unsafe {
+            libc::write(to, SAID.as_ptr().cast(), SAID.len());
+            libc::_exit(130);
+        }
+    }
+}
+
+/// From here on Ctrl-C is the loop's: it tells the flow before the run ends.
+fn catch_interrupts() {
+    PRESSES.store(0, Ordering::SeqCst);
+    // SAFETY: a handler of async-signal-safe calls only.
+    unsafe {
+        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+    }
+}
+
+/// What the driver tells the loop.
+pub struct Watch {
+    flows: Sender<Flow>,
+    /// The flow said the run is over.
+    quit: Arc<AtomicBool>,
+    /// Every effect, in order, for whoever wants to look (tests).
+    effects: Option<Arc<Mutex<Vec<Effect>>>>,
+}
+
+impl Observer for Watch {
+    fn await_ios<'a>(&self, state: &'a State) -> Option<&'a orchard_flow::Device> {
+        install::returning_iphone(state)
+    }
+    fn changed(&mut self, flow: &Flow) {
+        let _ = self.flows.send(flow.clone());
+    }
+    fn problem(&mut self, message: &str) {
+        orchard_cache::note!("problem: {message}");
+    }
+    fn quit(&mut self) {
+        self.quit.store(true, Ordering::SeqCst);
+    }
+    // What the driver does and sees on USB, in the run log as the window
+    // app's has it.
+    fn effect(&mut self, effect: &Effect) {
+        if let Some(effects) = &self.effects {
+            effects.lock().unwrap_or_else(|e| e.into_inner()).push(effect.clone());
+        }
+        let said = match effect {
+            // Not the account (it holds the password).
+            Effect::StartInstall(_) => "StartInstall".to_owned(),
+            effect => format!("{effect:?}"),
+        };
+        orchard_cache::note!("{} effect: {said}", orchard_runtime::install::stamp());
+    }
+    fn usb(&mut self, event: &Event) {
+        orchard_cache::note!("{} usb: {event:?}", orchard_runtime::install::stamp());
+    }
+}
+
+/// A run's one driver, and what comes from it.
+pub struct Driven {
+    pub running: Running,
+    pub flows: Receiver<Flow>,
+    quit: Arc<AtomicBool>,
+}
+
+/// Starts the run's driver; `effects`: where each of its effects is noted.
+pub fn start(options: driver::Options, demo: bool, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> orchard_cache::Result<Driven> {
+    let (flows, received) = std::sync::mpsc::channel();
+    let quit = Arc::new(AtomicBool::new(false));
+    let watch = Watch { flows, quit: quit.clone(), effects };
+    STARTS.fetch_add(1, Ordering::SeqCst);
+    let handle = if demo { driver::start_demo(options, watch) } else { driver::start(options, watch) }?;
+    Ok(Driven { running: Running(handle), flows: received, quit })
+}
+
+/// The open question, whichever it is: one widget for the loop to ask
+/// with. A key that leaves it open goes into `out`, which the loop takes
+/// after each look.
+struct Open<'a> {
+    kind: Kind<'a>,
+    title: String,
+    out: Vec<Answer>,
+    /// The flow moved on by itself: what stands as the answer.
+    passed: Option<String>,
+    /// The run ends here: the question stays as it stands.
+    kept: bool,
+    /// The person left by a key that leaves it open (the loop ends it).
+    left: bool,
+}
+
+enum Kind<'a> {
+    List(List),
+    Select(Select),
+    Pick(Pick),
+    Erase(Erase),
+    Line { line: Line<'static>, stays: bool, sent: bool },
+    Form { form: Form, leaving: Option<Pick> },
+    Place(PlaceAsk<'a>),
+    Storage(StorageAsk<'a>),
+    Steps { rows: Vec<flow_view::Row>, at: Option<usize>, done: f32, note: Option<String>, enter: bool, numbered: bool },
+    Failed(String),
+}
+
+impl<'a> Open<'a> {
+    /// None: nothing can be taken of what it offers.
+    fn of(step: &'a Step, coloured: bool) -> Option<Open<'a>> {
+        let (title, kind) = match &step.ask {
+            Ask::Nothing => return None,
+            Ask::List { title, rows, asks, on } => (title.clone(), Kind::List(List::new(title, rows)?.asking(asks).at(*on))),
+            Ask::Select { title, rows, on } => (title.clone(), Kind::Select(Select::new(title, rows)?.at(*on))),
+            Ask::Pick { title, told, names } => {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                (title.clone(), Kind::Pick(Pick::new(&[], title, told, &names)))
+            }
+            Ask::Erase { things, notes, above } => {
+                let above = above.as_ref().map(|(title, answer)| answer_rows(title, answer)).unwrap_or_default();
+                ("This erases".to_owned(), Kind::Erase(Erase::new(&above, things, notes)))
+            }
+            Ask::Line { title, secret, problem, stays } => {
+                let some = |typed: &str| if typed.trim().is_empty() { Err("Type it, or press Esc to leave".to_owned()) } else { Ok(()) };
+                let mut line = if *secret { Line::secret(title, some) } else { Line::new(title, some) };
+                if let Some(why) = problem {
+                    line.refused(why);
+                }
+                (title.clone(), Kind::Line { line, stays: *stays, sent: false })
+            }
+            Ask::Account { known, needs } => {
+                let mut form = Form::new(known.clone());
+                form.needs(needs.clone());
+                ("Account".to_owned(), Kind::Form { form, leaving: None })
+            }
+            Ask::Place(place, false) => ("Storage".to_owned(), Kind::Place(PlaceAsk::new(place, coloured))),
+            Ask::Place(place, true) => ("Storage".to_owned(), Kind::Place(PlaceAsk::new(place, coloured).erase_asked_after())),
+            Ask::Storage { disk, from, approved, yes } => {
+                let known = move |going: &[String]| *yes || going.iter().all(|thing| approved.contains(thing));
+                ("Storage".to_owned(), Kind::Storage(StorageAsk::new(disk, from.clone(), known, coloured)))
+            }
+            Ask::Steps { title, rows, at, done, note, enter, numbered } => (title.clone(), Kind::Steps { rows: rows.clone(), at: *at, done: *done, note: note.clone(), enter: *enter, numbered: *numbered }),
+            Ask::Failed { why } => ("That didn't work".to_owned(), Kind::Failed(why.clone())),
+        };
+        Some(Open { kind, title, out: Vec::new(), passed: None, kept: false, left: false })
+    }
+
+    /// Takes over what the same question shows now; whether that changed.
+    fn update(&mut self, step: &Step) -> bool {
+        match (&mut self.kind, &step.ask) {
+            (Kind::Steps { rows, at, done, note, enter, .. }, Ask::Steps { rows: r, at: a, done: d, note: n, enter: e, .. }) => {
+                let changed = rows != r || at != a || (*done - *d).abs() > 0.004 || note != n || enter != e;
+                if changed {
+                    (*rows, *at, *done, *note, *enter) = (r.clone(), *a, *d, n.clone(), *e);
+                }
+                changed
+            }
+            (Kind::Form { form, .. }, Ask::Account { needs, .. }) => form.needs(needs.clone()),
+            // Not taken: typed anew, with why.
+            (Kind::Line { line, sent, .. }, Ask::Line { problem: Some(why), .. }) if *sent => {
+                line.refused(why);
+                *sent = false;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Widget for Open<'_> {
+    type Answer = Answer;
+
+    fn rows(&self, room: usize) -> Vec<String> {
+        match &self.kind {
+            Kind::List(list) => list.rows(room),
+            Kind::Select(select) => select.rows(room),
+            Kind::Pick(pick) => pick.rows(room),
+            Kind::Erase(erase) => erase.rows(room),
+            Kind::Line { line, .. } => line.rows(room),
+            Kind::Form { leaving: Some(pick), .. } => pick.rows(room),
+            Kind::Form { form, .. } => Widget::rows(form, room),
+            Kind::Place(place) => place.rows(room),
+            Kind::Storage(storage) => storage.rows(room),
+            Kind::Steps { rows, at, done, note, numbered: plain, .. } => {
+                let (rows, at, done, note, plain) = (rows.clone(), *at, *done, note.clone(), *plain);
+                Steps::new(&self.title, move |room| match plain {
+                    true => numbered(&rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>(), room),
+                    false => super::dfu_steps::list(&rows, at, done, note.as_deref(), room),
+                })
+                .rows(room)
+            }
+            Kind::Failed(why) => failed_rows(why, false, room),
+        }
+    }
+
+    fn cursor(&self) -> Option<(usize, usize)> {
+        match &self.kind {
+            Kind::Erase(erase) => erase.cursor(),
+            Kind::Place(place) => place.cursor(),
+            Kind::Storage(storage) => storage.cursor(),
+            _ => None,
+        }
+    }
+
+    fn press(&mut self, key: Key) -> Option<Answer> {
+        let row = |taken: Option<usize>| taken.map_or(Answer::Left, Answer::Row);
+        match &mut self.kind {
+            Kind::List(list) => {
+                let before = list.on();
+                let answer = list.press(key).map(row);
+                if answer.is_none() && list.on() != before {
+                    self.out.push(Answer::Moved(list.on()));
+                }
+                answer
+            }
+            Kind::Select(select) => {
+                let before = select.on();
+                let answer = select.press(key).map(row);
+                if answer.is_none() && select.on() != before {
+                    self.out.push(Answer::Moved(select.on()));
+                }
+                answer
+            }
+            Kind::Pick(pick) => pick.press(key).map(row),
+            Kind::Erase(erase) => erase.press(key).map(|typed| if typed { Answer::Word } else { Answer::Left }),
+            // Sent, it waits for what the flow makes of it.
+            Kind::Line { sent: true, .. } => (key == Key::Leave).then_some(Answer::Left),
+            Kind::Line { line, stays, sent } => match line.press(key)? {
+                Some(typed) if *stays => {
+                    *sent = true;
+                    self.out.push(Answer::Typed(typed));
+                    None
+                }
+                Some(typed) => Some(Answer::Typed(typed)),
+                None => Some(Answer::Left),
+            },
+            Kind::Form { form, leaving } => match leaving {
+                Some(pick) => match pick.press(key)? {
+                    Some(1) => Some(Answer::Left),
+                    _ => {
+                        *leaving = None;
+                        None
+                    }
+                },
+                None => match form.press(key)? {
+                    Ends::Done => Some(Answer::Account(form.account())),
+                    // Leaving gives up the start: asked once more.
+                    Ends::Left => {
+                        *leaving = Some(Pick::new(&[], "Leave without installing?", &[], &["Go back", "Leave"]));
+                        None
+                    }
+                },
+            },
+            Kind::Place(place) => place.press(key).map(|placed| match placed {
+                Placed::Install => Answer::Install,
+                Placed::Resize => Answer::Resize,
+                Placed::Erase => Answer::EraseAll,
+                Placed::Leave => Answer::Left,
+            }),
+            Kind::Storage(storage) => storage.press(key).map(|marked| marked.map_or(Answer::Left, Answer::Marked)),
+            Kind::Steps { enter, .. } => {
+                match key {
+                    Key::Enter if *enter => self.out.push(Answer::Enter),
+                    Key::Leave => self.out.push(Answer::Left),
+                    Key::Char(c) => self.out.push(Answer::Char(c)),
+                    _ => {}
+                }
+                None
+            }
+            Kind::Failed(_) => match key {
+                Key::Enter => Some(Answer::Enter),
+                Key::Leave => Some(Answer::Left),
+                _ => None,
+            },
+        }
+    }
+
+    fn gone(&mut self) -> Answer {
+        Answer::Left
+    }
+
+    fn closed(&self, answer: Option<&Answer>, room: usize) -> Vec<String> {
+        // The run ends over it: it stays as it stands.
+        if self.kept {
+            return self.rows(room);
+        }
+        let left = self.left || answer == Some(&Answer::Left);
+        match (&self.kind, answer) {
+            (Kind::List(list), Some(Answer::Row(i))) => list.closed(Some(&Some(*i)), room),
+            (Kind::List(list), _) => list.closed(Some(&None).filter(|_| left), room),
+            (Kind::Select(select), Some(Answer::Row(i))) => select.closed(Some(&Some(*i)), room),
+            (Kind::Select(select), _) => select.closed(None, room),
+            (Kind::Pick(_), _) => vec![],
+            (Kind::Erase(erase), Some(Answer::Word)) => erase.closed(Some(&true), room),
+            (Kind::Erase(_), _) => vec![],
+            (Kind::Line { line, .. }, Some(Answer::Typed(typed))) => line.closed(Some(&Some(typed.clone())), room),
+            // Taken by the flow, which went on.
+            (Kind::Line { line, sent: true, .. }, None) if !left => line.closed(Some(&Some(String::new())), room),
+            (Kind::Line { line, .. }, _) => line.closed(None, room),
+            (Kind::Form { form, .. }, Some(Answer::Account(_))) => form.closed(Some(&Ends::Done), room),
+            (Kind::Form { .. }, _) if left => left_rows("Account"),
+            (Kind::Form { form, .. }, _) => form.over(false),
+            (Kind::Place(place), Some(Answer::Install)) => place.closed(Some(&Placed::Install), room),
+            (Kind::Place(place), Some(Answer::Resize)) => place.closed(Some(&Placed::Resize), room),
+            (Kind::Place(place), Some(Answer::EraseAll)) => place.closed(Some(&Placed::Erase), room),
+            (Kind::Place(place), _) => place.closed(None, room),
+            (Kind::Storage(storage), Some(Answer::Marked(at))) => storage.closed(Some(&Some(at.clone())), room),
+            (Kind::Storage(storage), _) => storage.closed(None, room),
+            (Kind::Steps { .. }, _) => match &self.passed {
+                Some(answer) if !left => {
+                    orchard_cache::runlog::line("shown", &format!("{}: {answer}", self.title));
+                    answer_rows(&self.title, answer)
+                }
+                _ if left => left_rows(&self.title),
+                _ => vec![],
+            },
+            (Kind::Failed(why), _) => failed_rows(why, true, room),
+        }
+    }
+}
+
+/// How a run ended.
+pub enum Ended {
+    Done,
+    Left,
+    Failed(Error),
+    Stopped,
+}
+
+impl Ended {
+    pub fn exit(&self) -> ExitCode {
+        ExitCode::from(match self {
+            Ended::Done => Exit::Done as u8,
+            Ended::Left => Exit::Interrupted as u8,
+            Ended::Stopped => 130,
+            Ended::Failed(e) => exit_of(e) as u8,
+        })
+    }
+}
+
+fn exit_of(e: &Error) -> Exit {
+    match e.code {
+        Code::InvalidInput => Exit::Usage,
+        Code::NoDevice => Exit::NoDevice,
+        Code::Unsupported => Exit::Unsupported,
+        Code::NeedsInput => Exit::NeedsInput,
+        Code::Network => Exit::Network,
+        _ => Exit::Failed,
+    }
+}
+
+/// The loop's own state: what it drew and sent, never what the device is.
+pub struct Loop<'a> {
+    ui: &'a Ui,
+    program: &'a Program,
+    events: Sender<Event>,
+    flows: &'a Receiver<Flow>,
+    quit: Arc<AtomicBool>,
+    flow: Flow,
+    local: Local,
+    /// What was said once.
+    said: HashSet<String>,
+    /// The notices that stand now.
+    noticed: HashSet<String>,
+    /// The step whose events were sent without a key: once while it is
+    /// the step, whatever it would send by now.
+    sent: Option<String>,
+    /// What the clock counts, and since when.
+    clock: (Option<String>, Instant),
+    /// Since when each thing that is timed runs.
+    began: HashMap<String, Instant>,
+    /// Since when the device is waited for (--wait).
+    waits: Option<Instant>,
+    wait: Option<Duration>,
+    /// Ctrl-C was answered with the step's warning.
+    warned: bool,
+    /// The run ends: found while a question was open.
+    ending: Option<Ended>,
+    /// How a disk file's taken name is settled.
+    clash: Option<Sender<Clash>>,
+    /// Whether Touch ID's calibration goes with a device's own system.
+    calibrated: &'a dyn Fn(&orchard_flow::Device) -> bool,
+    /// The question whose answer went to the flow, and when: it doesn't
+    /// open again on the flow as it was before that answer reached it.
+    answered: Option<(String, Instant)>,
+}
+
+impl<'a> Loop<'a> {
+    pub fn new(ui: &'a Ui, program: &'a Program, driven: &'a Driven, wait: u64, clash: Option<Sender<Clash>>, calibrated: &'a dyn Fn(&orchard_flow::Device) -> bool) -> Loop<'a> {
+        Loop {
+            ui,
+            program,
+            events: driven.running.events.clone(),
+            flows: &driven.flows,
+            quit: driven.quit.clone(),
+            flow: Flow::new(),
+            local: Local::default(),
+            said: HashSet::new(),
+            noticed: HashSet::new(),
+            sent: None,
+            clock: (None, Instant::now()),
+            began: HashMap::new(),
+            waits: None,
+            wait: (wait > 0).then(|| Duration::from_secs(wait)),
+            warned: false,
+            ending: None,
+            clash,
+            calibrated,
+            answered: None,
+        }
+    }
+
+    fn send(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Whether `step` is the question that was just answered, on a flow
+    /// the answer hasn't reached yet (for at most two seconds: an answer
+    /// the flow ignores leaves the question as it was).
+    fn settling(&mut self, step: &Step) -> bool {
+        match &self.answered {
+            Some((key, since)) if *key == step.key && since.elapsed() < Duration::from_secs(2) => true,
+            _ => {
+                self.answered = None;
+                false
+            }
+        }
+    }
+
+    /// The next flow that came, taken as the loop's; false: none did.
+    fn take(&mut self) -> bool {
+        match self.flows.try_recv() {
+            Ok(flow) => {
+                self.local = flow_view::settle(&self.local, &flow);
+                if let Some(device) = flow.state.device().filter(|device| self.flow.state.device().map(|d| &d.board) != Some(&device.board)) {
+                    self.local.touch_id = (self.calibrated)(device);
+                }
+                self.flow = flow;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.ending.get_or_insert(Ended::Failed(Error::new(Code::Io, "the installer stopped")));
+                false
+            }
+        }
+    }
+
+    /// Takes every flow that came and makes the step of the last; what
+    /// each of them says is said.
+    fn look(&mut self) -> Step {
+        while self.take() {
+            let step = self.step();
+            self.voice(&step);
+        }
+        let step = self.step();
+        self.voice(&step);
+        step
+    }
+
+    /// As [`Loop::look`] while the question `key` is open: the flows are
+    /// taken up to the first that makes another step, which is returned
+    /// with nothing of it said yet (the open question ends first).
+    fn peek(&mut self, key: &str) -> Step {
+        loop {
+            let came = self.take();
+            let step = self.step();
+            if step.key != key || step.end.is_some() {
+                return step;
+            }
+            self.voice(&step);
+            if !came {
+                return step;
+            }
+        }
+    }
+
+    /// The step of the flow as it is.
+    fn step(&mut self) -> Step {
+        self.local.seconds = self.clock.1.elapsed().as_secs_f32();
+        let mut step = view(&self.flow, self.program, &self.local);
+        if step.clock != self.clock.0 {
+            self.clock = (step.clock.clone(), Instant::now());
+            self.local.seconds = 0.;
+            if let Some(name) = &step.clock {
+                self.began.entry(name.clone()).or_insert_with(Instant::now);
+            }
+            step = view(&self.flow, self.program, &self.local);
+        }
+        step
+    }
+
+    /// What `step` says is said, and what it sends is sent.
+    fn voice(&mut self, step: &Step) {
+        if let Some(local) = &step.local {
+            self.local = Local { seconds: self.local.seconds, ..local.clone() };
+        }
+        for said in &step.said {
+            if self.said.insert(said.key.clone()) {
+                self.say(&said.what);
+            }
+        }
+        let standing: HashSet<String> = step.notices.iter().map(|notice| notice.key.clone()).collect();
+        for notice in &step.notices {
+            if !self.noticed.contains(&notice.key) {
+                self.say(&notice.what);
+            }
+        }
+        self.noticed = standing;
+        if self.sent.as_ref() != Some(&step.key) {
+            for event in &step.send {
+                self.send(event.clone());
+            }
+            self.sent = Some(step.key.clone());
+        }
+        if step.guard.is_none() {
+            self.warned = false;
+        }
+        self.waits = match step.waits {
+            true => self.waits.or(Some(Instant::now())),
+            false => None,
+        };
+        // What turns is seen at least once, however short it stands.
+        if step.ask == Ask::Nothing && step.end.is_none() {
+            self.live(step);
+        }
+    }
+
+    fn say(&self, what: &What) {
+        let timed = |text: &str, name: &str| match self.began.get(name) {
+            Some(since) => format!("{text} in {}", spoken(since.elapsed())),
+            None => text.to_owned(),
+        };
+        match what {
+            What::Warn(text) => self.ui.warn(text),
+            What::Answered(title, answer) => self.ui.answered(title, answer),
+            What::Tell(text) => self.ui.tell(text),
+            What::Steps(title, steps, note) => self.ui.steps(title, steps, note),
+            What::Achieved(text) => self.ui.achieved(&timed(text, "installing")),
+            What::Done(text, true) => self.ui.done(&timed(text, "splitting")),
+            What::Done(text, false) => self.ui.done(text),
+        }
+    }
+
+    fn live(&self, step: &Step) {
+        match &step.live {
+            Some(Live::Now(text)) => self.ui.now(text),
+            Some(Live::At(text, part)) => self.ui.now_at(text, part),
+            Some(Live::Percent(text, percent)) => self.ui.percent(text, *percent),
+            Some(Live::Fetching(text, asset)) => self.ui.percent(text, orchard_runtime::exec::fetch_percent(*asset).into()),
+            None => {}
+        }
+    }
+
+    /// What an answer does; the end it leads to, if it ends the run.
+    fn apply(&mut self, act: Act) -> Option<End> {
+        if let Some(local) = act.local {
+            self.local = local;
+        }
+        for said in &act.said {
+            if self.said.insert(said.key.clone()) {
+                self.say(&said.what);
+            }
+        }
+        for event in act.send {
+            self.send(event);
+        }
+        if let (Some(clash), Some(answers)) = (act.clash, &self.clash) {
+            let _ = answers.send(clash);
+        }
+        act.end
+    }
+
+    /// Whether the device was waited for longer than --wait gives it.
+    fn waited(&self) -> Option<Error> {
+        let limit = self.wait.filter(|limit| self.waits.is_some_and(|since| since.elapsed() > *limit))?;
+        Some(Error::new(Code::NoDevice, format!("the device wasn't there within {}", spoken(limit))).hint("Give --wait more seconds, or leave it out to wait without a limit."))
+    }
+
+    /// The flow gets a moment to leave the device as it should.
+    fn leave_flow(&self) {
+        self.send(Event::Quit);
+        let since = Instant::now();
+        while !self.quit.load(Ordering::SeqCst) && since.elapsed() < LEAVING {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Ctrl-C at `step`: None where it only warned.
+    fn interrupted(&mut self, step: &Step) -> Option<Ended> {
+        let presses = PRESSES.swap(0, Ordering::SeqCst);
+        let Some(guard) = &step.guard else {
+            self.leave_flow();
+            return Some(Ended::Stopped);
+        };
+        if !self.warned && presses < 2 {
+            self.warned = true;
+            self.ui.warn(&guard.warns);
+            return None;
+        }
+        if let Some(now) = &guard.now {
+            self.ui.now(now);
+        }
+        for event in &guard.send {
+            self.send(event.clone());
+        }
+        // What was asked of the device is waited for, a moment.
+        let since = Instant::now();
+        let key = step.key.clone();
+        while !guard.send.is_empty() && since.elapsed() < Duration::from_secs(10) {
+            // Nothing of what comes meanwhile is said: the run ends here.
+            while self.take() {}
+            if self.step().key != key {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.leave_flow();
+        Some(Ended::Failed(guard.fails.clone().unwrap_or_else(|| Error::new(Code::Refused, "stopped"))))
+    }
+
+    fn end(&mut self, end: End) -> Ended {
+        match end {
+            End::Done(close) => {
+                if let Some(text) = &close.warns {
+                    self.ui.warn(text);
+                }
+                if let Some(path) = &close.serves {
+                    return self.serve(path);
+                }
+                self.ui.close(&close.says, &close.commands.iter().map(|(what, run)| (*what, run.clone())).collect::<Vec<_>>(), &close.note);
+                // The flow's own end.
+                self.send(Event::Continue);
+                Ended::Done
+            }
+            End::Left(line) => {
+                self.leave_flow();
+                self.ui.end(&line);
+                Ended::Left
+            }
+            End::Failed(error) => {
+                self.leave_flow();
+                Ended::Failed(error)
+            }
+        }
+    }
+
+    /// A system installed into a disk file runs from it: served until it
+    /// shuts down.
+    fn serve(&self, path: &str) -> Ended {
+        let name = flow_view::Cx { flow: &self.flow, program: self.program, local: &self.local }.system();
+        self.ui.answered("Disk file", path);
+        let _awake = orchard_runtime::disk_file::Awake::hold("Serving a running system's disk (orchard install --disk)");
+        self.ui.now(&format!("{name} runs from this computer, keep this open until it shuts down"));
+        PRESSES.store(0, Ordering::SeqCst);
+        let mut warned = false;
+        while orchard_runtime::disk_file::serving() {
+            match PRESSES.load(Ordering::SeqCst) {
+                0 => {}
+                1 if !warned => {
+                    warned = true;
+                    self.ui.warn(&format!("Shut {name} down first. Ctrl-C twice more stops anyway, like pulling the power."));
+                }
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.ui.done(&format!("{name} shut down"));
+        self.ui.end("Start it again with orchard launch --disk");
+        Ended::Done
+    }
+
+    /// The whole run.
+    pub fn run(&mut self) -> Ended {
+        // Nothing is drawn of a flow that isn't the driver's yet.
+        loop {
+            match self.flows.recv_timeout(Duration::from_millis(50)) {
+                Ok(flow) => break self.flow = flow,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if PRESSES.load(Ordering::SeqCst) > 0 => {
+                    self.ui.stopped(STOPPED);
+                    return Ended::Stopped;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ended::Failed(Error::new(Code::Io, "the installer stopped")),
+            }
+        }
+        let mut next: Option<Step> = None;
+        loop {
+            let step = match next.take() {
+                Some(step) => {
+                    self.voice(&step);
+                    step
+                }
+                None => self.look(),
+            };
+            if let Some(ended) = self.ending.take() {
+                return ended;
+            }
+            if let Some(end) = step.end.clone() {
+                return self.end(end);
+            }
+            if PRESSES.load(Ordering::SeqCst) > 0 {
+                match self.interrupted(&step) {
+                    Some(ended) => {
+                        if matches!(ended, Ended::Stopped) {
+                            self.ui.stopped(STOPPED);
+                        }
+                        return ended;
+                    }
+                    None => continue,
+                }
+            }
+            // A question waits for the flow's answer to what was sent.
+            if step.ask != Ask::Nothing && self.settling(&step) {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let coloured = self.ui.coloured();
+            let Some(mut open) = Open::of(&step, coloured) else {
+                // Nothing is asked: the line turns, and the keys beside it.
+                self.live(&step);
+                if let Some(error) = self.waited() {
+                    return self.end(End::Failed(error));
+                }
+                let answer = match self.ui.key(Duration::from_millis(50)) {
+                    Key::Char(c) => Some(Answer::Char(c)),
+                    Key::Leave if step.waits => Some(Answer::Left),
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    let act = act(&self.flow, self.program, &self.local, &step, answer);
+                    if let Some(end) = self.apply(act) {
+                        return self.end(end);
+                    }
+                }
+                continue;
+            };
+            let mut stopped = false;
+            let mut ending: Option<End> = None;
+            let ui = self.ui;
+            // What turns before it, for the moment until it is drawn.
+            self.live(&step);
+            let answer = {
+                let mut pump = |open: &mut Open<'_>| -> Pump {
+                    // The keys that leave it open.
+                    for answer in std::mem::take(&mut open.out) {
+                        if let Answer::Typed(typed) = &answer {
+                            orchard_cache::runlog::secret(typed);
+                        }
+                        let act = act(&self.flow, self.program, &self.local, &step, answer);
+                        if let Some(end) = self.apply(act) {
+                            open.left = matches!(end, End::Left(_));
+                            ending = Some(end);
+                            return Pump::Moot;
+                        }
+                    }
+                    if PRESSES.load(Ordering::SeqCst) > 0 {
+                        (open.kept, stopped) = (true, true);
+                        return Pump::Moot;
+                    }
+                    let now = self.peek(&step.key);
+                    if self.ending.is_some() {
+                        return Pump::Moot;
+                    }
+                    if now.key != step.key || now.end.is_some() {
+                        open.passed = flow_view::passed(&step, &self.flow);
+                        next = Some(now);
+                        return Pump::Moot;
+                    }
+                    if let Some(error) = self.waited() {
+                        open.left = true;
+                        self.leave_flow();
+                        self.ending = Some(Ended::Failed(error));
+                        return Pump::Moot;
+                    }
+                    if open.update(&now) { Pump::Redraw } else { Pump::Idle }
+                };
+                ui.ask(&mut open, &mut pump)
+            };
+            drop(open);
+            if let Some(end) = ending {
+                return self.end(end);
+            }
+            if stopped {
+                PRESSES.store(0, Ordering::SeqCst);
+                self.leave_flow();
+                self.ui.stopped(STOPPED);
+                return Ended::Stopped;
+            }
+            if let Some(answer) = answer {
+                if let Answer::Typed(typed) = &answer {
+                    // Before anything is done with it: it reaches no log.
+                    orchard_cache::runlog::secret(typed);
+                }
+                let act = act(&self.flow, self.program, &self.local, &step, answer);
+                if !act.send.is_empty() {
+                    self.answered = Some((step.key.clone(), Instant::now()));
+                }
+                if let Some(end) = self.apply(act) {
+                    return self.end(end);
+                }
+            }
+        }
+    }
+}
+
+/// What was worked out before the terminal is taken over.
+pub struct Given {
+    /// The release index; empty for a system of orchard's list.
+    pub index: String,
+    /// The system was named, or its index was.
+    pub named: Option<String>,
+    pub asks_system: bool,
+    pub password: Option<String>,
+    pub pin: Option<String>,
+    pub options: orchard_flow::Options,
+    pub platform: Option<orchard_runtime::release::Platform>,
+    /// The platform and boards a kernel built here is for.
+    pub kernel: Option<(String, Vec<String>)>,
+    pub tools: Option<(bool, orchard_runtime::release::Receipt)>,
+}
+
+/// A run that ends before its first step.
+pub fn refused(args: &install::InstallArgs, e: Error) -> ExitCode {
+    Ui::logged("orchard install", false, args.log.as_deref()).failed(&e);
+    Ended::Failed(e).exit()
+}
+
+/// The scripted device of a case: what the demo's script reads, set before
+/// its driver starts.
+fn demo_case(case: crate::args::DemoInstall) {
+    use crate::args::DemoInstall::*;
+    let set = |name: &str, value: &str| std::env::set_var(name, value);
+    match case {
+        Phone32 => {
+            set("ORCHARD_DEMO_DEVICE", "n42");
+            // =password stays: iOS wants its root password first.
+            if std::env::var_os("ORCHARD_DEMO_KDFU").is_none() {
+                set("ORCHARD_DEMO_KDFU", "1");
+            }
+        }
+        Firetv => set("ORCHARD_DEMO_DEVICE", "firetv"),
+        Lost => set("ORCHARD_DEMO_LOST", "1"),
+        Existing => set("ORCHARD_DEMO_MODE", "linux"),
+        _ => {}
+    }
+    set(
+        "ORCHARD_DEMO_ENV",
+        match case {
+            Fresh | Retry | Lost | Phone32 | Firetv => "fresh",
+            Existing => "existing",
+            Several => "several",
+            Shrink | Erase => "full",
+        },
+    );
+}
+
+/// Whether Touch ID's own calibration goes with iOS (orchard
+/// docs/remove-ios.md): A8 to A10, on a model with a home button.
+fn has_calibration(chip: &str, model: orchard_flow::Model) -> bool {
+    let chip = chip.trim_end_matches(|c: char| c.is_ascii_uppercase());
+    matches!(chip, "A8" | "A9" | "A10") && matches!(model, orchard_flow::Model::IpadHome | orchard_flow::Model::IphoneHome)
+}
+
+/// `orchard install` for a person at the terminal.
+pub fn install(global: &crate::args::Global, args: &install::InstallArgs, given: &Given) -> ExitCode {
+    let ui = Ui::logged("orchard install", false, args.log.as_deref()).with(args.yes, args.wait);
+    let ended = installing(&ui, global, args, given, None);
+    if let Ended::Failed(error) = &ended {
+        ui.failed(error);
+    }
+    ended.exit()
+}
+
+/// The run, from the driver's start to its end; `effects`: where the
+/// driver's effects are noted.
+pub fn installing(ui: &Ui, global: &crate::args::Global, args: &install::InstallArgs, given: &Given, effects: Option<Arc<Mutex<Vec<Effect>>>>) -> Ended {
+    use orchard_flow::App;
+    let fails = |code, message: String| Ended::Failed(Error::new(code, message));
+    if args.demo.is_some() && !cfg!(debug_assertions) {
+        return fails(Code::Unsupported, "the demo is only in development builds".into());
+    }
+    if let Err(why) = args.kdfu.apply() {
+        return fails(Code::InvalidInput, why);
+    }
+    // --split is the consent to resize iOS on the 32-bit boards too.
+    orchard_runtime::kloader::set_shrink_allowed(args.split.is_some());
+    if let Some(case) = args.demo {
+        demo_case(case);
+    }
+    let route = args.access_route();
+    let chosen = match install::flow_options(route, args.boot_route(), &args.tool, args.orchard.as_ref(), args.busy_cpu, !args.kdfu.no_kloader) {
+        Ok(chosen) => chosen,
+        Err(why) => return fails(Code::Unsupported, why),
+    };
+    // How this program asks: each of these is the terminal's, not a choice.
+    let options = orchard_flow::Options {
+        wait_for_start: true,
+        from_proxy: true,
+        restart_linux: true,
+        asks_linux_password: true,
+        recommend_named: true,
+        asks_passcode_history: true,
+        settles_storage: true,
+        leaves_recovery: true,
+        ..chosen.unwrap_or_else(|| given.options.clone())
+    };
+    let secret = |path: &Option<std::path::PathBuf>| path.as_ref().map(install::read_secret).transpose().map(|read| read.filter(|text| !text.is_empty()));
+    let apple_password = match secret(&args.apple_password_file) {
+        Ok(password) => password,
+        Err(why) => return fails(Code::InvalidInput, why),
+    };
+    let (clash, answers) = std::sync::mpsc::channel();
+    let disk = args.disk.as_ref().map(|file| orchard_runtime::disk_file::DiskFile {
+        file: file.clone(),
+        clash: if args.replace { Clash::Replace } else if args.another { Clash::Another } else { Clash::Ask },
+        answers: Some(Arc::new(Mutex::new(answers))),
+    });
+    let channel = args.channel.as_deref().and_then(orchard_flow::Channel::parse);
+    let system = given.named.clone().map(|id| (id, channel));
+    let mut driver = install::driver_options(App::Installer, global, Some(given.index.clone()), system, args.boot_route(), args.busy_cpu, args.m1n1.as_deref(), given.platform.clone(), given.tools.clone(), disk, options);
+    // The system is asked in the flow; one that was named, only its version.
+    driver.asks_system = given.asks_system || given.named.is_some();
+    if driver.channel.is_none() {
+        driver.channel = channel;
+    }
+    let program = Program {
+        app: App::Installer,
+        answers: flow_view::Answers {
+            yes: args.yes,
+            channel: args.channel.clone(),
+            split: args.split,
+            no_split: args.no_split,
+            remove_snapshot: args.remove_snapshot,
+            access: route.and_then(install::access_helper),
+            ios: args.ios.as_deref().and_then(install::ios_answer),
+            apple_id: args.apple_id.clone(),
+            apple_password,
+            password: given.password.clone(),
+            pin: given.pin.clone(),
+            ssh: if args.ssh { Some(true) } else if args.no_ssh { Some(false) } else { None },
+            disk: args.disk.is_some(),
+            // The scripted stick is the one named.
+            board: global.device.board.clone().or_else(|| (args.demo == Some(crate::args::DemoInstall::Firetv)).then(|| "tank".to_owned())),
+            kernel: given.kernel.clone(),
+            entry: None,
+        },
+        demo: args.demo.is_some(),
+        ready: orchard_runtime::ready::listen().as_secs(),
+    };
+    let demo = args.demo.is_some();
+    // The board data says whether a device's Touch ID is calibrated.
+    let catalog = (!demo).then(|| orchard_boards::catalog::Catalog::open(&global.data_dir().ok()?).ok()).flatten();
+    let calibrated = |device: &orchard_flow::Device| match &catalog {
+        Some(catalog) => catalog.board(&device.board).and_then(|board| catalog.board_chip(&board)).is_ok_and(|chip| has_calibration(&chip.name, device.model)),
+        None => demo && !device.arm,
+    };
+    // The one step before the driver: a Galaxy in Samsung's download mode
+    // gets its loader (galaxy_step). A scripted run has no such phone.
+    if !demo {
+        match super::galaxy_step::first(ui, global, args) {
+            Ok(()) => {}
+            Err(e) if e.message == super::prompts::LEFT => {
+                ui.end("Nothing was changed");
+                return Ended::Left;
+            }
+            Err(e) => return Ended::Failed(e),
+        }
+    }
+    catch_interrupts();
+    let driven = match start(driver, demo, effects) {
+        Ok(driven) => driven,
+        Err(e) => return Ended::Failed(start_error(e, demo)),
+    };
+    let ended = Loop::new(ui, &program, &driven, args.wait, Some(clash), &calibrated).run();
+    // The driver ends before the terminal is given back: nothing of it
+    // writes there afterwards.
+    drop(driven);
+    ended
+}
+
+/// Why the driver didn't start, in the words the steps have for it.
+fn start_error(e: Error, demo: bool) -> Error {
+    let listed = e.message.strip_prefix("orchard lists no system ").and_then(|rest| rest.strip_suffix(')')).and_then(|rest| rest.split_once(" (it lists "));
+    if let Some((id, known)) = listed {
+        return Error::new(Code::InvalidInput, format!("there is no system {id}")).hint(format!("There are: {known}"));
+    }
+    // "NAME has no CHANNEL channel".
+    if let Some((name, channel)) = e.message.split_once(" has no ").and_then(|(name, rest)| Some((name, rest.strip_suffix(" channel")?))) {
+        let error = Error::new(Code::InvalidInput, format!("{name} has no channel {channel}"));
+        #[cfg(debug_assertions)]
+        if demo {
+            if let Some(found) = orchard_runtime::demo::systems().into_iter().find(|d| d.system.name == name) {
+                let names: Vec<&str> = found.system.channels.iter().map(|offer| offer.channel.name()).collect();
+                return error.hint(format!("It has: {}", names.join(", ")));
+            }
+        }
+        let _ = demo;
+        return error;
+    }
+    Error::new(e.code, format!("the installer couldn't start: {}", e.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::prompts::tests::{asked, shows};
+    use super::*;
+    use orchard_flow::assets::Asset;
+    use orchard_flow::App;
+
+    /// The demo's script reads this process's environment and keeps what it
+    /// did: one run of it at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// The terminal's install as its flags leave it, on the scripted device.
+    fn terminal() -> (Program, driver::Options) {
+        program_of(App::Installer)
+    }
+
+    /// The terminal's program for `app`, on the scripted device.
+    pub(super) fn program_of(app: App) -> (Program, driver::Options) {
+        let program = Program { app, answers: flow_view::Answers::default(), demo: true, ready: 0 };
+        let mut options = driver::Options::new(app);
+        options.asks_system = true;
+        options.cache = std::env::temp_dir().join(format!("orchard-flow-loop-{}", std::process::id()));
+        options.flow_options = orchard_flow::Options { wait_for_start: true, from_proxy: true, restart_linux: true, asks_linux_password: true, recommend_named: true, asks_passcode_history: true, settles_storage: true, leaves_recovery: true, ..Default::default() };
+        (program, options)
+    }
+
+    /// What a run did: its effects in order, what the terminal showed at
+    /// its end, and how many drivers it started.
+    pub(super) struct Played {
+        pub effects: Vec<Effect>,
+        pub shown: Vec<String>,
+        pub starts: usize,
+    }
+
+    /// Plays the demo's fresh install: each of `steps` waits until its text
+    /// is on the screen (or, `effect:NAME`, until the driver did that),
+    /// then types its keys or, `event:…`, lets the device do what the
+    /// script has no case for. The run is stopped after the last one.
+    fn plays(steps: &[(&str, &str)]) -> Played {
+        plays_as(terminal(), &[], steps)
+    }
+
+    /// As [`plays`], for a program and the script's switches it runs with.
+    pub(super) fn plays_as((program, options): (Program, driver::Options), script: &[(&str, &str)], steps: &[(&str, &str)]) -> Played {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ORCHARD_DEMO_ENV", "fresh");
+        for (name, value) in script {
+            std::env::set_var(name, value);
+        }
+        let effects = Arc::new(Mutex::new(Vec::new()));
+        let before = STARTS.load(Ordering::SeqCst);
+        PRESSES.store(0, Ordering::SeqCst);
+        let (ui, written, input) = asked();
+        let driven = start(options, true, Some(effects.clone())).expect("the demo starts");
+        let events = driven.running.events.clone();
+        let steps: Vec<(String, String)> = steps.iter().map(|(wait, keys)| ((*wait).to_owned(), (*keys).to_owned())).collect();
+        let (seen, done) = (effects.clone(), written.clone());
+        let typist = std::thread::spawn(move || {
+            for (wait, keys) in steps {
+                let since = Instant::now();
+                let there = || match wait.strip_prefix("effect:") {
+                    Some(name) => seen.lock().unwrap().iter().any(|effect| format!("{effect:?}").starts_with(name)),
+                    None => done.shows().iter().any(|row| row.contains(&wait)),
+                };
+                while !there() {
+                    if since.elapsed() > Duration::from_secs(45) {
+                        PRESSES.store(1, Ordering::SeqCst);
+                        return Err(format!("{wait:?} never came:\n{:#?}\n{:#?}", done.shows(), seen.lock().unwrap()));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                match keys.as_str() {
+                    "event:start fails" => drop(events.send(Event::ChainFailed("it restarted normally instead".into()))),
+                    keys => input.give(keys.as_bytes()),
+                }
+            }
+            // Its last step is where the run is stopped: twice, for a
+            // step that only warns at the first.
+            std::thread::sleep(Duration::from_millis(200));
+            PRESSES.store(2, Ordering::SeqCst);
+            Ok(())
+        });
+        let calibrated = |_: &orchard_flow::Device| false;
+        let ended = Loop::new(&ui, &program, &driven, 0, None, &calibrated).run();
+        drop(driven);
+        PRESSES.store(0, Ordering::SeqCst);
+        if let Err(why) = typist.join().expect("the typist") {
+            panic!("{why}");
+        }
+        assert!(!matches!(ended, Ended::Done | Ended::Left), "the run ended by itself");
+        for (name, _) in script {
+            std::env::remove_var(name);
+        }
+        let effects = effects.lock().unwrap().clone();
+        Played { effects, shown: written.shows(), starts: STARTS.load(Ordering::SeqCst) - before }
+    }
+
+    fn at(effects: &[Effect], wanted: impl Fn(&Effect) -> bool) -> usize {
+        effects.iter().position(wanted).unwrap_or_else(|| panic!("not among {effects:#?}"))
+    }
+
+    pub(super) const DOWN: &str = "\x1b[B";
+    const TO_DFU: [(&str, &str); 7] = [("◆  System", "\r"), ("◆  Version", "\r"), ("● Split the storage", DOWN), ("● Erase iPadOS", DOWN), ("● Skip this step", "\r"), ("Skip this step?", DOWN), ("● Skip", "\r")];
+
+    /// What a start needs is on its way before the person is asked for the
+    /// buttons, and a system's root from the moment its row is lit.
+    #[test]
+    fn the_boards_files_come_before_the_first_dfu_step_and_the_root_with_the_lit_row() {
+        let steps: Vec<(&str, &str)> = [("◆  System", DOWN), ("● Minimal Alpine", "\x1b[A"), ("● Omarchy A", "")].into_iter().chain(TO_DFU).chain([("◆  How to enter DFU mode", "\r"), ("1  Press Enter to start", "")]).collect();
+        let played = plays(&steps);
+        let effects = &played.effects;
+        // The lit row: that system at once, and its root.
+        let alpine = at(effects, |e| matches!(e, Effect::UseSystem(chosen) if chosen.id == "alpine"));
+        assert!(matches!(effects[alpine + 1..].iter().find(|e| matches!(e, Effect::Fetch(_))), Some(Effect::Fetch(Asset::RootImage))), "{effects:#?}");
+        let back = at(&effects[alpine..], |e| matches!(e, Effect::UseSystem(chosen) if chosen.id == "omarchy-a"));
+        assert!(back > 0);
+        // The way into DFU mode begins after everything the start waits for
+        // was asked for.
+        let dfu = at(effects, |e| matches!(e, Effect::EnterRecovery(_)));
+        for asset in [Asset::PlatformLayer, Asset::Firmware, Asset::Chain, Asset::Palera1n, Asset::KernelPackage, Asset::RootImage] {
+            assert!(at(effects, |e| *e == Effect::Fetch(asset)) < dfu, "{asset:?} after the way into DFU mode: {effects:#?}");
+        }
+        assert_eq!(played.starts, 1);
+    }
+
+    /// A start that fails is tried again in the same flow: no second driver,
+    /// the account not asked twice, the downloads kept.
+    #[test]
+    fn the_driver_starts_once_also_when_a_start_is_tried_again() {
+        let account = [("◆  Password for the tablet user", "correct horse\r"), ("│  Repeat", "correct horse\r"), ("◆  Lock screen PIN", "123456\r"), ("│  Repeat", "123456\r"), ("◆  SSH", "\r")];
+        let steps: Vec<(&str, &str)> = TO_DFU
+            .into_iter()
+            .chain([("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\r"), ("effect:BootInstallEnv", "event:start fails")])
+            .chain(account)
+            // The script's device comes up after all (it has no start that
+            // fails for good): the same run goes on to the install.
+            .chain([("● Try again", "\r"), ("│  Try again", "")])
+            .collect();
+        let played = plays(&steps);
+        assert_eq!(played.starts, 1, "{:#?}", played.shown);
+        let shown = played.shown.join("\n");
+        assert!(shown.contains("◇  Starting your iPad didn't work\n│  Try again") && shown.matches("Password for the tablet user").count() == 1, "{shown}");
+        // Nothing is fetched a second time for the second try.
+        let fetched = |asset| played.effects.iter().filter(|e| **e == Effect::Fetch(asset)).count();
+        assert_eq!((fetched(Asset::PlatformLayer), fetched(Asset::Chain)), (1, 1), "{:#?}", played.effects);
+    }
+
+    /// The files of the frontend, as they are compiled in.
+    const FRONTEND: [(&str, &str); 11] = [
+        ("flow_loop.rs", include_str!("flow_loop.rs")),
+        ("flow_view.rs", include_str!("flow_view.rs")),
+        ("step_account.rs", include_str!("step_account.rs")),
+        ("step_device.rs", include_str!("step_device.rs")),
+        ("step_dfu.rs", include_str!("step_dfu.rs")),
+        ("step_end.rs", include_str!("step_end.rs")),
+        ("step_found.rs", include_str!("step_found.rs")),
+        ("step_helper.rs", include_str!("step_helper.rs")),
+        ("step_start.rs", include_str!("step_start.rs")),
+        ("step_storage.rs", include_str!("step_storage.rs")),
+        ("step_system.rs", include_str!("step_system.rs")),
+    ];
+
+    /// A demo touches no USB, and neither does a real run from here: the
+    /// frontend's files call nothing that lists USB, talks to a device or
+    /// downloads. What a device needs is an effect of the flow, done by
+    /// the driver, which a demo replaces whole.
+    #[test]
+    fn the_frontend_touches_no_usb_and_downloads_nothing() {
+        // Split so that this list isn't found in this file itself.
+        let reach = [["orchard", "_usb::"].concat(), ["usb", "mux::devices"].concat(), ["lock", "down::"].concat(), ["back_", "to_ios"].concat(), ["restart", "_at("].concat(), ["wait", "_gone("].concat(), ["download", "_ahead"].concat(), ["executor", "_for("].concat(), [".exec", "utor."].concat(), ["ramdisk", "_access::"].concat(), ["storage", "_now::"].concat()];
+        for (name, text) in FRONTEND {
+            for call in &reach {
+                assert!(!text.contains(call.as_str()), "{name} reaches around the engine: {call}");
+            }
+        }
+        // And the demo's driver is the script: a played run ends with the
+        // device untouched (there is none), having done the flow's effects.
+        let played = plays(&[("◆  System", "")]);
+        assert!(played.effects.contains(&Effect::FetchSystems) && played.starts == 1, "{:#?}", played.effects);
+    }
+
+    /// In a process of its own on a terminal of its own (a pty): a demo
+    /// install up to the steps into DFU mode, left there. The driver notes
+    /// every effect and every USB event in the run log meanwhile; none of
+    /// those lines is on the terminal, before the first frame or after the
+    /// last.
+    #[test]
+    fn no_line_of_the_log_reaches_the_terminal() {
+        const NAME: &str = "commands::flow_loop::tests::no_line_of_the_log_reaches_the_terminal";
+        const ALONE: &str = "ORCHARD_TEST_FLOW_LOOP_LOG";
+        if let Some(log) = std::env::var_os(ALONE) {
+            std::env::set_var("ORCHARD_DEMO_ENV", "fresh");
+            let (program, options) = terminal();
+            let ui = Ui::on(term::Term::new(Some(std::path::Path::new(&log))), "orchard install");
+            catch_interrupts();
+            let driven = start(options, true, None).expect("the demo starts");
+            let calibrated = |_: &orchard_flow::Device| false;
+            let ended = Loop::new(&ui, &program, &driven, 0, None, &calibrated).run();
+            drop(driven);
+            drop(ui);
+            // What still runs of the driver writes after the terminal is back.
+            orchard_cache::note!("a note after the last frame");
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(matches!(ended, Ended::Left));
+            return;
+        }
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let log = std::env::temp_dir().join(format!("orchard-flow-loop-pty-{}.log", std::process::id()));
+        let (mut terminal, mut its) = (0, 0);
+        let mut size = libc::winsize { ws_row: 50, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: a new pty; both ends are owned below.
+        assert_eq!(unsafe { libc::openpty(&mut terminal, &mut its, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) }, 0);
+        let (terminal, its) = unsafe { (OwnedFd::from_raw_fd(terminal), OwnedFd::from_raw_fd(its)) };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, &log)
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .stdin(its.try_clone().unwrap())
+            .stderr(its)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let steps: Vec<(&str, &str)> = TO_DFU.into_iter().chain([("◆  How to enter DFU mode", DOWN), ("● Buttons only", "\r"), ("1  Press Enter to start", "\x1b"), ("Nothing was changed", "")]).collect();
+        let (mut bytes, mut step, since) = (Vec::new(), 0, Instant::now());
+        let mut status = None;
+        while status.is_none() && since.elapsed() < Duration::from_secs(40) {
+            let mut fd = libc::pollfd { fd: terminal.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut read = [0u8; 4096];
+            // SAFETY: poll and read on the pty this test owns.
+            let n = unsafe {
+                match libc::poll(&mut fd, 1, 20) {
+                    1.. => libc::read(terminal.as_raw_fd(), read.as_mut_ptr().cast(), read.len()),
+                    _ => 0,
+                }
+            };
+            bytes.extend_from_slice(&read[..n.max(0) as usize]);
+            if step < steps.len() && shows(&bytes).iter().any(|row| row.contains(steps[step].0)) {
+                let keys = steps[step].1;
+                // SAFETY: writes the keys to the pty.
+                assert_eq!(unsafe { libc::write(terminal.as_raw_fd(), keys.as_ptr().cast(), keys.len()) }, keys.len() as isize);
+                step += 1;
+            }
+            if n <= 0 {
+                status = child.try_wait().unwrap();
+            }
+        }
+        let _ = child.kill();
+        let written = String::from_utf8_lossy(&bytes).into_owned();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let shown = shows(&bytes);
+        assert!(status.is_some_and(|status| status.success()), "{status:?} at step {step}\n{shown:#?}\n{logged}");
+        for line in ["effect:", "usb:", "a note after", "] ["] {
+            assert!(!written.contains(line), "{line} is on the terminal:\n{shown:#?}");
+        }
+        // They were written, into the log.
+        assert!(logged.contains("effect: FetchSystems") && logged.contains("effect: Fetch(PlatformLayer)") && logged.contains("a note after the last frame"), "{logged}");
+        assert!(shown.iter().any(|row| row.contains("Nothing was changed")), "{shown:#?}");
+    }
+}

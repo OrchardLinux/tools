@@ -354,6 +354,19 @@ impl List {
         self
     }
 
+    /// With row `on` lit to begin with, where it can be taken.
+    pub fn at(mut self, on: usize) -> List {
+        if on < self.rows.len() && self.can(on) {
+            self.on = on;
+        }
+        self
+    }
+
+    /// The lit row.
+    pub fn on(&self) -> usize {
+        self.on
+    }
+
     fn can(&self, i: usize) -> bool {
         self.rows[i].2.is_none()
     }
@@ -421,6 +434,17 @@ impl Select {
     /// None without rows.
     pub fn new(title: &str, rows: &[(String, String)]) -> Option<Select> {
         (!rows.is_empty()).then(|| Select { title: title.to_owned(), rows: rows.to_vec(), on: 0 })
+    }
+
+    /// With row `on` lit to begin with.
+    pub fn at(mut self, on: usize) -> Select {
+        self.on = on.min(self.rows.len() - 1);
+        self
+    }
+
+    /// The lit row.
+    pub fn on(&self) -> usize {
+        self.on
     }
 
     /// The whole of it in a state, as cliclack puts a list together.
@@ -493,6 +517,12 @@ impl<'a> Line<'a> {
     /// As [`Line::new`], typed unseen; it reaches no log, a wrong one neither.
     pub fn secret(title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'a) -> Line<'a> {
         Line { secret: true, ..Line::new(title, check) }
+    }
+
+    /// What was typed wasn't taken, and why: it is typed anew.
+    pub fn refused(&mut self, why: &str) {
+        self.typed = StringCursor::default();
+        self.wrong = Some(why.to_owned());
     }
 
     /// The whole of it in a state, as cliclack puts an input together.
@@ -863,12 +893,21 @@ pub struct PlaceAsk<'a> {
     place: &'a Place,
     coloured: bool,
     stage: Stage,
+    /// What it erases is asked for by what comes after it, not here.
+    erase_after: bool,
 }
 
 impl<'a> PlaceAsk<'a> {
     /// `coloured`: [`Ui::coloured`].
     pub fn new(place: &'a Place, coloured: bool) -> PlaceAsk<'a> {
-        PlaceAsk { place, coloured, stage: Stage::Screen }
+        PlaceAsk { place, coloured, stage: Stage::Screen, erase_after: false }
+    }
+
+    /// As this one, where what it erases has its own question afterwards
+    /// (the flow's): Enter on a storage that erases something is the answer.
+    pub fn erase_asked_after(mut self) -> PlaceAsk<'a> {
+        self.erase_after = true;
+        self
     }
 }
 
@@ -897,6 +936,7 @@ impl Widget for PlaceAsk<'_> {
         let place = self.place;
         match &mut self.stage {
             Stage::Screen => match key {
+                Key::Enter if self.erase_after && !place.erased().is_empty() => return Some(Placed::Install),
                 Key::Enter => {
                     let above = answer_rows("Storage", &place.answer());
                     let going = place.erased();
@@ -933,6 +973,8 @@ impl Widget for PlaceAsk<'_> {
                 shown(&format!("Storage: {}", self.place.answer()));
                 sure.done(room)
             }
+            // What it erases is asked next, with this step's answer above it.
+            (Some(Placed::Install), _) => vec![],
             (Some(Placed::Resize), _) => {
                 let answer = format!("Resize {}", self.place.os);
                 shown(&format!("Storage: {answer}"));
@@ -1477,6 +1519,14 @@ impl Ui {
         screen.settle(&[Look.format_outro(&text).trim_end().to_owned()]);
     }
 
+    /// A line of its own under everything that was drawn: how a run ended
+    /// that Ctrl-C stopped.
+    pub fn stopped(&self, text: &str) {
+        let Some(mut screen) = self.screen() else { return self.plain(text) };
+        shown(text);
+        screen.settle(&[String::new(), format!("  {text}")]);
+    }
+
     /// The run ends with this error. On the terminal it is said here (stderr
     /// goes into the log there); a script gets it from `output::finish`.
     pub fn failed(&self, error: &orchard_cache::Error) {
@@ -1515,65 +1565,11 @@ impl Ui {
         self.ask(&mut Select::new(title, rows)?, &mut idle).flatten()
     }
 
-    /// One of `rows`: a name, a hint, and why it can't be chosen, where it
-    /// can't. None where the person leaves.
-    pub fn choose_among(&self, title: &str, rows: &[(String, String, Option<String>)]) -> Option<usize> {
-        self.screen()?.settle(&[]);
-        self.ask(&mut List::new(title, rows)?, &mut idle).flatten()
-    }
-
-    /// As [`Ui::choose`], where the rows `asks` have a question of their own,
-    /// which can lead back here: choosing it leaves nothing behind.
-    pub fn choose_or_ask(&self, title: &str, rows: &[(String, String)], asks: &[usize]) -> Option<usize> {
-        self.screen()?.settle(&[]);
-        let rows: Vec<(String, String, Option<String>)> = rows.iter().map(|(name, hint)| (name.clone(), hint.clone(), None)).collect();
-        self.ask(&mut List::new(title, &rows)?.asking(asks), &mut idle).flatten()
-    }
-
-    /// One of `names`, leaving nothing behind: what comes of it says the
-    /// answer. None: Esc.
-    pub fn offer(&self, title: &str, names: &[&str]) -> Option<usize> {
-        self.screen()?.settle(&[]);
-        self.ask(&mut Pick::new(&[], title, &[], names), &mut idle).flatten()
-    }
-
-    /// Whether the person really skips a step nearly everybody needs, with
-    /// what speaks against it; `answer` then stands as the step's.
-    pub fn skips(&self, (title, answer): (&str, &str), told: &[String]) -> bool {
-        let sure = self.ask(&mut Pick::new(&[], "Skip this step?", told, &["Don't skip", "Skip"]), &mut idle) == Some(Some(1));
-        if sure {
-            self.answered(title, answer);
-        }
-        sure
-    }
-
-    /// Whether the person really leaves, asked before long work is given up;
-    /// what was drawn last gives way to the question.
-    pub fn leaves(&self, question: &str, leave: &str) -> bool {
-        !self.asks() || self.ask(&mut Pick::new(&[], question, &[], &["Go back", leave]), &mut idle) == Some(Some(1))
-    }
-
-    /// Where a system goes, with what stays and what is erased, and the last
-    /// question before it is installed.
-    pub fn place(&self, place: &Place) -> Placed {
-        match self.screen() {
-            Some(mut screen) => screen.settle(&[]),
-            None => return Placed::Leave,
-        }
-        self.ask(&mut PlaceAsk::new(place, self.coloured()), &mut idle).unwrap_or(Placed::Leave)
-    }
-
     /// A password, typed unseen; `check` says what is wrong with it, and it
     /// is asked again. None where the person leaves.
     pub fn password(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
         self.screen()?.settle(&[]);
         self.ask(&mut Line::secret(title, check), &mut idle).flatten()
-    }
-
-    /// A line of text, typed; as [`Ui::password`].
-    pub fn text(&self, title: &str, check: impl Fn(&str) -> std::result::Result<(), String> + 'static) -> Option<String> {
-        self.screen()?.settle(&[]);
-        self.ask(&mut Line::new(title, check), &mut idle).flatten()
     }
 
     /// Asks before `things` are erased, once for all of them: true when the
@@ -1763,7 +1759,7 @@ fn lock(screen: &Mutex<Screen>) -> MutexGuard<'_, Screen> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1895,7 +1891,7 @@ mod tests {
 
     /// A person's terminal of 60 columns: what it shows, and the keys that
     /// are given to it. Nothing turns by itself in it.
-    fn asked() -> (Ui, Written, Input) {
+    pub(crate) fn asked() -> (Ui, Written, Input) {
         let written = Written::default();
         let (term, input) = Term::given(Box::new(written.clone()), Some(60));
         let screen = Screen { term, live: None, since: Instant::now(), drawn: 0, open: None, asking: false, pointed: None };
@@ -2049,7 +2045,7 @@ mod tests {
         let free = Place { others: vec![], erasable: false, ..place.clone() };
         assert_eq!(types(&ui, &input, &mut PlaceAsk::new(&free, false), &["e", "\r", DOWN, "\r", "\r", "\r"]), Some(Placed::Install));
         input.end();
-        assert_eq!(ui.place(&place), Placed::Leave);
+        assert_eq!(ui.ask(&mut PlaceAsk::new(&place, false), &mut idle), Some(Placed::Leave));
     }
 
     #[test]
@@ -2274,7 +2270,8 @@ mod tests {
         assert_eq!(types(&ui, &input, &mut line, &["hunter2-secret", "\r"]), None);
         assert_eq!(line.rows(60).iter().map(|row| console::strip_ansi_codes(row).trim_end().to_owned()).collect::<Vec<_>>(), ["▲  Root password of iOS", "│  ••••••••••••••", "└  That password is wrong"]);
         assert_eq!(types(&ui, &input, &mut line, &["!", "\r"]), Some(Some("hunter2-secret!".into())));
-        assert_eq!(written.shows()[3..], ["◇  Root password of iOS", "│  •••••••••••••••", "│", ""]);
+        let shown = written.shows();
+        assert_eq!(shown[shown.len() - 4..], ["◇  Root password of iOS", "│  •••••••••••••••", "│", ""]);
         let log = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(!log.contains("hunter2") && log.matches("unlocking with (hidden)").count() == 2 && log.contains("Root password of iOS: (hidden)"), "{log}");

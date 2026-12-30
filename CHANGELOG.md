@@ -23,6 +23,23 @@ request raises the version in Cargo.toml (e.g. to 0.5.0) and renames
   room, it asks which, as `orchard resize` does. How to sign in and start the system again
   stands below the finished steps.
   Without a terminal and with `--json` it runs as before.
+- `orchard install` is one run of the installer from its start to the
+  running system. What a device needs to start (its kernel, its firmware, the
+  files and tools of the way in that is in effect) downloads from the moment
+  the device is known, and a system from the moment its row is lit in the
+  list, so the downloads run while you answer and hold the buttons. A start
+  that doesn't work is tried again in the same run, with what was downloaded
+  and what you typed. A device that is unplugged, comes back at another port
+  or in another mode is followed as the installer app follows it, and a
+  question the device has made pointless goes away by itself. What you need
+  to know meanwhile (Allow, the cable, another program on the device) stands
+  above the open question, which stays.
+- Ctrl-C in `orchard install` tells the installer first, so a device it took
+  into a temporary system or into recovery mode is restarted into its own,
+  and ends with "Stopped by Ctrl-C." and status 130 at every question; at
+  some it used to end as "Nothing was changed" with status 8.
+- A system named on the command line has its step at once, above the question
+  for its version.
 - A system names its channels as it likes: the installers show its own names
   and descriptions, and `--channel` takes them. A name the system doesn't have
   is refused with the ones it has.
