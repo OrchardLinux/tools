@@ -86,6 +86,11 @@ pub struct Local {
     pub version: bool,
     /// Found's storage question.
     pub found: FoundAsk,
+    /// `resize`: the way with an app that was chosen, the command's own
+    /// from there.
+    pub away: Option<Helper>,
+    /// The step that asked to unplug the other devices, by its title.
+    pub unplug: Option<String>,
     /// The account's form: not yet, open, or answered.
     pub account: AccountAt,
     /// The storage as the install system read it.
@@ -624,6 +629,7 @@ pub fn settle(local: &Local, flow: &Flow) -> Local {
         local.version = false;
     }
     if !matches!(flow.state, State::Found { .. }) {
+        (local.away, local.unplug) = (None, None);
         local.found = FoundAsk::Wish;
     }
     if !matches!(flow.state, State::CreateAccount { .. } | State::NotPrepared { .. } | State::ConfirmErase { .. }) {

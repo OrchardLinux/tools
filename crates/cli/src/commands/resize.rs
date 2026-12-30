@@ -114,24 +114,33 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
     // The ramdisk's way, and the choice of a way, are the flow's: one run
     // of the installer that only makes room. A way with an app, named or
     // chosen there, goes on below with the command's own lines.
-    let route = match named.filter(|route| *route != "ramdisk") {
-        Some(route) => route.to_owned(),
-        None => match by_flow(global, args, named.is_some(), started)? {
-            Flowed::Done(output) => return Ok(output),
-            Flowed::Route(route) => route.to_owned(),
-        },
-    };
     let data = global.data_dir()?;
     let catalog = Catalog::open(&data)?;
     // A device whose system takes all of its storage has nothing to give
     // up: refused before anything is touched. USB is only listed (a boot
     // ROM in download mode isn't asked who it is).
-    let listed = orchard_usb::list().unwrap_or_default();
+    let listed = if args.demo.is_some() { Vec::new() } else { orchard_usb::list().unwrap_or_default() };
     if listed.iter().any(|d| matches!(d.mode, Mode::Brom | Mode::Preloader)) {
         if let Some(said) = whole_device_refusal(&orchard_runtime::download_boards(&catalog), system()) {
             return Err(Error::new(Code::Unsupported, said));
         }
     }
+    // A way chosen in the flow is for the device chosen there: the
+    // command's own part finds that one and no other.
+    let mut only = global.clone();
+    let route = match named.filter(|route| *route != "ramdisk") {
+        Some(route) => route.to_owned(),
+        None => match by_flow(global, args, named.is_some(), started)? {
+            Flowed::Done(output) => return Ok(output),
+            Flowed::Route(route, device) => {
+                if global.device.ecid.is_none() && global.device.location.is_none() {
+                    only.device.ecid = device;
+                }
+                route.to_owned()
+            }
+        },
+    };
+    let global = &only;
     orchard_cache::runlog::release_stderr();
     let route = route.as_str();
     let say = |message: &str| {
@@ -279,7 +288,8 @@ pub fn run(global: &Global, args: &Args) -> Result<Output> {
 enum Flowed {
     Done(Output),
     /// Another way than the ramdisk was chosen: its name for `--access`.
-    Route(&'static str),
+    /// And the device it was chosen for, as the flow names it.
+    Route(&'static str, Option<String>),
 }
 
 /// The scripted device of a case, set before the driver starts.
@@ -338,13 +348,16 @@ fn by_flow(global: &Global, args: &Args, ramdisk: bool, started: Instant) -> Res
             let board = flow.state.device().map(|device| device.board.clone()).unwrap_or_default();
             Ok(Flowed::Done(Started { board, route: "ramdisk".into(), version: String::new(), seconds: started.elapsed().as_secs_f64(), removed: false, unchanged: flow.split_unchanged, said: person }.into()))
         }
-        Ended::Route(helper) => Ok(Flowed::Route(match helper {
-            Helper::Palera1n => "palera1n",
-            Helper::Checkra1n => "checkra1n",
-            Helper::Dopamine => "dopamine",
-            Helper::Amethyst => "amethyst",
-            Helper::Ramdisk => "ramdisk",
-        })),
+        Ended::Route(helper) => {
+            let route = match helper {
+                Helper::Palera1n => "palera1n",
+                Helper::Checkra1n => "checkra1n",
+                Helper::Dopamine => "dopamine",
+                Helper::Amethyst => "amethyst",
+                Helper::Ramdisk => "ramdisk",
+            };
+            Ok(Flowed::Route(route, flow.state.device().map(|device| device.id.0.clone()).filter(|id| !id.is_empty())))
+        }
         // Said in the frame, and ended with the status every command has
         // for it; a script gets the error as its result.
         Ended::Failed(e) if !person => Err(e),

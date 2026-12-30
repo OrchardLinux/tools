@@ -1,6 +1,7 @@
 //! The device as it was found: where the system goes is settled before it
 //! leaves its own system (split, erase, or skip), then the way room is
 //! made. Every answer is one of the flow's own events on Found.
+use super::device_step::brief;
 use super::flow_view::{short, Act, Answer, Ask, Cx, End, FoundAsk, Local, Step, StepId};
 use super::prompts::RECOMMENDED;
 use super::storage::{all_of, Place};
@@ -247,8 +248,8 @@ fn route(cx: &Cx, device: &Device, runs: bool, choices: &[Helper], view: &FoundV
     let answers = &cx.program.answers;
     // Taken without a question: the way in effect from now on, and on.
     let take = |helper: Helper, said: Option<String>| {
-        if let Some(end) = other_way(cx, helper) {
-            return Step::ends(end);
+        if other_way(cx, helper).is_some() {
+            return off(cx, device, helper);
         }
         let mut step = go(cx, device, view);
         if cx.flow.options.helper != Some(helper) {
@@ -259,6 +260,10 @@ fn route(cx: &Cx, device: &Device, runs: bool, choices: &[Helper], view: &FoundV
         }
         step
     };
+    // Chosen at the question, and the command's own from here.
+    if let Some(helper) = cx.local.away {
+        return off(cx, device, helper);
+    }
     if let Some(helper) = answers.access {
         if choices.contains(&helper) {
             return take(helper, None);
@@ -283,6 +288,30 @@ fn route(cx: &Cx, device: &Device, runs: bool, choices: &[Helper], view: &FoundV
     };
     let rows = choices.iter().enumerate().map(|(i, h)| (format!("{}{}", route_name(*h), if i == 0 { RECOMMENDED } else { "" }), hint(*h))).collect();
     Step::new(StepId::Route, "found route").ask(Ask::Select { title: "Access method".into(), rows, on: 0 })
+}
+
+/// The run ends for a way with an app. palera1n and checkra1n take the
+/// first device they find: every other iPhone or iPad goes first, asked
+/// here, before the steps into DFU mode, and it goes on by itself once
+/// they are unplugged.
+fn off(cx: &Cx, device: &Device, helper: Helper) -> Step {
+    let beside = &cx.flow.beside;
+    if !matches!(helper, Helper::Palera1n | Helper::Checkra1n) || beside.is_empty() {
+        let step = Step::ends(End::Route(helper));
+        return match &cx.local.unplug {
+            Some(title) => step.answered("unplugged", title, "Unplugged"),
+            None => step,
+        };
+    }
+    let title = match &beside[..] {
+        [one] if !one.name.is_empty() => format!("Unplug your {}", brief(&one.name)),
+        [_] => "Unplug the other device".to_owned(),
+        _ => "Unplug the other devices".to_owned(),
+    };
+    let why = format!("Only the {} can be connected for this.", brief(&device.name));
+    let mut step = Step::new(StepId::Wait, format!("unplug {title}")).ask(Ask::Steps { title: title.clone(), rows: Vec::new(), at: None, done: 0., note: Some(why), enter: false, numbered: false });
+    step.local = Some(Local { unplug: Some(title), ..cx.local.clone() });
+    step
 }
 
 /// `resize` makes room with the flow's ramdisk route; the routes that put
@@ -343,7 +372,7 @@ pub fn act(cx: &Cx, step: &Step, answer: Answer) -> Act {
         (StepId::EraseOwn, Answer::Word) => Act::send([Event::AskWholeIpad(true), Event::ApproveWholeIpad(true), Event::UseWholeIpad]),
         (StepId::EraseOwn, Answer::Left) => Act::local(local(FoundAsk::Wish)),
         (StepId::Route, Answer::Row(i)) => match routes(cx, device, runs).get(i) {
-            Some(helper) if other_way(cx, *helper).is_some() => Act { end: other_way(cx, *helper), ..Act::default() },
+            Some(helper) if other_way(cx, *helper).is_some() => Act::local(Local { away: Some(*helper), ..cx.local.clone() }),
             Some(helper) => Act::send(chosen(cx, *helper)).with(local(FoundAsk::Go)),
             None => Act::default(),
         },
@@ -451,7 +480,28 @@ mod tests {
         assert!(title == "Access method" && rows.iter().any(|(name, hint)| name == "Dopamine" && hint == "Apple ID, app"), "{rows:?}");
         let app = rows.iter().position(|(name, _)| name == "Dopamine").unwrap();
         let cx = Cx { flow: &flow, program: &room, local: &Local::default() };
-        assert!(matches!(act(&cx, &step, Answer::Row(app)).end, Some(End::Route(Helper::Dopamine))));
+        let chosen = act(&cx, &step, Answer::Row(app)).local.expect("the way chosen");
+        assert!(matches!(view(&flow, &room, &chosen).end, Some(End::Route(Helper::Dopamine))));
+        // A way that takes the first device it finds: every other one is
+        // unplugged first, and it goes on by itself once they are.
+        let palera1n = Local { away: Some(Helper::Palera1n), ..Local::default() };
+        let mut crowded = flow.clone();
+        crowded.beside = vec![orchard_flow::Other { name: "iPhone X (Global)".into(), mode: "ios".into(), held_by: None }];
+        let unplug = view(&crowded, &room, &palera1n);
+        let Ask::Steps { title, note, enter: false, .. } = &unplug.ask else { panic!("{unplug:?}") };
+        assert_eq!((title.as_str(), note.as_deref()), ("Unplug your iPhone X", Some("Only the iPad can be connected for this.")));
+        assert!(unplug.end.is_none());
+        crowded.beside.push(orchard_flow::Other { name: "iPad".into(), mode: "dfu".into(), held_by: None });
+        assert!(matches!(&view(&crowded, &room, &palera1n).ask, Ask::Steps { title, .. } if title == "Unplug the other devices"));
+        // Esc leaves it with nothing done.
+        let cx = Cx { flow: &crowded, program: &room, local: &palera1n };
+        assert!(matches!(super::super::flow_view::act(&crowded, &room, &palera1n, &unplug, Answer::Left).end, Some(End::Left(_))));
+        let _ = cx;
+        let after = view(&flow, &room, &unplug.local.clone().unwrap());
+        assert!(matches!(after.end, Some(End::Route(Helper::Palera1n))));
+        assert!(after.said.iter().any(|said| said.what == super::super::flow_view::What::Answered("Unplug your iPhone X".into(), "Unplugged".into())), "{:?}", after.said);
+        // The app-store ways put their app on the one device they are given.
+        assert!(matches!(view(&crowded, &room, &chosen).end, Some(End::Route(Helper::Dopamine))));
         // In an install the same answer is the flow's.
         let cx = Cx { flow: &flow, program: &program(App::Installer), local: &Local::default() };
         assert!(act(&cx, &step, Answer::Row(app)).end.is_none());
